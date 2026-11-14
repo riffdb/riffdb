@@ -35531,6 +35531,8 @@ work_packages:
   - ADR-0168
   - ADR-0350
   allowed_paths:
+  - work_packages.yaml
+  - release/**
   - proto/**
   - crates/riffdb-proto/**
   - crates/riffdb-contract-ir/**
@@ -35544,6 +35546,9 @@ work_packages:
   - crates/riffdb-query-compiler/**
   - crates/riffdb-query-executor/**
   - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - crates/riffdb-sim/**
+  - crates/riffdb-testkit/**
   - crates/riffdb-testkit-server/**
   deliverables:
   - Add `CatalogServingWindowV1` (`[v_floor ..= v_active]`, max 8 consecutive validated bundles and pinned `QueryModule`/`ReactiveModule` artifacts) in `riffdb-catalog`
@@ -35583,6 +35588,8 @@ work_packages:
   - ADR-0334
   - ADR-0350
   allowed_paths:
+  - work_packages.yaml
+  - release/**
   - proto/**
   - crates/riffdb-proto/**
   - crates/riffdb-contract-ir/**
@@ -35591,6 +35598,10 @@ work_packages:
   - crates/riffdb-runtime/**
   - crates/riffdb-invariant/**
   - crates/riffdb-idempotency/**
+  - crates/riffdb-auth/**
+  - crates/riffdb-policy/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-application/**
   - crates/riffdb-commit/**
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
@@ -35637,13 +35648,20 @@ work_packages:
   - ADR-0344
   - ADR-0350
   allowed_paths:
+  - work_packages.yaml
+  - clients/**
+  - templates/**
+  - release/**
   - proto/**
   - crates/riffdb-proto/**
   - crates/riffdb-query-module/**
+  - crates/riffdb-application/**
   - crates/riffdb-driver-host/**
   - crates/riffdb-client-rust/**
   - crates/riffdb-client-python-native/**
+  - crates/riffdb-service/**
   - crates/riffdb-api-mcp/**
+  - crates/riffdb-mcp-stdio/**
   - crates/riffdb-server/**
   - crates/riffdb-cli/**
   - crates/riffdb-config/**
@@ -35687,8 +35705,11 @@ work_packages:
   - ADR-0336
   - ADR-0350
   allowed_paths:
+  - work_packages.yaml
+  - release/**
   - proto/**
   - crates/riffdb-proto/**
+  - crates/riffdb-contract-ir/**
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
   - crates/riffdb-storage-memory/**
@@ -35736,6 +35757,8 @@ work_packages:
   - ADR-0336
   - ADR-0350
   allowed_paths:
+  - work_packages.yaml
+  - release/**
   - proto/**
   - crates/riffdb-proto/**
   - crates/riffdb-storage-api/**
@@ -35743,6 +35766,9 @@ work_packages:
   - crates/riffdb-storage-memory/**
   - crates/riffdb-catalog/**
   - crates/riffdb-commit/**
+  - crates/riffdb-runtime/**
+  - crates/riffdb-invariant/**
+  - crates/riffdb-idempotency/**
   - crates/riffdb-service/**
   - crates/riffdb-api-grpc/**
   - crates/riffdb-api-mcp/**
@@ -35781,9 +35807,20 @@ work_packages:
   - ADR-0079
   - ADR-0350
   allowed_paths:
+  - work_packages.yaml
+  - release/**
+  - templates/**
+  - clients/**
   - proto/**
   - crates/riffdb-proto/**
   - crates/riffdb-operation-registry/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-auth/**
+  - crates/riffdb-policy/**
   - crates/riffdb-service/**
   - crates/riffdb-api-grpc/**
   - crates/riffdb-client-rust/**
@@ -35829,11 +35866,18 @@ work_packages:
   - ADR-0336
   - ADR-0350
   allowed_paths:
+  - work_packages.yaml
+  - templates/**
   - proto/**
   - crates/riffdb-proto/**
+  - crates/riffdb-operation-registry/**
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
   - crates/riffdb-storage-memory/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
   - crates/riffdb-server/**
   - crates/riffdb-client-rust/**
   - crates/riffdb-cli/**
@@ -35884,11 +35928,18 @@ work_packages:
   - ADR-0337
   - ADR-0350
   allowed_paths:
+  - work_packages.yaml
+  - templates/**
+  - clients/**
+  - scripts/**
   - proto/**
   - crates/riffdb-proto/**
   - crates/riffdb-operation-registry/**
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-driver-host/**
   - crates/riffdb-service/**
   - crates/riffdb-api-grpc/**
   - crates/riffdb-client-rust/**
