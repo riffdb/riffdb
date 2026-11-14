@@ -383,6 +383,9 @@ record with no front matter.
 | [0348](0348-role-scan-budget-verification-and-application-authorization-diagnostics.md) | Compile-time role scan-budget verification, primary-key set access bounds, and environment-default authorization diagnostics | Accepted | guarantee |
 | [0349](0349-deferred-pipeline-idempotency-disjointness-and-commit-check-diagnostics.md) | Deferred-pipeline idempotency disjointness, commit-check rejection classification, and CLI bootstrap/workspace ergonomics | Accepted | guarantee |
 | [0350](0350-public-boundary-guarantee-proofs-production-default-harnesses-and-cross-surface-conformance-gates.md) | Public-Boundary Guarantee Proofs Production-Default Harnesses And Cross-Surface Conformance Gates | Accepted | guarantee |
+| [0351](0351-multi-version-application-coexistence-forward-command-shims-and-rolling-client-rollouts.md) | Multi-Version Application Coexistence Forward Command Shims And Rolling Client Rollouts | Accepted | guarantee |
+| [0352](0352-resumable-online-catch-up-contract-migrations-and-zero-error-cutover-gate.md) | Resumable Online Catch-Up Contract Migrations And Zero-Error Cutover Gate | Accepted | guarantee |
+| [0353](0353-compatible-durable-format-evolution-lossless-switchover-and-rolling-binary-upgrades.md) | Compatible Durable Format Evolution Lossless Switchover And Rolling Binary Upgrades | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

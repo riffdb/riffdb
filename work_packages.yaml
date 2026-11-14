@@ -35509,3 +35509,413 @@ work_packages:
     - Added `scripts/rehearse-multi-db-candidate` (with `--self-test`) exercising one 3-database `riffdbd` (`openfga`, `better-auth`, `conformance`), one shared multi-application `riffdb-driverd`, cross-database credential/state isolation (`MDB-006`), concurrent 4-SDK + Hosted MCP traffic, fault injection, and rolling `riffdb-driverd` + `riffdbd` restarts, wired into `.github/workflows/driver-distribution.yml` and `scripts/announcement-readiness`.
     known_limitations: null
     follow_ups: []
+- id: WP-935
+  name: Catalog serving window, stable index schema bindings, optional command evolution, and lineage-aware query materialization
+  tier: guarantee
+  depends_on:
+  - WP-934
+  objective: Implement ADR-0351 Decisions 1 and 3 by introducing `CatalogServingWindowV1`
+    (`[v_floor ..= v_active]`, max 8 versions), relaxing `RDB-K110` for optional
+    command inputs and writes, replacing exact `(contract_version, bundle_hash)`
+    on `StoredIndexEntry` with `(lineage, entity_id, index_id, index_layout_epoch)`,
+    and wiring `LineageMaterializationProof` `NullFillMask` and numeric `FieldId`
+    projection into `StorageQueryExecutor` and `RedbOwnedSnapshot`.
+  requirements:
+  - EVL-007
+  - EVL-008
+  required_adrs:
+  - ADR-0351
+  - ADR-0014
+  - ADR-0016
+  - ADR-0076
+  - ADR-0168
+  - ADR-0350
+  allowed_paths:
+  - proto/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-contract-ir/**
+  - crates/riffdb-contract-compiler/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-storage-memory/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-query-ir/**
+  - crates/riffdb-query-compiler/**
+  - crates/riffdb-query-executor/**
+  - crates/riffdb-service/**
+  - crates/riffdb-testkit-server/**
+  deliverables:
+  - Add `CatalogServingWindowV1` (`[v_floor ..= v_active]`, max 8 consecutive validated bundles and pinned `QueryModule`/`ReactiveModule` artifacts) in `riffdb-catalog`
+  - Relax `RDB-K110` in `riffdb-contract-ir` so existing commands may append `optional<T>` inputs and write newly added `optional<T>` entity/event fields when ancestor callers supply implicit `Null`
+  - Clean-reset `StoredIndexEntry` schema binding to `(lineage, entity_id, index_id, index_layout_epoch)` across `riffdb-commit`, `riffdb-query-executor`, and `riffdb-storage-redb`
+  - Wire `LineageMaterializationProof` `NullFillMask` and numeric `FieldId` projection into `RowMaterializePlan` (`StorageQueryExecutor` and `RedbOwnedSnapshot`) and add `crates/riffdb-catalog/tests/serving_window_queries.rs` plus `tests/public_guarantees/` coverage
+  acceptance_commands:
+  - cargo test --locked -p riffdb-catalog --test serving_window_queries --all-features
+  - cargo test --locked -p riffdb-testkit-server --test public_guarantees --all-features
+  - ./scripts/acceptance --wp WP-935
+  exit_gate: "`serving_window_queries` and `public_guarantees` prove concurrent `v1` and `v2` covered/uncovered index scans, `NullFillMask` optional-field materialization on untouched `v1` rows, numeric `FieldId` projection across renames, and optional command input evolution without `BackendIntegrity` or `RDB-K110` failures."
+  standing_design_tests:
+    interface_safety: "Query row materialization and covered index scans never fabricate non-null defaults without a catalog-proved `LineageMaterializationProof` null-fill mask and never bypass capability field-visibility checks."
+    scale: "`CatalogServingWindowV1` caps retained active serving versions at 8 and avoids rewriting unchanged secondary indexes on compatible contract version bumps."
+  human_review_triggers:
+  - Query row materialization or covered index scanning fabricates a non-null default without a `LineageMaterializationProof` null-fill mask or skips capability field-visibility checks.
+- id: WP-936
+  name: Compiler-synthesized forward command shims across Gate A and Gate B renames and multi-version service dispatch
+  tier: guarantee
+  depends_on:
+  - WP-935
+  objective: Implement ADR-0351 Decision 2 by lowering `.riffm` Gate A deterministic
+    transforms and Gate B symbolic renames into `ForwardEntityShimV1` /
+    `ForwardCommandShimV1`, admitting `[v_floor ..= v_active]` commands, batches,
+    sagas, idempotency lookups, live queries, and reactive consumers in
+    `riffdb-service`, and adding `riffdb contract retire-before`.
+  requirements:
+  - EVL-007
+  - EVL-009
+  - MIG-015
+  required_adrs:
+  - ADR-0351
+  - ADR-0005
+  - ADR-0023
+  - ADR-0076
+  - ADR-0077
+  - ADR-0334
+  - ADR-0350
+  allowed_paths:
+  - proto/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-contract-ir/**
+  - crates/riffdb-contract-compiler/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-runtime/**
+  - crates/riffdb-invariant/**
+  - crates/riffdb-idempotency/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-storage-memory/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-operation-registry/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-server/**
+  - crates/riffdb-testkit-server/**
+  deliverables:
+  - Compile `ForwardEntityShimV1` and `ForwardCommandShimV1` from `.riffm` Gate A transforms and Gate B symbolic renames while advancing `v_floor = v_active` on destructive Gate B/C steps
+  - Admit `v_old` (`v_floor <= v_old <= v_active`) commands, batches, sagas, idempotency replays (`(lineage, stable_command_id, idempotency_key)`), live queries, and reactive consumers, validating all `v_active` invariants, relationships, unique constraints, and indexes and persisting post-images stamped with `v_active`
+  - Add operator operation and CLI command `riffdb contract retire-before <version>` plus `[breaking_client_cutover]` disclosure in `migrate plan` and `push`
+  - Add `tests/service/multi_version_coexistence.rs` exercising concurrent `Group`-durability `v1` and `v2` clients across Gate A required-field transforms, Gate B renames, destructive `v_floor` advancement, and `contract retire-before`
+  acceptance_commands:
+  - cargo test --locked -p riffdb-service --test service multi_version_coexistence --all-features
+  - ./scripts/acceptance --wp WP-936
+  exit_gate: "`multi_version_coexistence` proves `v1` and `v2` clients concurrently execute commands, batches, sagas, idempotency retries, named queries, live queries, and reactive consumers under `CoordinatorDurability::Group` across Gate A and Gate B rename evolutions while destructive Gate B/C steps and `contract retire-before` fence retired versions."
+  standing_design_tests:
+    interface_safety: "Shimmed `v_old` commands always validate every `v_active` invariant, relationship, unique constraint, and secondary index, persist `v_active` records, and never leave destructive Gate B/C predecessors open."
+    scale: "Composed `ForwardEntityShimV1` chains execute strictly row-locally inside the single declared partition route over at most 8 serving-window versions."
+  human_review_triggers:
+  - A shimmed `v_old` command commits an entity post-image without validating every `v_active` invariant, relationship, unique constraint, and secondary index or persists an entity stamped below `v_active`.
+  - A destructive Gate B or Gate C migration (`retire`, `replace`, variant-collapsing `map enum`, `rekey`, `repartition`, or `conflict` domain change) preserves `v_floor < v_active` instead of advancing `v_floor = v_active`.
+- id: WP-937
+  name: Rolling client rollouts, multi-version driverd hosting, startup readiness wait, SDK retry backoff, and Hosted MCP session continuity
+  tier: guarantee
+  depends_on:
+  - WP-936
+  objective: Implement ADR-0351 Decision 4 across `riffdb-driver-host`,
+    `riffdb-client-rust`, generated SDKs, and `riffdb-server` so `v1` and `v2`
+    application pods roll in any order without errors across generation swaps and
+    primary switchovers.
+  requirements:
+  - DRV-019
+  required_adrs:
+  - ADR-0351
+  - ADR-0106
+  - ADR-0148
+  - ADR-0310
+  - ADR-0344
+  - ADR-0350
+  allowed_paths:
+  - proto/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-driver-host/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-client-python-native/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-server/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-config/**
+  - crates/riffdb-testkit-server/**
+  deliverables:
+  - Key `DriverHost` targets by `(database, role, contract_version)` (`ApplicationLock` V9) so a shared `riffdb-driverd` hosts concurrent `v1` and `v2` application processes
+  - Add bounded `startup_contract_wait` (default `30s` with jittered backoff) when a `v2` client or `driverd` connects while the database is at `v2`'s locked ancestor `v1`, failing closed immediately on foreign lineage or non-ancestor mismatch
+  - Add bounded jittered retry backoff (`25ms..400ms`) for `StorageUnavailable` and `TransportUnavailable` on commands and queries in `riffdb-client-rust`, set generated TS/Go/Python `driverd` SDK default `maxAttempts = 3`, and rotate demoted primaries back into `standby_endpoints` circularly
+  - Preserve `HostedMcp` `Mcp-Session-Id` state across generation swaps while returning retryable HTTP `503` / JSON-RPC `StorageUnavailable` during transient cutover, verified by `scripts/driver-conformance` and `tests/public_guarantees/`
+  acceptance_commands:
+  - ./scripts/check-sdk-runtimes
+  - ./scripts/driver-conformance
+  - cargo test --locked -p riffdb-testkit-server --test public_guarantees --all-features
+  - ./scripts/acceptance --wp WP-937
+  exit_gate: "4-SDK + `driverd` + Hosted/Stdio MCP public-boundary rollout tests and `scripts/driver-conformance` pass across concurrent `v1`+`v2` `driverd` targets, app-before-migration `startup_contract_wait`, circular standby failback, and `HostedMcp` generation swaps."
+  standing_design_tests:
+    interface_safety: "`startup_contract_wait` waits only when the active database contract is a verified locked ancestor of the client's lineage and fails closed immediately on foreign lineage or incompatible bundle."
+    scale: "Startup readiness waits (`<= 30s` default) and retry backoffs (`25ms..400ms`, default 3 attempts) are strictly bounded without unbounded retry loops."
+  human_review_triggers:
+  - Startup contract readiness waiting silently binds a client to a foreign lineage or an incompatible non-ancestor contract bundle.
+- id: WP-938
+  name: Online migration MVCC snapshot, stage-local journal, schema-driven index maintenance, and incremental stage witness
+  tier: guarantee
+  depends_on:
+  - WP-936
+  objective: Implement ADR-0352 Decision 1 (`Snapshotting` and `Backfilling`) over
+    pinned MVCC `checkpoint_root` and `ReplicationSourceHoldIdV1` so migration
+    staging, batched backfill, index construction, projection rebuild, and crash
+    resumption run with 0ms live drain and zero $O(N_{\text{indexes}})$ or
+    $O(\text{DB})$ full-table scans.
+  requirements:
+  - MIG-007
+  - MIG-020
+  - MIG-021
+  required_adrs:
+  - ADR-0352
+  - ADR-0351
+  - ADR-0076
+  - ADR-0078
+  - ADR-0335
+  - ADR-0336
+  - ADR-0350
+  allowed_paths:
+  - proto/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-storage-memory/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-server/**
+  - crates/riffdb-testkit-server/**
+  deliverables:
+  - Implement online `Snapshotting` pinning `ReplicationSourceHoldIdV1` at `anchor_seq` and cloning the sibling stage `.redb` plus `pre-migration-<operation-id>` backup from an online MVCC `checkpoint_root` with bounded I/O pacing
+  - Introduce stage-local `StoredContractMigrationJournalV2` so backfill batches never consume primary `Changelog V3` transaction sequences
+  - Replace full-table `SECONDARY_INDEXES` scans in `migration_stage.rs` with schema-driven $O(\text{entity\_indexes})$ predecessor key derivation and maintain `IncrementalMigrationWitnessV1` + `locator.riffsnapshot` across batches
+  - Add `crates/riffdb-storage-redb/tests/online_migration_stage_recovery.rs` proving `SIGKILL` crash/resume across `Snapshotting`, `Backfilling`, and `Paused` while live `v1` commits proceed uninterrupted
+  acceptance_commands:
+  - cargo test --locked -p riffdb-storage-redb --test online_migration_stage_recovery --all-features
+  - ./scripts/acceptance --wp WP-938
+  exit_gate: "`online_migration_stage_recovery` proves `Snapshotting` and `Backfilling` complete and recover across `SIGKILL` restarts without draining foreground `v1` traffic, advancing primary `Changelog V3` sequences, or full-scanning `SECONDARY_INDEXES`."
+  standing_design_tests:
+    interface_safety: "Invalid source rows fail closed to `FailedClosed` without skip-row or clamping behavior and leave authoritative `v1` data untouched."
+    scale: "Backfill batches remain bounded at 256 scan rows / 64 mutations with $O(\text{entity\_indexes})$ index maintenance and incremental witness tracking."
+  human_review_triggers:
+  - Online migration staging or delta catch-up consumes primary `Changelog V3` transaction sequences before final `ContractMigrationCutover` or blocks foreground `v1` reads/writes outside `CuttingOver`.
+- id: WP-939
+  name: Changelog V3 delta catch-up applier, CutoverHoldGate, crash reconciliation, and follower parallel migration cutover
+  tier: guarantee
+  depends_on:
+  - WP-937
+  - WP-938
+  objective: Implement ADR-0352 Decision 1 (`CatchingUp` and `CuttingOver`) and
+    Decision 2 by replaying committed `Changelog V3` deltas through
+    `ValidatedMigrationPlan`, parking cutover traffic behind `CutoverHoldGate`
+    (`<500ms`, zero caller errors), and synchronizing parallel online migration
+    cutover on attached followers.
+  requirements:
+  - MIG-015
+  - MIG-022
+  - MIG-023
+  required_adrs:
+  - ADR-0352
+  - ADR-0351
+  - ADR-0076
+  - ADR-0078
+  - ADR-0178
+  - ADR-0248
+  - ADR-0335
+  - ADR-0336
+  - ADR-0350
+  allowed_paths:
+  - proto/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-storage-memory/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-server/**
+  - crates/riffdb-testkit-server/**
+  deliverables:
+  - Implement `MigrationDeltaCatchUpApplier` replaying `ChangelogFrameV3` batches `(stage_seq .. live_seq]` across Gate A/B/C entity deltas, projections, invariants, and incremental witness/locator state until `lag <= 32`, surfacing `CatchUpLagging` under non-converging saturation and aborting to `FailedClosed` on any delta violation
+  - Implement `CutoverHoldGate` (`<= 4,096` parked requests, `<= 3s` ceiling, `<500ms` target), pending-admission drain, final delta replay, `ContractMigrationCutover` administration commit, atomic generation swap, and crash reconciliation across all online phases
+  - Emit `OnlineMigrationPrepareV1`, `ContractMigrationCutoverV1`, and `OnlineMigrationAbortV1` on `Changelog V3` so attached followers stage in parallel and swap atomically at `final_seq`
+  - Add `tests/storage_recovery/online_migration_cutover_matrix.rs` exercising continuous `Group`-durability `v1` writes, `CutoverHoldGate` zero-error cutover, delta violation `FailedClosed` rollback, crash recovery, and follower synchronization
+  acceptance_commands:
+  - cargo test --locked -p riffdb-storage-redb --test storage_recovery online_migration_cutover_matrix --all-features
+  - ./scripts/acceptance --wp WP-939
+  exit_gate: "`online_migration_cutover_matrix` proves zero failed foreground requests across Gate A/B/C online catch-up and cutover under `CoordinatorDurability::Group`, clean `FailedClosed` abort on live delta constraint violations, crash safety, and synchronized follower cutover."
+  standing_design_tests:
+    interface_safety: "Any base or delta row violating a `v2` transform, unique constraint, relationship, or invariant aborts to `FailedClosed` before publication without disrupting `v1`."
+    scale: "`MigrationDeltaCatchUpApplier` processes `<= 64` commits per batch and `CutoverHoldGate` bounds parked requests at `4,096` and `3s`."
+  human_review_triggers:
+  - A base-snapshot or live-delta transform, unique, relationship, or invariant violation publishes the stage or disrupts live `v1` serving instead of aborting to `FailedClosed`.
+  - "`CutoverHoldGate` queues unbounded requests or parks callers beyond its bounded timeout ceiling without returning retryable `StorageUnavailable`."
+- id: WP-940
+  name: Online-by-default migration CLI, operator controls, unified push --migrate, and handbook documentation
+  tier: guarantee
+  depends_on:
+  - WP-939
+  objective: Implement ADR-0352 Decision 3 across the operator service, Rust SDK,
+    CLI, and public handbook so `riffdb migrate up` runs online by default with
+    live progress and pause/resume/abort controls, and `riffdb push --migrate`
+    atomically completes schema migration plus query/reactive/role deployment.
+  requirements:
+  - MIG-007
+  - MIG-024
+  required_adrs:
+  - ADR-0352
+  - ADR-0351
+  - ADR-0079
+  - ADR-0350
+  allowed_paths:
+  - proto/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-operation-registry/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-server/**
+  - crates/riffdb-diagnostics/**
+  - crates/riffdb-testkit-server/**
+  deliverables:
+  - Default `riffdb migrate up` to online mode with `--wait` live progress telemetry (`--detach` and `--offline` opt-ins) and add `riffdb migrate status | pause | resume | abort` across gRPC, Rust operator client, and CLI
+  - Unify `riffdb push --migrate` and `riffdb application deploy` so one command executes online contract migration through cutover and immediately deploys updated `QueryModule`s, `ReactiveModule`s, and role bindings
+  - Update `docs/contracts/MIGRATIONS.md` and `docs/SUMMARY.md` references for online catch-up migrations, multi-version serving windows, and unified deployment
+  - Add `crates/riffdb-cli/tests/online_migration_workflow.rs` and extend `scripts/check-handbook-recipes`
+  acceptance_commands:
+  - cargo test --locked -p riffdb-cli --test online_migration_workflow --all-features
+  - ./scripts/handbook check
+  - ./scripts/check-handbook-recipes
+  - ./scripts/acceptance --wp WP-940
+  exit_gate: "`online_migration_workflow`, `handbook check`, and `check-handbook-recipes` pass across online `migrate up`, `status | pause | resume | abort`, `--offline`, and unified `push --migrate`."
+  standing_design_tests:
+    interface_safety: "Migration observation and control remain gated by `MigrateContract` capability authority with redacted diagnostics (`MIG-006`, `MIG-018`) and zero MCP or application-SDK exposure."
+    scale: "Status polling and progress reporting return bounded fixed-size phase, batch, and lag summaries."
+  human_review_triggers:
+  - "`riffdb push --migrate` activates a migrated contract without deploying the application's updated `QueryModule`s, `ReactiveModule`s, and role bindings."
+- id: WP-941
+  name: Durable format V2 SemVer decoupling, sub-second OnlineCompatibleAdvance, and single-node online epoch upgrade
+  tier: guarantee
+  depends_on:
+  - WP-939
+  objective: Implement ADR-0353 Decisions 1 and 2 by resetting the pre-production
+    durable baseline to `StorageFormatEpoch(2)` / `FormatWriter(1)`, introducing
+    `.riffdb-format-v2` decoupled from SemVer release-pair strings, enabling `<1s`
+    in-place `OnlineCompatibleAdvance` on primaries and followers, and adding
+    `riffdb storage upgrade --online` plus `cargo riffdb upgrade`.
+  requirements:
+  - AFC-013
+  - AFC-014
+  required_adrs:
+  - ADR-0353
+  - ADR-0112
+  - ADR-0124
+  - ADR-0181
+  - ADR-0335
+  - ADR-0336
+  - ADR-0350
+  allowed_paths:
+  - proto/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-storage-memory/**
+  - crates/riffdb-server/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-config/**
+  - crates/riffdb-diagnostics/**
+  - crates/riffdb-testkit-server/**
+  - release/**
+  deliverables:
+  - Reset pre-production durable format baseline to `StorageFormatEpoch(2)` / `FormatWriter(1)` (retiring pre-release `writer 0..=4` shims) and synchronize `release/version-topology-v1.json` and compatibility fixtures
+  - Implement `.riffdb-format-v2` (`storage_epoch`, `physical_layout_version`, `min_reader_version`, `active_writer_version`) decoupled from SemVer release-pair strings and unactivated additive schemas, plus `DurableFormatAction::OnlineCompatibleAdvance` in `store_open.rs` and `store_follower.rs`
+  - Add `riffdb server upgrade-check`, `cargo riffdb upgrade`, and `riffdb storage upgrade --online --candidate-binary <path>` loopback `Changelog V3` staging for physical epoch transitions
+  - Add `crates/riffdb-cli/tests/online_format_upgrade.rs` proving `<1s` in-place `OnlineCompatibleAdvance` across simulated releases, fail-closed incompatible-reader refusal, and loopback online epoch upgrade under live load
+  acceptance_commands:
+  - cargo test --locked -p riffdb-cli --test online_format_upgrade --all-features
+  - ./scripts/check-version-topology
+  - ./scripts/check-generated
+  - ./scripts/acceptance --wp WP-941
+  exit_gate: "`online_format_upgrade`, `check-version-topology`, and `check-generated` prove compatible binary releases open primaries and followers in place in `<1s` without `2x`-disk copies, incompatible reader versions fail closed before mutation, and `storage upgrade --online` stages epoch transitions online."
+  standing_design_tests:
+    interface_safety: "Stores with mismatched `(storage_epoch, physical_layout_version)` or `min_reader_version > binary_reader_version` fail closed before modifying any target byte."
+    scale: "`OnlineCompatibleAdvance` performs $O(1)$ marker preflight plus bounded `ADR-0335` checkpoint + `locator.riffsnapshot` recovery."
+  human_review_triggers:
+  - A SemVer version bump or unactivated additive record schema forces an offline `2x`-disk `storage upgrade` instead of opening via `OnlineCompatibleAdvance`.
+  - "`OnlineCompatibleAdvance` admits a database whose `storage_epoch` or `physical_layout_version` differs or whose `min_reader_version` exceeds `binary_reader_version`."
+- id: WP-942
+  name: Mixed-version V3 replication, lossless follower switchover, Helm dynamic role persistence, and zero-downtime E2E gate
+  tier: guarantee
+  depends_on:
+  - WP-940
+  - WP-941
+  objective: Implement ADR-0353 Decisions 3 and 4 by adding mixed-version
+    `Changelog V3` negotiation, lossless `DemotePrimaryToFollower` + `riffdb
+    follower switchover` with delta re-attach, runtime replication role
+    persistence for Helm `StatefulSet` rolling upgrades, `docs/upgrade-removal.md`
+    documentation, and the end-to-end `tests/zero_downtime_evolution/` +
+    `scripts/rehearse-rolling-upgrade` gate.
+  requirements:
+  - REP-010
+  - REP-011
+  required_adrs:
+  - ADR-0353
+  - ADR-0351
+  - ADR-0352
+  - ADR-0178
+  - ADR-0310
+  - ADR-0325
+  - ADR-0326
+  - ADR-0337
+  - ADR-0350
+  allowed_paths:
+  - proto/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-operation-registry/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-config/**
+  - crates/riffdb-server/**
+  - crates/riffdb-testkit-server/**
+  - release/**
+  - governance/tiers.yaml
+  - .github/workflows/**
+  deliverables:
+  - Negotiate `effective_catalog_version = min(source, follower)` on `ReplicateChangelog` handshakes across adjacent compatible binary releases
+  - Add administrative `DemotePrimaryToFollower` and CLI `riffdb follower switchover` draining commits behind `CutoverHoldGate` to `S_handoff`, promoting the caught-up follower at `leadership_epoch + 1` with a continuous `Changelog V3` handoff anchor, and re-attaching the upgraded former primary at `S_handoff + 1` via delta catch-up without disk wipe
+  - Persist CRC32C-verified `<data_dir>/replication-role-state-v1.json`, update `release/helm/riffdb` (`[server.replication]` settings and role-safe `StatefulSet` upgrades), and rewrite `docs/upgrade-removal.md`
+  - Add `tests/zero_downtime_evolution/` and CI-wired `scripts/rehearse-rolling-upgrade` proving zero failed requests across continuous 4-SDK + Hosted MCP traffic during online Gate A/B migration, `v1`->`v2` app rollout, and 3-node HA rolling binary upgrade + switchover
+  acceptance_commands:
+  - cargo test --locked -p riffdb-testkit-server --test zero_downtime_evolution --all-features
+  - ./scripts/rehearse-rolling-upgrade --binary-dir target/debug
+  - ./scripts/check-helm-render
+  - ./scripts/check-container-startup
+  - ./scripts/handbook check
+  - ./scripts/acceptance --wp WP-942
+  - ./scripts/ci-all
+  exit_gate: "`zero_downtime_evolution`, `rehearse-rolling-upgrade`, `check-helm-render`, `handbook check`, and `ci-all` pass with zero failed client requests across online schema migration, rolling `v1`->`v2` app deployment, and 3-node HA rolling binary upgrade + lossless switchover."
+  standing_design_tests:
+    interface_safety: "`DemotePrimaryToFollower` requires administrative replication authority and drains all in-flight commits to `S_handoff`; uncoordinated crash or quorum failover continues to advance `history_incarnation` (`REP-005`)."
+    scale: "Former primaries re-attach in $O(\text{delta commits since } S_{\text{handoff}})$ without full-database disk wipe or re-bootstrap."
+  human_review_triggers:
+  - Uncoordinated primary crash or quorum failover skips `history_incarnation` advancement (`REP-005`), or `DemotePrimaryToFollower` acknowledges handoff before draining all in-flight commits to `S_handoff`.
+  - A promoted or demoted StatefulSet pod reverts its replication role from static `ConfigMap` defaults on container restart.

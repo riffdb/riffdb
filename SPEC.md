@@ -689,6 +689,36 @@ codes for an incompatible successor. These results MUST be owned by the shared
 application service and preserved across gRPC, CLI, SDK, hosted MCP, and stdio
 MCP after authorization and redaction.
 
+`EVL-007` A database catalog MUST retain a bounded consecutive active lineage
+serving window (`CatalogServingWindowV1`, `[v_floor ..= v_active]`) of at most
+`MAX_ACTIVE_SERVING_VERSIONS = 8` validated bundles together with their pinned
+`QueryModule` and `ReactiveModule` artifacts. `v_floor` MUST be preserved across
+`Compatible` and `RequiresExplicitVersion` deployments, Gate A migrations, and
+Gate B symbolic renames preserving numeric `StableIdentity`, and MUST advance to
+`v_active` on destructive Gate B/C steps (`retire`, `replace`, variant-collapsing
+`map enum`, `rekey`, `repartition`, or `conflict` domain change) or explicit
+authorized `contract retire-before`.
+
+`EVL-008` An existing command MAY append `optional<T>` input fields and populate
+newly added `optional<T>` entity or event fields while remaining compatible with
+ancestor callers in `[v_floor ..= v_active]` (`Null` bound implicitly for
+omitted ancestor inputs). Secondary and covering index entries MUST bind stable
+`(lineage, entity_id, index_id, index_layout_epoch)` rather than exact
+`(contract_version, bundle_hash)`, and query row materialization MUST apply
+catalog-proved `LineageMaterializationProof` null-fill masks and numeric
+`FieldId` projection across `[v_floor ..= v_active]`.
+
+`EVL-009` When `v_floor < v_active`, commands, batches, and sagas bound to
+`v_old` (`v_floor <= v_old < v_active`) MUST execute deterministically over
+normalized `v_old` snapshots, apply the compiler-synthesized forward row
+transform chain `v_old -> ... -> v_active` (`ForwardEntityShimV1`) before commit
+validation, enforce every `v_active` invariant, relationship, unique constraint,
+and secondary index, persist entity and index post-images stamped with
+`v_active`, key idempotency across the serving window by
+`(lineage, stable_command_id, idempotency_key)`, and project the `v_old` outcome
+via `StableIdentity`. Live queries and reactive consumers bound to any
+`module_hash` in `[v_floor ..= v_active]` MUST remain admitted.
+
 ## 4.5 Exact successor application identity
 
 `SAI-001` Local genesis compilation and parent-aware successor compilation MUST
@@ -937,10 +967,12 @@ one dedicated database/environment/lineage-scoped `MigrateContract` capability.
 Deploy, application, query, MCP, capability-administration, and backup/restore
 authority MUST NOT imply migration authority.
 
-`MIG-007` Migration MUST drain exactly one selected database while sibling
-databases continue serving. The selected database MUST admit no application,
-worker, subscription, or ordinary administration operation during the offline
-interval, and at most one migration operation may run process-wide.
+`MIG-007` Migration MUST scope exclusively to one selected database while
+sibling databases continue serving, and at most one migration operation may run
+process-wide per database. Online catch-up execution (`MIG-021` through
+`MIG-024`) MUST be the default mode; when explicit `--offline` mode is selected,
+the selected database MUST drain and admit no application, worker, subscription,
+or ordinary administration operation during the offline interval.
 
 `MIG-008` Check and apply MUST use caller-stable UUIDv7 migration operation
 identity and a canonical semantic input hash. Same ID/same input MUST recover
@@ -989,10 +1021,14 @@ in a fresh generation from immutable committed history through the frozen
 application frontier and MUST be ready in the stage before publication. A
 migration MUST NOT reinterpret or rewrite source event bytes.
 
-`MIG-015` Cutover MUST install a durable predecessor-write fence. New writes
-under a retired predecessor MUST be rejected. Terminal outcome resolution and
-historical inspection MUST remain available, while predecessor read-only plans
-may run only under an exact identity/type/meaning compatibility proof.
+`MIG-015` Cutover MUST install a durable predecessor-write fence for every
+contract version below `CatalogServingWindowV1.v_floor` (`EVL-007` through
+`EVL-009`). New writes under a retired predecessor below `v_floor` MUST be
+rejected, while predecessors in `[v_floor ..= v_active]` execute only through
+compiler-synthesized forward shims that validate and persist `v_active` records.
+Terminal outcome resolution and historical inspection MUST remain available, and
+predecessor read-only plans in `[v_floor ..= v_active]` run under catalog-proved
+lineage materialization.
 
 `MIG-016` Fresh validation failure after publication and before readiness MUST
 automatically restore and freshly validate the operation backup, advance the
@@ -1020,7 +1056,47 @@ closed rather than silently degrade to a weaker transform.
 `MIG-020` Invalid predecessor data MUST be repaired only through ordinary
 compiled, authorized, idempotent, provenance-bearing predecessor commands before
 retry. Migration MUST NOT add skip-row, generic administrative edit, cross-row
-split/merge, physical purge, online dual-write, or cross-database semantics.
+split/merge, physical purge, application-managed online dual-write, or
+cross-database semantics.
+
+`MIG-021` Default online migration MUST pin a `ReplicationSourceHoldIdV1` on
+`Changelog V3` at `anchor_seq` and clone a protected same-filesystem stage
+`.redb` from an online MVCC `checkpoint_root` (`Snapshotting`) without blocking
+live `v1` traffic, then execute bounded 256-row scan / 64-mutation backfill
+batches (`Backfilling`) recorded in stage-local `StoredContractMigrationJournalV2`
+without advancing primary `Changelog V3` sequences. Obsolete secondary index keys
+MUST be derived in `O(entity_indexes)` from the predecessor schema rather than
+full-table scanning `SECONDARY_INDEXES`, incremental structural/semantic witness
+state (`IncrementalMigrationWitnessV1`) and `locator.riffsnapshot` MUST be
+maintained across batches so cutover performs no full-database scan, and server
+restart during `Backfilling` or `Paused` MUST resume from the last committed
+stage batch while `v1` opens immediately.
+
+`MIG-022` After backfill at `anchor_seq`, `MigrationDeltaCatchUpApplier`
+(`CatchingUp`) MUST replay committed `ChangelogFrameV3` frames `(stage_seq ..
+live_seq]` in bounded `<= 64`-commit batches—preserving immutable commit, event,
+idempotency, outbox, and provenance records while transforming mutated entity
+post-images and advancing successor indexes, constraints, invariants, and
+projections—until `live_seq - stage_seq <= 32`. Any base or delta constraint or
+transform failure MUST abort cleanly to `FailedClosed`, releasing the V3 hold
+and removing the stage with zero disruption to live `v1`. Final `CuttingOver`
+MUST park incoming requests behind a bounded `CutoverHoldGate` (`<= 4,096`
+waiters, `<= 3s` ceiling before retryable `StorageUnavailable`), drain in-flight
+`v1` commits, apply the final `<= 32` delta frames, record one
+`ContractMigrationCutover` administration entry, atomically swap the generation,
+and release parked requests into `v2`.
+
+`MIG-023` Primary `Changelog V3` MUST emit `OnlineMigrationPrepareV1` (binding
+`MigrationBundleV1` and `anchor_seq`), `ContractMigrationCutoverV1` (at
+`final_seq`), and `OnlineMigrationAbortV1` so attached followers stage the
+deterministic migration in parallel and cut over atomically at `final_seq`
+without manual follower rebuilds.
+
+`MIG-024` The CLI and operator service MUST default `migrate up` to online mode
+with live progress observation, provide `migrate status | pause | resume | abort`
+and explicit `--offline`, and unify `push --migrate` and `application deploy` so
+one invocation completes online contract cutover and deploys updated
+`QueryModule`s, `ReactiveModule`s, and role bindings.
 
 ## 4.9 Reactive applications and event-based queries
 
@@ -1256,6 +1332,20 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   profiles, and MUST be published as release evidence bound to exact source,
   lock, and binary identity before the single-node availability limitation is
   retired.
+- `REP-010`: Mixed-version `Changelog V3` replication handshakes across adjacent
+  compatible binary releases MUST negotiate `effective_catalog_version =
+  min(source, follower)` and bound emitted changelog record encodings to the
+  minimum registered cluster version until all voters and followers upgrade.
+- `REP-011`: Planned cluster switchover (`DemotePrimaryToFollower` and `follower
+  switchover`) MUST drain in-flight primary commits behind `CutoverHoldGate` to
+  `S_handoff`, transition the former primary cleanly to
+  `DemotedStandby(S_handoff)` without irreversible `PrimaryFenced` bricking,
+  promote the caught-up target follower at `leadership_epoch + 1` with a
+  continuous `Changelog V3` handoff anchor at `S_handoff` so the upgraded former
+  primary delta-attaches at `S_handoff + 1` without disk wipe or cursor
+  invalidation (while uncoordinated crash or quorum failover under `REP-005`
+  continues to advance `history_incarnation`), and persist runtime replication
+  role state in `<data_dir>/replication-role-state-v1.json` across restarts.
 
 ### Follower columnar views (ADR-0178 amendment accepted 2026-09-15)
 
@@ -9072,6 +9162,16 @@ expressiveness shape. Classification does not substitute for execution.
   raw head or caller-selected wait; older peers fail through capability/version
   guidance rather than target-language caching, connection-order inference,
   transport-local waiting, retry of stale success, or silent downgrade.
+- `DRV-019`: `DriverHost` MUST key hosted application targets by
+  `(database, role, contract_version)` so concurrent ancestor and successor
+  processes share one host; clients and `driverd` starting against an active
+  locked ancestor MUST support a bounded `startup_contract_wait` window (failing
+  closed immediately on foreign lineage or non-ancestor mismatch); Rust, Go,
+  TypeScript, and Python clients MUST apply bounded jittered retry backoff on
+  `StorageUnavailable` and `TransportUnavailable` (with `driverd` SDK default
+  `maxAttempts = 3`) and circular standby endpoint rotation; and `HostedMcp`
+  MUST preserve `Mcp-Session-Id` sessions across generation swaps while
+  returning retryable `StorageUnavailable` (`503`) during transient cutover.
 
 ### 24.5.3 Compiler-bounded collection mutations
 
@@ -10255,6 +10355,21 @@ behavior:
 - `AFC-012`: No public application, operator, migration, restore, or startup
   path may reinterpret unsupported durable bytes, silently discard data, or
   claim compatibility from a best-effort decode.
+- `AFC-013`: `.riffdb-format-v2` on clean baseline `StorageFormatEpoch(2)` /
+  `FormatWriter(1)` MUST record `(storage_epoch, physical_layout_version,
+  min_reader_version, active_writer_version)` decoupled from SemVer release-pair
+  strings and unactivated additive record schemas. Primaries and attached
+  followers MUST open any store with matching `(storage_epoch,
+  physical_layout_version)` and `min_reader_version <= binary_reader_version`
+  in place via `DurableFormatAction::OnlineCompatibleAdvance` without offline
+  backup or `2x`-disk copy, failing closed before mutation whenever epoch,
+  layout, or `min_reader_version` is incompatible.
+- `AFC-014`: Single-node physical epoch transitions (`storage upgrade --online`)
+  MUST stage a sibling successor store online by streaming logical `Changelog V3`
+  bootstrap and delta catch-up from the live predecessor process into a loopback
+  candidate follower before sub-second handoff, and `server upgrade-check` /
+  `cargo riffdb upgrade` MUST automate candidate preflight, compatible restart
+  or online epoch staging, and post-start authenticated health verification.
 
 ### 24.5.9 Snapshot-consistent symbolic export
 
@@ -10852,7 +10967,7 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `PYD-*` | Python generated application driver, packaging, and language parity |
 | `HBK-*` | Public handbook, generated references, publication, and documentation maintenance |
 | `OWN-*` | Repository ownership, open-source notices, and release attribution |
-| `MIG-*` | Deterministic offline contract-data migration, cutover, recovery, and administration |
+| `MIG-*` | Deterministic online and offline contract-data migration, cutover, recovery, and administration |
 | `EVT-*` | Partitioned typed domain-event catalog, routing, replay, and presentation |
 | `CON-*` | Durable bounded event-consumer delivery and recovery |
 | `LIVE-*` | Race-free live named RiffQL snapshots, updates, and resumption |
