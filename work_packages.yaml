@@ -35617,6 +35617,7 @@ work_packages:
   - crates/riffdb-idempotency/**
   - crates/riffdb-auth/**
   - crates/riffdb-policy/**
+  - crates/riffdb-query-compiler/**
   - crates/riffdb-query-module/**
   - crates/riffdb-application/**
   - crates/riffdb-commit/**
@@ -35641,7 +35642,7 @@ work_packages:
   - Add operator operation and CLI command `riffdb contract retire-before <version>` plus `[breaking_client_cutover]` disclosure in `migrate plan` and `push`
   - Add `tests/service/multi_version_coexistence.rs` exercising concurrent `Group`-durability `v1` and `v2` clients across Gate A required-field transforms, Gate B renames, destructive `v_floor` advancement, and `contract retire-before`
   acceptance_commands:
-  - cargo test --locked -p riffdb-service --test service multi_version_coexistence --all-features
+  - cargo test --locked -p riffdb-testkit-server --test multi_version_coexistence --all-features
   - ./scripts/acceptance --wp WP-936
   exit_gate: "`multi_version_coexistence` proves `v1` and `v2` clients concurrently execute commands, batches, sagas, idempotency retries, named queries, live queries, and reactive consumers under `CoordinatorDurability::Group` across Gate A and Gate B rename evolutions while destructive Gate B/C steps and `contract retire-before` fence retired versions."
   standing_design_tests:
