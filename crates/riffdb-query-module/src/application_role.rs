@@ -440,21 +440,111 @@ pub enum ApplicationRoleErrorKind {
     RequirementLimit,
 }
 
-/// Bounded redaction-safe role compilation error.
+/// Dimension of an application role's query budget exceeded by a named query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoleQueryBudgetDimension {
+    /// Per-step row or scan ceiling (`65,535` rows).
+    PerStepScanRows,
+    /// Number of access steps in one query (`64` steps).
+    AccessSteps,
+    /// Whole-query aggregate index-scan rows.
+    ScannedIndexRows,
+    /// Whole-query point-read budget.
+    PointReads,
+    /// Whole-query dependent-key budget.
+    DependentKeys,
+    /// Whole-query intermediate-row budget.
+    IntermediateRows,
+    /// Whole-query projected-value budget.
+    ProjectedValues,
+    /// Whole-query result-byte ceiling.
+    ResultBytes,
+}
+
+impl RoleQueryBudgetDimension {
+    /// Human-readable description of the exceeded dimension.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerStepScanRows => "per-step row bound",
+            Self::AccessSteps => "access steps",
+            Self::ScannedIndexRows => "aggregate index-scan rows",
+            Self::PointReads => "point reads",
+            Self::DependentKeys => "dependent keys",
+            Self::IntermediateRows => "intermediate rows",
+            Self::ProjectedValues => "projected values",
+            Self::ResultBytes => "result bytes",
+        }
+    }
+}
+
+/// Exact query and budget dimension that caused role compilation to fail.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleQueryBudgetExceeded {
+    query: String,
+    dimension: RoleQueryBudgetDimension,
+    actual: u64,
+    limit: u64,
+}
+
+impl RoleQueryBudgetExceeded {
+    /// Exact offending named query.
+    #[must_use]
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Exceeded budget dimension.
+    #[must_use]
+    pub const fn dimension(&self) -> RoleQueryBudgetDimension {
+        self.dimension
+    }
+
+    /// Actual cost or row bound required by the query.
+    #[must_use]
+    pub const fn actual(&self) -> u64 {
+        self.actual
+    }
+
+    /// Applicable role limit for that dimension.
+    #[must_use]
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+}
+
+/// Bounded redaction-safe role compilation error.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplicationRoleError {
     kind: ApplicationRoleErrorKind,
+    query_budget: Option<RoleQueryBudgetExceeded>,
 }
 
 impl ApplicationRoleError {
     const fn new(kind: ApplicationRoleErrorKind) -> Self {
-        Self { kind }
+        Self {
+            kind,
+            query_budget: None,
+        }
+    }
+
+    fn from_query_budget(budget: RoleQueryBudgetExceeded) -> Self {
+        Self {
+            kind: ApplicationRoleErrorKind::RequirementLimit,
+            query_budget: Some(budget),
+        }
     }
 
     /// Stable failure kind.
     #[must_use]
-    pub const fn kind(self) -> ApplicationRoleErrorKind {
+    pub const fn kind(&self) -> ApplicationRoleErrorKind {
         self.kind
+    }
+
+    /// Exact query budget failure when `kind` is `RequirementLimit` for a named query.
+    #[must_use]
+    pub const fn query_budget_exceeded(&self) -> Option<&RoleQueryBudgetExceeded> {
+        self.query_budget.as_ref()
     }
 }
 
@@ -1008,10 +1098,11 @@ fn compile_application_role_inner(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| ApplicationRoleError::new(ApplicationRoleErrorKind::RequirementLimit))?;
-    let maximum_rows = u16::try_from(maximum_rows)
+    let clamped_maximum_rows =
+        maximum_rows.clamp(1, riffdb_types::MAX_APPLICATION_QUERY_SCANNED_ROWS);
+    let maximum_rows = u16::try_from(clamped_maximum_rows)
         .ok()
         .and_then(NonZeroU16::new)
-        .filter(|value| u64::from(value.get()) <= riffdb_types::MAX_APPLICATION_QUERY_SCANNED_ROWS)
         .ok_or_else(|| ApplicationRoleError::new(ApplicationRoleErrorKind::RequirementLimit))?;
     let base_grant = CapabilityGrantV1::new(
         tenant_scope.clone(),
@@ -1149,22 +1240,14 @@ fn minimum_scan_budget_for_candidate_program(
 }
 
 fn minimum_scan_budget_for_partition_set_plan(plan: &crate::CompiledNamedQueryPlan) -> Option<u64> {
-    let program_has_partition_set_step = |program: &riffdb_query_ir::QueryAccessProgramV1| {
-        program.partition_route().is_finite_set()
-            || program.steps().iter().any(|step| {
-                matches!(
-                    step.access(),
-                    riffdb_query_ir::QueryAccessKind::PartitionSetIndex { .. }
-                )
-            })
-    };
     match plan {
-        crate::CompiledNamedQueryPlan::V1(program) => program_has_partition_set_step(program)
+        crate::CompiledNamedQueryPlan::V1(program) => program
+            .has_partition_set_access()
             .then(|| minimum_scan_budget_for_partition_set_program(program)),
         crate::CompiledNamedQueryPlan::OperationalV1(family) => family
             .members()
             .iter()
-            .any(|member| program_has_partition_set_step(member.program()))
+            .any(|member| member.program().has_partition_set_access())
             .then(|| {
                 family
                     .members()
@@ -1176,7 +1259,7 @@ fn minimum_scan_budget_for_partition_set_plan(plan: &crate::CompiledNamedQueryPl
         crate::CompiledNamedQueryPlan::OrderFamilyV1(family) => family
             .members()
             .iter()
-            .any(|member| program_has_partition_set_step(member.program()))
+            .any(|member| member.program().has_partition_set_access())
             .then(|| {
                 family
                     .members()
@@ -1260,6 +1343,7 @@ fn verify_synthesized_role_grant(
         match plan {
             crate::CompiledNamedQueryPlan::V1(program) => {
                 verify_program_against_grant(
+                    query_name,
                     contract,
                     program,
                     plan.authorization_cost(),
@@ -1271,6 +1355,7 @@ fn verify_synthesized_role_grant(
             crate::CompiledNamedQueryPlan::OperationalV1(family) => {
                 for member in family.members() {
                     verify_program_against_grant(
+                        query_name,
                         contract,
                         member.program(),
                         member.program().cost(),
@@ -1283,6 +1368,7 @@ fn verify_synthesized_role_grant(
             crate::CompiledNamedQueryPlan::OrderFamilyV1(family) => {
                 for member in family.members() {
                     verify_program_against_grant(
+                        query_name,
                         contract,
                         member.program(),
                         member.program().cost(),
@@ -1297,6 +1383,7 @@ fn verify_synthesized_role_grant(
             | crate::CompiledNamedQueryPlan::NullableExactPredicateV1(_)
             | crate::CompiledNamedQueryPlan::TokenizedTextV1(_) => {
                 verify_program_against_grant(
+                    query_name,
                     contract,
                     plan.representative_program(),
                     plan.authorization_cost(),
@@ -1311,6 +1398,7 @@ fn verify_synthesized_role_grant(
 }
 
 fn verify_program_against_grant(
+    query_name: &str,
     contract: &ContractBundle,
     program: &riffdb_query_ir::QueryAccessProgramV1,
     cost: riffdb_types::QueryCostVectorV1,
@@ -1318,17 +1406,16 @@ fn verify_program_against_grant(
     rows: u64,
     grant: &CapabilityGrantV1,
 ) -> Result<(), ApplicationRoleError> {
-    let has_partition_set = program.partition_route().is_finite_set();
+    let has_partition_set = program.has_partition_set_access();
     let has_candidates = !program.surface().candidates().is_empty();
-    let max_partitions = match program.partition_route() {
-        riffdb_query_ir::QueryPartitionRouteV1::Exact { .. } => 1_u64,
-        riffdb_query_ir::QueryPartitionRouteV1::FiniteSet { maximum, .. } => u64::from(*maximum),
-    };
-    let partition_factor = if has_partition_set {
-        max_partitions.max(1)
-    } else {
-        1
-    };
+    let max_partitions = program
+        .steps()
+        .iter()
+        .map(|step| u64::from(program.step_maximum_partitions(step)))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let partition_factor = if has_partition_set { max_partitions } else { 1 };
     let row_work = rows
         .saturating_mul(riffdb_types::MAX_APPLICATION_QUERY_STEPS)
         .saturating_mul(partition_factor);
@@ -1348,8 +1435,13 @@ fn verify_program_against_grant(
             }
         };
         if step_max_rows > rows {
-            return Err(ApplicationRoleError::new(
-                ApplicationRoleErrorKind::RequirementLimit,
+            return Err(ApplicationRoleError::from_query_budget(
+                RoleQueryBudgetExceeded {
+                    query: query_name.to_owned(),
+                    dimension: RoleQueryBudgetDimension::PerStepScanRows,
+                    actual: step_max_rows,
+                    limit: rows,
+                },
             ));
         }
         let uses_index = if program.projected_table_source().is_some() {
@@ -1365,8 +1457,9 @@ fn verify_program_against_grant(
         };
         if uses_index {
             if has_partition_set {
-                scanned_index_rows =
-                    scanned_index_rows.saturating_add(step_max_rows.saturating_mul(max_partitions));
+                let step_partitions = u64::from(program.step_maximum_partitions(step)).max(1);
+                scanned_index_rows = scanned_index_rows
+                    .saturating_add(step_max_rows.saturating_mul(step_partitions));
             } else if has_candidates {
                 scanned_index_rows = scanned_index_rows.saturating_add(step_max_rows);
             }
@@ -1388,8 +1481,56 @@ fn verify_program_against_grant(
     )
     .ok_or_else(|| ApplicationRoleError::new(ApplicationRoleErrorKind::RequirementLimit))?;
     if !budget.covers(cost) {
-        return Err(ApplicationRoleError::new(
-            ApplicationRoleErrorKind::RequirementLimit,
+        let (dimension, actual, limit) = if cost.access_steps() > budget.access_steps() {
+            (
+                RoleQueryBudgetDimension::AccessSteps,
+                cost.access_steps(),
+                budget.access_steps(),
+            )
+        } else if cost.scanned_index_rows() > budget.scanned_index_rows() {
+            (
+                RoleQueryBudgetDimension::ScannedIndexRows,
+                cost.scanned_index_rows(),
+                budget.scanned_index_rows(),
+            )
+        } else if cost.point_reads() > budget.point_reads() {
+            (
+                RoleQueryBudgetDimension::PointReads,
+                cost.point_reads(),
+                budget.point_reads(),
+            )
+        } else if cost.dependent_keys() > budget.dependent_keys() {
+            (
+                RoleQueryBudgetDimension::DependentKeys,
+                cost.dependent_keys(),
+                budget.dependent_keys(),
+            )
+        } else if cost.intermediate_rows() > budget.intermediate_rows() {
+            (
+                RoleQueryBudgetDimension::IntermediateRows,
+                cost.intermediate_rows(),
+                budget.intermediate_rows(),
+            )
+        } else if cost.projected_values() > budget.projected_values() {
+            (
+                RoleQueryBudgetDimension::ProjectedValues,
+                cost.projected_values(),
+                budget.projected_values(),
+            )
+        } else {
+            (
+                RoleQueryBudgetDimension::ResultBytes,
+                cost.encoded_result_bytes(),
+                budget.encoded_result_bytes(),
+            )
+        };
+        return Err(ApplicationRoleError::from_query_budget(
+            RoleQueryBudgetExceeded {
+                query: query_name.to_owned(),
+                dimension,
+                actual,
+                limit,
+            },
         ));
     }
     let _ = contract;

@@ -21,7 +21,9 @@ lalrpop_util::lalrpop_mod!(
 );
 
 pub use ast::ContractDocument;
-pub use diagnostic::{SyntaxDiagnostic, SyntaxDiagnosticCode, SyntaxDiagnostics};
+pub use diagnostic::{
+    SyntaxConstructHint, SyntaxDiagnostic, SyntaxDiagnosticCode, SyntaxDiagnostics,
+};
 pub use migration::{
     Migration, MigrationAcknowledgement, MigrationAcknowledgementKind, MigrationDeclaration,
     MigrationDocument, MigrationEnumMap, MigrationEnumMapping, MigrationIdentityKind,

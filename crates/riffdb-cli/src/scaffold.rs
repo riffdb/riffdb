@@ -2287,23 +2287,7 @@ fn compile_symbolic_application_source_mode(
         } else {
             compile_application_role(&exact, role.name(), tenant, &contract, &modules)
         };
-        compiled_role.map_err(|error| {
-            let over_budget_query = (error.kind()
-                == riffdb_query_module::ApplicationRoleErrorKind::RequirementLimit)
-                .then(|| {
-                    role.queries().iter().find_map(|query_name| {
-                        modules
-                            .iter()
-                            .find_map(|module| module.query(query_name))
-                            .filter(|query| {
-                                query.plan().authorization_cost().scanned_index_rows() > 500
-                            })
-                            .map(|query| query.name())
-                    })
-                })
-                .flatten();
-            role_diagnostic(source_path, role.name(), over_budget_query, error.kind())
-        })?;
+        compiled_role.map_err(|error| role_diagnostic(source_path, role.name(), &error))?;
     }
     let [module] = modules.as_slice() else {
         return Err(ScaffoldError::Manifest);
@@ -2789,13 +2773,14 @@ fn python_generation_diagnostic(
 fn role_diagnostic(
     path: &Path,
     role: &str,
-    query: Option<&str>,
-    kind: riffdb_query_module::ApplicationRoleErrorKind,
+    error: &riffdb_query_module::ApplicationRoleError,
 ) -> ScaffoldError {
     diagnostic_path(path)
-        .and_then(|path| match query {
-            Some(query) => AuthoringDiagnostics::role_query_scan_budget(path, role, query).ok(),
-            None => AuthoringDiagnostics::from_role(path, kind, Some(role)).ok(),
+        .and_then(|path| match error.query_budget_exceeded() {
+            Some(exceeded) => {
+                AuthoringDiagnostics::role_query_budget_exceeded(path, role, exceeded).ok()
+            }
+            None => AuthoringDiagnostics::from_role(path, error.kind(), Some(role)).ok(),
         })
         .map_or(ScaffoldError::CompileRole, ScaffoldError::Authoring)
 }

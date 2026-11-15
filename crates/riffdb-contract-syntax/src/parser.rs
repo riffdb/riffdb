@@ -3,7 +3,9 @@
 use lalrpop_util::ParseError;
 
 use crate::ast::*;
-use crate::diagnostic::{SyntaxDiagnostic, SyntaxDiagnosticCode, SyntaxDiagnostics};
+use crate::diagnostic::{
+    SyntaxConstructHint, SyntaxDiagnostic, SyntaxDiagnosticCode, SyntaxDiagnostics,
+};
 use crate::grammar;
 use crate::lexer::{SpannedToken, Token, lex};
 use crate::limits::{
@@ -21,7 +23,7 @@ pub(crate) type GrammarError = ParseError<usize, Token, SyntaxDiagnostic>;
 pub fn parse_contract(source: &str) -> Result<ContractDocument, SyntaxDiagnostics> {
     let tokens = lex(source)?;
     validate_collection_bounds(&tokens).map_err(SyntaxDiagnostics::single)?;
-    let input = tokens.into_iter().map(|token| {
+    let input = tokens.iter().cloned().map(|token| {
         Ok((
             token.span.start() as usize,
             token.value,
@@ -31,7 +33,9 @@ pub fn parse_contract(source: &str) -> Result<ContractDocument, SyntaxDiagnostic
 
     let document = grammar::ContractDocumentParser::new()
         .parse(input)
-        .map_err(|error| SyntaxDiagnostics::single(map_parse_error(error, source.len())))?;
+        .map_err(|error| {
+            SyntaxDiagnostics::single(map_parse_error(error, &tokens, source.len()))
+        })?;
     validate_document(&document).map_err(SyntaxDiagnostics::single)?;
     Ok(document)
 }
@@ -931,7 +935,11 @@ fn bounded_row_policy_expression(
     })
 }
 
-fn map_parse_error(error: GrammarError, source_end: usize) -> SyntaxDiagnostic {
+fn map_parse_error(
+    error: GrammarError,
+    tokens: &[SpannedToken],
+    source_end: usize,
+) -> SyntaxDiagnostic {
     match error {
         ParseError::InvalidToken { location } => {
             SyntaxDiagnostic::new(SyntaxDiagnosticCode::InvalidToken, span(location, location))
@@ -947,18 +955,312 @@ fn map_parse_error(error: GrammarError, source_end: usize) -> SyntaxDiagnostic {
         ParseError::UnrecognizedToken {
             token: (start, token, end),
             expected,
-        } => diagnostic_with_expected(
-            SyntaxDiagnosticCode::UnexpectedToken,
-            span(start, end),
-            expected,
-        )
-        .with_found(token.diagnostic_category()),
+        } => {
+            let mut diagnostic = diagnostic_with_expected(
+                SyntaxDiagnosticCode::UnexpectedToken,
+                span(start, end),
+                expected,
+            )
+            .with_found(token.diagnostic_category());
+            if matches!(token, Token::LeftParen)
+                && let Some((call_span, hint)) = detect_invariant_function_call(tokens, start, end)
+            {
+                diagnostic = diagnostic.with_construct_hint(call_span, hint);
+            }
+            diagnostic
+        }
         ParseError::ExtraToken {
             token: (start, token, end),
         } => SyntaxDiagnostic::new(SyntaxDiagnosticCode::UnexpectedToken, span(start, end))
             .with_found(token.diagnostic_category()),
         ParseError::User { error } => error,
     }
+}
+
+fn detect_invariant_function_call(
+    tokens: &[SpannedToken],
+    paren_start: usize,
+    paren_end: usize,
+) -> Option<(Span, SyntaxConstructHint)> {
+    let target_span = span(paren_start, paren_end);
+    let paren_idx = tokens
+        .iter()
+        .position(|token| token.span == target_span && matches!(token.value, Token::LeftParen))?;
+    if paren_idx == 0 {
+        return None;
+    }
+    let callee_idx = paren_idx - 1;
+    let callee_name = token_identifier_name(&tokens[callee_idx].value)?;
+    let callee_span = tokens[callee_idx].span;
+
+    let mut brace_depth = 0_usize;
+    let mut pending_entity = false;
+    let mut entity_body_start: Option<usize> = None;
+    let mut in_invariant = false;
+    for (idx, token) in tokens[..paren_idx].iter().enumerate() {
+        if brace_depth == 1 {
+            if matches!(token.value, Token::Entity) {
+                pending_entity = true;
+            } else if DeclarationKind::from_token(&token.value).is_some() {
+                pending_entity = false;
+            }
+        } else if brace_depth == 2 {
+            match token.value {
+                Token::Invariant => in_invariant = true,
+                Token::Key
+                | Token::Field
+                | Token::Index
+                | Token::Unique
+                | Token::Reference
+                | Token::VectorField
+                | Token::TextIndex
+                | Token::LongPattern
+                | Token::DeletePolicy
+                | Token::Root
+                | Token::Child
+                | Token::PartitionBy
+                | Token::ConflictKey => in_invariant = false,
+                _ => {}
+            }
+        }
+        match token.value {
+            Token::LeftBrace => {
+                brace_depth = brace_depth.saturating_add(1);
+                if brace_depth == 2 && pending_entity {
+                    entity_body_start = Some(idx + 1);
+                    pending_entity = false;
+                }
+            }
+            Token::RightBrace => {
+                if brace_depth == 2 {
+                    entity_body_start = None;
+                    in_invariant = false;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    if !in_invariant {
+        return None;
+    }
+
+    let mut paren_depth = 0_usize;
+    let mut close_paren_idx = None;
+    for (idx, token) in tokens.iter().enumerate().skip(paren_idx) {
+        match token.value {
+            Token::LeftParen => paren_depth = paren_depth.saturating_add(1),
+            Token::RightParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if paren_depth == 0 {
+                    close_paren_idx = Some(idx);
+                    break;
+                }
+            }
+            Token::LeftBrace | Token::RightBrace if paren_depth == 1 => break,
+            _ => {}
+        }
+    }
+    let call_span = match close_paren_idx {
+        Some(close_idx) => callee_span.cover(tokens[close_idx].span),
+        None => callee_span.cover(target_span),
+    };
+
+    if callee_name != "length" {
+        return Some((call_span, SyntaxConstructHint::InvariantFunctionCall));
+    }
+
+    let Some(close_idx) = close_paren_idx else {
+        return Some((call_span, SyntaxConstructHint::InvariantLengthCall));
+    };
+    if close_idx != paren_idx + 2 {
+        return Some((call_span, SyntaxConstructHint::InvariantLengthCall));
+    }
+    let Some(arg_name) = token_identifier_name(&tokens[paren_idx + 1].value) else {
+        return Some((call_span, SyntaxConstructHint::InvariantLengthCall));
+    };
+    let is_declared_string_field = entity_body_start
+        .is_some_and(|start_idx| entity_declares_string_field(tokens, start_idx, arg_name));
+    if !is_declared_string_field {
+        return Some((call_span, SyntaxConstructHint::InvariantLengthCall));
+    }
+
+    if is_non_empty_length_comparison(tokens, callee_idx, close_idx) {
+        return Some((
+            call_span,
+            SyntaxConstructHint::InvariantStringLengthNonEmpty {
+                field: arg_name.to_owned(),
+            },
+        ));
+    }
+    if is_empty_length_comparison(tokens, callee_idx, close_idx) {
+        return Some((
+            call_span,
+            SyntaxConstructHint::InvariantStringLengthEmpty {
+                field: arg_name.to_owned(),
+            },
+        ));
+    }
+
+    Some((call_span, SyntaxConstructHint::InvariantLengthCall))
+}
+
+fn token_identifier_name(token: &Token) -> Option<&str> {
+    match token {
+        Token::Identifier(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn entity_declares_string_field(
+    tokens: &[SpannedToken],
+    entity_body_start: usize,
+    field_name: &str,
+) -> bool {
+    let mut brace_depth = 2_usize;
+    let mut idx = entity_body_start;
+    while idx < tokens.len() {
+        match &tokens[idx].value {
+            Token::LeftBrace => brace_depth = brace_depth.saturating_add(1),
+            Token::RightBrace => {
+                if brace_depth == 2 {
+                    break;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            Token::Field if brace_depth == 2 => {
+                if let Some(name) = tokens
+                    .get(idx + 1)
+                    .and_then(|t| token_identifier_name(&t.value))
+                    && name == field_name
+                    && matches!(tokens.get(idx + 2).map(|t| &t.value), Some(Token::Colon))
+                    && matches!(tokens.get(idx + 3).map(|t| &t.value), Some(Token::String))
+                {
+                    return true;
+                }
+            }
+            Token::Key if brace_depth == 2 => {
+                if matches!(
+                    tokens.get(idx + 1).map(|t| &t.value),
+                    Some(Token::LeftParen)
+                ) {
+                    let mut key_idx = idx + 2;
+                    while key_idx < tokens.len()
+                        && !matches!(tokens[key_idx].value, Token::RightParen | Token::RightBrace)
+                    {
+                        if let Some(name) = token_identifier_name(&tokens[key_idx].value)
+                            && name == field_name
+                            && matches!(
+                                tokens.get(key_idx + 1).map(|t| &t.value),
+                                Some(Token::Colon)
+                            )
+                            && matches!(
+                                tokens.get(key_idx + 2).map(|t| &t.value),
+                                Some(Token::String)
+                            )
+                        {
+                            return true;
+                        }
+                        key_idx += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn is_non_empty_length_comparison(
+    tokens: &[SpannedToken],
+    callee_idx: usize,
+    close_idx: usize,
+) -> bool {
+    let after1 = tokens.get(close_idx + 1).map(|t| &t.value);
+    let after2 = tokens.get(close_idx + 2).map(|t| &t.value);
+    if matches!(
+        (after1, after2),
+        (Some(Token::Greater | Token::BangEqual), Some(Token::UIntLiteral(n))) if n == "0"
+    ) || matches!(
+        (after1, after2),
+        (Some(Token::GreaterEqual), Some(Token::UIntLiteral(n))) if n == "1"
+    ) {
+        return true;
+    }
+    if callee_idx >= 2 {
+        let before2 = &tokens[callee_idx - 2].value;
+        let before1 = &tokens[callee_idx - 1].value;
+        if (matches!(
+            (before2, before1),
+            (Token::UIntLiteral(n), Token::Less | Token::BangEqual) if n == "0"
+        ) || matches!(
+            (before2, before1),
+            (Token::UIntLiteral(n), Token::LessEqual) if n == "1"
+        )) && !after1.is_some_and(is_comparison_or_arithmetic_operator)
+        {
+            return true;
+        }
+    }
+    let before1 = callee_idx
+        .checked_sub(1)
+        .and_then(|idx| tokens.get(idx))
+        .map(|t| &t.value);
+    matches!(
+        before1,
+        Some(Token::Colon | Token::AndAnd | Token::OrOr | Token::LeftParen)
+    ) && !after1.is_some_and(is_comparison_or_arithmetic_operator)
+}
+
+fn is_empty_length_comparison(
+    tokens: &[SpannedToken],
+    callee_idx: usize,
+    close_idx: usize,
+) -> bool {
+    let after1 = tokens.get(close_idx + 1).map(|t| &t.value);
+    let after2 = tokens.get(close_idx + 2).map(|t| &t.value);
+    if matches!(
+        (after1, after2),
+        (Some(Token::EqualEqual | Token::LessEqual), Some(Token::UIntLiteral(n))) if n == "0"
+    ) || matches!(
+        (after1, after2),
+        (Some(Token::Less), Some(Token::UIntLiteral(n))) if n == "1"
+    ) {
+        return true;
+    }
+    if callee_idx >= 2 {
+        let before2 = &tokens[callee_idx - 2].value;
+        let before1 = &tokens[callee_idx - 1].value;
+        if matches!(
+            (before2, before1),
+            (Token::UIntLiteral(n), Token::EqualEqual | Token::GreaterEqual) if n == "0"
+        ) && !after1.is_some_and(is_comparison_or_arithmetic_operator)
+        {
+            return true;
+        }
+    }
+    let before1 = callee_idx
+        .checked_sub(1)
+        .and_then(|idx| tokens.get(idx))
+        .map(|t| &t.value);
+    matches!(before1, Some(Token::Bang))
+        && !after1.is_some_and(is_comparison_or_arithmetic_operator)
+}
+
+const fn is_comparison_or_arithmetic_operator(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::EqualEqual
+            | Token::BangEqual
+            | Token::Less
+            | Token::LessEqual
+            | Token::Greater
+            | Token::GreaterEqual
+            | Token::Plus
+            | Token::Minus
+            | Token::Star
+            | Token::Slash
+    )
 }
 
 #[derive(Clone, Copy)]

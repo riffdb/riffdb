@@ -29,10 +29,25 @@ impl RedbMaintenanceStorage {
         database_file: impl AsRef<Path>,
         backup_root: impl AsRef<Path>,
     ) -> Result<Self, StorageError> {
-        let storage = Self::acquire_owner(database_file.as_ref(), backup_root.as_ref(), None)?;
-        let (_, temporaries) = storage.read_promotion_inventory()?;
-        storage.remove_unpublished_promotion_temps(&temporaries)?;
+        let storage = Self::acquire_for_startup_recovery(database_file, backup_root)?;
+        storage.reconcile_promotion_temporaries_for_startup()?;
         Ok(storage)
+    }
+
+    /// Acquires exclusive directory custody for startup before inspecting durable receipts.
+    #[doc(hidden)]
+    pub fn acquire_for_startup_recovery(
+        database_file: impl AsRef<Path>,
+        backup_root: impl AsRef<Path>,
+    ) -> Result<Self, StorageError> {
+        Self::acquire_owner(database_file.as_ref(), backup_root.as_ref(), None)
+    }
+
+    /// Reconciles unpublished promotion receipt temporaries after directory custody is established.
+    #[doc(hidden)]
+    pub fn reconcile_promotion_temporaries_for_startup(&self) -> Result<(), StorageError> {
+        let (_, temporaries) = self.read_promotion_inventory()?;
+        self.remove_unpublished_promotion_temps(&temporaries)
     }
 
     /// Complete canonical published attempt inventory. No decoded phase proves

@@ -40,11 +40,21 @@ pub(super) fn prepare_role(
     inputs: StartupValidationInputs,
     profile: RedbCommitProfile,
 ) -> Result<PreparedReplicationRole, DaemonError> {
-    let mut owner = RedbMaintenanceStorage::open_for_promotion_recovery(path, backup_root)
-        .map_err(DaemonError::MaintenanceStorage)?;
-    let promotions = owner
-        .promotion_receipts()
-        .map_err(DaemonError::MaintenanceStorage)?;
+    let mut owner = RedbMaintenanceStorage::acquire_for_startup_recovery(path, backup_root)
+        .map_err(|source| {
+            DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::BackupRootDirectory)
+        })?;
+    owner
+        .reconcile_promotion_temporaries_for_startup()
+        .map_err(|source| {
+            DaemonError::maintenance_startup(
+                source,
+                MaintenanceStartupOrigin::ReceiptReconciliation,
+            )
+        })?;
+    let promotions = owner.promotion_receipts().map_err(|source| {
+        DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
+    })?;
     let needs_reconciliation = promotions.receipts().iter().any(|receipt| {
         !receipt.is_terminal()
             || receipt.phase() == riffdb_storage_api::ReplicationPromotionPhaseV1::Succeeded
@@ -58,19 +68,22 @@ pub(super) fn prepare_role(
             Ok(metadata) if metadata.is_file() => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => needs_reconciliation,
             _ => {
-                return Err(DaemonError::MaintenanceStorage(StorageError::new(
-                    StorageErrorKind::InvariantViolation,
-                    None,
-                )));
+                return Err(DaemonError::maintenance_startup(
+                    StorageError::new(StorageErrorKind::InvariantViolation, None),
+                    MaintenanceStartupOrigin::TargetRecoveryInspection,
+                ));
             }
         }
     } else {
         needs_reconciliation
     };
     let record = if inspect_local {
-        owner
-            .discover_committed_promotion()
-            .map_err(DaemonError::MaintenanceStorage)?
+        owner.discover_committed_promotion().map_err(|source| {
+            DaemonError::maintenance_startup(
+                source,
+                MaintenanceStartupOrigin::ReceiptReconciliation,
+            )
+        })?
     } else {
         None
     };
@@ -106,7 +119,12 @@ pub(super) fn prepare_role(
                 let source = source.ok_or(DaemonError::MaintenanceDriver)?;
                 let request = owner
                     .pending_promotion_request()
-                    .map_err(DaemonError::MaintenanceStorage)?
+                    .map_err(|source| {
+                        DaemonError::maintenance_startup(
+                            source,
+                            MaintenanceStartupOrigin::ReceiptReconciliation,
+                        )
+                    })?
                     .ok_or(DaemonError::MaintenanceDriver)?;
                 let target = request.target();
                 if target.database_id() != source.lineage.database_id()
@@ -147,9 +165,9 @@ pub(super) fn prepare_role(
     };
     // None is never permission to ignore a pending or unmatched success receipt.
     // The same exclusive owner validates all ordinary and migration inventory.
-    let reconciliation = owner
-        .reconcile_for_startup()
-        .map_err(DaemonError::MaintenanceStorage)?;
+    let reconciliation = owner.reconcile_for_startup().map_err(|source| {
+        DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
+    })?;
     Ok(PreparedReplicationRole::Ready(Box::new(
         PreparedMaintenanceStartup {
             owner,

@@ -90,6 +90,33 @@ impl SyntaxDiagnosticCode {
     }
 }
 
+/// Closed classification for an unsupported expression construct encountered
+/// during contract syntax parsing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SyntaxConstructHint {
+    /// An unsupported `length(<field>)` emptiness check in an `invariant`
+    /// expression where `<field> != ""` is a semantically valid replacement for
+    /// a declared `string` field in the enclosing entity.
+    InvariantStringLengthNonEmpty {
+        /// Verified `string` field name declared in the enclosing entity.
+        field: String,
+    },
+    /// An unsupported `length(<field>) == 0` / `<= 0` check in an `invariant`
+    /// expression where `<field> == ""` is a semantically valid replacement for
+    /// a declared `string` field in the enclosing entity.
+    InvariantStringLengthEmpty {
+        /// Verified `string` field name declared in the enclosing entity.
+        field: String,
+    },
+    /// An unsupported `length(...)` call in an `invariant` expression where a
+    /// string emptiness check (`!= ""` / `== ""`) is not a direct semantic
+    /// equivalent (such as a numeric field or a non-zero length bound).
+    InvariantLengthCall,
+    /// Any other unsupported function call `<callee>(...)` in an `invariant`
+    /// expression.
+    InvariantFunctionCall,
+}
+
 /// One stable parser failure without caller-controlled diagnostic text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyntaxDiagnostic {
@@ -97,6 +124,7 @@ pub struct SyntaxDiagnostic {
     span: Span,
     expected: Vec<&'static str>,
     found: Option<&'static str>,
+    construct_hint: Option<SyntaxConstructHint>,
 }
 
 impl SyntaxDiagnostic {
@@ -108,6 +136,7 @@ impl SyntaxDiagnostic {
             span,
             expected: Vec::new(),
             found: None,
+            construct_hint: None,
         }
     }
 
@@ -125,6 +154,7 @@ impl SyntaxDiagnostic {
             span,
             expected,
             found: None,
+            construct_hint: None,
         })
     }
 
@@ -149,6 +179,18 @@ impl SyntaxDiagnostic {
     pub(crate) fn with_found(mut self, found: &'static str) -> Self {
         self.found = Some(found);
         self
+    }
+
+    pub(crate) fn with_construct_hint(mut self, span: Span, hint: SyntaxConstructHint) -> Self {
+        self.span = span;
+        self.construct_hint = Some(hint);
+        self
+    }
+
+    /// Returns the optional closed classification for an unsupported expression construct.
+    #[must_use]
+    pub const fn construct_hint(&self) -> Option<&SyntaxConstructHint> {
+        self.construct_hint.as_ref()
     }
 
     /// Returns bounded, static expected-token names.

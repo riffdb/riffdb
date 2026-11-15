@@ -361,6 +361,27 @@ impl OperationalEvent<'_> {
                 {
                     attributes["class"] = json!(format!("{:?}", source.kind()));
                 }
+                if let DaemonError::MaintenanceStorage(source) = error {
+                    let origin = crate::daemon::MaintenanceStartupOrigin::BackupRootDirectory;
+                    attributes["class"] = json!(format!("{:?}", source.kind()));
+                    attributes["setting"] = json!(origin.setting());
+                    attributes["origin"] = json!(origin.as_str());
+                    attributes["fix"] = json!(origin.fix(source.kind()));
+                }
+                if let DaemonError::MaintenanceStorageStartup {
+                    source,
+                    database_alias,
+                    origin,
+                } = error
+                {
+                    attributes["class"] = json!(format!("{:?}", source.kind()));
+                    attributes["setting"] = json!(origin.setting());
+                    attributes["origin"] = json!(origin.as_str());
+                    if let Some(alias) = database_alias {
+                        attributes["database_alias"] = json!(alias.as_str());
+                    }
+                    attributes["fix"] = json!(origin.fix(source.kind()));
+                }
                 attributes
             }
             Self::ReloadUnavailable => {

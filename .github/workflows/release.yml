@@ -378,6 +378,7 @@ jobs:
           mkdir -p target/release
           install -m 0755 "target/wp200/release/${bundle}/bin/riffdb" target/release/riffdb
           install -m 0755 "target/wp200/release/${bundle}/bin/riffdbd" target/release/riffdbd
+          install -m 0755 "target/wp200/release/${bundle}/bin/riffdb-driverd" target/release/riffdb-driverd
           ./scripts/check-container-startup
           image_repo="ghcr.io/${GITHUB_REPOSITORY,,}"
           image_tag="${image_repo}:${release_tag}"
@@ -523,6 +524,7 @@ jobs:
           mkdir -p target/release
           install -m 0755 "$installed/bin/riffdb" target/release/riffdb
           install -m 0755 "$installed/bin/riffdbd" target/release/riffdbd
+          install -m 0755 "$installed/bin/riffdb-driverd" target/release/riffdb-driverd
           docker build -f release/container/Dockerfile \
             --label "org.opencontainers.image.revision=${{ needs.version-gate.outputs.revision }}" \
             --label "org.opencontainers.image.version=$version" \

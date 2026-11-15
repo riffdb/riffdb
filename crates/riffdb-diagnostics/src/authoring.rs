@@ -766,6 +766,36 @@ impl AuthoringDiagnostics {
         )?])
     }
 
+    /// Reports a named query whose worst-case work exceeds an application-role budget dimension.
+    pub fn role_query_budget_exceeded(
+        path: AuthoringSourcePath,
+        role: &str,
+        exceeded: &riffdb_query_module::RoleQueryBudgetExceeded,
+    ) -> Result<Self, AuthoringDiagnosticBoundsError> {
+        let query = exceeded.query();
+        let dimension = exceeded.dimension().as_str();
+        let actual = exceeded.actual();
+        let limit = exceeded.limit();
+        let help = format!(
+            "reduce `take`, `Limit<N>`, or `Set<..., N>` bounds in `{query}` (or split its bindings into separate queries) so {dimension} ({actual}) stays within the role ceiling ({limit})"
+        );
+        Self::new(vec![
+            diagnostic_value(
+                AuthoringStage::Role,
+                AuthoringDiagnosticCode("RDB-AR007"),
+                path,
+                None,
+                vec![role.to_owned(), query.to_owned()],
+                format!(
+                    "named query `{query}` {dimension} ({actual}) exceeds role `{role}` limit ({limit})"
+                ),
+                AuthoringCause::LimitExceeded,
+                vec![AuthoringFix::ReduceInput],
+            )?
+            .with_help_owned(Some(help)),
+        ])
+    }
+
     /// Reports a named query whose complete worst-case index-scan work cannot
     /// be represented by the stable application-role scan bound.
     pub fn role_query_scan_budget(
@@ -773,16 +803,23 @@ impl AuthoringDiagnostics {
         role: &str,
         query: &str,
     ) -> Result<Self, AuthoringDiagnosticBoundsError> {
-        Self::new(vec![diagnostic_value(
-            AuthoringStage::Role,
-            AuthoringDiagnosticCode("RDB-AR007"),
-            path,
-            None,
-            vec![role.to_owned(), query.to_owned()],
-            "named query aggregate index-scan bound exceeds 500 rows",
-            AuthoringCause::LimitExceeded,
-            vec![AuthoringFix::ReduceInput],
-        )?])
+        Self::new(vec![
+            diagnostic_value(
+                AuthoringStage::Role,
+                AuthoringDiagnosticCode("RDB-AR007"),
+                path,
+                None,
+                vec![role.to_owned(), query.to_owned()],
+                format!(
+                    "named query `{query}` aggregate index-scan rows exceed role `{role}` limit (65535)"
+                ),
+                AuthoringCause::LimitExceeded,
+                vec![AuthoringFix::ReduceInput],
+            )?
+            .with_help_owned(Some(format!(
+                "reduce `take`, `Limit<N>`, or `Set<..., N>` bounds in `{query}` (or split its bindings into separate queries) so aggregate index-scan rows stay within the role ceiling (65535)"
+            ))),
+        ])
     }
 
     /// Reports compiled commands or queries that are not granted to any role in
@@ -1221,34 +1258,50 @@ fn contract_semantic_summary(diagnostic: &riffdb_contract_compiler::CompilerDiag
 }
 
 fn contract_syntax_help(diagnostic: &riffdb_contract_syntax::SyntaxDiagnostic) -> Option<String> {
-    use riffdb_contract_syntax::SyntaxDiagnosticCode as Code;
+    use riffdb_contract_syntax::{SyntaxConstructHint, SyntaxDiagnosticCode as Code};
 
-    if diagnostic.code() == Code::UnexpectedToken && !diagnostic.expected().is_empty() {
-        if diagnostic.expected().contains(&",") {
-            return Some(
-                "insert `,` between adjacent fields or payload members at this span; see docs/contracts/LANGUAGE.md"
-                    .to_owned(),
-            );
+    if diagnostic.code() == Code::UnexpectedToken {
+        if let Some(hint) = diagnostic.construct_hint() {
+            return Some(match hint {
+                SyntaxConstructHint::InvariantStringLengthNonEmpty { field } => format!(
+                    "replace unsupported `length({field})` function call in this invariant with `{field} != \"\"`; contract invariant expressions do not support `length(...)` (only `coalesce(...)` is a supported expression call); see docs/contracts/LANGUAGE.md"
+                ),
+                SyntaxConstructHint::InvariantStringLengthEmpty { field } => format!(
+                    "replace unsupported `length({field})` function call in this invariant with `{field} == \"\"`; contract invariant expressions do not support `length(...)` (only `coalesce(...)` is a supported expression call); see docs/contracts/LANGUAGE.md"
+                ),
+                SyntaxConstructHint::InvariantLengthCall => "remove unsupported `length(...)` function call from this invariant and declare maximum width on the field type (`string<N>`) or compare the field directly; contract invariant expressions do not support `length(...)` (only `coalesce(...)` is a supported expression call); see docs/contracts/LANGUAGE.md".to_owned(),
+                SyntaxConstructHint::InvariantFunctionCall => "replace unsupported function call in this invariant with a direct field comparison (such as `<field> != \"\"` for non-empty strings); contract invariant expressions do not support function calls other than `coalesce(...)`; see docs/contracts/LANGUAGE.md".to_owned(),
+            });
         }
-        if diagnostic.expected().contains(&"\"version\"")
-            || diagnostic.expected().contains(&"version")
-        {
-            return Some(
-                "declare `contract <Name> version <N> { ... }` with an explicit positive integer version; see docs/contracts/LANGUAGE.md"
-                    .to_owned(),
-            );
-        }
-        if diagnostic.expected().contains(&"\"else\"") || diagnostic.expected().contains(&"else") {
-            return Some(
-                "add an explicit failure outcome clause such as `else NotFound {}` or `else AlreadyExists {}`; see docs/contracts/LANGUAGE.md"
-                    .to_owned(),
-            );
-        }
-        if diagnostic.expected() == ["\"<\""] || diagnostic.expected() == ["<"] {
-            return Some(
-                "specify an explicit positive bound on variable-width types, such as `string<120>`, `bytes<256>`, or `decimal<12, 2>`; see docs/contracts/LANGUAGE.md"
-                    .to_owned(),
-            );
+        if !diagnostic.expected().is_empty() {
+            if diagnostic.expected().contains(&",") {
+                return Some(
+                    "insert `,` between adjacent fields or payload members at this span; see docs/contracts/LANGUAGE.md"
+                        .to_owned(),
+                );
+            }
+            if diagnostic.expected().contains(&"\"version\"")
+                || diagnostic.expected().contains(&"version")
+            {
+                return Some(
+                    "declare `contract <Name> version <N> { ... }` with an explicit positive integer version; see docs/contracts/LANGUAGE.md"
+                        .to_owned(),
+                );
+            }
+            if diagnostic.expected().contains(&"\"else\"")
+                || diagnostic.expected().contains(&"else")
+            {
+                return Some(
+                    "add an explicit failure outcome clause such as `else NotFound {}` or `else AlreadyExists {}`; see docs/contracts/LANGUAGE.md"
+                        .to_owned(),
+                );
+            }
+            if diagnostic.expected() == ["\"<\""] || diagnostic.expected() == ["<"] {
+                return Some(
+                    "specify an explicit positive bound on variable-width types, such as `string<120>`, `bytes<256>`, or `decimal<12, 2>`; see docs/contracts/LANGUAGE.md"
+                        .to_owned(),
+                );
+            }
         }
     }
 

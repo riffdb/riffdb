@@ -1865,6 +1865,53 @@ impl QueryAccessProgramV1 {
         &self.steps
     }
 
+    /// Whether this program uses finite partition-set routing or a `PartitionSetIndex` step.
+    #[must_use]
+    pub fn has_partition_set_access(&self) -> bool {
+        self.partition_route.is_finite_set()
+            || self
+                .steps
+                .iter()
+                .any(|step| matches!(step.access(), QueryAccessKind::PartitionSetIndex { .. }))
+    }
+
+    /// Maximum stream multiplicity for one step under this program's resolved surface.
+    #[must_use]
+    pub fn step_maximum_partitions(&self, step: &QueryAccessStep) -> u16 {
+        if let QueryPartitionRouteV1::FiniteSet { maximum, .. } = &self.partition_route {
+            return *maximum;
+        }
+        if matches!(step.access(), QueryAccessKind::PartitionSetIndex { .. })
+            && let Some(param_name) = step.predicates().iter().find_map(|predicate| {
+                if predicate.operator() == QueryPredicateOperator::In
+                    && let QueryPredicateValue::Parameter(name) = predicate.value()
+                {
+                    Some(name.as_str())
+                } else {
+                    None
+                }
+            })
+            && let Some(param) = self
+                .surface
+                .schemas()
+                .parameters()
+                .iter()
+                .find(|candidate| candidate.name() == param_name)
+        {
+            return match param.value_type() {
+                crate::NamedTypeSchema::BoundedSet { maximum, .. } => *maximum,
+                crate::NamedTypeSchema::Set(_) => 200,
+                crate::NamedTypeSchema::Optional(inner) => match inner.as_ref() {
+                    crate::NamedTypeSchema::BoundedSet { maximum, .. } => *maximum,
+                    crate::NamedTypeSchema::Set(_) => 200,
+                    _ => 1,
+                },
+                _ => 1,
+            };
+        }
+        1
+    }
+
     /// Compiler-derived runtime page-cardinality parameters that do not identify a cursor position.
     ///
     /// A parameter is eligible only when every access-step use is the result limit of an ordinary

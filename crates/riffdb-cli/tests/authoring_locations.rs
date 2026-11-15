@@ -105,3 +105,402 @@ fn project_commands_share_source_locations_v1_compatibility_and_v2_selection() {
         }
     }
 }
+
+// req: DX-005, DX-012, AAA-003, OQ-019
+#[test]
+fn partition_set_roles_pass_application_check_and_ar007_reports_exact_offending_query_and_dimension()
+ {
+    let root = tempfile::TempDir::new().unwrap();
+    let created = run(root.path(), &["new", "runs-app", "--directory", "app"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let app = root.path().join("app");
+    std::fs::remove_file(app.join("riffdb.application.lock.json")).unwrap();
+    std::fs::write(
+        app.join("riffdb/contract.riff"),
+        r#"contract RunsApp version 1 {
+  entity Run {
+    key (experiment_id: u64, run_id: string<32>)
+    field start_time: i64
+    index by_start (experiment_id, start_time, run_id)
+  }
+
+  aggregate Runs {
+    root Run
+    partition_by experiment_id
+    conflict_key (experiment_id, run_id)
+  }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(app.join("riffdb/queries")).unwrap();
+    std::fs::write(
+        app.join("riffdb/queries/search_runs.riffq"),
+        r#"query SearchRuns(
+    $experiment_ids: Set<Run.experiment_id, 1000>,
+    $limit: Limit<5000> = 1000,
+    $after: Cursor?,
+) {
+    many runs from Run
+        where experiment_id in $experiment_ids
+        order by start_time desc, run_id desc
+        take $limit after $after
+        else IntegrityFailure
+
+    return Found {
+        runs: runs { experiment_id run_id start_time }
+    }
+    outcomes Found | IntegrityFailure
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("riffdb/queries/search_one.riffq"),
+        r#"query SearchOneExperiment(
+    $experiment_ids: Set<Run.experiment_id, 1>,
+    $after: Cursor?,
+) {
+    many runs from Run
+        where experiment_id in $experiment_ids
+        order by start_time desc, run_id desc
+        take 1 after $after
+        else IntegrityFailure
+
+    return Found {
+        runs: runs { experiment_id run_id start_time }
+    }
+    outcomes Found | IntegrityFailure
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("riffdb.application.json"),
+        r#"{
+  "application": "runs-app",
+  "contract": {
+    "lineage": "RunsApp",
+    "source": "riffdb/contract.riff",
+    "version": 1
+  },
+  "generation": {
+    "rust": "generated/rust/client.rs"
+  },
+  "migrations": [],
+  "query_modules": [
+    {
+      "name": "runs",
+      "queries": [
+        {
+          "name": "SearchOneExperiment",
+          "source": "riffdb/queries/search_one.riffq"
+        },
+        {
+          "name": "SearchRuns",
+          "source": "riffdb/queries/search_runs.riffq"
+        }
+      ],
+      "version": 1
+    }
+  ],
+  "reactive_modules": [],
+  "roles": [
+    {
+      "agent_subscriptions": [],
+      "commands": [],
+      "environment": "development",
+      "event_streams": [],
+      "name": "TrackingReader",
+      "queries": [
+        "SearchOneExperiment",
+        "SearchRuns"
+      ],
+      "row_policies": [],
+      "tenant_scope": "global",
+      "watch_queries": []
+    }
+  ],
+  "schema": "riffdb.application-source/v7",
+  "seed_inputs": []
+}
+"#,
+    )
+    .unwrap();
+
+    let checked = run(&app, &["application", "check", "--source-only"]);
+    assert!(
+        checked.status.success(),
+        "documented partition-set queries must pass application check: {}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+
+    // Now add an ordinary multi-binding query whose aggregate index-scan rows (65,001 + 1,001 = 66,002)
+    // exceed the role grant's 65,535-row scan ceiling, while keeping SearchRuns first in the role.
+    std::fs::write(
+        app.join("riffdb/queries/over_budget.riffq"),
+        r#"query OverBudgetMultiScan(
+    $experiment_id: Run.experiment_id,
+) {
+    many first_batch from Run
+        where experiment_id == $experiment_id
+        order by start_time desc, run_id desc
+        take 65000
+
+    many second_batch from Run
+        where experiment_id == $experiment_id
+        order by start_time asc, run_id asc
+        take 1000
+
+    return Found {
+        second_batch: second_batch { experiment_id }
+    }
+    outcomes Found
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("riffdb.application.json"),
+        r#"{
+  "application": "runs-app",
+  "contract": {
+    "lineage": "RunsApp",
+    "source": "riffdb/contract.riff",
+    "version": 1
+  },
+  "generation": {
+    "rust": "generated/rust/client.rs"
+  },
+  "migrations": [],
+  "query_modules": [
+    {
+      "name": "runs",
+      "queries": [
+        {
+          "name": "OverBudgetMultiScan",
+          "source": "riffdb/queries/over_budget.riffq"
+        },
+        {
+          "name": "SearchOneExperiment",
+          "source": "riffdb/queries/search_one.riffq"
+        },
+        {
+          "name": "SearchRuns",
+          "source": "riffdb/queries/search_runs.riffq"
+        }
+      ],
+      "version": 1
+    }
+  ],
+  "reactive_modules": [],
+  "roles": [
+    {
+      "agent_subscriptions": [],
+      "commands": [],
+      "environment": "development",
+      "event_streams": [],
+      "name": "TrackingReader",
+      "queries": [
+        "SearchRuns",
+        "SearchOneExperiment",
+        "OverBudgetMultiScan"
+      ],
+      "row_policies": [],
+      "tenant_scope": "global",
+      "watch_queries": []
+    }
+  ],
+  "schema": "riffdb.application-source/v7",
+  "seed_inputs": []
+}
+"#,
+    )
+    .unwrap();
+
+    let failed = run(
+        &app,
+        &[
+            "--output",
+            "json-v2",
+            "application",
+            "check",
+            "--source-only",
+        ],
+    );
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+    let diag = &payload["diagnostics"][0];
+    assert_eq!(diag["code"], "RDB-AR007");
+    assert_eq!(
+        diag["symbol_path"],
+        serde_json::json!(["TrackingReader", "OverBudgetMultiScan"]),
+        "RDB-AR007 must identify the actual offending query, not the first query with >500 scanned rows"
+    );
+    let summary = diag["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("OverBudgetMultiScan")
+            && summary.contains("aggregate index-scan rows")
+            && summary.contains("66000")
+            && summary.contains("65535")
+            && !summary.contains("500"),
+        "unexpected RDB-AR007 summary: {summary}"
+    );
+    let help = diag["help"]
+        .as_str()
+        .expect("RDB-AR007 must include actionable help");
+    assert!(
+        help.contains("OverBudgetMultiScan") && help.contains("65535"),
+        "unexpected RDB-AR007 help: {help}"
+    );
+
+    // Apply the suggested reduction (64,000 + 1,000 = 65,000 <= 65,535) and verify lock + check succeed.
+    let reduced_source = std::fs::read_to_string(app.join("riffdb/queries/over_budget.riffq"))
+        .unwrap()
+        .replace("take 65000", "take 64000");
+    std::fs::write(app.join("riffdb/queries/over_budget.riffq"), reduced_source).unwrap();
+    let locked = run(&app, &["application", "lock", "--write"]);
+    assert!(
+        locked.status.success(),
+        "locking after applying RDB-AR007 repair must succeed: {}",
+        String::from_utf8_lossy(&locked.stderr)
+    );
+    let exact_check = run(&app, &["application", "check"]);
+    assert!(
+        exact_check.status.success(),
+        "exact application check must succeed after lock: {}",
+        String::from_utf8_lossy(&exact_check.stderr)
+    );
+}
+
+// req: DX-005, DX-012, ID-005
+#[test]
+fn unsupported_invariant_function_call_explains_construct_at_span_and_offers_valid_equivalent() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let app = dir.path().join("app");
+    let created = run(dir.path(), &["new", "diagnostic", "--directory", "app"]);
+    assert!(created.status.success());
+
+    let contract_with_length_gt_zero = r#"contract SafeApp version 1 {
+  entity Post {
+    key (tenant_id: uuid, post_id: uuid)
+    field title: string<120>
+    field view_count: u64
+    invariant TitleNotEmpty: length(title) > 0
+  }
+}
+"#;
+    std::fs::write(
+        app.join("riffdb/contract.riff"),
+        contract_with_length_gt_zero,
+    )
+    .unwrap();
+
+    let human_check = run(&app, &["application", "check", "--source-only"]);
+    assert_eq!(human_check.status.code(), Some(1));
+    let human_stderr = String::from_utf8(human_check.stderr).unwrap();
+    assert_eq!(
+        human_stderr,
+        concat!(
+            "riffdb application failed: RDB-S004 [contract_syntax] contract source contains an unexpected token\n",
+            "  --> riffdb/contract.riff:6:30\n",
+            "  found: (\n",
+            "  expected: !=, &&, *, +, -, ., /, <, <=, ==, >, >=, field, index, invariant, key\n",
+            "  help: replace unsupported `length(title)` function call in this invariant with `title != \"\"`; contract invariant expressions do not support `length(...)` (only `coalesce(...)` is a supported expression call); see docs/contracts/LANGUAGE.md\n",
+            "  cause: invalid_syntax\n",
+            "  fixes: use_language_reference\n",
+            "  files: no_files_changed; retry: correct_source\n\n",
+        )
+    );
+
+    let json_check = run(
+        &app,
+        &[
+            "--output",
+            "json-v2",
+            "application",
+            "check",
+            "--source-only",
+        ],
+    );
+    assert_eq!(json_check.status.code(), Some(1));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&json_check.stderr).expect("json-v2 diagnostic");
+    let diag = &payload["diagnostics"][0];
+    assert_eq!(diag["code"], "RDB-S004");
+    let start = diag["span"]["start"].as_u64().unwrap() as usize;
+    let end = diag["span"]["end"].as_u64().unwrap() as usize;
+    assert_eq!(
+        &contract_with_length_gt_zero[start..end],
+        "length(title)",
+        "diagnostic span must cover the unsupported `length(title)` construct"
+    );
+    assert_eq!(
+        diag["location"],
+        serde_json::json!({
+            "start": { "line": 6, "column": 30 },
+            "end": { "line": 6, "column": 43 }
+        })
+    );
+
+    // Bare `length(title)` also explains the construct at its span and offers `title != ""`.
+    let contract_with_bare_length =
+        contract_with_length_gt_zero.replace("length(title) > 0", "length(title)");
+    std::fs::write(app.join("riffdb/contract.riff"), &contract_with_bare_length).unwrap();
+    let bare_check = run(
+        &app,
+        &[
+            "--output",
+            "json-v2",
+            "application",
+            "check",
+            "--source-only",
+        ],
+    );
+    assert_eq!(bare_check.status.code(), Some(1));
+    let bare_payload: serde_json::Value = serde_json::from_slice(&bare_check.stderr).unwrap();
+    let bare_diag = &bare_payload["diagnostics"][0];
+    let bare_start = bare_diag["span"]["start"].as_u64().unwrap() as usize;
+    let bare_end = bare_diag["span"]["end"].as_u64().unwrap() as usize;
+    assert_eq!(
+        &contract_with_bare_length[bare_start..bare_end],
+        "length(title)"
+    );
+    assert!(bare_diag["help"].as_str().unwrap().contains(
+        "replace unsupported `length(title)` function call in this invariant with `title != \"\"`"
+    ));
+
+    // When `length(...)` is used on a non-string field (`view_count: u64`) or with a non-emptiness
+    // bound (`length(title) > 5`), do NOT offer `!= ""` because it is not semantically equivalent.
+    for non_equivalent in [
+        contract_with_length_gt_zero.replace("length(title) > 0", "length(view_count) > 0"),
+        contract_with_length_gt_zero.replace("length(title) > 0", "length(title) > 5"),
+    ] {
+        std::fs::write(app.join("riffdb/contract.riff"), &non_equivalent).unwrap();
+        let check = run(
+            &app,
+            &[
+                "--output",
+                "json-v2",
+                "application",
+                "check",
+                "--source-only",
+            ],
+        );
+        assert_eq!(check.status.code(), Some(1));
+        let parsed: serde_json::Value = serde_json::from_slice(&check.stderr).unwrap();
+        let help = parsed["diagnostics"][0]["help"].as_str().unwrap();
+        assert!(
+            help.contains("contract invariant expressions")
+                && help.contains("length(")
+                && !help.contains("with `view_count != \"\"`")
+                && !help.contains("with `title != \"\"`"),
+            "non-equivalent invariant call must not suggest `!= \"\"` replacement: {help}"
+        );
+    }
+}

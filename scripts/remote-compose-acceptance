@@ -227,7 +227,7 @@ chmod 0600 "$work_root/"*.json "$work_root/bootstrap-client.toml"
 chmod 0600 "$runtime_root/bootstrap/"*.toml "$runtime_root/bootstrap/"*.json
 
 cd "$workspace"
-TMPDIR="$temporary_parent" cargo +1.99.1 build --release -p riffdb-cli -p riffdb-server
+TMPDIR="$temporary_parent" cargo +1.99.1 build --release -p riffdb-cli -p riffdb-server -p riffdb-driver-host
 docker build \
     --build-arg RIFFDB_PROFILE=release \
     -t "$image" -f release/container/Dockerfile . >/dev/null

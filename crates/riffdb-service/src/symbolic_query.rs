@@ -449,6 +449,15 @@ impl SymbolicQueryIdentity {
         }
     }
 
+    /// Attaches a module hash to a test fixture identity.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_module_hash_for_test(mut self, module_hash: QueryModuleHash) -> Self {
+        self.module_hash = Some(module_hash);
+        self
+    }
+
     fn from_named(program: &QueryAccessProgramV1, module_hash: QueryModuleHash) -> Self {
         let mut identity = Self::from_program(program);
         identity.module_hash = Some(module_hash);
@@ -8544,24 +8553,22 @@ fn cached_query_target_template(
                     .collect();
                 (projected, ordinary)
             };
-            let access = match program.partition_route() {
-                riffdb_query_ir::QueryPartitionRouteV1::Exact { .. } => {
-                    ApplicationQueryAccessRequirement::new(
-                        step.internal_entity_id(),
-                        index_id,
-                        non_key_fields,
-                        rows,
-                    )
-                }
-                riffdb_query_ir::QueryPartitionRouteV1::FiniteSet { maximum, .. } => {
-                    ApplicationQueryAccessRequirement::new_partition_set(
-                        step.internal_entity_id(),
-                        index_id,
-                        non_key_fields,
-                        rows,
-                        NonZeroU16::new(*maximum)?,
-                    )
-                }
+            let step_max_partitions = program.step_maximum_partitions(step);
+            let access = if program.has_partition_set_access() || step_max_partitions > 1 {
+                ApplicationQueryAccessRequirement::new_partition_set(
+                    step.internal_entity_id(),
+                    index_id,
+                    non_key_fields,
+                    rows,
+                    NonZeroU16::new(step_max_partitions)?,
+                )
+            } else {
+                ApplicationQueryAccessRequirement::new(
+                    step.internal_entity_id(),
+                    index_id,
+                    non_key_fields,
+                    rows,
+                )
             };
             accesses.push(
                 access
@@ -8743,6 +8750,11 @@ fn application_query_target_with_identity(
         }
     }
     .ok()?;
+    let target = if program.has_partition_set_access() {
+        target.with_partition_set_authority()
+    } else {
+        target
+    };
     let result = if program.surface().candidates().is_empty() {
         target
     } else {

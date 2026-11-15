@@ -54,23 +54,30 @@ without configuring systemd or provisioning digest keys manually.
 > `.riffdb/dev/` with zero container volume setup.
 
 The release container image (`ghcr.io/riffdb/riffdb:0.2.5`, defined in
-`release/container/Dockerfile`) runs as non-root user `65532:65532` and executes
-`riffdbd --config /etc/riffdb/riffdbd.toml`. Because `riffdbd` fails closed when
-configuration, mode-`0600` digest keys, or TLS certificates are absent, mounting
-an empty `/etc/riffdb` directory will exit immediately.
+`release/container/Dockerfile`) runs as non-root user `65532:65532` and packages
+`/usr/local/bin/riffdb`, `/usr/local/bin/riffdbd`, and
+`/usr/local/bin/copy-protected` (and in candidate builds from `release/container/Dockerfile` /
+upcoming `0.2.6`, `/usr/local/bin/riffdb-driverd`; intentionally omitting `openssl` and `curl`).
+By default it executes `riffdbd --config /etc/riffdb/riffdbd.toml`. Because
+`riffdbd` fails closed when configuration, mode-`0600` digest keys, or TLS
+certificates are absent, mounting an empty `/etc/riffdb` directory will exit
+immediately.
 
 To start a persistent local container pilot with verified direct TLS,
 auto-provisioned X.509 certificates (`riffdb tls issue`), and durable host
-directories:
+directories (commands below run on the host shell using the installed `riffdb`
+CLI and POSIX `od /dev/urandom`, or inside a `ghcr.io/riffdb/riffdb:0.2.5`
+init container):
 
 ```bash
 export RIFFDB_PILOT_DIR="$HOME/.local/share/riffdb-container-pilot"
 mkdir -p "$RIFFDB_PILOT_DIR"/{cfg,secrets,data,backups}
 
-# 1. Generate mode-0600 capability and idempotency HMAC digest keys
-printf 'riffdb-capability-digest-keys-v1\n1:%s\n' "$(openssl rand -hex 32)" \
+# 1. Generate mode-0600 capability and idempotency HMAC digest keys (no openssl required)
+hex32() { od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; }
+printf 'riffdb-capability-digest-keys-v1\n1:%s\n' "$(hex32)" \
   > "$RIFFDB_PILOT_DIR/secrets/capability.keys"
-printf 'riffdb-idempotency-digest-keys-v1\n1:%s\n' "$(openssl rand -hex 32)" \
+printf 'riffdb-idempotency-digest-keys-v1\n1:%s\n' "$(hex32)" \
   > "$RIFFDB_PILOT_DIR/secrets/idempotency.keys"
 chmod 0600 "$RIFFDB_PILOT_DIR/secrets/capability.keys" \
   "$RIFFDB_PILOT_DIR/secrets/idempotency.keys"

@@ -401,7 +401,8 @@ pub(crate) fn build_provisioned_database_graph(
         None,
         prepared.startup_inputs.clone(),
         config.redb_commit_profile(),
-    )?;
+    )
+    .map_err(|err| err.with_database_backup_root(database.alias().clone()))?;
 
     if incomplete_contract_migration(&reconciliation)?.is_some() {
         return Err(DaemonError::MaintenanceDriver);
@@ -411,7 +412,13 @@ pub(crate) fn build_provisioned_database_graph(
     } else {
         maintenance_storage
             .configured_target_requires_recovery()
-            .map_err(DaemonError::MaintenanceStorage)?
+            .map_err(|source| {
+                DaemonError::maintenance_startup(
+                    source,
+                    crate::daemon::MaintenanceStartupOrigin::TargetRecoveryInspection,
+                )
+                .with_database_backup_root(database.alias().clone())
+            })?
     };
     let initial_action = initial_database_action(
         &mut maintenance_storage,

@@ -3137,15 +3137,10 @@ impl<'a> Planner<'a> {
                                 .ok_or_else(internal)
                             })
                             .collect::<Result<Vec<_>, PlannerDiagnostics>>()?;
-                        let mixed_order = order.iter().any(|term| term.direction() != direction);
-                        let scan_ceiling = if mixed_order {
-                            riffdb_query_ir::MAX_PARTITION_SET_TOTAL_SCANNED_ROWS_V1
-                                .checked_div(route_maximum)
-                                .unwrap_or(0)
-                                .min(riffdb_query_ir::MAX_QUERY_SCANNED_ROWS)
-                        } else {
-                            riffdb_query_ir::MAX_QUERY_SCANNED_ROWS
-                        };
+                        let scan_ceiling = riffdb_query_ir::MAX_PARTITION_SET_TOTAL_SCANNED_ROWS_V1
+                            .checked_div(route_maximum)
+                            .unwrap_or(0)
+                            .min(riffdb_query_ir::MAX_QUERY_SCANNED_ROWS);
                         QueryAccessKind::PartitionSetIndex {
                             index,
                             fields,
@@ -4568,19 +4563,12 @@ impl QueryCostAccumulator {
                     None => 1,
                 };
                 let mixed_order = order.iter().any(|term| term.direction() != *direction);
-                let (scanned, hydrated) = if mixed_order {
-                    let work = checked_cost_product(
-                        u64::from(*scan_ceiling),
-                        partitions,
-                        self.primary_span,
-                    )?;
-                    (work, work)
+                let scanned =
+                    checked_cost_product(u64::from(*scan_ceiling), partitions, self.primary_span)?;
+                let hydrated = if mixed_order {
+                    scanned
                 } else {
-                    let hydrated = checked_cost_add(rows, partitions, self.primary_span)?;
-                    (
-                        riffdb_query_ir::MAX_PARTITION_SET_TOTAL_SCANNED_ROWS_V1,
-                        hydrated,
-                    )
+                    checked_cost_add(rows, partitions, self.primary_span)?
                 };
                 self.scanned_index_rows =
                     checked_cost_add(self.scanned_index_rows, scanned, self.primary_span)?;

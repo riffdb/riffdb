@@ -196,7 +196,7 @@ def inspect_container(image: str, product: dict, scratch: Path, engine="podman")
     if labels.get("org.opencontainers.image.revision") != product["source_revision"]:
         raise CandidateError("container_source_revision")
     image_id = descriptor["Id"]
-    for binary in ("riffdb", "riffdbd"):
+    for binary in ("riffdb", "riffdbd", "riffdb-driverd"):
         output, error = run([engine, "run", "--rm", "--pull=never", "--network=none", image_id,
                              f"/usr/local/bin/{binary}", "--version"], cwd=scratch, env=environment)
         if output != f"{binary} {product['version']}\n".encode() or error:

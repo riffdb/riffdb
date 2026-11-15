@@ -1007,3 +1007,632 @@ fn binary_text_intervals_and_complements_share_bytewise_forward_reverse_cursors(
         assert_eq!(titles(&actual), expected, "{predicate}");
     }
 }
+
+// req: OQ-062, OQ-063, OQ-079, OQ-080
+#[test]
+fn handbook_uniform_and_minimal_partition_set_queries_compile_roles_authorize_and_paginate() {
+    use std::num::NonZeroU16;
+
+    use riffdb_policy::{
+        ApplicationQueryAccessRequirement, ApplicationQueryTarget, AuthorizationClock,
+        AuthorizationClockError, CurrentAuthorizer, Decision, NoopAuthorizationTelemetry,
+        OperationRequest, OperationTenantScope, PolicyCode,
+    };
+    use riffdb_query_ir::QueryPredicateOperator;
+    use riffdb_query_module::{
+        ApplicationSourceManifest, NamedQuerySource, QueryModule, QueryModuleCandidate,
+        QueryModuleName, QueryModuleVersion, compile_application_role_v2,
+    };
+    use riffdb_testkit::authorization::{
+        AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes,
+    };
+    use riffdb_types::{
+        ActorId, ActorKind, Audience, CapabilityGrantV1, DatabaseId, Environment, PartitionScopeV1,
+        QueryOperationName, ScopedPartitionV1, ServiceIngressKindV1,
+    };
+
+    const RUNS_CONTRACT: &str = r#"
+contract PartitionSetModule version 1 {
+  enum LifecycleStage { Active, Deleted }
+  entity Run {
+    key (experiment_id: u64, run_id: string<32>)
+    field start_time: i64
+    field lifecycle_stage: LifecycleStage
+    index by_start (experiment_id, start_time, run_id)
+    index by_lifecycle_start (experiment_id, lifecycle_stage, start_time, run_id)
+  }
+  aggregate Runs { root Run partition_by experiment_id conflict_key (experiment_id, run_id) }
+}
+"#;
+
+    const FILTERED_QUERY: &str = r#"
+query SearchRunsByLifecycle(
+  $experiment_ids: Set<Run.experiment_id, 1000>,
+  $lifecycle_stage: Run.lifecycle_stage,
+  $limit: Limit<50> = 50,
+  $after: Cursor?,
+) {
+  many runs from Run
+    where experiment_id in $experiment_ids && lifecycle_stage == $lifecycle_stage
+    order by start_time desc, run_id asc
+    take $limit after $after
+  return Found { runs: runs { experiment_id run_id start_time lifecycle_stage } }
+  outcomes Found
+}
+"#;
+
+    const HANDBOOK_SEARCH_RUNS: &str = r#"
+query SearchRuns(
+  $experiment_ids: Set<Run.experiment_id, 1000>,
+  $limit: Limit<5000> = 1000,
+  $after: Cursor?,
+) {
+  many runs from Run
+    where experiment_id in $experiment_ids
+    order by start_time desc, run_id desc
+    take $limit after $after
+    else IntegrityFailure
+
+  return Found {
+    runs: runs { experiment_id run_id start_time }
+  }
+  outcomes Found | IntegrityFailure
+}
+"#;
+
+    const MINIMAL_ONE_PARTITION_QUERY: &str = r#"
+query SearchOneExperiment(
+  $experiment_ids: Set<Run.experiment_id, 1>,
+  $after: Cursor?,
+) {
+  many runs from Run
+    where experiment_id in $experiment_ids
+    order by start_time desc, run_id desc
+    take 1 after $after
+    else IntegrityFailure
+
+  return Found {
+    runs: runs { experiment_id run_id start_time }
+  }
+  outcomes Found | IntegrityFailure
+}
+"#;
+
+    let bundle = compile_contract_source(RUNS_CONTRACT).expect("contract");
+    let candidate = QueryModuleCandidate::new(
+        QueryModuleName::new("runs").expect("module name"),
+        QueryModuleVersion::new(1).expect("module version"),
+        vec![
+            NamedQuerySource::new("SearchOneExperiment", MINIMAL_ONE_PARTITION_QUERY)
+                .expect("minimal query"),
+            NamedQuerySource::new("SearchRuns", HANDBOOK_SEARCH_RUNS).expect("handbook query"),
+            NamedQuerySource::new("SearchRunsByLifecycle", FILTERED_QUERY).expect("mixed query"),
+        ],
+    )
+    .expect("candidate");
+    let module = QueryModule::compile(candidate, &bundle).expect("module compiles");
+
+    let source_manifest = ApplicationSourceManifest::parse(
+        r#"{
+  "application": "mlflow-runs",
+  "contract": {
+    "lineage": "PartitionSetModule",
+    "source": "riffdb/contract.riff",
+    "version": 1
+  },
+  "generation": {
+    "python": "generated/python/client.py"
+  },
+  "migrations": [],
+  "query_modules": [
+    {
+      "name": "runs",
+      "queries": [
+        { "name": "SearchOneExperiment", "source": "riffdb/queries/search_one.riffq" },
+        { "name": "SearchRuns", "source": "riffdb/queries/search_runs.riffq" },
+        { "name": "SearchRunsByLifecycle", "source": "riffdb/queries/search_lifecycle.riffq" }
+      ],
+      "version": 1
+    }
+  ],
+  "reactive_modules": [],
+  "roles": [
+    {
+      "agent_subscriptions": [],
+      "commands": [],
+      "environment": "development",
+      "event_streams": [],
+      "name": "TrackingReader",
+      "queries": [
+        "SearchOneExperiment",
+        "SearchRuns",
+        "SearchRunsByLifecycle"
+      ],
+      "row_policies": [],
+      "tenant_scope": "global",
+      "watch_queries": []
+    }
+  ],
+  "schema": "riffdb.application-source/v7",
+  "seed_inputs": []
+}"#,
+    )
+    .expect("source manifest parses");
+    let exact_manifest = source_manifest
+        .exact_manifest_v2(&bundle, std::slice::from_ref(&module), &[])
+        .expect("exact manifest");
+    let role = compile_application_role_v2(
+        &exact_manifest,
+        "TrackingReader",
+        None,
+        &bundle,
+        std::slice::from_ref(&module),
+        &[],
+    )
+    .expect("role with handbook uniform and minimal partition-set queries must compile");
+
+    struct FixedClock(Timestamp);
+    impl AuthorizationClock for FixedClock {
+        fn now(&self) -> Result<Timestamp, AuthorizationClockError> {
+            Ok(self.0)
+        }
+    }
+
+    let db_id = DatabaseId::from_unix_milliseconds_and_random(1, [1; 10]).expect("db id");
+    let env = Environment::new("development").expect("env");
+    let authorize_with_grant = |grant: CapabilityGrantV1, request: OperationRequest| {
+        let now = Timestamp::new(150, 0).expect("now");
+        let fixture = AuthorizationFixture::new(AuthorizationFixtureConfig::new(
+            db_id,
+            env.clone(),
+            ActorId::new("tracking-reader").expect("actor"),
+            ActorKind::Service,
+            Audience::new("riffdb-test").expect("audience"),
+            AuthorizationFixtureTimes::new(
+                Timestamp::new(100, 0).expect("issued"),
+                Timestamp::new(200, 0).expect("expires"),
+                now,
+            ),
+            grant,
+        ))
+        .expect("authorization fixture");
+        let resolver = fixture.current_capability_resolver();
+        CurrentAuthorizer::new(
+            &resolver,
+            &FixedClock(now),
+            &NoopAuthorizationTelemetry,
+            db_id,
+            env.clone(),
+        )
+        .authorize(fixture.authenticated_principal(), request)
+        .expect("policy evaluation")
+    };
+
+    let build_target = |query_name: &str, partition_ids: &[u64]| -> OperationRequest {
+        let query = module.query(query_name).expect("compiled query");
+        let program = query.plan().representative_program();
+        let step = &program.steps()[0];
+        let QueryAccessKind::PartitionSetIndex { scan_ceiling, .. } = step.access() else {
+            panic!("expected PartitionSetIndex");
+        };
+        let max_partitions = match program.partition_route() {
+            riffdb_query_ir::QueryPartitionRouteV1::FiniteSet { maximum, .. } => *maximum,
+            riffdb_query_ir::QueryPartitionRouteV1::Exact { .. } => 1,
+        };
+        let entity = bundle
+            .schema()
+            .entity(step.internal_entity_id())
+            .expect("entity");
+        let auth_entity = program
+            .authorization()
+            .iter()
+            .find(|access| access.entity() == step.entity())
+            .expect("auth entity");
+        let mut non_key_fields = auth_entity
+            .internal_fields()
+            .filter_map(|(_, field)| {
+                (!entity.primary_key_fields().contains(&field)).then_some(field)
+            })
+            .collect::<Vec<_>>();
+        non_key_fields.sort_unstable();
+        non_key_fields.dedup();
+        let access = ApplicationQueryAccessRequirement::new_partition_set(
+            step.internal_entity_id(),
+            step.internal_index_id(),
+            non_key_fields,
+            NonZeroU16::new(u16::try_from(*scan_ceiling).expect("u16 ceiling")).expect("nonzero"),
+            NonZeroU16::new(max_partitions).expect("nonzero partitions"),
+        )
+        .expect("access requirement");
+        let partition_schema = bundle
+            .schema()
+            .aggregate_for_entity(step.internal_entity_id())
+            .expect("aggregate")
+            .keys()
+            .partition_schema();
+        let partitions = partition_ids
+            .iter()
+            .map(|id| {
+                partition_schema
+                    .encode_partition(&[CanonicalValue::U64(*id)])
+                    .expect("partition key")
+            })
+            .collect::<Vec<_>>();
+        let target = ApplicationQueryTarget::new_partition_set(
+            bundle.lineage().clone(),
+            bundle.contract_version(),
+            bundle.bundle_hash(),
+            query.plan().identity(),
+            ServiceIngressKindV1::Grpc,
+            OperationTenantScope::global_only(),
+            partitions,
+            vec![access],
+            query.plan().authorization_cost(),
+        )
+        .expect("query target");
+        OperationRequest::execute_named_query(
+            bundle.lineage().clone(),
+            module.identity(),
+            QueryOperationName::new(query_name).expect("op name"),
+            target,
+        )
+        .expect("operation request")
+    };
+
+    let role_grant = role.internal_grant();
+    // Empty, single, and multiple partition sets must authorize under the role's grant.
+    for (query_name, partitions) in [
+        ("SearchOneExperiment", &[][..]),
+        ("SearchOneExperiment", &[10][..]),
+        ("SearchRuns", &[][..]),
+        ("SearchRuns", &[10][..]),
+        ("SearchRuns", &[10, 20, 30][..]),
+        ("SearchRunsByLifecycle", &[10, 20][..]),
+    ] {
+        let decision =
+            authorize_with_grant(role_grant.clone(), build_target(query_name, partitions));
+        assert!(
+            matches!(decision, Decision::Allow(_)),
+            "{query_name} with partitions {partitions:?} must be allowed, got {decision:?}"
+        );
+    }
+
+    // Insufficient scan budget must fail closed with ScanBudgetExceeded.
+    let small_grant = CapabilityGrantV1::new(
+        role_grant.tenant_scope().clone(),
+        role_grant.partition_scope().clone(),
+        role_grant.permissions().clone(),
+        role_grant.field_visibility().to_vec(),
+        NonZeroU16::new(100).expect("small scan budget"),
+        Vec::new(),
+    )
+    .expect("small grant");
+    assert_eq!(
+        authorize_with_grant(small_grant, build_target("SearchOneExperiment", &[10])),
+        Decision::Deny(PolicyCode::MissingPermission)
+    );
+
+    // Unauthorized partition route must fail closed with PartitionScopeMismatch.
+    let partition_schema = bundle.schema().aggregates()[0].keys().partition_schema();
+    let only_exp_10 = partition_schema
+        .encode_partition(&[CanonicalValue::U64(10)])
+        .expect("partition 10");
+    let scoped_grant = CapabilityGrantV1::new(
+        role_grant.tenant_scope().clone(),
+        PartitionScopeV1::explicit(vec![ScopedPartitionV1::new(
+            bundle.lineage().clone(),
+            only_exp_10,
+        )])
+        .expect("scoped partition"),
+        role_grant.permissions().clone(),
+        role_grant.field_visibility().to_vec(),
+        role_grant.max_scan_rows(),
+        Vec::new(),
+    )
+    .expect("scoped grant");
+    assert!(matches!(
+        authorize_with_grant(scoped_grant.clone(), build_target("SearchRuns", &[10])),
+        Decision::Allow(_)
+    ));
+    assert_eq!(
+        authorize_with_grant(scoped_grant, build_target("SearchRuns", &[10, 20])),
+        Decision::Deny(PolicyCode::PartitionScopeMismatch)
+    );
+
+    // Execute across empty, single, and multiple partitions with pagination.
+    struct InMemoryRunView {
+        rows: Vec<QueryRow>,
+    }
+    impl QueryReadView for InMemoryRunView {
+        type Error = ();
+
+        fn fault(&self, _error: &Self::Error) -> QueryBackendFault {
+            QueryBackendFault::Unavailable
+        }
+
+        fn application_head(&self) -> u64 {
+            1
+        }
+
+        fn point(
+            &mut self,
+            _step: &QueryAccessStep,
+            _predicates: &[BoundPredicate],
+            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        ) -> Result<Option<QueryRow>, Self::Error> {
+            Ok(None)
+        }
+
+        fn dependent_point_batch(
+            &mut self,
+            _step: &QueryAccessStep,
+            predicates: &[Vec<BoundPredicate>],
+            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
+            Ok(vec![None; predicates.len()])
+        }
+
+        fn scan(
+            &mut self,
+            step: &QueryAccessStep,
+            predicates: &[BoundPredicate],
+            limit: u64,
+            after: Option<&[u8]>,
+            after_inclusive: bool,
+            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        ) -> Result<QueryScanPage, Self::Error> {
+            let exp_id = predicates
+                .iter()
+                .find(|pred| {
+                    pred.field() == "experiment_id"
+                        && pred.operator() == QueryPredicateOperator::Equal
+                })
+                .map(|pred| pred.value().clone())
+                .expect("partition equality");
+            let mut matching = self
+                .rows
+                .iter()
+                .filter(|row| row.field("experiment_id") == Some(&exp_id))
+                .cloned()
+                .collect::<Vec<_>>();
+            // Index order for uniform SearchRuns / SearchOneExperiment is reverse (start_time desc, run_id desc).
+            matching.sort_by(|left, right| {
+                let lt = match left.field("start_time") {
+                    Some(CanonicalValue::I64(v)) => *v,
+                    _ => 0,
+                };
+                let rt = match right.field("start_time") {
+                    Some(CanonicalValue::I64(v)) => *v,
+                    _ => 0,
+                };
+                let lr = match left.field("run_id") {
+                    Some(CanonicalValue::String(v)) => v.as_str(),
+                    _ => "",
+                };
+                let rr = match right.field("run_id") {
+                    Some(CanonicalValue::String(v)) => v.as_str(),
+                    _ => "",
+                };
+                rt.cmp(&lt).then_with(|| rr.cmp(lr))
+            });
+            let start_idx = if let Some(resume_bytes) = after {
+                let schema = step.internal_index_key_schema().expect("index key schema");
+                matching
+                    .iter()
+                    .position(|row| {
+                        let key_vals = [
+                            row.field("experiment_id").unwrap().clone(),
+                            row.field("start_time").unwrap().clone(),
+                            row.field("run_id").unwrap().clone(),
+                        ];
+                        let entity_key = step
+                            .internal_entity_key_schema()
+                            .encode_entity(&[
+                                row.field("experiment_id").unwrap().clone(),
+                                row.field("run_id").unwrap().clone(),
+                            ])
+                            .unwrap();
+                        let encoded = schema.encode_index(&key_vals, entity_key).unwrap();
+                        if after_inclusive {
+                            encoded.as_bytes() <= resume_bytes
+                        } else {
+                            encoded.as_bytes() < resume_bytes
+                        }
+                    })
+                    .unwrap_or(matching.len())
+            } else {
+                0
+            };
+            let available = &matching[start_idx..];
+            let take = available.len().min(limit as usize);
+            let page_rows = available[..take].to_vec();
+            let continuation = if take < available.len() && !page_rows.is_empty() {
+                let last = page_rows.last().unwrap();
+                let schema = step.internal_index_key_schema().expect("index key schema");
+                let key_vals = [
+                    last.field("experiment_id").unwrap().clone(),
+                    last.field("start_time").unwrap().clone(),
+                    last.field("run_id").unwrap().clone(),
+                ];
+                let entity_key = step
+                    .internal_entity_key_schema()
+                    .encode_entity(&[
+                        last.field("experiment_id").unwrap().clone(),
+                        last.field("run_id").unwrap().clone(),
+                    ])
+                    .unwrap();
+                Some(
+                    schema
+                        .encode_index(&key_vals, entity_key)
+                        .unwrap()
+                        .as_bytes()
+                        .to_vec(),
+                )
+            } else {
+                None
+            };
+            Ok(match continuation {
+                Some(continuation) => QueryScanPage::continued(
+                    page_rows,
+                    1,
+                    u64::try_from(take + 1).expect("bounded scan work"),
+                    continuation,
+                )
+                .expect("bounded continuation"),
+                None => QueryScanPage::exact_end(page_rows, 1),
+            })
+        }
+
+        fn nearest(
+            &mut self,
+            _step: &QueryAccessStep,
+            _predicates: &[BoundPredicate],
+            _k: u32,
+            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        ) -> Result<riffdb_query_executor::QueryNearestPage, Self::Error> {
+            Ok(riffdb_query_executor::QueryNearestPage {
+                rows: Vec::new(),
+                scanned_rows: 0,
+            })
+        }
+    }
+
+    let make_row = |exp: u64, run_id: &str, start_time: i64| {
+        QueryRow::checked(
+            "Run".to_owned(),
+            BTreeMap::from([
+                ("experiment_id".to_owned(), CanonicalValue::U64(exp)),
+                (
+                    "run_id".to_owned(),
+                    CanonicalValue::string(run_id).expect("run_id"),
+                ),
+                ("start_time".to_owned(), CanonicalValue::I64(start_time)),
+            ]),
+        )
+        .expect("row")
+    };
+    let dataset = vec![
+        make_row(10, "run-a", 100),
+        make_row(10, "run-b", 300),
+        make_row(20, "run-c", 200),
+        make_row(20, "run-d", 300),
+    ];
+
+    // 1. Minimal 1-partition + take 1 pagination.
+    let one_plan = module
+        .query("SearchOneExperiment")
+        .unwrap()
+        .plan()
+        .representative_program();
+    let one_params = QueryParameters::checked(BTreeMap::from([(
+        "experiment_ids".to_owned(),
+        CanonicalValue::list(vec![CanonicalValue::U64(10)]).unwrap(),
+    )]))
+    .unwrap();
+    let mut view = InMemoryRunView {
+        rows: dataset.clone(),
+    };
+    let page1 =
+        execute_operational_page_in_snapshot(one_plan, &[], &one_params, None, &mut view).unwrap();
+    let Some(QueryResultValue::Many(rows1)) = page1.fields().get("runs") else {
+        panic!("runs")
+    };
+    assert_eq!(rows1.len(), 1);
+    assert_eq!(
+        rows1[0].field("run_id"),
+        Some(&CanonicalValue::string("run-b").unwrap())
+    );
+    let cursor1 = QueryContinuation::checked(
+        page1.continuation_binding().unwrap().to_owned(),
+        page1.continuation().unwrap().to_vec(),
+        page1.index_epochs().clone(),
+    )
+    .unwrap();
+    let page2 =
+        execute_operational_page_in_snapshot(one_plan, &[], &one_params, Some(&cursor1), &mut view)
+            .unwrap();
+    let Some(QueryResultValue::Many(rows2)) = page2.fields().get("runs") else {
+        panic!("runs")
+    };
+    assert_eq!(rows2.len(), 1);
+    assert_eq!(
+        rows2[0].field("run_id"),
+        Some(&CanonicalValue::string("run-a").unwrap())
+    );
+    assert!(page2.continuation().is_none());
+
+    // 2. Handbook SearchRuns across empty and multiple partitions with pagination.
+    let search_plan = module
+        .query("SearchRuns")
+        .unwrap()
+        .plan()
+        .representative_program();
+    let empty_params = QueryParameters::checked(BTreeMap::from([
+        (
+            "experiment_ids".to_owned(),
+            CanonicalValue::list(vec![]).unwrap(),
+        ),
+        ("limit".to_owned(), CanonicalValue::U64(2)),
+    ]))
+    .unwrap();
+    let empty_page =
+        execute_operational_page_in_snapshot(search_plan, &[], &empty_params, None, &mut view)
+            .unwrap();
+    let Some(QueryResultValue::Many(empty_rows)) = empty_page.fields().get("runs") else {
+        panic!("runs")
+    };
+    assert!(empty_rows.is_empty());
+    assert!(empty_page.continuation().is_none());
+
+    let multi_params = QueryParameters::checked(BTreeMap::from([
+        (
+            "experiment_ids".to_owned(),
+            CanonicalValue::list(vec![CanonicalValue::U64(10), CanonicalValue::U64(20)]).unwrap(),
+        ),
+        ("limit".to_owned(), CanonicalValue::U64(2)),
+    ]))
+    .unwrap();
+    let multi_page1 =
+        execute_operational_page_in_snapshot(search_plan, &[], &multi_params, None, &mut view)
+            .unwrap();
+    let Some(QueryResultValue::Many(mrows1)) = multi_page1.fields().get("runs") else {
+        panic!("runs")
+    };
+    assert_eq!(mrows1.len(), 2);
+    // Both have start_time == 300; ordered by run_id desc ("run-d" before "run-b").
+    assert_eq!(
+        mrows1[0].field("run_id"),
+        Some(&CanonicalValue::string("run-d").unwrap())
+    );
+    assert_eq!(
+        mrows1[1].field("run_id"),
+        Some(&CanonicalValue::string("run-b").unwrap())
+    );
+    let mcursor = QueryContinuation::checked(
+        multi_page1.continuation_binding().unwrap().to_owned(),
+        multi_page1.continuation().unwrap().to_vec(),
+        multi_page1.index_epochs().clone(),
+    )
+    .unwrap();
+    let multi_page2 = execute_operational_page_in_snapshot(
+        search_plan,
+        &[],
+        &multi_params,
+        Some(&mcursor),
+        &mut view,
+    )
+    .unwrap();
+    let Some(QueryResultValue::Many(mrows2)) = multi_page2.fields().get("runs") else {
+        panic!("runs")
+    };
+    assert_eq!(mrows2.len(), 2);
+    assert_eq!(
+        mrows2[0].field("run_id"),
+        Some(&CanonicalValue::string("run-c").unwrap())
+    );
+    assert_eq!(
+        mrows2[1].field("run_id"),
+        Some(&CanonicalValue::string("run-a").unwrap())
+    );
+    assert!(multi_page2.continuation().is_none());
+}

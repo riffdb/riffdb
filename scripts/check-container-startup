@@ -47,19 +47,33 @@ command -v openssl >/dev/null 2>&1 || {
     exit 1
 }
 
-for binary in riffdb riffdbd; do
+for binary in riffdb riffdbd riffdb-driverd; do
     [[ -x "target/release/$binary" ]] || {
         echo "target/release/$binary is absent; build it first:" >&2
         echo "  cargo build --release -p riffdb-cli --bin riffdb" >&2
         echo "  cargo build --release -p riffdb-server --bin riffdbd" >&2
+        echo "  cargo build --release -p riffdb-driver-host --bin riffdb-driverd" >&2
         exit 1
     }
 done
 
 work="$(mktemp -d "${RIFFDB_TMP_ROOT:-${TMPDIR:-/tmp}}/riffdb-container-startup.XXXXXX")"
 image="riffdb-container-startup:check"
+net="riffdb-startup-net-$$"
+single_cid=""
+multi_cid=""
+driver_cid=""
 cleanup() {
-    ((keep)) || rm -rf "$work"
+    for cid in "$driver_cid" "$multi_cid" "$single_cid"; do
+        if [[ -n "$cid" ]]; then
+            "$runtime" rm -f "$cid" >/dev/null 2>&1 || true
+        fi
+    done
+    "$runtime" network rm -f "$net" >/dev/null 2>&1 || true
+    if ! ((keep)); then
+        chmod -R u+w "$work" >/dev/null 2>&1 || true
+        rm -rf "$work"
+    fi
     "$runtime" rmi -f "$image" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -103,18 +117,42 @@ if [[ "$runtime" == podman ]]; then
     map=(--userns=keep-id:uid=65532,gid=65532)
 fi
 
+# Verify that the official container image packages riffdb, riffdbd, and
+# riffdb-driverd so deployments do not need to extract riffdb-driverd from an
+# npm package.
+for binary in riffdb riffdbd riffdb-driverd; do
+    "$runtime" run --rm --read-only --network=none --user 65532:65532 \
+        "$image" "/usr/local/bin/$binary" --version >/dev/null
+done
+
+wait_container_ready() {
+    local cid="$1"
+    local log_out="$2"
+    local deadline=$((SECONDS + 60))
+    while (( SECONDS < deadline )); do
+        "$runtime" logs "$cid" >"$log_out" 2>&1 || true
+        if grep -q 'riffdbd-ready-v1' "$log_out"; then
+            return 0
+        fi
+        if ! "$runtime" inspect -f '{{.State.Running}}' "$cid" 2>/dev/null | grep -q true; then
+            break
+        fi
+        sleep 0.25
+    done
+    "$runtime" logs "$cid" >"$log_out" 2>&1 || true
+    return 1
+}
+
 log="$work/riffdbd.log"
-set +e
-timeout 120 "$runtime" run --rm --read-only --user 65532:65532 "${map[@]}" \
+single_cid="$("$runtime" run -d --read-only --user 65532:65532 "${map[@]}" \
     -v "$work/cfg/riffdbd.toml:/etc/riffdb/riffdbd.toml:ro,Z" \
     -v "$work/secrets:/run/secrets:ro,Z" \
     -v "$work/bootstrap:/run/bootstrap:Z" \
     -v "$work/data:/var/lib/riffdb/data:Z" \
     -v "$work/backups:/var/lib/riffdb/backups:Z" \
-    "$image" riffdbd --config /etc/riffdb/riffdbd.toml >"$log" 2>&1
-set -e
+    "$image" riffdbd --config /etc/riffdb/riffdbd.toml)"
 
-if ! grep -q 'riffdbd-ready-v1' "$log"; then
+if ! wait_container_ready "$single_cid" "$log"; then
     echo "the release container did not reach its ready boundary" >&2
     echo "--- container output ---" >&2
     tail -20 "$log" >&2
@@ -124,11 +162,732 @@ if ! grep -q 'riffdbd-ready-v1' "$log"; then
     fi
     exit 1
 fi
+"$runtime" stop -t 10 "$single_cid" >/dev/null
+"$runtime" rm -f "$single_cid" >/dev/null
+single_cid=""
 
 # Derived state must land inside a mounted volume, not on the read-only root.
 [[ -d "$work/data/projections" ]] || {
     echo "the projections root was not created inside the mounted data volume" >&2
     exit 1
 }
+
+# Rehearse the consolidated 5-database container recipe on a clean volume:
+# 1. Self-contained key + TLS provisioning inside the image without openssl/curl.
+# 2. Clean-volume startup with nested backup_root paths (`data/backups/<db>`)
+#    where intermediate parent `data/backups` was not pre-created.
+# 3. Loopback `capability bootstrap --operator` inside the server container's
+#    network namespace, plus safe idempotent rerun.
+# 4. Adapter artifact packaging & extraction (`@riffdb/better-auth` tarball,
+#    `openfga-riffdb` archive, and `riffdb-langgraph` / `riffdb-mlflow` wheel
+#    installation into read-only `site-packages` + `*-deployment --copy-to`
+#    when sibling checkouts exist, with in-repo fixture fallback).
+# 5. Service-name deployment (`https://riffdbd:7443 --tls-server-name riffdbd`)
+#    on a container bridge network for all 5 applications, remote-identity hash
+#    verification, `riffdb-driverd` container connection over `https://riffdbd:7443`,
+#    and real command + query operations over `/run/riffdb/driver.sock` and
+#    direct TLS across all 5 databases.
+# 6. Retained-state container restart preserving all 5 databases, credentials,
+#    committed application state, and idempotent command replay.
+"$runtime" network create "$net" >/dev/null
+
+multi="$work/multi"
+mkdir -p "$multi/secrets" "$multi/data" "$multi/runtime" "$multi/socket" "$multi/public" "$multi/apps" "$multi/creds/langgraph" "$multi/creds/mlflow"
+chmod 0700 "$multi/secrets" "$multi/runtime" "$multi/socket" "$multi/creds" "$multi/creds/langgraph" "$multi/creds/mlflow"
+chmod 0755 "$multi/public" "$multi/apps"
+
+adapter_parent="${RIFFDB_ADAPTER_PARENT:-}"
+if [[ -z "$adapter_parent" ]]; then
+    primary_root="$(git worktree list --porcelain 2>/dev/null | awk 'NR==1 {print $2}')"
+    for candidate_parent in "${primary_root:+$(dirname "$primary_root")}" "$(dirname "$repo_root")"; do
+        if [[ -n "$candidate_parent" && -f "$candidate_parent/riffdb-langgraph/hatch_build.py" && -x "$candidate_parent/riffdb-langgraph/.venv/bin/python" && -x "$candidate_parent/riffdb-mlflow/.venv/bin/python" ]]; then
+            adapter_parent="$candidate_parent"
+            break
+        fi
+    done
+fi
+
+cp -R fixtures/announcement-readiness/todos "$multi/apps/todo"
+role_todo="TodoApplication"
+
+pkg_stage="$work/pkg-stage"
+mkdir -m 0700 -p "$pkg_stage"
+
+if [[ -n "$adapter_parent" && -d "$adapter_parent/riffdb-better-auth" ]] && command -v npm >/dev/null 2>&1; then
+    mkdir -m 0700 -p "$pkg_stage/npm-home" "$pkg_stage/npm-cache" "$pkg_stage/better-auth-pack"
+    ba_tgz="$(
+        cd "$pkg_stage/better-auth-pack"
+        PATH="$adapter_parent/riffdb-better-auth/node_modules/.bin:$PATH" \
+            HOME="$pkg_stage/npm-home" npm_config_cache="$pkg_stage/npm-cache" \
+            npm pack --silent --ignore-scripts "$adapter_parent/riffdb-better-auth"
+    )"
+    mkdir -p "$multi/apps/better-auth"
+    tar -xzf "$pkg_stage/better-auth-pack/$ba_tgz" -C "$multi/apps/better-auth" --strip-components=1
+    role_better_auth="BetterAuthServer"
+else
+    cp -R fixtures/adapters/better-auth "$multi/apps/better-auth"
+    role_better_auth="BetterAuthApplication"
+fi
+
+if [[ -n "$adapter_parent" && -d "$adapter_parent/riffdb-openfga" ]]; then
+    tar -czf "$pkg_stage/openfga.tgz" -C "$adapter_parent/riffdb-openfga" \
+        riffdb.application.json riffdb.application.lock.json riffdb.toml riffdb generated
+    mkdir -p "$multi/apps/openfga"
+    tar -xzf "$pkg_stage/openfga.tgz" -C "$multi/apps/openfga"
+    role_openfga="OpenFGAServer"
+else
+    cp -R fixtures/driver/conformance-app "$multi/apps/openfga"
+    role_openfga="DriverConformanceApplication"
+fi
+
+if [[ -n "$adapter_parent" && -f "$adapter_parent/riffdb-langgraph/hatch_build.py" && -f "$adapter_parent/riffdb-mlflow/hatch_build.py" ]] && command -v uv >/dev/null 2>&1; then
+    mkdir -m 0700 -p "$pkg_stage/wheels"
+    uv build --wheel --quiet --out-dir "$pkg_stage/wheels" "$adapter_parent/riffdb-langgraph"
+    uv build --wheel --quiet --out-dir "$pkg_stage/wheels" "$adapter_parent/riffdb-mlflow"
+    uv venv --quiet "$pkg_stage/ro-lg-venv"
+    uv venv --quiet "$pkg_stage/ro-ml-venv"
+    ro_lg_sp="$(find "$pkg_stage/ro-lg-venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
+    ro_ml_sp="$(find "$pkg_stage/ro-ml-venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
+    lg_dep_sp="$(find "$adapter_parent/riffdb-langgraph/.venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
+    ml_dep_sp="$(find "$adapter_parent/riffdb-mlflow/.venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
+    printf '%s\n' "$lg_dep_sp" > "$ro_lg_sp/_deps.pth"
+    printf '%s\n' "$ml_dep_sp" > "$ro_ml_sp/_deps.pth"
+    uv pip install --quiet --python "$pkg_stage/ro-lg-venv/bin/python" --no-deps "$pkg_stage/wheels"/riffdb_langgraph-*.whl
+    uv pip install --quiet --python "$pkg_stage/ro-ml-venv/bin/python" --no-deps "$pkg_stage/wheels"/riffdb_mlflow-*.whl
+    chmod -R a-w "$ro_lg_sp" "$ro_ml_sp"
+    lg_in_place="$("$pkg_stage/ro-lg-venv/bin/riffdb-langgraph-deployment")"
+    ml_in_place="$("$pkg_stage/ro-ml-venv/bin/riffdb-mlflow-deployment")"
+    case "$lg_in_place" in
+        "$ro_lg_sp"/*) ;;
+        *) echo "riffdb-langgraph-deployment fell back outside read-only site-packages: $lg_in_place" >&2; exit 1 ;;
+    esac
+    case "$ml_in_place" in
+        "$ro_ml_sp"/*) ;;
+        *) echo "riffdb-mlflow-deployment fell back outside read-only site-packages: $ml_in_place" >&2; exit 1 ;;
+    esac
+    "$pkg_stage/ro-lg-venv/bin/riffdb-langgraph-deployment" --copy-to "$multi/apps/langgraph" >/dev/null
+    "$pkg_stage/ro-ml-venv/bin/riffdb-mlflow-deployment" --copy-to "$multi/apps/mlflow" >/dev/null
+    chmod -R u+w "$ro_lg_sp" "$ro_ml_sp"
+    role_langgraph="LangGraphCheckpointer"
+    role_mlflow="MLflowTrackingServer"
+else
+    cp -R fixtures/adapters/operational-conformance "$multi/apps/langgraph"
+    cp -R fixtures/adapters/mlflow "$multi/apps/mlflow"
+    role_langgraph="AdapterOperationalApplication"
+    role_mlflow="MlflowSchedulerWorker"
+fi
+
+for db in todo better-auth openfga langgraph mlflow; do
+    app_dir="$multi/apps/$db"
+    chmod -R u+rwX "$app_dir"
+    target/release/riffdb application lock "$app_dir/riffdb.application.json" --write >/dev/null
+    target/release/riffdb application generate "$app_dir/riffdb.application.json" --locked >/dev/null
+    target/release/riffdb application lock "$app_dir/riffdb.application.json" --write >/dev/null
+done
+chmod -R a+rX,go-w "$multi/apps"
+
+"$runtime" run --rm --read-only --user 65532:65532 "${map[@]}" \
+    -v "$multi/secrets:/var/lib/riffdb/secrets:Z" \
+    -v "$multi/public:/var/lib/riffdb/public:Z" \
+    "$image" /bin/sh -eu -c '
+        S=/var/lib/riffdb/secrets
+        umask 077
+        hex32() { od -An -tx1 -N32 /dev/urandom | tr -d " \n"; }
+        printf "riffdb-capability-digest-keys-v1\n1:%s\n" "$(hex32)" > "$S/capability.keys"
+        printf "riffdb-idempotency-digest-keys-v1\n1:%s\n" "$(hex32)" > "$S/idempotency.keys"
+        chmod 0600 "$S/capability.keys" "$S/idempotency.keys"
+        riffdb tls issue --out-dir "$S/tls" --san-dns riffdbd --san-dns localhost --san-ip 127.0.0.1 >/dev/null
+        chmod 0644 "$S/tls/ca.pem" "$S/tls/server.pem"
+        chmod 0600 "$S/tls/server.key"
+        chmod 0755 "$S/tls"
+        cp "$S/tls/ca.pem" /var/lib/riffdb/public/ca.pem
+        chmod 0644 /var/lib/riffdb/public/ca.pem
+        {
+            cat <<TOML
+[server]
+audience = "riffdb-multi-db-check"
+capability_keys = "$S/capability.keys"
+idempotency_keys = "$S/idempotency.keys"
+
+[server.application_listener]
+mode = "direct_tls"
+listen = "0.0.0.0:7443"
+public_endpoint = "https://riffdbd:7443"
+certificate_chain = "$S/tls/server.pem"
+private_key = "$S/tls/server.key"
+TOML
+            for db in todo better-auth openfga langgraph mlflow; do
+                cat <<TOML
+
+[databases.$db]
+path = "/var/lib/riffdb/data/$db.redb"
+backup_root = "/var/lib/riffdb/data/backups/$db"
+projections_root = "/var/lib/riffdb/data/projections/$db"
+environment = "development"
+
+[databases.$db.outbox]
+kind = "durable_local"
+directory = "/var/lib/riffdb/data/outbox/$db"
+quota_encoded_bytes = 268435456
+TOML
+            done
+        } > "$S/riffdbd.toml"
+        chmod 0600 "$S/riffdbd.toml"
+    '
+
+run_bootstrap_pass() {
+    local cid="$1"
+    "$runtime" run --rm --read-only --user 65532:65532 "${map[@]}" \
+        --network "container:$cid" \
+        -v "$multi/secrets:/var/lib/riffdb/secrets:ro,Z" \
+        -v "$multi/runtime:/var/lib/riffdb/runtime:Z" \
+        "$image" /bin/sh -eu -c '
+            CA=/var/lib/riffdb/secrets/tls/ca.pem
+            OP=/var/lib/riffdb/runtime/operator
+            mkdir -p "$OP" && chmod 0700 "$OP"
+            for db in todo better-auth openfga langgraph mlflow; do
+                cred="$OP/$db.credential"
+                if [ -s "$cred" ]; then
+                    riffdb --output json --endpoint https://127.0.0.1:7443 \
+                        --tls-trust-root "$CA" --database "$db" \
+                        --credential-file "$cred" server health >/dev/null
+                    continue
+                fi
+                out="$(riffdb --output json --endpoint https://127.0.0.1:7443 \
+                    --tls-trust-root "$CA" --database "$db" \
+                    capability bootstrap --operator --lifetime-seconds 2592000 \
+                    --bearer-output "$cred")"
+                case "$out" in
+                    *\"status\":\"created\"*) ;;
+                    *) rm -f "$cred"; echo "$out" >&2; exit 1 ;;
+                esac
+                riffdb --output json --endpoint https://127.0.0.1:7443 \
+                    --tls-trust-root "$CA" --database "$db" \
+                    --credential-file "$cred" server health >/dev/null
+            done
+        '
+}
+
+run_deploy_pass() {
+    "$runtime" run --rm --read-only --user 65532:65532 "${map[@]}" \
+        --network "$net" \
+        -v "$multi/public:/var/lib/riffdb/public:Z" \
+        -v "$multi/runtime:/var/lib/riffdb/runtime:Z" \
+        -v "$multi/creds/langgraph:/var/lib/riffdb/creds/langgraph:Z" \
+        -v "$multi/creds/mlflow:/var/lib/riffdb/creds/mlflow:Z" \
+        -v "$multi/apps:/opt/riffdb-apps:ro,Z" \
+        "$image" /bin/sh -eu -c "
+            CA=/var/lib/riffdb/public/ca.pem
+            RT=/var/lib/riffdb/runtime
+            APPS=/opt/riffdb-apps
+            DRIVER_CONF=\"\$RT/driver/driverd.toml\"
+            SOCKET=/run/riffdb/driver.sock
+            ENV_OUT=/var/lib/riffdb/public
+            mkdir -p \"\$RT/deployments\" \"\$RT/driver\" \"\$RT/roles\"
+            chmod 0700 \"\$RT/deployments\" \"\$RT/driver\" \"\$RT/roles\"
+            deploy() {
+                db=\"\$1\"; role=\"\$2\"; cred=\"\$3\"
+                riffdb --output json --endpoint https://riffdbd:7443 \
+                    --tls-trust-root \"\$CA\" --tls-server-name riffdbd \
+                    --database \"\$db\" --credential-file \"\$RT/operator/\$db.credential\" \
+                    application deploy \"\$APPS/\$db/riffdb.application.json\" \
+                    --lock \"\$APPS/\$db/riffdb.application.lock.json\" \
+                    --provision-role \"\$role\" \
+                    --deployment-dir \"\$RT/deployments\" \
+                    --credential-output \"\$cred\" \
+                    --driver-config-output \"\$DRIVER_CONF\" \
+                    --driver-socket \"\$SOCKET\" \
+                    --driver-env-output \"\$ENV_OUT/\$db.env\" >/dev/null
+            }
+            deploy todo        '$role_todo'        \"\$RT/roles/todo.credential\"
+            deploy better-auth '$role_better_auth' \"\$RT/roles/better-auth.credential\"
+            deploy openfga     '$role_openfga'     \"\$RT/roles/openfga.credential\"
+            deploy langgraph   '$role_langgraph'   /var/lib/riffdb/creds/langgraph/langgraph.credential
+            deploy mlflow      '$role_mlflow'      /var/lib/riffdb/creds/mlflow/mlflow.credential
+            chmod 0644 \"\$ENV_OUT\"/*.env
+        "
+}
+
+exercise_deployed_topology() {
+    local phase="$1"
+    python3 - "$multi" "$phase" <<'PY'
+import base64
+import hashlib
+import json
+from pathlib import Path
+import socket
+import struct
+import sys
+
+multi = Path(sys.argv[1])
+phase = sys.argv[2]
+sock_path = multi / "socket/driver.sock"
+expected_remote_hash = hashlib.sha256(b"https://riffdbd:7443|riffdbd").hexdigest()
+
+VALUE_REGISTRY_HASH = "8e1681ddf5e6a82e7fa646f9737128ad7e36f54f8b5846ac6e33e732125407e5"
+ERROR_REGISTRY_HASH = "b94d685ecbc18f2369a2bfa1a53139d06100699c4ee41b31c86d6a7e17039850"
+PROTOCOL_VERSION = 4
+
+driver_toml = (multi / "runtime/driver/driverd.toml").read_text(encoding="utf-8")
+if driver_toml.count("[[applications]]") != 5:
+    raise SystemExit(f"expected 5 [[applications]] in driverd.toml, got:\n{driver_toml}")
+if 'endpoint = "https://riffdbd:7443"' not in driver_toml or 'tls_server_name = "riffdbd"' not in driver_toml:
+    raise SystemExit(f"driverd.toml does not pin service-name endpoint https://riffdbd:7443:\n{driver_toml}")
+
+def parse_env(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+def roundtrip(sock: socket.socket, payload: dict) -> dict:
+    raw = json.dumps(payload).encode("utf-8")
+    sock.sendall(struct.pack(">I", len(raw)) + raw)
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = sock.recv(4 - len(hdr))
+        if not chunk:
+            raise RuntimeError("truncated frame header from driver.sock")
+        hdr += chunk
+    (length,) = struct.unpack(">I", hdr)
+    body = b""
+    while len(body) < length:
+        chunk = sock.recv(length - len(body))
+        if not chunk:
+            raise RuntimeError("truncated frame body from driver.sock")
+        body += chunk
+    return json.loads(body.decode("utf-8"))
+
+def find_op(catalog: dict, lock: dict, role_name: str, kind: str, op_symbol: str) -> tuple[str, str]:
+    role_entry = next(r for r in lock["roles"] if r["definition"]["name"] == role_name)
+    if kind == "command":
+        plan_hash = next(c["plan_hash"] for c in role_entry["definition"]["commands"] if c["name"] == op_symbol)
+        pub_name = next(c["name"] for c in catalog["commands"] if c["operation_name"] == op_symbol)
+        return pub_name, plan_hash
+    plan_hash = next(q["plan_hash"] for q in role_entry["definition"]["queries"] if q["name"] == op_symbol)
+    all_q = list(catalog.get("tools", [])) + list(catalog.get("sdk_tools", []))
+    pub_name = next(q["name"] for q in all_q if q["operation_name"] == op_symbol)
+    return pub_name, plan_hash
+
+b32 = base64.b64encode(b"\x11" * 32).decode("ascii")
+b_empty = base64.b64encode(b"").decode("ascii")
+b_cp = base64.b64encode(b'{"v":1}').decode("ascii")
+ts_val = {"type": "timestamp", "value": {"seconds": "1700000000", "nanos": 0}}
+ts_future = {"type": "timestamp", "value": {"seconds": "1893456000", "nanos": 0}}
+
+OperationsByLineage = {
+    "AnnouncementTodos": (
+        "CreateTodo",
+        {
+            "request_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000101"},
+            "workspace_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000102"},
+            "todo_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000103"},
+            "owner_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000104"},
+            "title": {"type": "string", "value": "qualify container topology"},
+        },
+        "GetTodo",
+        {
+            "workspace_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000102"},
+            "todo_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000103"},
+        },
+    ),
+    "RiffDBBetterAuthCore": (
+        "CreateUser",
+        {
+            "request_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000201"},
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000202"},
+            "id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000203"},
+            "name": {"type": "string", "value": "Ada Lovelace"},
+            "email": {"type": "string", "value": "ada@example.com"},
+            "email_verified": {"type": "bool", "value": True},
+            "image": {"type": "null"},
+            "created_at": ts_val,
+            "updated_at": ts_val,
+        },
+        "FindUserById",
+        {
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000202"},
+            "id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000203"},
+        },
+    ),
+    "BetterAuthAcceptance": (
+        "CreateUserAccountSessions",
+        {
+            "request_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000211"},
+            "signups": {
+                "type": "list",
+                "value": [
+                    {
+                        "type": "record",
+                        "value": {
+                            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000212"},
+                            "user_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000213"},
+                            "account_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000214"},
+                            "session_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000215"},
+                            "email": {"type": "string", "value": "ada@example.com"},
+                            "provider": {"type": "string", "value": "credential"},
+                            "provider_account_id": {"type": "string", "value": "acct-1"},
+                            "token_digest": {"type": "string", "value": "tok-1"},
+                            "expires_at": ts_future,
+                        },
+                    }
+                ],
+            },
+        },
+        "GetUser",
+        {
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000212"},
+            "user_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000213"},
+        },
+    ),
+    "RiffDBOpenFGA": (
+        "CreateStore",
+        {
+            "request_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000301"},
+            "registry_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000302"},
+            "store_id": {"type": "string", "value": "01HV8G7Z8B0000000000000001"},
+            "name": {"type": "string", "value": "qual-store"},
+        },
+        "GetStore",
+        {
+            "registry_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000302"},
+            "store_id": {"type": "string", "value": "01HV8G7Z8B0000000000000001"},
+        },
+    ),
+    "DriverConformance": (
+        "CreateItem",
+        {
+            "idempotency_key": {"type": "string", "value": "idem-openfga-fallback-1"},
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000311"},
+            "item_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000312"},
+            "title": {"type": "string", "value": "fallback-item"},
+            "token_digest": {"type": "string", "value": "digest-1"},
+        },
+        "ItemPage",
+        {
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000311"},
+            "item_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000312"},
+        },
+    ),
+    "RiffDBLangGraph": (
+        "PutCheckpoint",
+        {
+            "request_id": {"type": "string", "value": "lg-req-0001"},
+            "scope": {"type": "string", "value": "global"},
+            "thread_id": {"type": "string", "value": "thread-1"},
+            "checkpoint_ns": {"type": "string", "value": ""},
+            "checkpoint_id": {"type": "string", "value": "cp-0001"},
+            "parent_checkpoint_id": {"type": "null"},
+            "checkpoint_serde_type": {"type": "string", "value": "json"},
+            "checkpoint_payload": {"type": "bytes", "value": b_cp},
+            "metadata_serde_type": {"type": "string", "value": "json"},
+            "metadata_payload": {"type": "bytes", "value": b_cp},
+        },
+        "GetLatestCheckpoint",
+        {
+            "scope": {"type": "string", "value": "global"},
+            "thread_id": {"type": "string", "value": "thread-1"},
+            "checkpoint_ns": {"type": "string", "value": ""},
+        },
+    ),
+    "AdapterOperationalConformance": (
+        "CreateInventoryRecordMissing",
+        {
+            "request_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000411"},
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000412"},
+            "record_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000413"},
+            "tie_rank": {"type": "u64", "value": "1"},
+        },
+        "ExactDocumentsContainsAsc",
+        {
+            "site_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000412"},
+            "needle": {"type": "string", "value": "doc"},
+            "limit": {"type": "u64", "value": "10"},
+            "offset": {"type": "u64", "value": "0"},
+            "document_id": {"type": "null"},
+        },
+    ),
+    "RiffDBMLflow": (
+        "CreateExperiment",
+        {
+            "request_id": {"type": "string", "value": "mlflow-req-0001"},
+            "experiment_id": {"type": "u64", "value": "1"},
+            "name": {"type": "string", "value": "qual-experiment"},
+            "name_digest": {"type": "bytes", "value": b32},
+            "artifact_location": {"type": "string", "value": "mlflow-artifacts:/1"},
+            "packed_tags": {"type": "bytes", "value": b_empty},
+            "is_gateway": {"type": "bool", "value": False},
+        },
+        "GetExperiment",
+        {
+            "scope": {"type": "string", "value": "global"},
+            "experiment_id": {"type": "u64", "value": "1"},
+        },
+    ),
+    "MlflowScheduler": (
+        "ClaimRun",
+        {
+            "request_key": {"type": "string", "value": "mlflow-sched-req-1"},
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000511"},
+            "run_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000512"},
+            "owner_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000513"},
+            "duration": {"type": "u64", "value": "60"},
+            "expected_revision": {"type": "u64", "value": "0"},
+        },
+        "DueRun",
+        {
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000511"},
+            "run_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000512"},
+        },
+    ),
+}
+
+for db in ("todo", "better-auth", "openfga", "langgraph", "mlflow"):
+    env_map = parse_env(multi / "public" / f"{db}.env")
+    if env_map.get("RIFFDB_REMOTE_HASH") != expected_remote_hash:
+        raise SystemExit(
+            f"{db}.env RIFFDB_REMOTE_HASH mismatch: got {env_map.get('RIFFDB_REMOTE_HASH')!r}, "
+            f"expected {expected_remote_hash!r}"
+        )
+    lock_doc = json.loads((multi / "apps" / db / "riffdb.application.lock.json").read_text(encoding="utf-8"))
+    catalog_doc = json.loads((multi / "runtime/deployments" / db / "operation-catalog.json").read_text(encoding="utf-8"))
+    lineage = env_map["RIFFDB_LINEAGE"]
+    role_name = env_map["RIFFDB_ROLE"]
+    cmd_sym, cmd_input, qry_sym, qry_input = OperationsByLineage[lineage]
+    cmd_op, cmd_hash = find_op(catalog_doc, lock_doc, role_name, "command", cmd_sym)
+    qry_op, qry_hash = find_op(catalog_doc, lock_doc, role_name, "query", qry_sym)
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(15.0)
+        s.connect(str(sock_path))
+        hs = roundtrip(
+            s,
+            {
+                "type": "handshake",
+                "request_id": f"hs-{phase}-{db}",
+                "protocol_version": PROTOCOL_VERSION,
+                "application_manifest_hash": env_map["RIFFDB_MANIFEST_HASH"],
+                "operation_catalog_hash": env_map["RIFFDB_CATALOG_HASH"],
+                "contract_lineage": lineage,
+                "contract_version": int(env_map["RIFFDB_CONTRACT_VERSION"]),
+                "contract_bundle_hash": env_map["RIFFDB_BUNDLE_HASH"],
+                "value_registry_hash": VALUE_REGISTRY_HASH,
+                "error_registry_hash": ERROR_REGISTRY_HASH,
+                "database": db,
+                "role": role_name,
+                "role_definition_hash": env_map["RIFFDB_ROLE_HASH"],
+                "remote_identity_hash": env_map["RIFFDB_REMOTE_HASH"],
+            },
+        )
+        if hs.get("type") != "handshake" or hs.get("remote_identity_hash") != expected_remote_hash:
+            raise SystemExit(f"driver handshake failed for {db} ({phase}): {hs}")
+
+        if phase == "post-restart":
+            # Verify retained state is immediately readable BEFORE replaying the command.
+            pre_q = roundtrip(
+                s,
+                {
+                    "type": "invoke",
+                    "request_id": f"pre-q-{phase}-{db}",
+                    "operation": qry_op,
+                    "input_schema_hash": qry_hash,
+                    "input": qry_input,
+                    "options": {
+                        "deadline_millis": 10000,
+                        "maximum_attempts": 3,
+                        "read_after_commit": None,
+                        "cursor": None,
+                    },
+                },
+            )
+            if pre_q.get("type") != "result":
+                raise SystemExit(f"retained-state query failed on {db} after restart: {pre_q}")
+            pre_outcome = pre_q["value"]["value"]["outcome"]["value"]
+            if lineage not in ("AdapterOperationalConformance", "MlflowScheduler") and pre_outcome != "Found":
+                raise SystemExit(f"expected retained Found outcome on {db} after restart, got: {pre_q}")
+
+        cmd_res = roundtrip(
+            s,
+            {
+                "type": "invoke",
+                "request_id": f"cmd-{phase}-{db}",
+                "operation": cmd_op,
+                "input_schema_hash": cmd_hash,
+                "input": cmd_input,
+                "options": {
+                    "deadline_millis": 10000,
+                    "maximum_attempts": 3,
+                    "read_after_commit": None,
+                    "cursor": None,
+                },
+            },
+        )
+        if cmd_res.get("type") != "result":
+            raise SystemExit(f"driver command {cmd_op} failed on {db} ({phase}): {cmd_res}")
+        expected_replayed = phase == "post-restart"
+        if cmd_res.get("replayed") is not expected_replayed:
+            raise SystemExit(
+                f"unexpected replayed={cmd_res.get('replayed')} on {db} ({phase}), expected {expected_replayed}: {cmd_res}"
+            )
+
+        qry_res = roundtrip(
+            s,
+            {
+                "type": "invoke",
+                "request_id": f"qry-{phase}-{db}",
+                "operation": qry_op,
+                "input_schema_hash": qry_hash,
+                "input": qry_input,
+                "options": {
+                    "deadline_millis": 10000,
+                    "maximum_attempts": 3,
+                    "read_after_commit": cmd_res.get("application_head"),
+                    "cursor": None,
+                },
+            },
+        )
+        if qry_res.get("type") != "result":
+            raise SystemExit(f"driver query {qry_op} failed on {db} ({phase}): {qry_res}")
+        outcome = qry_res["value"]["value"]["outcome"]["value"]
+        if lineage not in ("AdapterOperationalConformance", "MlflowScheduler") and outcome != "Found":
+            raise SystemExit(f"expected Found outcome on {db} ({phase}), got: {qry_res}")
+PY
+
+    # Also verify direct-TLS application queries over the service-name endpoint (`https://riffdbd:7443`)
+    # from a client container on the bridge network using the provisioned role credentials.
+    if [[ "$role_langgraph" == "LangGraphCheckpointer" && "$role_mlflow" == "MLflowTrackingServer" ]]; then
+        printf '{"scope":"global","thread_id":"thread-1","checkpoint_ns":""}\n' > "$multi/public/lg-query.json"
+        printf '{"scope":"global","experiment_id":1}\n' > "$multi/public/ml-query.json"
+        chmod 0644 "$multi/public/lg-query.json" "$multi/public/ml-query.json"
+        "$runtime" run --rm --read-only --user 65532:65532 "${map[@]}" \
+            --network "$net" \
+            -v "$multi/public:/var/lib/riffdb/public:ro,Z" \
+            -v "$multi/creds/langgraph:/var/lib/riffdb/creds/langgraph:ro,Z" \
+            -v "$multi/creds/mlflow:/var/lib/riffdb/creds/mlflow:ro,Z" \
+            -v "$multi/apps:/opt/riffdb-apps:ro,Z" \
+            "$image" /bin/sh -eu -c '
+                lg_out="$(cd /opt/riffdb-apps/langgraph && riffdb --output json \
+                    --endpoint https://riffdbd:7443 \
+                    --tls-trust-root /var/lib/riffdb/public/ca.pem \
+                    --tls-server-name riffdbd \
+                    --database langgraph \
+                    --credential-file /var/lib/riffdb/creds/langgraph/langgraph.credential \
+                    query run-named GetLatestCheckpoint \
+                    --parameters /var/lib/riffdb/public/lg-query.json)"
+                case "$lg_out" in
+                    *\"cp-0001\"*\"outcome\":\"Found\"*) ;;
+                    *) echo "direct-TLS LangGraph query failed: $lg_out" >&2; exit 1 ;;
+                esac
+                ml_out="$(cd /opt/riffdb-apps/mlflow && riffdb --output json \
+                    --endpoint https://riffdbd:7443 \
+                    --tls-trust-root /var/lib/riffdb/public/ca.pem \
+                    --tls-server-name riffdbd \
+                    --database mlflow \
+                    --credential-file /var/lib/riffdb/creds/mlflow/mlflow.credential \
+                    query run-named GetExperiment \
+                    --parameters /var/lib/riffdb/public/ml-query.json)"
+                case "$ml_out" in
+                    *\"qual-experiment\"*\"outcome\":\"Found\"*) ;;
+                    *) echo "direct-TLS MLflow query failed: $ml_out" >&2; exit 1 ;;
+                esac
+            '
+    fi
+}
+
+start_multi_driverd() {
+    driver_cid="$("$runtime" run -d --read-only --user 65532:65532 "${map[@]}" \
+        --network "$net" \
+        -v "$multi/public:/var/lib/riffdb/public:ro,Z" \
+        -v "$multi/runtime:/var/lib/riffdb/runtime:ro,Z" \
+        -v "$multi/creds/langgraph:/var/lib/riffdb/creds/langgraph:ro,Z" \
+        -v "$multi/creds/mlflow:/var/lib/riffdb/creds/mlflow:ro,Z" \
+        -v "$multi/apps:/opt/riffdb-apps:ro,Z" \
+        -v "$multi/socket:/run/riffdb:Z" \
+        "$image" riffdb-driverd /var/lib/riffdb/runtime/driver/driverd.toml)"
+
+    local socket_deadline=$((SECONDS + 30))
+    while (( SECONDS < socket_deadline )); do
+        if [[ -S "$multi/socket/driver.sock" ]]; then
+            return 0
+        fi
+        if ! "$runtime" inspect -f '{{.State.Running}}' "$driver_cid" 2>/dev/null | grep -q true; then
+            break
+        fi
+        sleep 0.2
+    done
+    echo "riffdb-driverd container did not create /run/riffdb/driver.sock" >&2
+    "$runtime" logs "$driver_cid" >&2 || true
+    exit 1
+}
+
+multi_log="$work/multi-riffdbd.log"
+multi_cid="$("$runtime" run -d --read-only --user 65532:65532 "${map[@]}" \
+    --network "$net" --network-alias riffdbd --hostname riffdbd \
+    -v "$multi/secrets:/var/lib/riffdb/secrets:ro,Z" \
+    -v "$multi/data:/var/lib/riffdb/data:Z" \
+    "$image" riffdbd --config /var/lib/riffdb/secrets/riffdbd.toml)"
+
+if ! wait_container_ready "$multi_cid" "$multi_log"; then
+    echo "multi-database container did not reach its ready boundary" >&2
+    cat "$multi_log" >&2
+    exit 1
+fi
+
+for db in todo better-auth openfga langgraph mlflow; do
+    [[ -d "$multi/data/backups/$db" ]] || {
+        echo "missing prepared backup_root directory for $db" >&2
+        exit 1
+    }
+    [[ -d "$multi/data/projections/$db" ]] || {
+        echo "missing prepared projections_root directory for $db" >&2
+        exit 1
+    }
+done
+
+# Initial loopback bootstrap pass, idempotent bootstrap rerun, service-name deploy pass, and idempotent deploy rerun.
+run_bootstrap_pass "$multi_cid"
+run_bootstrap_pass "$multi_cid"
+run_deploy_pass
+run_deploy_pass
+
+# Start riffdb-driverd on the bridge network and exercise real operations across all 5 applications.
+start_multi_driverd
+exercise_deployed_topology "initial"
+
+"$runtime" stop -t 10 "$driver_cid" >/dev/null
+"$runtime" rm -f "$driver_cid" >/dev/null
+driver_cid=""
+rm -f "$multi/socket/driver.sock"
+
+# Retained-state restart: stop cleanly, start fresh riffdbd and riffdb-driverd
+# containers on the same volumes and bridge network, and verify the retained
+# databases, credentials, idempotent deploy rerun, committed state, and
+# idempotent command replay all succeed without re-bootstrapping.
+"$runtime" stop -t 25 "$multi_cid" >/dev/null
+"$runtime" rm -f "$multi_cid" >/dev/null
+multi_cid="$("$runtime" run -d --read-only --user 65532:65532 "${map[@]}" \
+    --network "$net" --network-alias riffdbd --hostname riffdbd \
+    -v "$multi/secrets:/var/lib/riffdb/secrets:ro,Z" \
+    -v "$multi/data:/var/lib/riffdb/data:Z" \
+    "$image" riffdbd --config /var/lib/riffdb/secrets/riffdbd.toml)"
+
+if ! wait_container_ready "$multi_cid" "$multi_log"; then
+    echo "multi-database container did not reach ready boundary after restart" >&2
+    cat "$multi_log" >&2
+    exit 1
+fi
+run_bootstrap_pass "$multi_cid"
+run_deploy_pass
+start_multi_driverd
+exercise_deployed_topology "post-restart"
+
+"$runtime" stop -t 10 "$driver_cid" >/dev/null
+"$runtime" rm -f "$driver_cid" >/dev/null
+driver_cid=""
+"$runtime" stop -t 25 "$multi_cid" >/dev/null
+"$runtime" rm -f "$multi_cid" >/dev/null
+multi_cid=""
 
 echo "check-container-startup-v1	ready	read-only root, uid 65532, documented volumes only"

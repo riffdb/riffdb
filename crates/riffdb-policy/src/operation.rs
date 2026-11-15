@@ -674,6 +674,7 @@ pub struct ApplicationQueryTarget {
     accesses: Vec<ApplicationQueryAccessRequirement>,
     cost: QueryCostVectorV1,
     bounded_candidate_sources: bool,
+    partition_set_authority: bool,
 }
 
 impl ApplicationQueryTarget {
@@ -707,6 +708,7 @@ impl ApplicationQueryTarget {
             accesses,
             cost,
             bounded_candidate_sources: false,
+            partition_set_authority: false,
         })
     }
 
@@ -741,6 +743,7 @@ impl ApplicationQueryTarget {
             accesses,
             cost,
             bounded_candidate_sources: false,
+            partition_set_authority: true,
         })
     }
 
@@ -751,6 +754,14 @@ impl ApplicationQueryTarget {
     #[must_use]
     pub fn with_bounded_candidate_sources(mut self) -> Self {
         self.bounded_candidate_sources = true;
+        self
+    }
+
+    /// Marks a compiler-proved `PartitionSetIndex` query over an exact partition route.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_partition_set_authority(mut self) -> Self {
+        self.partition_set_authority = true;
         self
     }
 
@@ -830,9 +841,11 @@ impl ApplicationQueryTarget {
     #[doc(hidden)]
     #[must_use]
     pub fn has_partition_set(&self) -> bool {
-        self.accesses
-            .iter()
-            .any(|access| access.maximum_partitions().get() > 1)
+        self.partition_set_authority
+            || self
+                .accesses
+                .iter()
+                .any(|access| access.maximum_partitions().get() > 1)
     }
 }
 

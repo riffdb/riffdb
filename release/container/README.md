@@ -1,14 +1,19 @@
 # Remote container alpha
 
 This directory is a release-derived direct-TLS deployment example. Build the
-two release binaries first, build `Dockerfile`, and place protected runtime
-material in a private directory selected by `RIFFDB_CONTAINER_ROOT`. Set
-`RIFFDB_CONTAINER_UID` and `RIFFDB_CONTAINER_GID` to the owner of that private
-directory (the acceptance script uses the invoking user). The
-certificate must contain `riffdbd` as a DNS SAN. Copy the three TOML templates
-into that directory and keep credentials and private keys mode `0600`.
-The image normalizes the installed binary modes before switching to the
-non-root runtime identity, so the build host's umask does not affect startup.
+three release binaries (`riffdb`, `riffdbd`, and `riffdb-driverd`) first, build
+`Dockerfile`, and place protected runtime material in a private directory
+selected by `RIFFDB_CONTAINER_ROOT`. Set `RIFFDB_CONTAINER_UID` and
+`RIFFDB_CONTAINER_GID` to the owner of that private directory (the acceptance
+script uses the invoking user). The certificate must contain `riffdbd` as a DNS
+SAN. Copy the three TOML templates into that directory and keep credentials and
+private keys mode `0600`.
+The image packages `/usr/local/bin/riffdb`, `/usr/local/bin/riffdbd`,
+`/usr/local/bin/riffdb-driverd`, and `/usr/local/bin/copy-protected`, and
+normalizes the installed binary modes before switching to the non-root runtime
+identity (`65532:65532`), so the build host's umask does not affect startup and
+the same image can run `riffdbd`, `riffdb` CLI provisioning tasks, and the
+`riffdb-driverd` socket host.
 When `docker` is backed by rootless Podman, the acceptance harness adds a
 temporary `keep-id` override for the three RiffDB containers; the checked
 Compose file remains directly compatible with Docker Engine.

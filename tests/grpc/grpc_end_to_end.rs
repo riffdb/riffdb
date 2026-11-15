@@ -218,6 +218,14 @@ struct ProjectionService {
     installation: Mutex<Option<(ApplicationInstallationPlan, ApplicationInstallationCampaign)>>,
     /// Optional residual-stage sink for SpawnDispatch in the gRPC harness.
     read_stage_telemetry: Option<Arc<dyn riffdb_service::ServiceTelemetry>>,
+    authoritative_tuples: Arc<Mutex<AuthoritativeTupleState>>,
+    tuple_commit_notify: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Default)]
+struct AuthoritativeTupleState {
+    head: u64,
+    snapshots: std::collections::BTreeMap<u64, Option<i64>>,
 }
 
 impl riffdb_service::ApplicationInstallationApplication for ProjectionService {
@@ -349,6 +357,8 @@ impl ProjectionService {
             resource_cursors: Mutex::new(ResourceCursorState::default()),
             maintenance_invocations: Mutex::new(Vec::new()),
             installation: Mutex::new(None),
+            authoritative_tuples: Arc::new(Mutex::new(AuthoritativeTupleState::default())),
+            tuple_commit_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -537,6 +547,8 @@ impl riffdb_service::CommandApplication for ProjectionService {
     ) -> ServiceFuture<'_, riffdb_service::ExecuteCommandResult> {
         self.observe(&context, ServiceOperationV1::ExecuteCommand);
         let name = request.command().as_str().to_owned();
+        let authoritative_tuples = Arc::clone(&self.authoritative_tuples);
+        let tuple_commit_notify = Arc::clone(&self.tuple_commit_notify);
         Box::pin(async move {
             match name.as_str() {
                 "Overloaded" => Err(ServiceFailure::from(PublicError::overloaded())),
@@ -546,6 +558,50 @@ impl riffdb_service::CommandApplication for ProjectionService {
                         ValidationPath::root(),
                     )),
                 ))),
+                "WriteTuple" => {
+                    let seq = {
+                        let mut state = authoritative_tuples
+                            .lock()
+                            .expect("authoritative tuple state lock");
+                        state.head += 1;
+                        let seq = state.head;
+                        state.snapshots.insert(seq, Some(1));
+                        seq
+                    };
+                    tuple_commit_notify.notify_waiters();
+                    let result = riffdb_service::ReadOnlyCommandResult::integration_fixture(
+                        ContractLineage::new("transport-residual").expect("lineage"),
+                        ContractVersion::new(1).expect("version"),
+                        PlanHash::from_bytes([0xD1; 32]),
+                        &format!("TupleWrittenAt{seq}"),
+                    )
+                    .expect("fixture write tuple result");
+                    Ok(riffdb_service::ExecuteCommandResult::ReadOnlyExecuted(
+                        result,
+                    ))
+                }
+                "DeleteTuple" => {
+                    let seq = {
+                        let mut state = authoritative_tuples
+                            .lock()
+                            .expect("authoritative tuple state lock");
+                        state.head += 1;
+                        let seq = state.head;
+                        state.snapshots.insert(seq, None);
+                        seq
+                    };
+                    tuple_commit_notify.notify_waiters();
+                    let result = riffdb_service::ReadOnlyCommandResult::integration_fixture(
+                        ContractLineage::new("transport-residual").expect("lineage"),
+                        ContractVersion::new(1).expect("version"),
+                        PlanHash::from_bytes([0xD2; 32]),
+                        &format!("TupleDeletedAt{seq}"),
+                    )
+                    .expect("fixture delete tuple result");
+                    Ok(riffdb_service::ExecuteCommandResult::ReadOnlyExecuted(
+                        result,
+                    ))
+                }
                 // Distinct plan hashes so mirroring/order assertions discriminate.
                 "OkCommandA" => {
                     let result = riffdb_service::ReadOnlyCommandResult::integration_fixture(
@@ -1152,6 +1208,7 @@ impl ProjectionService {
     /// response-encoding stage.
     fn residual_symbolic_query(
         &self,
+        application_head: Option<u64>,
     ) -> ServiceFuture<'_, riffdb_service::ExecuteSymbolicQueryResult> {
         let Some(telemetry) = self.read_stage_telemetry.clone() else {
             return denied();
@@ -1160,6 +1217,8 @@ impl ProjectionService {
         // spawned task; this harness has no spawner, so it records the same
         // stage at service-body entry.
         let submitted = Instant::now();
+        let authoritative_tuples = Arc::clone(&self.authoritative_tuples);
+        let tuple_commit_notify = Arc::clone(&self.tuple_commit_notify);
         Box::pin(async move {
             telemetry.record(
                 riffdb_service::ServiceTelemetryEvent::ReadPipelineStageCompleted {
@@ -1167,7 +1226,58 @@ impl ProjectionService {
                     elapsed: submitted.elapsed(),
                 },
             );
-            Ok(riffdb_service::ExecuteSymbolicQueryResult::transport_residual_fixture())
+            let mut result =
+                riffdb_service::ExecuteSymbolicQueryResult::transport_residual_fixture();
+            if let Some(head) = application_head {
+                let snapshot_value = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let notified = tuple_commit_notify.notified();
+                        {
+                            let state = authoritative_tuples
+                                .lock()
+                                .expect("authoritative tuple state lock");
+                            if state.head >= head {
+                                return state.snapshots.get(&head).copied().flatten();
+                            }
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .map_err(|_| ServiceFailure::DeadlineExceeded)?;
+                let (identity, outcome, _, _, _, _, enum_variant_names, _) =
+                    result.into_response_parts();
+                let identity = identity.with_module_hash_for_test(
+                    riffdb_types::QueryModuleHash::from_bytes([0x33; 32]),
+                );
+                let (outcome, fields) = match snapshot_value {
+                    None => ("NotFound".to_owned(), std::collections::BTreeMap::new()),
+                    Some(object_id) => {
+                        let record = riffdb_service::SymbolicResultRecord::from_shared_for_test(
+                            Arc::from("TupleState"),
+                            std::collections::BTreeMap::from([(
+                                Arc::from("object_id"),
+                                riffdb_types::CanonicalValue::I64(object_id),
+                            )]),
+                        );
+                        (
+                            outcome,
+                            std::collections::BTreeMap::from([(
+                                "tuple".to_owned(),
+                                riffdb_service::SymbolicResultField::One(record),
+                            )]),
+                        )
+                    }
+                };
+                result = riffdb_service::ExecuteSymbolicQueryResult::from_parts_for_test(
+                    identity,
+                    outcome,
+                    head,
+                    fields,
+                    enum_variant_names,
+                );
+            }
+            Ok(result)
         })
     }
 }
@@ -1200,9 +1310,9 @@ impl SymbolicQueryApplication for ProjectionService {
     fn execute_symbolic_query(
         &self,
         _context: RequestContext,
-        _request: riffdb_service::ExecuteSymbolicQueryRequest,
+        request: riffdb_service::ExecuteSymbolicQueryRequest,
     ) -> ServiceFuture<'_, riffdb_service::ExecuteSymbolicQueryResult> {
-        self.residual_symbolic_query()
+        self.residual_symbolic_query(request.minimum_application_head())
     }
     denied_operation!(
         deploy_query_module,
@@ -1231,9 +1341,9 @@ impl SymbolicQueryApplication for ProjectionService {
     fn execute_named_symbolic_query(
         &self,
         _context: RequestContext,
-        _request: riffdb_service::NamedSymbolicQueryRequest,
+        request: riffdb_service::NamedSymbolicQueryRequest,
     ) -> ServiceFuture<'_, riffdb_service::ExecuteSymbolicQueryResult> {
-        self.residual_symbolic_query()
+        self.residual_symbolic_query(request.minimum_application_head())
     }
 }
 
@@ -3551,6 +3661,353 @@ async fn transport_authenticates_and_caps_concurrency_before_decoding_command_an
 
     held_call.abort();
     let _ = held_call.await;
+    shutdown_sender.send(()).expect("server still running");
+    server
+        .await
+        .expect("server task")
+        .expect("clean server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_named_queries_preserve_carrier_response_across_cache_races() {
+    use riffdb_client_rust::{
+        ApplicationCommand, ApplicationContract, AttemptBudget, NamedQuery, QueryOptions,
+        StableApplicationClient, clear_raised_query_caches_for_test,
+        install_before_raise_query_result_hook_for_test,
+    };
+    use riffdb_proto::{
+        clear_client_query_wire_caches_for_test, clear_local_client_query_wire_cache_for_test,
+        install_client_query_wire_decode_hook_for_test,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Condvar;
+    use std::sync::atomic::AtomicBool;
+    use tokio::task::JoinSet;
+
+    struct HookCleanupGuard;
+    impl Drop for HookCleanupGuard {
+        fn drop(&mut self) {
+            install_client_query_wire_decode_hook_for_test(None);
+            install_before_raise_query_result_hook_for_test(None);
+        }
+    }
+    let _hook_cleanup = HookCleanupGuard;
+
+    let database_id =
+        DatabaseId::from_unix_milliseconds_and_random(89, [0x89; 10]).expect("valid database ID");
+    let environment = Environment::new("grpc-carrier-race").expect("valid environment");
+    let audience = Audience::new("grpc-loopback").expect("valid audience");
+    let principal = authenticated_principal(database_id, environment.clone(), audience.clone());
+    let authenticator: Arc<dyn CredentialAuthenticator> =
+        Arc::new(AcceptingAuthenticator { principal });
+    let capability_keys = Arc::new(
+        CapabilityDigestKeyProvider::parse_document(CAPABILITY_KEYS)
+            .expect("valid capability key fixture"),
+    );
+    let security = CheckedGrpcSecurityContext::new(
+        authenticator,
+        AuthenticationContext::new(database_id, environment, audience),
+        capability_keys,
+    );
+    let telemetry: Arc<dyn riffdb_service::ServiceTelemetry> = Arc::new(
+        riffdb_observability::Observability::new(
+            Arc::new({
+                struct FixedIncidents;
+                impl riffdb_errors::IncidentIdSource for FixedIncidents {
+                    fn next_incident_id(
+                        &self,
+                    ) -> Result<riffdb_types::IncidentId, riffdb_errors::IncidentIdSourceError>
+                    {
+                        riffdb_types::IncidentId::from_bytes([0xef; 16])
+                            .map_err(|_| riffdb_errors::IncidentIdSourceError)
+                    }
+                }
+                FixedIncidents
+            }),
+            32,
+        )
+        .expect("bounded observability"),
+    );
+    let mut service = ProjectionService::new();
+    service.read_stage_telemetry = Some(Arc::clone(&telemetry));
+    let service = Arc::new(service);
+    let route: Arc<dyn GrpcLifecycleRoute> = Arc::new(ActiveRoute {
+        service: Arc::clone(&service) as Arc<dyn ApplicationService>,
+        security,
+        read_stage_telemetry: Some(telemetry),
+    });
+    let application = GrpcApplication::new(
+        route,
+        GrpcRequestLimits::new(Duration::from_secs(30)).expect("bounded request duration"),
+    );
+
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("loopback address"))
+        .expect("bind loopback listener");
+    let address = incoming.local_addr().expect("bound loopback address");
+    let (shutdown_sender, shutdown_receiver) = oneshot::channel();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(application.command_server())
+            .add_service(application.application_query_server())
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = shutdown_receiver.await;
+            }),
+    );
+
+    let endpoint =
+        Endpoint::from_shared(format!("http://{address}")).expect("valid loopback endpoint");
+    let mut writer_client = StableApplicationClient::connect(endpoint.clone())
+        .await
+        .expect("connect writer client");
+    let mut client_a = StableApplicationClient::connect(endpoint.clone())
+        .await
+        .expect("connect client a");
+    let client_a_shared = client_a.clone();
+    let client_b = StableApplicationClient::connect(endpoint)
+        .await
+        .expect("connect client b");
+    let metadata = CallMetadata::authenticated(
+        BearerCredential::new(CAPABILITY_TOKEN).expect("valid credential presentation"),
+    );
+    let attempts = AttemptBudget::new(2).expect("attempt budget");
+    let tuple_input = || {
+        BTreeMap::from([(
+            "object_id".to_owned(),
+            riffdb_client_rust::ApplicationValue::I64(1),
+        )])
+    };
+    let query = NamedQuery::new(
+        ApplicationContract::Exact {
+            lineage: "transport-residual".to_owned(),
+            version: 1,
+            bundle_hash: Some([0x11; 32]),
+        },
+        "ResidualFixture",
+        Some([0x33; 32]),
+        BTreeMap::new(),
+        None,
+    )
+    .expect("named query")
+    .expect_plan_hash([0x22; 32]);
+
+    // Phase 1: Controlled schedule forcing duplicate shared wire-cache insertion
+    // for identical wire bytes plus thread-local cache eviction/migration between
+    // StrictProstDecoder::decode and raise_query_result_shared_from_client_wire.
+    let write_head_1 = writer_client
+        .execute_command(
+            ApplicationCommand::new("WriteTuple", Some(1), tuple_input()).expect("write command"),
+            attempts,
+            &metadata,
+        )
+        .await
+        .expect("commit snapshot 1");
+    assert_eq!(write_head_1.outcome.as_deref(), Some("TupleWrittenAt1"));
+
+    clear_client_query_wire_caches_for_test();
+    clear_raised_query_caches_for_test();
+    let decode_rendezvous = Arc::new((Mutex::new(Vec::<u32>::new()), Condvar::new()));
+    let decode_rendezvous_hook = Arc::clone(&decode_rendezvous);
+    install_client_query_wire_decode_hook_for_test(Some(Arc::new(move |_wire_hash, wire_id| {
+        let (lock, cvar) = &*decode_rendezvous_hook;
+        let mut seen = lock.lock().expect("decode rendezvous lock");
+        seen.push(wire_id);
+        if seen.len() >= 2 {
+            cvar.notify_all();
+        } else {
+            let (_guard, timeout) = cvar
+                .wait_timeout_while(seen, Duration::from_secs(5), |ids| ids.len() < 2)
+                .expect("decode rendezvous wait");
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for second concurrent decoder in duplicate-insertion schedule"
+            );
+        }
+    })));
+    install_before_raise_query_result_hook_for_test(Some(Arc::new(move |encoding| {
+        if encoding < 0 {
+            clear_local_client_query_wire_cache_for_test();
+            clear_raised_query_caches_for_test();
+        }
+    })));
+
+    let q1_a = query
+        .clone()
+        .with_options(QueryOptions::new().read_after_commit(1))
+        .expect("query head 1 a");
+    let q1_b = query
+        .clone()
+        .with_options(QueryOptions::new().read_after_commit(1))
+        .expect("query head 1 b");
+    let meta_a = metadata.clone();
+    let meta_b = metadata.clone();
+    let mut race_client_a = client_a.clone();
+    let mut race_client_b = client_b.clone();
+    let (res_a, res_b) = tokio::join!(
+        tokio::spawn(async move { race_client_a.execute_named_query(q1_a, &meta_a).await }),
+        tokio::spawn(async move { race_client_b.execute_named_query(q1_b, &meta_b).await }),
+    );
+    let res_a = res_a
+        .expect("race task a join")
+        .expect("duplicate-insertion race query a must succeed");
+    let res_b = res_b
+        .expect("race task b join")
+        .expect("duplicate-insertion race query b must succeed");
+    assert_eq!(res_a.application_head, 1);
+    assert_eq!(res_a.outcome, "Ok");
+    assert!(!res_a.fields.is_empty());
+    assert_eq!(res_b, res_a);
+    {
+        let allocated_ids = decode_rendezvous.0.lock().expect("decode rendezvous lock");
+        assert_eq!(
+            allocated_ids.len(),
+            2,
+            "both concurrent decoders must miss initial caches and race into shared insertion"
+        );
+        assert_ne!(
+            allocated_ids[0], allocated_ids[1],
+            "concurrent decoders must allocate distinct candidate wire_cache_ids before canonicalization"
+        );
+    }
+
+    // Phase 2: Controlled schedule forcing complete eviction of both thread-local
+    // and process-shared wire caches between decode and result reconstruction.
+    install_client_query_wire_decode_hook_for_test(None);
+    let write_head_2 = writer_client
+        .execute_command(
+            ApplicationCommand::new("WriteTuple", Some(1), tuple_input()).expect("write command"),
+            attempts,
+            &metadata,
+        )
+        .await
+        .expect("commit snapshot 2");
+    assert_eq!(write_head_2.outcome.as_deref(), Some("TupleWrittenAt2"));
+
+    clear_client_query_wire_caches_for_test();
+    clear_raised_query_caches_for_test();
+    install_before_raise_query_result_hook_for_test(Some(Arc::new(move |encoding| {
+        if encoding < 0 {
+            clear_client_query_wire_caches_for_test();
+            clear_raised_query_caches_for_test();
+        }
+    })));
+    let q2 = query
+        .clone()
+        .with_options(QueryOptions::new().read_after_commit(2))
+        .expect("query head 2");
+    let evicted_res = client_a
+        .execute_named_query(q2, &metadata)
+        .await
+        .expect("future-captured wire response must survive full local + shared cache eviction");
+    assert_eq!(evicted_res.application_head, 2);
+    assert_eq!(evicted_res.outcome, "Ok");
+    assert!(!evicted_res.fields.is_empty());
+
+    install_before_raise_query_result_hook_for_test(None);
+
+    // Phase 3: Concurrent authoritative command writes advancing application_head
+    // alongside multi-client named queries, with bounded failure cleanup so an
+    // early worker exit aborts siblings immediately instead of hanging at a barrier.
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut join_set = JoinSet::new();
+    {
+        let stop_flag = Arc::clone(&stop_flag);
+        let metadata = metadata.clone();
+        join_set.spawn(async move {
+            for target_head in 3..=64_u64 {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let command_name = if target_head % 2 == 1 {
+                    "DeleteTuple"
+                } else {
+                    "WriteTuple"
+                };
+                let cmd = ApplicationCommand::new(command_name, Some(1), tuple_input())
+                    .expect("authoritative tuple command");
+                if let Err(err) = writer_client
+                    .execute_command(cmd, attempts, &metadata)
+                    .await
+                {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
+            Ok::<(), riffdb_client_rust::ApplicationClientError>(())
+        });
+    }
+    for mut reader_client in [client_a, client_a_shared, client_b] {
+        let stop_flag = Arc::clone(&stop_flag);
+        let metadata = metadata.clone();
+        let query = query.clone();
+        join_set.spawn(async move {
+            for target_head in 3..=64_u64 {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let q = query
+                    .clone()
+                    .with_options(QueryOptions::new().read_after_commit(target_head))
+                    .expect("query with head");
+                let result = match reader_client.execute_named_query(q, &metadata).await {
+                    Ok(result) => result,
+                    Err(err) => {
+                        stop_flag.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                };
+                assert_eq!(result.application_head, target_head);
+                if target_head % 2 == 1 {
+                    assert_eq!(result.outcome, "NotFound");
+                    assert!(result.fields.is_empty());
+                } else {
+                    assert_eq!(result.outcome, "Ok");
+                    assert!(!result.fields.is_empty());
+                }
+            }
+            Ok::<(), riffdb_client_rust::ApplicationClientError>(())
+        });
+    }
+
+    let phase3_outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    join_set.abort_all();
+                    return Err(format!(
+                        "concurrent worker returned ApplicationClientError: {err:?}"
+                    ));
+                }
+                Err(join_err) => {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    join_set.abort_all();
+                    return Err(format!(
+                        "concurrent worker panicked or cancelled: {join_err}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+    if phase3_outcome.is_err() {
+        stop_flag.store(true, Ordering::Relaxed);
+        join_set.abort_all();
+    }
+    phase3_outcome
+        .expect("concurrent write/read phase must complete within bounded timeout")
+        .expect("concurrent write/read workers must succeed without InvalidResponse");
+    assert_eq!(
+        service
+            .observed()
+            .iter()
+            .filter(|item| item.operation == ServiceOperationV1::ExecuteCommand)
+            .count(),
+        64,
+        "all 64 snapshots must be produced by authoritative ExecuteCommand invocations"
+    );
+
     shutdown_sender.send(()).expect("server still running");
     server
         .await

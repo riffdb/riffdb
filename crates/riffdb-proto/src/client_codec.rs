@@ -29,6 +29,9 @@ static NEXT_CLIENT_WIRE_CACHE_ID: AtomicU64 = AtomicU64::new(CLIENT_WIRE_CARRIER
 
 std::thread_local! {
     static CLIENT_QUERY_WIRE_CARRIER_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static CLIENT_QUERY_WIRE_CAPTURED_RESPONSE: RefCell<
+        Option<(u32, Arc<crate::app::v1::ExecuteQueryResponse>)>,
+    > = const { RefCell::new(None) };
     static LOCAL_CLIENT_QUERY_WIRE_CACHE: RefCell<LocalClientQueryWireCache> =
         RefCell::new(LocalClientQueryWireCache::default());
 }
@@ -43,7 +46,15 @@ pub struct ClientQueryWireCarrierScopeGuard {
 impl Drop for ClientQueryWireCarrierScopeGuard {
     fn drop(&mut self) {
         CLIENT_QUERY_WIRE_CARRIER_DEPTH.with(|depth| {
-            depth.set(depth.get().saturating_sub(1));
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                CLIENT_QUERY_WIRE_CAPTURED_RESPONSE.with(|captured| {
+                    if let Ok(mut slot) = captured.try_borrow_mut() {
+                        *slot = None;
+                    }
+                });
+            }
         });
     }
 }
@@ -57,6 +68,20 @@ pub fn enter_client_query_wire_carrier_scope() -> ClientQueryWireCarrierScopeGua
         depth.set(depth.get().saturating_add(1));
     });
     ClientQueryWireCarrierScopeGuard { _private: () }
+}
+
+/// Takes any full `ExecuteQueryResponse` captured during the active synchronous
+/// `Future::poll` scope so the polling `Future` retains it across `.await` points
+/// and worker-thread migrations.
+#[doc(hidden)]
+pub fn take_captured_client_query_wire_response()
+-> Option<(u32, Arc<crate::app::v1::ExecuteQueryResponse>)> {
+    CLIENT_QUERY_WIRE_CAPTURED_RESPONSE.with(|captured| {
+        captured
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    })
 }
 
 fn is_client_query_wire_carrier_enabled() -> bool {
@@ -76,6 +101,11 @@ struct CachedClientQueryWireEntry {
 impl CachedClientQueryWireEntry {
     fn select_response(&self, allow_carrier: bool) -> crate::app::v1::ExecuteQueryResponse {
         if allow_carrier && self.can_use_carrier {
+            CLIENT_QUERY_WIRE_CAPTURED_RESPONSE.with(|captured| {
+                if let Ok(mut slot) = captured.try_borrow_mut() {
+                    *slot = Some((self.wire_cache_id, Arc::clone(&self.response)));
+                }
+            });
             self.carrier_response.clone()
         } else {
             (*self.response).clone()
@@ -170,11 +200,52 @@ struct SharedClientQueryWireShard {
 static SHARED_CLIENT_QUERY_WIRE_CACHE: OnceLock<
     [RwLock<SharedClientQueryWireShard>; SHARED_CLIENT_QUERY_WIRE_SHARDS],
 > = OnceLock::new();
+type ClientQueryWireDecodeHook = Arc<dyn Fn(u64, u32) + Send + Sync>;
+static CLIENT_QUERY_WIRE_DECODE_HOOK: OnceLock<RwLock<Option<ClientQueryWireDecodeHook>>> =
+    OnceLock::new();
+
+fn client_query_wire_decode_hook_slot() -> &'static RwLock<Option<ClientQueryWireDecodeHook>> {
+    CLIENT_QUERY_WIRE_DECODE_HOOK.get_or_init(|| RwLock::new(None))
+}
 
 fn shared_client_query_wire_cache()
 -> &'static [RwLock<SharedClientQueryWireShard>; SHARED_CLIENT_QUERY_WIRE_SHARDS] {
     SHARED_CLIENT_QUERY_WIRE_CACHE
         .get_or_init(|| std::array::from_fn(|_| RwLock::new(SharedClientQueryWireShard::default())))
+}
+
+/// Clears only the current thread's local query wire cache (for deterministic
+/// migration/eviction tests).
+#[doc(hidden)]
+pub fn clear_local_client_query_wire_cache_for_test() {
+    LOCAL_CLIENT_QUERY_WIRE_CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = LocalClientQueryWireCache::default();
+        }
+    });
+}
+
+/// Clears the current thread's local query wire cache and all process-shared
+/// query wire cache shards (for deterministic cache-eviction tests).
+#[doc(hidden)]
+pub fn clear_client_query_wire_caches_for_test() {
+    clear_local_client_query_wire_cache_for_test();
+    for shard in shared_client_query_wire_cache() {
+        if let Ok(mut guard) = shard.write() {
+            guard.entries.clear();
+            guard.next_slot = 0;
+        }
+    }
+}
+
+/// Installs or removes a deterministic test hook invoked after decoding an
+/// uncached `ExecuteQueryResponse` and allocating its candidate `wire_cache_id`,
+/// before inserting into the shared wire cache.
+#[doc(hidden)]
+pub fn install_client_query_wire_decode_hook_for_test(hook: Option<ClientQueryWireDecodeHook>) {
+    if let Ok(mut guard) = client_query_wire_decode_hook_slot().write() {
+        *guard = hook;
+    }
 }
 
 fn hash_wire_bytes(bytes: &[u8]) -> u64 {
@@ -204,23 +275,26 @@ fn lookup_shared_client_query_wire_by_bytes(
         .cloned()
 }
 
-fn insert_shared_client_query_wire(entry: CachedClientQueryWireEntry) {
+fn insert_or_get_shared_client_query_wire(
+    entry: CachedClientQueryWireEntry,
+) -> CachedClientQueryWireEntry {
     let shard_idx = ((entry.wire_hash >> 16) as usize) & (SHARED_CLIENT_QUERY_WIRE_SHARDS - 1);
     let Ok(mut guard) = shared_client_query_wire_cache()[shard_idx].write() else {
-        return;
+        return entry;
     };
-    if guard.entries.iter().any(|existing| {
+    if let Some(existing) = guard.entries.iter().find(|existing| {
         existing.wire_hash == entry.wire_hash && existing.wire_bytes == entry.wire_bytes
     }) {
-        return;
+        return existing.clone();
     }
     if guard.entries.len() < SHARED_CLIENT_QUERY_WIRE_SHARD_CAP {
-        guard.entries.push(entry);
+        guard.entries.push(entry.clone());
     } else {
         let slot = guard.next_slot;
-        guard.entries[slot] = entry;
+        guard.entries[slot] = entry.clone();
         guard.next_slot = (slot + 1) % SHARED_CLIENT_QUERY_WIRE_SHARD_CAP;
     }
+    entry
 }
 
 /// Looks up the full validated `ExecuteQueryResponse` for a client carrier ID.
@@ -298,6 +372,14 @@ fn decode_cached_execute_query_response(
                 Ok(crate::app::v1::NamedResultEncoding::Unspecified
                     | crate::app::v1::NamedResultEncoding::LegacyRecords)
             );
+        if can_use_carrier
+            && let Some(hook) = client_query_wire_decode_hook_slot()
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone())
+        {
+            hook(wire_hash, wire_cache_id);
+        }
         let carrier_response = crate::app::v1::ExecuteQueryResponse {
             identity: response.identity.clone(),
             outcome: response.outcome.clone(),
@@ -313,16 +395,15 @@ fn decode_cached_execute_query_response(
             packed_result: None,
         };
         let response_arc = Arc::new(response);
-        let entry = CachedClientQueryWireEntry {
+        let entry = insert_or_get_shared_client_query_wire(CachedClientQueryWireEntry {
             wire_hash,
             wire_bytes: bytes,
             wire_cache_id,
             can_use_carrier,
             response: Arc::clone(&response_arc),
             carrier_response,
-        };
+        });
         let out = entry.select_response(allow_carrier);
-        insert_shared_client_query_wire(entry.clone());
         LOCAL_CLIENT_QUERY_WIRE_CACHE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 guard.insert(entry);

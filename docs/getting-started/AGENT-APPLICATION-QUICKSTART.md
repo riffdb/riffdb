@@ -279,9 +279,10 @@ many post_tags from PostTag
 ```
 
 `riffdb application check` performs this role derivation before writing a lock
-or starting a server. `RDB-AR007` names the role and query when its aggregate
-worst-case scan exceeds the stable bound. RiffDB never replaces this rejection
-with a hidden scan, partial result, or larger ambient grant.
+or starting a server. `RDB-AR007` names the role, the offending query, the
+exceeded dimension, its actual cost, and the applicable role ceiling when a
+query's worst-case work exceeds the role's budget. RiffDB never replaces this
+rejection with a hidden scan, partial result, or larger ambient grant.
 
 ## Product safety rule
 

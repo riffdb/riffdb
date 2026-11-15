@@ -147,7 +147,7 @@ def public_release_assets_are_anonymously_available_and_checksum_complete(versio
         labels = descriptor.get("Labels") or descriptor.get("Config", {}).get("Labels", {})
         checks["image_revision_matches"] = labels.get("org.opencontainers.image.revision") == revision
         matches = []
-        for binary in ("riffdb", "riffdbd"):
+        for binary in ("riffdb", "riffdbd", "riffdb-driverd"):
             output, _ = run([engine, "run", "--rm", "--pull=never", "--network=none", image_digest,
                              "sha256sum", f"/usr/local/bin/{binary}"], cwd=scratch, env=environment)
             matches.append(output.decode("ascii").split()[0] == identity["binary_sha256"].get(binary))

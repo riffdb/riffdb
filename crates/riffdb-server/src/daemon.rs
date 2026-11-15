@@ -605,6 +605,34 @@ pub fn riffdbd_main() -> ExitCode {
                     source.class()
                 );
             }
+            if let DaemonError::MaintenanceStorage(source) = &error {
+                eprintln!(
+                    "riffdbd maintenance storage refused setting=backup_root class={:?}",
+                    source.kind()
+                );
+            }
+            if let DaemonError::MaintenanceStorageStartup {
+                source,
+                database_alias,
+                origin,
+            } = &error
+            {
+                match database_alias {
+                    Some(alias) => eprintln!(
+                        "riffdbd maintenance storage refused database_alias={} setting={} origin={} class={:?}",
+                        alias.as_str(),
+                        origin.setting(),
+                        origin.as_str(),
+                        source.kind()
+                    ),
+                    None => eprintln!(
+                        "riffdbd maintenance storage refused setting={} origin={} class={:?}",
+                        origin.setting(),
+                        origin.as_str(),
+                        source.kind()
+                    ),
+                }
+            }
             eprintln!(
                 "riffdbd terminated without reaching a clean process boundary kind={}",
                 error.kind()
@@ -633,6 +661,11 @@ fn test_failure_evidence(error: &DaemonError) -> String {
         DaemonError::GraphBuild(source) => {
             use std::fmt::Write as _;
             let _ = write!(evidence, " class={}", source.class());
+        }
+        DaemonError::MaintenanceStorage(source)
+        | DaemonError::MaintenanceStorageStartup { source, .. } => {
+            use std::fmt::Write as _;
+            let _ = write!(evidence, " class={:?}", source.kind());
         }
         _ => {}
     }
@@ -742,6 +775,10 @@ async fn run_server(
         GrpcApplication::new_with_audience(lifecycle_for_grpc, limits, config.audience().clone());
     let mut transport = HostedGrpc::bind(config.application_listener().clone(), &application)?;
     drop(application);
+    let default_database_alias = config
+        .databases()
+        .first()
+        .map_or_else(DatabaseAlias::default_alias, |db| db.alias().clone());
     let replication_roles::PreparedMaintenanceStartup {
         owner: mut maintenance_storage,
         reconciliation,
@@ -752,7 +789,8 @@ async fn run_server(
         None,
         startup_inputs.clone(),
         config.redb_commit_profile(),
-    )?;
+    )
+    .map_err(|err| err.with_database_backup_root(default_database_alias.clone()))?;
     let migration_startup = match incomplete_contract_migration(&reconciliation)? {
         None => None,
         Some(receipt) => {
@@ -775,7 +813,13 @@ async fn run_server(
     } else {
         maintenance_storage
             .configured_target_requires_recovery()
-            .map_err(DaemonError::MaintenanceStorage)?
+            .map_err(|source| {
+                DaemonError::maintenance_startup(
+                    source,
+                    MaintenanceStartupOrigin::TargetRecoveryInspection,
+                )
+                .with_database_backup_root(default_database_alias)
+            })?
     };
     let recovery_backup_available = has_recovery_backup(&reconciliation);
     let initial_action = initial_database_action(
@@ -1452,7 +1496,7 @@ async fn run_multi_database_server(
             }
             Err(source) => {
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
-                return Err(source);
+                return Err(source.with_database_backup_root(database.alias().clone()));
             }
         };
         if database.follower().is_some() && promoted_startup.is_none() {
@@ -1546,7 +1590,13 @@ async fn run_multi_database_server(
         } else {
             maintenance_storage
                 .configured_target_requires_recovery()
-                .map_err(DaemonError::MaintenanceStorage)?
+                .map_err(|source| {
+                    DaemonError::maintenance_startup(
+                        source,
+                        MaintenanceStartupOrigin::TargetRecoveryInspection,
+                    )
+                    .with_database_backup_root(database.alias().clone())
+                })?
         };
         let initial_action = initial_database_action(
             &mut maintenance_storage,
@@ -5928,6 +5978,67 @@ enum ShutdownInput {
     Eof,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaintenanceStartupOrigin {
+    BackupRootDirectory,
+    ReceiptReconciliation,
+    TargetRecoveryInspection,
+}
+
+impl MaintenanceStartupOrigin {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::BackupRootDirectory => "backup_root_directory",
+            Self::ReceiptReconciliation => "receipt_reconciliation",
+            Self::TargetRecoveryInspection => "target_recovery_inspection",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn setting(self) -> &'static str {
+        match self {
+            Self::BackupRootDirectory => "backup_root",
+            Self::ReceiptReconciliation => "maintenance_receipts",
+            Self::TargetRecoveryInspection => "database_path",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn fix(self, kind: riffdb_storage_api::StorageErrorKind) -> &'static str {
+        use riffdb_storage_api::StorageErrorKind;
+        match (self, kind) {
+            (Self::BackupRootDirectory, StorageErrorKind::Unavailable) => {
+                "ensure_backup_root_is_writable_and_owned_by_server_uid"
+            }
+            (Self::BackupRootDirectory, StorageErrorKind::CorruptData) => {
+                "remove_symlinks_and_non_directory_entries_from_backup_root"
+            }
+            (Self::BackupRootDirectory, _) => {
+                "verify_disjoint_canonical_backup_root_and_database_path"
+            }
+            (Self::ReceiptReconciliation, StorageErrorKind::CorruptData) => {
+                "inspect_corrupt_maintenance_receipts_and_restore_from_verified_backup"
+            }
+            (Self::ReceiptReconciliation, StorageErrorKind::Unavailable) => {
+                "ensure_maintenance_receipts_and_recovery_artifacts_are_readable"
+            }
+            (Self::ReceiptReconciliation, _) => {
+                "reconcile_unresolved_maintenance_receipts_and_recovery_evidence_offline"
+            }
+            (Self::TargetRecoveryInspection, StorageErrorKind::CorruptData) => {
+                "ensure_database_path_is_a_regular_file_and_restore_from_verified_backup"
+            }
+            (Self::TargetRecoveryInspection, StorageErrorKind::Unavailable) => {
+                "ensure_database_path_and_parent_directory_are_accessible_by_server_uid"
+            }
+            (Self::TargetRecoveryInspection, _) => {
+                "verify_configured_database_path_and_recovery_state"
+            }
+        }
+    }
+}
+
 pub(crate) enum DaemonError {
     Logging(crate::operational_logging::LoggingStartError),
     Replication(riffdb_service::ReplicationFailure),
@@ -5954,6 +6065,11 @@ pub(crate) enum DaemonError {
     HttpStop(HostedHttpStopError),
     Startup(RedbStartupError),
     MaintenanceStorage(StorageError),
+    MaintenanceStorageStartup {
+        source: StorageError,
+        database_alias: Option<DatabaseAlias>,
+        origin: MaintenanceStartupOrigin,
+    },
     MaintenanceDriver,
     RecoveryHostStart(RecoveryHostStartError),
     RecoveryHostShutdown(RecoveryHostShutdownError),
@@ -6014,7 +6130,9 @@ impl DaemonError {
             Self::HttpStart(_) => "http_start",
             Self::HttpStop(_) => "http_stop",
             Self::Startup(_) => "startup",
-            Self::MaintenanceStorage(_) => "maintenance_storage",
+            Self::MaintenanceStorage(_) | Self::MaintenanceStorageStartup { .. } => {
+                "maintenance_storage"
+            }
             Self::MaintenanceDriver => "maintenance_driver",
             Self::RecoveryHostStart(_) => "recovery_host_start",
             Self::RecoveryHostShutdown(_) => "recovery_host_shutdown",
@@ -6036,6 +6154,39 @@ impl DaemonError {
             Self::TransportTask => "transport_task",
             Self::TransportDrainTimeout => "transport_drain_timeout",
             Self::GraphShutdown(_) => "graph_shutdown",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn maintenance_startup(
+        source: StorageError,
+        origin: MaintenanceStartupOrigin,
+    ) -> Self {
+        Self::MaintenanceStorageStartup {
+            source,
+            database_alias: None,
+            origin,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn with_database_backup_root(self, database_alias: DatabaseAlias) -> Self {
+        match self {
+            Self::MaintenanceStorage(source) => Self::MaintenanceStorageStartup {
+                source,
+                database_alias: Some(database_alias),
+                origin: MaintenanceStartupOrigin::BackupRootDirectory,
+            },
+            Self::MaintenanceStorageStartup {
+                source,
+                database_alias: _,
+                origin,
+            } => Self::MaintenanceStorageStartup {
+                source,
+                database_alias: Some(database_alias),
+                origin,
+            },
+            other => other,
         }
     }
 }
@@ -6074,7 +6225,9 @@ impl Error for DaemonError {
             Self::StartupClock(source) => Some(source),
             Self::StartupInventory(source) => Some(source),
             Self::Startup(source) => Some(source),
-            Self::MaintenanceStorage(source) => Some(source),
+            Self::MaintenanceStorage(source) | Self::MaintenanceStorageStartup { source, .. } => {
+                Some(source)
+            }
             Self::RecoveryHostStart(source) => Some(source),
             Self::RecoveryHostShutdown(source) => Some(source),
             Self::RestoreRetryHostStart(source) => Some(source),

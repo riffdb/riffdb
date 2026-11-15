@@ -265,6 +265,206 @@ fn unknown_duplicate_wrong_type_oversize_and_invalid_higher_values_reject() -> T
     Ok(())
 }
 
+#[test]
+// req: REC-001, REP-003, DX-003, END-008
+fn backup_root_startup_prepares_missing_intermediate_dirs_and_diagnoses_invalid_custody_redacted()
+-> TestResult<()> {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let root = TestRoot::new("backup-root-custody")?;
+    let paths = ProcessPaths::new(root.path())?;
+    let data_volume = root.path().join("volume");
+    fs::create_dir(&data_volume)?;
+    fs::set_permissions(&data_volume, fs::Permissions::from_mode(0o700))?;
+
+    // 1. Fresh startup + restart when intermediate parent (`volume/backups`) of
+    //    `backup_root = volume/backups/openfga` does not yet exist.
+    let openfga_db = data_volume.join("openfga.redb");
+    let openfga_backups = data_volume.join("backups").join("openfga");
+    let openfga_projections = data_volume.join("projections").join("openfga");
+    let write_named_config = |backup_root: &Path| -> TestResult<PathBuf> {
+        let document = format!(
+            "[server]\n\
+             grpc_listen = \"127.0.0.1:0\"\n\
+             audience = \"riffdb-grpc-loopback\"\n\
+             capability_keys = {capability_keys:?}\n\
+             idempotency_keys = {idempotency_keys:?}\n\
+             \n\
+             [databases.openfga]\n\
+             path = {openfga_db:?}\n\
+             backup_root = {backup_root:?}\n\
+             projections_root = {openfga_projections:?}\n\
+             environment = \"development\"\n",
+            capability_keys = paths
+                .capability_keys
+                .to_str()
+                .ok_or("non-UTF-8 capability path")?,
+            idempotency_keys = paths
+                .idempotency_keys
+                .to_str()
+                .ok_or("non-UTF-8 idempotency path")?,
+            openfga_db = openfga_db.to_str().ok_or("non-UTF-8 db path")?,
+            backup_root = backup_root.to_str().ok_or("non-UTF-8 backup_root path")?,
+            openfga_projections = openfga_projections
+                .to_str()
+                .ok_or("non-UTF-8 projections_root path")?,
+        );
+        let config_path = root.path().join("riffdb-backup-custody.toml");
+        fs::write(&config_path, document)?;
+        Ok(config_path)
+    };
+
+    let config = write_named_config(&openfga_backups)?;
+    for attempt in ["fresh", "restart"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+        clear_server_environment(&mut command);
+        command.arg("--config").arg(&config);
+        run_to_readiness_and_shutdown(command).map_err(|err| {
+            format!("{attempt} startup with missing backup_root parent failed: {err}")
+        })?;
+    }
+    let metadata = fs::symlink_metadata(&openfga_backups)?;
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
+        return Err("prepared backup_root must be a private 0700 directory".into());
+    }
+
+    let assert_refused_backup_root = |backup_root: &Path,
+                                      expected_class: &str,
+                                      canary: &str|
+     -> TestResult<()> {
+        let bad_config = write_named_config(backup_root)?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+        clear_server_environment(&mut command);
+        let output = command
+            .arg("--config")
+            .arg(&bad_config)
+            .args(["--log-format", "json"])
+            .output()?;
+        if output.status.success() || !output.stdout.is_empty() {
+            return Err(format!(
+                "expected startup refusal ({expected_class}), but process succeeded"
+            )
+            .into());
+        }
+        let stderr = String::from_utf8(output.stderr)?;
+        if stderr.contains(canary)
+            || stderr.contains(root.path().to_str().ok_or("non-UTF-8 test root path")?)
+        {
+            return Err(format!("startup failure leaked raw path text in stderr: {stderr}").into());
+        }
+        let failure_event = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| record["event_code"] == "RDB-LOG-0004")
+            .ok_or_else(|| format!("missing RDB-LOG-0004 failure record in: {stderr}"))?;
+        let attrs = &failure_event["attributes"];
+        if attrs["cause"] != "maintenance_storage"
+            || attrs["setting"] != "backup_root"
+            || attrs["database_alias"] != "openfga"
+            || attrs["class"] != expected_class
+            || attrs["fix"].as_str().is_none_or(str::is_empty)
+        {
+            return Err(format!(
+                    "expected actionable redacted backup_root diagnostic for openfga ({expected_class}), got: {failure_event}"
+                )
+                .into());
+        }
+        Ok(())
+    };
+
+    // 2. Missing ancestor under an unwritable directory (cannot provision missing ancestor).
+    let locked_parent = root.path().join("locked-ancestor-canary");
+    fs::create_dir(&locked_parent)?;
+    fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o500))?;
+    let missing_under_locked = locked_parent
+        .join("missing-intermediate-canary")
+        .join("openfga");
+    let locked_result = assert_refused_backup_root(
+        &missing_under_locked,
+        "Unavailable",
+        "locked-ancestor-canary",
+    );
+    let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700));
+    locked_result?;
+
+    // 3. Ownership / permission refusal on backup_root:
+    //    (a) unwritable backup_root directory (mode 0o500)
+    let unwritable_backup_root = root.path().join("unwritable-backup-root-canary");
+    fs::create_dir(&unwritable_backup_root)?;
+    fs::set_permissions(&unwritable_backup_root, fs::Permissions::from_mode(0o500))?;
+    let unwritable_result = assert_refused_backup_root(
+        &unwritable_backup_root,
+        "Unavailable",
+        "unwritable-backup-root-canary",
+    );
+    let _ = fs::set_permissions(&unwritable_backup_root, fs::Permissions::from_mode(0o700));
+    unwritable_result?;
+
+    //    (b) foreign-UID-owned directory (e.g., `/var/tmp` owned by UID 0 when running unprivileged)
+    if fs::metadata(root.path())?.uid() != 0 && Path::new("/var/tmp").is_dir() {
+        assert_refused_backup_root(Path::new("/var/tmp"), "Unavailable", "/var/tmp")?;
+    }
+
+    // 4. Symlink refusal on backup_root or an ancestor component.
+    let real_target = root.path().join("real-backup-target-canary");
+    fs::create_dir(&real_target)?;
+    let symlink_backup_root = root.path().join("symlink-backup-root-canary");
+    symlink(&real_target, &symlink_backup_root)?;
+    assert_refused_backup_root(
+        &symlink_backup_root,
+        "CorruptData",
+        "symlink-backup-root-canary",
+    )?;
+    assert_refused_backup_root(
+        &symlink_backup_root.join("nested-openfga"),
+        "CorruptData",
+        "symlink-backup-root-canary",
+    )?;
+
+    // 5. Corrupted durable maintenance receipt inside a valid backup_root must NOT
+    //    be misclassified as a backup_root directory problem or advise deleting entries
+    //    from backup_root; it must identify receipt reconciliation and advise restoring
+    //    from a verified backup.
+    let corrupt_receipt_path = openfga_backups
+        .join(".maintenance")
+        .join("receipts")
+        .join("0195b6f0-0000-7000-8000-000000000001.receipt-v1");
+    fs::write(&corrupt_receipt_path, b"corrupt-maintenance-receipt-bytes")?;
+    let corrupt_config = write_named_config(&openfga_backups)?;
+    let mut corrupt_command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut corrupt_command);
+    let corrupt_output = corrupt_command
+        .arg("--config")
+        .arg(&corrupt_config)
+        .args(["--log-format", "json"])
+        .output()?;
+    if corrupt_output.status.success() || !corrupt_output.stdout.is_empty() {
+        return Err("expected startup refusal on corrupt maintenance receipt".into());
+    }
+    let corrupt_stderr = String::from_utf8(corrupt_output.stderr)?;
+    let corrupt_event = corrupt_stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record["event_code"] == "RDB-LOG-0004")
+        .ok_or_else(|| format!("missing RDB-LOG-0004 failure record in: {corrupt_stderr}"))?;
+    let corrupt_attrs = &corrupt_event["attributes"];
+    if corrupt_attrs["cause"] != "maintenance_storage"
+        || corrupt_attrs["setting"] != "maintenance_receipts"
+        || corrupt_attrs["origin"] != "receipt_reconciliation"
+        || corrupt_attrs["database_alias"] != "openfga"
+        || corrupt_attrs["class"] != "CorruptData"
+        || corrupt_attrs["fix"]
+            != "inspect_corrupt_maintenance_receipts_and_restore_from_verified_backup"
+    {
+        return Err(format!(
+            "corrupt maintenance receipt was misclassified as backup_root directory error: {corrupt_event}"
+        )
+        .into());
+    }
+
+    Ok(())
+}
+
 fn assert_config_rejected<const N: usize>(arguments: [&str; N]) -> TestResult<()> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
     clear_server_environment(&mut command);

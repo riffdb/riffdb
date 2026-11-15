@@ -414,7 +414,7 @@ impl RedbMaintenanceStorage {
     ) -> Result<Self, StorageError> {
         let database_file = resolve_database_file(database_file)?;
         validate_configured_paths(&database_file, backup_root)?;
-        create_checked_directory(backup_root)?;
+        ensure_checked_backup_root_directory(backup_root)?;
         let database_parent = database_file.parent().ok_or_else(invariant)?;
         let database_parent_guard = PinnedDirectory::open(database_parent)?;
         let backup_root_guard = PinnedDirectory::open(backup_root)?;
@@ -2691,6 +2691,162 @@ fn create_checked_directory(path: &Path) -> Result<(), StorageError> {
         }
         Err(error) => Err(io_unavailable(error)),
     }
+}
+
+#[cfg(unix)]
+fn ensure_checked_backup_root_directory(path: &Path) -> Result<(), StorageError> {
+    use cap_std::ambient_authority;
+    use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, MetadataExt};
+
+    if !is_normal_absolute_path(path) {
+        return Err(invariant());
+    }
+    let mut directory = Dir::open_ambient_dir("/", ambient_authority()).map_err(io_unavailable)?;
+    let mut prefix = PathBuf::from("/");
+    let mut count = 0_usize;
+    for component in path.components() {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(invariant()),
+        };
+        count = count.saturating_add(1);
+        if count > 64 {
+            return Err(invariant());
+        }
+        prefix.push(name);
+        let before = match directory.symlink_metadata(name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = DirBuilder::new();
+                builder.mode(0o700);
+                match directory.create_dir_with(name, &builder) {
+                    Ok(()) => {
+                        crate::backup::sync_parent(&prefix)?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(io_unavailable(error)),
+                }
+                directory.symlink_metadata(name).map_err(io_unavailable)?
+            }
+            Err(error) => return Err(io_unavailable(error)),
+        };
+        if !before.is_dir() {
+            return Err(corrupt());
+        }
+        let child = directory.open_dir(name).map_err(io_unavailable)?;
+        let opened = child.dir_metadata().map_err(io_unavailable)?;
+        let after = directory.symlink_metadata(name).map_err(io_unavailable)?;
+        if !opened.is_dir()
+            || !after.is_dir()
+            || (before.dev(), before.ino()) != (opened.dev(), opened.ino())
+            || (after.dev(), after.ino()) != (opened.dev(), opened.ino())
+        {
+            return Err(corrupt());
+        }
+        directory = child;
+    }
+    if count == 0 {
+        return Err(invariant());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let leaf_metadata = directory.dir_metadata().map_err(io_unavailable)?;
+        let owner = backup_root_effective_uid()?;
+        if leaf_metadata.uid() != owner {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_checked_backup_root_directory(path: &Path) -> Result<(), StorageError> {
+    if !is_normal_absolute_path(path) {
+        return Err(invariant());
+    }
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        if matches!(component, Component::Normal(_)) {
+            create_checked_directory(&prefix)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn backup_root_effective_uid() -> Result<u32, StorageError> {
+    use std::io::Read;
+    let mut bytes = [0_u8; 65537];
+    let mut file = File::open("/proc/self/status").map_err(io_unavailable)?;
+    let mut length = 0;
+    while length < bytes.len() {
+        let read = file.read(&mut bytes[length..]).map_err(io_unavailable)?;
+        if read == 0 {
+            break;
+        }
+        length += read;
+    }
+    if length > 65536 {
+        return Err(storage_error(StorageErrorKind::Unavailable));
+    }
+    let text = std::str::from_utf8(&bytes[..length])
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    let mut lines = text.lines().filter_map(|line| line.strip_prefix("Uid:"));
+    let line = lines
+        .next()
+        .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
+    if lines.next().is_some() {
+        return Err(storage_error(StorageErrorKind::Unavailable));
+    }
+    let mut ids = line.split_ascii_whitespace();
+    let _real = ids
+        .next()
+        .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?
+        .parse::<u32>()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    let effective = ids
+        .next()
+        .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?
+        .parse::<u32>()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    for _ in 0..2 {
+        ids.next()
+            .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?
+            .parse::<u32>()
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    }
+    if ids.next().is_some() {
+        return Err(storage_error(StorageErrorKind::Unavailable));
+    }
+    Ok(effective)
+}
+
+#[cfg(target_os = "macos")]
+fn backup_root_effective_uid() -> Result<u32, StorageError> {
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    static CACHED_EUID: OnceLock<u32> = OnceLock::new();
+    if let Some(uid) = CACHED_EUID.get() {
+        return Ok(*uid);
+    }
+    let output = Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .map_err(io_unavailable)?;
+    if !output.status.success() {
+        return Err(storage_error(StorageErrorKind::Unavailable));
+    }
+    let trimmed = std::str::from_utf8(&output.stdout)
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+        .trim();
+    let uid = trimmed
+        .parse::<u32>()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    let _ = CACHED_EUID.set(uid);
+    Ok(uid)
 }
 
 fn acquire_exclusive_ownership_lock(path: &Path) -> Result<LegacyFileCustody, StorageError> {

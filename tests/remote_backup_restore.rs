@@ -36,9 +36,14 @@ fn container_image_normalizes_release_binary_modes_before_dropping_privilege() {
     let root = repository_root();
     let dockerfile = fs::read_to_string(root.join("release/container/Dockerfile"))
         .expect("container Dockerfile is readable");
+    assert!(
+        dockerfile
+            .contains("COPY target/${RIFFDB_PROFILE}/riffdb-driverd /usr/local/bin/riffdb-driverd"),
+        "container image must include riffdb-driverd so the supported image can run the driver host"
+    );
     let mode_normalization = dockerfile
-        .find("RUN chmod 0555 /usr/local/bin/riffdb /usr/local/bin/riffdbd")
-        .expect("container image normalizes both release binary modes");
+        .find("RUN chmod 0555 /usr/local/bin/riffdb /usr/local/bin/riffdbd /usr/local/bin/riffdb-driverd")
+        .expect("container image normalizes all three release binary modes");
     let non_root_user = dockerfile
         .find("USER 65532:65532")
         .expect("container image drops to the fixed non-root user");

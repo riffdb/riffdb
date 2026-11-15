@@ -33,7 +33,12 @@ logs, evidence, or MCP output.
 
 The main correction codes are deliberately executable concepts:
 
-- `use_language_reference`: correct syntax using the bundled grammar.
+- `use_language_reference`: correct syntax using the bundled grammar. When an
+  `invariant` expression uses an unsupported function call such as
+  `length(title) > 0`, `RDB-S004` spans `length(title)`, explains that contract
+  invariant expressions do not support `length(...)` (only `coalesce(...)` is a
+  supported expression call), and suggests the direct comparison (`title != ""`)
+  when testing a declared `string` field for emptiness.
 - `correct_symbol` / `correct_type`: resolve the named contract operation or
   make exact types agree.
 - `supply_partition_route`: add the complete same-partition route.
@@ -43,9 +48,12 @@ The main correction codes are deliberately executable concepts:
 - `add_index`: add the bounded index identified by query explain.
 - `add_bound`: declare explicit positive cardinality/work bounds.
 - `reduce_input`: reduce a complete worst-case input or query-work bound. For
-  `RDB-AR007`, replace plain `Limit` parameters on a multi-collection page with
-  fixed `take` limits or reviewed `Limit<MAX>` declarations whose aggregate
-  index-scan bound fits the role.
+  `RDB-AR007`, the diagnostic names the exact offending query, the exceeded
+  budget dimension (such as `aggregate index-scan rows` or `per-step row bound`),
+  its actual cost, and the applicable role ceiling (`65,535` rows for ordinary
+  index scans); reduce `take`, `Limit<MAX>`, or `Set<..., MAX>` bounds or split
+  independent bindings into separate queries so the dimension stays within the
+  role ceiling.
 - `narrow_role`: remove or correct unsafe symbolic authority.
 - `write_lock`: review the symbolic/authority diff, then run
   `riffdb application lock --write`.

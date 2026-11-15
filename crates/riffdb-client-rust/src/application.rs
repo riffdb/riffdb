@@ -769,9 +769,9 @@ impl StableApplicationClient {
         query: NamedQuery,
         metadata: &CallMetadata,
     ) -> Result<Arc<NamedQueryResult>, ApplicationClientError> {
-        let response =
-            with_client_wire_carrier(self.execute_named_query_wire(query, metadata)).await?;
-        raise_query_result_shared_from_client_wire(response)
+        let (response, captured_wire) =
+            with_client_wire_carrier(self.execute_named_query_wire(query, metadata)).await;
+        raise_query_result_shared_from_client_wire(response?, captured_wire)
     }
 
     /// Executes one named query while retaining its validated negotiated wire
@@ -2703,10 +2703,10 @@ impl RiffDbClient {
         query: NamedQuery,
         metadata: &CallMetadata,
     ) -> Result<NamedQueryResult, ApplicationClientError> {
-        let response =
+        let (response, captured_wire) =
             with_client_wire_carrier(self.execute_named_application_query_wire(query, metadata))
-                .await?;
-        raise_query_result_from_client_wire(response)
+                .await;
+        raise_query_result_from_client_wire(response?, captured_wire)
     }
 
     /// Opens a bounded multi-page continuation stream over a named query (`ADR-0339`).
@@ -3212,6 +3212,15 @@ struct SharedRaisedQueryShard {
 static SHARED_RAISED_QUERY_CACHE: OnceLock<
     [std::sync::RwLock<SharedRaisedQueryShard>; SHARED_RAISED_QUERY_SHARDS],
 > = OnceLock::new();
+type BeforeRaiseQueryResultHook = Arc<dyn Fn(i32) + Send + Sync>;
+static BEFORE_RAISE_QUERY_RESULT_HOOK: OnceLock<
+    std::sync::RwLock<Option<BeforeRaiseQueryResultHook>>,
+> = OnceLock::new();
+
+fn before_raise_query_result_hook_slot()
+-> &'static std::sync::RwLock<Option<BeforeRaiseQueryResultHook>> {
+    BEFORE_RAISE_QUERY_RESULT_HOOK.get_or_init(|| std::sync::RwLock::new(None))
+}
 
 fn shared_raised_query_cache()
 -> &'static [std::sync::RwLock<SharedRaisedQueryShard>; SHARED_RAISED_QUERY_SHARDS] {
@@ -3223,6 +3232,32 @@ fn shared_raised_query_cache()
 std::thread_local! {
     static LOCAL_RAISED_QUERY_CACHE: std::cell::RefCell<LocalRaisedQueryCache> =
         std::cell::RefCell::new(LocalRaisedQueryCache::default());
+}
+
+/// Clears the current thread's local raised query cache and all process-shared
+/// raised query cache shards (for deterministic cache-eviction tests).
+#[doc(hidden)]
+pub fn clear_raised_query_caches_for_test() {
+    LOCAL_RAISED_QUERY_CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = LocalRaisedQueryCache::default();
+        }
+    });
+    for shard in shared_raised_query_cache() {
+        if let Ok(mut guard) = shard.write() {
+            guard.entries.clear();
+            guard.next_slot = 0;
+        }
+    }
+}
+
+/// Installs or removes a deterministic test hook invoked immediately before
+/// reconstructing a `NamedQueryResult` from a decoded `ExecuteQueryResponse`.
+#[doc(hidden)]
+pub fn install_before_raise_query_result_hook_for_test(hook: Option<BeforeRaiseQueryResultHook>) {
+    if let Ok(mut guard) = before_raise_query_result_hook_slot().write() {
+        *guard = hook;
+    }
 }
 
 fn lookup_shared_raised_query_result(wire_cache_id: u32) -> Option<Arc<NamedQueryResult>> {
@@ -3260,24 +3295,43 @@ fn insert_shared_raised_query_result(wire_cache_id: u32, result: Arc<NamedQueryR
     }
 }
 
-async fn with_client_wire_carrier<F: std::future::Future>(future: F) -> F::Output {
+type CapturedClientWireResponse = (u32, Arc<app_v1::ExecuteQueryResponse>);
+
+async fn with_client_wire_carrier<F: std::future::Future>(
+    future: F,
+) -> (F::Output, Option<CapturedClientWireResponse>) {
     let mut pinned = std::pin::pin!(future);
-    std::future::poll_fn(|cx| {
+    let mut captured = None;
+    let output = std::future::poll_fn(|cx| {
         let _guard = riffdb_proto::enter_client_query_wire_carrier_scope();
-        pinned.as_mut().poll(cx)
+        let poll = pinned.as_mut().poll(cx);
+        if let Some(latest) = riffdb_proto::take_captured_client_query_wire_response() {
+            captured = Some(latest);
+        }
+        poll
     })
-    .await
+    .await;
+    (output, captured)
 }
 
 fn raise_query_result_from_client_wire(
     response: app_v1::ExecuteQueryResponse,
+    captured_wire: Option<CapturedClientWireResponse>,
 ) -> Result<NamedQueryResult, ApplicationClientError> {
-    raise_query_result_shared_from_client_wire(response).map(Arc::unwrap_or_clone)
+    raise_query_result_shared_from_client_wire(response, captured_wire).map(Arc::unwrap_or_clone)
 }
 
 fn raise_query_result_shared_from_client_wire(
     response: app_v1::ExecuteQueryResponse,
+    captured_wire: Option<CapturedClientWireResponse>,
 ) -> Result<Arc<NamedQueryResult>, ApplicationClientError> {
+    if let Some(hook) = before_raise_query_result_hook_slot()
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+    {
+        hook(response.selected_result_encoding);
+    }
     if response.selected_result_encoding < 0
         && response.fields.is_empty()
         && response.compact_result.is_none()
@@ -3299,9 +3353,10 @@ fn raise_query_result_shared_from_client_wire(
                 });
                 return Ok(shared);
             }
-            if let Some(full_response) =
-                riffdb_proto::lookup_client_query_wire_response(wire_cache_id)
-            {
+            let full_response = captured_wire
+                .and_then(|(captured_id, full)| (captured_id == wire_cache_id).then_some(full))
+                .or_else(|| riffdb_proto::lookup_client_query_wire_response(wire_cache_id));
+            if let Some(full_response) = full_response {
                 let raised = Arc::new(raise_query_result((*full_response).clone())?);
                 insert_shared_raised_query_result(wire_cache_id, Arc::clone(&raised));
                 LOCAL_RAISED_QUERY_CACHE.with(|cell| {

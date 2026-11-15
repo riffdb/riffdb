@@ -124,3 +124,120 @@ fn partition_set_module_round_trips_and_publishes_the_exact_input_bound() {
         assert!(!generated.contains("index_hint"));
     }
 }
+
+// req: AAA-003, OQ-019, QRY-004
+#[test]
+fn handbook_uniform_and_minimal_partition_set_queries_compile_application_roles() {
+    use riffdb_query_module::{ApplicationSourceManifest, compile_application_role_v2};
+
+    const HANDBOOK_SEARCH_RUNS: &str = r#"
+query SearchRuns(
+  $experiment_ids: Set<Run.experiment_id, 1000>,
+  $limit: Limit<5000> = 1000,
+  $after: Cursor?,
+) {
+  many runs from Run
+    where experiment_id in $experiment_ids
+    order by start_time desc, run_id desc
+    take $limit after $after
+    else IntegrityFailure
+
+  return Found {
+    runs: runs { experiment_id run_id start_time }
+  }
+  outcomes Found | IntegrityFailure
+}
+"#;
+
+    const MINIMAL_ONE_PARTITION_QUERY: &str = r#"
+query SearchOneExperiment(
+  $experiment_ids: Set<Run.experiment_id, 1>,
+  $after: Cursor?,
+) {
+  many runs from Run
+    where experiment_id in $experiment_ids
+    order by start_time desc, run_id desc
+    take 1 after $after
+    else IntegrityFailure
+
+  return Found {
+    runs: runs { experiment_id run_id start_time }
+  }
+  outcomes Found | IntegrityFailure
+}
+"#;
+
+    let bundle = compile_contract_source(CONTRACT).expect("contract");
+    let candidate = QueryModuleCandidate::new(
+        QueryModuleName::new("runs").expect("module name"),
+        QueryModuleVersion::new(1).expect("module version"),
+        vec![
+            NamedQuerySource::new("SearchOneExperiment", MINIMAL_ONE_PARTITION_QUERY)
+                .expect("minimal query"),
+            NamedQuerySource::new("SearchRuns", HANDBOOK_SEARCH_RUNS).expect("handbook query"),
+            NamedQuerySource::new("SearchRunsByLifecycle", FILTERED_QUERY).expect("mixed query"),
+        ],
+    )
+    .expect("candidate");
+    let module = QueryModule::compile(candidate, &bundle).expect("module compiles");
+
+    let source_manifest = ApplicationSourceManifest::parse(
+        r#"{
+  "application": "mlflow-runs",
+  "contract": {
+    "lineage": "PartitionSetModule",
+    "source": "riffdb/contract.riff",
+    "version": 1
+  },
+  "generation": {
+    "python": "generated/python/client.py"
+  },
+  "migrations": [],
+  "query_modules": [
+    {
+      "name": "runs",
+      "queries": [
+        { "name": "SearchOneExperiment", "source": "riffdb/queries/search_one.riffq" },
+        { "name": "SearchRuns", "source": "riffdb/queries/search_runs.riffq" },
+        { "name": "SearchRunsByLifecycle", "source": "riffdb/queries/search_lifecycle.riffq" }
+      ],
+      "version": 1
+    }
+  ],
+  "reactive_modules": [],
+  "roles": [
+    {
+      "agent_subscriptions": [],
+      "commands": [],
+      "environment": "development",
+      "event_streams": [],
+      "name": "TrackingReader",
+      "queries": [
+        "SearchOneExperiment",
+        "SearchRuns",
+        "SearchRunsByLifecycle"
+      ],
+      "row_policies": [],
+      "tenant_scope": "global",
+      "watch_queries": []
+    }
+  ],
+  "schema": "riffdb.application-source/v7",
+  "seed_inputs": []
+}"#,
+    )
+    .expect("source manifest parses");
+    let exact_manifest = source_manifest
+        .exact_manifest_v2(&bundle, std::slice::from_ref(&module), &[])
+        .expect("exact manifest");
+    let role = compile_application_role_v2(
+        &exact_manifest,
+        "TrackingReader",
+        None,
+        &bundle,
+        std::slice::from_ref(&module),
+        &[],
+    )
+    .expect("role with handbook uniform and minimal partition-set queries must compile");
+    assert_eq!(role.internal_grant().max_scan_rows().get(), 65_535);
+}
