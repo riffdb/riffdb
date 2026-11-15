@@ -35631,6 +35631,10 @@ work_packages:
   - crates/riffdb-cli/**
   - crates/riffdb-server/**
   - crates/riffdb-testkit-server/**
+  - crates/riffdb-mcp-stdio/**
+  - crates/riffdb-driver-host/**
+  - crates/riffdb-diagnostics/**
+  - crates/riffdb-types/**
   deliverables:
   - Compile `ForwardEntityShimV1` and `ForwardCommandShimV1` from `.riffm` Gate A transforms and Gate B symbolic renames while advancing `v_floor = v_active` on destructive Gate B/C steps
   - Admit `v_old` (`v_floor <= v_old <= v_active`) commands, batches, sagas, idempotency replays (`(lineage, stable_command_id, idempotency_key)`), live queries, and reactive consumers, validating all `v_active` invariants, relationships, unique constraints, and indexes and persisting post-images stamped with `v_active`
@@ -35734,6 +35738,10 @@ work_packages:
   - crates/riffdb-commit/**
   - crates/riffdb-server/**
   - crates/riffdb-testkit-server/**
+  - crates/riffdb-types/**
+  - crates/riffdb-outbox/**
+  - crates/riffdb-projection/**
+  - crates/riffdb-columnar/**
   deliverables:
   - Implement online `Snapshotting` pinning `ReplicationSourceHoldIdV1` at `anchor_seq` and cloning the sibling stage `.redb` plus `pre-migration-<operation-id>` backup from an online MVCC `checkpoint_root` with bounded I/O pacing
   - Introduce stage-local `StoredContractMigrationJournalV2` so backfill batches never consume primary `Changelog V3` transaction sequences
@@ -35791,6 +35799,14 @@ work_packages:
   - crates/riffdb-api-mcp/**
   - crates/riffdb-server/**
   - crates/riffdb-testkit-server/**
+  - crates/riffdb-types/**
+  - crates/riffdb-outbox/**
+  - crates/riffdb-projection/**
+  - crates/riffdb-columnar/**
+  - crates/riffdb-mcp-stdio/**
+  - crates/riffdb-operation-registry/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-cli/**
   deliverables:
   - Implement `MigrationDeltaCatchUpApplier` replaying `ChangelogFrameV3` batches `(stage_seq .. live_seq]` across Gate A/B/C entity deltas, projections, invariants, and incremental witness/locator state until `lag <= 32`, surfacing `CatchUpLagging` under non-converging saturation and aborting to `FailedClosed` on any delta violation
   - Implement `CutoverHoldGate` (`<= 4,096` parked requests, `<= 3s` ceiling, `<500ms` target), pending-admission drain, final delta replay, `ContractMigrationCutover` administration commit, atomic generation swap, and crash reconciliation across all online phases
@@ -35845,6 +35861,10 @@ work_packages:
   - crates/riffdb-server/**
   - crates/riffdb-diagnostics/**
   - crates/riffdb-testkit-server/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-mcp-stdio/**
+  - crates/riffdb-driver-host/**
+  - crates/riffdb-application/**
   deliverables:
   - Default `riffdb migrate up` to online mode with `--wait` live progress telemetry (`--detach` and `--offline` opt-ins) and add `riffdb migrate status | pause | resume | abort` across gRPC, Rust operator client, and CLI
   - Unify `riffdb push --migrate` and `riffdb application deploy` so one command executes online contract migration through cutover and immediately deploys updated `QueryModule`s, `ReactiveModule`s, and role bindings
@@ -35901,6 +35921,12 @@ work_packages:
   - crates/riffdb-config/**
   - crates/riffdb-diagnostics/**
   - crates/riffdb-testkit-server/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-mcp-stdio/**
+  - crates/riffdb-driver-host/**
+  - crates/riffdb-auth/**
+  - crates/riffdb-policy/**
+  - crates/riffdb-types/**
   - release/**
   deliverables:
   - Reset pre-production durable format baseline to `StorageFormatEpoch(2)` / `FormatWriter(1)` (retiring pre-release `writer 0..=4` shims) and synchronize `release/version-topology-v1.json` and compatibility fixtures
@@ -35964,6 +35990,12 @@ work_packages:
   - crates/riffdb-config/**
   - crates/riffdb-server/**
   - crates/riffdb-testkit-server/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-mcp-stdio/**
+  - crates/riffdb-auth/**
+  - crates/riffdb-policy/**
+  - crates/riffdb-diagnostics/**
+  - crates/riffdb-types/**
   - release/**
   - governance/tiers.yaml
   - .github/workflows/**
