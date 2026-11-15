@@ -1,6 +1,6 @@
 //! Compiler-owned exact application lock.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use riffdb_contract_ir::{ContractBundle, MigrationBundleV1};
@@ -37,6 +37,10 @@ pub const APPLICATION_LOCK_SCHEMA_V6: &str = "riffdb.application-lock/v6";
 pub const APPLICATION_LOCK_SCHEMA_V7: &str = "riffdb.application-lock/v7";
 /// Exact lock schema binding a sparse generated-surface artifact inventory.
 pub const APPLICATION_LOCK_SCHEMA_V8: &str = "riffdb.application-lock/v8";
+/// Exact lock schema pinning verified contract lineage ancestry for rolling rollouts.
+pub const APPLICATION_LOCK_SCHEMA_V9: &str = "riffdb.application-lock/v9";
+/// Maximum verified contract lineage ancestors retained in one lock.
+pub const MAX_CONTRACT_LINEAGE_ANCESTRY: usize = 64;
 /// Compiler-owned canonical contract-bundle artifact path.
 pub const CONTRACT_BUNDLE_ARTIFACT_PATH: &str = "generated/riffdb.contract.bundle";
 /// Compiler-owned canonical exact application-manifest artifact path.
@@ -158,6 +162,36 @@ impl LockedApplicationMigration {
     }
 }
 
+/// One verified ancestor contract bundle in `contract_lineage_ancestry` (V9).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LockedContractLineageAncestor {
+    version: ContractVersion,
+    bundle_hash: ContractBundleHash,
+}
+
+impl LockedContractLineageAncestor {
+    /// Creates a verified lineage ancestor entry.
+    #[must_use]
+    pub const fn new(version: ContractVersion, bundle_hash: ContractBundleHash) -> Self {
+        Self {
+            version,
+            bundle_hash,
+        }
+    }
+
+    /// Ancestor contract version (`< contract.version`).
+    #[must_use]
+    pub const fn version(&self) -> ContractVersion {
+        self.version
+    }
+
+    /// Exact canonical bundle hash of the ancestor contract.
+    #[must_use]
+    pub const fn bundle_hash(&self) -> ContractBundleHash {
+        self.bundle_hash
+    }
+}
+
 /// Closed compiler-generated artifact kind.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum GeneratedApplicationArtifactKind {
@@ -274,11 +308,15 @@ pub struct ApplicationLock {
     schema: &'static str,
     source_hash: ApplicationSourceHash,
     manifest_hash: ApplicationManifestHash,
+    contract_lineage: String,
+    contract_version: ContractVersion,
+    contract_bundle_hash: ContractBundleHash,
     canonical_bytes: Vec<u8>,
     identity: ApplicationLockHash,
     artifacts: Vec<GeneratedApplicationArtifact>,
     contract_bundle_artifact: Option<GeneratedApplicationArtifact>,
     migrations: Vec<LockedApplicationMigration>,
+    contract_lineage_ancestry: Vec<LockedContractLineageAncestor>,
 }
 
 struct ApplicationLockCompileInputs<'a> {
@@ -286,6 +324,7 @@ struct ApplicationLockCompileInputs<'a> {
     artifacts: &'a [GeneratedApplicationArtifact],
     pin_contract_bundle: bool,
     migrations: Option<&'a [ApplicationMigrationLockInput]>,
+    ancestry: Option<&'a [LockedContractLineageAncestor]>,
 }
 
 impl ApplicationLock {
@@ -307,6 +346,7 @@ impl ApplicationLock {
                 artifacts,
                 pin_contract_bundle: false,
                 migrations: None,
+                ancestry: None,
             },
         )
     }
@@ -329,6 +369,7 @@ impl ApplicationLock {
                 artifacts,
                 pin_contract_bundle: true,
                 migrations: None,
+                ancestry: None,
             },
         )
     }
@@ -352,6 +393,7 @@ impl ApplicationLock {
                 artifacts,
                 pin_contract_bundle: true,
                 migrations: Some(migrations),
+                ancestry: None,
             },
         )
     }
@@ -376,6 +418,7 @@ impl ApplicationLock {
                 artifacts,
                 pin_contract_bundle: true,
                 migrations: Some(migrations),
+                ancestry: None,
             },
         )
     }
@@ -407,6 +450,7 @@ impl ApplicationLock {
                 artifacts,
                 pin_contract_bundle: true,
                 migrations: Some(migrations),
+                ancestry: None,
             },
         )
     }
@@ -439,6 +483,7 @@ impl ApplicationLock {
                 artifacts,
                 pin_contract_bundle: true,
                 migrations: Some(migrations),
+                ancestry: None,
             },
         )
     }
@@ -470,6 +515,42 @@ impl ApplicationLock {
                 artifacts,
                 pin_contract_bundle: true,
                 migrations: Some(migrations),
+                ancestry: None,
+            },
+        )
+    }
+
+    /// Compiles lock V9 when verified contract lineage ancestry is present, or
+    /// byte-identical V8 when no ancestor versions exist (`version == 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_v9(
+        source: &ApplicationSourceManifest,
+        manifest: &ApplicationManifest,
+        contract: &ContractBundle,
+        modules: &[QueryModule],
+        reactive_modules: &[ReactiveModulePlanV1],
+        artifacts: &[GeneratedApplicationArtifact],
+        migrations: &[ApplicationMigrationLockInput],
+        ancestry: &[LockedContractLineageAncestor],
+    ) -> Result<Self, ApplicationLockError> {
+        if source.schema() != crate::APPLICATION_SOURCE_SCHEMA_V7
+            || manifest.schema() != crate::APPLICATION_MANIFEST_SCHEMA_V5
+        {
+            return Err(ApplicationLockError::new(
+                ApplicationLockErrorKind::UnsupportedVersion,
+            ));
+        }
+        Self::compile_inner(
+            source,
+            manifest,
+            contract,
+            modules,
+            ApplicationLockCompileInputs {
+                reactive_modules,
+                artifacts,
+                pin_contract_bundle: true,
+                migrations: Some(migrations),
+                ancestry: Some(ancestry),
             },
         )
     }
@@ -486,6 +567,7 @@ impl ApplicationLock {
             artifacts,
             pin_contract_bundle,
             migrations: migration_inputs,
+            ancestry: ancestry_inputs,
         } = inputs;
         if matches!(
             source.schema(),
@@ -718,6 +800,17 @@ impl ApplicationLock {
                     | APPLICATION_LOCK_SCHEMA_V8
             ),
         )?;
+        let contract_lineage_ancestry = if let Some(extra) = ancestry_inputs {
+            canonicalize_lineage_ancestry(contract, &migrations, extra)?
+        } else {
+            Vec::new()
+        };
+        let schema =
+            if schema == APPLICATION_LOCK_SCHEMA_V8 && !contract_lineage_ancestry.is_empty() {
+                APPLICATION_LOCK_SCHEMA_V9
+            } else {
+                schema
+            };
         let mut sorted_modules = modules.iter().collect::<Vec<_>>();
         sorted_modules.sort_by(|left, right| left.name().cmp(right.name()));
         let module_values = sorted_modules
@@ -741,7 +834,7 @@ impl ApplicationLock {
                 "path": artifact.path,
             })).collect::<Vec<_>>(),
             "compiler_formats": {
-                "application_role_definition": if matches!(schema, APPLICATION_LOCK_SCHEMA_V7 | APPLICATION_LOCK_SCHEMA_V8) {
+                "application_role_definition": if matches!(schema, APPLICATION_LOCK_SCHEMA_V7 | APPLICATION_LOCK_SCHEMA_V8 | APPLICATION_LOCK_SCHEMA_V9) {
                     APPLICATION_ROLE_DEFINITION_FORMAT_V3
                 } else if matches!(schema, APPLICATION_LOCK_SCHEMA_V5 | APPLICATION_LOCK_SCHEMA_V6) {
                     APPLICATION_ROLE_DEFINITION_FORMAT_V2
@@ -765,12 +858,30 @@ impl ApplicationLock {
             "schema": schema,
             "source_hash": hex(source.identity().as_bytes()),
         });
+        if schema == APPLICATION_LOCK_SCHEMA_V9 {
+            let object = value.as_object_mut().expect("application lock object");
+            object.insert(
+                "contract_lineage_ancestry".to_owned(),
+                json!(
+                    contract_lineage_ancestry
+                        .iter()
+                        .map(|ancestor| {
+                            json!({
+                                "bundle_hash": hex(ancestor.bundle_hash.as_bytes()),
+                                "version": ancestor.version.get(),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
         if matches!(
             schema,
             APPLICATION_LOCK_SCHEMA_V5
                 | APPLICATION_LOCK_SCHEMA_V6
                 | APPLICATION_LOCK_SCHEMA_V7
                 | APPLICATION_LOCK_SCHEMA_V8
+                | APPLICATION_LOCK_SCHEMA_V9
         ) {
             let object = value.as_object_mut().expect("application lock object");
             object.insert(
@@ -803,6 +914,7 @@ impl ApplicationLock {
                 | APPLICATION_LOCK_SCHEMA_V6
                 | APPLICATION_LOCK_SCHEMA_V7
                 | APPLICATION_LOCK_SCHEMA_V8
+                | APPLICATION_LOCK_SCHEMA_V9
         ) {
             let object = value
                 .as_object_mut()
@@ -840,11 +952,15 @@ impl ApplicationLock {
             schema,
             source_hash: source.identity(),
             manifest_hash: manifest.identity(),
+            contract_lineage: contract.lineage().as_str().to_owned(),
+            contract_version: contract.contract_version(),
+            contract_bundle_hash: contract.bundle_hash(),
             identity: hash_application_lock(&canonical_bytes),
             canonical_bytes,
             artifacts,
             contract_bundle_artifact,
             migrations,
+            contract_lineage_ancestry,
         })
     }
 
@@ -875,6 +991,19 @@ impl ApplicationLock {
             object,
             "exact_manifest_hash",
         )?)?);
+        let contract_obj = required(object, "contract")?
+            .as_object()
+            .ok_or_else(|| ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape))?;
+        let contract_lineage = required(contract_obj, "lineage")?
+            .as_str()
+            .ok_or_else(|| ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape))?
+            .to_owned();
+        let contract_version = required(contract_obj, "version")?
+            .as_u64()
+            .and_then(ContractVersion::new)
+            .ok_or_else(|| ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape))?;
+        let contract_bundle_hash =
+            ContractBundleHash::from_bytes(parse_hash(required(contract_obj, "bundle_hash")?)?);
         let artifacts = required(object, "artifacts")?
             .as_array()
             .ok_or_else(|| ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape))?
@@ -893,6 +1022,7 @@ impl ApplicationLock {
                 | APPLICATION_LOCK_SCHEMA_V6
                 | APPLICATION_LOCK_SCHEMA_V7
                 | APPLICATION_LOCK_SCHEMA_V8
+                | APPLICATION_LOCK_SCHEMA_V9
         ) && contract_bundle_artifact.is_none()
         {
             return Err(ApplicationLockError::new(
@@ -906,6 +1036,7 @@ impl ApplicationLock {
                 | APPLICATION_LOCK_SCHEMA_V6
                 | APPLICATION_LOCK_SCHEMA_V7
                 | APPLICATION_LOCK_SCHEMA_V8
+                | APPLICATION_LOCK_SCHEMA_V9
         ) {
             required(object, "migrations")?
                 .as_array()
@@ -916,15 +1047,29 @@ impl ApplicationLock {
         } else {
             Vec::new()
         };
+        let contract_lineage_ancestry = if schema == APPLICATION_LOCK_SCHEMA_V9 {
+            required(object, "contract_lineage_ancestry")?
+                .as_array()
+                .ok_or_else(|| ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape))?
+                .iter()
+                .map(decode_locked_lineage_ancestor)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             schema,
             source_hash,
             manifest_hash,
+            contract_lineage,
+            contract_version,
+            contract_bundle_hash,
             identity: hash_application_lock(&canonical),
             canonical_bytes: canonical,
             artifacts,
             contract_bundle_artifact,
             migrations,
+            contract_lineage_ancestry,
         })
     }
 
@@ -944,6 +1089,24 @@ impl ApplicationLock {
     #[must_use]
     pub const fn manifest_hash(&self) -> ApplicationManifestHash {
         self.manifest_hash
+    }
+
+    /// Locked contract lineage name.
+    #[must_use]
+    pub fn contract_lineage(&self) -> &str {
+        &self.contract_lineage
+    }
+
+    /// Locked contract version.
+    #[must_use]
+    pub const fn contract_version(&self) -> ContractVersion {
+        self.contract_version
+    }
+
+    /// Locked contract bundle hash.
+    #[must_use]
+    pub const fn contract_bundle_hash(&self) -> ContractBundleHash {
+        self.contract_bundle_hash
     }
 
     /// Canonical lock bytes.
@@ -975,6 +1138,69 @@ impl ApplicationLock {
     pub fn migrations(&self) -> &[LockedApplicationMigration] {
         &self.migrations
     }
+
+    /// Verified ancestor contract bundles in ascending version order (V9).
+    #[must_use]
+    pub fn contract_lineage_ancestry(&self) -> &[LockedContractLineageAncestor] {
+        &self.contract_lineage_ancestry
+    }
+}
+
+fn canonicalize_lineage_ancestry(
+    candidate: &ContractBundle,
+    migrations: &[LockedApplicationMigration],
+    extra: &[LockedContractLineageAncestor],
+) -> Result<Vec<LockedContractLineageAncestor>, ApplicationLockError> {
+    let mut by_version = BTreeMap::<ContractVersion, ContractBundleHash>::new();
+    let mut insert = |version: ContractVersion,
+                      bundle_hash: ContractBundleHash|
+     -> Result<(), ApplicationLockError> {
+        if version >= candidate.contract_version() {
+            return Err(ApplicationLockError::new(
+                ApplicationLockErrorKind::IdentityMismatch,
+            ));
+        }
+        if let Some(existing) = by_version.get(&version) {
+            if *existing != bundle_hash {
+                return Err(ApplicationLockError::new(
+                    ApplicationLockErrorKind::IdentityMismatch,
+                ));
+            }
+        } else {
+            by_version.insert(version, bundle_hash);
+        }
+        Ok(())
+    };
+    if let Some(parent) = candidate.parent() {
+        insert(parent.contract_version(), parent.bundle_hash())?;
+    }
+    for migration in migrations {
+        insert(migration.parent_version, migration.parent_bundle_hash)?;
+    }
+    for ancestor in extra {
+        insert(ancestor.version, ancestor.bundle_hash)?;
+    }
+    if by_version.len() > MAX_CONTRACT_LINEAGE_ANCESTRY {
+        return Err(ApplicationLockError::new(
+            ApplicationLockErrorKind::LimitExceeded,
+        ));
+    }
+    Ok(by_version
+        .into_iter()
+        .map(|(version, bundle_hash)| LockedContractLineageAncestor::new(version, bundle_hash))
+        .collect())
+}
+
+fn decode_locked_lineage_ancestor(
+    value: &Value,
+) -> Result<LockedContractLineageAncestor, ApplicationLockError> {
+    let entry = exact_object(value, &["bundle_hash", "version"])?;
+    let version = required(entry, "version")?
+        .as_u64()
+        .and_then(ContractVersion::new)
+        .ok_or_else(|| ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape))?;
+    let bundle_hash = ContractBundleHash::from_bytes(parse_hash(required(entry, "bundle_hash")?)?);
+    Ok(LockedContractLineageAncestor::new(version, bundle_hash))
 }
 
 fn validate_migration_inputs(
@@ -1485,7 +1711,21 @@ fn validate_lock_shape(value: &Value) -> Result<&'static str, ApplicationLockErr
         .and_then(|root| root.get("schema"))
         .and_then(Value::as_str)
         .ok_or_else(|| ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape))?;
-    let root_keys = if matches!(
+    let root_keys = if schema_value == APPLICATION_LOCK_SCHEMA_V9 {
+        &[
+            "artifacts",
+            "compiler_formats",
+            "contract",
+            "contract_lineage_ancestry",
+            "exact_manifest_hash",
+            "migrations",
+            "modules",
+            "reactive_modules",
+            "roles",
+            "schema",
+            "source_hash",
+        ][..]
+    } else if matches!(
         schema_value,
         APPLICATION_LOCK_SCHEMA_V5
             | APPLICATION_LOCK_SCHEMA_V6
@@ -1538,6 +1778,7 @@ fn validate_lock_shape(value: &Value) -> Result<&'static str, ApplicationLockErr
         Some(APPLICATION_LOCK_SCHEMA_V6) => APPLICATION_LOCK_SCHEMA_V6,
         Some(APPLICATION_LOCK_SCHEMA_V7) => APPLICATION_LOCK_SCHEMA_V7,
         Some(APPLICATION_LOCK_SCHEMA_V8) => APPLICATION_LOCK_SCHEMA_V8,
+        Some(APPLICATION_LOCK_SCHEMA_V9) => APPLICATION_LOCK_SCHEMA_V9,
         _ => {
             return Err(ApplicationLockError::new(
                 ApplicationLockErrorKind::UnsupportedVersion,
@@ -1552,6 +1793,7 @@ fn validate_lock_shape(value: &Value) -> Result<&'static str, ApplicationLockErr
             | APPLICATION_LOCK_SCHEMA_V6
             | APPLICATION_LOCK_SCHEMA_V7
             | APPLICATION_LOCK_SCHEMA_V8
+            | APPLICATION_LOCK_SCHEMA_V9
     ) {
         &[
             "application_role_definition",
@@ -1614,6 +1856,15 @@ fn validate_lock_shape(value: &Value) -> Result<&'static str, ApplicationLockErr
             ApplicationLockErrorKind::InvalidShape,
         ));
     }
+    let candidate_version = required(contract, "version")?
+        .as_u64()
+        .ok_or_else(|| ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape))?;
+    if schema == APPLICATION_LOCK_SCHEMA_V9 {
+        validate_lineage_ancestry_array(
+            required(root, "contract_lineage_ancestry")?,
+            candidate_version,
+        )?;
+    }
     validate_sorted_array(required(root, "modules")?, "name", validate_module)?;
     if matches!(
         schema,
@@ -1621,6 +1872,7 @@ fn validate_lock_shape(value: &Value) -> Result<&'static str, ApplicationLockErr
             | APPLICATION_LOCK_SCHEMA_V6
             | APPLICATION_LOCK_SCHEMA_V7
             | APPLICATION_LOCK_SCHEMA_V8
+            | APPLICATION_LOCK_SCHEMA_V9
     ) {
         validate_sorted_array(
             required(root, "reactive_modules")?,
@@ -1675,6 +1927,7 @@ fn validate_lock_shape(value: &Value) -> Result<&'static str, ApplicationLockErr
             | APPLICATION_LOCK_SCHEMA_V6
             | APPLICATION_LOCK_SCHEMA_V7
             | APPLICATION_LOCK_SCHEMA_V8
+            | APPLICATION_LOCK_SCHEMA_V9
     ) {
         let contract_bundles = artifacts
             .as_array()
@@ -1698,6 +1951,7 @@ fn validate_lock_shape(value: &Value) -> Result<&'static str, ApplicationLockErr
             | APPLICATION_LOCK_SCHEMA_V6
             | APPLICATION_LOCK_SCHEMA_V7
             | APPLICATION_LOCK_SCHEMA_V8
+            | APPLICATION_LOCK_SCHEMA_V9
     ) {
         let migrations = required(root, "migrations")?;
         let empty_v5 = matches!(
@@ -1706,17 +1960,44 @@ fn validate_lock_shape(value: &Value) -> Result<&'static str, ApplicationLockErr
                 | APPLICATION_LOCK_SCHEMA_V6
                 | APPLICATION_LOCK_SCHEMA_V7
                 | APPLICATION_LOCK_SCHEMA_V8
+                | APPLICATION_LOCK_SCHEMA_V9
         ) && migrations.as_array().is_some_and(Vec::is_empty);
         if !empty_v5 {
-            validate_migration_array(
-                migrations,
-                required(contract, "version")?.as_u64().ok_or_else(|| {
-                    ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape)
-                })?,
-            )?;
+            validate_migration_array(migrations, candidate_version)?;
         }
     }
     Ok(schema)
+}
+
+fn validate_lineage_ancestry_array(
+    value: &Value,
+    candidate_version: u64,
+) -> Result<(), ApplicationLockError> {
+    let entries = value
+        .as_array()
+        .ok_or_else(|| ApplicationLockError::new(ApplicationLockErrorKind::InvalidShape))?;
+    if entries.is_empty() || entries.len() > MAX_CONTRACT_LINEAGE_ANCESTRY {
+        return Err(ApplicationLockError::new(
+            ApplicationLockErrorKind::LimitExceeded,
+        ));
+    }
+    let mut previous_version = 0_u64;
+    for entry in entries {
+        let ancestor = decode_locked_lineage_ancestor(entry)?;
+        let version = ancestor.version.get();
+        if version >= candidate_version {
+            return Err(ApplicationLockError::new(
+                ApplicationLockErrorKind::IdentityMismatch,
+            ));
+        }
+        if version <= previous_version {
+            return Err(ApplicationLockError::new(
+                ApplicationLockErrorKind::NonCanonical,
+            ));
+        }
+        previous_version = version;
+    }
+    Ok(())
 }
 
 fn validate_reactive_module(value: &Value) -> Result<(), ApplicationLockError> {
@@ -1985,7 +2266,8 @@ fn validate_artifact(value: &Value, schema: &str) -> Result<(), ApplicationLockE
                     | APPLICATION_LOCK_SCHEMA_V5
                     | APPLICATION_LOCK_SCHEMA_V6
                     | APPLICATION_LOCK_SCHEMA_V7
-                    | APPLICATION_LOCK_SCHEMA_V8,
+                    | APPLICATION_LOCK_SCHEMA_V8
+                    | APPLICATION_LOCK_SCHEMA_V9,
                 "python"
             )
         )
@@ -1994,7 +2276,8 @@ fn validate_artifact(value: &Value, schema: &str) -> Result<(), ApplicationLockE
             (
                 APPLICATION_LOCK_SCHEMA_V6
                     | APPLICATION_LOCK_SCHEMA_V7
-                    | APPLICATION_LOCK_SCHEMA_V8,
+                    | APPLICATION_LOCK_SCHEMA_V8
+                    | APPLICATION_LOCK_SCHEMA_V9,
                 "go"
             )
         )
@@ -2006,7 +2289,8 @@ fn validate_artifact(value: &Value, schema: &str) -> Result<(), ApplicationLockE
                     | APPLICATION_LOCK_SCHEMA_V5
                     | APPLICATION_LOCK_SCHEMA_V6
                     | APPLICATION_LOCK_SCHEMA_V7
-                    | APPLICATION_LOCK_SCHEMA_V8,
+                    | APPLICATION_LOCK_SCHEMA_V8
+                    | APPLICATION_LOCK_SCHEMA_V9,
                 "contract_bundle"
             )
         )
@@ -2016,6 +2300,7 @@ fn validate_artifact(value: &Value, schema: &str) -> Result<(), ApplicationLockE
                 | APPLICATION_LOCK_SCHEMA_V6
                 | APPLICATION_LOCK_SCHEMA_V7
                 | APPLICATION_LOCK_SCHEMA_V8
+                | APPLICATION_LOCK_SCHEMA_V9
         ) && kind == "reactive_module")
     {
         return Err(ApplicationLockError::new(

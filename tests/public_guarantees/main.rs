@@ -1,4 +1,4 @@
-// req: TEST-001, TEST-003, TXN-001, TXN-002, CMP-001, QRY-001, QRY-004, AAA-003, AAA-004, DRV-005, DX-003, EVL-007, EVL-008
+// req: TEST-001, TEST-003, TXN-001, TXN-002, CMP-001, QRY-001, QRY-004, AAA-003, AAA-004, DRV-005, DRV-019, DX-003, EVL-007, EVL-008
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![forbid(unsafe_code)]
 
@@ -12,6 +12,7 @@
 mod idempotency_group_epochs;
 mod invariant_rejection_boundary;
 mod query_role_auth_agreement;
+mod rolling_client_rollout;
 mod serving_window_evolution;
 mod support;
 mod uncertainty_and_restart_recovery;
@@ -116,6 +117,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         serving_window_evolution::run().await?;
         eprintln!(
             "[public_guarantees] serving_window_evolution passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "rolling_client_rollout") {
+        let started = Instant::now();
+        rolling_client_rollout::run().await?;
+        eprintln!(
+            "[public_guarantees] rolling_client_rollout passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;

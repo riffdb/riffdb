@@ -59,6 +59,7 @@ pub struct DriverPool {
     clients: Arc<Vec<StableApplicationClient>>,
     next: Arc<AtomicUsize>,
     admission: Arc<Semaphore>,
+    startup_contract_wait: Duration,
 }
 
 impl DriverPool {
@@ -88,6 +89,7 @@ impl DriverPool {
             clients: Arc::new(clients),
             next: Arc::new(AtomicUsize::new(0)),
             admission: Arc::new(Semaphore::new(capacity)),
+            startup_contract_wait: riffdb_client_rust::DEFAULT_STARTUP_CONTRACT_WAIT,
         })
     }
 
@@ -166,6 +168,16 @@ impl DriverPool {
         Ok(self)
     }
 
+    /// Configures the bounded startup readiness wait (`0s..=300s`) used when
+    /// verifying remote contract identities against a rolling database deploy.
+    pub fn with_startup_contract_wait(mut self, wait: Duration) -> Result<Self, DriverHostError> {
+        if wait > riffdb_client_rust::MAX_STARTUP_CONTRACT_WAIT {
+            return Err(DriverHostError::InvalidConfiguration);
+        }
+        self.startup_contract_wait = wait;
+        Ok(self)
+    }
+
     #[cfg(test)]
     pub(crate) fn from_clients(
         clients: Vec<StableApplicationClient>,
@@ -182,6 +194,7 @@ impl DriverPool {
             clients: Arc::new(clients),
             next: Arc::new(AtomicUsize::new(0)),
             admission: Arc::new(Semaphore::new(capacity)),
+            startup_contract_wait: riffdb_client_rust::DEFAULT_STARTUP_CONTRACT_WAIT,
         })
     }
 
@@ -198,20 +211,24 @@ impl DriverPool {
     }
 
     /// Verifies every pooled TLS channel against the active remote contract
-    /// before the local socket can advertise the pinned application identity.
+    /// (or serving window / locked ancestor readiness wait) before the local
+    /// socket can advertise the pinned application identity.
     pub async fn verify_remote_identity(
         &self,
         catalog: &ApplicationCatalog,
         metadata: &CallMetadata,
     ) -> Result<(), DriverHostError> {
         for client in self.clients.iter() {
-            let mut client = client.clone();
+            let mut client = client
+                .clone()
+                .with_startup_contract_wait(self.startup_contract_wait);
             client
-                .verify_active_contract(
+                .verify_active_contract_with_ancestry(
                     catalog.database(),
                     catalog.contract_lineage(),
                     catalog.contract_version(),
                     catalog.contract_bundle_hash(),
+                    catalog.contract_lineage_ancestry(),
                     metadata,
                 )
                 .await
@@ -412,19 +429,20 @@ impl DriverHost {
         })
     }
 
-    /// Registers an additional verified application `(database, role)` target
-    /// to be multiplexed over the same local Unix socket.
+    /// Registers an additional verified application `(database, role, contract_version)`
+    /// target to be multiplexed over the same local Unix socket.
     pub fn with_additional_target(mut self, target: Self) -> Result<Self, DriverHostError> {
         if self.targets.len() >= MAX_APPLICATION_TARGETS {
             return Err(DriverHostError::InvalidConfiguration);
         }
         let db = target.inner.catalog.database();
         let role = target.inner.catalog.role();
-        if self
-            .targets
-            .iter()
-            .any(|existing| existing.catalog.database() == db && existing.catalog.role() == role)
-        {
+        let version = target.inner.catalog.contract_version();
+        if self.targets.iter().any(|existing| {
+            existing.catalog.database() == db
+                && existing.catalog.role() == role
+                && existing.catalog.contract_version() == version
+        }) {
             return Err(DriverHostError::InvalidConfiguration);
         }
         let mut updated = (*self.targets).clone();
@@ -554,7 +572,7 @@ impl DriverHost {
             .collect::<Vec<_>>();
         let [matched] = matching.as_slice() else {
             let detail = if matching.len() > 1 {
-                "driver application identity does not match (ambiguous target: specify database and role)".to_owned()
+                "driver application identity does not match (ambiguous target: specify database, role, and contract_version)".to_owned()
             } else if let Some(candidate) = self
                 .targets
                 .iter()
@@ -1099,7 +1117,9 @@ impl DriverHost {
                     version: self.inner.catalog.contract_version(),
                     bundle_hash: Some(self.inner.catalog.contract_bundle_hash()),
                 };
-                let mut query_options = QueryOptions::new();
+                let attempts = AttemptBudget::new(options.maximum_attempts)
+                    .expect("protocol checked nonzero attempt bound");
+                let mut query_options = QueryOptions::new().with_maximum_attempts(attempts);
                 if let Some(cursor) = options.cursor {
                     query_options = query_options.after(cursor);
                 }

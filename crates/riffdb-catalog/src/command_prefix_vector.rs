@@ -245,10 +245,13 @@ impl CommandPrefixVectorChecksV1<'_> {
             }
         } else if matches!(supplied, Some(VectorEvidenceMutationV1::Put(_)))
             || ((old.is_some()
-                || self
-                    .prior
-                    .as_ref()
-                    .is_some_and(|row| row.schema_binding().matches_plan(self.plan)))
+                || self.prior.as_ref().is_some_and(|row| {
+                    row.schema_binding().matches_plan(self.plan)
+                        || (row.schema_binding().lineage() == self.bundle.lineage()
+                            && row.schema_binding().contract_version()
+                                == self.bundle.contract_version()
+                            && row.schema_binding().bundle_hash() == self.bundle.bundle_hash())
+                }))
                 && supplied.is_none())
         {
             return Err(corrupt());
@@ -275,6 +278,11 @@ impl CommandPrefixVectorChecksV1<'_> {
             .ok_or_else(corrupt)?;
         let old_value = self.vector_value(self.prior.as_deref(), field)?;
         let next_value = self.vector_value(self.next.as_ref(), field)?;
+        let writer_binding = DurableKeySchemaBindingV1::new(
+            self.bundle.lineage().clone(),
+            self.bundle.contract_version(),
+            self.bundle.bundle_hash(),
+        );
         if let Some(evidence) = prior {
             let entity = self.prior.as_deref().ok_or_else(corrupt)?;
             if evidence.target() != self.target
@@ -287,10 +295,10 @@ impl CommandPrefixVectorChecksV1<'_> {
                 return Err(corrupt());
             }
         } else if old_value.is_some()
-            || self
-                .prior
-                .as_ref()
-                .is_some_and(|row| row.schema_binding().matches_plan(self.plan))
+            || self.prior.as_ref().is_some_and(|row| {
+                row.schema_binding().matches_plan(self.plan)
+                    || row.schema_binding() == &writer_binding
+            })
         {
             // Every create under this exact production declaration emitted
             // evidence, including an explicitly absent embedding.
@@ -327,7 +335,7 @@ impl CommandPrefixVectorChecksV1<'_> {
                         prior,
                         source_changed,
                         rewrite.map(|write| write.metadata().clone()),
-                        DurableKeySchemaBindingV1::from_plan(self.plan),
+                        writer_binding,
                         self.provenance,
                         self.plan.clone(),
                     )

@@ -184,6 +184,7 @@ pub struct ApplicationCatalog {
     contract_lineage: String,
     contract_version: u64,
     contract_bundle_hash: [u8; 32],
+    contract_lineage_ancestry: Vec<(u64, [u8; 32])>,
     operations: BTreeMap<String, OperationSpec>,
 }
 
@@ -240,8 +241,10 @@ impl ApplicationCatalog {
             artifact.kind == "mcp"
                 && parse_hash(&artifact.content_hash).ok() == Some(tools_file_hash)
         });
-        let compiler_runtime_catalog = lock.schema == "riffdb.application-lock/v8"
-            && manifest.schema == "riffdb.application-manifest/v5"
+        let compiler_runtime_catalog = matches!(
+            lock.schema.as_str(),
+            "riffdb.application-lock/v8" | "riffdb.application-lock/v9"
+        ) && manifest.schema == "riffdb.application-manifest/v5"
             && manifest.generation.mcp.is_none();
         if (!declared_catalog && !compiler_runtime_catalog)
             || !lock.artifacts.iter().any(|artifact| {
@@ -258,6 +261,7 @@ impl ApplicationCatalog {
                 | "riffdb.application-lock/v6"
                 | "riffdb.application-lock/v7"
                 | "riffdb.application-lock/v8"
+                | "riffdb.application-lock/v9"
         ) || !matches!(
             manifest.schema.as_str(),
             "riffdb.application-manifest/v1"
@@ -533,6 +537,27 @@ impl ApplicationCatalog {
         {
             return Err(CatalogError::InvalidArtifact);
         }
+        if (lock.schema == "riffdb.application-lock/v9"
+            && lock.contract_lineage_ancestry.is_empty())
+            || (lock.schema != "riffdb.application-lock/v9"
+                && !lock.contract_lineage_ancestry.is_empty())
+            || lock.contract_lineage_ancestry.len() > 64
+        {
+            return Err(CatalogError::InvalidArtifact);
+        }
+        let mut contract_lineage_ancestry =
+            Vec::with_capacity(lock.contract_lineage_ancestry.len());
+        let mut previous_ancestor_version = 0_u64;
+        for ancestor in &lock.contract_lineage_ancestry {
+            if ancestor.version == 0
+                || ancestor.version <= previous_ancestor_version
+                || ancestor.version >= lock.contract.version
+            {
+                return Err(CatalogError::IdentityMismatch);
+            }
+            contract_lineage_ancestry.push((ancestor.version, parse_hash(&ancestor.bundle_hash)?));
+            previous_ancestor_version = ancestor.version;
+        }
         let catalog_hash = tools_file_hash;
         Ok(Self {
             application_manifest_hash: manifest_hash,
@@ -543,6 +568,7 @@ impl ApplicationCatalog {
             contract_lineage: lock.contract.lineage,
             contract_version: lock.contract.version,
             contract_bundle_hash: bundle_hash,
+            contract_lineage_ancestry,
             operations,
         })
     }
@@ -612,6 +638,11 @@ impl ApplicationCatalog {
     pub fn contract_bundle_hash_hex(&self) -> String {
         hex(&self.contract_bundle_hash)
     }
+    /// Verified ancestor contract bundles pinned in lock V9.
+    #[must_use]
+    pub fn contract_lineage_ancestry(&self) -> &[(u64, [u8; 32])] {
+        &self.contract_lineage_ancestry
+    }
 }
 
 fn generated_query_is_paginated(tool: &GeneratedTool) -> Result<bool, CatalogError> {
@@ -652,10 +683,19 @@ impl std::error::Error for CatalogError {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LockLineageAncestor {
+    version: u64,
+    bundle_hash: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExactLock {
     schema: String,
     exact_manifest_hash: String,
     contract: LockContract,
+    #[serde(default)]
+    contract_lineage_ancestry: Vec<LockLineageAncestor>,
     modules: Vec<LockModule>,
     roles: Vec<LockRole>,
     artifacts: Vec<LockArtifact>,

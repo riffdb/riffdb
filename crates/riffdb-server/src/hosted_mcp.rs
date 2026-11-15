@@ -37,6 +37,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_stream::Stream as _;
 use tower_service::Service;
 
+use crate::lifecycle_service::SwappableApplicationService;
 use crate::process_graph::HostedMcpDependencies;
 
 const SESSION_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
@@ -45,6 +46,67 @@ const SESSION_KEY_PREFIX: &str = "riffdb-http-";
 
 type HostedMcpService = RiffDbMcpServer<HostedServiceMcpBackend>;
 type HostedMcpRegistration = HostedMcpHttpRegistration<HostedMcpService>;
+
+struct SwappableHostedMcpSlot {
+    authenticator: RwLock<Option<Arc<dyn riffdb_auth::CredentialAuthenticator>>>,
+    service: Arc<SwappableApplicationService>,
+}
+
+impl SwappableHostedMcpSlot {
+    fn new(
+        authenticator: Arc<dyn riffdb_auth::CredentialAuthenticator>,
+        service: Arc<dyn riffdb_service::ApplicationService>,
+    ) -> Self {
+        Self {
+            authenticator: RwLock::new(Some(authenticator)),
+            service: Arc::new(SwappableApplicationService::new(service)),
+        }
+    }
+
+    fn service(&self) -> Arc<dyn riffdb_service::ApplicationService> {
+        Arc::clone(&self.service) as Arc<dyn riffdb_service::ApplicationService>
+    }
+
+    fn replace(
+        &self,
+        authenticator: Arc<dyn riffdb_auth::CredentialAuthenticator>,
+        service: Arc<dyn riffdb_service::ApplicationService>,
+    ) {
+        if let Ok(mut guard) = self.authenticator.write() {
+            *guard = Some(authenticator);
+        }
+        self.service.replace(service);
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.authenticator.write() {
+            *guard = None;
+        }
+        self.service.clear();
+    }
+}
+
+impl riffdb_auth::CredentialAuthenticator for SwappableHostedMcpSlot {
+    fn authenticate(
+        &self,
+        credential: riffdb_auth::OpaqueCredential<'_>,
+        context: &riffdb_auth::AuthenticationContext,
+    ) -> Result<riffdb_auth::AuthenticatedPrincipal, riffdb_auth::AuthenticationFailure> {
+        let authenticator = self
+            .authenticator
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or(riffdb_auth::AuthenticationFailure::Internal)?;
+        authenticator.authenticate(credential, context)
+    }
+}
+
+#[derive(Clone)]
+struct HostedMcpRouteEntry {
+    registration: HostedMcpRegistration,
+    slot: Arc<SwappableHostedMcpSlot>,
+}
 
 /// One bound MCP listener plus its session-maintenance owner.
 pub(crate) struct HostedMcp {
@@ -94,22 +156,29 @@ impl HostedMcpRegistrationFactory {
         &self,
         database_alias: DatabaseAlias,
         dependencies: HostedMcpDependencies,
-    ) -> Result<HostedMcpRegistration, HostedMcpStartError> {
+    ) -> Result<HostedMcpRouteEntry, HostedMcpStartError> {
         let authentication_audience = dependencies.authentication.audience().clone();
         let configuration = Self::build_config(
             &self.listener,
             dependencies.authentication,
             &self.allowed_origins,
         )?;
+        let slot = Arc::new(SwappableHostedMcpSlot::new(
+            dependencies.authenticator,
+            dependencies.service,
+        ));
+        let swappable_service = slot.service();
+        let swappable_authenticator: Arc<dyn riffdb_auth::CredentialAuthenticator> =
+            Arc::clone(&slot) as Arc<dyn riffdb_auth::CredentialAuthenticator>;
         let observer_request_ids: Arc<dyn RequestIdSource> =
             Arc::new(dependencies.request_ids.clone());
         let observer_service = Arc::new(HostedServiceMcpBackend::new(
-            Arc::clone(&dependencies.service),
+            Arc::clone(&swappable_service),
             observer_request_ids,
             database_alias.clone(),
             authentication_audience.clone(),
         ));
-        let factory_service = Arc::clone(&dependencies.service);
+        let factory_service = swappable_service;
         let factory_request_ids = dependencies.request_ids;
         let factory_telemetry = dependencies.telemetry;
         let session_sequence = Arc::clone(&self.session_sequence);
@@ -139,14 +208,15 @@ impl HostedMcpRegistrationFactory {
                 Arc::clone(&factory_telemetry),
             ))
         };
-        Ok(register_hosted_service_mcp_http(
+        let registration = register_hosted_service_mcp_http(
             configuration,
-            dependencies.authenticator,
+            swappable_authenticator,
             Arc::clone(&self.monotonic_clock),
             Arc::clone(&self.rate_limiter),
             observer_service,
             service_factory,
-        ))
+        );
+        Ok(HostedMcpRouteEntry { registration, slot })
     }
 }
 
@@ -508,8 +578,11 @@ impl HostedMcp {
     }
 
     pub(crate) fn begin_shutdown(&mut self) {
-        for registration in self.routes.snapshot().unwrap_or_default() {
-            registration.shutdown();
+        if let Ok(routes) = self.routes.active.read() {
+            for entry in routes.values() {
+                entry.slot.clear();
+                entry.registration.shutdown();
+            }
         }
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
@@ -534,7 +607,11 @@ impl HostedMcp {
         alias: &DatabaseAlias,
         dependencies: HostedMcpDependencies,
     ) -> Result<(), HostedMcpStartError> {
-        let registration = self.factory.build(alias.clone(), dependencies)?;
+        HostedMcpRegistrationFactory::build_config(
+            &self.factory.listener,
+            dependencies.authentication.clone(),
+            &self.factory.allowed_origins,
+        )?;
         let configured = self
             .routes
             .configured
@@ -548,9 +625,15 @@ impl HostedMcp {
             .active
             .write()
             .map_err(|_| HostedMcpStartError::Routes)?;
-        if let Some(existing) = routes.insert(alias.clone(), registration) {
-            existing.shutdown();
+        if let Some(existing) = routes.get(alias) {
+            existing
+                .slot
+                .replace(dependencies.authenticator, dependencies.service);
+            existing.registration.set_suspended(false);
+            return Ok(());
         }
+        let entry = self.factory.build(alias.clone(), dependencies)?;
+        routes.insert(alias.clone(), entry);
         Ok(())
     }
 
@@ -559,7 +642,7 @@ impl HostedMcp {
         alias: DatabaseAlias,
         dependencies: HostedMcpDependencies,
     ) -> Result<(), HostedMcpStartError> {
-        let registration = self.factory.build(alias.clone(), dependencies)?;
+        let entry = self.factory.build(alias.clone(), dependencies)?;
         let mut configured = self
             .routes
             .configured
@@ -574,7 +657,7 @@ impl HostedMcp {
             .write()
             .map_err(|_| HostedMcpStartError::Routes)?;
         configured.insert(alias.clone());
-        active.insert(alias, registration);
+        active.insert(alias, entry);
         Ok(())
     }
 
@@ -593,11 +676,12 @@ impl HostedMcp {
             .write()
             .map_err(|_| HostedMcpStartError::Routes)?;
         configured.remove(alias);
-        let registration = active.remove(alias);
+        let removed = active.remove(alias);
         drop(active);
         drop(configured);
-        if let Some(registration) = registration {
-            registration.shutdown();
+        if let Some(entry) = removed {
+            entry.slot.clear();
+            entry.registration.shutdown();
         }
         Ok(())
     }
@@ -619,15 +703,14 @@ impl HostedMcp {
         if !configured.contains(alias) {
             return Err(HostedMcpStartError::Routes);
         }
-        let registration = self
+        let routes = self
             .routes
             .active
-            .write()
-            .map_err(|_| HostedMcpStartError::Routes)?
-            .remove(alias);
-        drop(configured);
-        if let Some(registration) = registration {
-            registration.shutdown();
+            .read()
+            .map_err(|_| HostedMcpStartError::Routes)?;
+        if let Some(entry) = routes.get(alias) {
+            entry.registration.set_suspended(true);
+            entry.slot.clear();
         }
         Ok(())
     }
@@ -635,7 +718,7 @@ impl HostedMcp {
 
 #[derive(Clone)]
 struct HostedMcpRoutes {
-    active: Arc<RwLock<BTreeMap<DatabaseAlias, HostedMcpRegistration>>>,
+    active: Arc<RwLock<BTreeMap<DatabaseAlias, HostedMcpRouteEntry>>>,
     configured: Arc<RwLock<BTreeSet<DatabaseAlias>>>,
 }
 
@@ -643,7 +726,12 @@ impl HostedMcpRoutes {
     fn snapshot(&self) -> Result<Vec<HostedMcpRegistration>, HostedMcpSessionMaintenanceError> {
         self.active
             .read()
-            .map(|routes| routes.values().cloned().collect())
+            .map(|routes| {
+                routes
+                    .values()
+                    .map(|entry| entry.registration.clone())
+                    .collect()
+            })
             .map_err(|_| HostedMcpSessionMaintenanceError)
     }
 }
@@ -674,8 +762,11 @@ async fn proxy(
                 .to_str()
                 .ok()
                 .and_then(|value| DatabaseAlias::new(value).ok())
-                .and_then(|alias| routes.get(&alias).cloned()),
-            None if singleton => routes.values().next().cloned(),
+                .and_then(|alias| routes.get(&alias).map(|entry| entry.registration.clone())),
+            None if singleton => routes
+                .values()
+                .next()
+                .map(|entry| entry.registration.clone()),
             None => None,
         },
         Err(_) => None,

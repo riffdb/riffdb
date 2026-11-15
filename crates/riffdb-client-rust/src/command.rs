@@ -10,7 +10,9 @@ use riffdb_proto::MAX_PROTOCOL_NAME_BYTES;
 use riffdb_proto::v1;
 use riffdb_types::RequestId;
 
-use crate::status::{ClientError, OutcomeUnknown, carries_uncertainty, is_retryable};
+use crate::status::{
+    ClientError, DetailsFreeStatus, OutcomeUnknown, carries_uncertainty, is_retryable,
+};
 
 /// A caller-selected nonzero bound on total transport submissions.
 ///
@@ -195,7 +197,7 @@ impl RetryState {
             });
         }
         if self.remaining_submissions > 0 {
-            if is_overloaded(&error) {
+            if requires_retry_backoff(&error) {
                 let delay = overloaded_backoff(self.jitter_seed, self.overloaded_retry_index);
                 self.overloaded_retry_index = self.overloaded_retry_index.saturating_add(1);
                 return RetryDecision::RetryAfter(delay);
@@ -215,7 +217,9 @@ impl RetryState {
 /// Kept out of `client.rs` so architecture boundaries continue to forbid generic
 /// retry sleep authority there. Uses `tokio::time` (already transitive via tonic).
 pub(crate) async fn apply_overloaded_backoff(delay: Duration) {
-    tokio::time::sleep(delay).await;
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::sleep(delay).await;
+    }
 }
 
 /// Bounded exponential backoff with decorrelated jitter for Overloaded retries.
@@ -254,22 +258,33 @@ const fn splitmix64(mut value: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-const fn is_overloaded(error: &ClientError) -> bool {
+pub(crate) const fn requires_retry_backoff(error: &ClientError) -> bool {
     matches!(
         error,
-        ClientError::Public(error) if matches!(error.kind(), PublicErrorKind::Overloaded)
+        ClientError::DetailsFree(DetailsFreeStatus::TransportUnavailable)
+            | ClientError::ConnectionFailure
+    ) || matches!(
+        error,
+        ClientError::Public(error)
+            if matches!(
+                error.kind(),
+                PublicErrorKind::Overloaded | PublicErrorKind::StorageUnavailable
+            )
     ) || matches!(
         error,
         ClientError::Application(error)
-            if matches!(error.code(), ApplicationErrorCode::Overloaded)
+            if matches!(
+                error.code(),
+                ApplicationErrorCode::Overloaded | ApplicationErrorCode::StorageUnavailable
+            )
     )
 }
 
 #[derive(Debug)]
 pub(crate) enum RetryDecision {
-    /// Immediate same-input resubmission (non-Overloaded retryables).
+    /// Immediate same-input resubmission (in-process concurrency retries).
     Retry,
-    /// Overloaded: wait then resubmit within the remaining attempt budget.
+    /// Transient transport/storage/overload unavailability: wait then resubmit.
     RetryAfter(Duration),
     Return(ClientError),
 }
@@ -279,7 +294,6 @@ mod tests {
     use riffdb_errors::{PublicError, RecoveryAction};
 
     use super::*;
-    use crate::status::DetailsFreeStatus;
 
     fn record_input() -> v1::Value {
         v1::Value {
@@ -321,7 +335,7 @@ mod tests {
             state.handle_failure(ClientError::DetailsFree(
                 DetailsFreeStatus::TransportUnavailable
             )),
-            RetryDecision::Retry
+            RetryDecision::RetryAfter(delay) if !delay.is_zero()
         ));
         assert!(state.begin_submission());
         assert!(matches!(
@@ -353,7 +367,7 @@ mod tests {
             state.handle_failure(ClientError::DetailsFree(
                 DetailsFreeStatus::TransportUnavailable
             )),
-            RetryDecision::Retry
+            RetryDecision::RetryAfter(delay) if !delay.is_zero()
         ));
         assert!(state.begin_submission());
         assert!(matches!(
@@ -370,12 +384,30 @@ mod tests {
             state.handle_failure(ClientError::DetailsFree(
                 DetailsFreeStatus::TransportUnavailable
             )),
-            RetryDecision::Retry
+            RetryDecision::RetryAfter(delay) if !delay.is_zero()
         ));
         assert!(state.begin_submission());
         assert!(matches!(
             state.handle_failure(ClientError::Public(PublicError::authorization_denied())),
             RetryDecision::Return(ClientError::OutcomeUnknown(_))
+        ));
+    }
+
+    // req: DRV-019
+    #[test]
+    fn storage_and_transport_unavailable_retries_use_bounded_backoff() {
+        let mut state = RetryState::new(AttemptBudget::new(3).expect("budget"));
+        assert!(state.begin_submission());
+        assert!(matches!(
+            state.handle_failure(ClientError::Public(PublicError::storage_unavailable())),
+            RetryDecision::RetryAfter(delay) if !delay.is_zero() && delay <= OVERLOADED_BACKOFF_CAP
+        ));
+        assert!(state.begin_submission());
+        assert!(matches!(
+            state.handle_failure(ClientError::DetailsFree(
+                DetailsFreeStatus::TransportUnavailable
+            )),
+            RetryDecision::RetryAfter(delay) if !delay.is_zero() && delay <= OVERLOADED_BACKOFF_CAP
         ));
     }
 

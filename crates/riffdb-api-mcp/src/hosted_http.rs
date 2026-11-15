@@ -228,6 +228,15 @@ impl<S> HostedMcpHttpRegistration<S> {
         self.cancellation.cancel();
     }
 
+    /// Toggles transient generation-swap suspension without closing active
+    /// `Mcp-Session-Id` sessions. While suspended, authenticated requests
+    /// receive HTTP `503 Service Unavailable` with JSON-RPC `storage_unavailable`.
+    pub fn set_suspended(&self, suspended: bool) {
+        self.shared
+            .suspended
+            .store(suspended, std::sync::atomic::Ordering::Release);
+    }
+
     /// Runs one deterministic session-lifecycle maintenance pass.
     ///
     /// Server composition schedules this on the shared five-second observer
@@ -373,6 +382,7 @@ where
         clock,
         observer,
         observer_registry: Arc::new(HostedObserverRegistry::new()),
+        suspended: std::sync::atomic::AtomicBool::new(false),
     };
     HostedMcpHttpRegistration {
         inner,
@@ -399,6 +409,7 @@ struct HostedSharedState {
     clock: Arc<dyn McpMonotonicClock>,
     observer: HostedObserverComposition,
     observer_registry: Arc<HostedObserverRegistry>,
+    suspended: std::sync::atomic::AtomicBool,
 }
 
 trait PreAuthenticationAdmission: Send + Sync {
@@ -532,6 +543,25 @@ where
                 return unauthenticated(allowed_origin);
             }
         };
+        if self
+            .shared
+            .suspended
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let request_id = if parts.method == Method::POST
+                && validate_declared_body_length(&parts.headers).is_ok()
+                && let Ok(collected) = collect_bounded(body).await
+            {
+                serde_json::from_slice::<Value>(&collected)
+                    .ok()
+                    .and_then(|value| value.get("id").cloned())
+                    .filter(|id| id.is_string() || id.is_number() || id.is_null())
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            return suspended_storage_unavailable_response(request_id, allowed_origin);
+        }
         let principal = match self
             .shared
             .authenticator
@@ -1206,6 +1236,36 @@ fn unauthenticated(allowed_origin: Option<HeaderValue>) -> Response<HostedMcpHtt
         allowed_origin,
         Some((WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))),
     )
+}
+
+fn suspended_storage_unavailable_response(
+    request_id: Value,
+    allowed_origin: Option<HeaderValue>,
+) -> Response<HostedMcpHttpResponseBody> {
+    let public_error = riffdb_errors::PublicError::storage_unavailable();
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {
+            "code": -32000,
+            "message": public_error.safe_message(),
+            "data": crate::presentation::public_error_value(&public_error),
+        }
+    });
+    let body = match serde_json::to_vec(&payload) {
+        Ok(body) if body.len() <= MCP_OUTBOUND_MESSAGE_MAX_BYTES => Bytes::from(body),
+        _ => return rejection(StatusCode::SERVICE_UNAVAILABLE, allowed_origin, None),
+    };
+    let mut response = Response::new(HostedMcpHttpResponseBody::plain(Full::new(body).boxed()));
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_allowed_origin(response.headers_mut(), allowed_origin);
+    response
 }
 
 fn ping_response(

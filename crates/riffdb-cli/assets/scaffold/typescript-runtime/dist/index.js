@@ -316,7 +316,10 @@ export class CliApplicationTransport {
     async executeNamedQuery(request, options = {}) {
         validateIdentity(request);
         const parameters = encodeValue(request.parameters, request.parameterSchema);
-        const args = this.baseArguments();
+        const attemptBudget = options.maximumAttempts === undefined
+            ? undefined
+            : boundedInteger(options.maximumAttempts, 1, 10);
+        const args = this.baseArguments(attemptBudget);
         args.push("query", "run-named", request.queryName, "--module-hash", request.moduleHash, "--contract-lineage", request.contractLineage, "--contract-version", String(request.contractVersion));
         if (options.cursor !== undefined)
             args.push("--cursor", options.cursor);
@@ -667,6 +670,7 @@ export class DriverGeneratedApplicationTransport {
             ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
             ...(options.readAfterCommit === undefined ? {} : { readAfterCommit: options.readAfterCommit }),
             ...(options.consistency === undefined ? {} : { queryConsistency: options.consistency }),
+            ...(options.maximumAttempts === undefined ? {} : { maximumAttempts: boundedInteger(options.maximumAttempts, 1, 10) }),
             ...(request.compactDecoder === undefined ? {} : { acceptCompactResult: true }),
             ...(request.packedDecoder === undefined ? {} : { acceptPackedResult: true }),
         });

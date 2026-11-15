@@ -2962,7 +2962,7 @@ mod tests {
             retry.handle_failure(ClientError::DetailsFree(
                 DetailsFreeStatus::TransportUnavailable
             )),
-            RetryDecision::Retry
+            RetryDecision::RetryAfter(delay) if !delay.is_zero()
         ));
         let second = next_retry_request(&command, &mut retry, &mut request_ids)
             .expect("second request")
@@ -3011,7 +3011,7 @@ mod tests {
             retry.handle_failure(ClientError::DetailsFree(
                 DetailsFreeStatus::TransportUnavailable
             )),
-            RetryDecision::Retry
+            RetryDecision::RetryAfter(delay) if !delay.is_zero()
         ));
         let second = next_normal_create_request(&create, &mut retry, &mut request_ids)
             .expect("second request")

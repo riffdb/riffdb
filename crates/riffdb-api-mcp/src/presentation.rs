@@ -270,7 +270,7 @@ fn application_error_value(error: &ApplicationError) -> Value {
     Value::Object(object)
 }
 
-fn public_error_value(error: &PublicError) -> Value {
+pub(crate) fn public_error_value(error: &PublicError) -> Value {
     let mut object = Map::new();
     object.insert("code".to_owned(), Value::String(error.code().to_owned()));
     object.insert(

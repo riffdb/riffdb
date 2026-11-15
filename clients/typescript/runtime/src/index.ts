@@ -394,6 +394,7 @@ export interface QueryOptions {
   readonly cursor?: string;
   readonly readAfterCommit?: bigint;
   readonly consistency?: QueryConsistency;
+  readonly maximumAttempts?: number;
 }
 
 interface NamedQueryRequest<P, R> {
@@ -585,7 +586,10 @@ export class CliApplicationTransport {
   ): Promise<TypedQueryResult<R>> {
     validateIdentity(request);
     const parameters = encodeValue(request.parameters, request.parameterSchema);
-    const args = this.baseArguments();
+    const attemptBudget = options.maximumAttempts === undefined
+      ? undefined
+      : boundedInteger(options.maximumAttempts, 1, 10);
+    const args = this.baseArguments(attemptBudget);
     args.push(
       "query", "run-named", request.queryName,
       "--module-hash", request.moduleHash,
@@ -1079,6 +1083,7 @@ export class DriverGeneratedApplicationTransport {
         ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
         ...(options.readAfterCommit === undefined ? {} : { readAfterCommit: options.readAfterCommit }),
         ...(options.consistency === undefined ? {} : { queryConsistency: options.consistency }),
+        ...(options.maximumAttempts === undefined ? {} : { maximumAttempts: boundedInteger(options.maximumAttempts, 1, 10) }),
         ...(request.compactDecoder === undefined ? {} : { acceptCompactResult: true }),
         ...(request.packedDecoder === undefined ? {} : { acceptPackedResult: true }),
       },

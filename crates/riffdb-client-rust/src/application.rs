@@ -26,6 +26,11 @@ const MAX_GENERATED_TRANSPORT_BATCH_ITEMS: usize = 16;
 pub const MAX_GENERATED_BATCH_CONCURRENCY: usize = 384;
 const MAX_STANDBY_CLIENTS: usize = 4;
 const MAX_READ_REPLICA_CLIENTS: usize = 4;
+/// Default bounded startup readiness wait when active contract is a locked ancestor.
+pub const DEFAULT_STARTUP_CONTRACT_WAIT: Duration = Duration::from_secs(30);
+/// Hard cap on bounded startup contract readiness wait (`5 minutes`).
+pub const MAX_STARTUP_CONTRACT_WAIT: Duration = Duration::from_secs(300);
+const DEFAULT_QUERY_ATTEMPTS: u32 = 3;
 
 const APPLICATION_CATALOG_SCHEMA_V1: &str = "riffdb.application-catalog/v1";
 
@@ -115,11 +120,21 @@ struct PinnedContractIdentity {
     lineage: String,
     version: u64,
     bundle_hash: [u8; 32],
+    ancestry: Vec<(u64, [u8; 32])>,
+    startup_contract_wait: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContractReadiness {
+    Ready,
+    ActiveIsLockedAncestor,
 }
 
 #[derive(Default)]
 struct ScriptedPeer {
     active_contract: Mutex<Option<v1::GetActiveContractResponse>>,
+    active_contract_sequence: Mutex<std::collections::VecDeque<v1::GetActiveContractResponse>>,
+    contract_versions: Mutex<BTreeMap<u64, [u8; 32]>>,
     commands: Mutex<std::collections::VecDeque<Result<v1::ExecuteCommandResponse, ClientError>>>,
     queries: Mutex<std::collections::VecDeque<Result<app_v1::ExecuteQueryResponse, ClientError>>>,
     recorded_command_inputs: Mutex<Vec<Option<v1::Value>>>,
@@ -138,21 +153,112 @@ impl PeerClient {
         expected: &PinnedContractIdentity,
         metadata: &CallMetadata,
     ) -> Result<(), ApplicationClientError> {
+        self.verify_active_contract_inner(expected, metadata, true)
+            .await
+    }
+
+    async fn verify_standby_contract(
+        &mut self,
+        expected: &PinnedContractIdentity,
+        metadata: &CallMetadata,
+    ) -> Result<(), ApplicationClientError> {
+        self.verify_active_contract_inner(expected, metadata, false)
+            .await
+    }
+
+    async fn verify_active_contract_inner(
+        &mut self,
+        expected: &PinnedContractIdentity,
+        metadata: &CallMetadata,
+        allow_ancestor_wait: bool,
+    ) -> Result<(), ApplicationClientError> {
         if expected.database.is_empty() || expected.lineage.is_empty() || expected.version == 0 {
             return Err(ApplicationClientError::InvalidInput);
         }
+        let seed_id =
+            generate_request_id().map_err(|_| ApplicationClientError::IdentifierUnavailable)?;
+        let sb = seed_id.as_bytes();
+        let jitter_seed =
+            u64::from_le_bytes([sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7]]);
+        let mut deadline: Option<tokio::time::Instant> = None;
+        let mut poll_index: u32 = 0;
+        let mut saw_locked_ancestor = false;
+        loop {
+            match self.verify_active_contract_once(expected, metadata).await {
+                Ok(ContractReadiness::Ready) => return Ok(()),
+                Ok(ContractReadiness::ActiveIsLockedAncestor) => {
+                    if !allow_ancestor_wait || expected.startup_contract_wait.is_zero() {
+                        return Err(ApplicationClientError::InvalidResponse);
+                    }
+                    saw_locked_ancestor = true;
+                    let wait_deadline = *deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + expected.startup_contract_wait
+                    });
+                    let now = tokio::time::Instant::now();
+                    if now >= wait_deadline {
+                        return Err(ApplicationClientError::InvalidResponse);
+                    }
+                    let delay = crate::command::overloaded_backoff(jitter_seed, poll_index)
+                        .min(wait_deadline.saturating_duration_since(now));
+                    poll_index = poll_index.saturating_add(1);
+                    if !delay.is_zero() {
+                        crate::command::apply_overloaded_backoff(delay).await;
+                    }
+                }
+                Err(ApplicationClientError::Client(client_err))
+                    if saw_locked_ancestor
+                        && crate::command::requires_retry_backoff(&client_err) =>
+                {
+                    let Some(wait_deadline) = deadline else {
+                        return Err(ApplicationClientError::Client(client_err));
+                    };
+                    let now = tokio::time::Instant::now();
+                    if now >= wait_deadline {
+                        return Err(ApplicationClientError::Client(client_err));
+                    }
+                    let delay = crate::command::overloaded_backoff(jitter_seed, poll_index)
+                        .min(wait_deadline.saturating_duration_since(now));
+                    poll_index = poll_index.saturating_add(1);
+                    if !delay.is_zero() {
+                        crate::command::apply_overloaded_backoff(delay).await;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn verify_active_contract_once(
+        &mut self,
+        expected: &PinnedContractIdentity,
+        metadata: &CallMetadata,
+    ) -> Result<ContractReadiness, ApplicationClientError> {
         let request_id = Vec::from(
             generate_request_id()
                 .map_err(|_| ApplicationClientError::IdentifierUnavailable)?
                 .into_bytes(),
         );
         let response = if let Some(scripted) = &self.scripted {
-            scripted
-                .active_contract
+            let queued = scripted
+                .active_contract_sequence
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-                .ok_or(ClientError::ConnectionFailure)?
+                .pop_front();
+            match queued {
+                Some(next) => {
+                    *scripted
+                        .active_contract
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next.clone());
+                    next
+                }
+                None => scripted
+                    .active_contract
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .ok_or(ClientError::ConnectionFailure)?,
+            }
         } else {
             self.inner
                 .get_active_contract(v1::GetActiveContractRequest { request_id }, metadata)
@@ -164,12 +270,82 @@ impl PeerClient {
         };
         if response.database_alias != expected.database
             || contract.contract_lineage != expected.lineage
-            || contract.contract_version != expected.version
-            || contract.bundle_hash.as_slice() != expected.bundle_hash
         {
             return Err(ApplicationClientError::InvalidResponse);
         }
-        Ok(())
+        if contract.contract_version == expected.version {
+            if contract.bundle_hash.as_slice() != expected.bundle_hash {
+                return Err(ApplicationClientError::InvalidResponse);
+            }
+            return Ok(ContractReadiness::Ready);
+        }
+        let serving_floor = contract
+            .serving_floor_version
+            .filter(|floor| *floor > 0)
+            .unwrap_or(contract.contract_version);
+        if serving_floor <= expected.version && expected.version < contract.contract_version {
+            let retained_hash = self
+                .get_contract_version_bundle_hash(&expected.lineage, expected.version, metadata)
+                .await?;
+            if retained_hash != expected.bundle_hash {
+                return Err(ApplicationClientError::InvalidResponse);
+            }
+            return Ok(ContractReadiness::Ready);
+        }
+        if contract.contract_version < expected.version
+            && expected.ancestry.iter().any(|(version, bundle_hash)| {
+                *version == contract.contract_version
+                    && contract.bundle_hash.as_slice() == bundle_hash.as_slice()
+            })
+        {
+            return Ok(ContractReadiness::ActiveIsLockedAncestor);
+        }
+        Err(ApplicationClientError::InvalidResponse)
+    }
+
+    async fn get_contract_version_bundle_hash(
+        &mut self,
+        lineage: &str,
+        version: u64,
+        metadata: &CallMetadata,
+    ) -> Result<[u8; 32], ApplicationClientError> {
+        if let Some(scripted) = &self.scripted {
+            return scripted
+                .contract_versions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&version)
+                .copied()
+                .ok_or(ApplicationClientError::InvalidResponse);
+        }
+        let request_id = Vec::from(
+            generate_request_id()
+                .map_err(|_| ApplicationClientError::IdentifierUnavailable)?
+                .into_bytes(),
+        );
+        let response = self
+            .inner
+            .get_contract_version(
+                v1::GetContractVersionRequest {
+                    request_id,
+                    contract_lineage: lineage.to_owned(),
+                    contract_version: version,
+                },
+                metadata,
+            )
+            .await?;
+        let Some(v1::get_contract_version_response::Result::Found(summary)) = response.result
+        else {
+            return Err(ApplicationClientError::InvalidResponse);
+        };
+        if summary.contract_lineage != lineage || summary.contract_version != version {
+            return Err(ApplicationClientError::InvalidResponse);
+        }
+        summary
+            .bundle_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| ApplicationClientError::InvalidResponse)
     }
 
     async fn execute_with_retry(
@@ -232,9 +408,42 @@ impl PeerClient {
             .execute_named_application_query_wire(query, metadata)
             .await
     }
+
+    async fn execute_named_application_query_wire_with_retry(
+        &mut self,
+        query: NamedQuery,
+        metadata: &CallMetadata,
+    ) -> Result<app_v1::ExecuteQueryResponse, ApplicationClientError> {
+        let max_submissions = query.maximum_attempts.maximum_submissions().max(1);
+        let seed_id =
+            generate_request_id().map_err(|_| ApplicationClientError::IdentifierUnavailable)?;
+        let sb = seed_id.as_bytes();
+        let jitter_seed =
+            u64::from_le_bytes([sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7]]);
+        let mut retry_index = 0_u32;
+        for attempt in 0..max_submissions {
+            match self
+                .execute_named_application_query_wire(query.clone(), metadata)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error)
+                    if attempt + 1 < max_submissions
+                        && query_error_requires_backoff_retry(&error) =>
+                {
+                    let delay = crate::command::overloaded_backoff(jitter_seed, retry_index);
+                    retry_index = retry_index.saturating_add(1);
+                    crate::command::apply_overloaded_backoff(delay).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("max_submissions is at least 1")
+    }
 }
 
 struct TopologyState {
+    initial_active: PeerClient,
     promoted_active: Option<PeerClient>,
     standby: Vec<PeerClient>,
     pinned_contract: Option<PinnedContractIdentity>,
@@ -265,6 +474,7 @@ pub struct StableApplicationClient {
     pub(crate) inner: RiffDbClient,
     scripted: Option<Arc<ScriptedPeer>>,
     pinned_contract: Option<PinnedContractIdentity>,
+    startup_contract_wait: Duration,
     topology: Option<Arc<ClientTopology>>,
 }
 
@@ -354,6 +564,7 @@ impl StableApplicationClient {
             inner: RiffDbClient::connect_verified_tls(config).await?,
             scripted: None,
             pinned_contract: None,
+            startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
         })
     }
@@ -380,6 +591,7 @@ impl StableApplicationClient {
             inner: RiffDbClient::connect(endpoint).await?,
             scripted: None,
             pinned_contract: None,
+            startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
         })
     }
@@ -391,8 +603,24 @@ impl StableApplicationClient {
             inner: RiffDbClient::from_channel(channel),
             scripted: None,
             pinned_contract: None,
+            startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
         }
+    }
+
+    /// Configures the bounded readiness wait (`<= 300s`, default `30s`) applied
+    /// when `verify_active_contract_with_ancestry` observes an active contract
+    /// that is a verified locked ancestor of this client's contract version.
+    #[must_use]
+    pub fn with_startup_contract_wait(mut self, wait: Duration) -> Self {
+        self.startup_contract_wait = wait.min(MAX_STARTUP_CONTRACT_WAIT);
+        self
+    }
+
+    /// Returns the configured bounded startup contract readiness wait.
+    #[must_use]
+    pub const fn startup_contract_wait(&self) -> Duration {
+        self.startup_contract_wait
     }
 
     #[doc(hidden)]
@@ -408,8 +636,35 @@ impl StableApplicationClient {
             ),
             scripted: Some(scripted),
             pinned_contract: None,
+            startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
         }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn push_scripted_active_contract(self, response: v1::GetActiveContractResponse) -> Self {
+        if let Some(scripted) = &self.scripted {
+            scripted
+                .active_contract_sequence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_back(response);
+        }
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn insert_scripted_contract_version(self, version: u64, bundle_hash: [u8; 32]) -> Self {
+        if let Some(scripted) = &self.scripted {
+            scripted
+                .contract_versions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(version, bundle_hash);
+        }
+        self
     }
 
     #[doc(hidden)]
@@ -494,25 +749,29 @@ impl StableApplicationClient {
             .into_iter()
             .map(|client| client.peer_client())
             .collect();
-        let (promoted_active, read_replicas, pinned_contract) = match self.topology.take() {
-            Some(existing) => {
-                let state = existing.lock_state();
-                (
-                    state.promoted_active.clone(),
-                    existing.read_replicas.clone(),
-                    state
-                        .pinned_contract
-                        .clone()
-                        .or_else(|| self.pinned_contract.clone()),
-                )
-            }
-            None => (None, Vec::new(), self.pinned_contract.clone()),
-        };
+        let current_peer = self.peer_client();
+        let (initial_active, promoted_active, read_replicas, pinned_contract) =
+            match self.topology.take() {
+                Some(existing) => {
+                    let state = existing.lock_state();
+                    (
+                        state.initial_active.clone(),
+                        state.promoted_active.clone(),
+                        existing.read_replicas.clone(),
+                        state
+                            .pinned_contract
+                            .clone()
+                            .or_else(|| self.pinned_contract.clone()),
+                    )
+                }
+                None => (current_peer, None, Vec::new(), self.pinned_contract.clone()),
+            };
         if standby_peers.is_empty() && read_replicas.is_empty() && promoted_active.is_none() {
             self.topology = None;
         } else {
             self.topology = Some(Arc::new(ClientTopology {
                 state: Mutex::new(TopologyState {
+                    initial_active,
                     promoted_active,
                     standby: standby_peers,
                     pinned_contract,
@@ -537,10 +796,13 @@ impl StableApplicationClient {
             .into_iter()
             .map(|client| client.peer_client())
             .collect();
-        let (promoted_active, standby, pinned_contract) = match self.topology.take() {
+        let current_peer = self.peer_client();
+        let (initial_active, promoted_active, standby, pinned_contract) = match self.topology.take()
+        {
             Some(existing) => {
                 let state = existing.lock_state();
                 (
+                    state.initial_active.clone(),
                     state.promoted_active.clone(),
                     state.standby.clone(),
                     state
@@ -549,13 +811,14 @@ impl StableApplicationClient {
                         .or_else(|| self.pinned_contract.clone()),
                 )
             }
-            None => (None, Vec::new(), self.pinned_contract.clone()),
+            None => (current_peer, None, Vec::new(), self.pinned_contract.clone()),
         };
         if standby.is_empty() && read_replicas.is_empty() && promoted_active.is_none() {
             self.topology = None;
         } else {
             self.topology = Some(Arc::new(ClientTopology {
                 state: Mutex::new(TopologyState {
+                    initial_active,
                     promoted_active,
                     standby,
                     pinned_contract,
@@ -618,7 +881,11 @@ impl StableApplicationClient {
             if index < state.standby.len() {
                 state.standby.remove(index);
             }
-            state.promoted_active = Some(promoted);
+            let demoted = state
+                .promoted_active
+                .replace(promoted)
+                .unwrap_or_else(|| state.initial_active.clone());
+            state.standby.push(demoted);
         }
     }
 
@@ -650,8 +917,9 @@ impl StableApplicationClient {
         self.inner.disable_bounded_application_session();
     }
 
-    /// Proves that the authenticated remote database currently exposes the
-    /// exact contract identity compiled into the application lock.
+    /// Proves that the authenticated remote database exposes the exact contract
+    /// identity (or retains it inside `[v_floor ..= v_active]`) compiled into
+    /// the application lock.
     pub async fn verify_active_contract(
         &mut self,
         database: &str,
@@ -660,12 +928,41 @@ impl StableApplicationClient {
         bundle_hash: [u8; 32],
         metadata: &CallMetadata,
     ) -> Result<(), ApplicationClientError> {
+        self.verify_active_contract_with_ancestry(
+            database,
+            lineage,
+            version,
+            bundle_hash,
+            &[],
+            metadata,
+        )
+        .await
+    }
+
+    /// Proves that the authenticated remote database exposes the exact contract
+    /// identity (or retains it inside `[v_floor ..= v_active]`), waiting up to
+    /// [`Self::startup_contract_wait`] if the active contract is one of the
+    /// verified locked ancestors in `ancestry`.
+    pub async fn verify_active_contract_with_ancestry(
+        &mut self,
+        database: &str,
+        lineage: &str,
+        version: u64,
+        bundle_hash: [u8; 32],
+        ancestry: &[(u64, [u8; 32])],
+        metadata: &CallMetadata,
+    ) -> Result<(), ApplicationClientError> {
+        if ancestry.len() > 64 {
+            return Err(ApplicationClientError::InvalidInput);
+        }
         self.sync_active_from_topology();
         let expected = PinnedContractIdentity {
             database: database.to_owned(),
             lineage: lineage.to_owned(),
             version,
             bundle_hash,
+            ancestry: ancestry.to_vec(),
+            startup_contract_wait: self.startup_contract_wait,
         };
         self.peer_client()
             .verify_active_contract(&expected, metadata)
@@ -786,7 +1083,7 @@ impl StableApplicationClient {
         if self.topology.is_none() {
             let mut active = self.peer_client();
             return active
-                .execute_named_application_query_wire(query, metadata)
+                .execute_named_application_query_wire_with_retry(query, metadata)
                 .await;
         }
         if !query.admission_head_consistency
@@ -819,7 +1116,7 @@ impl StableApplicationClient {
         }
         let mut active = self.peer_client();
         match active
-            .execute_named_application_query_wire(query.clone(), metadata)
+            .execute_named_application_query_wire_with_retry(query.clone(), metadata)
             .await
         {
             Ok(response) => Ok(response),
@@ -835,14 +1132,17 @@ impl StableApplicationClient {
                     for (index, mut candidate) in standby.into_iter().enumerate() {
                         if let Some(pinned) = &pinned
                             && candidate
-                                .verify_active_contract(pinned, metadata)
+                                .verify_standby_contract(pinned, metadata)
                                 .await
                                 .is_err()
                         {
                             continue;
                         }
                         match candidate
-                            .execute_named_application_query_wire(query.clone(), metadata)
+                            .execute_named_application_query_wire_with_retry(
+                                query.clone(),
+                                metadata,
+                            )
                             .await
                         {
                             Ok(response) => {
@@ -959,7 +1259,7 @@ impl StableApplicationClient {
                     for (index, mut candidate) in standby.into_iter().enumerate() {
                         if let Some(pinned) = &pinned
                             && candidate
-                                .verify_active_contract(pinned, metadata)
+                                .verify_standby_contract(pinned, metadata)
                                 .await
                                 .is_err()
                         {
@@ -1018,7 +1318,7 @@ impl StableApplicationClient {
                     for (index, mut candidate) in standby.into_iter().enumerate() {
                         if let Some(pinned) = &pinned
                             && candidate
-                                .verify_active_contract(pinned, metadata)
+                                .verify_standby_contract(pinned, metadata)
                                 .await
                                 .is_err()
                         {
@@ -2069,6 +2369,12 @@ pub enum ApplicationContract {
     },
 }
 
+const DEFAULT_QUERY_ATTEMPT_BUDGET: AttemptBudget = match AttemptBudget::new(DEFAULT_QUERY_ATTEMPTS)
+{
+    Some(budget) => budget,
+    None => panic!("DEFAULT_QUERY_ATTEMPTS must be nonzero"),
+};
+
 /// One named query invocation pinned optionally to an immutable module hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NamedQuery {
@@ -2081,6 +2387,7 @@ pub struct NamedQuery {
     minimum_application_head: Option<u64>,
     admission_head_consistency: bool,
     accept_packed_result_v1: bool,
+    maximum_attempts: AttemptBudget,
 }
 
 impl NamedQuery {
@@ -2113,6 +2420,7 @@ impl NamedQuery {
             minimum_application_head: None,
             admission_head_consistency: false,
             accept_packed_result_v1: false,
+            maximum_attempts: DEFAULT_QUERY_ATTEMPT_BUDGET,
         })
     }
 
@@ -2131,6 +2439,13 @@ impl NamedQuery {
         self
     }
 
+    /// Overrides the bounded submission budget used for transient query retries.
+    #[must_use]
+    pub const fn with_maximum_attempts(mut self, attempts: AttemptBudget) -> Self {
+        self.maximum_attempts = attempts;
+        self
+    }
+
     /// Applies generated pagination and read-after-commit options.
     pub fn with_options(mut self, options: QueryOptions) -> Result<Self, ApplicationClientError> {
         if options.read_after_commit == Some(0) {
@@ -2139,27 +2454,43 @@ impl NamedQuery {
         self.cursor = options.cursor;
         self.minimum_application_head = options.read_after_commit;
         self.admission_head_consistency = options.admission_head;
+        self.maximum_attempts = options.maximum_attempts;
         Ok(self)
     }
 }
 
 /// Typed execution options shared by every generated named query.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryOptions {
     cursor: Option<String>,
     read_after_commit: Option<u64>,
     admission_head: bool,
+    maximum_attempts: AttemptBudget,
+}
+
+impl Default for QueryOptions {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl QueryOptions {
-    /// Creates default query options.
+    /// Creates default query options (`maximum_attempts = 3`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
             cursor: None,
             read_after_commit: None,
             admission_head: false,
+            maximum_attempts: DEFAULT_QUERY_ATTEMPT_BUDGET,
         }
+    }
+
+    /// Overrides the bounded submission budget used for transient query retries.
+    #[must_use]
+    pub const fn with_maximum_attempts(mut self, attempts: AttemptBudget) -> Self {
+        self.maximum_attempts = attempts;
+        self
     }
 
     /// Continues from one opaque application cursor.
@@ -2831,6 +3162,15 @@ fn validate_pinned_query_response(
         return Err(ApplicationClientError::InvalidResponse);
     }
     Ok(())
+}
+
+const fn query_error_requires_backoff_retry(error: &ApplicationClientError) -> bool {
+    match error {
+        ApplicationClientError::Client(client) => crate::command::requires_retry_backoff(client),
+        ApplicationClientError::InvalidInput
+        | ApplicationClientError::InvalidResponse
+        | ApplicationClientError::IdentifierUnavailable => false,
+    }
 }
 
 const fn client_error_triggers_standby_failover(error: &ClientError) -> bool {

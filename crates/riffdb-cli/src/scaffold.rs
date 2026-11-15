@@ -1340,6 +1340,7 @@ pub(crate) fn preview_application_lock_from_pinned_bundle(
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V6
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V7
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V8
+            | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V9
     ) {
         return Ok(PinnedLockPreview::NotPinned);
     }
@@ -1456,6 +1457,7 @@ pub(crate) fn refresh_application_lock_from_pinned_bundle(
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V6
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V7
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V8
+            | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V9
     ) {
         return Ok(PinnedLockRefresh::NotPinned);
     }
@@ -1667,6 +1669,7 @@ fn plan_application_migrations_checked(
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V6
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V7
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V8
+            | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V9
     ) {
         return Err(lock_diagnostic(
             &lock_path,
@@ -2005,6 +2008,7 @@ fn compile_for_existing_lock_mode(
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V6
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V7
             | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V8
+            | riffdb_query_module::APPLICATION_LOCK_SCHEMA_V9
     ) {
         let artifact = lock.contract_bundle_artifact().ok_or_else(|| {
             lock_diagnostic(
@@ -2016,11 +2020,15 @@ fn compile_for_existing_lock_mode(
             read_workspace_file(root, artifact.path(), riffdb_contract_ir::MAX_BUNDLE_BYTES)?;
         let contract = ContractBundle::decode(&bytes)
             .map_err(|_| lock_bundle_decode_diagnostic(lock_path, artifact.path()))?;
-        if include_runtime_operation_catalog {
-            compile_symbolic_application_with_bundle_and_runtime_catalog(source_path, contract)
-        } else {
-            compile_symbolic_application_with_bundle(source_path, contract)
-        }
+        let preserve_v8 = lock.schema() == riffdb_query_module::APPLICATION_LOCK_SCHEMA_V8;
+        compile_symbolic_application_mode(
+            source_path,
+            Some(contract),
+            true,
+            include_runtime_operation_catalog,
+            preserve_v8,
+            lock.contract_lineage_ancestry(),
+        )
     } else {
         if application_contract_version(source_path)? != 1 {
             return Err(lock_diagnostic(
@@ -2029,7 +2037,7 @@ fn compile_for_existing_lock_mode(
             ));
         }
         if include_runtime_operation_catalog {
-            compile_symbolic_application_mode(source_path, None, false, true)
+            compile_symbolic_application_mode(source_path, None, false, true, false, &[])
         } else {
             compile_symbolic_application_legacy(source_path)
         }
@@ -2108,27 +2116,20 @@ pub(crate) fn application_contract_source(source_path: &Path) -> Result<String, 
 fn compile_symbolic_application(
     source_path: &Path,
 ) -> Result<CompiledSymbolicApplication, ScaffoldError> {
-    compile_symbolic_application_mode(source_path, None, true, false)
+    compile_symbolic_application_mode(source_path, None, true, false, false, &[])
 }
 
 fn compile_symbolic_application_legacy(
     source_path: &Path,
 ) -> Result<CompiledSymbolicApplication, ScaffoldError> {
-    compile_symbolic_application_mode(source_path, None, false, false)
+    compile_symbolic_application_mode(source_path, None, false, false, false, &[])
 }
 
 fn compile_symbolic_application_with_bundle(
     source_path: &Path,
     contract: ContractBundle,
 ) -> Result<CompiledSymbolicApplication, ScaffoldError> {
-    compile_symbolic_application_mode(source_path, Some(contract), true, false)
-}
-
-fn compile_symbolic_application_with_bundle_and_runtime_catalog(
-    source_path: &Path,
-    contract: ContractBundle,
-) -> Result<CompiledSymbolicApplication, ScaffoldError> {
-    compile_symbolic_application_mode(source_path, Some(contract), true, true)
+    compile_symbolic_application_mode(source_path, Some(contract), true, false, false, &[])
 }
 
 fn compile_symbolic_application_mode(
@@ -2136,6 +2137,8 @@ fn compile_symbolic_application_mode(
     contract_override: Option<ContractBundle>,
     lock_v3: bool,
     include_runtime_operation_catalog: bool,
+    preserve_v8: bool,
+    extra_ancestry: &[riffdb_query_module::LockedContractLineageAncestor],
 ) -> Result<CompiledSymbolicApplication, ScaffoldError> {
     let source_bytes = read_bounded(source_path, 1_048_576)?;
     let source_text =
@@ -2148,6 +2151,8 @@ fn compile_symbolic_application_mode(
         contract_override,
         lock_v3,
         include_runtime_operation_catalog,
+        preserve_v8,
+        extra_ancestry,
     )
 }
 
@@ -2157,6 +2162,8 @@ fn compile_symbolic_application_source_mode(
     contract_override: Option<ContractBundle>,
     lock_v3: bool,
     include_runtime_operation_catalog: bool,
+    preserve_v8: bool,
+    extra_ancestry: &[riffdb_query_module::LockedContractLineageAncestor],
 ) -> Result<CompiledSymbolicApplication, ScaffoldError> {
     let root = source_parent(source_path);
     let contract_source = read_workspace_text(root, source.contract().source(), 1_048_576)?;
@@ -2248,6 +2255,7 @@ fn compile_symbolic_application_source_mode(
     };
     let mut migration_inputs = Vec::with_capacity(source.migrations().len());
     let mut migration_outputs = Vec::with_capacity(source.migrations().len());
+    let mut discovered_ancestry = extra_ancestry.to_vec();
     for declared in source.migrations() {
         let parent_bytes = read_workspace_file(
             root,
@@ -2260,6 +2268,12 @@ fn compile_symbolic_application_source_mode(
                 riffdb_query_module::ApplicationLockErrorKind::IdentityMismatch,
             )
         })?;
+        if let Some(grandparent) = parent.parent() {
+            discovered_ancestry.push(riffdb_query_module::LockedContractLineageAncestor::new(
+                grandparent.contract_version(),
+                grandparent.bundle_hash(),
+            ));
+        }
         let migration_source = read_workspace_text(
             root,
             declared.source(),
@@ -2284,6 +2298,26 @@ fn compile_symbolic_application_source_mode(
             .map_err(|error| lock_diagnostic(Path::new(DEFAULT_LOCK_PATH), error.kind()))?,
         );
         migration_outputs.push((artifact_path, migration.canonical_bytes().to_vec()));
+    }
+    if let Ok(default_lock_path) = workspace_lock_path(root, None)
+        && let Ok(existing_bytes) = read_bounded(
+            &default_lock_path,
+            riffdb_query_module::MAX_APPLICATION_LOCK_BYTES,
+        )
+        && let Ok(existing_lock) = ApplicationLock::decode_canonical(&existing_bytes)
+        && existing_lock.contract_lineage() == contract.lineage().as_str()
+    {
+        for ancestor in existing_lock.contract_lineage_ancestry() {
+            if ancestor.version() < contract.contract_version() {
+                discovered_ancestry.push(*ancestor);
+            }
+        }
+        if existing_lock.contract_version() < contract.contract_version() {
+            discovered_ancestry.push(riffdb_query_module::LockedContractLineageAncestor::new(
+                existing_lock.contract_version(),
+                existing_lock.contract_bundle_hash(),
+            ));
+        }
     }
     let mut modules = Vec::with_capacity(source.query_modules().len());
     let mut python_query_sources = Vec::new();
@@ -2459,15 +2493,28 @@ fn compile_symbolic_application_source_mode(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let lock = if source.schema() == riffdb_query_module::APPLICATION_SOURCE_SCHEMA_V7 {
-        ApplicationLock::compile_v8(
-            &source,
-            &exact,
-            &contract,
-            &modules,
-            &reactive_modules,
-            &artifacts,
-            &migration_inputs,
-        )
+        if preserve_v8 {
+            ApplicationLock::compile_v8(
+                &source,
+                &exact,
+                &contract,
+                &modules,
+                &reactive_modules,
+                &artifacts,
+                &migration_inputs,
+            )
+        } else {
+            ApplicationLock::compile_v9(
+                &source,
+                &exact,
+                &contract,
+                &modules,
+                &reactive_modules,
+                &artifacts,
+                &migration_inputs,
+                &discovered_ancestry,
+            )
+        }
     } else if source.schema() == riffdb_query_module::APPLICATION_SOURCE_SCHEMA_V6 {
         ApplicationLock::compile_v7(
             &source,

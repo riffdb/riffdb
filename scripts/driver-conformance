@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# req: GEN-005, DRV-005, DRV-007, DRV-012, AAA-004, DX-003
+# req: GEN-005, DRV-005, DRV-007, DRV-012, DRV-019, AAA-004, DX-003
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

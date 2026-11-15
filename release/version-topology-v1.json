@@ -164,7 +164,8 @@
             "5",
             "6",
             "7",
-            "8"
+            "8",
+            "9"
           ]
         }
       ],
@@ -176,7 +177,8 @@
         "riffdb.application-lock/v5",
         "riffdb.application-lock/v6",
         "riffdb.application-lock/v7",
-        "riffdb.application-lock/v8"
+        "riffdb.application-lock/v8",
+        "riffdb.application-lock/v9"
       ],
       "writable_identities": [
         "riffdb.application-lock/v1",
@@ -186,7 +188,8 @@
         "riffdb.application-lock/v5",
         "riffdb.application-lock/v6",
         "riffdb.application-lock/v7",
-        "riffdb.application-lock/v8"
+        "riffdb.application-lock/v8",
+        "riffdb.application-lock/v9"
       ],
       "current_identities": [
         "riffdb.application-lock/v1",
@@ -196,12 +199,13 @@
         "riffdb.application-lock/v5",
         "riffdb.application-lock/v6",
         "riffdb.application-lock/v7",
-        "riffdb.application-lock/v8"
+        "riffdb.application-lock/v8",
+        "riffdb.application-lock/v9"
       ],
       "writer_policy": "least_sufficient",
-      "compatibility_rule": "The source schema selects the least-sufficient exact lock; V8 pins exactly the V7-declared generated surfaces plus mandatory compiler artifacts, and older locks retain strict byte-exact writers and decoders.",
+      "compatibility_rule": "The source schema selects the least-sufficient exact lock; V8 pins V7-declared generated surfaces when lineage ancestry is empty, V9 records contract_lineage_ancestry for rolling startup readiness waits, and older locks retain strict byte-exact writers and decoders.",
       "breaking_when": "A previously accepted lock changes meaning, stops decoding without retirement, or loses an exact identity pin.",
-      "supported_release_posture": "V1 through V7 remain writable for their exact source generations; V8 is current for sparse V7 sources.",
+      "supported_release_posture": "V1 through V7 remain writable for their exact source generations; V8 and V9 are current for V7 sources.",
       "lifecycle": {
         "active": [
           "riffdb.application-lock/v1",
@@ -211,7 +215,8 @@
           "riffdb.application-lock/v5",
           "riffdb.application-lock/v6",
           "riffdb.application-lock/v7",
-          "riffdb.application-lock/v8"
+          "riffdb.application-lock/v8",
+          "riffdb.application-lock/v9"
         ],
         "read_only": [],
         "retirement_candidate": [],
@@ -228,7 +233,7 @@
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "ADR-0155 sparse generated-surface lock V8"
+        "decision": "ADR-0351 contract lineage ancestry lock V9"
       }
     },
     {

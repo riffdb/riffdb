@@ -706,7 +706,6 @@ fn verify_uncertain_bootstrap_replay(
             path_str(&uncertain_bearer)?,
         ],
     )?;
-    proxy.join();
 
     assert_eq!(
         uncertain_out.status.code(),
@@ -776,6 +775,7 @@ fn verify_uncertain_bootstrap_replay(
     )?;
     assert_eq!(health["ok"], true);
     assert_ne!(health["result"]["status"], "pre_bootstrap");
+    proxy.join();
     Ok(())
 }
 
@@ -803,7 +803,7 @@ impl PostSendSeverProxy {
                             break;
                         }
                         if let Ok(upstream) = TcpStream::connect(("127.0.0.1", upstream_port)) {
-                            sever_after_post_handshake_request(downstream, upstream);
+                            sever_after_post_handshake_request(downstream, upstream, &stop_flag);
                             severed = true;
                         }
                     }
@@ -842,48 +842,47 @@ impl Drop for PostSendSeverProxy {
     }
 }
 
-fn sever_after_post_handshake_request(mut downstream: TcpStream, mut upstream: TcpStream) {
+fn sever_after_post_handshake_request(
+    downstream: TcpStream,
+    mut upstream: TcpStream,
+    stop_flag: &AtomicBool,
+) {
     let _ = downstream.set_nonblocking(true);
     let _ = upstream.set_nonblocking(true);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut downstream = Some(downstream);
     let mut upstream_flights = 0_usize;
     let mut post_flight_client_bytes = 0_usize;
     let mut buf = [0_u8; 16_384];
 
-    while Instant::now() < deadline {
+    while !stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
         let mut progressed = false;
-        match downstream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                progressed = true;
-                let _ = upstream.write_all(&buf[..n]);
-                let _ = upstream.flush();
-                if upstream_flights >= 1 {
-                    post_flight_client_bytes = post_flight_client_bytes.saturating_add(n);
-                    // Wait until H2 client preface/SETTINGS (~220B) + CreateCapabilityRequest
-                    // (>350B encrypted) have been forwarded to riffdbd, then sever downstream
-                    // before forwarding CreateCapabilityResponse.
-                    if post_flight_client_bytes >= 350 {
-                        // Drain one upstream read window briefly so riffdbd finishes committing
-                        // before we drop the proxy sockets.
-                        let drain_until = Instant::now() + Duration::from_millis(150);
-                        while Instant::now() < drain_until {
-                            match upstream.read(&mut buf) {
-                                Ok(count) if count > 0 => break,
-                                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                                    thread::yield_now();
-                                }
-                                _ => break,
-                            }
+        if let Some(client) = downstream.as_mut() {
+            match client.read(&mut buf) {
+                Ok(0) => {
+                    downstream = None;
+                }
+                Ok(n) => {
+                    progressed = true;
+                    let _ = upstream.write_all(&buf[..n]);
+                    let _ = upstream.flush();
+                    if upstream_flights >= 1 {
+                        post_flight_client_bytes = post_flight_client_bytes.saturating_add(n);
+                        // Once H2 client preface/SETTINGS (~220B) + CreateCapabilityRequest
+                        // (>350B encrypted) have been forwarded to riffdbd, sever downstream
+                        // immediately while keeping upstream open until replay completes so
+                        // riffdbd commits the initial bootstrap without transport cancellation.
+                        if post_flight_client_bytes >= 350 {
+                            let _ = client.shutdown(std::net::Shutdown::Both);
+                            downstream = None;
                         }
-                        let _ = downstream.shutdown(std::net::Shutdown::Both);
-                        let _ = upstream.shutdown(std::net::Shutdown::Both);
-                        return;
                     }
                 }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    downstream = None;
+                }
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => break,
         }
 
         match upstream.read(&mut buf) {
@@ -891,8 +890,10 @@ fn sever_after_post_handshake_request(mut downstream: TcpStream, mut upstream: T
             Ok(n) => {
                 progressed = true;
                 upstream_flights = upstream_flights.saturating_add(1);
-                let _ = downstream.write_all(&buf[..n]);
-                let _ = downstream.flush();
+                if let Some(client) = downstream.as_mut() {
+                    let _ = client.write_all(&buf[..n]);
+                    let _ = client.flush();
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => break,
@@ -902,6 +903,7 @@ fn sever_after_post_handshake_request(mut downstream: TcpStream, mut upstream: T
             thread::yield_now();
         }
     }
+    let _ = upstream.shutdown(std::net::Shutdown::Both);
 }
 
 struct DriverSession {

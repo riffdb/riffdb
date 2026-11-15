@@ -184,6 +184,11 @@ class QueryOptions:
     cursor: str | None = None
     read_after_commit: int | None = None
     consistency: QueryConsistency | None = None
+    maximum_attempts: int = 3
+
+    def __post_init__(self) -> None:
+        if type(self.maximum_attempts) is not int or not (1 <= self.maximum_attempts <= 10):
+            raise InvalidInput("query maximum_attempts must be an int in 1..=10")
 
 
 @dataclass(frozen=True, slots=True)
@@ -773,6 +778,7 @@ class SyncApplicationTransport:
         request["cursor"] = options.cursor
         request["read_after_commit"] = options.read_after_commit
         request["query_consistency"] = options.consistency
+        request["maximum_attempts"] = options.maximum_attempts
         try:
             encoded = json.dumps(request, separators=(",", ":"))
             return _query_result(json.loads(self._client.execute_named_query(encoded)))
@@ -968,6 +974,7 @@ class AsyncApplicationTransport:
         request["cursor"] = options.cursor
         request["read_after_commit"] = options.read_after_commit
         request["query_consistency"] = options.consistency
+        request["maximum_attempts"] = options.maximum_attempts
         try:
             encoded = json.dumps(request, separators=(",", ":"))
             return _query_result(json.loads(await self._client.execute_named_query(encoded)))

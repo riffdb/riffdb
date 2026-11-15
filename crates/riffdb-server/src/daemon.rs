@@ -3236,16 +3236,17 @@ async fn run_ready_generations(
     let listener_config = generation.transport.rebind_config();
     let mut shutdown = Some(shutdown);
     let mut stdin_thread = Some(stdin_thread);
+    let mut retained_hosted_mcp = generation.hosted_mcp.take();
 
     loop {
         let retained_target_history_incarnation = generation.graph.retained_history_incarnation();
         let retained_metrics = Some(generation.graph.metrics());
-        let completion = supervise_ready_process(
+        let completion = match supervise_ready_process(
             config,
             generation.graph,
             generation.routing,
             generation.transport,
-            generation.hosted_mcp,
+            &mut retained_hosted_mcp,
             generation.hosted_http,
             &mut shutdown,
             &mut stdin_thread,
@@ -3255,7 +3256,16 @@ async fn run_ready_generations(
             maintenance_receiver,
             recovery,
         )
-        .await?;
+        .await
+        {
+            Ok(completion) => completion,
+            Err(source) => {
+                if let Some(mut hosted) = retained_hosted_mcp.take() {
+                    let _ = hosted.drain_after_signal().await;
+                }
+                return Err(source);
+            }
+        };
         let (offline_operation_id, migration_operation_id, prepared_online_restore, trigger) =
             match completion {
                 ReadyProcessCompletion::Stopped => return Ok(()),
@@ -3266,6 +3276,9 @@ async fn run_ready_generations(
                     let offline_operation_id = trigger.offline_operation_id();
                     let migration_operation_id = trigger.migration_operation_id();
                     if offline_operation_id.is_some() == migration_operation_id.is_some() {
+                        if let Some(mut hosted) = retained_hosted_mcp.take() {
+                            let _ = hosted.drain_after_signal().await;
+                        }
                         return Err(DaemonError::MaintenanceDriver);
                     }
                     (
@@ -3276,88 +3289,103 @@ async fn run_ready_generations(
                     )
                 }
             };
-        let prepared = GenerationInputs::load(config)?;
-        let startup = {
-            let storage = maintenance.storage();
-            let mut storage_slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
-            let mut storage = storage_slot
-                .ordinary_mut()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            if let Some(operation_id) = migration_operation_id {
-                maintenance_lifecycle
-                    .mark_migration_offline(operation_id)
-                    .map_err(|_| DaemonError::MaintenanceDriver)?;
-                let receipt = storage
-                    .ordinary_ref()
-                    .read_contract_migration_receipt(operation_id)
-                    .map_err(DaemonError::MaintenanceStorage)?
-                    .ok_or(DaemonError::MaintenanceDriver)?;
-                let build = contract_migration_backup_build_metadata()
-                    .map_err(|_| DaemonError::MaintenanceDriver)?;
-                let database_ids = prepared.identifiers.database_ids();
-                let inputs = MigrationDriverInputs {
-                    startup: prepared.startup_inputs.clone(),
-                    database_ids: &database_ids,
-                    commit_profile: config.redb_commit_profile(),
-                    build: &build,
-                };
-                let (_, startup) =
-                    drive_contract_migration(storage.ordinary_ref(), receipt, &inputs)
+        let driver_step =
+            (|| -> Result<(GenerationInputs, crate::startup::CheckedRedbStartup), DaemonError> {
+                let prepared = GenerationInputs::load(config)?;
+                let startup = {
+                    let storage = maintenance.storage();
+                    let mut storage_slot =
+                        storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                    let mut storage = storage_slot
+                        .ordinary_mut()
                         .map_err(|_| DaemonError::MaintenanceDriver)?;
-                maintenance_lifecycle
-                    .mark_migration_validating(operation_id)
-                    .map_err(|_| DaemonError::MaintenanceDriver)?;
-                startup
-            } else if let Some(prepared_restore) = prepared_online_restore {
-                let dependencies = maintenance_driver_dependencies(
-                    config,
-                    config.environment(),
-                    &prepared.startup_inputs,
-                    &prepared.digest_keys,
-                    &prepared.identifiers,
-                    &prepared.clocks,
-                    recovery,
-                    retained_target_history_incarnation,
-                    retained_metrics,
-                )?;
-                complete_prepared_online_restore(
-                    &mut storage,
-                    &maintenance_lifecycle,
-                    &dependencies,
-                    prepared_restore,
-                )
-                .map_err(|_| DaemonError::MaintenanceDriver)?
-                .into_parts()
-                .1
-            } else {
-                let operation_id = offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?;
-                let trigger = trigger.ok_or(DaemonError::MaintenanceDriver)?;
-                let request = normal_driver_request(trigger)?;
-                mark_offline(&mut storage, &maintenance_lifecycle, operation_id)
-                    .map_err(|_| DaemonError::MaintenanceDriver)?;
-                let dependencies = maintenance_driver_dependencies(
-                    config,
-                    config.environment(),
-                    &prepared.startup_inputs,
-                    &prepared.digest_keys,
-                    &prepared.identifiers,
-                    &prepared.clocks,
-                    recovery,
-                    retained_target_history_incarnation,
-                    retained_metrics,
-                )?;
-                run_offline_maintenance(
-                    &mut storage,
-                    &maintenance_lifecycle,
-                    &dependencies,
-                    request,
-                )
-                .map_err(|_| DaemonError::MaintenanceDriver)?
-                .into_parts()
-                .1
+                    if let Some(operation_id) = migration_operation_id {
+                        maintenance_lifecycle
+                            .mark_migration_offline(operation_id)
+                            .map_err(|_| DaemonError::MaintenanceDriver)?;
+                        let receipt = storage
+                            .ordinary_ref()
+                            .read_contract_migration_receipt(operation_id)
+                            .map_err(DaemonError::MaintenanceStorage)?
+                            .ok_or(DaemonError::MaintenanceDriver)?;
+                        let build = contract_migration_backup_build_metadata()
+                            .map_err(|_| DaemonError::MaintenanceDriver)?;
+                        let database_ids = prepared.identifiers.database_ids();
+                        let inputs = MigrationDriverInputs {
+                            startup: prepared.startup_inputs.clone(),
+                            database_ids: &database_ids,
+                            commit_profile: config.redb_commit_profile(),
+                            build: &build,
+                        };
+                        let (_, startup) =
+                            drive_contract_migration(storage.ordinary_ref(), receipt, &inputs)
+                                .map_err(|_| DaemonError::MaintenanceDriver)?;
+                        maintenance_lifecycle
+                            .mark_migration_validating(operation_id)
+                            .map_err(|_| DaemonError::MaintenanceDriver)?;
+                        startup
+                    } else if let Some(prepared_restore) = prepared_online_restore {
+                        let dependencies = maintenance_driver_dependencies(
+                            config,
+                            config.environment(),
+                            &prepared.startup_inputs,
+                            &prepared.digest_keys,
+                            &prepared.identifiers,
+                            &prepared.clocks,
+                            recovery,
+                            retained_target_history_incarnation,
+                            retained_metrics,
+                        )?;
+                        complete_prepared_online_restore(
+                            &mut storage,
+                            &maintenance_lifecycle,
+                            &dependencies,
+                            prepared_restore,
+                        )
+                        .map_err(|_| DaemonError::MaintenanceDriver)?
+                        .into_parts()
+                        .1
+                    } else {
+                        let operation_id =
+                            offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?;
+                        let trigger = trigger.ok_or(DaemonError::MaintenanceDriver)?;
+                        let request = normal_driver_request(trigger)?;
+                        mark_offline(&mut storage, &maintenance_lifecycle, operation_id)
+                            .map_err(|_| DaemonError::MaintenanceDriver)?;
+                        let dependencies = maintenance_driver_dependencies(
+                            config,
+                            config.environment(),
+                            &prepared.startup_inputs,
+                            &prepared.digest_keys,
+                            &prepared.identifiers,
+                            &prepared.clocks,
+                            recovery,
+                            retained_target_history_incarnation,
+                            retained_metrics,
+                        )?;
+                        run_offline_maintenance(
+                            &mut storage,
+                            &maintenance_lifecycle,
+                            &dependencies,
+                            request,
+                        )
+                        .map_err(|_| DaemonError::MaintenanceDriver)?
+                        .into_parts()
+                        .1
+                    }
+                };
+                Ok((prepared, startup))
+            })();
+        let (prepared, startup) = match driver_step {
+            Ok(pair) => pair,
+            Err(source) => {
+                if let Some(mut hosted) = retained_hosted_mcp.take() {
+                    let _ = hosted.drain_after_signal().await;
+                }
+                return Err(source);
             }
         };
-        generation = start_generation(
+        generation = start_generation_with_hosted_mcp(
             config,
             listener_config.clone(),
             started_at,
@@ -3365,6 +3393,7 @@ async fn run_ready_generations(
             prepared,
             Arc::clone(&maintenance_lifecycle),
             maintenance.clone(),
+            retained_hosted_mcp.take(),
         )
         .await?;
         if process_signal
@@ -3381,6 +3410,7 @@ async fn run_ready_generations(
             .await?;
             return Ok(());
         }
+        retained_hosted_mcp = generation.hosted_mcp.take();
         if let Some(operation_id) = migration_operation_id {
             maintenance_lifecycle
                 .finish_migration_ready(operation_id)
@@ -3397,7 +3427,7 @@ async fn run_ready_generations(
             shutdown_before_ready(
                 generation.graph,
                 &mut generation.transport,
-                &mut generation.hosted_mcp,
+                &mut retained_hosted_mcp,
                 &mut generation.hosted_http,
             )
             .await?;
@@ -3991,13 +4021,45 @@ async fn start_generation(
     maintenance_lifecycle: Arc<MaintenanceLifecycle>,
     maintenance: MaintenanceController,
 ) -> Result<ReadyGeneration, DaemonError> {
+    start_generation_with_hosted_mcp(
+        config,
+        listener_config,
+        started_at,
+        startup,
+        inputs,
+        maintenance_lifecycle,
+        maintenance,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_generation_with_hosted_mcp(
+    config: &ServerConfig,
+    listener_config: ApplicationListenerConfig,
+    started_at: riffdb_types::Timestamp,
+    startup: crate::startup::CheckedRedbStartup,
+    inputs: GenerationInputs,
+    maintenance_lifecycle: Arc<MaintenanceLifecycle>,
+    maintenance: MaintenanceController,
+    mut existing_hosted_mcp: Option<HostedMcp>,
+) -> Result<ReadyGeneration, DaemonError> {
     let GenerationInputs {
         digest_keys,
         startup_inputs: _,
         identifiers,
         clocks,
     } = inputs;
-    let build = build_info(&startup)?;
+    let build = match build_info(&startup) {
+        Ok(build) => build,
+        Err(source) => {
+            if let Some(mut hosted) = existing_hosted_mcp.take() {
+                let _ = hosted.drain_after_signal().await;
+            }
+            return Err(source);
+        }
+    };
     let (initializing, activator, issuer) = RiffDbService::begin_initialization();
     let routing = RuntimeRoutingState::new();
     let lifecycle = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
@@ -4007,11 +4069,26 @@ async fn start_generation(
         maintenance_lifecycle,
     ));
     let lifecycle_for_grpc: Arc<dyn GrpcLifecycleRoute> = lifecycle.clone();
-    let limits = GrpcRequestLimits::new(REQUEST_DURATION_LIMIT)
-        .map_err(|_| DaemonError::GrpcConfiguration)?;
+    let limits = match GrpcRequestLimits::new(REQUEST_DURATION_LIMIT) {
+        Ok(limits) => limits,
+        Err(_) => {
+            if let Some(mut hosted) = existing_hosted_mcp.take() {
+                let _ = hosted.drain_after_signal().await;
+            }
+            return Err(DaemonError::GrpcConfiguration);
+        }
+    };
     let application =
         GrpcApplication::new_with_audience(lifecycle_for_grpc, limits, config.audience().clone());
-    let mut transport = HostedGrpc::bind(listener_config, &application)?;
+    let mut transport = match HostedGrpc::bind(listener_config, &application) {
+        Ok(transport) => transport,
+        Err(source) => {
+            if let Some(mut hosted) = existing_hosted_mcp.take() {
+                let _ = hosted.drain_after_signal().await;
+            }
+            return Err(source);
+        }
+    };
     let graph = match ProductionGraphBuilder::new(
         startup,
         activator,
@@ -4031,40 +4108,67 @@ async fn start_generation(
         Err(source) => {
             lifecycle.stop();
             transport.drain_after_signal().await?;
+            if let Some(mut hosted) = existing_hosted_mcp.take() {
+                let _ = hosted.drain_after_signal().await;
+            }
             return Err(DaemonError::GraphBuild(source));
         }
     };
     let mut hosted_mcp = match config.mcp_listener() {
         Some(mcp_listener) => {
             let Some(dependencies) = graph.hosted_mcp_dependencies() else {
-                let mut no_hosted_mcp = None;
                 let mut no_hosted_http = None;
                 shutdown_before_ready(
                     graph,
                     &mut transport,
-                    &mut no_hosted_mcp,
+                    &mut existing_hosted_mcp,
                     &mut no_hosted_http,
                 )
                 .await?;
                 return Err(DaemonError::McpDependencies);
             };
-            match HostedMcp::bind_listener(mcp_listener, config.mcp_origins(), dependencies).await {
-                Ok(hosted) => Some(hosted),
-                Err(source) => {
-                    let mut no_hosted_mcp = None;
-                    let mut no_hosted_http = None;
-                    shutdown_before_ready(
-                        graph,
-                        &mut transport,
-                        &mut no_hosted_mcp,
-                        &mut no_hosted_http,
-                    )
-                    .await?;
-                    return Err(DaemonError::McpStart(source));
+            if let Some(existing) = existing_hosted_mcp.take() {
+                match existing.replace(&DatabaseAlias::default_alias(), dependencies) {
+                    Ok(()) => Some(existing),
+                    Err(source) => {
+                        let mut failed_mcp = Some(existing);
+                        let mut no_hosted_http = None;
+                        shutdown_before_ready(
+                            graph,
+                            &mut transport,
+                            &mut failed_mcp,
+                            &mut no_hosted_http,
+                        )
+                        .await?;
+                        return Err(DaemonError::McpStart(source));
+                    }
+                }
+            } else {
+                match HostedMcp::bind_listener(mcp_listener, config.mcp_origins(), dependencies)
+                    .await
+                {
+                    Ok(hosted) => Some(hosted),
+                    Err(source) => {
+                        let mut no_hosted_mcp = None;
+                        let mut no_hosted_http = None;
+                        shutdown_before_ready(
+                            graph,
+                            &mut transport,
+                            &mut no_hosted_mcp,
+                            &mut no_hosted_http,
+                        )
+                        .await?;
+                        return Err(DaemonError::McpStart(source));
+                    }
                 }
             }
         }
-        None => None,
+        None => {
+            if let Some(mut hosted) = existing_hosted_mcp.take() {
+                let _ = hosted.drain_after_signal().await;
+            }
+            None
+        }
     };
     let mut hosted_http = match config.http_listener() {
         Some(http_listener) => {
@@ -4235,7 +4339,7 @@ async fn supervise_ready_process(
     graph: RunningProductionGraph,
     routing: RuntimeRoutingState,
     mut transport: HostedGrpc,
-    mut hosted_mcp: Option<HostedMcp>,
+    hosted_mcp: &mut Option<HostedMcp>,
     mut hosted_http: Option<HostedHttp>,
     shutdown: &mut Option<ShutdownReceiver>,
     stdin_thread: &mut Option<JoinHandle<()>>,
@@ -4262,7 +4366,7 @@ async fn supervise_ready_process(
             signal = process_signal.received() => Some(ReadyProcessTrigger::Signal(signal)),
             reason = routing.stopped() => Some(ReadyProcessTrigger::Runtime(reason)),
             completion = &mut transport.task => Some(ReadyProcessTrigger::Transport(completion)),
-            completion = wait_for_hosted_mcp(&mut hosted_mcp) => {
+            completion = wait_for_hosted_mcp(hosted_mcp) => {
                 Some(ReadyProcessTrigger::McpTransport(completion))
             },
             completion = wait_for_hosted_http(&mut hosted_http) => {
@@ -4430,9 +4534,25 @@ async fn supervise_ready_process(
             .map_err(|()| DaemonError::MaintenanceDriver)?;
     }
 
-    if let Some(hosted_mcp) = hosted_mcp.as_mut() {
-        hosted_mcp.begin_shutdown();
-    }
+    let maintenance_shutdown = matches!(
+        trigger,
+        ReadyProcessTrigger::Maintenance(_) | ReadyProcessTrigger::OnlineRestoreCutover(_)
+    );
+    let mut stopping_hosted_mcp = if maintenance_shutdown {
+        if let Some(hosted_mcp) = hosted_mcp.as_ref() {
+            hosted_mcp
+                .suspend(&DatabaseAlias::default_alias())
+                .map_err(DaemonError::McpStart)?;
+        }
+        None
+    } else {
+        let mut taken = hosted_mcp.take();
+        if let Some(hosted_mcp) = taken.as_mut() {
+            let _ = hosted_mcp.suspend(&DatabaseAlias::default_alias());
+            hosted_mcp.begin_shutdown();
+        }
+        taken
+    };
     if let Some(hosted_http) = hosted_http.as_mut() {
         hosted_http.begin_shutdown();
     }
@@ -4475,11 +4595,12 @@ async fn supervise_ready_process(
         | ReadyProcessTrigger::Maintenance(_)
         | ReadyProcessTrigger::OnlineRestoreCutover(_) => transport.drain_after_signal().await,
     };
-    let mcp_result = match (&trigger, hosted_mcp.as_mut()) {
-        (ReadyProcessTrigger::McpTransport(completion), Some(_)) => *completion,
-        (_, Some(hosted_mcp)) => hosted_mcp.drain_after_signal().await,
+    let mcp_result = match (&trigger, stopping_hosted_mcp.as_mut()) {
+        (ReadyProcessTrigger::McpTransport(completion), _) => *completion,
+        (_, Some(stopping)) => stopping.drain_after_signal().await,
         (_, None) => Ok(()),
     };
+    drop(stopping_hosted_mcp);
     let http_result = match (&trigger, hosted_http.as_mut()) {
         (ReadyProcessTrigger::HttpTransport(completion), Some(_)) => *completion,
         (_, Some(hosted_http)) => hosted_http.drain_after_signal().await,
@@ -4501,10 +4622,6 @@ async fn supervise_ready_process(
             http_result.expect_err("a nonterminal HTTP result is an error"),
         ));
     }
-    let maintenance_shutdown = matches!(
-        trigger,
-        ReadyProcessTrigger::Maintenance(_) | ReadyProcessTrigger::OnlineRestoreCutover(_)
-    );
     let graph_result = if maintenance_shutdown {
         tokio::time::sleep(Duration::from_millis(25)).await;
         graph

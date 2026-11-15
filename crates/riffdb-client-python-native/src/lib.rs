@@ -348,7 +348,7 @@ async fn execute_socket_vector_inspection(
         ]),
         options: InvokeOptions {
             deadline_millis: 30_000,
-            maximum_attempts: 1,
+            maximum_attempts: 3,
             read_after_commit: None,
             cursor: parsed.cursor.map(|bytes| BASE64.encode(bytes)),
             query_consistency: None,

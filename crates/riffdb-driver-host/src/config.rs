@@ -121,6 +121,13 @@ impl DriverRuntime {
             DriverPool::connect_verified_tls_with_topology(&tls, &standby_tls, &read_replica_tls)
                 .await
                 .map_err(|_| DriverRuntimeError::RemoteUnavailable)?;
+        let startup_wait_ms = document.remote.startup_contract_wait_ms.unwrap_or(30_000);
+        if startup_wait_ms > 300_000 {
+            return Err(DriverRuntimeError::InvalidConfiguration);
+        }
+        let pool = pool
+            .with_startup_contract_wait(Duration::from_millis(startup_wait_ms))
+            .map_err(|_| DriverRuntimeError::InvalidConfiguration)?;
         for (catalog, metadata, _, _) in &prepared_targets {
             pool.verify_remote_identity(catalog, metadata)
                 .await
@@ -388,6 +395,8 @@ struct RemoteSection {
     tls_server_name: Option<String>,
     #[serde(default)]
     credential_file: Option<String>,
+    #[serde(default)]
+    startup_contract_wait_ms: Option<u64>,
     pool_connections: u32,
     streams_per_connection: u32,
 }

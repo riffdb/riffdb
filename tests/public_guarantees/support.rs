@@ -1534,6 +1534,10 @@ impl McpSession {
         })
     }
 
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub(crate) fn call_tool(&self, name: &str, arguments: Value) -> TestResult<Value> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",

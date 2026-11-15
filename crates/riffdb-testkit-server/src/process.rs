@@ -17,7 +17,7 @@ pub const MAX_CHILD_ENVIRONMENT_ENTRIES: usize = 32;
 /// Maximum bytes in one argument, environment component, or readiness line.
 pub const MAX_CHILD_COMPONENT_BYTES: usize = 4_096;
 /// Maximum readiness lines buffered while the parent is inspecting state.
-pub const MAX_BUFFERED_READINESS_LINES: usize = 16;
+pub const MAX_BUFFERED_READINESS_LINES: usize = 256;
 /// Maximum shutdown-evidence lines in one checked lifecycle transition.
 pub const MAX_LIFECYCLE_EVIDENCE_LINES: usize = 16;
 
@@ -186,7 +186,7 @@ enum ReaperCommand {
 /// database locks.
 pub struct ChildProcessController {
     stdin: Option<ChildStdin>,
-    readiness: Receiver<io::Result<String>>,
+    readiness: Option<Receiver<io::Result<String>>>,
     reaper_commands: SyncSender<ReaperCommand>,
     exited: Receiver<io::Result<ExitStatus>>,
     reaper: Option<JoinHandle<()>>,
@@ -227,7 +227,7 @@ impl ChildProcessController {
 
         Ok(Self {
             stdin: Some(stdin),
-            readiness,
+            readiness: Some(readiness),
             reaper_commands,
             exited,
             reaper: Some(reaper),
@@ -246,7 +246,10 @@ impl ChildProcessController {
         if prefix.is_empty() || prefix.len() > MAX_CHILD_COMPONENT_BYTES {
             return Err(ChildProcessError::InvalidReadinessPrefix);
         }
-        match self.readiness.recv_timeout(deadline) {
+        let Some(readiness) = self.readiness.as_ref() else {
+            return Err(ChildProcessError::ReadinessDisconnected);
+        };
+        match readiness.recv_timeout(deadline) {
             Ok(Ok(line)) if line.starts_with(prefix) => Ok(line),
             Ok(Ok(_)) => Err(ChildProcessError::UnexpectedReadiness),
             Ok(Err(error)) => Err(ChildProcessError::Io(error)),
@@ -267,12 +270,10 @@ impl ChildProcessController {
         deadline: Duration,
     ) -> Result<ChildLifecycleTransition, ChildProcessError> {
         validate_lifecycle_protocol(evidence_prefixes, readiness_prefix)?;
-        wait_for_lifecycle_transition(
-            &self.readiness,
-            evidence_prefixes,
-            readiness_prefix,
-            deadline,
-        )
+        let Some(readiness) = self.readiness.as_ref() else {
+            return Err(ChildProcessError::ReadinessDisconnected);
+        };
+        wait_for_lifecycle_transition(readiness, evidence_prefixes, readiness_prefix, deadline)
     }
 
     /// Sends one exact shutdown command and requires a successful bounded exit.
@@ -361,6 +362,7 @@ impl fmt::Debug for ChildProcessController {
 impl Drop for ChildProcessController {
     fn drop(&mut self) {
         self.stdin.take();
+        self.readiness.take();
         if !self.exit_observed {
             let _ = self.reaper_commands.send(ReaperCommand::Kill);
             if self.exited.recv_timeout(DROP_KILL_TIMEOUT).is_ok() {
@@ -406,13 +408,13 @@ fn read_bounded_lines(stdout: ChildStdout, sender: SyncSender<io::Result<String>
         match read_bounded_line(&mut reader, MAX_CHILD_COMPONENT_BYTES) {
             Ok(Some((line, bytes))) => {
                 total = total.saturating_add(bytes);
-                if sender.send(Ok(line)).is_err() {
+                if sender.try_send(Ok(line)).is_err() {
                     return total.saturating_add(drain_reader(&mut reader));
                 }
             }
             Ok(None) => return total,
             Err(error) => {
-                let _ = sender.send(Err(error));
+                let _ = sender.try_send(Err(error));
                 return total.saturating_add(drain_reader(&mut reader));
             }
         }

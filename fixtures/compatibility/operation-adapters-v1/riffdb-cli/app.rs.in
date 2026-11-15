@@ -5602,6 +5602,7 @@ fn merge_driver_config_toml(
                 | "credential_file"
                 | "pool_connections"
                 | "streams_per_connection"
+                | "startup_contract_wait_ms"
         )
     }) {
         return Err(());
@@ -5671,6 +5672,16 @@ fn merge_driver_config_toml(
         }
         None => 64,
     };
+    let startup_contract_wait_ms = match remote_table.get("startup_contract_wait_ms") {
+        Some(value) => {
+            let raw = value.as_integer().ok_or(())?;
+            if !(0..=300_000).contains(&raw) {
+                return Err(());
+            }
+            Some(raw)
+        }
+        None => None,
+    };
     let fallback_cred = match remote_table.get("credential_file") {
         Some(value) => Some(value.as_str().ok_or(())?),
         None => None,
@@ -5689,7 +5700,7 @@ fn merge_driver_config_toml(
             let parsed = parse_driver_app_entry(table, fallback_cred).ok_or(())?;
             if let Some(existing) = entries
                 .iter_mut()
-                .find(|e| e.database == parsed.database && e.role == parsed.role)
+                .find(|e| driver_entries_conflict(e, &parsed))
             {
                 *existing = parsed;
             } else {
@@ -5699,7 +5710,7 @@ fn merge_driver_config_toml(
     }
     if let Some(existing) = entries
         .iter_mut()
-        .find(|e| e.database == new_entry.database && e.role == new_entry.role)
+        .find(|e| driver_entries_conflict(e, &new_entry))
     {
         *existing = new_entry;
     } else {
@@ -5758,7 +5769,39 @@ fn merge_driver_config_toml(
     out.push_str(&format!(
         "credential_file = {remote_cred_toml}\npool_connections = {pool_connections}\nstreams_per_connection = {streams_per_connection}\n"
     ));
+    if let Some(wait_ms) = startup_contract_wait_ms {
+        out.push_str(&format!("startup_contract_wait_ms = {wait_ms}\n"));
+    }
     Ok(out)
+}
+
+fn driver_lock_contract_version(lock_file: &str) -> Option<u64> {
+    let bytes = std::fs::read(lock_file).ok()?;
+    if bytes.len() > riffdb_query_module::MAX_APPLICATION_LOCK_BYTES {
+        return None;
+    }
+    riffdb_query_module::ApplicationLock::decode_canonical(&bytes)
+        .ok()
+        .map(|lock| lock.contract_version().get())
+}
+
+fn driver_entries_conflict(
+    existing: &DriverAppConfigEntry,
+    incoming: &DriverAppConfigEntry,
+) -> bool {
+    if existing.database != incoming.database || existing.role != incoming.role {
+        return false;
+    }
+    if existing.lock_file == incoming.lock_file {
+        return true;
+    }
+    match (
+        driver_lock_contract_version(&existing.lock_file),
+        driver_lock_contract_version(&incoming.lock_file),
+    ) {
+        (Some(existing_version), Some(incoming_version)) => existing_version == incoming_version,
+        _ => true,
+    }
 }
 
 fn retained_application_credential_path(

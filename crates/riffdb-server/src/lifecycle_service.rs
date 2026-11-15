@@ -1357,6 +1357,379 @@ impl Drop for OwnedDeploymentLifecycleGuard {
     }
 }
 
+/// Generation-swappable `ApplicationService` slot for `HostedMcp` session
+/// continuity across single-database and multi-database generation transitions.
+pub(crate) struct SwappableApplicationService {
+    inner: std::sync::RwLock<Option<Arc<dyn riffdb_service::ApplicationService>>>,
+}
+
+impl SwappableApplicationService {
+    pub(crate) fn new(service: Arc<dyn riffdb_service::ApplicationService>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(Some(service)),
+        }
+    }
+
+    pub(crate) fn replace(&self, service: Arc<dyn riffdb_service::ApplicationService>) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = Some(service);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = None;
+        }
+    }
+
+    fn current(&self) -> Option<Arc<dyn riffdb_service::ApplicationService>> {
+        self.inner.read().ok().and_then(|guard| guard.clone())
+    }
+}
+
+impl fmt::Debug for SwappableApplicationService {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SwappableApplicationService([CAPABILITY])")
+    }
+}
+
+macro_rules! delegate_swappable_operation {
+    (
+        $trait_name:ident {
+            $(
+                $method:ident(
+                    $($arg_name:ident: $arg_type:ty),* $(,)?
+                ) -> $result_type:ty;
+            )*
+        }
+    ) => {
+        impl $trait_name for SwappableApplicationService {
+            $(
+                fn $method(
+                    &self,
+                    $($arg_name: $arg_type),*
+                ) -> ServiceFuture<'_, $result_type> {
+                    let Some(service) = self.current() else {
+                        return unavailable();
+                    };
+                    Box::pin(async move { service.$method($($arg_name),*).await })
+                }
+            )*
+        }
+    };
+}
+
+delegate_swappable_operation! {
+    ContractApplication {
+        validate_contract(
+            context: RequestContext,
+            request: ValidateContractRequest
+        ) -> ContractValidationResult;
+        explain_command(
+            context: RequestContext,
+            request: ExplainCommandRequest
+        ) -> ExplainCommandResult;
+        deploy_contract(
+            context: RequestContext,
+            request: DeployContractRequest
+        ) -> DeployContractResult;
+        get_active_contract(
+            context: RequestContext,
+            request: GetActiveContractRequest
+        ) -> GetActiveContractResult;
+        get_contract_version(
+            context: RequestContext,
+            request: GetContractVersionRequest
+        ) -> GetContractVersionResult;
+    }
+}
+
+delegate_swappable_operation! {
+    ApplicationInstallationApplication {
+        start_application_installation(
+            context: RequestContext,
+            request: StartApplicationInstallationRequest
+        ) -> ApplicationInstallationOperationResult;
+        get_application_installation(
+            context: RequestContext,
+            request: GetApplicationInstallationRequest
+        ) -> GetApplicationInstallationResult;
+    }
+}
+
+delegate_swappable_operation! {
+    CommandApplication {
+        execute_command(
+            context: RequestContext,
+            request: ExecuteCommandRequest
+        ) -> ExecuteCommandResult;
+        resolve_command_outcome(
+            context: RequestContext,
+            request: ResolveCommandOutcomeRequest
+        ) -> ResolveCommandOutcomeResult;
+    }
+}
+
+delegate_swappable_operation! {
+    QueryApplication {
+        get_entity(
+            context: RequestContext,
+            request: GetEntityRequest
+        ) -> GetEntityResult;
+        scan_index(
+            context: RequestContext,
+            request: ScanIndexRequest
+        ) -> ScanIndexResult;
+        query_projection(
+            context: RequestContext,
+            request: QueryProjectionRequest
+        ) -> QueryProjectionResult;
+        get_projection_status(
+            context: RequestContext,
+            request: GetProjectionStatusRequest
+        ) -> GetProjectionStatusResult;
+        inspect_vector_state(
+            context: RequestContext,
+            request: InspectVectorStateRequest
+        ) -> InspectVectorStateResult;
+    }
+}
+
+delegate_swappable_operation! {
+    CommitApplication {
+        get_commit(
+            context: RequestContext,
+            request: GetCommitRequest
+        ) -> GetCommitResult;
+        scan_commits(
+            context: RequestContext,
+            request: ScanCommitsRequest
+        ) -> ScanCommitsResult;
+        subscribe_to_commits(
+            context: RequestContext,
+            request: SubscribeToCommitsRequest
+        ) -> SubscribeToCommitsResult;
+        trace_provenance(
+            context: RequestContext,
+            request: TraceProvenanceRequest
+        ) -> TraceProvenanceResult;
+    }
+}
+
+delegate_swappable_operation! {
+    EventServiceApplication {
+        describe_event(
+            context: RequestContext,
+            request: DescribeEventRequest
+        ) -> DescribeEventResult;
+        replay_events(
+            context: RequestContext,
+            request: ReplayEventsRequest
+        ) -> ReplayEventsResult;
+        tail_events(
+            context: RequestContext,
+            request: TailEventsRequest
+        ) -> TailEventsResult;
+    }
+}
+
+delegate_swappable_operation! {
+    EventConsumerServiceApplication {
+        consume_event_stream(
+            context: RequestContext,
+            request: ConsumeEventStreamRequest
+        ) -> ConsumeEventStreamResult;
+        acknowledge_event_stream(
+            context: RequestContext,
+            request: EventConsumerLeaseSelection
+        ) -> EventConsumerMutationResult;
+        negative_acknowledge_event_stream(
+            context: RequestContext,
+            request: NegativeAcknowledgeEventStreamRequest
+        ) -> EventConsumerMutationResult;
+        seek_event_stream_consumer(
+            context: RequestContext,
+            request: SeekEventStreamConsumerRequest
+        ) -> EventConsumerMutationResult;
+        retire_event_stream_consumer(
+            context: RequestContext,
+            request: EventConsumerSelection
+        ) -> EventConsumerMutationResult;
+        get_event_stream_consumer_status(
+            context: RequestContext,
+            request: EventConsumerSelection
+        ) -> Option<EventConsumerPublicStatus>;
+    }
+}
+
+delegate_swappable_operation! {
+    ContextualSubscriptionApplication {
+        consume_contextual_subscription(
+            context: RequestContext,
+            request: ConsumeContextualSubscriptionRequest
+        ) -> ConsumeContextualSubscriptionResult;
+        acknowledge_contextual_subscription(
+            context: RequestContext,
+            lease: EventConsumerLeaseSelection
+        ) -> EventConsumerMutationResult;
+        negative_acknowledge_contextual_subscription(
+            context: RequestContext,
+            lease: EventConsumerLeaseSelection,
+            retry_delay: Duration
+        ) -> EventConsumerMutationResult;
+        get_contextual_subscription_status(
+            context: RequestContext,
+            selection: EventConsumerSelection
+        ) -> Option<EventConsumerPublicStatus>;
+        execute_contextual_reaction(
+            context: RequestContext,
+            request: ExecuteContextualReactionRequest
+        ) -> ExecuteCommandResult;
+    }
+}
+
+delegate_swappable_operation! {
+    AdministrationApplication {
+        fence_replication_primary(
+            context: RequestContext,
+            request: riffdb_service::FenceReplicationPrimaryRequest
+        ) -> riffdb_service::FenceReplicationPrimaryResult;
+        health(
+            context: HealthContext,
+            request: HealthRequest
+        ) -> HealthResult;
+        statistics(
+            context: RequestContext,
+            request: StatisticsRequest
+        ) -> StatisticsResult;
+        create_capability(
+            invocation: CreateCapabilityInvocation
+        ) -> CreateCapabilityResult;
+        register_follower(
+            context: RequestContext,
+            request: riffdb_service::RegisterFollowerRequest
+        ) -> riffdb_service::RegisterFollowerResult;
+        retire_follower(
+            context: RequestContext,
+            request: riffdb_service::RetireFollowerRequest
+        ) -> riffdb_service::RetireFollowerResult;
+        revoke_capability(
+            context: RequestContext,
+            request: RevokeCapabilityRequest
+        ) -> RevokeCapabilityResult;
+        list_pending_outbox_deliveries(
+            context: RequestContext,
+            request: ListPendingOutboxDeliveriesRequest
+        ) -> ListPendingOutboxDeliveriesResult;
+    }
+}
+
+delegate_swappable_operation! {
+    OfflineMaintenanceApplication {
+        create_offline_backup(
+            context: RequestContext,
+            request: CreateOfflineBackupRequest
+        ) -> OfflineMaintenanceStartResult;
+        restore_offline_backup(
+            invocation: RestoreOfflineBackupInvocation
+        ) -> OfflineMaintenanceStartResult;
+        restore_archived_backup(
+            invocation: riffdb_service::RestoreArchivedBackupInvocation
+        ) -> OfflineMaintenanceStartResult;
+        retire_offline_backup(
+            context: RequestContext,
+            request: riffdb_service::RetireOfflineBackupRequest
+        ) -> OfflineMaintenanceStartResult;
+        start_offline_storage_scrub(
+            context: RequestContext,
+            request: riffdb_service::StartOfflineStorageScrubRequest
+        ) -> OfflineMaintenanceStartResult;
+        get_offline_maintenance_operation(
+            context: RequestContext,
+            request: GetOfflineMaintenanceOperationRequest
+        ) -> GetOfflineMaintenanceOperationResult;
+    }
+}
+
+delegate_swappable_operation! {
+    DiscoveryApplication {
+        discover_command_tools(
+            context: RequestContext,
+            request: DiscoverCommandToolsRequest
+        ) -> DiscoverCommandToolsResult;
+        discover_resources(
+            context: RequestContext,
+            request: DiscoverResourcesRequest
+        ) -> DiscoverResourcesResult;
+        get_reactive_wakeup(
+            context: RequestContext
+        ) -> GetReactiveWakeupResult;
+    }
+}
+
+delegate_swappable_operation! {
+    SymbolicQueryApplication {
+        describe_symbolic_contract(
+            context: RequestContext,
+            request: SymbolicContractSelector
+        ) -> DescribeSymbolicContractResult;
+        get_application_catalog(
+            context: RequestContext,
+            request: ApplicationCatalogRequest
+        ) -> ApplicationCatalogResult;
+        check_symbolic_query(
+            context: RequestContext,
+            request: CompileSymbolicQueryRequest
+        ) -> CheckSymbolicQueryResult;
+        explain_symbolic_query(
+            context: RequestContext,
+            request: CompileSymbolicQueryRequest
+        ) -> ExplainSymbolicQueryResult;
+        execute_symbolic_query(
+            context: RequestContext,
+            request: ExecuteSymbolicQueryRequest
+        ) -> ExecuteSymbolicQueryResult;
+        deploy_query_module(
+            context: RequestContext,
+            request: DeployQueryModuleRequest
+        ) -> DeployQueryModuleResult;
+        deploy_reactive_module(
+            context: RequestContext,
+            request: DeployReactiveModuleRequest
+        ) -> DeployReactiveModuleResult;
+        get_query_module(
+            context: RequestContext,
+            request: GetQueryModuleRequest
+        ) -> Option<QueryModuleInspection>;
+        explain_named_symbolic_query(
+            context: RequestContext,
+            request: NamedSymbolicQueryRequest
+        ) -> ExplainSymbolicQueryResult;
+        execute_named_symbolic_query(
+            context: RequestContext,
+            request: NamedSymbolicQueryRequest
+        ) -> ExecuteSymbolicQueryResult;
+    }
+}
+
+delegate_swappable_operation! {
+    ProjectedQueryApplication {
+        execute_projected_query(
+            context: RequestContext,
+            request: ExecuteProjectedQueryRequest
+        ) -> ExecuteProjectedQueryResult;
+    }
+}
+
+delegate_swappable_operation! {
+    LiveNamedQueryApplication {
+        watch_live_named_query(
+            context: RequestContext,
+            request: WatchLiveNamedQueryRequest
+        ) -> WatchLiveNamedQueryResult;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;

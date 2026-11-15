@@ -110,6 +110,7 @@ export interface QueryOptions {
     readonly cursor?: string;
     readonly readAfterCommit?: bigint;
     readonly consistency?: QueryConsistency;
+    readonly maximumAttempts?: number;
 }
 interface NamedQueryRequest<P, R> {
     readonly driverOperation?: DriverOperation;

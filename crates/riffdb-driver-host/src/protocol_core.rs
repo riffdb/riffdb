@@ -340,6 +340,8 @@ struct PythonQueryRequest {
     #[serde(default)]
     query_consistency: Option<DriverQueryConsistency>,
     #[serde(default)]
+    maximum_attempts: Option<u32>,
+    #[serde(default)]
     accept_compact_result: bool,
     #[serde(default)]
     accept_packed_result: bool,
@@ -367,9 +369,11 @@ pub fn parse_in_process_query(source: &str) -> Result<InProcessQuery, ProtocolCo
     let module_hash = parse_hash(&parsed.module_hash)?;
     let plan_hash = parse_hash(&parsed.plan_hash)?;
     let input = normalize_python_fields(parsed.parameters)?;
+    let maximum_attempts = parsed.maximum_attempts.unwrap_or(3);
+    let attempts = AttemptBudget::new(maximum_attempts).ok_or(ProtocolCoreError::InvalidInput)?;
     let options = InvokeOptions {
         deadline_millis: 30_000,
-        maximum_attempts: 1,
+        maximum_attempts,
         read_after_commit: parsed.read_after_commit,
         cursor: parsed.cursor.clone(),
         query_consistency: parsed.query_consistency,
@@ -378,7 +382,7 @@ pub fn parse_in_process_query(source: &str) -> Result<InProcessQuery, ProtocolCo
     };
     let request = validated_invoke(&parsed.query_name, &input, options.clone())?;
     let parameters = lower_driver_fields(input)?;
-    let mut query_options = QueryOptions::new();
+    let mut query_options = QueryOptions::new().with_maximum_attempts(attempts);
     if let Some(cursor) = parsed.cursor {
         query_options = query_options.after(cursor);
     }

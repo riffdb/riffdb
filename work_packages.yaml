@@ -35720,7 +35720,7 @@ work_packages:
   - Preserve `HostedMcp` `Mcp-Session-Id` state across generation swaps while returning retryable HTTP `503` / JSON-RPC `StorageUnavailable` during transient cutover, verified by `scripts/driver-conformance` and `tests/public_guarantees/`
   acceptance_commands:
   - ./scripts/check-sdk-runtimes
-  - ./scripts/driver-conformance
+  - ./scripts/driver-conformance --all-languages --remote
   - cargo test --locked -p riffdb-testkit-server --test public_guarantees --all-features
   - ./scripts/acceptance --wp WP-937
   exit_gate: "4-SDK + `driverd` + Hosted/Stdio MCP public-boundary rollout tests and `scripts/driver-conformance` pass across concurrent `v1`+`v2` `driverd` targets, app-before-migration `startup_contract_wait`, circular standby failback, and `HostedMcp` generation swaps."
@@ -35729,6 +35729,22 @@ work_packages:
     scale: "Startup readiness waits (`<= 30s` default) and retry backoffs (`25ms..400ms`, default 3 attempts) are strictly bounded without unbounded retry loops."
   human_review_triggers:
   - Startup contract readiness waiting silently binds a client to a foreign lineage or an incompatible non-ancestor contract bundle.
+  closure:
+    status: complete
+    completed_at: '2026-11-15'
+    requirements_satisfied:
+    - DRV-019
+    evidence: ./scripts/acceptance --wp WP-937
+    decision: Implemented ADR-0351 Decision 4 across riffdb-query-module, riffdb-client-rust, riffdb-driver-host, riffdb-client-python-native, clients/{python,typescript}/runtime, riffdb-cli, riffdb-api-mcp, riffdb-server, riffdb-catalog, riffdb-storage-redb, and public-guarantee / driver-conformance tests.
+    decisions_taken:
+    - Extended `ApplicationLock` V9 with `contract_lineage_ancestry` (`<= 8` locked ancestor `(version, bundle_hash)` entries) and added bounded `startup_contract_wait` (`<= 30s` default, jittered `25ms..400ms` backoff) across `riffdb-client-rust` and `riffdb-driver-host`, polling `GetActiveContract` only while the server is at a verified locked ancestor and failing closed immediately on foreign lineage or non-ancestor mismatch.
+    - Keyed `DriverHost` targets by `(database, role, contract_version)` (`TargetIdentity` + `TargetLookupMode`) so a single `riffdb-driverd` Unix socket serves concurrent `v1` and `v2` application processes without target collision.
+    - Added bounded jittered retry backoff (`25ms..400ms`) for `StorageUnavailable` and `TransportUnavailable` on commands and queries (`QueryOptions::maximum_attempts`, default `maxAttempts = 3` across generated Rust, TypeScript, Go, and Python `driverd` SDKs) and rotated demoted primaries circularly back into `standby_endpoints`.
+    - Retained `HostedMcp` `Mcp-Session-Id` state across single-database and multi-database `riffdbd` generation swaps via `HostedMcpServiceHandle::suspend` / `resume`, returning HTTP `503` JSON-RPC `storage_unavailable` during transient cutover suspension and fixing cold-restart `command_prefix_vector_fields_with_writer_v1` validation on forward-shimmed commits.
+    known_limitations: null
+    follow_ups:
+    - WP-939
+    - WP-942
 - id: WP-938
   name: Online migration MVCC snapshot, stage-local journal, schema-driven index maintenance, and incremental stage witness
   tier: guarantee

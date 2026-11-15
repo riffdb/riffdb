@@ -199,9 +199,14 @@ fn validate_catalog_sequence<'a>(
                 crate::keys::decode_vector_evidence_key(row.key()).map_err(|_| corrupt())?;
             let target = riffdb_storage_api::EntityTarget::new(key.entity_type_id(), key)
                 .map_err(|_| corrupt())?;
-            if !riffdb_catalog::command_prefix_vector_fields_v1(writer_bundle, command, &target)
-                .map_err(|_| corrupt())?
-                .any(|declared| declared == field)
+            if !riffdb_catalog::command_prefix_vector_fields_with_writer_v1(
+                bundle,
+                writer_bundle,
+                command,
+                &target,
+            )
+            .map_err(|_| corrupt())?
+            .any(|declared| declared == field)
             {
                 return Err(corrupt());
             }
@@ -322,7 +327,8 @@ fn validate_vectors<'a>(
     use riffdb_storage_api::{
         VectorEvidenceIndexEntryV1, VectorEvidenceMutationV1 as Mutation, VectorObservationTargetV1,
     };
-    let mut fields = riffdb_catalog::command_prefix_vector_fields_v1(
+    let mut fields = riffdb_catalog::command_prefix_vector_fields_with_writer_v1(
+        bundle,
         writer_bundle,
         command,
         transition.target(),
