@@ -35689,11 +35689,18 @@ work_packages:
   - ADR-0350
   allowed_paths:
   - work_packages.yaml
+  - .config/nextest.toml
   - clients/**
+  - docs/**
+  - fixtures/**
+  - scripts/**
   - templates/**
+  - tests/**
   - release/**
   - proto/**
   - crates/riffdb-proto/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-storage-redb/**
   - crates/riffdb-query-module/**
   - crates/riffdb-application/**
   - crates/riffdb-driver-host/**
@@ -35746,6 +35753,10 @@ work_packages:
   - ADR-0350
   allowed_paths:
   - work_packages.yaml
+  - .config/nextest.toml
+  - fixtures/**
+  - scripts/**
+  - tests/**
   - release/**
   - proto/**
   - crates/riffdb-proto/**
@@ -35802,6 +35813,10 @@ work_packages:
   - ADR-0350
   allowed_paths:
   - work_packages.yaml
+  - .config/nextest.toml
+  - fixtures/**
+  - scripts/**
+  - tests/**
   - release/**
   - proto/**
   - crates/riffdb-proto/**
@@ -35860,6 +35875,11 @@ work_packages:
   - ADR-0350
   allowed_paths:
   - work_packages.yaml
+  - .config/nextest.toml
+  - docs/**
+  - fixtures/**
+  - scripts/**
+  - tests/**
   - release/**
   - templates/**
   - clients/**
@@ -35923,7 +35943,13 @@ work_packages:
   - ADR-0350
   allowed_paths:
   - work_packages.yaml
+  - .config/nextest.toml
+  - clients/**
+  - docs/**
+  - fixtures/**
+  - scripts/**
   - templates/**
+  - tests/**
   - proto/**
   - crates/riffdb-proto/**
   - crates/riffdb-operation-registry/**
@@ -35991,7 +36017,11 @@ work_packages:
   - ADR-0350
   allowed_paths:
   - work_packages.yaml
+  - .config/nextest.toml
+  - docs/**
+  - fixtures/**
   - templates/**
+  - tests/**
   - clients/**
   - scripts/**
   - proto/**
