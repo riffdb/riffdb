@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use riffdb_catalog::{ActiveCatalogSnapshot, ValidatedQueryModule};
+use riffdb_catalog::{ActiveCatalogSnapshot, ValidatedContractBundle, ValidatedQueryModule};
 use riffdb_errors::{
     PublicError, ValidationCode, ValidationIssue, ValidationIssues, ValidationPath,
 };
@@ -272,11 +272,13 @@ impl LiveNamedQueryApplication for RiffDbService {
 #[derive(Clone)]
 struct PreparedLiveQuery {
     catalog: ActiveCatalogSnapshot,
+    pinned_bundle: ValidatedContractBundle,
     reactive_module_hash: ReactiveModuleHash,
     reactive_operation_hash: ReactiveOperationHash,
     reactive_operation_name: ReactiveOperationName,
     query_module: ValidatedQueryModule,
     query_name: QueryOperationName,
+    raw_program: riffdb_types::OwnedCapacitySharedV1<riffdb_query_ir::QueryAccessProgramV1>,
     program: riffdb_types::OwnedCapacitySharedV1<riffdb_query_ir::QueryAccessProgramV1>,
     parameters: QueryParameters,
     parameter_hash: QueryParameterHash,
@@ -288,7 +290,6 @@ struct PreparedLiveQuery {
 
 impl PreparedLiveQuery {
     fn cursor_binding(&self) -> LiveCursorBinding {
-        let pointer = self.catalog.pointer();
         let mut partitions = self
             .dependencies
             .iter()
@@ -297,9 +298,9 @@ impl PreparedLiveQuery {
         partitions.sort_unstable();
         partitions.dedup();
         LiveCursorBinding {
-            lineage: pointer.lineage().clone(),
-            contract_version: pointer.contract_version(),
-            contract_hash: pointer.bundle_hash(),
+            lineage: self.pinned_bundle.lineage().clone(),
+            contract_version: self.pinned_bundle.contract_version(),
+            contract_hash: self.pinned_bundle.bundle_hash(),
             reactive_module_hash: self.reactive_module_hash,
             reactive_operation_hash: self.reactive_operation_hash,
             reactive_operation_name: self.reactive_operation_name.clone(),
@@ -635,7 +636,7 @@ impl ServiceLiveQuerySubscription {
             &self.prepared.program,
             self.prepared.query_module.identity(),
             snapshot,
-            (self.prepared.catalog.bundle().enum_variant_names()).clone(),
+            (self.prepared.pinned_bundle.enum_variant_names()).clone(),
         ))
     }
 
@@ -652,7 +653,35 @@ impl ServiceLiveQuerySubscription {
         .await
         .map_err(map_live_wait)?
         .map_err(|_| LiveQueryTerminalReason::ServiceUnavailable)?;
-        Ok(current.is_some_and(|catalog| catalog.pointer() == self.prepared.catalog.pointer()))
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        if current
+            .serving_window_exact_bundle(
+                self.prepared.pinned_bundle.contract_version(),
+                self.prepared.pinned_bundle.bundle_hash(),
+            )
+            .is_none()
+        {
+            return Ok(false);
+        }
+        if current.pointer() != self.prepared.catalog.pointer() {
+            let rebound = current
+                .bind_query_program(&self.prepared.raw_program)
+                .map_err(|_| LiveQueryTerminalReason::DefinitionChanged)?;
+            self.prepared.program = riffdb_types::OwnedCapacitySharedV1::new(rebound);
+            self.prepared.row_policy_protected = self.prepared.program.steps().iter().any(|step| {
+                current
+                    .bundle()
+                    .bundle()
+                    .row_policies()
+                    .policies()
+                    .iter()
+                    .any(|policy| policy.entity() == step.internal_entity_id())
+            });
+            self.prepared.catalog = current;
+        }
+        Ok(true)
     }
 
     fn authorize_application_query(&self) -> Option<riffdb_policy::AuthorizedApplicationQuery> {
@@ -728,8 +757,8 @@ async fn establish_live_query(
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::WatchNamedQuery;
     let prepared = prepare_live_query(&service, &context, request.selection).await?;
     let targets = ServiceAuditTargetMap::symbolic_query(
-        prepared.catalog.pointer().lineage().clone(),
-        prepared.catalog.pointer().contract_version(),
+        prepared.pinned_bundle.lineage().clone(),
+        prepared.pinned_bundle.contract_version(),
     )
     .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let begun = service
@@ -772,7 +801,7 @@ async fn establish_live_query(
         &prepared.program,
         prepared.query_module.identity(),
         snapshot,
-        (prepared.catalog.bundle().enum_variant_names()).clone(),
+        (prepared.pinned_bundle.enum_variant_names()).clone(),
     );
     let initial_frontier = LiveQueryFrontier::new(
         service.identity.history_incarnation(),
@@ -883,24 +912,63 @@ async fn prepare_live_query(
         .reactive_modules
         .as_ref()
         .ok_or_else(PublicError::storage_unavailable)?;
-    let reactive_module = wait_with_control(
-        context.control(),
-        service.providers.deadline_scheduler.as_ref(),
-        reactive_modules.prepare_reactive_module(
+    let mut resolved_reactive = None;
+    for candidate in catalog.serving_window_bundles().iter().rev() {
+        let maybe_module = wait_with_control(
             context.control(),
-            catalog.bundle().clone(),
-            selection.module_hash(),
-        ),
-    )
-    .await
-    .map_err(controlled_failure)?
-    .map_err(|error| match error {
-        crate::ReactiveModuleReadError::Unavailable => PublicError::storage_unavailable().into(),
-        crate::ReactiveModuleReadError::Integrity => {
-            service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
+            service.providers.deadline_scheduler.as_ref(),
+            reactive_modules.prepare_reactive_module(
+                context.control(),
+                candidate.clone(),
+                selection.module_hash(),
+            ),
+        )
+        .await
+        .map_err(controlled_failure)?
+        .map_err(|error| match error {
+            crate::ReactiveModuleReadError::Unavailable => {
+                PublicError::storage_unavailable().into()
+            }
+            crate::ReactiveModuleReadError::Integrity => {
+                service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
+            }
+        })?;
+        if let Some(module) = maybe_module {
+            resolved_reactive = Some((candidate.clone(), module));
+            break;
         }
-    })?
-    .ok_or_else(invalid_live_query_request)?;
+    }
+    let (pinned_bundle, reactive_module) = match resolved_reactive {
+        Some(pair) => pair,
+        None => {
+            for retired_raw in (1..catalog.serving_floor_version().get()).rev() {
+                let Some(retired_version) = ContractVersion::new(retired_raw) else {
+                    continue;
+                };
+                let Some(retired_bundle) = catalog.lineage_bundle(retired_version) else {
+                    continue;
+                };
+                let maybe_retired = wait_with_control(
+                    context.control(),
+                    service.providers.deadline_scheduler.as_ref(),
+                    reactive_modules.prepare_reactive_module(
+                        context.control(),
+                        retired_bundle.clone(),
+                        selection.module_hash(),
+                    ),
+                )
+                .await
+                .map_err(controlled_failure)?;
+                if matches!(maybe_retired, Ok(Some(_))) {
+                    return Err(PublicError::contract_mismatch(
+                        catalog.pointer().contract_version(),
+                    )
+                    .into());
+                }
+            }
+            return Err(invalid_live_query_request());
+        }
+    };
     let operation = reactive_module
         .plan()
         .operation(selection.operation_name().as_str())
@@ -928,7 +996,7 @@ async fn prepare_live_query(
     let query_module = load_query_module(
         service,
         context,
-        catalog.bundle().clone(),
+        pinned_bundle.clone(),
         Some(query.module_hash()),
         OPERATION,
     )
@@ -943,12 +1011,12 @@ async fn prepare_live_query(
     {
         return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
     }
-    let program = named_query
+    let raw_program = named_query
         .shared_ordinary_program()
         .ok_or_else(invalid_live_query_request)?;
     let program = riffdb_types::OwnedCapacitySharedV1::new(
         catalog
-            .bind_query_program(&program)
+            .bind_query_program(&raw_program)
             .map_err(|_| invalid_live_query_request())?,
     );
     let live_plan = LiveQueryPlanV1::derive(&program, *update_mode, patch_key)
@@ -958,14 +1026,14 @@ async fn prepare_live_query(
     let parameter_hash =
         query_parameter_hash(selection.parameters()).ok_or_else(invalid_live_query_request)?;
     let target = application_query_target(
-        catalog.bundle().bundle(),
+        pinned_bundle.bundle(),
         &program,
         selection.parameters(),
         context.ingress(),
     )
     .ok_or_else(invalid_live_query_request)?;
     let policy_request = OperationRequest::watch_named_query(
-        catalog.pointer().lineage().clone(),
+        pinned_bundle.lineage().clone(),
         selection.module_hash(),
         selection.operation_name().clone(),
         target,
@@ -982,11 +1050,13 @@ async fn prepare_live_query(
     });
     Ok(PreparedLiveQuery {
         catalog,
+        pinned_bundle,
         reactive_module_hash: selection.module_hash(),
         reactive_operation_hash: operation.identity(),
         reactive_operation_name: selection.operation_name().clone(),
         query_module,
         query_name,
+        raw_program,
         program,
         parameters: selection.parameters,
         parameter_hash,

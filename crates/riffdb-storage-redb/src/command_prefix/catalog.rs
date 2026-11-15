@@ -99,9 +99,10 @@ fn validate_catalog_sequence<'a>(
     bundles: Option<&BundleMemo>,
 ) -> Result<(), StorageError> {
     let mut prior = super::predecessor::PriorImages::new();
-    // Keep one direct bundle and at most one bounded resolved lineage. Load
-    // the latter only when raw writer and executing schema bindings differ.
+    // Keep one direct bundle, one optional shimmed writer bundle, and at most
+    // one bounded resolved lineage.
     let mut cached: Option<ValidatedContractBundle> = None;
+    let mut cached_writer: Option<ValidatedContractBundle> = None;
     let mut resolved: Option<riffdb_catalog::ResolvedExecutablePlan> = None;
     for command in commands {
         let Some(prefix) = command.prefix_evidence() else {
@@ -129,8 +130,66 @@ fn validate_catalog_sequence<'a>(
             cached = Some(bundle);
         }
         let bundle = cached.as_ref().ok_or_else(corrupt)?;
-        riffdb_catalog::validate_command_prefix_index_images_v1(bundle, command)
-            .map_err(|_| corrupt())?;
+        let mut post_image_binding = command
+            .index_generation_transitions()
+            .first()
+            .map(|advance| advance.post_image().schema_binding().clone());
+        if post_image_binding.is_none() {
+            for row in prefix
+                .mutations()
+                .iter()
+                .filter(|row| row.namespace() == N::Entities)
+            {
+                if let Some(bytes) = row.value() {
+                    let decoded = riffdb_storage_api::decode_entity_record_v1(bytes)
+                        .map_err(crate::error::codec_error)?;
+                    post_image_binding = Some(decoded.value().schema_binding().clone());
+                    break;
+                }
+            }
+        }
+        let writer_bundle = match post_image_binding {
+            Some(ref wb) if !wb.matches_plan(plan) => {
+                if wb.lineage() != plan.contract_lineage()
+                    || wb.contract_version() <= plan.contract_version()
+                {
+                    return Err(corrupt());
+                }
+                if cached_writer.as_ref().is_none_or(|candidate| {
+                    candidate.lineage() != wb.lineage()
+                        || candidate.contract_version() != wb.contract_version()
+                        || candidate.bundle_hash() != wb.bundle_hash()
+                }) {
+                    let stored = repository
+                        .read_contract_bundle(wb.lineage(), wb.contract_version())?
+                        .ok_or_else(corrupt)?;
+                    let validated = match bundles {
+                        Some(bundles) => bundles.validate(&stored)?,
+                        None => validate_stored(&stored)?,
+                    };
+                    if validated.lineage() != wb.lineage()
+                        || validated.contract_version() != wb.contract_version()
+                        || validated.bundle_hash() != wb.bundle_hash()
+                    {
+                        return Err(corrupt());
+                    }
+                    cached_writer = Some(validated);
+                }
+                cached_writer.as_ref().ok_or_else(corrupt)?
+            }
+            _ => bundle,
+        };
+        let writer_binding = riffdb_storage_api::DurableKeySchemaBindingV1::new(
+            writer_bundle.lineage().clone(),
+            writer_bundle.contract_version(),
+            writer_bundle.bundle_hash(),
+        );
+        riffdb_catalog::validate_command_prefix_index_images_with_writer_v1(
+            bundle,
+            writer_bundle,
+            command,
+        )
+        .map_err(|_| corrupt())?;
         for row in prefix
             .mutations()
             .iter()
@@ -140,7 +199,7 @@ fn validate_catalog_sequence<'a>(
                 crate::keys::decode_vector_evidence_key(row.key()).map_err(|_| corrupt())?;
             let target = riffdb_storage_api::EntityTarget::new(key.entity_type_id(), key)
                 .map_err(|_| corrupt())?;
-            if !riffdb_catalog::command_prefix_vector_fields_v1(bundle, command, &target)
+            if !riffdb_catalog::command_prefix_vector_fields_v1(writer_bundle, command, &target)
                 .map_err(|_| corrupt())?
                 .any(|declared| declared == field)
             {
@@ -156,7 +215,7 @@ fn validate_catalog_sequence<'a>(
                     .map_err(crate::error::codec_error)?;
                 if row
                     .as_ref()
-                    .is_some_and(|row| !row.value().schema_binding().matches_plan(plan))
+                    .is_some_and(|row| row.value().schema_binding() != &writer_binding)
                     && resolved
                         .as_ref()
                         .is_none_or(|resolved| resolved.reference() != plan)
@@ -166,14 +225,16 @@ fn validate_catalog_sequence<'a>(
                             .map_err(|_| corrupt())?,
                     );
                 }
-                let expected = riffdb_catalog::validate_command_prefix_entity_indexes_v1(
-                    bundle,
-                    command,
-                    transition,
-                    row.as_ref().map(|row| row.value()),
-                    resolved.as_ref(),
-                )
-                .map_err(|_| corrupt())?;
+                let expected =
+                    riffdb_catalog::validate_command_prefix_entity_indexes_with_writer_v1(
+                        bundle,
+                        writer_bundle,
+                        command,
+                        transition,
+                        row.as_ref().map(|row| row.value()),
+                        resolved.as_ref(),
+                    )
+                    .map_err(|_| corrupt())?;
                 for expected in expected {
                     let expected = expected.map_err(|_| corrupt())?;
                     super::predecessor::with_prior(
@@ -194,6 +255,7 @@ fn validate_catalog_sequence<'a>(
                 }
                 validate_vectors(
                     bundle,
+                    writer_bundle,
                     command,
                     transition,
                     row.as_ref().map(|row| row.value()),
@@ -248,6 +310,7 @@ fn validate_catalog_sequence<'a>(
 #[allow(clippy::too_many_arguments)]
 fn validate_vectors<'a>(
     bundle: &ValidatedContractBundle,
+    writer_bundle: &ValidatedContractBundle,
     command: &'a StoredCommandCapsuleV2,
     transition: &riffdb_storage_api::CommittedEntityTransitionV1,
     entity_prior: Option<&riffdb_storage_api::StoredEntityRecordV1>,
@@ -259,15 +322,19 @@ fn validate_vectors<'a>(
     use riffdb_storage_api::{
         VectorEvidenceIndexEntryV1, VectorEvidenceMutationV1 as Mutation, VectorObservationTargetV1,
     };
-    let mut fields =
-        riffdb_catalog::command_prefix_vector_fields_v1(bundle, command, transition.target())
-            .map_err(|_| corrupt())?
-            .peekable();
+    let mut fields = riffdb_catalog::command_prefix_vector_fields_v1(
+        writer_bundle,
+        command,
+        transition.target(),
+    )
+    .map_err(|_| corrupt())?
+    .peekable();
     if fields.peek().is_none() {
         return Ok(());
     }
-    let context = riffdb_catalog::command_prefix_entity_vectors_v1(
+    let context = riffdb_catalog::command_prefix_entity_vectors_with_writer_v1(
         bundle,
+        writer_bundle,
         command,
         transition,
         entity_prior,

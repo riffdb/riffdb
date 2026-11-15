@@ -1665,6 +1665,7 @@ impl RunningProductionGraph {
         let _scrub_stop = self.scrub_worker.shutdown();
         let started = Instant::now();
         self.registration_worker.shutdown();
+        self.saga_worker.shutdown();
         self.spawner.wait_for_idle().await;
         self.archive_workers.shutdown();
         elapsed_us[0] = elapsed_microseconds(started);

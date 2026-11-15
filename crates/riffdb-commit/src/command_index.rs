@@ -32,14 +32,14 @@ use riffdb_storage_api::{
     AffectedEpochCurrentState, AffectedIndexEpochTargets, CommandCandidateAffectedEpochRead,
     CommandCandidateAwaitingCapacity, CommandCandidateAwaitingValidation,
     CommandCandidateCapacityReserved, CommandCandidateSequenceAssigned, CommandWriteSetPlanV1,
-    CommitIntent, DurableCodecError, DurableKeySchemaBindingV1, EncodedWriteSetUpperBound,
-    EncodedWriteSetUpperBoundResultV1, EntityMutation, EntityObservation, EntityTarget,
-    EvaluatedCommand, IdempotencyLookupCandidatesV1, IndexEntryMutationV1, IndexEpochAdvanceError,
+    CommitIntent, DurableCodecError, EncodedWriteSetUpperBound, EncodedWriteSetUpperBoundResultV1,
+    EntityMutation, EntityObservation, EntityTarget, EvaluatedCommand,
+    IdempotencyLookupCandidatesV1, IndexEntryMutationV1, IndexEpochAdvanceError,
     IndexEpochAdvanceV1, IndexRangePrefixBuilder, IndexRangeTarget,
     MAX_AFFECTED_INDEX_EPOCH_TARGETS, MAX_COMMAND_READ_TARGETS, MAX_INDEX_DELTAS,
     MAX_INDEX_VALIDATION_POSITIONS, MAX_INDEX_WORK_UNITS, MAX_READ_SNAPSHOT_BYTES,
-    PartitionIndexTarget, ReadSnapshot, SnapshotRequest, StorageError, StoredIndexEntryV2,
-    TransactionCurrentState, UniqueIndexTarget, UniqueOccupancyKind,
+    PartitionIndexTarget, ReadSnapshot, SnapshotRequest, StorageError, StoredEntityRecordV1,
+    StoredIndexEntryV2, TransactionCurrentState, UniqueIndexTarget, UniqueOccupancyKind,
     ValidatedCommandWriteSetShapeV1, VectorEvidenceReadRequestV1, VectorEvidenceReadTargetV1,
     VectorEvidenceTransitionPlanV1, command_write_set_upper_bound_with_vector_evidence_v1,
 };
@@ -204,7 +204,7 @@ pub(super) fn lower_cascade_discovery(
     )))
 }
 
-fn derive_delete_range_target(
+pub(super) fn derive_delete_range_target(
     schema: &riffdb_contract_ir::SchemaIr,
     partition_key: &PartitionKey,
     source_entity: riffdb_types::EntityTypeId,
@@ -382,6 +382,9 @@ impl PreparedCommandBody {
 pub(super) fn prepare_command_body(
     attempt: &crate::command_attempt::EvaluatedCommandAttempt,
 ) -> Result<Option<PreparedCommandBody>, CommandIndexError> {
+    if attempt.resolved_plan().forward_shim().is_some() {
+        return Ok(None);
+    }
     let snapshot = attempt.materialized_snapshot().snapshot();
     let request = snapshot.validation_request();
     let current = TransactionCurrentState::new_with_cascade(
@@ -511,7 +514,8 @@ where
     C: CommandCandidateAwaitingValidation,
 {
     let evaluated = checked.evaluated();
-    let schema = checked.resolved().bundle().bundle().schema();
+    let active_bundle = checked.resolved().active_bundle();
+    let schema = active_bundle.bundle().schema();
     let mut targets = Vec::new();
     for mutation in evaluated.mutations() {
         for production in schema
@@ -536,7 +540,7 @@ where
     let current_evidence = checked
         .read_vector_evidence(&request)
         .map_err(CommandIndexError::storage)?;
-    let schema_binding = DurableKeySchemaBindingV1::from_plan(evaluated.plan());
+    let schema_binding = evaluated.post_image_schema_binding().clone();
     let partition = checked.attempt().commit_intent().pending().partition_key();
     let provenance_id = checked.attempt().commit_intent().provenance_id();
     let mut matched_embedding_writes = 0usize;
@@ -555,9 +559,17 @@ where
             .vector_field_spec(target.target().entity_type_id(), target.vector_field())
             .ok_or_else(CommandIndexError::internal_defect)?;
         let observation = current_observation_for_target(checked.current(), target.target())?;
-        let current_record = match observation {
-            EntityObservation::Absent(_) => None,
-            EntityObservation::Present(record) => Some(record.fields()),
+        let normalized_record = match (observation, checked.resolved().forward_shim()) {
+            (EntityObservation::Present(record), Some(shim)) => Some(
+                shim.normalize_stored_record_to_active(active_bundle, record)
+                    .map_err(|_| CommandIndexError::internal_defect())?,
+            ),
+            _ => None,
+        };
+        let current_record = match (observation, normalized_record.as_ref()) {
+            (EntityObservation::Absent(_), _) => None,
+            (_, Some(normalized)) => Some(normalized.fields()),
+            (EntityObservation::Present(record), None) => Some(record.fields()),
         };
         let embedding_write = evaluated.embedding_writes().iter().find(|write| {
             write.target() == target.target() && write.vector_field() == target.vector_field()
@@ -839,9 +851,12 @@ where
             drop(checked);
             return CheckedReserveDecision::Integrity;
         }
-        let schema_binding = DurableKeySchemaBindingV1::from_plan(
-            checked.attempt().commit_intent().evaluated().plan(),
-        );
+        let schema_binding = checked
+            .attempt()
+            .commit_intent()
+            .evaluated()
+            .post_image_schema_binding()
+            .clone();
         let mut epoch_advances = Vec::with_capacity(affected_targets.as_slice().len());
         for (target, observation) in affected_targets
             .as_slice()
@@ -1634,10 +1649,15 @@ fn derive_grammar_v1_indexes(
     mutation_positions: &[Option<usize>],
     command_partition: &PartitionKey,
 ) -> Result<DerivedCommandIndexes, CommandIndexError> {
-    let bundle = resolved.bundle().bundle();
+    let executing_bundle = resolved.bundle().bundle();
+    let active_validated = resolved.active_bundle();
+    let bundle = active_validated.bundle();
     let plan = resolved.plan();
     let request = evaluated.validation_request();
-    if !index_derivation_version_supported(bundle.grammar_version(), bundle.ir_version())
+    if !index_derivation_version_supported(
+        executing_bundle.grammar_version(),
+        executing_bundle.ir_version(),
+    ) || !index_derivation_version_supported(bundle.grammar_version(), bundle.ir_version())
         || plan.execution_class() != ExecutionClass::IdempotentMutation
         || resolved.reference() != evaluated.plan()
         || request.plan() != evaluated.plan()
@@ -1680,7 +1700,7 @@ fn derive_grammar_v1_indexes(
         request.root_validation_targets().len(),
         request.range_targets().len(),
     )?;
-    let schema_binding = DurableKeySchemaBindingV1::from_plan(resolved.reference());
+    let schema_binding = resolved.active_schema_binding();
     for (binding_position, plan_index) in facts.binding_plan_indices().iter().enumerate() {
         let Some(mutation_position) = mutation_positions[binding_position] else {
             continue;
@@ -1708,19 +1728,47 @@ fn derive_grammar_v1_indexes(
         )?;
         let command_partition = &owner_partition;
 
-        let current_record = match (binding.mode(), &current.bindings()[binding_position]) {
-            (BindingMode::Create, EntityObservation::Absent(_)) => None,
-            (BindingMode::InitOrMutate, EntityObservation::Absent(_)) => None,
+        let normalized_current = match (
+            &current.bindings()[binding_position],
+            resolved.forward_shim(),
+        ) {
+            (EntityObservation::Present(record), Some(shim)) => Some(
+                shim.normalize_stored_record_to_active(active_validated, record)
+                    .map_err(|_| CommandIndexError::internal_defect())?,
+            ),
+            _ => None,
+        };
+        let current_record = match (
+            binding.mode(),
+            &current.bindings()[binding_position],
+            normalized_current.as_ref(),
+        ) {
+            (BindingMode::Create, EntityObservation::Absent(_), _) => None,
+            (BindingMode::InitOrMutate, EntityObservation::Absent(_), _) => None,
+            (
+                BindingMode::InitOrMutate | BindingMode::ObserveOrInitialize,
+                EntityObservation::Present(_),
+                Some(normalized),
+            ) => Some(normalized.fields()),
             (
                 BindingMode::InitOrMutate | BindingMode::ObserveOrInitialize,
                 EntityObservation::Present(record),
+                None,
             ) => Some(record.fields()),
-            (BindingMode::ObserveOrInitialize, EntityObservation::Absent(_)) => None,
-            (BindingMode::Mutate | BindingMode::Delete, EntityObservation::Present(record)) => {
-                Some(record.fields())
-            }
+            (BindingMode::ObserveOrInitialize, EntityObservation::Absent(_), _) => None,
+            (
+                BindingMode::Mutate | BindingMode::Delete,
+                EntityObservation::Present(_),
+                Some(normalized),
+            ) => Some(normalized.fields()),
+            (
+                BindingMode::Mutate | BindingMode::Delete,
+                EntityObservation::Present(record),
+                None,
+            ) => Some(record.fields()),
             (
                 BindingMode::Read | BindingMode::Create | BindingMode::Mutate | BindingMode::Delete,
+                _,
                 _,
             ) => {
                 return Err(CommandIndexError::internal_defect());
@@ -1839,8 +1887,18 @@ fn derive_grammar_v1_indexes(
             .schema()
             .entity(target.entity_type_id())
             .ok_or_else(CommandIndexError::internal_defect)?;
+        let normalized_cascade = match resolved.forward_shim() {
+            Some(shim) => Some(
+                shim.normalize_stored_record_to_active(active_validated, record)
+                    .map_err(|_| CommandIndexError::internal_defect())?,
+            ),
+            None => None,
+        };
+        let cascade_fields = normalized_cascade
+            .as_ref()
+            .map_or_else(|| record.fields(), StoredEntityRecordV1::fields);
         for index in entity.indexes() {
-            let old_values = index_values(index, record.fields())?;
+            let old_values = index_values(index, cascade_fields)?;
             let old_key = index
                 .key_schema()
                 .encode_index(&old_values, target.key().clone())
@@ -1869,7 +1927,7 @@ fn derive_grammar_v1_indexes(
 /// values under the owner's. For a single-aggregate command the owner is the
 /// command's aggregate and the key is returned unchanged, so nothing about an
 /// existing contract's durable bytes moves.
-fn owning_partition_key(
+pub(super) fn owning_partition_key(
     schema: &SchemaIr,
     command_partition: &PartitionKey,
     owner: &AggregateSchema,
@@ -2018,10 +2076,11 @@ mod tests {
     use riffdb_invariant::derive_input_command_facts;
     use riffdb_runtime::{ExecutionResult, TransactionContext, execute_command};
     use riffdb_storage_api::{
-        CommandWriteClassBreakdownV1, DurableCodecErrorKind, EntityTarget, EvaluationBudget,
-        ExecutablePlanRef, IdempotencyIdentity, IdempotencyKeyDigest, MAX_STAGED_WRITE_BYTES,
-        PreEvaluationCommitContext, ReadSnapshot, SnapshotRequest,
-        StoredAdmittedProvenanceClaimsV1, StoredEntityRecordV1, StoredPendingAdmissionV1,
+        CommandWriteClassBreakdownV1, DurableCodecErrorKind, DurableKeySchemaBindingV1,
+        EntityTarget, EvaluationBudget, ExecutablePlanRef, IdempotencyIdentity,
+        IdempotencyKeyDigest, MAX_STAGED_WRITE_BYTES, PreEvaluationCommitContext, ReadSnapshot,
+        SnapshotRequest, StoredAdmittedProvenanceClaimsV1, StoredEntityRecordV1,
+        StoredPendingAdmissionV1,
     };
     use riffdb_types::{
         ActorId, ActorKind, AdmittedActorContext, AggregateTypeId, CanonicalInputHash,

@@ -68,6 +68,8 @@ pub const MAX_REACTIVE_QUERY_MODULE_DEPENDENCIES: usize = 32;
 pub const MAX_SERVICE_AUDIT_BYTES: usize = 64 * 1024;
 /// Maximum readable digest keys in either operational key inventory.
 pub const MAX_READABLE_DIGEST_KEYS: usize = 8;
+/// Maximum consecutive active lineage versions retained in a serving window.
+pub const MAX_ACTIVE_SERVING_VERSIONS: usize = 8;
 /// Maximum bytes in one page of catalog startup evidence.
 pub const MAX_HISTORICAL_EVIDENCE_PAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum physical index rows in one startup migration evidence or instruction page.

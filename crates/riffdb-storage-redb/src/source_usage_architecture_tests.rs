@@ -747,7 +747,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "store.rs",
         "migrate_byte_table",
         1,
-        &["a5ef03443257fe2209ba428174fa96919b058c55436c023a98364fcac75db338"],
+        &["799581686bad22bc77e859fd089488e59a644956e3276ab4d838299434341d6f"],
     ),
     (
         "store.rs",
@@ -924,7 +924,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     ),
     (
         "store.rs",
-        "73fa4869a4263fc3773b798679af7b25b2be9696fb8d909744136d4178b7e8c9",
+        "d046e72be826e26c7d760a516a479343cf53a31454727337a2c06335c440985f",
     ),
     (
         "store/initialization.rs",

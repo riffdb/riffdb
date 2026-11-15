@@ -427,13 +427,20 @@ impl ResolvedEventMaterializer {
             });
         }
 
+        let command_name = self
+            .active_bundle
+            .bundle()
+            .command(writer.command_id())
+            .map_or_else(|| writer_plan.plan().name(), |command| command.name())
+            .to_owned();
+
         Ok(SymbolicEventView {
             event_id: event.event_id(),
             event_type_id: event.event_type_id(),
             event_name: self.event_name.clone(),
             writer_contract_version: writer.contract_version(),
             writer_plan_hash: writer.command_plan_hash(),
-            command_name: writer_plan.plan().name().to_owned(),
+            command_name,
             fields,
             enum_variant_names: (self.active_bundle.enum_variant_names()).clone(),
         })
@@ -603,8 +610,29 @@ impl ActiveCatalogSnapshot {
         event_name: &str,
         selected_field_names: impl IntoIterator<Item = &'a str>,
     ) -> Result<ResolvedEventMaterializer, EventMaterializationError> {
-        let event = self
-            .bundle()
+        self.resolve_event_materializer_for_bundle(self.bundle(), event_name, selected_field_names)
+    }
+
+    /// Resolves one event and an explicit nonempty payload selection by symbol
+    /// against an exact serving-window member bundle.
+    pub fn resolve_event_materializer_for_bundle<'a>(
+        &self,
+        target_bundle: &ValidatedContractBundle,
+        event_name: &str,
+        selected_field_names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<ResolvedEventMaterializer, EventMaterializationError> {
+        let (target_ordinal, _) = self
+            .lineage_proof()
+            .exact_member(
+                target_bundle.contract_version(),
+                target_bundle.bundle_hash(),
+            )
+            .filter(|(_, bundle)| {
+                bundle.lineage() == self.pointer().lineage()
+                    && bundle.contract_version() >= self.serving_floor_version()
+            })
+            .ok_or_else(EventMaterializationError::integrity)?;
+        let event = target_bundle
             .bundle()
             .schema()
             .events()
@@ -632,15 +660,13 @@ impl ActiveCatalogSnapshot {
                 .ok_or_else(EventMaterializationError::unknown_symbol)?;
             selected_fields.push(SelectedEventField { schema });
         }
-        let active_ordinal = u16::try_from(self.lineage_proof().bundle_count() - 1)
-            .map_err(|_| EventMaterializationError::hard_limit())?;
         Ok(ResolvedEventMaterializer {
             event_name: event.name().to_owned(),
             event_type_id: event.id(),
             selected_fields,
-            active_bundle: self.bundle().clone(),
+            active_bundle: target_bundle.clone(),
             lineage_proof: (self.lineage_proof()).clone(),
-            active_ordinal,
+            active_ordinal: target_ordinal,
         })
     }
 }

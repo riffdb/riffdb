@@ -698,6 +698,16 @@ impl ActiveCatalogSnapshot {
         operation: &CompiledReactiveOperationV1,
         parameters: BTreeMap<String, CanonicalValue>,
     ) -> Result<ResolvedReactiveEventStream, EventReplayError> {
+        self.resolve_reactive_event_stream_for_bundle(self.bundle(), operation, parameters)
+    }
+
+    /// Resolves one compiled event-stream operation against an exact serving-window member bundle.
+    pub fn resolve_reactive_event_stream_for_bundle(
+        &self,
+        target_bundle: &crate::ValidatedContractBundle,
+        operation: &CompiledReactiveOperationV1,
+        parameters: BTreeMap<String, CanonicalValue>,
+    ) -> Result<ResolvedReactiveEventStream, EventReplayError> {
         let ReactiveOperationPlanV1::Stream {
             parameters: declared,
             partition,
@@ -727,7 +737,8 @@ impl ActiveCatalogSnapshot {
         let mut materializers = Vec::with_capacity(events.len());
         let mut partition_key = None;
         for event in events {
-            let materializer = self.resolve_event_materializer(
+            let materializer = self.resolve_event_materializer_for_bundle(
+                target_bundle,
                 event.name(),
                 event.fields().iter().map(|field| field.name()),
             )?;

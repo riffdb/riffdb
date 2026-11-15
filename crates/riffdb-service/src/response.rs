@@ -743,6 +743,9 @@ fn charge_contract_descriptor(
     charge.bytes(32)?;
     charge.bytes(32)?;
     charge.bytes(32)?;
+    if descriptor.serving_floor_version().is_some() {
+        charge.fields(1)?;
+    }
 
     let compatibility = descriptor.compatibility();
     charge.fields(1)?;

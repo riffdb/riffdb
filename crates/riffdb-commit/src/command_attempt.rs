@@ -9,7 +9,7 @@ use std::{
 };
 
 use riffdb_catalog::{
-    CommandSnapshotMaterialization, CommandSnapshotResourceLimitEvidence,
+    CommandSnapshotMaterialization, CommandSnapshotResourceLimitEvidence, ForwardShimError,
     MaterializedCommandSnapshot, ResolvedExecutablePlan, ResourceLimitRecheck,
     TransactionCurrentMaterialization,
 };
@@ -352,16 +352,27 @@ impl EvaluatedCommandAttempt {
         if !self.resolved_plan().plan().requires_ir_v18() {
             return true;
         }
-        matches!(
-            execute_command(
-                self.resolved_plan().bundle().bundle(),
-                self.normalized_input(),
-                self.materialized_snapshot().snapshot(),
-                &transaction_context(self.commit_context()),
-                EvaluationBudget::v1(),
-            ),
-            Ok(ExecutionResult::CommitRequired(replayed)) if replayed == *self.evaluated()
-        )
+        let Ok(ExecutionResult::CommitRequired(replayed)) = execute_command(
+            self.resolved_plan().bundle().bundle(),
+            self.normalized_input(),
+            self.materialized_snapshot().snapshot(),
+            &transaction_context(self.commit_context()),
+            EvaluationBudget::v1(),
+        ) else {
+            return false;
+        };
+        let replayed = match self.resolved_plan().forward_shim() {
+            Some(shim) => match shim.apply_to_evaluated(
+                self.resolved_plan().active_bundle(),
+                replayed,
+                self.commit_context().evaluation_budget(),
+            ) {
+                Ok(shimmed) => shimmed,
+                Err(_) => return false,
+            },
+            None => replayed,
+        };
+        replayed == *self.evaluated()
     }
 
     /// Installs deterministic worker preparation bound to this exact attempt.
@@ -421,6 +432,7 @@ impl EvaluatedCommandAttempt {
             && snapshot.read_dependencies() == self.evaluated.read_dependencies()
             && self.evaluated.plan() == resolved.reference()
             && self.evaluated.validation_request().plan() == resolved.reference()
+            && self.evaluated.post_image_schema_binding() == &resolved.active_schema_binding()
     }
 
     /// Binds the sole provenance candidate sourced for this successful evaluation.
@@ -1501,6 +1513,41 @@ fn finish_acquired_evaluation(
     let resolution = match execution {
         Ok(ExecutionResult::CommitRequired(evaluated)) => {
             check_request_control(state.deadline, &state.cancellation)?;
+            let evaluated = if let Some(shim) = snapshot.resolved_plan().forward_shim() {
+                match shim.apply_to_evaluated(
+                    snapshot.resolved_plan().active_bundle(),
+                    evaluated,
+                    state.commit_context.evaluation_budget(),
+                ) {
+                    Ok(shimmed) => shimmed,
+                    Err(ForwardShimError::PredicateRejected) => {
+                        return Err(CommandAttemptError::CommitCheckRejected);
+                    }
+                    Err(ForwardShimError::Arithmetic) => {
+                        return Ok(CommandAttemptResolution::ExecutionFault(
+                            ExecutionFaultAttempt::Arithmetic {
+                                state,
+                                lease,
+                                snapshot,
+                            },
+                        ));
+                    }
+                    Err(ForwardShimError::LimitExceeded) => {
+                        return Ok(CommandAttemptResolution::ExecutionFault(
+                            ExecutionFaultAttempt::ResourceLimit {
+                                state,
+                                lease,
+                                evidence: ResourceLimitFaultEvidence::Runtime(snapshot),
+                            },
+                        ));
+                    }
+                    Err(ForwardShimError::Integrity) => {
+                        return Err(CommandAttemptError::Integrity);
+                    }
+                }
+            } else {
+                evaluated
+            };
             CommandAttemptResolution::Evaluated(EvaluatedCommandAttempt {
                 state,
                 lease,

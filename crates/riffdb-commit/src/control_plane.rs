@@ -371,6 +371,8 @@ pub enum CatalogDeploymentOutcome {
     },
     /// Immutable bytes conflicted for the same lineage/version identity.
     BundleConflict,
+    /// Explicit serving-floor advancement was refused due to non-terminal sagas or pending admissions.
+    RetirementBlockedByPendingWork,
 }
 
 /// Deployment outcome plus private evidence for the required terminal audit.
@@ -933,6 +935,10 @@ where
         }
         CatalogActivationResult::BundleConflict => CatalogDeploymentResult {
             outcome: CatalogDeploymentOutcome::BundleConflict,
+            transition_sequence: None,
+        },
+        CatalogActivationResult::RetirementBlockedByPendingWork => CatalogDeploymentResult {
+            outcome: CatalogDeploymentOutcome::RetirementBlockedByPendingWork,
             transition_sequence: None,
         },
     })

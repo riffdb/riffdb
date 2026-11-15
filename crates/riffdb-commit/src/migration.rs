@@ -349,14 +349,20 @@ impl MigrationCoordinator {
             .to_stored()
             .map_err(|_| MigrationFinding::from_stage_error(MigrationStageError::Integrity))?;
         let applied = stage
-            .finalize_migration(MigrationCutover::new(
-                plan.parent_bundle_hash(),
-                candidate,
-                plan.migration_bundle_hash(),
-                required_projections,
-                plan.parent_lineage_hashes().to_vec(),
-                validation_digest,
-            ))
+            .finalize_migration(
+                MigrationCutover::new(
+                    plan.parent_bundle_hash(),
+                    candidate,
+                    plan.migration_bundle_hash(),
+                    required_projections,
+                    plan.parent_lineage_hashes().to_vec(),
+                    validation_digest,
+                )
+                .with_serving_floor_preservation(
+                    plan.preserves_serving_floor(),
+                    plan.canonical_migration_bundle().to_vec(),
+                ),
+            )
             .map_err(MigrationFinding::from_stage_error)?;
         Ok(MigrationApplyReport {
             check: MigrationCheckReport {

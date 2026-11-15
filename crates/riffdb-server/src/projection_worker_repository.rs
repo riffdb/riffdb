@@ -55,6 +55,20 @@ impl<R: api::CatalogRepository> api::CatalogRepository for ProjectionWorkerRepos
         self.before_call()?;
         self.inner.read_contract_migration_edge(predecessor)
     }
+    fn read_contract_migration_bundle(
+        &self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, api::StorageError> {
+        self.before_call()?;
+        self.inner.read_contract_migration_bundle(migration)
+    }
+    fn read_serving_floor_version(
+        &self,
+        lineage: &ContractLineage,
+    ) -> Result<Option<ContractVersion>, api::StorageError> {
+        self.before_call()?;
+        self.inner.read_serving_floor_version(lineage)
+    }
 }
 
 impl<R: api::AuthoritativeScanReader> api::AuthoritativeScanReader

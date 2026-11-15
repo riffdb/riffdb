@@ -6487,7 +6487,7 @@ fn single_commit_pass_matches_the_separate_passes_and_decodes_each_row_once() {
             let seed = || {
                 (floor > 0)
                     .then(std::collections::BTreeMap::new)
-                    .map(|heads| (floor, heads))
+                    .map(|heads| (floor, 0, heads))
             };
 
             let before = decodes();

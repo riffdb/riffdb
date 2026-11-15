@@ -31,6 +31,7 @@ message ContractDescriptor {
   bytes source_hash = 4;
   bytes plan_root_hash = 5;
   ContractCompatibilitySummary compatibility = 6;
+  optional uint64 serving_floor_version = 7;
 }
 
 message SourceSpan {
@@ -155,6 +156,7 @@ message DeployContractRequest {
   optional uint64 expected_active_version = 3;
   bytes expected_active_bundle_hash = 4;
   bytes expected_candidate_bundle_hash = 5;
+  optional uint64 retire_serving_versions_before = 6;
 }
 
 message ExpectedActiveVersionMismatch {

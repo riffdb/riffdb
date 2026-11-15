@@ -265,6 +265,15 @@ async fn start_saga_impl(
     context: &RequestContext,
     request: StartSagaRequest,
 ) -> ServiceResult<StartSagaResult> {
+    start_saga_with_version_impl(service, context, request, None).await
+}
+
+async fn start_saga_with_version_impl(
+    service: Arc<RiffDbServiceInner>,
+    context: &RequestContext,
+    request: StartSagaRequest,
+    requested_version: Option<riffdb_types::ContractVersion>,
+) -> ServiceResult<StartSagaResult> {
     let port = saga_port(&service)?;
     let active = wait_with_control(
         context.control(),
@@ -282,7 +291,10 @@ async fn start_saga_impl(
     if active.pointer().lineage() != request.lineage() {
         return Err(invalid_saga_request(ValidationCode::InvalidValue).into());
     }
-    let bundle = active.bundle();
+    let target_version = requested_version.unwrap_or_else(|| active.pointer().contract_version());
+    let Some(bundle) = active.serving_window_bundle(target_version) else {
+        return Err(PublicError::contract_mismatch(active.pointer().contract_version()).into());
+    };
     let Some(saga_plan) = bundle
         .bundle()
         .schema()
@@ -361,7 +373,7 @@ async fn start_saga_impl(
         service.identity.environment().clone(),
         context.principal().tenant_scope().clone(),
         request.lineage().clone(),
-        active.pointer().contract_version(),
+        bundle.contract_version(),
         bundle.bundle_hash(),
         saga_plan_hash,
         saga_plan.name(),
@@ -1814,11 +1826,13 @@ async fn execute_or_resolve_saga_step(
 
     let resolved = if let Some(active) = active_catalog
         && active.pointer().lineage() == invocation.contract_lineage()
-        && active.pointer().contract_version() == invocation.contract_version()
-        && active.pointer().bundle_hash() == invocation.contract_bundle_hash()
-        && let Ok(resolved) =
-            active.resolve_active_command(invocation.command_id(), invocation.command_plan_hash())
-    {
+        && let Ok(resolved) = active.resolve_lineage_plan(&riffdb_catalog::ExecutablePlanRef::new(
+            invocation.contract_lineage().clone(),
+            invocation.contract_version(),
+            invocation.contract_bundle_hash(),
+            invocation.command_id(),
+            invocation.command_plan_hash(),
+        )) {
         resolved
     } else {
         let plan_request = CatalogExecutablePlanRequest::new(
@@ -2936,13 +2950,21 @@ pub(crate) async fn try_execute_saga_command(
         }
     };
 
+    let requested_version = request
+        .expected_contract_version()
+        .unwrap_or_else(|| active.pointer().contract_version());
+    let candidate_bundle = active
+        .serving_window_bundle(requested_version)
+        .or_else(|| active.lineage_bundle(requested_version))
+        .unwrap_or_else(|| active.bundle());
+
     let has_explicit_prefix = explicit_op.is_some();
     let has_explicit_saga_op_field =
         extract_submitted_string_field(request.input(), "__saga_op")?.is_some();
     let op = if let Some(op) = explicit_op {
         op
     } else {
-        let Some(_saga_plan) = active.bundle().bundle().schema().saga_plan(command_str) else {
+        let Some(_saga_plan) = candidate_bundle.bundle().schema().saga_plan(command_str) else {
             return Ok(None);
         };
         match extract_submitted_string_field(request.input(), "__saga_op")?
@@ -2958,15 +2980,13 @@ pub(crate) async fn try_execute_saga_command(
         }
     };
 
-    if let Some(expected_version) = request.expected_contract_version()
-        && expected_version != active.pointer().contract_version()
-    {
+    let Some(target_bundle) = active.serving_window_bundle(requested_version) else {
         return Err(PublicError::contract_mismatch(active.pointer().contract_version()).into());
-    }
+    };
 
     match op {
         SagaCommandDispatchOp::Start(saga_name) => {
-            let Some(saga_plan) = active.bundle().bundle().schema().saga_plan(&saga_name) else {
+            let Some(saga_plan) = target_bundle.bundle().schema().saga_plan(&saga_name) else {
                 return Err(invalid_saga_request(ValidationCode::InvalidValue).into());
             };
             let saga_id = match extract_submitted_saga_id(request.input(), Some(saga_plan))? {
@@ -2992,14 +3012,20 @@ pub(crate) async fn try_execute_saga_command(
                     .with_await_window(window)
                     .map_err(|_| invalid_saga_request(ValidationCode::OutOfRange))?;
             }
-            let result = start_saga_impl(Arc::clone(service), context, start_req).await?;
+            let result = start_saga_with_version_impl(
+                Arc::clone(service),
+                context,
+                start_req,
+                Some(requested_version),
+            )
+            .await?;
             let disposition = match result.disposition() {
                 StartSagaDisposition::Admitted => "admitted",
                 StartSagaDisposition::Replayed => "replayed",
             };
             let cmd_result = build_saga_command_result(
                 service,
-                active.bundle(),
+                target_bundle,
                 Some(saga_plan),
                 result.instance().saga_id(),
                 &saga_name,
@@ -3011,7 +3037,7 @@ pub(crate) async fn try_execute_saga_command(
         SagaCommandDispatchOp::Get(saga_name_hint) => {
             let saga_plan_hint = saga_name_hint
                 .as_deref()
-                .and_then(|name| active.bundle().bundle().schema().saga_plan(name));
+                .and_then(|name| target_bundle.bundle().schema().saga_plan(name));
             let Some(saga_id) = extract_submitted_saga_id(request.input(), saga_plan_hint)? else {
                 return Err(invalid_saga_request(ValidationCode::MissingRequiredValue).into());
             };

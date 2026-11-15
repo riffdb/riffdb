@@ -2499,7 +2499,7 @@ impl ValidatedCommandWriteSetShapeV1 {
         validate_index_epochs(&index_epochs)?;
         validate_affected_epoch_coverage(&affected_targets, &affected_current, &index_epochs)?;
         validate_post_image_bindings(
-            intent.evaluated().plan(),
+            intent.evaluated().post_image_schema_binding(),
             intent.pending().partition_key(),
             &index_entries,
             &index_epochs,
@@ -2952,6 +2952,12 @@ impl AtomicCommandRecordSet {
             }
             matches && retained_references.next().is_none()
         };
+        let post_image_binding = evaluated.post_image_schema_binding();
+        if post_image_binding.lineage() != commit.plan().contract_lineage()
+            || post_image_binding.contract_version() < commit.plan().contract_version()
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
         if sequence != assignment.assigned()
             || assignment.next_allocator() != expected_next_allocator(sequence)
             || expected_pending.identity() != stored_outcome.identity()
@@ -2968,11 +2974,9 @@ impl AtomicCommandRecordSet {
                 != stored_outcome.partition_hash()
             || !entity_references_match
             || entities.iter().any(|mutation| {
-                mutation.checked_image().written_by_contract() != commit.plan().contract_version()
-                    || !mutation
-                        .checked_image()
-                        .schema_binding()
-                        .matches_plan(commit.plan())
+                mutation.checked_image().written_by_contract()
+                    != post_image_binding.contract_version()
+                    || mutation.checked_image().schema_binding() != post_image_binding
                     || commit
                         .read_dependencies()
                         .expected_entity_state(mutation.target())
@@ -3016,7 +3020,7 @@ impl AtomicCommandRecordSet {
         validate_index_epochs(index_epochs)?;
         validate_affected_target_coverage(write_plan.affected_targets(), index_epochs)?;
         validate_post_image_bindings(
-            commit.plan(),
+            post_image_binding,
             expected_pending.partition_key(),
             index_entries,
             index_epochs,
@@ -3387,9 +3391,7 @@ fn validate_intent_entity_derivation(
             || committed_image.target() != intent_post_image.target()
             || committed_image.written_by_contract() != intent_post_image.written_by_contract()
             || committed_image.fields() != intent_post_image.fields()
-            || !committed_image
-                .schema_binding()
-                .matches_plan(evaluated.plan())
+            || committed_image.schema_binding() != evaluated.post_image_schema_binding()
         {
             return Err(StorageValueError::IdentityMismatch);
         }
@@ -3468,7 +3470,7 @@ fn partition_route_suffix(partition: &PartitionKey) -> Option<&[u8]> {
 }
 
 fn validate_post_image_bindings(
-    plan: &ExecutablePlanRef,
+    post_image_binding: &DurableKeySchemaBindingV1,
     command_partition: &PartitionKey,
     entries: &[IndexEntryMutationV1],
     epochs: &[IndexEpochAdvanceV1],
@@ -3476,14 +3478,13 @@ fn validate_post_image_bindings(
     if entries.iter().any(|entry| match entry {
         IndexEntryMutationV1::Delete(_) => false,
         IndexEntryMutationV1::Put(record) => {
-            !record
-                .schema_binding()
-                .matches_plan_and_index(plan, record.key().index_id())
+            record.schema_binding().lineage() != post_image_binding.lineage()
+                || record.schema_binding().index_id() != record.key().index_id()
                 || !index_entry_partition_is_admissible(record.partition_key(), command_partition)
         }
     }) || epochs
         .iter()
-        .any(|epoch| !epoch.post_image().schema_binding().matches_plan(plan))
+        .any(|epoch| epoch.post_image().schema_binding() != post_image_binding)
     {
         return Err(StorageValueError::IdentityMismatch);
     }
@@ -3765,7 +3766,7 @@ fn projected_atomic_semantic_breakdown(
 ) -> Result<CommandWriteClassBreakdownV1, StorageValueError> {
     let pending = intent.pending();
     let evaluated = intent.evaluated();
-    let binding = DurableKeySchemaBindingV1::from_plan(evaluated.plan());
+    let binding = evaluated.post_image_schema_binding();
     let expected_for = |mutation: &EntityMutation| match mutation {
         EntityMutation::Create(_) => ExpectedEntityState::Absent,
         EntityMutation::Replace {
@@ -3783,7 +3784,7 @@ fn projected_atomic_semantic_breakdown(
                 .checked_add(committed_entity_semantic_bytes_from_len(
                     expected_for(mutation),
                     mutation.target(),
-                    &binding,
+                    binding,
                     mutation.post_image().fields_encoded_len(),
                 )?)
                 .ok_or(StorageValueError::SizeOverflow)

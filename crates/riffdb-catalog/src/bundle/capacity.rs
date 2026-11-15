@@ -15,8 +15,13 @@ riffdb_types::inspect_owned_capacity_struct_v1!(ActiveCommandPlanMap {
     inline: [],
     lifecycle: lifecycle
 });
+riffdb_types::inspect_owned_capacity_struct_v1!(ServingCommandShimMap {
+    owned: [shims],
+    inline: [],
+    lifecycle: lifecycle
+});
 riffdb_types::inspect_owned_capacity_struct_v1!(ActiveCatalogPublished {
-    owned: [pointer, bundle, lineage_proof, active_plans],
+    owned: [pointer, bundle, lineage_proof, active_plans, serving_shims],
     inline: [serving_floor_ordinal],
     lifecycle: lifecycle
 });
@@ -25,6 +30,6 @@ riffdb_types::inspect_owned_capacity_struct_v1!(ActiveCatalogSnapshot {
     inline: []
 });
 riffdb_types::inspect_owned_capacity_struct_v1!(ResolvedExecutablePlan {
-    owned: [reference, plan, bundle, lineage_proof],
+    owned: [reference, plan, bundle, lineage_proof, forward_shim],
     inline: [executing_ordinal]
 });

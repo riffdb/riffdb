@@ -524,8 +524,9 @@ Usage: riffdb contract [OPTIONS] <COMMAND>
 
 Commands:
   validate
-  explain   Describes one local contract's aggregates, keys, and deletion proofs
+  explain        Describes one local contract's aggregates, keys, and deletion proofs
   deploy
+  retire-before  Advances the active serving-window floor to fence contract versions below VERSION
 
 Options:
       --config <PATH>
@@ -1711,6 +1712,31 @@ Usage: riffdb contract deploy [OPTIONS] <SOURCE>
 
 Arguments:
   <SOURCE>
+
+Options:
+      --config <PATH>
+      --expected-version <VERSION>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb contract retire-before`
+
+```text
+Advances the active serving-window floor to fence contract versions below VERSION
+
+Usage: riffdb contract retire-before [OPTIONS] <VERSION>
+
+Arguments:
+  <VERSION>
 
 Options:
       --config <PATH>

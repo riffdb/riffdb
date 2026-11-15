@@ -79,6 +79,7 @@ pub(crate) fn fixed_request_to_proto(
             expected_active_version,
             expected_active_bundle_hash: Vec::new(),
             expected_candidate_bundle_hash: Vec::new(),
+            retire_serving_versions_before: None,
         }),
         McpFixedToolRequest::GetOutcomeIdentity {
             contract_lineage,

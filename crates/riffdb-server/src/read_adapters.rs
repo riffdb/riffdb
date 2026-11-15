@@ -123,6 +123,7 @@ struct ActiveCatalogView {
     /// Published snapshot is immutable; publication replaces the Arc.
     /// Cache hits hand out `Arc::clone` instead of cloning catalog contents.
     snapshot: Option<Arc<ActiveCatalogSnapshot>>,
+    persisted_floor: Option<ContractVersion>,
     generation: Arc<AtomicU64>,
 }
 
@@ -130,27 +131,41 @@ impl ActiveCatalogView {
     fn get(
         &self,
         pointer: Option<&ActiveCatalogPointerV1>,
+        persisted_floor: Option<ContractVersion>,
     ) -> Option<Option<Arc<ActiveCatalogSnapshot>>> {
         match (pointer, self.snapshot.as_ref()) {
             (None, None) => Some(None),
-            (Some(pointer), Some(snapshot)) if snapshot.pointer() == pointer => {
+            (Some(pointer), Some(snapshot))
+                if snapshot.pointer() == pointer && self.persisted_floor == persisted_floor =>
+            {
                 Some(Some(Arc::clone(snapshot)))
             }
             _ => None,
         }
     }
 
-    fn matches(&self, pointer: Option<&ActiveCatalogPointerV1>) -> bool {
+    fn matches(
+        &self,
+        pointer: Option<&ActiveCatalogPointerV1>,
+        persisted_floor: Option<ContractVersion>,
+    ) -> bool {
         match (pointer, self.snapshot.as_ref()) {
             (None, None) => true,
-            (Some(pointer), Some(snapshot)) => snapshot.pointer() == pointer,
+            (Some(pointer), Some(snapshot)) => {
+                snapshot.pointer() == pointer && self.persisted_floor == persisted_floor
+            }
             _ => false,
         }
     }
 
-    fn replace(&mut self, snapshot: Option<Arc<ActiveCatalogSnapshot>>) {
+    fn replace(
+        &mut self,
+        snapshot: Option<Arc<ActiveCatalogSnapshot>>,
+        persisted_floor: Option<ContractVersion>,
+    ) {
         self.generation.fetch_add(1, Ordering::Release);
         self.snapshot = snapshot;
+        self.persisted_floor = persisted_floor;
     }
 }
 
@@ -159,10 +174,14 @@ fn read_active_catalog_cached<R: CatalogRepository>(
     cache: &RwLock<ActiveCatalogView>,
 ) -> Result<Option<ActiveCatalogSnapshot>, CatalogError> {
     let durable_pointer = repository.read_active_catalog()?;
+    let durable_floor = match durable_pointer.as_ref() {
+        Some(pointer) => repository.read_serving_floor_version(pointer.lineage())?,
+        None => None,
+    };
     let cached = cache
         .read()
         .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?
-        .get(durable_pointer.as_ref());
+        .get(durable_pointer.as_ref(), durable_floor);
     if let Some(snapshot) = cached {
         // Arc clone only — consumers receive a shared published snapshot.
         return Ok(snapshot.map(|shared| ActiveCatalogSnapshot::clone(shared.as_ref())));
@@ -176,12 +195,16 @@ fn read_active_catalog_cached<R: CatalogRepository>(
     let mut cache = cache
         .write()
         .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
-    if let Some(snapshot) = cache.get(durable_pointer.as_ref()) {
+    if let Some(snapshot) = cache.get(durable_pointer.as_ref(), durable_floor) {
         return Ok(snapshot.map(|shared| ActiveCatalogSnapshot::clone(shared.as_ref())));
     }
     let snapshot = ActiveCatalogSnapshot::read(repository)?;
+    let observed_floor = match snapshot.as_ref() {
+        Some(active) => repository.read_serving_floor_version(active.pointer().lineage())?,
+        None => None,
+    };
     let published = snapshot.as_ref().map(|value| Arc::new(value.clone()));
-    cache.replace(published);
+    cache.replace(published, observed_floor);
     Ok(snapshot)
 }
 
@@ -200,11 +223,19 @@ fn probe_provider_catalog<R: CatalogRepository>(
     let pointer = repository
         .read_active_catalog()
         .map_err(|_| RebuildFailure::Transient)?;
+    let persisted_floor = match pointer.as_ref() {
+        Some(pointer) => repository
+            .read_serving_floor_version(pointer.lineage())
+            .map_err(|_| RebuildFailure::Transient)?,
+        None => None,
+    };
     let cache = cache.try_read().map_err(|_| RebuildFailure::Transient)?;
     let value = cache
         .snapshot
         .as_deref()
-        .filter(|value| Some(value.pointer()) == pointer.as_ref())
+        .filter(|value| {
+            Some(value.pointer()) == pointer.as_ref() && cache.persisted_floor == persisted_floor
+        })
         .ok_or(RebuildFailure::Transient)?;
     let _admitted = graph
         .admit(1024, value, |value, inspection| inspection.visit(value))
@@ -221,7 +252,14 @@ fn probe_provider_catalog<R: CatalogRepository>(
 
 #[derive(Default)]
 struct ExecutablePlanView {
-    plans: BTreeMap<ExecutablePlanRef, (ActiveCatalogPointerV1, ResolvedExecutablePlan)>,
+    plans: BTreeMap<
+        ExecutablePlanRef,
+        (
+            ActiveCatalogPointerV1,
+            Option<ContractVersion>,
+            ResolvedExecutablePlan,
+        ),
+    >,
 }
 
 impl ExecutablePlanView {
@@ -229,11 +267,13 @@ impl ExecutablePlanView {
         &self,
         reference: &ExecutablePlanRef,
         active_pointer: &ActiveCatalogPointerV1,
+        persisted_floor: Option<ContractVersion>,
     ) -> Option<ResolvedExecutablePlan> {
         self.plans
             .get(reference)
-            .and_then(|(validated_under, plan)| {
-                (validated_under == active_pointer).then(|| plan.clone())
+            .and_then(|(validated_under, validated_floor, plan)| {
+                (validated_under == active_pointer && *validated_floor == persisted_floor)
+                    .then(|| plan.clone())
             })
     }
 
@@ -241,6 +281,7 @@ impl ExecutablePlanView {
         &mut self,
         reference: ExecutablePlanRef,
         active_pointer: ActiveCatalogPointerV1,
+        persisted_floor: Option<ContractVersion>,
         plan: ResolvedExecutablePlan,
     ) {
         if self.plans.len() == MAX_HOT_EXECUTABLE_PLANS
@@ -249,7 +290,8 @@ impl ExecutablePlanView {
         {
             self.plans.remove(&oldest_reference);
         }
-        self.plans.insert(reference, (active_pointer, plan));
+        self.plans
+            .insert(reference, (active_pointer, persisted_floor, plan));
     }
 }
 
@@ -264,17 +306,20 @@ fn resolve_executable_plan_cached(
     let before = storage
         .read_active_catalog()?
         .ok_or_else(|| CatalogError::new(CatalogErrorKind::UnknownExecutablePlan))?;
+    let before_floor = storage.read_serving_floor_version(before.lineage())?;
     let mut cache = cache
         .lock()
         .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
-    if let Some(plan) = cache.get(reference, &before) {
+    if let Some(plan) = cache.get(reference, &before, before_floor) {
         return Ok(plan);
     }
     let plan = resolve_executable_plan(storage, reference)?;
     // A concurrent deployment can yield a coherent old or successor result,
     // but only an unchanged exact pointer qualifies a reusable publication.
-    if storage.read_active_catalog()?.as_ref() == Some(&before) {
-        cache.insert(reference.clone(), before, plan.clone());
+    if storage.read_active_catalog()?.as_ref() == Some(&before)
+        && storage.read_serving_floor_version(before.lineage())? == before_floor
+    {
+        cache.insert(reference.clone(), before, before_floor, plan.clone());
     }
     Ok(plan)
 }
@@ -608,10 +653,20 @@ impl<S: CatalogReadSource> ServerCatalogReadPort<S> {
         let Ok(pointer) = self.active_storage.read_active_catalog() else {
             return false;
         };
+        let persisted_floor = match pointer.as_ref() {
+            Some(pointer) => match self
+                .active_storage
+                .read_serving_floor_version(pointer.lineage())
+            {
+                Ok(floor) => floor,
+                Err(_) => return false,
+            },
+            None => None,
+        };
         self.active_cache
             .try_read()
             .ok()
-            .is_some_and(|cache| cache.matches(pointer.as_ref()))
+            .is_some_and(|cache| cache.matches(pointer.as_ref(), persisted_floor))
     }
 }
 #[cfg(test)]
@@ -989,12 +1044,20 @@ fn resolve_query_module_on_pool<S: CatalogReadSource>(
         )?;
         return Ok(Some(module));
     }
-    let module = QueryModuleRepository::read_query_module(storage, module_hash)
+    let Some(stored) = QueryModuleRepository::read_query_module(storage, module_hash)
         .map_err(map_query_module_storage)?
-        .map(|stored| {
-            ValidatedQueryModule::from_stored(&stored, &contract).map_err(map_query_module_catalog)
-        })
-        .transpose()?;
+    else {
+        return Ok(None);
+    };
+    if stored.contract_lineage() != contract.lineage()
+        || stored.contract_version() != contract.contract_version()
+        || stored.contract_bundle_hash() != contract.bundle_hash()
+    {
+        return Ok(None);
+    }
+    let module = Some(
+        ValidatedQueryModule::from_stored(&stored, &contract).map_err(map_query_module_catalog)?,
+    );
     if let Some(module) = module.as_ref() {
         cache
             .write()
@@ -1020,6 +1083,12 @@ fn resolve_reactive_module_on_pool<S: CatalogReadSource>(
     else {
         return Ok(None);
     };
+    if stored.contract_lineage() != contract.lineage()
+        || stored.contract_version() != contract.contract_version()
+        || stored.contract_bundle_hash() != contract.bundle_hash()
+    {
+        return Ok(None);
+    }
     let mut query_modules = Vec::with_capacity(stored.query_module_hashes().len());
     for dependency in stored.query_module_hashes() {
         let query = QueryModuleRepository::read_query_module(storage, *dependency)
@@ -3110,16 +3179,19 @@ mod tests {
             .read_active_catalog()
             .expect("pointer")
             .expect("active pointer");
+        let persisted_floor = storage
+            .read_serving_floor_version(pointer.lineage())
+            .expect("floor");
         let a = cache
             .read()
             .expect("cache")
-            .get(Some(&pointer))
+            .get(Some(&pointer), persisted_floor)
             .expect("hit")
             .expect("present");
         let b = cache
             .read()
             .expect("cache")
-            .get(Some(&pointer))
+            .get(Some(&pointer), persisted_floor)
             .expect("hit")
             .expect("present");
         assert!(

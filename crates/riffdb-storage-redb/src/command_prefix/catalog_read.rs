@@ -104,4 +104,26 @@ impl CatalogRepository for CatalogRead<'_> {
             .map(Some)
             .map_err(|_| super::corrupt())
     }
+    fn read_contract_migration_bundle(
+        &self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let key = crate::keys::encode_contract_migration_bundle_key(migration);
+        self.read(N::ContractMigrations, &key, |bytes| {
+            crate::keys::decode_contract_migration_bundle_value(migration, bytes)
+                .map_err(|_| super::corrupt())
+        })
+    }
+    fn read_serving_floor_version(
+        &self,
+        lineage: &riffdb_types::ContractLineage,
+    ) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+        let key =
+            crate::keys::encode_catalog_serving_floor_key(lineage).map_err(|_| super::corrupt())?;
+        self.read(N::ContractWriteRetirements, &key, |bytes| {
+            crate::keys::decode_catalog_serving_floor_value(lineage, bytes)
+                .map(|(version, _)| version)
+                .map_err(|_| super::corrupt())
+        })
+    }
 }

@@ -538,6 +538,7 @@ async fn tls_follower_daemon_serves_replicated_catalog_refuses_writes_and_reopen
                 expected_active_version: None,
                 expected_active_bundle_hash: vec![],
                 expected_candidate_bundle_hash: vec![],
+                retire_serving_versions_before: None,
             },
             &metadata,
         )

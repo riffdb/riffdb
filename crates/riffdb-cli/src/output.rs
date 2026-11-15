@@ -1093,10 +1093,11 @@ pub(crate) fn render_maintenance_operation(
     }
 }
 
-pub(crate) fn render_contract_migration_start(
+pub(crate) fn render_contract_migration_start_with_notice(
     command: CommandIdentity,
     disposition: i32,
     operation: Option<&v1::ContractMigrationOperation>,
+    breaking_client_cutover: bool,
 ) -> Terminal {
     let status = match v1::ContractMigrationStartDisposition::try_from(disposition) {
         Ok(v1::ContractMigrationStartDisposition::Accepted) => "accepted",
@@ -1105,11 +1106,14 @@ pub(crate) fn render_contract_migration_start(
         Ok(v1::ContractMigrationStartDisposition::AlreadyApplied) => "already_applied",
         _ => return rendering_failure(command),
     };
-    let Some(operation) =
+    let Some(mut operation) =
         operation.and_then(|operation| MigrationOperationDto::new(status, operation))
     else {
         return rendering_failure(command);
     };
+    if breaking_client_cutover {
+        operation.client_cutover_notice = Some("[breaking_client_cutover]");
+    }
     success(command, status, &operation)
 }
 
@@ -2263,12 +2267,16 @@ struct ContractDescriptorDto<'a>(&'a v1::ContractDescriptor);
 impl Serialize for ContractDescriptorDto<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let descriptor = self.0;
-        let mut map = serializer.serialize_map(Some(5))?;
+        let len = 5 + usize::from(descriptor.serving_floor_version.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("contract_lineage", &descriptor.contract_lineage)?;
         map.serialize_entry("contract_version", &descriptor.contract_version.to_string())?;
         map.serialize_entry("bundle_hash", &LowerHex(&descriptor.bundle_hash))?;
         map.serialize_entry("source_hash", &LowerHex(&descriptor.source_hash))?;
         map.serialize_entry("plan_root_hash", &LowerHex(&descriptor.plan_root_hash))?;
+        if let Some(floor) = descriptor.serving_floor_version {
+            map.serialize_entry("serving_floor_version", &floor.to_string())?;
+        }
         map.end()
     }
 }
@@ -3139,6 +3147,8 @@ struct MigrationOperationDto<'a> {
     backup_name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     backup_manifest_hash: Option<LowerHex<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_cutover_notice: Option<&'static str>,
 }
 
 impl<'a> MigrationOperationDto<'a> {
@@ -3208,6 +3218,7 @@ impl<'a> MigrationOperationDto<'a> {
             backup_name: &operation.backup_name,
             backup_manifest_hash: (!operation.backup_manifest_hash.is_empty())
                 .then_some(LowerHex(&operation.backup_manifest_hash)),
+            client_cutover_notice: None,
         })
     }
 }
@@ -4480,6 +4491,7 @@ mod tests {
             source_hash: hex_bytes(value, "source_hash"),
             plan_root_hash: hex_bytes(value, "plan_root_hash"),
             compatibility: None,
+            serving_floor_version: optional_u64_string(value, "serving_floor_version"),
         }
     }
 

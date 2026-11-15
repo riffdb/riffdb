@@ -2424,13 +2424,14 @@ messages
     2 parent_bundle_hash optional bytes proto3-optional oneof=_parent_bundle_hash
     3 overall optional .riffdb.v1.ContractCompatibilityClass
     4 code_counts repeated .riffdb.v1.ContractCompatibilityCodeCount
-  riffdb.v1.ContractDescriptor fields=6
+  riffdb.v1.ContractDescriptor fields=7
     1 contract_lineage optional string
     2 contract_version optional uint64
     3 bundle_hash optional bytes
     4 source_hash optional bytes
     5 plan_root_hash optional bytes
     6 compatibility optional .riffdb.v1.ContractCompatibilitySummary
+    7 serving_floor_version optional uint64 proto3-optional oneof=_serving_floor_version
   riffdb.v1.ContractMigrationOperation fields=11
     1 operation_id optional bytes
     2 kind optional .riffdb.v1.ContractMigrationOperationKind
@@ -2480,12 +2481,13 @@ messages
     1 outcome_id optional uint32
     2 outcome_name optional string
     3 value optional .riffdb.v1.ValueRecord
-  riffdb.v1.DeployContractRequest fields=5
+  riffdb.v1.DeployContractRequest fields=6
     1 request_id optional bytes
     2 source optional string
     3 expected_active_version optional uint64 proto3-optional oneof=_expected_active_version
     4 expected_active_bundle_hash optional bytes
     5 expected_candidate_bundle_hash optional bytes
+    6 retire_serving_versions_before optional uint64 proto3-optional oneof=_retire_serving_versions_before
   riffdb.v1.DeployContractResponse fields=8
     1 activated optional .riffdb.v1.ContractDescriptor oneof=result
     2 already_active optional .riffdb.v1.ContractDescriptor oneof=result

@@ -7,13 +7,14 @@
 use std::fmt;
 
 use riffdb_types::{
-    CommitSequence, EntityKey, EntityRecordHash, EntityTransitionHash, EntityTypeId, EntityVersion,
-    hash_entity_transition,
+    CommitSequence, ContractMigrationOperationId, EntityKey, EntityRecordHash,
+    EntityTransitionHash, EntityTypeId, EntityVersion, hash_entity_transition,
 };
 
 use crate::{EntityTarget, StorageValueError};
 
 const TRANSITION_FORMAT_V1: u8 = 1;
+const MIGRATION_TRANSITION_FORMAT_V1: u8 = 2;
 
 /// Closed state of one entity identity at a chain boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -318,6 +319,121 @@ impl EntityChainHeadV1 {
         })
     }
 
+    /// Advances a live head across one in-place or retiring contract migration.
+    pub fn apply_contract_migration(
+        &self,
+        operation_id: ContractMigrationOperationId,
+        next_state: EntityChainStateV1,
+    ) -> Result<Self, StorageValueError> {
+        let EntityChainStateV1::Live {
+            version: prior_version,
+            ..
+        } = self.state
+        else {
+            return Err(StorageValueError::InvalidShape);
+        };
+        match next_state {
+            EntityChainStateV1::Live {
+                version: next_version,
+                ..
+            } if prior_version.checked_next() == Some(next_version) => {}
+            EntityChainStateV1::Deleted => {}
+            _ => return Err(StorageValueError::InvalidShape),
+        }
+        let chain_revision = self
+            .chain_revision
+            .checked_add(1)
+            .ok_or(StorageValueError::SizeOverflow)?;
+        let last_transition_hash = derive_migration_transition_hash(
+            operation_id,
+            &self.target,
+            self.state,
+            self.chain_revision,
+            self.last_transition_hash,
+            &self.target,
+            next_state,
+        )?;
+        Ok(Self {
+            target: self.target.clone(),
+            chain_revision,
+            state: next_state,
+            last_command_sequence: self.last_command_sequence,
+            last_transition_hash,
+        })
+    }
+
+    /// Derives the destination head for one rekeyed contract-migration post-image.
+    pub fn apply_contract_migration_rekey_target(
+        prior_dest: Option<&Self>,
+        source_head: &Self,
+        operation_id: ContractMigrationOperationId,
+        target: EntityTarget,
+        next_state: EntityChainStateV1,
+    ) -> Result<Self, StorageValueError> {
+        if source_head.target == target
+            || source_head.target.entity_type_id() != target.entity_type_id()
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        let (
+            EntityChainStateV1::Live {
+                version: prior_version,
+                ..
+            },
+            EntityChainStateV1::Live {
+                version: next_version,
+                ..
+            },
+        ) = (source_head.state, next_state)
+        else {
+            return Err(StorageValueError::InvalidShape);
+        };
+        if prior_version.checked_next() != Some(next_version) {
+            return Err(StorageValueError::InvalidShape);
+        }
+        let (chain_revision, last_command_sequence, hash_revision, hash_predecessor) =
+            match prior_dest {
+                Some(dest) => {
+                    if dest.target != target || dest.state != EntityChainStateV1::Deleted {
+                        return Err(StorageValueError::IdentityMismatch);
+                    }
+                    let revision = dest
+                        .chain_revision
+                        .checked_add(1)
+                        .ok_or(StorageValueError::SizeOverflow)?;
+                    (
+                        revision,
+                        dest.last_command_sequence
+                            .max(source_head.last_command_sequence),
+                        dest.chain_revision,
+                        dest.last_transition_hash,
+                    )
+                }
+                None => (
+                    1,
+                    source_head.last_command_sequence,
+                    source_head.chain_revision,
+                    source_head.last_transition_hash,
+                ),
+            };
+        let last_transition_hash = derive_migration_transition_hash(
+            operation_id,
+            &source_head.target,
+            source_head.state,
+            hash_revision,
+            hash_predecessor,
+            &target,
+            next_state,
+        )?;
+        Ok(Self {
+            target,
+            chain_revision,
+            state: next_state,
+            last_command_sequence,
+            last_transition_hash,
+        })
+    }
+
     /// Borrows the exact entity identity.
     #[must_use]
     pub const fn target(&self) -> &EntityTarget {
@@ -389,6 +505,36 @@ fn validate_transition_shape(
         (EntityChainStateV1::Live { .. }, EntityChainStateV1::Deleted) => Ok(()),
         _ => Err(StorageValueError::InvalidShape),
     }
+}
+
+fn derive_migration_transition_hash(
+    operation_id: ContractMigrationOperationId,
+    source_target: &EntityTarget,
+    prior_state: EntityChainStateV1,
+    prior_chain_revision: u64,
+    prior_transition_hash: EntityTransitionHash,
+    dest_target: &EntityTarget,
+    next_state: EntityChainStateV1,
+) -> Result<EntityTransitionHash, StorageValueError> {
+    let source_key = source_target.key().as_bytes();
+    let source_len =
+        u32::try_from(source_key.len()).map_err(|_| StorageValueError::LimitExceeded)?;
+    let dest_key = dest_target.key().as_bytes();
+    let dest_len = u32::try_from(dest_key.len()).map_err(|_| StorageValueError::LimitExceeded)?;
+    let mut bytes = Vec::with_capacity(160 + source_key.len() + dest_key.len());
+    bytes.push(MIGRATION_TRANSITION_FORMAT_V1);
+    bytes.extend_from_slice(operation_id.as_bytes());
+    bytes.extend_from_slice(&source_target.entity_type_id().to_be_bytes());
+    bytes.extend_from_slice(&source_len.to_be_bytes());
+    bytes.extend_from_slice(source_key);
+    encode_state(&mut bytes, prior_state);
+    bytes.extend_from_slice(&prior_chain_revision.to_be_bytes());
+    bytes.extend_from_slice(prior_transition_hash.as_bytes());
+    bytes.extend_from_slice(&dest_target.entity_type_id().to_be_bytes());
+    bytes.extend_from_slice(&dest_len.to_be_bytes());
+    bytes.extend_from_slice(dest_key);
+    encode_state(&mut bytes, next_state);
+    Ok(hash_entity_transition(&bytes))
 }
 
 fn encode_state(bytes: &mut Vec<u8>, state: EntityChainStateV1) {

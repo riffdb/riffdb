@@ -675,6 +675,15 @@ fn migration_coupled_command(
     if parent.schema().aggregate(aggregate_id) != candidate.schema().aggregate(aggregate_id) {
         return true;
     }
+    if old_command
+        .input()
+        .record()
+        .fields()
+        .iter()
+        .any(|field| command.input().record().field(field.id()).is_none())
+    {
+        return true;
+    }
     old_command
         .bindings()
         .iter()
@@ -693,7 +702,16 @@ fn migration_changes_entity_semantics(
     let Some(next) = candidate.schema().entity(entity) else {
         return true;
     };
-    if old.primary_key_fields() != next.primary_key_fields()
+    let structural_field_change =
+        old.record().fields().iter().any(|field| {
+            next.record()
+                .field(field.id())
+                .is_none_or(|candidate_field| candidate_field.value_type() != field.value_type())
+        }) || next.record().fields().iter().any(|field| {
+            old.record().field(field.id()).is_none() && !field.value_type().is_optional()
+        });
+    if structural_field_change
+        || old.primary_key_fields() != next.primary_key_fields()
         || old.primary_key() != next.primary_key()
         || parent
             .schema()

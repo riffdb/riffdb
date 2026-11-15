@@ -27,6 +27,8 @@ pub struct PreparedCatalogActivation {
     bundle: ValidatedContractBundle,
     mode: CatalogActivationMode,
     projected_lineage_proof: riffdb_types::OwnedCapacitySharedV1<LineageMaterializationProof>,
+    preserves_serving_floor: bool,
+    retire_serving_versions_before: Option<ContractVersion>,
 }
 
 impl PreparedCatalogActivation {
@@ -48,6 +50,16 @@ impl PreparedCatalogActivation {
         self.mode
     }
 
+    /// Attaches an explicit operator-requested floor retirement version (`retire-before`).
+    #[must_use]
+    pub const fn with_retire_serving_versions_before(
+        mut self,
+        floor_version: Option<ContractVersion>,
+    ) -> Self {
+        self.retire_serving_versions_before = floor_version;
+        self
+    }
+
     /// Lowers checked semantics plus coordinator-supplied operational metadata.
     ///
     /// This creates no mutation authority. Only `riffdb-commit` may submit the
@@ -66,6 +78,10 @@ impl PreparedCatalogActivation {
             principal,
             timestamp,
             approval_id,
+        )
+        .with_serving_floor_policy(
+            self.preserves_serving_floor,
+            self.retire_serving_versions_before,
         ))
     }
 }
@@ -124,6 +140,8 @@ pub fn prepare_catalog_activation(
                     bundle: candidate,
                     mode: CatalogActivationMode::ExactReplay,
                     projected_lineage_proof: (active.lineage_proof()).clone(),
+                    preserves_serving_floor: true,
+                    retire_serving_versions_before: None,
                 },
             ));
         }
@@ -140,6 +158,9 @@ pub fn prepare_catalog_activation(
     }
 
     validate_activation_compatibility(&candidate, active)?;
+    let preserves_serving_floor = active.is_none_or(|active| {
+        crate::transition_preserves_serving_floor(active.bundle(), &candidate)
+    });
     let projected_lineage_proof = match active {
         Some(active) => active.lineage_proof().extend(candidate.clone())?,
         None => LineageMaterializationProof::from_forward_bundles(vec![candidate.clone()])?,
@@ -150,6 +171,8 @@ pub fn prepare_catalog_activation(
             bundle: candidate,
             mode: CatalogActivationMode::NewActivation,
             projected_lineage_proof,
+            preserves_serving_floor,
+            retire_serving_versions_before: None,
         },
     ))
 }

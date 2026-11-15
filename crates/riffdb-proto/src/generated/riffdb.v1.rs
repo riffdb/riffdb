@@ -3413,6 +3413,8 @@ pub struct ContractDescriptor {
     pub plan_root_hash: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, optional, tag = "6")]
     pub compatibility: ::core::option::Option<ContractCompatibilitySummary>,
+    #[prost(uint64, optional, tag = "7")]
+    pub serving_floor_version: ::core::option::Option<u64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SourceSpan {
@@ -3626,6 +3628,8 @@ pub struct DeployContractRequest {
     pub expected_active_bundle_hash: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "5")]
     pub expected_candidate_bundle_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, optional, tag = "6")]
+    pub retire_serving_versions_before: ::core::option::Option<u64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExpectedActiveVersionMismatch {

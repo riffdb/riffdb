@@ -11,12 +11,13 @@ MAX_SOURCE_BYTES = 1024 * 1024
 MAX_SOURCE_FILES = 256
 MAX_INVENTORY_BYTES = 16 * 1024 * 1024
 # ADR-0346/WP-925 authorizes the current object-root validation, deterministic
-# descriptors, negotiation and closed error diagnostics. Keep the exact shared
-# descriptor owner and every negative mutation check below enforced.
+# descriptors, negotiation and closed error diagnostics, and ADR-0351/WP-936
+# verifies compiled saga entries alongside ordinary commands. Keep the exact
+# shared descriptor owner and every negative mutation check below enforced.
 EXPECTED_HANDLER_PRODUCTION_SHA256 =
   "579e7c58e78482377bc0557d1408941d74e3f15c725f71472218d146f2b70a0d"
 EXPECTED_V6_PROJECTION_SHA256 =
-  "4f29c1e29e86eca65fa462fed486bdb90d9feb35db0a15040bb4ea8f2693b435"
+  "565639d5451e9fdadb272501437bddb07aa14a8488859cda3e7e7895b0a42875"
 TEST_MODULE_MARKER = "\n#[cfg(test)]\nmod tests {"
 PROJECTION_START = "fn render_command_registry_entry("
 PROJECTION_END = "\nfn create_temporary_directory("

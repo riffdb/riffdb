@@ -855,6 +855,7 @@ impl DeclaredOutcome {
 #[derive(Clone, Eq, PartialEq)]
 pub struct EvaluatedCommand {
     plan: ExecutablePlanRef,
+    post_image_schema_binding: crate::DurableKeySchemaBindingV1,
     validation_request: ValidationReadRequest,
     read_dependencies: ReadDependencies,
     mutations: Vec<EntityMutation>,
@@ -1087,6 +1088,7 @@ impl EvaluatedCommand {
         }
         Ok(Self {
             plan: snapshot.plan().clone(),
+            post_image_schema_binding: crate::DurableKeySchemaBindingV1::from_plan(snapshot.plan()),
             validation_request,
             read_dependencies: snapshot.read_dependencies().clone(),
             mutations,
@@ -1097,10 +1099,89 @@ impl EvaluatedCommand {
         })
     }
 
+    /// Replaces evaluated entity mutations with forward-shimmed `v_active`
+    /// post-images while preserving target order, expected versions, read
+    /// dependencies, events, embeddings, and declared outcome.
+    pub fn with_shimmed_post_images(
+        self,
+        post_image_schema_binding: crate::DurableKeySchemaBindingV1,
+        mutations: Vec<EntityMutation>,
+        budget: EvaluationBudget,
+    ) -> Result<Self, StorageValueError> {
+        if post_image_schema_binding.lineage() != self.plan.contract_lineage()
+            || post_image_schema_binding.contract_version() < self.plan.contract_version()
+            || mutations.len() != self.mutations.len()
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        for (original, shimmed) in self.mutations.iter().zip(&mutations) {
+            let kinds_and_versions_match = match (original, shimmed) {
+                (EntityMutation::Create(_), EntityMutation::Create(_)) => true,
+                (
+                    EntityMutation::Replace {
+                        expected_version: left,
+                        ..
+                    },
+                    EntityMutation::Replace {
+                        expected_version: right,
+                        ..
+                    },
+                )
+                | (
+                    EntityMutation::Delete {
+                        expected_version: left,
+                        ..
+                    },
+                    EntityMutation::Delete {
+                        expected_version: right,
+                        ..
+                    },
+                ) => left == right,
+                _ => false,
+            };
+            if !kinds_and_versions_match
+                || original.target() != shimmed.target()
+                || shimmed.post_image().written_by_contract()
+                    != post_image_schema_binding.contract_version()
+            {
+                return Err(StorageValueError::IdentityMismatch);
+            }
+        }
+        let semantic_bytes = evaluated_semantic_bytes(
+            &self.plan,
+            &self.validation_request,
+            &self.read_dependencies,
+            &mutations,
+            &self.embedding_writes,
+            &self.event_intents,
+            &self.outcome,
+        )?;
+        if semantic_bytes > budget.maximum_semantic_bytes {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        Ok(Self {
+            plan: self.plan,
+            post_image_schema_binding,
+            validation_request: self.validation_request,
+            read_dependencies: self.read_dependencies,
+            mutations,
+            embedding_writes: self.embedding_writes,
+            event_intents: self.event_intents,
+            outcome: self.outcome,
+            semantic_bytes,
+        })
+    }
+
     /// Borrows the exact historical executable-plan reference.
     #[must_use]
     pub const fn plan(&self) -> &ExecutablePlanRef {
         &self.plan
+    }
+
+    /// Borrows the schema binding that committed entity and index post-images carry.
+    #[must_use]
+    pub const fn post_image_schema_binding(&self) -> &crate::DurableKeySchemaBindingV1 {
+        &self.post_image_schema_binding
     }
 
     /// Borrows the structurally checked transaction-current read request.

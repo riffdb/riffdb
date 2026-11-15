@@ -39,8 +39,8 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{
     AdministrationSequence, CapabilityId, CapabilityTokenDigest, ContractBundleHash,
-    ContractLineage, ContractVersion, QueryModuleHash, ReactiveModuleHash, RequestId,
-    ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceAuditTargetV1, ServiceOperationV1,
+    ContractLineage, ContractVersion, MigrationBundleHash, QueryModuleHash, ReactiveModuleHash,
+    RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceAuditTargetV1, ServiceOperationV1,
 };
 
 use crate::application::stage_admission_group;
@@ -61,17 +61,20 @@ use crate::error::{precommit_storage_error, storage_error, table_error};
 use crate::hooks::RedbTestOperation;
 use crate::journal::{JournalMutation, JournalTable};
 use crate::keys::{
-    decode_audit_key, decode_capability_key, decode_contract_migration_operation_key,
+    decode_audit_key, decode_capability_key, decode_catalog_serving_floor_value,
+    decode_contract_migration_bundle_value, decode_contract_migration_operation_key,
     encode_active_query_module_key, encode_application_sequence_key, encode_audit_key,
-    encode_capability_key, encode_capability_token_key, encode_contract_bundle_key,
-    encode_contract_migration_operation_key, encode_contract_write_retirement_key,
-    encode_provenance_key, encode_query_module_key, encode_reactive_module_key,
+    encode_capability_key, encode_capability_token_key, encode_catalog_serving_floor_key,
+    encode_catalog_serving_floor_value, encode_contract_bundle_key,
+    encode_contract_migration_bundle_key, encode_contract_migration_operation_key,
+    encode_contract_write_retirement_key, encode_provenance_key, encode_query_module_key,
+    encode_reactive_module_key, is_contract_migration_bundle_key,
 };
 use crate::layout::{
-    AUDIT, CAPABILITIES, CAPABILITY_TOKENS, CATALOG_ACTIVE, CATALOG_ACTIVE_KEY, COMMITS,
-    CONTRACT_BUNDLES, CONTRACT_MIGRATIONS, CONTRACT_WRITE_RETIREMENTS, EVENTS, META,
-    META_ADMINISTRATION_SEQUENCE, META_CAPABILITY_BOOTSTRAP, META_DATABASE_ID, PROVENANCE,
-    QUERY_MODULE_ACTIVE, QUERY_MODULES, REACTIVE_MODULES,
+    APPLICATION_INSTALLATION_CAMPAIGNS, AUDIT, CAPABILITIES, CAPABILITY_TOKENS, CATALOG_ACTIVE,
+    CATALOG_ACTIVE_KEY, COMMITS, CONTRACT_BUNDLES, CONTRACT_MIGRATIONS, CONTRACT_WRITE_RETIREMENTS,
+    EVENTS, META, META_ADMINISTRATION_SEQUENCE, META_CAPABILITY_BOOTSTRAP, META_DATABASE_ID,
+    PROVENANCE, QUERY_MODULE_ACTIVE, QUERY_MODULES, REACTIVE_MODULES,
 };
 use crate::store::{RedbOperationalPorts, RedbReadAccess, RedbWriteAccess};
 
@@ -895,6 +898,9 @@ where
     let mut last = None;
     for entry in table.iter().map_err(precommit_storage_error)? {
         let (key, value) = entry.map_err(precommit_storage_error)?;
+        if is_contract_migration_bundle_key(key.value()) {
+            continue;
+        }
         let operation =
             decode_contract_migration_operation_key(key.value()).map_err(|_| corrupt())?;
         let record =
@@ -1009,6 +1015,180 @@ impl CatalogRepository for RedbOperationalPorts {
         read_database_id_readonly(&transaction)?;
         read_contract_migration_edge_at(&transaction, predecessor)
     }
+
+    fn read_contract_migration_bundle(
+        &self,
+        migration: MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let transaction = self.begin_read()?;
+        read_database_id_readonly(&transaction)?;
+        read_contract_migration_bundle_at(&transaction, migration)
+    }
+
+    fn read_serving_floor_version(
+        &self,
+        lineage: &ContractLineage,
+    ) -> Result<Option<ContractVersion>, StorageError> {
+        let transaction = self.begin_read()?;
+        read_database_id_readonly(&transaction)?;
+        read_serving_floor_version_at(&transaction, lineage)
+    }
+}
+
+pub(crate) fn validate_non_envelope_migration_or_retirement_row(
+    table_name: &str,
+    key: &[u8],
+    value: &[u8],
+) -> Result<bool, StorageError> {
+    use redb::TableHandle as _;
+    if table_name == CONTRACT_WRITE_RETIREMENTS.name()
+        && crate::keys::is_catalog_serving_floor_key(key)
+    {
+        let lineage = crate::keys::decode_catalog_serving_floor_key(key).map_err(|_| corrupt())?;
+        crate::keys::decode_catalog_serving_floor_value(&lineage, value).map_err(|_| corrupt())?;
+        return Ok(true);
+    }
+    if table_name == CONTRACT_MIGRATIONS.name()
+        && crate::keys::is_contract_migration_bundle_key(key)
+    {
+        let migration =
+            crate::keys::decode_contract_migration_bundle_key(key).map_err(|_| corrupt())?;
+        crate::keys::decode_contract_migration_bundle_value(migration, value)
+            .map_err(|_| corrupt())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+impl RedbOperationalPorts {
+    /// Publishes and checkpoints any pending/published journal suffix under
+    /// the mutation gate after awaiting background locator readiness so
+    /// migration witnesses and private stages observe complete durable history
+    /// and ready command-derived indexes.
+    pub(crate) fn checkpoint_journal_suffix_for_migration(&self) -> Result<(), StorageError> {
+        const MIGRATION_LOCATOR_WAIT_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + MIGRATION_LOCATOR_WAIT_TIMEOUT;
+        for _ in 0..8 {
+            let access = self.shared.begin_composite_operational_read()?;
+            if !access.locator_capability().is_pending() {
+                access.locator_capability().require_complete()?;
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(storage_error(StorageErrorKind::Unavailable));
+            }
+            crate::locator_builder::start_locator_builder(
+                access.clone(),
+                Some(std::sync::Arc::clone(&self.shared)),
+            )?;
+            access.locator_capability().wait_for_builder(remaining)?;
+        }
+        let _lease = self.shared.mutation_gate.acquire()?;
+        if self
+            .shared
+            .write_fenced
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        self.shared.publish_pending_journal_prefix()?;
+        self.shared
+            .checkpoint_published_journal_suffix_for_barrier()?;
+        self.shared
+            .ensure_command_derived_indexes_ready_under_mutation_lease()
+    }
+}
+
+impl crate::store::RedbWriteAccess {
+    pub(crate) fn has_valid_contract_migration_authority(
+        &self,
+        administration_sequence: AdministrationSequence,
+        migration_audit: &StoredServiceAuditRecordV1,
+        deploy_targets: &riffdb_types::ServiceAuditTargetsV1,
+    ) -> Result<bool, StorageError> {
+        if let Some(stage) = self.composite_stage.as_ref() {
+            let guard = stage.try_borrow().map_err(|_| invariant())?;
+            let migrations = guard
+                .root_transaction()
+                .open_table(CONTRACT_MIGRATIONS)
+                .map_err(table_error)?;
+            return contract_migration_authority_link_is_valid(
+                &migrations,
+                migration_audit,
+                deploy_targets,
+                administration_sequence,
+            );
+        }
+        let migrations = self
+            .transaction()?
+            .open_table(CONTRACT_MIGRATIONS)
+            .map_err(table_error)?;
+        contract_migration_authority_link_is_valid(
+            &migrations,
+            migration_audit,
+            deploy_targets,
+            administration_sequence,
+        )
+    }
+}
+
+pub(crate) fn read_contract_migration_bundle_at(
+    transaction: &RedbReadAccess,
+    migration: MigrationBundleHash,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    let migrations = transaction
+        .open_table(CONTRACT_MIGRATIONS)
+        .map_err(table_error)?;
+    let key = encode_contract_migration_bundle_key(migration);
+    let Some(value) = migrations
+        .get(key.as_slice())
+        .map_err(precommit_storage_error)?
+    else {
+        return Ok(None);
+    };
+    decode_contract_migration_bundle_value(migration, value.value())
+        .map(Some)
+        .map_err(|_| corrupt())
+}
+
+pub(crate) fn read_serving_floor_version_at(
+    transaction: &RedbReadAccess,
+    lineage: &ContractLineage,
+) -> Result<Option<ContractVersion>, StorageError> {
+    let retirements = transaction
+        .open_table(CONTRACT_WRITE_RETIREMENTS)
+        .map_err(table_error)?;
+    let key = encode_catalog_serving_floor_key(lineage).map_err(|_| corrupt())?;
+    let Some(value) = retirements
+        .get(key.as_slice())
+        .map_err(precommit_storage_error)?
+    else {
+        return Ok(None);
+    };
+    decode_catalog_serving_floor_value(lineage, value.value())
+        .map(|(version, _)| Some(version))
+        .map_err(|_| corrupt())
+}
+
+pub(crate) fn read_serving_floor_from_table<T>(
+    retirements: &T,
+    lineage: &ContractLineage,
+) -> Result<Option<(ContractVersion, ContractBundleHash)>, StorageError>
+where
+    T: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let key = encode_catalog_serving_floor_key(lineage).map_err(|_| corrupt())?;
+    let Some(value) = retirements
+        .get(key.as_slice())
+        .map_err(precommit_storage_error)?
+    else {
+        return Ok(None);
+    };
+    decode_catalog_serving_floor_value(lineage, value.value())
+        .map(Some)
+        .map_err(|_| corrupt())
 }
 
 pub(crate) fn read_contract_migration_edge_at(
@@ -1130,12 +1310,32 @@ impl CatalogAdministrationRepository for RedbOperationalPorts {
 
         let active = read_active_catalog_write(transaction)?;
         let requested = intent.requested_active();
-        if active.as_ref() == Some(&requested) {
+        let needs_floor_lookup = active.is_some()
+            && (active.as_ref() != Some(&requested)
+                || intent.retire_serving_versions_before().is_some());
+        let persisted_floor = if needs_floor_lookup {
+            let retirements = transaction
+                .open_table(CONTRACT_WRITE_RETIREMENTS)
+                .map_err(table_error)?;
+            read_serving_floor_from_table(&retirements, requested.lineage())?
+        } else {
+            None
+        };
+        let current_floor = match &active {
+            Some(prior) if prior.lineage() == requested.lineage() => {
+                persisted_floor.map_or(prior.contract_version(), |(version, _)| version)
+            }
+            _ => requested.contract_version(),
+        };
+        let in_place_floor_advance = active.as_ref() == Some(&requested)
+            && intent
+                .retire_serving_versions_before()
+                .is_some_and(|retire_before| retire_before > current_floor);
+        if active.as_ref() == Some(&requested) && !in_place_floor_advance {
             let audit = transaction.open_table(AUDIT).map_err(table_error)?;
             let commits = transaction.open_table(COMMITS).map_err(table_error)?;
             let events = transaction.open_table(EVENTS).map_err(table_error)?;
-            let last =
-                last_catalog_activation(self, &audit, &commits, &events)?.ok_or_else(corrupt)?;
+            let last = last_catalog_activation(self, &audit, &commits, &events)?;
             drop(audit);
             let migrations = transaction
                 .open_table(CONTRACT_MIGRATIONS)
@@ -1143,7 +1343,7 @@ impl CatalogAdministrationRepository for RedbOperationalPorts {
             let last_migration = last_contract_migration(&migrations)?;
             drop(migrations);
             let sequence =
-                active_authority_sequence(&requested, Some(&last), last_migration.as_ref())?;
+                active_authority_sequence(&requested, last.as_ref(), last_migration.as_ref())?;
             drop(events);
             drop(commits);
             access.abort()?;
@@ -1160,6 +1360,73 @@ impl CatalogAdministrationRepository for RedbOperationalPorts {
             access.abort()?;
             return Ok(CatalogActivationResult::ExpectedActiveVersionMismatch { actual });
         }
+
+        if let Some(retire_before) = intent.retire_serving_versions_before()
+            && retire_before > requested.contract_version()
+        {
+            return Err(invariant());
+        }
+        let max_window_span = u64::try_from(riffdb_storage_api::MAX_ACTIVE_SERVING_VERSIONS)
+            .unwrap_or(8)
+            .saturating_sub(1);
+        let window_min = ContractVersion::new(
+            requested
+                .contract_version()
+                .get()
+                .saturating_sub(max_window_span)
+                .max(1),
+        )
+        .unwrap_or(requested.contract_version());
+        let base_floor = match &active {
+            Some(prior)
+                if prior.lineage() == requested.lineage()
+                    && (in_place_floor_advance || intent.preserves_serving_floor())
+                    && current_floor <= requested.contract_version() =>
+            {
+                current_floor.max(window_min)
+            }
+            _ => requested.contract_version(),
+        };
+        let new_floor = intent
+            .retire_serving_versions_before()
+            .map_or(base_floor, |retire_before| base_floor.max(retire_before))
+            .min(requested.contract_version());
+
+        if active
+            .as_ref()
+            .is_some_and(|prior| prior.lineage() == requested.lineage())
+            && new_floor > current_floor
+        {
+            let database_id = read_database_id(transaction)?;
+            let campaigns = transaction
+                .open_table(APPLICATION_INSTALLATION_CAMPAIGNS)
+                .map_err(table_error)?;
+            if crate::saga::has_non_terminal_saga_before_version(
+                &campaigns,
+                database_id,
+                requested.lineage(),
+                new_floor,
+            )? {
+                drop(campaigns);
+                access.abort()?;
+                return Ok(CatalogActivationResult::RetirementBlockedByPendingWork);
+            }
+        }
+
+        let floor_bundle_hash = if new_floor == requested.contract_version() {
+            intent.bundle().bundle_hash()
+        } else {
+            let bundles = transaction
+                .open_table(CONTRACT_BUNDLES)
+                .map_err(table_error)?;
+            read_contract_bundle_from_table(&bundles, requested.lineage(), new_floor)?
+                .ok_or_else(corrupt)?
+                .bundle_hash()
+        };
+        let floor_key =
+            encode_catalog_serving_floor_key(requested.lineage()).map_err(|_| invariant())?;
+        let floor_value =
+            encode_catalog_serving_floor_value(requested.lineage(), new_floor, floor_bundle_hash);
 
         let (assigned, next) = allocate_sequences(allocator, 1)?;
         let sequence = assigned[0];
@@ -1200,6 +1467,14 @@ impl CatalogAdministrationRepository for RedbOperationalPorts {
             if prior != active {
                 return Err(invariant());
             }
+        }
+        if new_floor < requested.contract_version() || persisted_floor.is_some() {
+            let mut retirements = transaction
+                .open_table(CONTRACT_WRITE_RETIREMENTS)
+                .map_err(table_error)?;
+            retirements
+                .insert(floor_key.as_slice(), floor_value.as_slice())
+                .map_err(precommit_storage_error)?;
         }
         append_audit_record_in_permitted_access(&access, &audit_record)?;
         write_administration_allocator_in_permitted_access(&access, allocator, next)?;
@@ -2688,6 +2963,23 @@ fn service_link_is_valid(
                     StoredAdministrationAuditRecordV1::Catalog(_),
                 ) => true,
                 (
+                    ServiceOperationV1::DeployContract,
+                    StoredAdministrationAuditRecordV1::Service(migration_audit),
+                ) => {
+                    drop(events);
+                    drop(commits);
+                    drop(audit);
+                    let migrations = transaction
+                        .open_table(CONTRACT_MIGRATIONS)
+                        .map_err(table_error)?;
+                    contract_migration_authority_link_is_valid(
+                        &migrations,
+                        &migration_audit,
+                        intent.targets(),
+                        administration_sequence,
+                    )?
+                }
+                (
                     ServiceOperationV1::DeployQueryModule,
                     StoredAdministrationAuditRecordV1::QueryModule(_),
                 ) => true,
@@ -2828,6 +3120,14 @@ fn service_link_is_valid_access(
                     StoredAdministrationAuditRecordV1::ReactiveModule(_),
                 ) => true,
                 (
+                    ServiceOperationV1::DeployContract,
+                    StoredAdministrationAuditRecordV1::Service(migration_audit),
+                ) => access.has_valid_contract_migration_authority(
+                    administration_sequence,
+                    &migration_audit,
+                    intent.targets(),
+                )?,
+                (
                     ServiceOperationV1::CreateCapability,
                     StoredAdministrationAuditRecordV1::Capability(record),
                 ) => {
@@ -2858,6 +3158,57 @@ fn service_link_is_valid_access(
             })
         }
     }
+}
+
+pub(crate) fn contract_migration_authority_link_is_valid<T>(
+    migrations: &T,
+    migration_audit: &riffdb_storage_api::StoredServiceAuditRecordV1,
+    deploy_targets: &riffdb_types::ServiceAuditTargetsV1,
+    administration_sequence: AdministrationSequence,
+) -> Result<bool, StorageError>
+where
+    T: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    if migration_audit.administration_sequence() != administration_sequence
+        || migration_audit.operation() != ServiceOperationV1::ApplyContractMigration
+        || migration_audit.phase() != ServiceAuditPhaseV1::Succeeded
+        || migration_audit.link()
+            != (ServiceAuditLinkV1::ControlPlane {
+                administration_sequence,
+            })
+        || !deploy_targets
+            .as_slice()
+            .iter()
+            .all(|target| migration_audit.targets().as_slice().contains(target))
+    {
+        return Ok(false);
+    }
+    let Some(principal) = migration_audit.principal() else {
+        return Ok(false);
+    };
+    let mut matching = 0_u8;
+    for row in migrations.iter().map_err(precommit_storage_error)? {
+        let (key, encoded) = row.map_err(precommit_storage_error)?;
+        if is_contract_migration_bundle_key(key.value()) {
+            continue;
+        }
+        let Ok(record) =
+            riffdb_storage_api::proto_codec::decode_contract_migration_record_v1(encoded.value())
+        else {
+            return Ok(false);
+        };
+        let record = record.value();
+        if record.administration_sequence() == administration_sequence {
+            matching = matching.saturating_add(1);
+            if matching != 1
+                || record.principal() != principal
+                || record.approval_id() != migration_audit.approval_id()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(matching == 1)
 }
 
 fn command_service_link_is_valid<C, E, P>(

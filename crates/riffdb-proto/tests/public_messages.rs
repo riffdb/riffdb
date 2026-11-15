@@ -691,6 +691,7 @@ fn contract_descriptor() -> v1::ContractDescriptor {
             overall: v1::ContractCompatibilityClass::Compatible as i32,
             code_counts: Vec::new(),
         }),
+        serving_floor_version: None,
     }
 }
 

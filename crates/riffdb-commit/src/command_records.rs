@@ -1069,7 +1069,7 @@ fn build_atomic_command_record_set(
     let evaluated = intent.evaluated();
     let pending = intent.pending();
     let sequence = assignment.assigned();
-    let schema_binding = DurableKeySchemaBindingV1::from_plan(evaluated.plan());
+    let schema_binding = evaluated.post_image_schema_binding().clone();
 
     let mut unprepared_entities = None;
     let entities = if let Some(prepared) = input.prepared_capsule.as_ref() {
@@ -1226,7 +1226,7 @@ pub(super) fn prepare_sequence_free_capsule(
     if resolved.reference() != evaluated.plan() {
         return Err(CommandIndexError::internal_defect());
     }
-    let schema_binding = DurableKeySchemaBindingV1::from_plan(evaluated.plan());
+    let schema_binding = evaluated.post_image_schema_binding().clone();
     let mut entities = evaluated
         .mutations()
         .iter()

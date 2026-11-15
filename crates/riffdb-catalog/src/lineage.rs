@@ -159,15 +159,13 @@ impl LineageMaterializationProof {
         for pair in bundles.windows(2) {
             let parent = &pair[0];
             let candidate = &pair[1];
-            if validate_forward_edge(parent, candidate, false).is_ok() {
+            let edge = (parent.bundle_hash(), candidate.bundle_hash());
+            if migration_edges.contains(&edge) {
+                validate_forward_edge(parent, candidate, true)?;
+                used_edges.insert(edge);
                 continue;
             }
-            let edge = (parent.bundle_hash(), candidate.bundle_hash());
-            if !migration_edges.contains(&edge) {
-                return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
-            }
-            validate_forward_edge(parent, candidate, true)?;
-            used_edges.insert(edge);
+            validate_forward_edge(parent, candidate, false)?;
         }
         if used_edges != *migration_edges {
             return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
@@ -283,9 +281,10 @@ impl LineageMaterializationProof {
             canonical_bytes: self.canonical_bundle_bytes,
         };
         projected.push_bundle(candidate.bundle().canonical_bytes().len())?;
+        validate_forward_edge(self.terminal(), &candidate, false)?;
         let mut bundles = self.bundles.to_vec();
         bundles.push(candidate);
-        Self::from_forward_bundles(bundles)
+        Self::materialize_forward_bundles(bundles)
     }
 
     /// Extends a sealed parent proof by one migration-authorized terminal edge.

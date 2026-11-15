@@ -23,17 +23,23 @@ pub(super) fn validate_post_images(
         .iter()
         .map(|advance| advance.target().index_id())
         .collect::<BTreeSet<_>>();
-    // AtomicCommandRecordSet requires every written epoch and index image to
-    // retain the command's schema binding, including multi-aggregate commands.
-    if command
+    // AtomicCommandRecordSet requires every written epoch and index image in one
+    // command to retain the same post-image schema binding (either the executing
+    // plan or a forward-shimmed descendant in the same lineage).
+    let plan = command.base().commit().plan();
+    let expected_epoch_binding = command
         .index_generation_transitions()
-        .iter()
-        .any(|advance| {
-            !advance
-                .post_image()
-                .schema_binding()
-                .matches_plan(command.base().commit().plan())
-        })
+        .first()
+        .map(|advance| advance.post_image().schema_binding());
+    if let Some(first_binding) = expected_epoch_binding
+        && (first_binding.lineage() != plan.contract_lineage()
+            || first_binding.contract_version() < plan.contract_version()
+            || (first_binding.contract_version() == plan.contract_version()
+                && !first_binding.matches_plan(plan))
+            || command
+                .index_generation_transitions()
+                .iter()
+                .any(|advance| advance.post_image().schema_binding() != first_binding))
     {
         return Err(corrupt());
     }
@@ -50,10 +56,11 @@ pub(super) fn validate_post_images(
             let decoded = riffdb_storage_api::decode_index_entry_v2(bytes)?;
             let entry = decoded.value();
             let binding_matches = match entry.legacy_key_binding() {
-                Some(legacy) => legacy.matches_plan(command.base().commit().plan()),
+                Some(legacy) => expected_epoch_binding
+                    .map_or_else(|| legacy.matches_plan(plan), |expected| legacy == expected),
                 None => entry
                     .schema_binding()
-                    .matches_plan_and_index(command.base().commit().plan(), key.index_id()),
+                    .matches_plan_and_index(plan, key.index_id()),
             };
             if entry.key() != &key || !binding_matches {
                 return Err(corrupt());

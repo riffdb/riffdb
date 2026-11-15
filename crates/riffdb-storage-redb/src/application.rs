@@ -30,7 +30,7 @@ use riffdb_storage_api::{
     ExecutionFailureAwaitingDecision, ExecutionFailureTransitionPort,
     ExecutionFailureTransitionRequestV1, IdempotencyIdentity, IdempotencyIdentityKey,
     IdempotencyLookupCandidatesV1, IndexEntryMutationV1, IndexEpochPosition, IndexRangeEntry,
-    MAX_INDEX_SCAN_INSPECTED_ENTRIES, NonEmptyCommandBatch, PartitionIndexTarget,
+    IndexRangeTarget, MAX_INDEX_SCAN_INSPECTED_ENTRIES, NonEmptyCommandBatch, PartitionIndexTarget,
     ProvenanceIdCollision, ReadDependencies, ReadDependency, ReadSnapshot, ReadSnapshotBuilder,
     SnapshotRequest, StagedBatchMetrics, StagedCommandAuditLinkEvidenceV1, StagedCommandEvidenceV1,
     StorageError, StorageErrorKind, StorageValueError, StoredAdmissionStateV1,
@@ -44,7 +44,7 @@ use riffdb_storage_api::{
     VectorEvidenceReadRequestV1, VectorHealthObservationV1, VectorObservationRepository,
     VectorObservationTargetV1, encode_capsule_command_record_set_v1,
 };
-use riffdb_types::{CommitSequence, EventId, ProvenanceId};
+use riffdb_types::{CommitSequence, EventId, IndexEntryKey, ProvenanceId};
 
 use crate::administration::{
     StagedCommandAuditRecordsV1, stage_command_service_audit_group_in_write,
@@ -1672,6 +1672,20 @@ macro_rules! impl_candidate_chain {
                 transaction_current_vector_evidence(&self.prior.core, request)
             }
 
+            fn read_transaction_current_active_constraints(
+                &self,
+                targets: &[EntityTarget],
+                restrict_ranges: &[IndexRangeTarget],
+                max_entries_per_range: usize,
+            ) -> Result<(Vec<EntityObservation>, Vec<Vec<IndexEntryKey>>), StorageError> {
+                transaction_current_active_constraints(
+                    &self.prior.core,
+                    targets,
+                    restrict_ranges,
+                    max_entries_per_range,
+                )
+            }
+
             fn plan_validated(
                 self,
                 affected_targets: AffectedIndexEpochTargets,
@@ -3015,7 +3029,7 @@ fn plan_bundle_exists(
 ) -> Result<bool, StorageError> {
     let retirement_key =
         crate::keys::encode_contract_write_retirement_key(plan.contract_bundle_hash());
-    if let Some(value) = access.read_checkpoint_byte_value(
+    let has_retirement_edge = if let Some(value) = access.read_checkpoint_byte_value(
         crate::layout::CONTRACT_WRITE_RETIREMENTS,
         retirement_key.as_slice(),
     )? {
@@ -3025,6 +3039,23 @@ fn plan_bundle_exists(
         if retirement.value().artifacts().parent() != plan.contract_bundle_hash() {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
+        true
+    } else {
+        false
+    };
+    let floor_key = crate::keys::encode_catalog_serving_floor_key(plan.contract_lineage())
+        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+    if let Some(floor_bytes) = access.read_checkpoint_byte_value(
+        crate::layout::CONTRACT_WRITE_RETIREMENTS,
+        floor_key.as_slice(),
+    )? {
+        let (floor_version, _) =
+            crate::keys::decode_catalog_serving_floor_value(plan.contract_lineage(), &floor_bytes)
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+        if plan.contract_version() < floor_version {
+            return Ok(false);
+        }
+    } else if has_retirement_edge {
         return Ok(false);
     }
     let key = encode_contract_bundle_key(plan.contract_lineage(), plan.contract_version())
@@ -3045,7 +3076,7 @@ fn plan_bundle_exists_from_tables(
 ) -> Result<bool, StorageError> {
     let retirement_key =
         crate::keys::encode_contract_write_retirement_key(plan.contract_bundle_hash());
-    if let Some(value) = retirements
+    let has_retirement_edge = if let Some(value) = retirements
         .get(retirement_key.as_slice())
         .map_err(precommit_storage_error)?
     {
@@ -3055,6 +3086,17 @@ fn plan_bundle_exists_from_tables(
         if retirement.value().artifacts().parent() != plan.contract_bundle_hash() {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
+        true
+    } else {
+        false
+    };
+    if let Some((floor_version, _)) =
+        crate::administration::read_serving_floor_from_table(retirements, plan.contract_lineage())?
+    {
+        if plan.contract_version() < floor_version {
+            return Ok(false);
+        }
+    } else if has_retirement_edge {
         return Ok(false);
     }
     let key = encode_contract_bundle_key(plan.contract_lineage(), plan.contract_version())
@@ -3224,6 +3266,60 @@ fn transaction_current_vector_evidence(
     }
     TransactionCurrentVectorEvidenceV1::new(request.clone(), observations)
         .map_err(materialization_value)
+}
+
+fn transaction_current_active_constraints(
+    core: &BatchCore,
+    targets: &[EntityTarget],
+    restrict_ranges: &[IndexRangeTarget],
+    max_entries_per_range: usize,
+) -> Result<(Vec<EntityObservation>, Vec<Vec<IndexEntryKey>>), StorageError> {
+    let mut entities = Vec::with_capacity(targets.len());
+    for target in targets {
+        if let Some(observation) = core.entity_observations.get(target) {
+            entities.push(observation.clone());
+        } else {
+            let (observation, _) = entity_observation_from_access(&core.access, target)?;
+            entities.push(observation);
+        }
+    }
+    let mut ranges = Vec::with_capacity(restrict_ranges.len());
+    for range in restrict_ranges {
+        let prefix = range.prefix().as_bytes();
+        let upper = exclusive_prefix_end(prefix)
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let scan_limit = max_entries_per_range
+            .saturating_add(1)
+            .min(MAX_INDEX_SCAN_INSPECTED_ENTRIES.saturating_add(1));
+        let rows = core.access.read_command_range(
+            JournalTable::SecondaryIndexes,
+            prefix,
+            upper.as_slice(),
+            scan_limit,
+        )?;
+        if rows.len() > MAX_INDEX_SCAN_INSPECTED_ENTRIES {
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
+        }
+        let mut matched = Vec::new();
+        for (key, value) in rows {
+            let physical = decode_index_entry_key(&key)
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+            let record = decoded_value(decode_index_entry_v2(&value)?);
+            if record.key() != &physical {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            if record.key().index_id() == range.generation_target().index_id()
+                && record.partition_key() == range.generation_target().partition_key()
+            {
+                matched.push(physical);
+                if matched.len() >= max_entries_per_range {
+                    break;
+                }
+            }
+        }
+        ranges.push(matched);
+    }
+    Ok((entities, ranges))
 }
 
 fn cached_entity_observation(

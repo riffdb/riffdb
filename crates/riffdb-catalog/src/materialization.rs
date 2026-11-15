@@ -926,7 +926,7 @@ impl crate::ActiveCatalogSnapshot {
     }
 }
 
-fn materialize_derived_record(
+pub(crate) fn materialize_derived_record(
     lineage: &LineageMaterializationProof,
     executing: &riffdb_storage_api::DurableKeySchemaBindingV1,
     record: StoredEntityRecordV1,

@@ -1146,10 +1146,13 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             None
         } else {
             match self.checkpoint.as_mut() {
-                Some(checkpoint) => checkpoint
-                    .entity_heads_at_s
-                    .take()
-                    .map(|heads| Some((checkpoint.checkpoint_commit_sequence, heads))),
+                Some(checkpoint) => checkpoint.entity_heads_at_s.take().map(|heads| {
+                    Some((
+                        checkpoint.checkpoint_commit_sequence,
+                        checkpoint.audit_sequence_bound,
+                        heads,
+                    ))
+                }),
                 None => Some(None),
             }
         };
@@ -1200,6 +1203,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         let seed = match self.checkpoint.as_mut() {
             Some(checkpoint) => Some((
                 checkpoint.checkpoint_commit_sequence,
+                checkpoint.audit_sequence_bound,
                 checkpoint.entity_heads_at_s.take().ok_or_else(invariant)?,
             )),
             None => None,
@@ -1352,7 +1356,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 StructuralFindingCode::CrossLinkMismatch,
             )));
         }
-        let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
+        self.validation_read.as_ref().ok_or_else(invariant)?;
         if !self.binding_bundles.contains(record.schema_binding()) {
             self.maybe_queue_orphans_after_entity_row();
             return Ok(Some(authoritative(StructuralFindingCode::MissingCrossLink)));
@@ -1360,24 +1364,8 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         // Per-entity verdict only — overflow/orphans do not mask intact rows.
         let history_ok = {
             let state = self.entity_chains.as_mut().ok_or_else(invariant)?;
-            let migrations = &state.migrations;
-            match state.chains.get_mut(record.target()) {
-                Some(chain) => {
-                    while chain.intact && chain.migration_cursor < migrations.len() {
-                        match advance_entity_chain_through_migration(
-                            transaction,
-                            migrations,
-                            record.target(),
-                            chain,
-                            None,
-                        )? {
-                            MigrationAdvance::Advanced | MigrationAdvance::Skipped => {}
-                            MigrationAdvance::Invalid => chain.intact = false,
-                            MigrationAdvance::Exhausted => break,
-                        }
-                    }
-                    entity_row_matches_chain(chain, &record)
-                }
+            match state.chains.get(record.target()) {
+                Some(chain) => entity_row_matches_chain(chain, &record),
                 // No retained commit references this target. Under a pruned
                 // floor its whole history is tombstone-covered: the row
                 // validates by fingerprint-of-current shape (decode + binding

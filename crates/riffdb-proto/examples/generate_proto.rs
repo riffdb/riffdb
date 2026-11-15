@@ -976,7 +976,7 @@ const DISCOVERY_PAGE_BOUNDARIES: [(&str, usize, bool, &str); 4] = [
     ("limit-500-exact-end", 500, false, "exact_end"),
 ];
 
-const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 27] = [
+const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 29] = [
     (
         "riffdb.v1.AuthenticatedHealth.storage_scrub",
         "AdminService.Health:response:authenticated",
@@ -1111,6 +1111,16 @@ const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 27] = [
         "riffdb.v1.ReplicationStatistics.administration_lag_sequences",
         "AdminService.Stats:response:replication-unknown",
         "AdminService.Stats:response:replication-primary",
+    ),
+    (
+        "riffdb.v1.ContractDescriptor.serving_floor_version",
+        "ContractService.GetActiveContract:response:present",
+        "ContractService.GetActiveContract:response:present-successor",
+    ),
+    (
+        "riffdb.v1.DeployContractRequest.retire_serving_versions_before",
+        "ContractService.DeployContract:request:expect-absent",
+        "ContractService.DeployContract:request:retire-serving-floor",
     ),
 ];
 
@@ -3931,6 +3941,7 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
             expected_active_version: None,
             expected_active_bundle_hash: Vec::new(),
             expected_candidate_bundle_hash: Vec::new(),
+            retire_serving_versions_before: None,
         },
     );
     append_client_vector(
@@ -3945,6 +3956,22 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
             expected_active_version: Some(1),
             expected_active_bundle_hash: vec![0x41; 32],
             expected_candidate_bundle_hash: vec![0x42; 32],
+            retire_serving_versions_before: None,
+        },
+    );
+    append_client_vector(
+        &mut output,
+        "ContractService.DeployContract",
+        "request",
+        "retire-serving-floor",
+        "riffdb.v1.DeployContractRequest",
+        &v1::DeployContractRequest {
+            request_id: request_id.clone(),
+            source: String::new(),
+            expected_active_version: Some(2),
+            expected_active_bundle_hash: Vec::new(),
+            expected_candidate_bundle_hash: Vec::new(),
+            retire_serving_versions_before: Some(2),
         },
     );
     for (branch, result) in [
@@ -5921,6 +5948,7 @@ fn response_charge_contract_descriptor(lineage: &str) -> v1::ContractDescriptor 
             overall: v1::ContractCompatibilityClass::Compatible as i32,
             code_counts: Vec::new(),
         }),
+        serving_floor_version: None,
     }
 }
 
@@ -5940,6 +5968,7 @@ fn public_successor_contract_descriptor() -> v1::ContractDescriptor {
                 count: 1,
             }],
         }),
+        serving_floor_version: Some(1),
     }
 }
 

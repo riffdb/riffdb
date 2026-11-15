@@ -17,18 +17,31 @@ pub fn validate_command_prefix_index_images_v1(
     bundle: &ValidatedContractBundle,
     command: &StoredCommandCapsuleV2,
 ) -> Result<(), CatalogError> {
+    validate_command_prefix_index_images_with_writer_v1(bundle, bundle, command)
+}
+
+/// Checks supplied secondary-index keys and derives put keys and covers from
+/// their owning entity post-images when a predecessor `plan_bundle` (`v_old`)
+/// committed shimmed post-images under `writer_bundle` (`v_active >= v_old`).
+pub fn validate_command_prefix_index_images_with_writer_v1(
+    plan_bundle: &ValidatedContractBundle,
+    writer_bundle: &ValidatedContractBundle,
+    command: &StoredCommandCapsuleV2,
+) -> Result<(), CatalogError> {
     let Some(prefix) = command.prefix_evidence() else {
         return Ok(());
     };
     let plan = command.base().commit().plan();
-    if bundle.lineage() != plan.contract_lineage()
-        || bundle.contract_version() != plan.contract_version()
-        || bundle.bundle_hash() != plan.contract_bundle_hash()
+    if plan_bundle.lineage() != plan.contract_lineage()
+        || plan_bundle.contract_version() != plan.contract_version()
+        || plan_bundle.bundle_hash() != plan.contract_bundle_hash()
+        || writer_bundle.lineage() != plan.contract_lineage()
+        || writer_bundle.contract_version() < plan.contract_version()
     {
         return Err(corrupt());
     }
-    super::command_prefix_entity::validate_images(bundle, command)?;
-    super::command_prefix_vector::validate_supplied_images(bundle, command)?;
+    super::command_prefix_entity::validate_images(plan_bundle, writer_bundle, command)?;
+    super::command_prefix_vector::validate_supplied_images(plan_bundle, writer_bundle, command)?;
     for mutation in prefix
         .mutations()
         .iter()
@@ -36,7 +49,7 @@ pub fn validate_command_prefix_index_images_v1(
     {
         let key = riffdb_types::IndexEntryKey::from_bytes(mutation.key().to_vec())
             .map_err(|_| corrupt())?;
-        let (entity, index) = bundle
+        let (entity, index) = writer_bundle
             .bundle()
             .schema()
             .entities()
@@ -87,7 +100,7 @@ pub fn validate_command_prefix_index_images_v1(
         let cover = riffdb_contract_ir::encode_operational_index_cover_v1(index, fields)
             .map_err(|_| corrupt())?;
         let partition = crate::history::derive_historical_partition(
-            bundle.bundle().schema(),
+            writer_bundle.bundle().schema(),
             entity,
             decoded.entity_key(),
         )?;
@@ -113,18 +126,34 @@ pub fn validate_command_prefix_entity_indexes_v1<'a>(
     prior: Option<&'a riffdb_storage_api::StoredEntityRecordV1>,
     resolved: Option<&crate::ResolvedExecutablePlan>,
 ) -> Result<CommandPrefixIndexPriorsV1<'a>, CatalogError> {
+    validate_command_prefix_entity_indexes_with_writer_v1(
+        bundle, bundle, command, transition, prior, resolved,
+    )
+}
+
+/// Shimmed-writer variant of [`validate_command_prefix_entity_indexes_v1`].
+pub fn validate_command_prefix_entity_indexes_with_writer_v1<'a>(
+    plan_bundle: &ValidatedContractBundle,
+    writer_bundle: &'a ValidatedContractBundle,
+    command: &StoredCommandCapsuleV2,
+    transition: &riffdb_storage_api::CommittedEntityTransitionV1,
+    prior: Option<&'a riffdb_storage_api::StoredEntityRecordV1>,
+    resolved: Option<&crate::ResolvedExecutablePlan>,
+) -> Result<CommandPrefixIndexPriorsV1<'a>, CatalogError> {
     let prefix = command.prefix_evidence().ok_or_else(corrupt)?;
     let plan = command.base().commit().plan();
-    if bundle.lineage() != plan.contract_lineage()
-        || bundle.contract_version() != plan.contract_version()
-        || bundle.bundle_hash() != plan.contract_bundle_hash()
+    if plan_bundle.lineage() != plan.contract_lineage()
+        || plan_bundle.contract_version() != plan.contract_version()
+        || plan_bundle.bundle_hash() != plan.contract_bundle_hash()
+        || writer_bundle.lineage() != plan.contract_lineage()
+        || writer_bundle.contract_version() < plan.contract_version()
         || !command.entity_transitions().contains(transition)
     {
         return Err(corrupt());
     }
-    let prior = checked_prior(command, transition, prior, resolved)?;
+    let prior = checked_prior(writer_bundle, command, transition, prior, resolved)?;
     let target = transition.target();
-    let entity = bundle
+    let entity = writer_bundle
         .bundle()
         .schema()
         .entity(target.entity_type_id())
@@ -199,7 +228,7 @@ pub fn validate_command_prefix_entity_indexes_v1<'a>(
     let context = prior
         .map(|record| {
             crate::history::derive_historical_partition(
-                bundle.bundle().schema(),
+                writer_bundle.bundle().schema(),
                 entity,
                 target.key(),
             )
@@ -329,6 +358,7 @@ fn require_index_mutation(
 
 // Raw transition identity is proved before any historical null materialization.
 pub(super) fn checked_prior<'a>(
+    writer_bundle: &ValidatedContractBundle,
     command: &StoredCommandCapsuleV2,
     transition: &riffdb_storage_api::CommittedEntityTransitionV1,
     prior: Option<&'a riffdb_storage_api::StoredEntityRecordV1>,
@@ -336,6 +366,11 @@ pub(super) fn checked_prior<'a>(
 ) -> Result<Option<std::borrow::Cow<'a, riffdb_storage_api::StoredEntityRecordV1>>, CatalogError> {
     use riffdb_storage_api::EntityChainStateV1 as State;
     let plan = command.base().commit().plan();
+    let writer_binding = riffdb_storage_api::DurableKeySchemaBindingV1::new(
+        writer_bundle.lineage().clone(),
+        writer_bundle.contract_version(),
+        writer_bundle.bundle_hash(),
+    );
     match (transition.prior_state(), prior) {
         (
             State::Live {
@@ -355,15 +390,25 @@ pub(super) fn checked_prior<'a>(
     // logical view. Never hash the null-filled view as historical writer bytes.
     prior
         .map(|record| {
-            if record.schema_binding().matches_plan(plan) {
+            if record.schema_binding() == &writer_binding {
                 Ok(std::borrow::Cow::Borrowed(record))
             } else {
                 let resolved = resolved
                     .filter(|resolved| resolved.reference() == plan)
                     .ok_or_else(corrupt)?;
-                crate::materialization::materialize_prefix_index_predecessor(resolved, record)
+                if writer_binding.matches_plan(plan) {
+                    crate::materialization::materialize_prefix_index_predecessor(resolved, record)
+                        .map(std::borrow::Cow::Owned)
+                        .map_err(|_| corrupt())
+                } else {
+                    crate::materialization::materialize_derived_record(
+                        resolved.lineage_proof(),
+                        &writer_binding,
+                        record.clone(),
+                    )
                     .map(std::borrow::Cow::Owned)
                     .map_err(|_| corrupt())
+                }
             }
         })
         .transpose()

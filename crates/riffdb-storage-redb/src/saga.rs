@@ -14,7 +14,8 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{
     ApplicationInstallationCampaignId, ApplicationInstallationPlanHash, ContractBundleHash,
-    ContractLineage, DatabaseId, HashDomain, IdempotencyKey, TenantScope, Timestamp, hash,
+    ContractLineage, ContractVersion, DatabaseId, HashDomain, IdempotencyKey, TenantScope,
+    Timestamp, hash,
 };
 
 use crate::codec::{
@@ -232,6 +233,50 @@ where
         let (key, value) = entry.map_err(precommit_storage_error)?;
         if let Some(saga) = decode_saga_row_if_present(key.value(), value.value())?
             && saga.contract_bundle_hash() == bundle_hash
+            && !saga.lifecycle_status().is_terminal()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn has_non_terminal_saga_before_version<T>(
+    table: &T,
+    database_id: DatabaseId,
+    lineage: &ContractLineage,
+    floor_version: ContractVersion,
+) -> Result<bool, StorageError>
+where
+    T: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    if let Some(registry) = SAGA_COORDINATORS.get() {
+        let guard = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (weak, coord) in guard.iter() {
+            if weak.strong_count() == 0 {
+                continue;
+            }
+            if let Ok(state_guard) = coord.state.lock()
+                && let Some(ref mem) = state_guard.cached_state
+                && mem.sagas_by_id.values().any(|saga| {
+                    saga.database_id() == database_id
+                        && saga.contract_lineage() == lineage
+                        && saga.contract_version() < floor_version
+                        && !saga.lifecycle_status().is_terminal()
+                })
+            {
+                return Ok(true);
+            }
+        }
+    }
+    for entry in table.iter().map_err(precommit_storage_error)? {
+        let (key, value) = entry.map_err(precommit_storage_error)?;
+        if let Some(saga) = decode_saga_row_if_present(key.value(), value.value())?
+            && saga.database_id() == database_id
+            && saga.contract_lineage() == lineage
+            && saga.contract_version() < floor_version
             && !saga.lifecycle_status().is_terminal()
         {
             return Ok(true);

@@ -1470,6 +1470,11 @@ fn validate_contract_descriptor(
     hash(&descriptor.bundle_hash)?;
     hash(&descriptor.source_hash)?;
     hash(&descriptor.plan_root_hash)?;
+    if let Some(serving_floor_version) = descriptor.serving_floor_version
+        && (serving_floor_version == 0 || serving_floor_version > descriptor.contract_version)
+    {
+        return Err(PublicWireError::InconsistentFields);
+    }
     if let Some(compatibility) = descriptor.compatibility.as_ref() {
         validate_contract_compatibility(compatibility, descriptor.contract_version)?;
     }
@@ -1496,7 +1501,7 @@ fn validate_contract_compatibility(
     if overall == v1::ContractCompatibilityClass::Unspecified {
         return Err(PublicWireError::InvalidEnum);
     }
-    if compatibility.code_counts.len() > 20 {
+    if compatibility.code_counts.len() > 32 {
         return Err(PublicWireError::TooManyItems);
     }
     if parent.is_none() {
@@ -1542,12 +1547,11 @@ fn public_compatibility_code_class(code: &str) -> Option<v1::ContractCompatibili
     match code {
         "RDB-K001" | "RDB-K010" | "RDB-K011" | "RDB-K012" | "RDB-K013" | "RDB-K014"
         | "RDB-K015" | "RDB-K016" => Some(v1::ContractCompatibilityClass::Compatible),
-        "RDB-K020" | "RDB-K021" | "RDB-K022" => {
+        "RDB-K020" | "RDB-K021" | "RDB-K022" | "RDB-K023" => {
             Some(v1::ContractCompatibilityClass::RequiresExplicitVersion)
         }
-        "RDB-K030" | "RDB-K031" | "RDB-K032" | "RDB-K033" | "RDB-K034" | "RDB-K035" => {
-            Some(v1::ContractCompatibilityClass::RequiresMigration)
-        }
+        "RDB-K030" | "RDB-K031" | "RDB-K032" | "RDB-K033" | "RDB-K034" | "RDB-K035"
+        | "RDB-K036" => Some(v1::ContractCompatibilityClass::RequiresMigration),
         "RDB-K100" | "RDB-K101" | "RDB-K102" | "RDB-K103" | "RDB-K104" | "RDB-K105"
         | "RDB-K106" | "RDB-K107" | "RDB-K108" | "RDB-K109" | "RDB-K110" | "RDB-K111"
         | "RDB-K112" => Some(v1::ContractCompatibilityClass::Incompatible),
@@ -2058,7 +2062,9 @@ fn validate_deploy_contract_request(
     message: &v1::DeployContractRequest,
 ) -> Result<(), PublicWireError> {
     request_id(&message.request_id)?;
-    if message.expected_active_version == Some(0) {
+    if message.expected_active_version == Some(0)
+        || message.retire_serving_versions_before == Some(0)
+    {
         return Err(PublicWireError::InvalidIdentity);
     }
     let exact = !message.expected_candidate_bundle_hash.is_empty();
@@ -6257,7 +6263,7 @@ fn preflight_timestamp(input: &[u8]) -> Result<(), PublicWireError> {
 fn preflight_contract_descriptor(input: &[u8]) -> Result<(), PublicWireError> {
     preflight_nested_message(
         input,
-        6,
+        7,
         &[],
         &[],
         &[NestedRule {
@@ -6280,7 +6286,7 @@ fn preflight_contract_compatibility_summary(input: &[u8]) -> Result<(), PublicWi
         }],
         &[RepeatedRule {
             field: 4,
-            maximum: 20,
+            maximum: 32,
             wire: RepeatedWire::LengthDelimited,
         }],
     )
@@ -10487,7 +10493,7 @@ impl_public_message!(
 impl_public_message!(
     v1::DeployContractRequest,
     MAX_PUBLIC_REQUEST_BYTES,
-    3,
+    6,
     &[],
     &[],
     preflight_noop,
@@ -12206,7 +12212,7 @@ pub struct GeneratedPublicValidationMessage {
 pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessage] = &[
     GeneratedPublicValidationMessage { tag: 1, operation: "ValidateContract", request: "riffdb.v1.ValidateContractRequest", request_fields: 3, response: "riffdb.v1.ValidateContractResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 2, operation: "ExplainCommand", request: "riffdb.v1.ExplainCommandRequest", request_fields: 3, response: "riffdb.v1.ExplainCommandResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedPublicValidationMessage { tag: 3, operation: "DeployContract", request: "riffdb.v1.DeployContractRequest", request_fields: 5, response: "riffdb.v1.DeployContractResponse", response_fields: 8, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 3, operation: "DeployContract", request: "riffdb.v1.DeployContractRequest", request_fields: 6, response: "riffdb.v1.DeployContractResponse", response_fields: 8, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 4, operation: "GetActiveContract", request: "riffdb.v1.GetActiveContractRequest", request_fields: 1, response: "riffdb.v1.GetActiveContractResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 5, operation: "GetContractVersion", request: "riffdb.v1.GetContractVersionRequest", request_fields: 3, response: "riffdb.v1.GetContractVersionResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 6, operation: "ExecuteCommand", request: "riffdb.v1.ExecuteCommandRequest", request_fields: 4, response: "riffdb.v1.ExecuteCommandResponse", response_fields: 10, request_bytes: 8388608, response_bytes: 4194304 },

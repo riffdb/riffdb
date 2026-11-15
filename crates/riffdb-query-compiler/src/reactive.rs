@@ -251,19 +251,13 @@ impl<'a> Compiler<'a> {
                 .payload()
                 .fields()
                 .iter()
-                .map(|field| {
+                .filter_map(|field| {
                     Some((
                         field.name().to_owned(),
                         type_name(field.value_type(), self.contract)?,
                     ))
                 })
-                .collect::<Option<BTreeMap<_, _>>>()
-                .ok_or_else(|| {
-                    diagnostic(
-                        ReactiveCompileDiagnosticCode::InvalidEventField,
-                        selected.span(),
-                    )
-                })?;
+                .collect::<BTreeMap<_, _>>();
             common_fields = Some(match common_fields {
                 None => all_fields,
                 Some(existing) => existing
@@ -966,4 +960,101 @@ fn hex(bytes: &[u8]) -> String {
         write!(output, "{byte:02x}").expect("String writes cannot fail");
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use riffdb_contract_compiler::compile_contract_source;
+    use riffdb_reactive_syntax::parse_module;
+
+    use super::{ReactiveCompileDiagnosticCode, compile_reactive_module};
+
+    // req: EVL-007
+    #[test]
+    fn stream_allows_unselected_optional_event_fields_and_rejects_selected_optional_field() {
+        let contract = compile_contract_source(
+            r#"
+contract Ledger version 1 {
+  entity Account {
+    key (org_id: uuid, account_id: uuid)
+    field balance: i64
+  }
+
+  aggregate Accounts {
+    root Account
+    partition_by org_id
+    conflict_key (org_id, account_id)
+  }
+
+  event AccountUpdated {
+    partition_by (org_id)
+    org_id: uuid
+    account_id: uuid
+    new_balance: i64
+    v2_tag: optional<string<64>>
+  }
+
+  command OpenAccount {
+    input req_key: string<64>
+    input org_id: uuid
+    input account_id: uuid
+    input balance: i64
+    idempotency_key req_key
+    create Account(org_id, account_id) as account
+      else AlreadyOpen {}
+    set account.balance = balance
+    emit AccountUpdated {
+      org_id: org_id,
+      account_id: account_id,
+      new_balance: account.balance,
+      v2_tag: null,
+    }
+    return Opened {}
+  }
+}
+"#,
+        )
+        .expect("contract should compile");
+
+        let valid_reactive = parse_module(
+            r#"
+reactive AccountActivity version 1 {
+  stream AccountEvents($org_id: Account.org_id) {
+    partition (org_id = $org_id);
+    event AccountUpdated select (
+      org_id,
+      account_id,
+      new_balance
+    );
+  }
+}
+"#,
+        )
+        .expect("reactive module should parse");
+        compile_reactive_module(&valid_reactive, &contract, &[])
+            .expect("stream ignoring optional event field should compile");
+
+        let invalid_reactive = parse_module(
+            r#"
+reactive AccountActivity version 1 {
+  stream AccountEvents($org_id: Account.org_id) {
+    partition (org_id = $org_id);
+    event AccountUpdated select (
+      org_id,
+      account_id,
+      v2_tag
+    );
+  }
+}
+"#,
+        )
+        .expect("reactive module should parse");
+        let errors = compile_reactive_module(&invalid_reactive, &contract, &[])
+            .expect_err("selecting optional field in stream must fail closed");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].code(),
+            ReactiveCompileDiagnosticCode::TypeMismatch
+        );
+    }
 }

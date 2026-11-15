@@ -30,7 +30,22 @@ pub fn command_prefix_vector_fields_v1<'a>(
     command: &StoredCommandCapsuleV2,
     target: &EntityTarget,
 ) -> Result<impl Iterator<Item = FieldId> + 'a, CatalogError> {
-    require_bundle(bundle, command.base().commit().plan())?;
+    command_prefix_vector_fields_with_writer_v1(bundle, bundle, command, target)
+}
+
+/// Shimmed-writer variant of [`command_prefix_vector_fields_v1`].
+pub fn command_prefix_vector_fields_with_writer_v1<'a>(
+    plan_bundle: &ValidatedContractBundle,
+    writer_bundle: &'a ValidatedContractBundle,
+    command: &StoredCommandCapsuleV2,
+    target: &EntityTarget,
+) -> Result<impl Iterator<Item = FieldId> + 'a, CatalogError> {
+    require_bundle(plan_bundle, command.base().commit().plan())?;
+    if writer_bundle.lineage() != plan_bundle.lineage()
+        || writer_bundle.contract_version() < plan_bundle.contract_version()
+    {
+        return Err(corrupt());
+    }
     if !command
         .entity_transitions()
         .iter()
@@ -39,10 +54,10 @@ pub fn command_prefix_vector_fields_v1<'a>(
         return Err(corrupt());
     }
     let entity = target.entity_type_id();
-    if bundle.bundle().schema().entity(entity).is_none() {
+    if writer_bundle.bundle().schema().entity(entity).is_none() {
         return Err(corrupt());
     }
-    Ok(bundle
+    Ok(writer_bundle
         .bundle()
         .schema()
         .vector_production_specs()
@@ -52,7 +67,8 @@ pub fn command_prefix_vector_fields_v1<'a>(
 }
 
 pub(super) fn validate_supplied_images(
-    bundle: &ValidatedContractBundle,
+    plan_bundle: &ValidatedContractBundle,
+    writer_bundle: &ValidatedContractBundle,
     command: &StoredCommandCapsuleV2,
 ) -> Result<(), CatalogError> {
     let Some(prefix) = command.prefix_evidence() else {
@@ -69,12 +85,17 @@ pub(super) fn validate_supplied_images(
         let decoded =
             riffdb_storage_api::decode_vector_evidence_v1(bytes).map_err(|_| corrupt())?;
         let evidence = decoded.value();
-        if !command_prefix_vector_fields_v1(bundle, command, evidence.target())?
-            .any(|field| field == evidence.vector_field())
+        if !command_prefix_vector_fields_with_writer_v1(
+            plan_bundle,
+            writer_bundle,
+            command,
+            evidence.target(),
+        )?
+        .any(|field| field == evidence.vector_field())
         {
             return Err(corrupt());
         }
-        let production = bundle
+        let production = writer_bundle
             .bundle()
             .schema()
             .vector_production_spec(evidence.target().entity_type_id(), evidence.vector_field())
@@ -99,11 +120,30 @@ pub fn command_prefix_entity_vectors_v1<'a>(
     prior: Option<&'a StoredEntityRecordV1>,
     resolved: Option<&ResolvedExecutablePlan>,
 ) -> Result<CommandPrefixVectorChecksV1<'a>, CatalogError> {
-    require_bundle(bundle, command.base().commit().plan())?;
+    command_prefix_entity_vectors_with_writer_v1(
+        bundle, bundle, command, transition, prior, resolved,
+    )
+}
+
+/// Shimmed-writer variant of [`command_prefix_entity_vectors_v1`].
+pub fn command_prefix_entity_vectors_with_writer_v1<'a>(
+    plan_bundle: &ValidatedContractBundle,
+    writer_bundle: &'a ValidatedContractBundle,
+    command: &'a StoredCommandCapsuleV2,
+    transition: &'a CommittedEntityTransitionV1,
+    prior: Option<&'a StoredEntityRecordV1>,
+    resolved: Option<&ResolvedExecutablePlan>,
+) -> Result<CommandPrefixVectorChecksV1<'a>, CatalogError> {
+    require_bundle(plan_bundle, command.base().commit().plan())?;
+    if writer_bundle.lineage() != plan_bundle.lineage()
+        || writer_bundle.contract_version() < plan_bundle.contract_version()
+    {
+        return Err(corrupt());
+    }
     if !command.entity_transitions().contains(transition) {
         return Err(corrupt());
     }
-    let prior = checked_prior(command, transition, prior, resolved)?;
+    let prior = checked_prior(writer_bundle, command, transition, prior, resolved)?;
     let prefix = command.prefix_evidence().ok_or_else(corrupt)?;
     let offset = prefix
         .mutations()
@@ -118,16 +158,18 @@ pub fn command_prefix_entity_vectors_v1<'a>(
         .transpose()
         .map_err(|_| corrupt())?
         .map(|value| value.into_parts().0);
+    let writer_binding = DurableKeySchemaBindingV1::new(
+        writer_bundle.lineage().clone(),
+        writer_bundle.contract_version(),
+        writer_bundle.bundle_hash(),
+    );
     if next.as_ref().is_some_and(|row| {
-        row.target() != transition.target()
-            || !row
-                .schema_binding()
-                .matches_plan(command.base().commit().plan())
+        row.target() != transition.target() || row.schema_binding() != &writer_binding
     }) {
         return Err(corrupt());
     }
     Ok(CommandPrefixVectorChecksV1 {
-        bundle,
+        bundle: writer_bundle,
         plan: command.base().commit().plan(),
         target: transition.target(),
         sequence: command.commit_sequence(),

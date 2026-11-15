@@ -71,7 +71,7 @@ fn provider_catalog_probe_refuses_cold_and_stale_publication_without_decoding() 
     drop(held);
     drop(captured);
     drop(ordinary);
-    cache.write().unwrap().replace(None);
+    cache.write().unwrap().replace(None, None);
     drop(repository);
     assert_eq!(
         graph.budget.observation().unwrap().owned_bytes,
@@ -112,7 +112,7 @@ fn provider_catalog_probe_pressure_preserves_cold_publication_and_final_capture(
     drop(alias);
     drop(captured);
     drop(ordinary);
-    cache.write().unwrap().replace(None);
+    cache.write().unwrap().replace(None, None);
     assert!(graph.budget.observation().unwrap().owned_bytes > 8 * 1024 * 1024);
     drop(escaped);
     drop(repository);

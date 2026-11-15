@@ -76,8 +76,9 @@ use riffdb_types::{
 use crate::command_operations::{SubmittedValueMaterializationError, materialize_submitted_value};
 use crate::orchestration::AuditScope;
 use crate::query_discovery_operations::{
-    finish_discovery_result, finish_failure, finish_success, prepare_selected_contract,
-    prepare_selected_contract_for_query, read_active_query_module_for_discovery,
+    ensure_contract_within_serving_window, finish_discovery_result, finish_failure, finish_success,
+    prepare_selected_contract, prepare_selected_contract_for_query,
+    read_active_query_module_for_discovery,
 };
 use crate::wait::{ControlledWaitError, wait_with_control};
 use crate::{
@@ -3313,13 +3314,10 @@ async fn execute_named_query(
     let (bundle, active_snapshot, module, query_index) = if let Some(resolution) = fast_resolution {
         let (bundle, module, query_index) = resolution.into_parts();
         ensure_selected_hash(&request.contract, &bundle)?;
-        let active_snapshot = service
-            .providers
-            .catalog
-            .try_cached_active_catalog(context.control());
+        let active_snapshot = ensure_contract_within_serving_window(&service, &context, &bundle)?;
         (bundle, active_snapshot, module, query_index)
     } else {
-        let (bundle, active_snapshot) = prepare_selected_contract_for_query(
+        let (mut bundle, active_snapshot) = prepare_selected_contract_for_query(
             &service,
             &context,
             request.contract.selection(),
@@ -3327,15 +3325,36 @@ async fn execute_named_query(
         )
         .await?;
         ensure_selected_hash(&request.contract, &bundle)?;
-        let module = load_query_module(
+        let mut loaded = load_query_module(
             &service,
             &context,
             bundle.clone(),
             request.module_hash,
             OPERATION,
         )
-        .await?
-        .ok_or_else(|| {
+        .await?;
+        if loaded.is_none()
+            && matches!(request.contract.selection(), ContractSelection::Active)
+            && request.module_hash.is_some()
+            && let Some(active) = active_snapshot.as_ref()
+        {
+            for candidate in active.serving_window_bundles().iter().rev().skip(1) {
+                if let Some(found) = load_query_module(
+                    &service,
+                    &context,
+                    candidate.clone(),
+                    request.module_hash,
+                    OPERATION,
+                )
+                .await?
+                {
+                    bundle = candidate.clone();
+                    loaded = Some(found);
+                    break;
+                }
+            }
+        }
+        let module = loaded.ok_or_else(|| {
             application_validation_failure(
                 ValidationCode::InvalidValue,
                 ApplicationErrorCode::ModuleUnavailable,

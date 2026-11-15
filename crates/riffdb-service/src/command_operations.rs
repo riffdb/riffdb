@@ -267,6 +267,7 @@ impl CommandApplication for RiffDbService {
 }
 
 struct ActiveCommand {
+    snapshot: riffdb_catalog::ActiveCatalogSnapshot,
     resolved: ResolvedExecutablePlan,
     catalog_request: CatalogExecutablePlanRequest,
 }
@@ -450,15 +451,14 @@ async fn prepare_active_command(
     .ok_or_else(|| invalid_root(ValidationCode::InvalidValue))?;
 
     let pointer = snapshot.pointer();
-    if request
+    let requested_version = request
         .expected_contract_version()
-        .is_some_and(|expected| expected != pointer.contract_version())
-    {
+        .unwrap_or_else(|| pointer.contract_version());
+    let Some(target_bundle) = snapshot.serving_window_bundle(requested_version) else {
         return Err(PublicError::contract_mismatch(pointer.contract_version()).into());
-    }
+    };
 
-    let plan = snapshot
-        .bundle()
+    let plan = target_bundle
         .bundle()
         .commands()
         .iter()
@@ -466,16 +466,21 @@ async fn prepare_active_command(
         .cloned()
         .ok_or_else(|| invalid_root(ValidationCode::InvalidValue))?;
     let catalog_request = CatalogExecutablePlanRequest::new(
-        pointer.lineage().clone(),
-        pointer.contract_version(),
-        pointer.bundle_hash(),
+        target_bundle.lineage().clone(),
+        target_bundle.contract_version(),
+        target_bundle.bundle_hash(),
         plan.command_id(),
         plan.plan_hash(),
     );
     let resolved = snapshot
-        .resolve_active_command(plan.command_id(), plan.plan_hash())
+        .resolve_serving_command(
+            target_bundle.contract_version(),
+            plan.command_id(),
+            plan.plan_hash(),
+        )
         .map_err(|error| map_catalog_error(service, ServiceOperationV1::ExecuteCommand, error))?;
     Ok(ActiveCommand {
+        snapshot,
         resolved,
         catalog_request,
     })
@@ -817,10 +822,11 @@ async fn execute_mutation(
             },
         };
         let normalize_started = crate::command_census::stage_start();
-        let normalized = match normalize_command_input(
+        let normalized = match normalize_command_input_with_schema(
             selected.plan(),
             selected.bundle().bundle().schema(),
             active.resolved.plan(),
+            active.resolved.bundle().bundle().schema(),
             request.input(),
         ) {
             Ok(normalized) => normalized,
@@ -928,6 +934,7 @@ async fn execute_mutation(
         // evaluating the same material again.
         let resolved = selected;
         let outcome_catalog = CheckedOutcomeCatalog::from_resolved(&resolved);
+        let caller_outcome_catalog = CheckedOutcomeCatalog::from_resolved(&active.resolved);
         let idempotency_field = match resolved.plan().idempotency_input() {
             Some(field) => field,
             None => {
@@ -1121,13 +1128,38 @@ async fn execute_mutation(
                     outcome_catalog.tool_name.as_ref(),
                     |defect| service.internal_failure(ServiceOperationV1::ExecuteCommand, defect),
                     |outcome_id, value| {
-                        declared_outcome_view(
-                            service,
-                            ServiceOperationV1::ExecuteCommand,
-                            &outcome_catalog,
-                            outcome_id,
-                            value,
-                        )
+                        if selected_request.version() != active.catalog_request.version() {
+                            let (projected_id, projected_value) = active
+                                .snapshot
+                                .project_declared_outcome_for_command(
+                                    selected_request.version(),
+                                    active.catalog_request.version(),
+                                    active.catalog_request.command_id(),
+                                    outcome_id,
+                                    &value,
+                                )
+                                .map_err(|_| {
+                                    service.internal_failure(
+                                        ServiceOperationV1::ExecuteCommand,
+                                        InternalDefect::ProofMismatch,
+                                    )
+                                })?;
+                            declared_outcome_view(
+                                service,
+                                ServiceOperationV1::ExecuteCommand,
+                                &caller_outcome_catalog,
+                                projected_id,
+                                projected_value,
+                            )
+                        } else {
+                            declared_outcome_view(
+                                service,
+                                ServiceOperationV1::ExecuteCommand,
+                                &outcome_catalog,
+                                outcome_id,
+                                value,
+                            )
+                        }
                     },
                 ) {
                     Ok(mapped) => mapped,
@@ -1276,15 +1308,42 @@ async fn resolve_command_outcome(
             if active.pointer().lineage() != lineage {
                 return Err(invalid_root(ValidationCode::InvalidValue).into());
             }
-            let command = active
-                .bundle()
-                .bundle()
-                .commands()
+            let command_id = active
+                .serving_window_bundles()
                 .iter()
-                .find(|plan| !plan.is_reimport() && plan.name() == source_command.as_str())
-                .filter(|plan| plan.execution_class() == ExecutionClass::IdempotentMutation)
+                .rev()
+                .find_map(|member| {
+                    member
+                        .bundle()
+                        .commands()
+                        .iter()
+                        .find(|plan| !plan.is_reimport() && plan.name() == source_command.as_str())
+                        .filter(|plan| plan.execution_class() == ExecutionClass::IdempotentMutation)
+                        .map(CommandPlan::command_id)
+                })
+                .or_else(|| {
+                    active
+                        .bundle()
+                        .bundle()
+                        .ledger()
+                        .allocations()
+                        .iter()
+                        .find(|allocation| {
+                            allocation.namespace().tag()
+                                == riffdb_contract_ir::StableIdNamespaceTag::Command
+                                && allocation.namespace().owner_kind() == 0
+                                && allocation.namespace().owner_ids().is_empty()
+                        })
+                        .and_then(|allocation| {
+                            allocation
+                                .entries()
+                                .iter()
+                                .find(|entry| entry.name() == source_command.as_str())
+                        })
+                        .and_then(|entry| CommandId::new(entry.id()))
+                })
                 .ok_or_else(|| invalid_root(ValidationCode::InvalidValue))?;
-            (lineage.clone(), command.command_id())
+            (lineage.clone(), command_id)
         }
         ResolveCommandOutcomeSelectorRef::Locator(locator) => {
             (locator.lineage().clone(), locator.command_id())
@@ -1702,6 +1761,22 @@ fn normalize_command_input(
     active: &CommandPlan,
     submitted: &SubmittedRecord,
 ) -> Result<CanonicalRecord, InputPreparationError> {
+    normalize_command_input_with_schema(
+        selected,
+        selected_schema,
+        active,
+        selected_schema,
+        submitted,
+    )
+}
+
+fn normalize_command_input_with_schema(
+    selected: &CommandPlan,
+    selected_schema: &SchemaIr,
+    active: &CommandPlan,
+    active_schema: &SchemaIr,
+    submitted: &SubmittedRecord,
+) -> Result<CanonicalRecord, InputPreparationError> {
     if selected.command_id() != active.command_id() {
         return Err(InputPreparationError::Integrity);
     }
@@ -1775,8 +1850,9 @@ fn normalize_command_input(
         }
 
         let mut path = vec![ValidationPathSegment::Field(field_id)];
-        match materialize_value(
+        match materialize_value_with_fallback(
             selected_schema,
+            Some(active_schema),
             declared.value_type(),
             field.value(),
             &mut path,
@@ -2115,6 +2191,16 @@ fn materialize_value(
     value: &SubmittedValue,
     path: &mut Vec<ValidationPathSegment>,
 ) -> Result<CanonicalValue, MaterializationError> {
+    materialize_value_with_fallback(schema, None, value_type, value, path)
+}
+
+fn materialize_value_with_fallback(
+    schema: &SchemaIr,
+    fallback_schema: Option<&SchemaIr>,
+    value_type: &ValueType,
+    value: &SubmittedValue,
+    path: &mut Vec<ValidationPathSegment>,
+) -> Result<CanonicalValue, MaterializationError> {
     if matches!(value, SubmittedValue::Null) {
         return if value_type.is_optional() {
             Ok(CanonicalValue::Null)
@@ -2123,7 +2209,7 @@ fn materialize_value(
         };
     }
     if let Some(inner) = value_type.optional_inner() {
-        return materialize_value(schema, inner, value, path);
+        return materialize_value_with_fallback(schema, fallback_schema, inner, value, path);
     }
     match (value_type.tag(), value) {
         (ValueTypeTag::Bool, SubmittedValue::Bool(value)) => Ok(CanonicalValue::Bool(*value)),
@@ -2246,17 +2332,25 @@ fn materialize_value(
                     else {
                         return Err(public_materialization(ValidationCode::InvalidValue, path));
                     };
-                    if name.is_some_and(|name| name.as_str() != variant.name()) {
-                        return Err(public_materialization(ValidationCode::InvalidValue, path));
+                    if let Some(name) = name {
+                        let fallback_matches = fallback_schema
+                            .and_then(|s| s.enumeration(expected_type))
+                            .and_then(|e| e.variants().iter().find(|v| v.id() == variant_id))
+                            .is_some_and(|v| v.name() == name.as_str());
+                        if name.as_str() != variant.name() && !fallback_matches {
+                            return Err(public_materialization(ValidationCode::InvalidValue, path));
+                        }
                     }
                     variant
                 }
                 (None, None, Some(name)) => {
-                    let Some(variant) = enumeration
-                        .variants()
-                        .iter()
-                        .find(|variant| variant.name() == name.as_str())
-                    else {
+                    let fallback_id = fallback_schema
+                        .and_then(|s| s.enumeration(expected_type))
+                        .and_then(|e| e.variants().iter().find(|v| v.name() == name.as_str()))
+                        .map(|variant| variant.id());
+                    let Some(variant) = enumeration.variants().iter().find(|variant| {
+                        variant.name() == name.as_str() || Some(variant.id()) == fallback_id
+                    }) else {
                         return Err(public_materialization(ValidationCode::InvalidValue, path));
                     };
                     variant
@@ -2275,10 +2369,16 @@ fn materialize_value(
             let enumeration = schema
                 .enumeration(expected_type)
                 .ok_or(MaterializationError::Integrity)?;
+            let fallback_id = fallback_schema
+                .and_then(|s| s.enumeration(expected_type))
+                .and_then(|e| e.variants().iter().find(|v| v.name() == actual.as_str()))
+                .map(|variant| variant.id());
             let variant = enumeration
                 .variants()
                 .iter()
-                .find(|variant| variant.name() == actual.as_str())
+                .find(|variant| {
+                    variant.name() == actual.as_str() || Some(variant.id()) == fallback_id
+                })
                 .ok_or_else(|| public_materialization(ValidationCode::InvalidValue, path))?;
             Ok(CanonicalValue::Enum {
                 type_id: expected_type,

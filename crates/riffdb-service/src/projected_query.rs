@@ -45,7 +45,8 @@ use riffdb_types::{
 use crate::columnar_notification::ColumnarWake;
 use crate::orchestration::AuditScope;
 use crate::query_discovery_operations::{
-    finish_failure, finish_success, prepare_selected_contract,
+    ensure_contract_within_serving_window, finish_failure, finish_success,
+    prepare_selected_contract,
 };
 use crate::symbolic_query::SymbolicContractSelector;
 use crate::{
@@ -506,6 +507,12 @@ async fn execute_projected_query(
             .await?;
     if !request.contract().matches(&bundle) {
         return Err(PublicError::contract_mismatch(bundle.contract_version()).into());
+    }
+    if matches!(
+        request.contract().selection(),
+        crate::ContractSelection::Exact { .. }
+    ) {
+        ensure_contract_within_serving_window(service, &context, &bundle)?;
     }
 
     let definition = match columnar.definition(request.projection_name()) {

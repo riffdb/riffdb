@@ -739,7 +739,7 @@ fn only_catalog_adapters_import_catalog_and_storage_never_imports_ir() {
 
     // Prefix validation is a read-only catalog call; it cannot drive migration.
     let prefix = read(prefix_catalog);
-    assert!(prefix.contains("validate_command_prefix_index_images_v1"));
+    assert!(prefix.contains("validate_command_prefix_index_images_with_writer_v1"));
     assert!(!prefix.contains("CatalogIndexMigration"));
     let migration = read(migration_backend);
     assert!(migration.contains("CatalogIndexMigrationBackend"));

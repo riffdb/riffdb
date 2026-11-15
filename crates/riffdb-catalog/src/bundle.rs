@@ -214,6 +214,7 @@ impl ValidatedContractBundle {
             bundle: self.clone(),
             lineage_proof,
             executing_ordinal,
+            forward_shim: None,
         })
     }
 }
@@ -254,6 +255,7 @@ pub struct ResolvedExecutablePlan {
     bundle: ValidatedContractBundle,
     lineage_proof: riffdb_types::OwnedCapacitySharedV1<LineageMaterializationProof>,
     executing_ordinal: u16,
+    forward_shim: Option<riffdb_types::OwnedCapacitySharedV1<crate::ForwardCommandShimV1>>,
 }
 
 impl ResolvedExecutablePlan {
@@ -273,6 +275,30 @@ impl ResolvedExecutablePlan {
     #[must_use]
     pub const fn bundle(&self) -> &ValidatedContractBundle {
         &self.bundle
+    }
+
+    /// Terminal active bundle (`v_active`) of the catalog lineage owning this plan.
+    #[must_use]
+    pub fn active_bundle(&self) -> &ValidatedContractBundle {
+        self.lineage_proof.terminal()
+    }
+
+    /// Terminal active schema binding (`v_active`) for committed entity and index writes.
+    #[must_use]
+    pub fn active_schema_binding(&self) -> DurableKeySchemaBindingV1 {
+        let active = self.active_bundle();
+        DurableKeySchemaBindingV1::new(
+            active.lineage().clone(),
+            active.contract_version(),
+            active.bundle_hash(),
+        )
+    }
+
+    /// Compiler-synthesized `v_old -> ... -> v_active` forward command shim when
+    /// executing a predecessor plan inside `[v_floor .. v_active)`.
+    #[must_use]
+    pub fn forward_shim(&self) -> Option<&crate::ForwardCommandShimV1> {
+        self.forward_shim.as_deref()
     }
 
     pub(crate) fn lineage_proof(
@@ -295,6 +321,7 @@ impl fmt::Debug for ResolvedExecutablePlan {
             .field("lineage_proof", &"[CHECKED]")
             .field("lineage_bundle_count", &self.lineage_proof.bundle_count())
             .field("executing_ordinal", &self.executing_ordinal)
+            .field("has_forward_shim", &self.forward_shim.is_some())
             .finish()
     }
 }
@@ -307,11 +334,17 @@ struct ActiveCatalogPublished {
     lineage_proof: riffdb_types::OwnedCapacitySharedV1<LineageMaterializationProof>,
     serving_floor_ordinal: u16,
     active_plans: riffdb_types::OwnedCapacitySharedV1<ActiveCommandPlanMap>,
+    serving_shims: riffdb_types::OwnedCapacitySharedV1<ServingCommandShimMap>,
     lifecycle: riffdb_types::OwnedCapacityLifecycleV1,
 }
 
 struct ActiveCommandPlanMap {
     plans: BTreeMap<CommandId, riffdb_types::OwnedCapacitySharedV1<CommandPlan>>,
+    lifecycle: riffdb_types::OwnedCapacityLifecycleV1,
+}
+
+struct ServingCommandShimMap {
+    shims: BTreeMap<u16, riffdb_types::OwnedCapacitySharedV1<crate::ForwardCommandShimV1>>,
     lifecycle: riffdb_types::OwnedCapacityLifecycleV1,
 }
 
@@ -342,8 +375,8 @@ impl ActiveCatalogSnapshot {
             ));
         }
         let persisted_floor = repository.read_serving_floor_version(pointer.lineage())?;
-        let serving_floor_ordinal =
-            compute_serving_floor_ordinal(lineage_proof.bundles(), persisted_floor)?;
+        let (serving_floor_ordinal, serving_shims) =
+            compute_serving_floor_and_shims(repository, lineage_proof.bundles(), persisted_floor)?;
         let active_plans = bundle
             .bundle()
             .commands()
@@ -363,6 +396,10 @@ impl ActiveCatalogSnapshot {
                 serving_floor_ordinal,
                 active_plans: riffdb_types::OwnedCapacitySharedV1::new(ActiveCommandPlanMap {
                     plans: active_plans,
+                    lifecycle: riffdb_types::OwnedCapacityLifecycleV1::default(),
+                }),
+                serving_shims: riffdb_types::OwnedCapacitySharedV1::new(ServingCommandShimMap {
+                    shims: serving_shims,
                     lifecycle: riffdb_types::OwnedCapacityLifecycleV1::default(),
                 }),
                 lifecycle: riffdb_types::OwnedCapacityLifecycleV1::default(),
@@ -422,9 +459,16 @@ impl ActiveCatalogSnapshot {
                 bundle: bundle.clone(),
                 lineage_proof: self.published.lineage_proof.clone(),
                 executing_ordinal: ordinal,
+                forward_shim: None,
             });
         }
-        bundle.resolve_plan_with_proof(reference, self.published.lineage_proof.clone(), ordinal)
+        let mut resolved = bundle.resolve_plan_with_proof(
+            reference,
+            self.published.lineage_proof.clone(),
+            ordinal,
+        )?;
+        resolved.forward_shim = self.published.serving_shims.shims.get(&ordinal).cloned();
+        Ok(resolved)
     }
 
     /// Resolves a command owned by this exact active bundle.
@@ -440,6 +484,57 @@ impl ActiveCatalogSnapshot {
             command_id,
             command_plan_hash,
         ))
+    }
+
+    /// Resolves an executable command plan owned by any bundle inside the active
+    /// serving window `[v_floor ..= v_active]`, attaching its `ForwardCommandShimV1`
+    /// when `version < v_active`.
+    pub fn resolve_serving_command(
+        &self,
+        version: ContractVersion,
+        command_id: CommandId,
+        command_plan_hash: PlanHash,
+    ) -> Result<ResolvedExecutablePlan, CatalogError> {
+        let bundle = self
+            .serving_window_bundle(version)
+            .ok_or_else(|| CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch))?;
+        self.resolve_plan(&ExecutablePlanRef::new(
+            bundle.lineage().clone(),
+            bundle.contract_version(),
+            bundle.bundle_hash(),
+            command_id,
+            command_plan_hash,
+        ))
+    }
+
+    /// Resolves an exact [`ExecutablePlanRef`] only if it belongs to `[v_floor ..= v_active]`.
+    pub fn resolve_serving_plan(
+        &self,
+        reference: &ExecutablePlanRef,
+    ) -> Result<ResolvedExecutablePlan, CatalogError> {
+        if reference.contract_lineage() != self.pointer().lineage()
+            || self
+                .serving_window_exact_bundle(
+                    reference.contract_version(),
+                    reference.contract_bundle_hash(),
+                )
+                .is_none()
+        {
+            return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
+        }
+        self.resolve_plan(reference)
+    }
+
+    /// Resolves any historical [`ExecutablePlanRef`] in the active lineage
+    /// (including retired versions `< v_floor`) for read-only replay/inspection.
+    pub fn resolve_lineage_plan(
+        &self,
+        reference: &ExecutablePlanRef,
+    ) -> Result<ResolvedExecutablePlan, CatalogError> {
+        if reference.contract_lineage() != self.pointer().lineage() {
+            return Err(CatalogError::new(CatalogErrorKind::UnknownExecutablePlan));
+        }
+        self.resolve_plan(reference)
     }
 
     /// Lowest admitted contract version in the active serving window (`v_floor`).
@@ -477,6 +572,85 @@ impl ActiveCatalogSnapshot {
     ) -> Option<&ValidatedContractBundle> {
         self.serving_window_bundle(version)
             .filter(|bundle| bundle.bundle_hash() == bundle_hash)
+    }
+
+    /// Resolves any historical or active bundle in the active lineage by `ContractVersion`.
+    #[must_use]
+    pub fn lineage_bundle(&self, version: ContractVersion) -> Option<&ValidatedContractBundle> {
+        let bundles = self.published.lineage_proof.bundles();
+        let index = bundles
+            .binary_search_by_key(&version, ValidatedContractBundle::contract_version)
+            .ok()?;
+        bundles.get(index)
+    }
+
+    /// Projects a durable `DeclaredOutcome` committed under `source_version` to
+    /// `target_version`'s declared `OutcomeSchema` by numeric `StableIdentity`,
+    /// applying composed forward entity shims when `source_version < target_version`
+    /// and omitting unknown newer fields when `source_version > target_version`.
+    pub fn project_declared_outcome_for_command(
+        &self,
+        source_version: ContractVersion,
+        target_version: ContractVersion,
+        command_id: CommandId,
+        outcome_id: riffdb_types::OutcomeId,
+        value: &riffdb_types::CanonicalRecord,
+    ) -> Result<(riffdb_types::OutcomeId, riffdb_types::CanonicalRecord), CatalogError> {
+        if source_version == target_version {
+            return Ok((outcome_id, value.clone()));
+        }
+        let outcome = riffdb_storage_api::DeclaredOutcome::new(outcome_id, value.clone())
+            .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
+        let source_bundle = self
+            .lineage_bundle(source_version)
+            .ok_or_else(|| CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch))?;
+        let target_bundle = self
+            .lineage_bundle(target_version)
+            .ok_or_else(|| CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch))?;
+        let source_plan = source_bundle
+            .bundle()
+            .command(command_id)
+            .ok_or_else(|| CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch))?;
+        let target_plan = target_bundle
+            .bundle()
+            .command(command_id)
+            .ok_or_else(|| CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch))?;
+        let partial_shim = if source_version < target_version {
+            let bundles = self.published.lineage_proof.bundles();
+            let source_ordinal = bundles
+                .binary_search_by_key(&source_version, ValidatedContractBundle::contract_version)
+                .ok()
+                .and_then(|idx| u16::try_from(idx).ok());
+            source_ordinal
+                .and_then(|ordinal| self.published.serving_shims.shims.get(&ordinal))
+                .map(|full_shim| {
+                    let hops = full_shim
+                        .hops()
+                        .iter()
+                        .filter(|hop| hop.target_version() <= target_version)
+                        .cloned()
+                        .collect();
+                    crate::ForwardCommandShimV1::new(
+                        source_version,
+                        DurableKeySchemaBindingV1::new(
+                            target_bundle.lineage().clone(),
+                            target_bundle.contract_version(),
+                            target_bundle.bundle_hash(),
+                        ),
+                        hops,
+                    )
+                })
+        } else {
+            None
+        };
+        let projected = crate::project_declared_outcome(
+            target_bundle,
+            source_plan,
+            target_plan,
+            partial_shim.as_ref(),
+            &outcome,
+        )?;
+        Ok((projected.outcome_id(), projected.value().clone()))
     }
 
     /// Loads the complete [`CatalogServingWindowV1`] with each member's pinned active query module.
@@ -670,31 +844,110 @@ impl ActiveCatalogSnapshot {
     }
 }
 
-fn compute_serving_floor_ordinal(
+fn compute_serving_floor_and_shims<R: CatalogRepository>(
+    repository: &R,
     bundles: &[ValidatedContractBundle],
     persisted_floor: Option<ContractVersion>,
-) -> Result<u16, CatalogError> {
+) -> Result<
+    (
+        u16,
+        BTreeMap<u16, riffdb_types::OwnedCapacitySharedV1<crate::ForwardCommandShimV1>>,
+    ),
+    CatalogError,
+> {
     let Some(active_index) = bundles.len().checked_sub(1) else {
         return Err(CatalogError::new(
             CatalogErrorKind::InvalidHistoricalEvidence,
         ));
     };
-    let mut floor_index = 0usize;
-    for index in 0..active_index {
-        if !transition_preserves_serving_floor(&bundles[index], &bundles[index + 1]) {
-            floor_index = index + 1;
-        }
-    }
     let cap_floor = (active_index + 1).saturating_sub(MAX_ACTIVE_SERVING_VERSIONS);
-    floor_index = floor_index.max(cap_floor);
+    let mut floor_index = cap_floor;
     if let Some(persisted) = persisted_floor {
         let persisted_index = bundles
             .binary_search_by_key(&persisted, ValidatedContractBundle::contract_version)
             .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
         floor_index = floor_index.max(persisted_index);
     }
-    u16::try_from(floor_index)
-        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))
+
+    let initial_floor = floor_index;
+    let mut hop_tables: Vec<Option<crate::ForwardStepTableV1>> =
+        vec![None; active_index.saturating_sub(initial_floor)];
+    for index in initial_floor..active_index {
+        let parent = &bundles[index];
+        let candidate = &bundles[index + 1];
+        if !transition_preserves_serving_floor(parent, candidate) {
+            floor_index = index + 1;
+            continue;
+        }
+        let migration = if let Some(edge) =
+            repository.read_contract_migration_edge(parent.bundle_hash())?
+        {
+            let migration_hash = edge.retirement().artifacts().migration();
+            if let Some(bytes) = repository.read_contract_migration_bundle(migration_hash)? {
+                let decoded = riffdb_contract_ir::MigrationBundleV1::decode(&bytes)
+                    .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+                if decoded.bundle_hash() != migration_hash {
+                    return Err(CatalogError::new(
+                        CatalogErrorKind::InvalidHistoricalEvidence,
+                    ));
+                }
+                Some(decoded)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match crate::ForwardStepTableV1::from_hop(parent, candidate, migration.as_ref()) {
+            Some(step_table) => {
+                let slot = index - initial_floor;
+                if let Some(target_slot) = hop_tables.get_mut(slot) {
+                    *target_slot = Some(step_table);
+                }
+            }
+            None => {
+                floor_index = index + 1;
+            }
+        }
+    }
+
+    let active_bundle = &bundles[active_index];
+    let active_binding = DurableKeySchemaBindingV1::new(
+        active_bundle.lineage().clone(),
+        active_bundle.contract_version(),
+        active_bundle.bundle_hash(),
+    );
+    let mut shims = BTreeMap::new();
+    for (index, member_bundle) in bundles
+        .iter()
+        .enumerate()
+        .take(active_index)
+        .skip(floor_index)
+    {
+        let mut hops = Vec::with_capacity(active_index - index);
+        for hop_index in index..active_index {
+            let step = hop_tables
+                .get(hop_index - initial_floor)
+                .and_then(Option::as_ref)
+                .cloned()
+                .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+            hops.push(step);
+        }
+        let ordinal = u16::try_from(index)
+            .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+        shims.insert(
+            ordinal,
+            riffdb_types::OwnedCapacitySharedV1::new(crate::ForwardCommandShimV1::new(
+                member_bundle.contract_version(),
+                active_binding.clone(),
+                hops,
+            )),
+        );
+    }
+
+    let floor_ordinal = u16::try_from(floor_index)
+        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+    Ok((floor_ordinal, shims))
 }
 
 fn load_member_active_query_module<Q: QueryModuleRepository>(

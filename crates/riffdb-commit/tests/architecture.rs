@@ -99,7 +99,8 @@ fn migration_mutation_and_cutover_calls_are_commit_owned() {
         "MigrationRowMutation::new(",
         "MigrationBatch::new(",
         ".apply_migration_batch(batch)",
-        ".finalize_migration(MigrationCutover::new(",
+        ".finalize_migration(",
+        "MigrationCutover::new(",
     ] {
         assert!(
             MIGRATION_SOURCE.contains(required),
@@ -401,12 +402,22 @@ fn command_validation_seals_one_exact_attempt_before_index_or_record_authority()
     let materializer = production
         .split_once("fn materialize_current_entity_record(")
         .and_then(|(_, rest)| {
-            rest.split_once("\nfn validate_post_image_and_project")
+            rest.split_once("\nfn validate_exact_record(")
                 .map(|(body, _)| body)
         })
         .expect("current-record materializer");
     assert!(materializer.contains("record.schema_binding().matches_plan(plan)"));
     assert!(!materializer.contains("None if field.value_type().is_optional()"));
+
+    let binding_materializer = production
+        .split_once("fn materialize_current_entity_record_for_binding(")
+        .and_then(|(_, rest)| {
+            rest.split_once("\nfn validate_post_image_and_project_binding(")
+                .map(|(body, _)| body)
+        })
+        .expect("binding-scoped current-record materializer");
+    assert!(binding_materializer.contains("record.schema_binding() != expected_binding"));
+    assert!(!binding_materializer.contains("None if field.value_type().is_optional()"));
 
     let validation = production
         .split_once("fn validate_transaction_current_command_parts(")
@@ -444,7 +455,7 @@ fn command_validation_seals_one_exact_attempt_before_index_or_record_authority()
         "current.ranges().len() != expected_ranges.len()",
         "target != observation.target()",
         "validate_evaluated_output(",
-        "validate_post_image_and_project(",
+        "validate_post_image_and_project_binding(",
         "materialize_current_entity_record(",
         // ADR-0107 collection slots resolve against the exact normalized input
         // through the pure invariant evaluator. The proof is derived once per

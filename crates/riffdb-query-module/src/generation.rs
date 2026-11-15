@@ -1349,8 +1349,18 @@ pub fn generate_mcp_commands(
                     "cancel_requested": {"type": "boolean"},
                     "retry_count": {"type": "integer", "minimum": 0},
                     "step_count": {"type": "integer", "minimum": 0},
-                    "terminal_outcome_name": {"type": ["string", "null"]},
-                    "diagnostic_reason": {"type": ["string", "null"]},
+                    "terminal_outcome_name": {
+                        "anyOf": [
+                            {"maxLength": 128, "type": "string"},
+                            {"type": "null"}
+                        ]
+                    },
+                    "diagnostic_reason": {
+                        "anyOf": [
+                            {"maxLength": 128, "type": "string"},
+                            {"type": "null"}
+                        ]
+                    },
                     "step_ledger_json": {"type": "string", "maxLength": 65536},
                     "terminal_outcome_json": {"type": "string", "maxLength": 65536}
                 },
@@ -1379,8 +1389,8 @@ pub fn generate_mcp_commands(
             .map_err(|_| McpToolGenerationError::InvalidSchema)?;
         let result_schema = serde_json::to_string(&result_schema_val)
             .map_err(|_| McpToolGenerationError::InvalidSchema)?;
-        let input_schema_hash: [u8; 32] = Sha256::digest(input_schema.as_bytes()).into();
-        let outcome_schema_hash: [u8; 32] = Sha256::digest(result_schema.as_bytes()).into();
+        let input_schema_hash = *riffdb_types::hash_schema(input_schema.as_bytes()).as_bytes();
+        let outcome_schema_hash = *riffdb_types::hash_schema(result_schema.as_bytes()).as_bytes();
         let command_id = 1_000_000 + u32::try_from(idx + 1).unwrap_or(1);
         out.push(GeneratedMcpCommand {
             command_id,

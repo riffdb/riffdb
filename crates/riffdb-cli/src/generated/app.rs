@@ -84,7 +84,7 @@ use crate::output::{
     follower_failover_uncertain, local_error, local_error_with, local_error_with_hint,
     maintenance_uncertain, render_archive_restore_maintenance_start, render_bootstrap,
     render_commit, render_compilation_diagnostics, render_contract_deploy,
-    render_contract_migration_operation, render_contract_migration_start,
+    render_contract_migration_operation, render_contract_migration_start_with_notice,
     render_contract_validation, render_create_maintenance_start, render_entity, render_execution,
     render_follower_status, render_health, render_installation_observation,
     render_installation_start, render_maintenance_operation, render_normal_create, render_outcome,
@@ -1317,6 +1317,8 @@ struct ProjectPushReview<'a> {
     message: &'static str,
     proposed_lock_hash: &'a str,
     recovery: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_cutover_notice: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1406,18 +1408,26 @@ async fn project_push(
                 Err(error) => return project_error(identity, &ProjectError::Scaffold(error)),
             };
         let proposed = hex(preview.identity().as_bytes());
+        let breaking_cutover = preview.breaking_client_cutover();
+        let cutover_notice = breaking_cutover.then_some("[breaking_client_cutover]");
         match push_ceremony(current.as_deref(), &proposed, accepted_lock) {
             PushCeremony::AcceptanceRequired => {
+                let message = if breaking_cutover {
+                    "[breaking_client_cutover] the compiler-owned application identity changed, advances the serving floor, and requires exact acceptance"
+                } else {
+                    "the compiler-owned application identity changed and requires exact acceptance"
+                };
                 return local_error_with(
                     identity,
                     &ProjectPushReview {
                         code: "project_push_acceptance_required",
-                        message: "the compiler-owned application identity changed and requires exact acceptance",
+                        message,
                         proposed_lock_hash: &proposed,
                         recovery: "riffdb push --accept-lock <proposed_lock_hash>",
+                        client_cutover_notice: cutover_notice,
                     },
                     "project_push_acceptance_required",
-                    "the compiler-owned application identity changed and requires exact acceptance",
+                    message,
                     1,
                 );
             }
@@ -1429,6 +1439,7 @@ async fn project_push(
                         message: "the accepted application identity does not match the exact proposal",
                         proposed_lock_hash: &proposed,
                         recovery: "review the proposal and rerun riffdb push with its exact hash",
+                        client_cutover_notice: cutover_notice,
                     },
                     "project_push_acceptance_mismatch",
                     "the accepted application identity does not match the exact proposal",
@@ -1454,11 +1465,12 @@ async fn project_push(
             return project_error(identity, &ProjectError::Scaffold(error));
         }
         if migration_required_from_preview && !migrate {
-            return local_error(
-                identity,
-                "project_migration_required",
-                "the accepted successor requires staged migration; run `riffdb migrate plan`",
-            );
+            let message = if breaking_cutover {
+                "[breaking_client_cutover] the accepted successor requires staged migration and advances the serving floor; run `riffdb migrate plan`"
+            } else {
+                "the accepted successor requires staged migration; run `riffdb migrate plan`"
+            };
+            return local_error(identity, "project_migration_required", message);
         }
         if explicit_version_required {
             return local_error(
@@ -2272,6 +2284,7 @@ async fn migration_command(
                     );
                 }
             };
+            let breaking_cutover = submission.breaking_client_cutover();
             let (candidate, migration, _) = submission.into_parts();
             let check = match CheckContractMigration::new(operation_id, candidate, migration) {
                 Ok(value) => value,
@@ -2282,10 +2295,11 @@ async fn migration_command(
                 .check_contract_migration_with_retry(&check, attempts, &metadata)
                 .await
             {
-                Ok(response) => render_contract_migration_start(
+                Ok(response) => render_contract_migration_start_with_notice(
                     identity,
                     response.disposition,
                     response.operation.as_ref(),
+                    breaking_cutover,
                 ),
                 Err(ClientError::OutcomeUnknown(_)) => {
                     crate::output::migration_uncertain(identity, operation_id)
@@ -2334,6 +2348,7 @@ async fn migration_command(
                     );
                 }
             };
+            let breaking_cutover = submission.breaking_client_cutover();
             let (candidate, migration, migration_hash) = submission.into_parts();
             if confirmed != migration_hash {
                 return local_error(
@@ -2352,10 +2367,11 @@ async fn migration_command(
                 .apply_contract_migration_with_retry(&apply, attempts, &metadata)
                 .await
             {
-                Ok(response) => render_contract_migration_start(
+                Ok(response) => render_contract_migration_start_with_notice(
                     identity,
                     response.disposition,
                     response.operation.as_ref(),
+                    breaking_cutover,
                 ),
                 Err(ClientError::OutcomeUnknown(_)) => {
                     crate::output::migration_uncertain(identity, operation_id)
@@ -2406,6 +2422,7 @@ async fn migration_command(
                     );
                 }
             };
+            let breaking_cutover = submission.breaking_client_cutover();
             let (candidate, migration, migration_hash) = submission.into_parts();
             let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
             if operation_id.is_none() {
@@ -2432,10 +2449,11 @@ async fn migration_command(
                             op.phase == v1::ContractMigrationPhase::Succeeded as i32
                         });
                         if !succeeded {
-                            return render_contract_migration_start(
+                            return render_contract_migration_start_with_notice(
                                 CommandIdentity::MigrationCheck,
                                 response.disposition,
                                 response.operation.as_ref(),
+                                breaking_cutover,
                             );
                         }
                     }
@@ -2461,10 +2479,11 @@ async fn migration_command(
                 .apply_contract_migration_with_retry(&apply, attempts, &metadata)
                 .await
             {
-                Ok(response) => render_contract_migration_start(
+                Ok(response) => render_contract_migration_start_with_notice(
                     identity,
                     response.disposition,
                     response.operation.as_ref(),
+                    breaking_cutover,
                 ),
                 Err(ClientError::OutcomeUnknown(_)) => {
                     crate::output::migration_uncertain(identity, apply_operation_id)
@@ -2967,6 +2986,7 @@ async fn application_command(
                 expected_active_bundle_hash: locked_parent
                     .map_or_else(Vec::new, |parent| parent.bundle_hash().as_bytes().to_vec()),
                 expected_candidate_bundle_hash: locked.contract().bundle_hash().as_bytes().to_vec(),
+                retire_serving_versions_before: None,
             },
             &metadata,
         )
@@ -8232,6 +8252,49 @@ async fn contract_command(
                 expected_active_version,
                 expected_active_bundle_hash: Vec::new(),
                 expected_candidate_bundle_hash: Vec::new(),
+                retire_serving_versions_before: None,
+            };
+            match client.deploy_contract(request, &metadata).await {
+                Ok(response) => render_contract_deploy(&response),
+                Err(error) => client_error(CommandIdentity::ContractDeploy, &error),
+            }
+        }
+        ContractCommand::RetireBefore {
+            version,
+            expected_version,
+        } => {
+            let Some(retire_before) = version.parse::<u64>().ok().filter(|value| *value >= 1)
+            else {
+                return invalid_input(CommandIdentity::ContractDeploy);
+            };
+            let expected_active_version =
+                match parse_expected_active_version(expected_version.as_deref()) {
+                    Ok(value) => value,
+                    Err(()) => return invalid_input(CommandIdentity::ContractDeploy),
+                };
+            if expected_active_version.is_some_and(|expected| retire_before > expected) {
+                return invalid_input(CommandIdentity::ContractDeploy);
+            }
+            let metadata =
+                match required_metadata(CommandIdentity::ContractDeploy, config, environment) {
+                    Ok(metadata) => metadata,
+                    Err(terminal) => return terminal,
+                };
+            let mut client = match connect(config).await {
+                Ok(client) => client,
+                Err(error) => return client_error(CommandIdentity::ContractDeploy, &error),
+            };
+            let request_id = match request_id() {
+                Ok(request_id) => request_id,
+                Err(error) => return client_error(CommandIdentity::ContractDeploy, &error),
+            };
+            let request = v1::DeployContractRequest {
+                request_id,
+                source: String::new(),
+                expected_active_version,
+                expected_active_bundle_hash: Vec::new(),
+                expected_candidate_bundle_hash: Vec::new(),
+                retire_serving_versions_before: Some(retire_before),
             };
             match client.deploy_contract(request, &metadata).await {
                 Ok(response) => render_contract_deploy(&response),
@@ -15229,7 +15292,7 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
             command: ContractCommand::Explain { .. },
         } => CommandIdentity::ContractExplain,
         TopLevel::Contract {
-            command: ContractCommand::Deploy { .. },
+            command: ContractCommand::Deploy { .. } | ContractCommand::RetireBefore { .. },
         } => CommandIdentity::ContractDeploy,
         TopLevel::Command {
             command: CommandCommand::Batch { .. },

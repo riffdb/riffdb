@@ -357,6 +357,20 @@ impl CatalogRepository for RedbSharedPorts {
     ) -> Result<Option<StoredContractMigrationEdgeV1>, StorageError> {
         CatalogRepository::read_contract_migration_edge(&self.operational(), predecessor)
     }
+
+    fn read_contract_migration_bundle(
+        &self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        CatalogRepository::read_contract_migration_bundle(&self.operational(), migration)
+    }
+
+    fn read_serving_floor_version(
+        &self,
+        lineage: &ContractLineage,
+    ) -> Result<Option<ContractVersion>, StorageError> {
+        CatalogRepository::read_serving_floor_version(&self.operational(), lineage)
+    }
 }
 
 impl VectorObservationRepository for RedbSharedPorts {

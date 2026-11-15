@@ -221,4 +221,17 @@ impl riffdb_storage_api::CatalogRepository for RedbFollowerApplier {
         self.replay_snapshot()?
             .read_contract_migration_edge(predecessor)
     }
+    fn read_contract_migration_bundle(
+        &self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.replay_snapshot()?
+            .read_contract_migration_bundle(migration)
+    }
+    fn read_serving_floor_version(
+        &self,
+        lineage: &riffdb_types::ContractLineage,
+    ) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+        self.replay_snapshot()?.read_serving_floor_version(lineage)
+    }
 }

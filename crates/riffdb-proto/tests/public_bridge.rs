@@ -578,6 +578,7 @@ fn exact_contract_and_outbox_exchange_relations_are_closed() {
             overall: v1::ContractCompatibilityClass::Compatible as i32,
             code_counts: Vec::new(),
         }),
+        serving_floor_version: None,
     };
     let response = |descriptor| v1::GetContractVersionResponse {
         result: Some(v1::get_contract_version_response::Result::Found(descriptor)),

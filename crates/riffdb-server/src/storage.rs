@@ -548,6 +548,7 @@ static NEXT_CURRENT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 struct CurrentCatalogViewState {
     active: Option<ActiveCatalogPointerV1>,
     active_bundle: Option<StoredContractBundleV1>,
+    serving_floor: Option<ContractVersion>,
     generation: Arc<AtomicU64>,
 }
 
@@ -564,6 +565,10 @@ impl CurrentCatalogViewState {
         self.active = Some(active);
         self.active_bundle = Some(bundle);
         Ok(())
+    }
+
+    fn set_serving_floor(&mut self, floor: Option<ContractVersion>) {
+        self.serving_floor = floor;
     }
 
     fn publish_activation(
@@ -644,7 +649,9 @@ impl CurrentCatalogView {
     fn rebuild_from_clean_startup(ports: &RedbSharedPorts) -> Result<Self, StorageError> {
         let mut state = CurrentCatalogViewState::default();
         if let Some((active, bundle)) = ports.load_clean_startup_active_catalog()? {
+            let floor = CatalogRepository::read_serving_floor_version(ports, active.lineage())?;
             state.install_rebuilt(active, bundle)?;
+            state.set_serving_floor(floor);
         }
         let generation = Arc::clone(&state.generation);
         Ok(Self {
@@ -665,7 +672,9 @@ impl CurrentCatalogView {
                 active.contract_version(),
             )?
             .ok_or_else(poisoned_storage_bridge)?;
+            let floor = CatalogRepository::read_serving_floor_version(ports, active.lineage())?;
             state.install_rebuilt(active, bundle)?;
+            state.set_serving_floor(floor);
         }
         let generation = Arc::clone(&state.generation);
         Ok(Self {
@@ -1275,20 +1284,31 @@ impl CatalogAdministrationRepository for SharedRedbOperationalPorts {
             .cell
             .with_mut(|ports| CatalogAdministrationRepository::activate_catalog(ports, intent))?;
         let publication = match &result {
-            CatalogActivationResult::Activated { active, .. } => view.publish_activation(
-                intent.expected_active_version(),
-                active.clone(),
-                intent.bundle().clone(),
-                true,
-            ),
-            CatalogActivationResult::AlreadyActive { active, .. } => view.publish_activation(
-                intent.expected_active_version(),
-                active.clone(),
-                intent.bundle().clone(),
-                false,
-            ),
+            CatalogActivationResult::Activated { active, .. } => {
+                let floor =
+                    CatalogRepository::read_serving_floor_version(&self.shared, active.lineage())?;
+                view.publish_activation(
+                    intent.expected_active_version(),
+                    active.clone(),
+                    intent.bundle().clone(),
+                    true,
+                )
+                .map(|()| view.set_serving_floor(floor))
+            }
+            CatalogActivationResult::AlreadyActive { active, .. } => {
+                let floor =
+                    CatalogRepository::read_serving_floor_version(&self.shared, active.lineage())?;
+                view.publish_activation(
+                    intent.expected_active_version(),
+                    active.clone(),
+                    intent.bundle().clone(),
+                    false,
+                )
+                .map(|()| view.set_serving_floor(floor))
+            }
             CatalogActivationResult::ExpectedActiveVersionMismatch { .. }
-            | CatalogActivationResult::BundleConflict => Ok(()),
+            | CatalogActivationResult::BundleConflict
+            | CatalogActivationResult::RetirementBlockedByPendingWork => Ok(()),
         };
         if let Err(error) = publication {
             return Err(self.current_view_failure(error));
@@ -2124,9 +2144,15 @@ impl CapabilityBootstrapAdministrationRepository for SharedRedbOperationalPorts 
 
 const LOCAL_CAPABILITY_VIEW_CACHE_CAP: usize = 32;
 
+type CachedCatalogPointerEntry = (
+    (u64, u64),
+    Option<ActiveCatalogPointerV1>,
+    Option<ContractVersion>,
+);
+
 #[derive(Default)]
 struct LocalCurrentViewCache {
-    catalog_pointer: Option<((u64, u64), Option<ActiveCatalogPointerV1>)>,
+    catalog_pointer: Option<CachedCatalogPointerEntry>,
     capability_generation: Option<(u64, u64)>,
     capability_by_id: Vec<(CapabilityId, StoredCapabilityRecordV1)>,
     capability_by_id_next: usize,
@@ -2235,8 +2261,8 @@ impl CatalogRepository for SharedRedbOperationalPorts {
                 cache
                     .catalog_pointer
                     .as_ref()
-                    .filter(|(k, _)| *k == key)
-                    .map(|(_, pointer)| pointer.clone())
+                    .filter(|(k, _, _)| *k == key)
+                    .map(|(_, pointer, _)| pointer.clone())
             })
         {
             return Ok(cached);
@@ -2247,10 +2273,11 @@ impl CatalogRepository for SharedRedbOperationalPorts {
             view.generation.load(Ordering::Acquire),
         );
         let active = view.active.clone();
+        let floor = view.serving_floor;
         drop(view);
         LOCAL_CURRENT_VIEW_CACHE.with(|cell| {
             if let Ok(mut cache) = cell.try_borrow_mut() {
-                cache.catalog_pointer = Some((key, active.clone()));
+                cache.catalog_pointer = Some((key, active.clone(), floor));
             }
         });
         Ok(active)
@@ -2276,6 +2303,59 @@ impl CatalogRepository for SharedRedbOperationalPorts {
         predecessor: ContractBundleHash,
     ) -> Result<Option<StoredContractMigrationEdgeV1>, StorageError> {
         CatalogRepository::read_contract_migration_edge(&self.shared, predecessor)
+    }
+
+    fn read_contract_migration_bundle(
+        &self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        CatalogRepository::read_contract_migration_bundle(&self.shared, migration)
+    }
+
+    fn read_serving_floor_version(
+        &self,
+        lineage: &ContractLineage,
+    ) -> Result<Option<ContractVersion>, StorageError> {
+        if let Some(key) = self.catalog.fast_generation()
+            && let Some(cached) = LOCAL_CURRENT_VIEW_CACHE.with(|cell| {
+                let cache = cell.borrow();
+                cache
+                    .catalog_pointer
+                    .as_ref()
+                    .and_then(|(k, pointer, floor)| {
+                        if *k == key && pointer.as_ref().is_some_and(|p| p.lineage() == lineage) {
+                            Some(*floor)
+                        } else {
+                            None
+                        }
+                    })
+            })
+        {
+            return Ok(cached);
+        }
+        {
+            let view = self.catalog.read()?;
+            if view
+                .active
+                .as_ref()
+                .is_some_and(|pointer| pointer.lineage() == lineage)
+            {
+                let key = (
+                    self.catalog.view_id,
+                    view.generation.load(Ordering::Acquire),
+                );
+                let active = view.active.clone();
+                let floor = view.serving_floor;
+                drop(view);
+                LOCAL_CURRENT_VIEW_CACHE.with(|cell| {
+                    if let Ok(mut cache) = cell.try_borrow_mut() {
+                        cache.catalog_pointer = Some((key, active, floor));
+                    }
+                });
+                return Ok(floor);
+            }
+        }
+        CatalogRepository::read_serving_floor_version(&self.shared, lineage)
     }
 }
 

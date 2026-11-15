@@ -16,6 +16,7 @@ pub(super) async fn deploy(client: &mut RiffDbClient, metadata: &CallMetadata) {
                 expected_active_version: None,
                 expected_active_bundle_hash: vec![],
                 expected_candidate_bundle_hash: vec![],
+                retire_serving_versions_before: None,
             },
             metadata,
         )

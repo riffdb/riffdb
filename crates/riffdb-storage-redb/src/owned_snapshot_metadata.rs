@@ -60,6 +60,20 @@ impl riffdb_storage_api::CatalogRepository for RedbOwnedSnapshot {
         self.verify_snapshot_custody()?;
         crate::administration::read_contract_migration_edge_at(&self.access, predecessor)
     }
+    fn read_contract_migration_bundle(
+        &self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.verify_snapshot_custody()?;
+        crate::administration::read_contract_migration_bundle_at(&self.access, migration)
+    }
+    fn read_serving_floor_version(
+        &self,
+        lineage: &riffdb_types::ContractLineage,
+    ) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+        self.verify_snapshot_custody()?;
+        crate::administration::read_serving_floor_version_at(&self.access, lineage)
+    }
 }
 
 impl CapabilityReader for RedbOwnedSnapshot {

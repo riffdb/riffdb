@@ -489,12 +489,12 @@ fn reconstruct_plan(
     let candidate =
         ValidatedContractBundle::decode(candidate_bytes).map_err(|_| MigrationDriverError)?;
     let migration = MigrationBundleV1::decode(migration_bytes).map_err(|_| MigrationDriverError)?;
-    let lineage = parent
-        .catalog_history()
-        .active_lineage_bundles()
-        .ok_or(MigrationDriverError)?;
-    let plan = ValidatedMigrationPlan::from_lineage_artifacts(lineage, candidate, migration)
-        .map_err(|_| MigrationDriverError)?;
+    let plan = ValidatedMigrationPlan::from_validated_history(
+        parent.catalog_history(),
+        candidate,
+        migration,
+    )
+    .map_err(|_| MigrationDriverError)?;
     if plan.parent_bundle_hash() != receipt.artifacts().parent()
         || plan.candidate_bundle_hash() != receipt.artifacts().candidate()
         || plan.migration_bundle_hash() != receipt.artifacts().migration()

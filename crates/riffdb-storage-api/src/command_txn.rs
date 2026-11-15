@@ -804,6 +804,27 @@ pub trait CommandCandidateAwaitingValidation: Sized {
         ))
     }
 
+    /// Reads authoritative entity observations and bounded reverse-index keys
+    /// from this exact write transaction when validating a forward-shimmed
+    /// `v_old` command against `v_active` relationships and aggregate invariants.
+    fn read_transaction_current_active_constraints(
+        &self,
+        _targets: &[crate::EntityTarget],
+        _restrict_ranges: &[crate::IndexRangeTarget],
+        _max_entries_per_range: usize,
+    ) -> Result<
+        (
+            Vec<crate::EntityObservation>,
+            Vec<Vec<riffdb_types::IndexEntryKey>>,
+        ),
+        StorageError,
+    > {
+        Err(StorageError::new(
+            StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
+
     /// Advances after private validation supplies the complete affected bucket set.
     fn plan_validated(self, affected_targets: AffectedIndexEpochTargets)
     -> Self::AffectedEpochRead;

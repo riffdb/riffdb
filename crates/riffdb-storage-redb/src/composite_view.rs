@@ -379,6 +379,10 @@ impl RedbCompositeMutationStage {
             .map(|value| value.map(|value| value.value().to_vec()))
     }
 
+    pub(crate) fn root_transaction(&self) -> &redb::ReadTransaction {
+        self.root.transaction()
+    }
+
     pub(crate) fn mutation_count(&self) -> usize {
         self.stage.mutation_count()
     }

@@ -10,7 +10,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use riffdb_catalog::{ResolvedReactiveEventStream, SymbolicEventEnvelope};
+use riffdb_catalog::{ResolvedReactiveEventStream, SymbolicEventEnvelope, ValidatedContractBundle};
 use riffdb_contract_ir::ExecutionClass;
 use riffdb_errors::PublicError;
 use riffdb_errors::{ApplicationErrorCode, ValidationCode};
@@ -22,10 +22,10 @@ use riffdb_policy::{
 };
 use riffdb_query_executor::{QueryExecutionRequest, QueryOwnedSnapshot};
 use riffdb_types::{
-    CommitSequence, EntityTypeId, EventConsumerName, EventConsumerRevision, EventDeliveryAttempt,
-    EventId, EventLeaseToken, PartitionKey, PartitionKeyHash, QueryParameterHash,
-    ReactiveModuleHash, ReactiveOperationName, ServiceAuditLinkV1, ServiceAuditPhaseV1,
-    ServiceOperationV1, TenantScope, Timestamp, event_consumer_identity_hash,
+    CommitSequence, ContractVersion, EntityTypeId, EventConsumerName, EventConsumerRevision,
+    EventDeliveryAttempt, EventId, EventLeaseToken, PartitionKey, PartitionKeyHash,
+    QueryParameterHash, ReactiveModuleHash, ReactiveOperationName, ServiceAuditLinkV1,
+    ServiceAuditPhaseV1, ServiceOperationV1, TenantScope, Timestamp, event_consumer_identity_hash,
 };
 
 use crate::cursor::{
@@ -1026,6 +1026,7 @@ impl EventConsumerServiceApplication for RiffDbService {
 
 struct PreparedConsumer {
     catalog: riffdb_catalog::ActiveCatalogSnapshot,
+    pinned_bundle: ValidatedContractBundle,
     operation: riffdb_query_module::CompiledReactiveOperationV1,
     stream_operation: riffdb_query_module::CompiledReactiveOperationV1,
     stream_parameters: BTreeMap<String, riffdb_types::CanonicalValue>,
@@ -1047,7 +1048,11 @@ impl PreparedConsumer {
 
     fn resolve_stream(&self) -> ServiceResult<ResolvedReactiveEventStream> {
         self.catalog
-            .resolve_reactive_event_stream(&self.stream_operation, self.stream_parameters.clone())
+            .resolve_reactive_event_stream_for_bundle(
+                &self.pinned_bundle,
+                &self.stream_operation,
+                self.stream_parameters.clone(),
+            )
             .map_err(|_| invalid_consumer_request())
     }
 
@@ -1101,28 +1106,68 @@ async fn prepare_consumer(
         Ok(Ok(None)) | Ok(Err(_)) => return Err(PublicError::storage_unavailable().into()),
         Err(error) => return Err(controlled_failure(error)),
     };
-    let contract = catalog.bundle().clone();
     let modules = service
         .providers
         .reactive_modules
         .as_ref()
         .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
-    let module = match wait_with_control(
-        context.control(),
-        service.providers.deadline_scheduler.as_ref(),
-        modules.prepare_reactive_module(context.control(), contract, selection.module_hash()),
-    )
-    .await
-    {
-        Ok(Ok(Some(module))) => module,
-        Ok(Ok(None)) => return Err(invalid_consumer_request()),
-        Ok(Err(crate::ReactiveModuleReadError::Unavailable)) => {
-            return Err(PublicError::storage_unavailable().into());
+    let mut resolved_reactive = None;
+    for candidate in catalog.serving_window_bundles().iter().rev() {
+        match wait_with_control(
+            context.control(),
+            service.providers.deadline_scheduler.as_ref(),
+            modules.prepare_reactive_module(
+                context.control(),
+                candidate.clone(),
+                selection.module_hash(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(Some(module))) => {
+                resolved_reactive = Some((candidate.clone(), module));
+                break;
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(crate::ReactiveModuleReadError::Unavailable)) => {
+                return Err(PublicError::storage_unavailable().into());
+            }
+            Ok(Err(crate::ReactiveModuleReadError::Integrity)) => {
+                return Err(service.internal_failure(operation, InternalDefect::ProofMismatch));
+            }
+            Err(error) => return Err(controlled_failure(error)),
         }
-        Ok(Err(crate::ReactiveModuleReadError::Integrity)) => {
-            return Err(service.internal_failure(operation, InternalDefect::ProofMismatch));
+    }
+    let (pinned_bundle, module) = match resolved_reactive {
+        Some(pair) => pair,
+        None => {
+            for retired_raw in (1..catalog.serving_floor_version().get()).rev() {
+                let Some(retired_version) = ContractVersion::new(retired_raw) else {
+                    continue;
+                };
+                let Some(retired_bundle) = catalog.lineage_bundle(retired_version) else {
+                    continue;
+                };
+                let maybe_retired = wait_with_control(
+                    context.control(),
+                    service.providers.deadline_scheduler.as_ref(),
+                    modules.prepare_reactive_module(
+                        context.control(),
+                        retired_bundle.clone(),
+                        selection.module_hash(),
+                    ),
+                )
+                .await
+                .map_err(controlled_failure)?;
+                if matches!(maybe_retired, Ok(Some(_))) {
+                    return Err(PublicError::contract_mismatch(
+                        catalog.pointer().contract_version(),
+                    )
+                    .into());
+                }
+            }
+            return Err(invalid_consumer_request());
         }
-        Err(error) => return Err(controlled_failure(error)),
     };
     let compiled = module
         .plan()
@@ -1171,12 +1216,17 @@ async fn prepare_consumer(
         _ => return Err(invalid_consumer_request()),
     };
     let stream = catalog
-        .resolve_reactive_event_stream(&stream_operation, stream_parameters.clone())
+        .resolve_reactive_event_stream_for_bundle(
+            &pinned_bundle,
+            &stream_operation,
+            stream_parameters.clone(),
+        )
         .map_err(|_| invalid_consumer_request())?;
     let partition = stream.partition_key().clone();
     let partition_hash = stream.partition_hash();
     Ok(PreparedConsumer {
         catalog,
+        pinned_bundle,
         operation: compiled,
         stream_operation,
         stream_parameters,
@@ -1192,11 +1242,10 @@ fn policy_request(
     operation: ServiceOperationV1,
     requested_rows: u8,
 ) -> ServiceResult<OperationRequest> {
-    let pointer = prepared.catalog.pointer();
     let target = EventConsumerOperationTarget::new(
-        pointer.lineage().clone(),
-        pointer.contract_version(),
-        pointer.bundle_hash(),
+        prepared.pinned_bundle.lineage().clone(),
+        prepared.pinned_bundle.contract_version(),
+        prepared.pinned_bundle.bundle_hash(),
         prepared.selection.module_hash(),
         prepared.selection.operation_name().clone(),
         prepared.parameter_hash,
@@ -2279,7 +2328,7 @@ async fn hydrate_contextual_delivery(
             Vec::new(),
             status,
             disposition,
-            prepared.catalog.bundle().enum_variant_names().clone(),
+            prepared.pinned_bundle.enum_variant_names().clone(),
         ));
     }
     let query_modules = service.providers.query_modules.as_ref().ok_or_else(|| {
@@ -2295,7 +2344,7 @@ async fn hydrate_contextual_delivery(
             service.providers.deadline_scheduler.as_ref(),
             query_modules.prepare_query_module(
                 context.control(),
-                prepared.catalog.bundle().clone(),
+                prepared.pinned_bundle.clone(),
                 hydration.module_hash(),
             ),
         )
@@ -2446,7 +2495,7 @@ async fn hydrate_contextual_delivery(
         items,
         status,
         disposition,
-        prepared.catalog.bundle().enum_variant_names().clone(),
+        prepared.pinned_bundle.enum_variant_names().clone(),
     ))
 }
 
@@ -2480,12 +2529,10 @@ fn filter_contextual_reactions(
                 InternalDefect::ProofMismatch,
             )
         })?;
-    let pointer = prepared.catalog.pointer();
     let mut available = Vec::with_capacity(reactions.len());
     for reaction in reactions {
         let command = prepared
-            .catalog
-            .bundle()
+            .pinned_bundle
             .bundle()
             .command(reaction.internal_command_id())
             .ok_or_else(|| {
@@ -2499,8 +2546,8 @@ fn filter_contextual_reactions(
             ExecutionClass::IdempotentMutation => CommandExecutionClass::Mutation,
         };
         let request = OperationRequest::execute_command(
-            pointer.lineage().clone(),
-            pointer.contract_version(),
+            prepared.pinned_bundle.lineage().clone(),
+            prepared.pinned_bundle.contract_version(),
             reaction.internal_command_id(),
             class,
             prepared.partition.clone(),
@@ -2710,8 +2757,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
         })
         .ok_or_else(PublicError::authorization_denied)?;
     let command = prepared
-        .catalog
-        .bundle()
+        .pinned_bundle
         .bundle()
         .command(reaction.internal_command_id())
         .ok_or_else(|| {

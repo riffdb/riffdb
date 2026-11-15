@@ -10,7 +10,7 @@ command = { command-line = "scripts/nextest-harnessless", relative-to = "workspa
 command = { command-line = "scripts/test-scratch-env", relative-to = "workspace-root" }
 
 [[profile.default.scripts]]
-filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees)'
+filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence)'
 list-wrapper = "harnessless"
 run-wrapper = "harnessless"
 
@@ -59,7 +59,7 @@ slow-timeout = { period = "30s", terminate-after = 24, grace-period = "10s" }
 # Group/Sync + riffdb-mcp lifecycles in one harnessless binary (~60s idle).
 # Reserve the runner and bound the campaign so concurrent storage/crash I/O
 # cannot push it past the generic 120s watchdog.
-filter = 'binary_id(=riffdb-testkit-server::public_guarantees)'
+filter = 'binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence)'
 threads-required = "num-test-threads"
 priority = 100
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
@@ -118,7 +118,7 @@ filter = 'binary_id(=riffdb-sim::recovery_oracle) & test(=online_retention::ever
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.ci.scripts]]
-filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees)'
+filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence)'
 list-wrapper = "harnessless"
 run-wrapper = "harnessless"
 

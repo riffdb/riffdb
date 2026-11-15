@@ -75,6 +75,12 @@ impl ValidatedCatalogHistory {
             .map(|proof| proof.bundles().to_vec())
     }
 
+    pub(crate) fn lineage_proof(
+        &self,
+    ) -> Option<riffdb_types::OwnedCapacitySharedV1<LineageMaterializationProof>> {
+        self.lineage_proof.clone()
+    }
+
     /// Resolves one retained projection through this exact validated lineage.
     /// This is a pure replay plan, not catalog activation or readiness. The
     /// composition must bind this proof to its matching database/open session.

@@ -618,19 +618,34 @@ async fn deploy_contract(
             .await);
         }
     };
-    let candidate = match compile_deployment_candidate(
-        request.source().as_str(),
-        active.as_ref().map(ActiveCatalogSnapshot::bundle),
-    ) {
-        Ok(candidate) => candidate,
-        Err(error) => {
-            return finish_deploy_prestart_result(
-                service,
-                &context,
-                provisional_targets,
-                DeployContractResult::InvalidSource(error),
-            )
-            .await;
+    let in_place_retire_before_candidate = if request.source().as_str().is_empty()
+        && request.retire_serving_versions_before().is_some()
+        && request.expected_candidate_bundle_hash().is_none()
+    {
+        active
+            .as_ref()
+            .map(|snapshot| snapshot.bundle().bundle().clone())
+    } else {
+        None
+    };
+    let is_in_place_retire_before = in_place_retire_before_candidate.is_some();
+    let candidate = if let Some(candidate) = in_place_retire_before_candidate {
+        candidate
+    } else {
+        match compile_deployment_candidate(
+            request.source().as_str(),
+            active.as_ref().map(ActiveCatalogSnapshot::bundle),
+        ) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                return finish_deploy_prestart_result(
+                    service,
+                    &context,
+                    provisional_targets,
+                    DeployContractResult::InvalidSource(error),
+                )
+                .await;
+            }
         }
     };
     // ADR-0251 decision 3. A contract declaring a columnar source the running
@@ -689,9 +704,10 @@ async fn deploy_contract(
         }
     };
     service.refine_intrinsic_prestart(&context, OPERATION, targets.clone())?;
-    let actual_active_descriptor = active
-        .as_ref()
-        .map(|active| contract_descriptor(active.bundle().bundle()));
+    let actual_active_descriptor = active.as_ref().map(|active| {
+        contract_descriptor(active.bundle().bundle())
+            .with_serving_floor_version(active.serving_floor_version())
+    });
     let exact_candidate_already_active =
         request
             .expected_candidate_bundle_hash()
@@ -705,6 +721,12 @@ async fn deploy_contract(
         actual_active_descriptor
             .as_ref()
             .map(ContractDescriptor::version)
+    } else if is_in_place_retire_before {
+        request.expected_active_version().or_else(|| {
+            actual_active_descriptor
+                .as_ref()
+                .map(ContractDescriptor::version)
+        })
     } else {
         request.expected_active_version()
     };
@@ -717,6 +739,51 @@ async fn deploy_contract(
     let begun = service
         .begin_invocation(&context, operation, targets, AuditScope::Intrinsic)
         .await?;
+
+    if is_in_place_retire_before
+        && let Some(expected) = request.expected_active_version()
+        && actual_active_descriptor
+            .as_ref()
+            .map(ContractDescriptor::version)
+            != Some(expected)
+    {
+        let _fresh = begun.reauthorize(service, &context).await?;
+        let result = DeployContractResult::ExpectedActiveVersionMismatch {
+            actual: actual_active_descriptor
+                .as_ref()
+                .map(ContractDescriptor::version),
+        };
+        if let Err(failure) = ensure_response_budget(&result) {
+            return Err(
+                finish_terminal_failure(service, &context, &begun, OPERATION, failure).await,
+            );
+        }
+        finish_phase(
+            service,
+            &context,
+            &begun,
+            OPERATION,
+            ServiceAuditPhaseV1::Failed,
+            ServiceAuditLinkV1::None,
+        )
+        .await?;
+        return Ok(result);
+    }
+
+    if request
+        .retire_serving_versions_before()
+        .is_some_and(|retire_before| retire_before > descriptor.version())
+    {
+        let _fresh = begun.reauthorize(service, &context).await?;
+        return Err(finish_terminal_failure(
+            service,
+            &context,
+            &begun,
+            OPERATION,
+            root_validation(ValidationCode::OutOfRange).into(),
+        )
+        .await);
+    }
 
     if let Some(result) =
         exact_application_identity_result(&request, actual_active_descriptor.as_ref(), &descriptor)
@@ -747,7 +814,8 @@ async fn deploy_contract(
     let actual_active_version = active
         .as_ref()
         .map(|active| active.bundle().contract_version());
-    if descriptor.compatibility().overall() == ContractCompatibilityClass::Incompatible
+    if !is_in_place_retire_before
+        && descriptor.compatibility().overall() == ContractCompatibilityClass::Incompatible
         && actual_active_version == request.expected_active_version()
     {
         let _fresh = begun.reauthorize(service, &context).await?;
@@ -769,7 +837,8 @@ async fn deploy_contract(
         return Ok(result);
     }
 
-    if descriptor.compatibility().overall() == ContractCompatibilityClass::RequiresMigration
+    if !is_in_place_retire_before
+        && descriptor.compatibility().overall() == ContractCompatibilityClass::RequiresMigration
         && actual_active_version == request.expected_active_version()
     {
         let _fresh = begun.reauthorize(service, &context).await?;
@@ -812,7 +881,9 @@ async fn deploy_contract(
     };
 
     let prepared = match preparation {
-        Ok(CatalogPreparationResult::Prepared(prepared)) => prepared,
+        Ok(CatalogPreparationResult::Prepared(prepared)) => {
+            prepared.with_retire_serving_versions_before(request.retire_serving_versions_before())
+        }
         Ok(CatalogPreparationResult::ExpectedActiveVersionMismatch { actual }) => {
             let _fresh = begun.reauthorize(service, &context).await?;
             let result = DeployContractResult::ExpectedActiveVersionMismatch { actual };
@@ -911,7 +982,31 @@ async fn deploy_contract(
     };
 
     let terminal = result.terminal_audit();
-    let shaped = match shape_deployment_outcome(result.outcome(), &descriptor) {
+    if matches!(
+        result.outcome(),
+        CatalogDeploymentOutcome::RetirementBlockedByPendingWork
+    ) {
+        finish_control_plane_terminal(service, &context, &begun, terminal).await?;
+        return Err(root_validation(ValidationCode::InvalidValue).into());
+    }
+    let descriptor_with_floor = match wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .catalog
+            .prepare_active_catalog(context.control()),
+    )
+    .await
+    {
+        Ok(Ok(Some(fresh_active)))
+            if fresh_active.pointer().bundle_hash() == descriptor.bundle_hash() =>
+        {
+            descriptor.with_serving_floor_version(fresh_active.serving_floor_version())
+        }
+        _ => descriptor,
+    };
+    let shaped = match shape_deployment_outcome(result.outcome(), &descriptor_with_floor) {
         Ok(shaped) => shaped,
         Err(()) => {
             let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
@@ -1010,9 +1105,10 @@ async fn get_active_contract(
     )
     .await
     {
-        Ok(Ok(Ok(Some(active)))) => {
-            GetActiveContractResult::Present(contract_descriptor(active.bundle().bundle()))
-        }
+        Ok(Ok(Ok(Some(active)))) => GetActiveContractResult::Present(
+            contract_descriptor(active.bundle().bundle())
+                .with_serving_floor_version(active.serving_floor_version()),
+        ),
         Ok(Ok(Ok(None))) => GetActiveContractResult::Absent,
         Ok(Ok(Err(error))) => {
             return Err(finish_catalog_failure(
@@ -1210,19 +1306,30 @@ fn resolve_explain_target(
     request: &ExplainCommandRequest,
 ) -> Option<ResolvedExplainTarget> {
     let active_bundle = active.bundle().bundle();
-    let (lineage, version) = match request.contract() {
+    let (lineage, version, lookup_bundle) = match request.contract() {
         ContractSelection::Active => (
             active_bundle.lineage().clone(),
             active_bundle.contract_version(),
+            active_bundle,
         ),
         ContractSelection::Exact { lineage, version } => {
             if lineage != active_bundle.lineage() {
                 return None;
             }
-            (lineage.clone(), *version)
+            let exact_bundle = active
+                .lineage_bundle(*version)
+                .map(ValidatedContractBundle::bundle)
+                .unwrap_or(active_bundle);
+            (lineage.clone(), *version, exact_bundle)
         }
     };
-    let command_id = command_id_from_lineage(active_bundle, request.command().as_str())?;
+    let command_id = lookup_bundle
+        .commands()
+        .iter()
+        .find(|plan| plan.name() == request.command().as_str())
+        .map(riffdb_contract_ir::CommandPlan::command_id)
+        .or_else(|| command_id_from_lineage(lookup_bundle, request.command().as_str()))
+        .or_else(|| command_id_from_lineage(active_bundle, request.command().as_str()))?;
     Some(ResolvedExplainTarget {
         selection: request.contract().clone(),
         lineage,
@@ -1354,6 +1461,7 @@ fn shape_deployment_outcome(
             Ok(DeployContractResult::ExpectedActiveVersionMismatch { actual: *actual })
         }
         CatalogDeploymentOutcome::BundleConflict => Ok(DeployContractResult::BundleConflict),
+        CatalogDeploymentOutcome::RetirementBlockedByPendingWork => Err(()),
     }
 }
 

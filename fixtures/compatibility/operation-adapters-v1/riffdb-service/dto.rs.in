@@ -568,6 +568,7 @@ pub struct ContractDescriptor {
     source_hash: SourceHash,
     plan_root_hash: ContractPlanRootHash,
     compatibility: ContractCompatibilitySummary,
+    serving_floor_version: Option<ContractVersion>,
 }
 
 impl ContractDescriptor {
@@ -587,6 +588,7 @@ impl ContractDescriptor {
             source_hash,
             plan_root_hash,
             compatibility: ContractCompatibilitySummary::genesis(),
+            serving_floor_version: None,
         }
     }
 
@@ -598,7 +600,21 @@ impl ContractDescriptor {
             source_hash: bundle.source_hash(),
             plan_root_hash: bundle.plan_root_hash(),
             compatibility: ContractCompatibilitySummary::from_bundle(bundle),
+            serving_floor_version: None,
         }
+    }
+
+    /// Attaches the active serving-window floor (`v_floor <= version`).
+    #[must_use]
+    pub const fn with_serving_floor_version(mut self, floor: ContractVersion) -> Self {
+        self.serving_floor_version = Some(floor);
+        self
+    }
+
+    /// Returns the lowest admitted serving-window contract version, when active.
+    #[must_use]
+    pub const fn serving_floor_version(&self) -> Option<ContractVersion> {
+        self.serving_floor_version
     }
 
     /// Returns the contract lineage.
@@ -864,6 +880,7 @@ pub struct DeployContractRequest {
     expected_active_version: Option<ContractVersion>,
     expected_active_bundle_hash: Option<ContractBundleHash>,
     expected_candidate_bundle_hash: Option<ContractBundleHash>,
+    retire_serving_versions_before: Option<ContractVersion>,
 }
 
 impl DeployContractRequest {
@@ -877,6 +894,7 @@ impl DeployContractRequest {
             expected_active_version,
             expected_active_bundle_hash: None,
             expected_candidate_bundle_hash: None,
+            retire_serving_versions_before: None,
         };
         ensure_service_request_bound(&request)?;
         Ok(request)
@@ -897,9 +915,39 @@ impl DeployContractRequest {
             expected_active_version,
             expected_active_bundle_hash,
             expected_candidate_bundle_hash: Some(expected_candidate_bundle_hash),
+            retire_serving_versions_before: None,
         };
         ensure_service_request_bound(&request)?;
         Ok(request)
+    }
+
+    /// Creates one operator serving-floor retirement request (`v_floor >= retire_before`).
+    pub fn new_retire_before(
+        retire_before: ContractVersion,
+        expected_active_version: Option<ContractVersion>,
+    ) -> Result<Self, ServiceDtoError> {
+        if expected_active_version.is_some_and(|expected| retire_before > expected) {
+            return Err(ServiceDtoError::OutOfRange);
+        }
+        let request = Self {
+            source: ContractSource(String::new()),
+            expected_active_version,
+            expected_active_bundle_hash: None,
+            expected_candidate_bundle_hash: None,
+            retire_serving_versions_before: Some(retire_before),
+        };
+        ensure_service_request_bound(&request)?;
+        Ok(request)
+    }
+
+    /// Attaches an explicit serving-floor retirement cutoff to a deployment request.
+    pub fn with_retire_serving_versions_before(
+        mut self,
+        retire_before: ContractVersion,
+    ) -> Result<Self, ServiceDtoError> {
+        self.retire_serving_versions_before = Some(retire_before);
+        ensure_service_request_bound(&self)?;
+        Ok(self)
     }
 
     /// Borrows candidate source.
@@ -924,6 +972,12 @@ impl DeployContractRequest {
     #[must_use]
     pub const fn expected_candidate_bundle_hash(&self) -> Option<ContractBundleHash> {
         self.expected_candidate_bundle_hash
+    }
+
+    /// Requested serving-floor cutoff (`v_floor >= retire_before`), when supplied.
+    #[must_use]
+    pub const fn retire_serving_versions_before(&self) -> Option<ContractVersion> {
+        self.retire_serving_versions_before
     }
 }
 
@@ -10142,6 +10196,10 @@ impl ServiceRequestCharge for DeployContractRequest {
         if self.expected_candidate_bundle_hash.is_some() {
             charge.add(STRUCTURAL_OPTION_BYTES)?;
             charge.add(32)?;
+        }
+        if self.retire_serving_versions_before.is_some() {
+            charge.add(STRUCTURAL_OPTION_BYTES)?;
+            charge.add(8)?;
         }
         Ok(charge.finish())
     }

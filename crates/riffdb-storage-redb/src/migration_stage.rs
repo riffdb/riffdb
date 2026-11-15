@@ -26,7 +26,8 @@ use riffdb_types::{
 use sha2::{Digest, Sha256};
 
 use crate::administration::{
-    append_audit_record, read_administration_allocator, write_administration_allocator,
+    append_audit_record, read_administration_allocator, read_contract_bundle_from_table,
+    read_serving_floor_from_table, write_administration_allocator,
 };
 use crate::codec::{
     decode_active_catalog_pointer_v1, decode_entity_record_v1, encode_active_catalog_pointer_v1,
@@ -36,15 +37,18 @@ use crate::error::{precommit_storage_error, storage_error, table_error};
 use crate::hooks::RedbTestOperation;
 use crate::journal::JournalTable;
 use crate::keys::{
-    encode_contract_bundle_key, encode_contract_migration_operation_key,
+    encode_catalog_serving_floor_key, encode_catalog_serving_floor_value,
+    encode_contract_bundle_key, encode_contract_migration_bundle_key,
+    encode_contract_migration_bundle_value, encode_contract_migration_operation_key,
     encode_contract_write_retirement_key, encode_entity_key, encode_index_entry_key,
     encode_retired_entity_key,
 };
 use crate::layout::{
     CAPABILITIES, CAPABILITY_TOKENS, CATALOG_ACTIVE, CATALOG_ACTIVE_KEY, COMMITS, CONTRACT_BUNDLES,
     CONTRACT_MIGRATION_JOURNAL, CONTRACT_MIGRATIONS, CONTRACT_WRITE_RETIREMENTS, ENTITIES,
-    EVENT_ROUTES, EVENTS, IDEMPOTENCY, IDEMPOTENCY_PENDING, META, OUTBOX, OUTBOX_STATUS,
-    PROVENANCE, QUERY_MODULE_ACTIVE, QUERY_MODULES, RETIRED_ENTITIES, SECONDARY_INDEXES,
+    ENTITY_CHAIN_HEADS, EVENT_ROUTES, EVENTS, IDEMPOTENCY, IDEMPOTENCY_PENDING, META, OUTBOX,
+    OUTBOX_STATUS, PROVENANCE, QUERY_MODULE_ACTIVE, QUERY_MODULES, RETIRED_ENTITIES,
+    SECONDARY_INDEXES,
 };
 use crate::store::{RedbOperationalPorts, RedbStore};
 
@@ -218,6 +222,7 @@ impl RedbContractMigrationPreflight {
         ports: RedbOperationalPorts,
         active_bundle: riffdb_types::ContractBundleHash,
     ) -> Result<Self, StorageError> {
+        ports.checkpoint_journal_suffix_for_migration()?;
         let transaction = ports.begin_read()?;
         if read_active(&transaction)?.bundle_hash() != active_bundle {
             return Err(corrupt());
@@ -237,6 +242,7 @@ impl RedbContractMigrationPreflight {
 
     /// Seals transaction-current immutable history after complete preflight.
     pub fn immutable_witness(&self) -> Result<RedbContractMigrationImmutableWitness, StorageError> {
+        self.ports.checkpoint_journal_suffix_for_migration()?;
         let transaction = self.ports.begin_read()?;
         let database_id = read_database_id(&transaction)?;
         let v3_history = capture_v3_history(&transaction)?;
@@ -358,6 +364,7 @@ impl RedbContractMigrationStage {
         ports: RedbOperationalPorts,
         context: RedbContractMigrationContext,
     ) -> Result<Self, StorageError> {
+        ports.checkpoint_journal_suffix_for_migration()?;
         let transaction = ports.begin_read()?;
         let active = read_active(&transaction)?;
         if active.bundle_hash() != context.artifacts.parent()
@@ -808,18 +815,19 @@ mod fixture {
         let migrations = transaction
             .open_table(CONTRACT_MIGRATIONS)
             .map_err(|_| invalid())?;
-        let migration_record = migrations
-            .iter()
-            .map_err(|_| invalid())?
-            .next()
-            .transpose()
-            .map_err(|_| invalid())?
-            .map(|(_, value)| {
+        let mut migration_record = None;
+        for entry in migrations.iter().map_err(|_| invalid())? {
+            let (key, value) = entry.map_err(|_| invalid())?;
+            if crate::keys::is_contract_migration_bundle_key(key.value()) {
+                continue;
+            }
+            migration_record = Some(
                 riffdb_storage_api::proto_codec::decode_contract_migration_record_v1(value.value())
                     .map(|item| item.into_parts().0)
-                    .map_err(|_| invalid())
-            })
-            .transpose()?;
+                    .map_err(|_| invalid())?,
+            );
+            break;
+        }
         drop(migrations);
         let immutable_history = stage.immutable_history_digest;
         Ok(RedbMigrationStageSnapshot {
@@ -976,6 +984,9 @@ impl MigrationStagePort for RedbContractMigrationStage {
         let mut entities = transaction
             .open_table(ENTITIES)
             .map_err(|_| MigrationStageError::Integrity)?;
+        let mut chain_heads = transaction
+            .open_table(ENTITY_CHAIN_HEADS)
+            .map_err(|_| MigrationStageError::Integrity)?;
         let mut indexes = transaction
             .open_table(SECONDARY_INDEXES)
             .map_err(|_| MigrationStageError::Integrity)?;
@@ -995,8 +1006,35 @@ impl MigrationStagePort for RedbContractMigrationStage {
             let predecessor_envelope = current.value().to_vec();
             drop(current);
             if mutation.post_image().is_some() || mutation.retires_source() {
+                let source_target = mutation.expected().source().target();
+                let prior_source_head = {
+                    let encoded_head = chain_heads
+                        .get(key)
+                        .map_err(|_| MigrationStageError::Integrity)?;
+                    encoded_head
+                        .map(|raw| {
+                            riffdb_storage_api::decode_entity_chain_head_v1(raw.value())
+                                .map(|item| item.into_parts().0)
+                        })
+                        .transpose()
+                        .map_err(|_| MigrationStageError::Integrity)?
+                };
+                if let Some(prior_source_head) = &prior_source_head {
+                    let expected_prior_state = riffdb_storage_api::EntityChainStateV1::Live {
+                        version: decoded.value().entity_version(),
+                        value_hash: riffdb_storage_api::derive_entity_record_hash_v1(
+                            decoded.value(),
+                        )
+                        .map_err(|_| MigrationStageError::Integrity)?,
+                    };
+                    if prior_source_head.target() != source_target
+                        || prior_source_head.state() != expected_prior_state
+                    {
+                        return Err(MigrationStageError::Integrity);
+                    }
+                }
                 if let Some(post_image) = mutation.post_image()
-                    && post_image.target() != mutation.expected().source().target()
+                    && post_image.target() != source_target
                 {
                     let target_key = encode_entity_key(post_image.target().key());
                     if entities
@@ -1010,7 +1048,7 @@ impl MigrationStagePort for RedbContractMigrationStage {
                 let retained_record = StoredRetiredEntityRecordV1::new(
                     self.context.operation_id,
                     batch.migration(),
-                    mutation.expected().source().target().clone(),
+                    source_target.clone(),
                     predecessor_envelope,
                 )
                 .map_err(|_| MigrationStageError::Integrity)?;
@@ -1019,11 +1057,9 @@ impl MigrationStagePort for RedbContractMigrationStage {
                         &retained_record,
                     )
                     .map_err(|_| MigrationStageError::Integrity)?;
-                let retained_key = encode_retired_entity_key(
-                    self.context.operation_id,
-                    mutation.expected().source().target(),
-                )
-                .map_err(|_| MigrationStageError::Integrity)?;
+                let retained_key =
+                    encode_retired_entity_key(self.context.operation_id, source_target)
+                        .map_err(|_| MigrationStageError::Integrity)?;
                 if retained
                     .insert(retained_key.as_slice(), retained_envelope.as_bytes())
                     .map_err(|_| MigrationStageError::Integrity)?
@@ -1035,7 +1071,7 @@ impl MigrationStagePort for RedbContractMigrationStage {
                     .remove(key)
                     .map_err(|_| MigrationStageError::Integrity)?
                     .ok_or(MigrationStageError::RowChanged)?;
-                let entity_key = mutation.expected().source().target().key().as_bytes();
+                let entity_key = source_target.key().as_bytes();
                 let mut obsolete = Vec::new();
                 for entry in indexes.iter().map_err(|_| MigrationStageError::Integrity)? {
                     let (index_key, _) = entry.map_err(|_| MigrationStageError::Integrity)?;
@@ -1058,6 +1094,80 @@ impl MigrationStagePort for RedbContractMigrationStage {
                     {
                         return Err(MigrationStageError::Integrity);
                     }
+                    if let Some(prior_source_head) = prior_source_head {
+                        let post_state = riffdb_storage_api::EntityChainStateV1::Live {
+                            version: post_image.entity_version(),
+                            value_hash: riffdb_storage_api::derive_entity_record_hash_v1(
+                                post_image,
+                            )
+                            .map_err(|_| MigrationStageError::Integrity)?,
+                        };
+                        if post_image.target() == source_target {
+                            let next_head = prior_source_head
+                                .apply_contract_migration(self.context.operation_id, post_state)
+                                .map_err(|_| MigrationStageError::Integrity)?;
+                            let encoded_head =
+                                riffdb_storage_api::encode_entity_chain_head_v1(&next_head)
+                                    .map_err(|_| MigrationStageError::Integrity)?;
+                            chain_heads
+                                .insert(key, encoded_head.as_bytes())
+                                .map_err(|_| MigrationStageError::Integrity)?;
+                        } else {
+                            let retired_source_head = prior_source_head
+                                .apply_contract_migration(
+                                    self.context.operation_id,
+                                    riffdb_storage_api::EntityChainStateV1::Deleted,
+                                )
+                                .map_err(|_| MigrationStageError::Integrity)?;
+                            let encoded_source_head =
+                                riffdb_storage_api::encode_entity_chain_head_v1(
+                                    &retired_source_head,
+                                )
+                                .map_err(|_| MigrationStageError::Integrity)?;
+                            chain_heads
+                                .insert(key, encoded_source_head.as_bytes())
+                                .map_err(|_| MigrationStageError::Integrity)?;
+                            let prior_dest_head = {
+                                let existing = chain_heads
+                                    .get(target_key)
+                                    .map_err(|_| MigrationStageError::Integrity)?;
+                                existing
+                                    .map(|raw| {
+                                        riffdb_storage_api::decode_entity_chain_head_v1(raw.value())
+                                            .map(|item| item.into_parts().0)
+                                    })
+                                    .transpose()
+                                    .map_err(|_| MigrationStageError::Integrity)?
+                            };
+                            let dest_head = riffdb_storage_api::EntityChainHeadV1::apply_contract_migration_rekey_target(
+                                prior_dest_head.as_ref(),
+                                &prior_source_head,
+                                self.context.operation_id,
+                                post_image.target().clone(),
+                                post_state,
+                            )
+                            .map_err(|_| MigrationStageError::Integrity)?;
+                            let encoded_dest_head =
+                                riffdb_storage_api::encode_entity_chain_head_v1(&dest_head)
+                                    .map_err(|_| MigrationStageError::Integrity)?;
+                            chain_heads
+                                .insert(target_key, encoded_dest_head.as_bytes())
+                                .map_err(|_| MigrationStageError::Integrity)?;
+                        }
+                    }
+                } else if let Some(prior_source_head) = prior_source_head {
+                    let retired_head = prior_source_head
+                        .apply_contract_migration(
+                            self.context.operation_id,
+                            riffdb_storage_api::EntityChainStateV1::Deleted,
+                        )
+                        .map_err(|_| MigrationStageError::Integrity)?;
+                    let encoded_head =
+                        riffdb_storage_api::encode_entity_chain_head_v1(&retired_head)
+                            .map_err(|_| MigrationStageError::Integrity)?;
+                    chain_heads
+                        .insert(key, encoded_head.as_bytes())
+                        .map_err(|_| MigrationStageError::Integrity)?;
                 }
             }
             for index in mutation.rebuilt_indexes() {
@@ -1073,6 +1183,7 @@ impl MigrationStagePort for RedbContractMigrationStage {
         }
         drop(retained);
         drop(indexes);
+        drop(chain_heads);
         drop(entities);
         let next = StoredContractMigrationJournalV1::new(
             self.context.backup_manifest.database_id(),
@@ -1236,11 +1347,58 @@ impl MigrationStagePort for RedbContractMigrationStage {
         if active.bundle_hash() != cutover.parent() {
             return Err(MigrationStageError::Integrity);
         }
+        let persisted_floor = {
+            let retirements = transaction
+                .open_table(CONTRACT_WRITE_RETIREMENTS)
+                .map_err(|_| MigrationStageError::Integrity)?;
+            read_serving_floor_from_table(&retirements, cutover.candidate().lineage())
+                .map_err(stage_error)?
+        };
+        let current_floor = if active.lineage() == cutover.candidate().lineage() {
+            persisted_floor.map_or(active.contract_version(), |(version, _)| version)
+        } else {
+            cutover.candidate().contract_version()
+        };
+        let max_window_span = u64::try_from(riffdb_storage_api::MAX_ACTIVE_SERVING_VERSIONS)
+            .unwrap_or(8)
+            .saturating_sub(1);
+        let window_min = riffdb_types::ContractVersion::new(
+            cutover
+                .candidate()
+                .contract_version()
+                .get()
+                .saturating_sub(max_window_span)
+                .max(1),
+        )
+        .unwrap_or(cutover.candidate().contract_version());
+        let new_floor = if active.lineage() == cutover.candidate().lineage()
+            && cutover.preserves_serving_floor()
+            && current_floor <= cutover.candidate().contract_version()
+        {
+            current_floor.max(window_min)
+        } else {
+            cutover.candidate().contract_version()
+        };
         {
             let campaigns = transaction
                 .open_table(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
                 .map_err(|_| MigrationStageError::Integrity)?;
-            if crate::saga::has_non_terminal_saga_for_contract_bundle(&campaigns, cutover.parent())
+            if active.lineage() != cutover.candidate().lineage() {
+                if crate::saga::has_non_terminal_saga_for_contract_bundle(
+                    &campaigns,
+                    cutover.parent(),
+                )
+                .map_err(stage_error)?
+                {
+                    return Err(MigrationStageError::Integrity);
+                }
+            } else if new_floor > current_floor
+                && crate::saga::has_non_terminal_saga_before_version(
+                    &campaigns,
+                    self.context.backup_manifest.database_id(),
+                    cutover.candidate().lineage(),
+                    new_floor,
+                )
                 .map_err(stage_error)?
             {
                 return Err(MigrationStageError::Integrity);
@@ -1253,6 +1411,26 @@ impl MigrationStagePort for RedbContractMigrationStage {
         )
         .map_err(|_| MigrationStageError::Integrity)?;
         let encoded_bundle = encode_contract_bundle_v1(cutover.candidate()).map_err(stage_error)?;
+        let floor_bundle_hash = if new_floor == cutover.candidate().contract_version() {
+            cutover.candidate().bundle_hash()
+        } else if new_floor == active.contract_version() {
+            active.bundle_hash()
+        } else {
+            let bundles = transaction
+                .open_table(CONTRACT_BUNDLES)
+                .map_err(|_| MigrationStageError::Integrity)?;
+            read_contract_bundle_from_table(&bundles, cutover.candidate().lineage(), new_floor)
+                .map_err(stage_error)?
+                .ok_or(MigrationStageError::Integrity)?
+                .bundle_hash()
+        };
+        let floor_key = encode_catalog_serving_floor_key(cutover.candidate().lineage())
+            .map_err(|_| MigrationStageError::Integrity)?;
+        let floor_value = encode_catalog_serving_floor_value(
+            cutover.candidate().lineage(),
+            new_floor,
+            floor_bundle_hash,
+        );
         let mut bundles = transaction
             .open_table(CONTRACT_BUNDLES)
             .map_err(|_| MigrationStageError::Integrity)?;
@@ -1296,6 +1474,11 @@ impl MigrationStagePort for RedbContractMigrationStage {
         {
             return Err(MigrationStageError::Integrity);
         }
+        if new_floor < cutover.candidate().contract_version() || persisted_floor.is_some() {
+            retirements
+                .insert(floor_key.as_slice(), floor_value.as_slice())
+                .map_err(|_| MigrationStageError::Integrity)?;
+        }
         drop(retirements);
 
         let record = StoredContractMigrationRecordV1::new(
@@ -1320,6 +1503,18 @@ impl MigrationStagePort for RedbContractMigrationStage {
         let encoded_record =
             riffdb_storage_api::proto_codec::encode_contract_migration_record_v1(&record)
                 .map_err(|_| MigrationStageError::Integrity)?;
+        let encoded_migration_bundle = if cutover.canonical_migration_bundle().is_empty() {
+            None
+        } else {
+            Some((
+                encode_contract_migration_bundle_key(cutover.migration()),
+                encode_contract_migration_bundle_value(
+                    cutover.migration(),
+                    cutover.canonical_migration_bundle(),
+                )
+                .map_err(|_| MigrationStageError::Integrity)?,
+            ))
+        };
         let mut migrations = transaction
             .open_table(CONTRACT_MIGRATIONS)
             .map_err(|_| MigrationStageError::Integrity)?;
@@ -1330,6 +1525,14 @@ impl MigrationStagePort for RedbContractMigrationStage {
             )
             .map_err(|_| MigrationStageError::Integrity)?
             .is_some()
+        {
+            return Err(MigrationStageError::Integrity);
+        }
+        if let Some((bundle_key, bundle_value)) = encoded_migration_bundle
+            && let Some(existing) = migrations
+                .insert(bundle_key.as_slice(), bundle_value.as_slice())
+                .map_err(|_| MigrationStageError::Integrity)?
+            && existing.value() != bundle_value.as_slice()
         {
             return Err(MigrationStageError::Integrity);
         }

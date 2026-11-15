@@ -472,6 +472,8 @@ pub struct MigrationCutover {
     required_projections: Vec<ProjectionId>,
     retained_parent_lineage: Vec<ContractBundleHash>,
     validation_digest: ContractMigrationValidationDigest,
+    preserves_serving_floor: bool,
+    canonical_migration_bundle: Vec<u8>,
 }
 
 impl MigrationCutover {
@@ -492,7 +494,33 @@ impl MigrationCutover {
             required_projections,
             retained_parent_lineage,
             validation_digest,
+            preserves_serving_floor: false,
+            canonical_migration_bundle: Vec::new(),
         }
+    }
+
+    /// Attaches serving-floor preservation policy and canonical migration bundle bytes.
+    #[must_use]
+    pub fn with_serving_floor_preservation(
+        mut self,
+        preserves_serving_floor: bool,
+        canonical_migration_bundle: Vec<u8>,
+    ) -> Self {
+        self.preserves_serving_floor = preserves_serving_floor;
+        self.canonical_migration_bundle = canonical_migration_bundle;
+        self
+    }
+
+    /// Returns whether this migration preserves the predecessor serving floor.
+    #[must_use]
+    pub const fn preserves_serving_floor(&self) -> bool {
+        self.preserves_serving_floor
+    }
+
+    /// Borrows the canonical `MigrationBundleV1` bytes when supplied for retention.
+    #[must_use]
+    pub fn canonical_migration_bundle(&self) -> &[u8] {
+        &self.canonical_migration_bundle
     }
 
     /// Returns the expected active predecessor hash.

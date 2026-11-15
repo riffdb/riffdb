@@ -35651,6 +35651,24 @@ work_packages:
   human_review_triggers:
   - A shimmed `v_old` command commits an entity post-image without validating every `v_active` invariant, relationship, unique constraint, and secondary index or persists an entity stamped below `v_active`.
   - A destructive Gate B or Gate C migration (`retire`, `replace`, variant-collapsing `map enum`, `rekey`, `repartition`, or `conflict` domain change) preserves `v_floor < v_active` instead of advancing `v_floor = v_active`.
+  closure:
+    status: complete
+    completed_at: '2026-11-15'
+    requirements_satisfied:
+    - EVL-007
+    - EVL-009
+    - MIG-015
+    evidence: ./scripts/acceptance --wp WP-936
+    decision: Implemented ADR-0351 Decision 2 across proto/**, riffdb-proto, riffdb-contract-ir, riffdb-contract-compiler, riffdb-catalog, riffdb-runtime, riffdb-commit, riffdb-storage-api, riffdb-storage-redb, riffdb-service, riffdb-api-grpc, riffdb-api-mcp, riffdb-operation-registry, riffdb-cli, riffdb-server, and multi_version_coexistence tests.
+    decisions_taken:
+    - Lowered `.riffm` Gate A required-field transforms and Gate B symbolic renames into `ForwardEntityShimV1` and `ForwardCommandShimV1`, recomputing shimmed fields across both `Create` and `Modify` while preserving unknown `v_active` fields on `v_old` mutates and stripping retired entity fields during destructive Gate B `retire field` migrations.
+    - Admitted `[v_floor ..= v_active]` commands, transport batches, sagas, cross-version `(lineage, stable_command_id, idempotency_key)` replays (projecting stored outcomes back to `v_caller` via `StableIdentity`), live queries, and reactive event consumers in `riffdb-service` and `riffdb-commit`, validating all `v_active` invariants, relationships, unique constraints, and indexes and stamping persisted post-images with `v_active`.
+    - Added `RetireContractServingFloor` (`riffdb contract retire-before <version>`) gated on zero non-terminal sagas below the requested floor, durable `CatalogServingFloorRecordV1` (`0x66`) persistence and startup reciprocity, and `[breaking_client_cutover]` disclosure in `riffdb migrate plan` and `riffdb push --migrate`.
+    - Synchronized locator builder drainage and journal-overlay entity/chain-head coherence across `checkpoint_journal_suffix_for_migration` and `RedbContractMigrationPreflight` so multi-version migrations apply deterministically under `CoordinatorDurability::Group`.
+    known_limitations: null
+    follow_ups:
+    - WP-937
+    - WP-938
 - id: WP-937
   name: Rolling client rollouts, multi-version driverd hosting, startup readiness wait, SDK retry backoff, and Hosted MCP session continuity
   tier: guarantee

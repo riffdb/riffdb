@@ -8,9 +8,10 @@ use riffdb_types::{
     AdministrationSequence, CapabilityId, CapabilityTokenDigest, ColumnarProjectionSourceV1,
     CommitSequence, ContractBundleHash, ContractLineage, ContractMigrationOperationId,
     ContractVersion, DIGEST_SCHEME_V1, DigestKeyId, EntityKey, EntityTypeId,
-    EventConsumerIdentityHash, EventId, IndexEntryKey, IndexId, MAX_CONTRACT_LINEAGE_BYTES,
-    PartitionKey, PartitionKeyHash, ProjectionApplyKey, ProjectionFrontierKey, ProjectionGroupKey,
-    ProvenanceId, QueryModuleHash, ReactiveModuleHash, RequestId,
+    EventConsumerIdentityHash, EventId, HashDomain, IndexEntryKey, IndexId,
+    MAX_CONTRACT_LINEAGE_BYTES, MigrationBundleHash, PartitionKey, PartitionKeyHash,
+    ProjectionApplyKey, ProjectionFrontierKey, ProjectionGroupKey, ProvenanceId, QueryModuleHash,
+    ReactiveModuleHash, RequestId, hash, hash_migration_bundle,
 };
 
 pub(crate) const SINGLETON_KEY: [u8; 1] = [0x01];
@@ -154,6 +155,214 @@ pub(crate) fn decode_contract_write_retirement_key(
     let parent = ContractBundleHash::from_bytes(exact_array(bytes)?);
     require_canonical(bytes, &encode_contract_write_retirement_key(parent))?;
     Ok(parent)
+}
+
+const CONTRACT_MIGRATION_BUNDLE_KEY_PREFIX: [u8; 5] = *b"mbv1\0";
+const CONTRACT_MIGRATION_BUNDLE_KEY_BYTES: usize = 5 + 32;
+const CONTRACT_MIGRATION_BUNDLE_VALUE_MAGIC: [u8; 8] = *b"RDBMBV01";
+const CONTRACT_MIGRATION_BUNDLE_VALUE_HEADER_BYTES: usize = 8 + 4 + 32;
+const MAX_CONTRACT_MIGRATION_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+
+#[must_use]
+pub(crate) fn is_contract_migration_bundle_key(bytes: &[u8]) -> bool {
+    bytes.len() != UUID_KEY_BYTES && bytes.starts_with(&CONTRACT_MIGRATION_BUNDLE_KEY_PREFIX)
+}
+
+pub(crate) fn encode_contract_migration_bundle_key(
+    migration: MigrationBundleHash,
+) -> [u8; CONTRACT_MIGRATION_BUNDLE_KEY_BYTES] {
+    let mut encoded = [0_u8; CONTRACT_MIGRATION_BUNDLE_KEY_BYTES];
+    encoded[..5].copy_from_slice(&CONTRACT_MIGRATION_BUNDLE_KEY_PREFIX);
+    encoded[5..].copy_from_slice(migration.as_bytes());
+    encoded
+}
+
+pub(crate) fn decode_contract_migration_bundle_key(
+    bytes: &[u8],
+) -> Result<MigrationBundleHash, PhysicalKeyError> {
+    let encoded = exact_array::<CONTRACT_MIGRATION_BUNDLE_KEY_BYTES>(bytes)?;
+    if encoded[..5] != CONTRACT_MIGRATION_BUNDLE_KEY_PREFIX {
+        return Err(PhysicalKeyError::InvalidPrefix);
+    }
+    let migration = MigrationBundleHash::from_bytes(
+        encoded[5..]
+            .try_into()
+            .map_err(|_| PhysicalKeyError::InvalidLength)?,
+    );
+    require_canonical(bytes, &encode_contract_migration_bundle_key(migration))?;
+    Ok(migration)
+}
+
+pub(crate) fn encode_contract_migration_bundle_value(
+    expected_hash: MigrationBundleHash,
+    canonical_bytes: &[u8],
+) -> Result<Vec<u8>, PhysicalKeyError> {
+    if canonical_bytes.is_empty() || canonical_bytes.len() > MAX_CONTRACT_MIGRATION_BUNDLE_BYTES {
+        return Err(PhysicalKeyError::InvalidLength);
+    }
+    if hash_migration_bundle(canonical_bytes) != expected_hash {
+        return Err(PhysicalKeyError::InvalidComponent);
+    }
+    let payload_len =
+        u32::try_from(canonical_bytes.len()).map_err(|_| PhysicalKeyError::SizeOverflow)?;
+    let digest = hash(HashDomain::CanonicalValue, canonical_bytes);
+    let total = CONTRACT_MIGRATION_BUNDLE_VALUE_HEADER_BYTES
+        .checked_add(canonical_bytes.len())
+        .ok_or(PhysicalKeyError::SizeOverflow)?;
+    let mut encoded = Vec::with_capacity(total);
+    encoded.extend_from_slice(&CONTRACT_MIGRATION_BUNDLE_VALUE_MAGIC);
+    encoded.extend_from_slice(&payload_len.to_be_bytes());
+    encoded.extend_from_slice(digest.as_bytes());
+    encoded.extend_from_slice(canonical_bytes);
+    Ok(encoded)
+}
+
+pub(crate) fn decode_contract_migration_bundle_value(
+    expected_hash: MigrationBundleHash,
+    bytes: &[u8],
+) -> Result<Vec<u8>, PhysicalKeyError> {
+    if bytes.len() <= CONTRACT_MIGRATION_BUNDLE_VALUE_HEADER_BYTES {
+        return Err(PhysicalKeyError::InvalidLength);
+    }
+    if bytes[..8] != CONTRACT_MIGRATION_BUNDLE_VALUE_MAGIC {
+        return Err(PhysicalKeyError::InvalidPrefix);
+    }
+    let payload_len = usize::try_from(u32::from_be_bytes(
+        bytes[8..12]
+            .try_into()
+            .map_err(|_| PhysicalKeyError::InvalidLength)?,
+    ))
+    .map_err(|_| PhysicalKeyError::SizeOverflow)?;
+    if payload_len == 0
+        || payload_len > MAX_CONTRACT_MIGRATION_BUNDLE_BYTES
+        || bytes.len() != CONTRACT_MIGRATION_BUNDLE_VALUE_HEADER_BYTES + payload_len
+    {
+        return Err(PhysicalKeyError::InvalidLength);
+    }
+    let payload = &bytes[CONTRACT_MIGRATION_BUNDLE_VALUE_HEADER_BYTES..];
+    let digest = hash(HashDomain::CanonicalValue, payload);
+    if digest.as_bytes() != &bytes[12..44] || hash_migration_bundle(payload) != expected_hash {
+        return Err(PhysicalKeyError::InvalidComponent);
+    }
+    Ok(payload.to_vec())
+}
+
+const CATALOG_SERVING_FLOOR_KEY_PREFIX: [u8; 33] = *b"riffdb.catalog-serving-floor/v1\0\0";
+const CATALOG_SERVING_FLOOR_VALUE_MAGIC: [u8; 8] = *b"RDBSFV01";
+const CATALOG_SERVING_FLOOR_VALUE_BYTES: usize = 8 + 8 + 32 + 32;
+
+#[must_use]
+pub(crate) fn is_catalog_serving_floor_key(bytes: &[u8]) -> bool {
+    bytes.len() != MIGRATION_RETIREMENT_KEY_BYTES
+        && bytes.starts_with(&CATALOG_SERVING_FLOOR_KEY_PREFIX)
+}
+
+pub(crate) fn encode_catalog_serving_floor_key(
+    lineage: &ContractLineage,
+) -> Result<Vec<u8>, PhysicalKeyError> {
+    let lineage_bytes = lineage.as_bytes();
+    let lineage_len =
+        u32::try_from(lineage_bytes.len()).map_err(|_| PhysicalKeyError::SizeOverflow)?;
+    let capacity = CATALOG_SERVING_FLOOR_KEY_PREFIX
+        .len()
+        .checked_add(4)
+        .and_then(|value| value.checked_add(lineage_bytes.len()))
+        .ok_or(PhysicalKeyError::SizeOverflow)?;
+    let mut encoded = Vec::with_capacity(capacity);
+    encoded.extend_from_slice(&CATALOG_SERVING_FLOOR_KEY_PREFIX);
+    encoded.extend_from_slice(&lineage_len.to_be_bytes());
+    encoded.extend_from_slice(lineage_bytes);
+    Ok(encoded)
+}
+
+pub(crate) fn decode_catalog_serving_floor_key(
+    bytes: &[u8],
+) -> Result<ContractLineage, PhysicalKeyError> {
+    if !bytes.starts_with(&CATALOG_SERVING_FLOOR_KEY_PREFIX) {
+        return Err(PhysicalKeyError::InvalidPrefix);
+    }
+    let len_start = CATALOG_SERVING_FLOOR_KEY_PREFIX.len();
+    let lineage_start = len_start
+        .checked_add(4)
+        .ok_or(PhysicalKeyError::InvalidLength)?;
+    let lineage_len = usize::try_from(u32::from_be_bytes(
+        bytes
+            .get(len_start..lineage_start)
+            .ok_or(PhysicalKeyError::InvalidLength)?
+            .try_into()
+            .map_err(|_| PhysicalKeyError::InvalidLength)?,
+    ))
+    .map_err(|_| PhysicalKeyError::SizeOverflow)?;
+    let expected_end = lineage_start
+        .checked_add(lineage_len)
+        .ok_or(PhysicalKeyError::SizeOverflow)?;
+    if lineage_len == 0 || lineage_len > MAX_CONTRACT_LINEAGE_BYTES || bytes.len() != expected_end {
+        return Err(PhysicalKeyError::InvalidLength);
+    }
+    let lineage = ContractLineage::new(
+        std::str::from_utf8(&bytes[lineage_start..expected_end])
+            .map_err(|_| PhysicalKeyError::InvalidComponent)?,
+    )
+    .map_err(|_| PhysicalKeyError::InvalidComponent)?;
+    let canonical = encode_catalog_serving_floor_key(&lineage)?;
+    require_canonical(bytes, &canonical)?;
+    Ok(lineage)
+}
+
+fn catalog_serving_floor_digest(
+    lineage: &ContractLineage,
+    floor_version: ContractVersion,
+    floor_bundle_hash: ContractBundleHash,
+) -> [u8; 32] {
+    let lineage_bytes = lineage.as_bytes();
+    let lineage_len = u32::try_from(lineage_bytes.len()).unwrap_or(u32::MAX);
+    let mut preimage = Vec::with_capacity(8 + 4 + lineage_bytes.len() + 8 + 32);
+    preimage.extend_from_slice(&CATALOG_SERVING_FLOOR_VALUE_MAGIC);
+    preimage.extend_from_slice(&lineage_len.to_be_bytes());
+    preimage.extend_from_slice(lineage_bytes);
+    preimage.extend_from_slice(&floor_version.to_be_bytes());
+    preimage.extend_from_slice(floor_bundle_hash.as_bytes());
+    *hash(HashDomain::CanonicalValue, &preimage).as_bytes()
+}
+
+pub(crate) fn encode_catalog_serving_floor_value(
+    lineage: &ContractLineage,
+    floor_version: ContractVersion,
+    floor_bundle_hash: ContractBundleHash,
+) -> [u8; CATALOG_SERVING_FLOOR_VALUE_BYTES] {
+    let mut encoded = [0_u8; CATALOG_SERVING_FLOOR_VALUE_BYTES];
+    encoded[..8].copy_from_slice(&CATALOG_SERVING_FLOOR_VALUE_MAGIC);
+    encoded[8..16].copy_from_slice(&floor_version.to_be_bytes());
+    encoded[16..48].copy_from_slice(floor_bundle_hash.as_bytes());
+    let digest = catalog_serving_floor_digest(lineage, floor_version, floor_bundle_hash);
+    encoded[48..80].copy_from_slice(&digest);
+    encoded
+}
+
+pub(crate) fn decode_catalog_serving_floor_value(
+    lineage: &ContractLineage,
+    bytes: &[u8],
+) -> Result<(ContractVersion, ContractBundleHash), PhysicalKeyError> {
+    let encoded = exact_array::<CATALOG_SERVING_FLOOR_VALUE_BYTES>(bytes)?;
+    if encoded[..8] != CATALOG_SERVING_FLOOR_VALUE_MAGIC {
+        return Err(PhysicalKeyError::InvalidPrefix);
+    }
+    let floor_version = ContractVersion::new(u64::from_be_bytes(
+        encoded[8..16]
+            .try_into()
+            .map_err(|_| PhysicalKeyError::InvalidLength)?,
+    ))
+    .ok_or(PhysicalKeyError::InvalidComponent)?;
+    let floor_bundle_hash = ContractBundleHash::from_bytes(
+        encoded[16..48]
+            .try_into()
+            .map_err(|_| PhysicalKeyError::InvalidLength)?,
+    );
+    let expected = catalog_serving_floor_digest(lineage, floor_version, floor_bundle_hash);
+    if encoded[48..80] != expected {
+        return Err(PhysicalKeyError::InvalidComponent);
+    }
+    Ok((floor_version, floor_bundle_hash))
 }
 
 pub(crate) fn encode_retired_entity_key(

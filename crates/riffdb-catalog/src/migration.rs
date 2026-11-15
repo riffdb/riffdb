@@ -353,6 +353,7 @@ pub struct ValidatedMigrationPlan {
     rekeys: BTreeMap<EntityTypeId, Vec<MigrationExpressionV1>>,
     enum_maps: BTreeMap<EnumTypeId, BTreeMap<EnumVariantId, EnumVariantId>>,
     retired_entities: BTreeSet<EntityTypeId>,
+    retired_fields: BTreeMap<EntityTypeId, BTreeSet<FieldId>>,
     rebuilt_indexes: BTreeMap<EntityTypeId, Vec<IndexId>>,
     added_invariants: BTreeMap<EntityTypeId, BTreeSet<riffdb_types::InvariantId>>,
     added_relationships: BTreeSet<(EntityTypeId, String)>,
@@ -388,6 +389,19 @@ impl ValidatedMigrationPlan {
         Self::from_artifacts_with_lineage(parent, None, candidate, migration)
     }
 
+    /// Revalidates a migration plan against an already-validated startup catalog history.
+    pub fn from_validated_history(
+        history: &crate::ValidatedCatalogHistory,
+        candidate: ValidatedContractBundle,
+        migration: MigrationBundleV1,
+    ) -> Result<Self, MigrationFinding> {
+        let proof = history
+            .lineage_proof()
+            .ok_or_else(|| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
+        let parent = proof.terminal().clone();
+        Self::from_artifacts_with_lineage(parent, Some(proof), candidate, migration)
+    }
+
     /// Revalidates an exact active parent lineage and seals ancestor-row normalization.
     pub fn from_lineage_artifacts(
         parent_lineage: Vec<ValidatedContractBundle>,
@@ -396,6 +410,34 @@ impl ValidatedMigrationPlan {
     ) -> Result<Self, MigrationFinding> {
         let proof = LineageMaterializationProof::from_forward_bundles(parent_lineage)
             .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
+        let parent = proof.terminal().clone();
+        Self::from_artifacts_with_lineage(parent, Some(proof), candidate, migration)
+    }
+
+    /// Revalidates an exact parent lineage and canonical migration bundle bytes.
+    pub fn from_lineage_artifact_bytes(
+        parent_lineage: Vec<ValidatedContractBundle>,
+        candidate: ValidatedContractBundle,
+        migration_bytes: &[u8],
+    ) -> Result<Self, MigrationFinding> {
+        let migration = MigrationBundleV1::decode(migration_bytes)
+            .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
+        Self::from_lineage_artifacts(parent_lineage, candidate, migration)
+    }
+
+    /// Revalidates an exact parent lineage with recorded prior migration edges
+    /// and canonical migration bundle bytes.
+    pub fn from_lineage_artifact_bytes_with_migrations(
+        parent_lineage: Vec<ValidatedContractBundle>,
+        migration_edges: &BTreeSet<(ContractBundleHash, ContractBundleHash)>,
+        candidate: ValidatedContractBundle,
+        migration_bytes: &[u8],
+    ) -> Result<Self, MigrationFinding> {
+        let migration = MigrationBundleV1::decode(migration_bytes)
+            .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
+        let proof =
+            LineageMaterializationProof::from_historical_bundles(parent_lineage, migration_edges)
+                .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
         let parent = proof.terminal().clone();
         Self::from_artifacts_with_lineage(parent, Some(proof), candidate, migration)
     }
@@ -456,6 +498,7 @@ impl ValidatedMigrationPlan {
         let mut rekeys = BTreeMap::<EntityTypeId, Vec<MigrationExpressionV1>>::new();
         let mut enum_maps = BTreeMap::<EnumTypeId, BTreeMap<EnumVariantId, EnumVariantId>>::new();
         let mut retired_entities = BTreeSet::new();
+        let mut retired_fields = BTreeMap::<EntityTypeId, BTreeSet<FieldId>>::new();
         let mut covered_removed = BTreeSet::new();
         let mut rebuilt_indexes = BTreeMap::<EntityTypeId, Vec<IndexId>>::new();
         let mut added_invariants =
@@ -506,6 +549,17 @@ impl ValidatedMigrationPlan {
                     if *namespace == StableIdNamespaceTag::Entity {
                         retired_entities
                             .insert(EntityTypeId::new(*stable_id).ok_or_else(artifact_mismatch)?);
+                    } else if *namespace == StableIdNamespaceTag::Field
+                        && *owner_kind == 0x01
+                        && let [entity_raw] = owner_ids.as_slice()
+                    {
+                        let entity_id =
+                            EntityTypeId::new(*entity_raw).ok_or_else(artifact_mismatch)?;
+                        let field_id = FieldId::new(*stable_id).ok_or_else(artifact_mismatch)?;
+                        retired_fields
+                            .entry(entity_id)
+                            .or_default()
+                            .insert(field_id);
                     }
                     let key = GateAStepKey::Retire(identity);
                     expected.insert(key.clone());
@@ -735,6 +789,7 @@ impl ValidatedMigrationPlan {
                 std::iter::once(aggregate.root()).chain(aggregate.children().iter().copied())
             })
             .chain(rekeys.keys().copied())
+            .chain(retired_fields.keys().copied())
             .collect();
         for entity in candidate.bundle().schema().entities() {
             let Some(parent_entity) = parent.bundle().schema().entity(entity.id()) else {
@@ -762,6 +817,7 @@ impl ValidatedMigrationPlan {
             rekeys,
             enum_maps,
             retired_entities,
+            retired_fields,
             rebuilt_indexes,
             added_invariants,
             added_relationships,
@@ -799,6 +855,20 @@ impl ValidatedMigrationPlan {
     #[must_use]
     pub const fn parent(&self) -> &ValidatedContractBundle {
         &self.parent
+    }
+
+    /// Returns whether this migration preserves `v_floor` (`Gate A` and `Gate B`
+    /// symbolic renames) rather than advancing `v_floor = v_active`.
+    #[must_use]
+    pub fn preserves_serving_floor(&self) -> bool {
+        crate::transition_preserves_serving_floor(&self.parent, &self.candidate)
+            && crate::migration_bundle_preserves_serving_floor(&self.migration)
+    }
+
+    /// Borrows the canonical `MigrationBundleV1` bytes sealed by this plan.
+    #[must_use]
+    pub fn canonical_migration_bundle(&self) -> &[u8] {
+        self.migration.canonical_bytes()
     }
 
     /// Exact checked successor bundle.
@@ -892,6 +962,13 @@ impl ValidatedMigrationPlan {
             .cloned()
             .collect::<BTreeMap<_, _>>();
         let mut changed = false;
+        if let Some(fields) = self.retired_fields.get(&entity_id) {
+            for field in fields {
+                if output.remove(field).is_some() {
+                    changed = true;
+                }
+            }
+        }
         if let Some(replacements) = self.replacements.get(&entity_id) {
             for replacement in replacements {
                 let value = output.remove(&replacement.old).ok_or_else(|| {
@@ -1539,6 +1616,15 @@ fn migration_coupled_command(
     if parent.schema().aggregate(aggregate_id) != candidate.schema().aggregate(aggregate_id) {
         return true;
     }
+    if old_command
+        .input()
+        .record()
+        .fields()
+        .iter()
+        .any(|field| command.input().record().field(field.id()).is_none())
+    {
+        return true;
+    }
     old_command
         .bindings()
         .iter()
@@ -1557,7 +1643,16 @@ fn migration_changes_entity_semantics(
     let Some(next) = candidate.schema().entity(entity) else {
         return true;
     };
-    if old.primary_key_fields() != next.primary_key_fields()
+    let structural_field_change =
+        old.record().fields().iter().any(|field| {
+            next.record()
+                .field(field.id())
+                .is_none_or(|candidate_field| candidate_field.value_type() != field.value_type())
+        }) || next.record().fields().iter().any(|field| {
+            old.record().field(field.id()).is_none() && !field.value_type().is_optional()
+        });
+    if structural_field_change
+        || old.primary_key_fields() != next.primary_key_fields()
         || old.primary_key() != next.primary_key()
         || parent
             .schema()

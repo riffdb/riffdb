@@ -314,6 +314,7 @@ where
 pub(super) enum CheckedCandidateDecision<C> {
     Validated(CheckedValidatedCommand<C>),
     Rejected(CheckedCandidateRejection<C>),
+    StorageFailure(StorageError),
 }
 
 /// Closed transaction-current row-policy decision before any sequence assignment.
@@ -1277,15 +1278,50 @@ where
                 current,
             },
         )),
-        CheckedCommandDecision::NonZero(mutation_positions) => Ok(
-            CheckedCandidateDecision::Validated(CheckedValidatedCommand {
-                seal: CheckedCandidateSeal::after_successful_validation(),
-                attempt,
-                candidate,
-                current,
-                mutation_positions,
-            }),
-        ),
+        CheckedCommandDecision::NonZero(mutation_positions) => {
+            if attempt.resolved_plan().forward_shim().is_some() {
+                match validate_active_schema_constraints(
+                    attempt.resolved_plan(),
+                    pending.partition_key(),
+                    pending.logical_time(),
+                    attempt.evaluated(),
+                    &candidate,
+                ) {
+                    Ok(ActiveConstraintDecision::Satisfied) => {}
+                    Ok(ActiveConstraintDecision::Rejected(reason)) => {
+                        drop(current);
+                        return Ok(CheckedCandidateDecision::Rejected(
+                            CheckedCandidateRejection {
+                                attempt,
+                                candidate,
+                                reason,
+                            },
+                        ));
+                    }
+                    Ok(ActiveConstraintDecision::StorageFailure(error)) => {
+                        drop(candidate);
+                        drop(current);
+                        drop(attempt);
+                        return Ok(CheckedCandidateDecision::StorageFailure(error));
+                    }
+                    Err(error) => {
+                        drop(candidate);
+                        drop(current);
+                        drop(attempt);
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(CheckedCandidateDecision::Validated(
+                CheckedValidatedCommand {
+                    seal: CheckedCandidateSeal::after_successful_validation(),
+                    attempt,
+                    candidate,
+                    current,
+                    mutation_positions,
+                },
+            ))
+        }
         CheckedCommandDecision::Rejected(reason) => {
             drop(current);
             Ok(CheckedCandidateDecision::Rejected(
@@ -1807,6 +1843,9 @@ fn prove_mutation_coverage(
     current: &TransactionCurrentState,
 ) -> Result<Box<[Option<usize>]>, CommandValidationError> {
     let plan = resolved.plan();
+    let active_validated = resolved.active_bundle();
+    let active_schema = active_validated.bundle().schema();
+    let expected_binding = evaluated.post_image_schema_binding();
     let request = evaluated.validation_request();
     let maximum_mutation_count = facts
         .binding_plan_indices()
@@ -1868,24 +1907,22 @@ fn prove_mutation_coverage(
         };
         if *expected_version != record.entity_version()
             || prior_image.target() != target
-            || prior_image.written_by_contract() != plan.contract_version()
+            || prior_image.written_by_contract() != expected_binding.contract_version()
         {
             return Err(CommandValidationError::integrity());
         }
-        let entity = resolved
-            .bundle()
-            .bundle()
-            .schema()
+        let entity = active_schema
             .entity(target.entity_type_id())
             .ok_or_else(CommandValidationError::integrity)?;
-        validate_post_image_and_project(
-            resolved.bundle().bundle().schema(),
+        let normalized_observation = normalize_observation_for_active(resolved, observation)?;
+        validate_post_image_and_project_binding(
+            active_schema,
             entity,
             target,
             prior_image.fields(),
             BindingMode::Delete,
-            observation,
-            resolved.reference(),
+            normalized_observation.as_ref().unwrap_or(observation),
+            expected_binding,
         )?;
         cascade_mutations.push((target, mutation_index, record));
     }
@@ -1935,7 +1972,7 @@ fn prove_mutation_coverage(
         };
         let mutation = &evaluated.mutations()[mutation_index];
         if mutation.post_image().target() != target
-            || mutation.post_image().written_by_contract() != plan.contract_version()
+            || mutation.post_image().written_by_contract() != expected_binding.contract_version()
         {
             return Err(CommandValidationError::integrity());
         }
@@ -1992,20 +2029,18 @@ fn prove_mutation_coverage(
                 return Err(CommandValidationError::integrity());
             }
         }
-        let entity = resolved
-            .bundle()
-            .bundle()
-            .schema()
+        let entity = active_schema
             .entity(binding.entity_type())
             .ok_or_else(CommandValidationError::integrity)?;
-        validate_post_image_and_project(
-            resolved.bundle().bundle().schema(),
+        let normalized_observation = normalize_observation_for_active(resolved, observation)?;
+        validate_post_image_and_project_binding(
+            active_schema,
             entity,
             target,
             mutation.post_image().fields(),
             binding.mode(),
-            observation,
-            resolved.reference(),
+            normalized_observation.as_ref().unwrap_or(observation),
+            expected_binding,
         )?;
         mutation_index_by_binding[slot] = Some(mutation_index);
     }
@@ -2258,15 +2293,7 @@ fn assemble_transaction_current_values(
         };
         let positioned = PositionedBindingRecord {
             id: binding.id(),
-            record: validate_post_image_and_project(
-                schema,
-                entity,
-                target,
-                source,
-                binding.mode(),
-                observation,
-                resolved.reference(),
-            )?,
+            record: project_post_image_for_executing_plan(schema, entity, target, source)?,
         };
         let position = bindings
             .get_mut(*plan_index as usize)
@@ -2357,6 +2384,554 @@ fn assemble_transaction_current_values(
     })
 }
 
+fn normalize_observation_for_active(
+    resolved: &ResolvedExecutablePlan,
+    observation: &EntityObservation,
+) -> Result<Option<EntityObservation>, CommandValidationError> {
+    let (EntityObservation::Present(record), Some(shim)) = (observation, resolved.forward_shim())
+    else {
+        return Ok(None);
+    };
+    let normalized = shim
+        .normalize_stored_record_to_active(resolved.active_bundle(), record)
+        .map_err(|_| CommandValidationError::integrity())?;
+    Ok(Some(EntityObservation::Present(normalized)))
+}
+
+fn project_post_image_for_executing_plan(
+    schema: &SchemaIr,
+    entity: &riffdb_contract_ir::EntitySchema,
+    target: &EntityTarget,
+    post_image: &CanonicalRecord,
+) -> Result<CanonicalRecord, CommandValidationError> {
+    if target.entity_type_id() != entity.id() {
+        return Err(CommandValidationError::integrity());
+    }
+    let key_values = entity
+        .primary_key()
+        .decode_entity(target.key())
+        .map_err(|_| CommandValidationError::integrity())?;
+    if key_values.len() != entity.primary_key_fields().len() {
+        return Err(CommandValidationError::integrity());
+    }
+    let mut declared_fields = Vec::with_capacity(entity.record().fields().len());
+    for field in entity.record().fields() {
+        let value = record_field(post_image, field.id())
+            .ok_or_else(CommandValidationError::integrity)?
+            .clone();
+        validate_semantic_value(schema, field.value_type(), &value)?;
+        declared_fields.push((field.id(), value));
+    }
+    for (field, expected) in entity.primary_key_fields().iter().zip(key_values) {
+        if declared_fields
+            .binary_search_by_key(field, |(candidate, _)| *candidate)
+            .ok()
+            .map(|index| &declared_fields[index].1)
+            != Some(&expected)
+        {
+            return Err(CommandValidationError::integrity());
+        }
+    }
+    CanonicalRecord::new(declared_fields).map_err(|_| CommandValidationError::integrity())
+}
+
+fn materialize_current_entity_record_for_binding(
+    schema: &SchemaIr,
+    entity: &riffdb_contract_ir::EntitySchema,
+    target: &EntityTarget,
+    record: &StoredEntityRecordV1,
+    expected_binding: &riffdb_storage_api::DurableKeySchemaBindingV1,
+) -> Result<CanonicalRecord, CommandValidationError> {
+    if target.entity_type_id() != entity.id()
+        || record.target() != target
+        || record.schema_binding().lineage() != expected_binding.lineage()
+        || (record.written_by_contract() == expected_binding.contract_version()
+            && record.schema_binding() != expected_binding)
+    {
+        return Err(CommandValidationError::integrity());
+    }
+    project_post_image_for_executing_plan(schema, entity, target, record.fields())
+}
+
+fn validate_post_image_and_project_binding(
+    schema: &SchemaIr,
+    entity: &riffdb_contract_ir::EntitySchema,
+    target: &EntityTarget,
+    post_image: &CanonicalRecord,
+    mode: BindingMode,
+    current: &EntityObservation,
+    expected_binding: &riffdb_storage_api::DurableKeySchemaBindingV1,
+) -> Result<CanonicalRecord, CommandValidationError> {
+    let projected = project_post_image_for_executing_plan(schema, entity, target, post_image)?;
+    let post_unknown = post_image
+        .fields()
+        .iter()
+        .filter(|(field, _)| entity.record().field(*field).is_none())
+        .collect::<Vec<_>>();
+    match (mode, current) {
+        (BindingMode::Create, EntityObservation::Absent(_)) if post_unknown.is_empty() => {}
+        (BindingMode::InitOrMutate, EntityObservation::Absent(_)) if post_unknown.is_empty() => {}
+        (BindingMode::ObserveOrInitialize, EntityObservation::Absent(_))
+            if post_unknown.is_empty() => {}
+        (BindingMode::InitOrMutate, EntityObservation::Present(record))
+        | (BindingMode::ObserveOrInitialize, EntityObservation::Present(record))
+        | (BindingMode::Mutate, EntityObservation::Present(record)) => {
+            materialize_current_entity_record_for_binding(
+                schema,
+                entity,
+                target,
+                record,
+                expected_binding,
+            )?;
+            let current_unknown = record
+                .fields()
+                .fields()
+                .iter()
+                .filter(|(field, _)| entity.record().field(*field).is_none())
+                .collect::<Vec<_>>();
+            if post_unknown != current_unknown {
+                return Err(CommandValidationError::integrity());
+            }
+        }
+        (BindingMode::Delete, EntityObservation::Present(record)) => {
+            let current = materialize_current_entity_record_for_binding(
+                schema,
+                entity,
+                target,
+                record,
+                expected_binding,
+            )?;
+            if post_image != &current {
+                return Err(CommandValidationError::integrity());
+            }
+        }
+        (
+            BindingMode::Read
+            | BindingMode::Create
+            | BindingMode::Mutate
+            | BindingMode::InitOrMutate
+            | BindingMode::ObserveOrInitialize
+            | BindingMode::Delete,
+            _,
+        ) => {
+            return Err(CommandValidationError::integrity());
+        }
+    }
+    Ok(projected)
+}
+
+enum ActiveConstraintDecision {
+    Satisfied,
+    Rejected(CandidateValidationRejection),
+    StorageFailure(StorageError),
+}
+
+struct ActiveSchemaInvariantValues<'a> {
+    entity_type: riffdb_types::EntityTypeId,
+    record: &'a CanonicalRecord,
+    logical_time: LogicalTime,
+}
+
+impl ExpressionValueSource for ActiveSchemaInvariantValues<'_> {
+    fn schema_field(
+        &self,
+        entity_type: riffdb_types::EntityTypeId,
+        field: FieldId,
+    ) -> Option<CanonicalValue> {
+        if entity_type != self.entity_type {
+            return None;
+        }
+        record_field(self.record, field).cloned()
+    }
+
+    fn transaction_time(&self) -> Option<LogicalTime> {
+        Some(self.logical_time)
+    }
+}
+
+fn evaluate_active_invariants(
+    invariants: &[riffdb_contract_ir::InvariantPlan],
+    entity_type: riffdb_types::EntityTypeId,
+    record: &CanonicalRecord,
+    logical_time: LogicalTime,
+) -> Result<Option<CandidateValidationRejection>, CommandValidationError> {
+    let values = ActiveSchemaInvariantValues {
+        entity_type,
+        record,
+        logical_time,
+    };
+    for invariant in invariants {
+        match evaluate_expression(invariant.expressions(), invariant.predicate(), &values) {
+            Ok(CanonicalValue::Bool(true)) => {}
+            Ok(CanonicalValue::Bool(false)) => {
+                return Ok(Some(CandidateValidationRejection::CommitCheckRejected));
+            }
+            Ok(_) | Err(EvaluationError::Integrity) => {
+                return Err(CommandValidationError::integrity());
+            }
+            Err(EvaluationError::Arithmetic) => {
+                return Ok(Some(
+                    CandidateValidationRejection::CommitCheckArithmeticFault,
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+struct InboundDeleteConstraintCheck {
+    range_index: usize,
+    source_entity: riffdb_types::EntityTypeId,
+    index_id: riffdb_types::IndexId,
+    source_fields: Vec<FieldId>,
+    target_key_values: Vec<CanonicalValue>,
+}
+
+const MAX_ACTIVE_DELETE_RESTRICT_SCAN: usize = 257;
+
+fn validate_active_schema_constraints<C>(
+    resolved: &ResolvedExecutablePlan,
+    command_partition: &riffdb_types::PartitionKey,
+    logical_time: LogicalTime,
+    evaluated: &EvaluatedCommand,
+    candidate: &C,
+) -> Result<ActiveConstraintDecision, CommandValidationError>
+where
+    C: CommandCandidateAwaitingValidation,
+{
+    let Some(shim) = resolved.forward_shim() else {
+        return Ok(ActiveConstraintDecision::Satisfied);
+    };
+    let active_validated = resolved.active_bundle();
+    let active_schema = active_validated.bundle().schema();
+
+    let mut mutated_by_target = BTreeMap::<&EntityTarget, &EntityMutation>::new();
+    for mutation in evaluated.mutations() {
+        mutated_by_target.insert(mutation.target(), mutation);
+    }
+
+    let mut outbound_targets_to_read = BTreeSet::<EntityTarget>::new();
+    let mut aggregate_roots_to_read =
+        BTreeMap::<EntityTarget, riffdb_types::AggregateTypeId>::new();
+    let mut restrict_ranges = Vec::<riffdb_storage_api::IndexRangeTarget>::new();
+    let mut inbound_checks = Vec::<InboundDeleteConstraintCheck>::new();
+
+    for mutation in evaluated.mutations() {
+        let entity_id = mutation.target().entity_type_id();
+        let active_entity = active_schema
+            .entity(entity_id)
+            .ok_or_else(CommandValidationError::integrity)?;
+
+        if !mutation.is_delete() {
+            if let Some(rejection) = evaluate_active_invariants(
+                active_entity.invariants(),
+                entity_id,
+                mutation.post_image().fields(),
+                logical_time,
+            )? {
+                return Ok(ActiveConstraintDecision::Rejected(rejection));
+            }
+
+            for relationship in active_schema
+                .relationships()
+                .iter()
+                .filter(|rel| rel.source_entity() == entity_id)
+            {
+                let mut source_values = Vec::with_capacity(relationship.source_fields().len());
+                for field in relationship.source_fields() {
+                    let value = record_field(mutation.post_image().fields(), *field)
+                        .ok_or_else(CommandValidationError::integrity)?
+                        .clone();
+                    source_values.push(value);
+                }
+                let target_entity = active_schema
+                    .entity(relationship.target_entity())
+                    .ok_or_else(CommandValidationError::integrity)?;
+                let target_key = target_entity
+                    .primary_key()
+                    .encode_entity(&source_values)
+                    .map_err(|_| CommandValidationError::integrity())?;
+                let rel_target = EntityTarget::new(relationship.target_entity(), target_key)
+                    .map_err(|_| CommandValidationError::integrity())?;
+                match mutated_by_target.get(&rel_target) {
+                    Some(in_tx) if in_tx.is_delete() => {
+                        return Ok(ActiveConstraintDecision::Rejected(
+                            CandidateValidationRejection::CommitCheckRejected,
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        outbound_targets_to_read.insert(rel_target);
+                    }
+                }
+            }
+        } else {
+            let target_key_values = active_entity
+                .primary_key()
+                .decode_entity(mutation.target().key())
+                .map_err(|_| CommandValidationError::integrity())?;
+            for relationship in active_schema
+                .relationships()
+                .iter()
+                .filter(|rel| rel.target_entity() == entity_id)
+            {
+                for candidate_mutation in evaluated.mutations() {
+                    if !candidate_mutation.is_delete()
+                        && candidate_mutation.target().entity_type_id()
+                            == relationship.source_entity()
+                    {
+                        let mut values = Vec::with_capacity(relationship.source_fields().len());
+                        for field in relationship.source_fields() {
+                            values.push(
+                                record_field(candidate_mutation.post_image().fields(), *field)
+                                    .ok_or_else(CommandValidationError::integrity)?
+                                    .clone(),
+                            );
+                        }
+                        if values == target_key_values {
+                            return Ok(ActiveConstraintDecision::Rejected(
+                                CandidateValidationRejection::CommitCheckRejected,
+                            ));
+                        }
+                    }
+                }
+                let source_entity = active_schema
+                    .entity(relationship.source_entity())
+                    .ok_or_else(CommandValidationError::integrity)?;
+                let Some(reverse_index) = source_entity.indexes().iter().find(|index| {
+                    index.fields().starts_with(relationship.source_fields())
+                        && index
+                            .encodings()
+                            .get(..relationship.source_fields().len())
+                            .is_some_and(|encodings| {
+                                encodings.iter().all(|encoding| {
+                                    *encoding == riffdb_contract_ir::IndexFieldEncodingV1::Canonical
+                                })
+                            })
+                }) else {
+                    return Ok(ActiveConstraintDecision::Rejected(
+                        CandidateValidationRejection::CommitCheckRejected,
+                    ));
+                };
+                let source_owner = active_schema
+                    .aggregate_for_entity(relationship.source_entity())
+                    .ok_or_else(CommandValidationError::integrity)?;
+                let owner_partition = crate::command_index::owning_partition_key(
+                    active_schema,
+                    command_partition,
+                    source_owner,
+                )
+                .map_err(|_| CommandValidationError::integrity())?;
+                let range_target = crate::command_index::derive_delete_range_target(
+                    active_schema,
+                    &owner_partition,
+                    relationship.source_entity(),
+                    reverse_index.id(),
+                    &target_key_values,
+                )
+                .map_err(|_| CommandValidationError::integrity())?;
+                let range_index = match restrict_ranges
+                    .iter()
+                    .position(|existing| existing == &range_target)
+                {
+                    Some(index) => index,
+                    None => {
+                        let index = restrict_ranges.len();
+                        restrict_ranges.push(range_target);
+                        index
+                    }
+                };
+                inbound_checks.push(InboundDeleteConstraintCheck {
+                    range_index,
+                    source_entity: relationship.source_entity(),
+                    index_id: reverse_index.id(),
+                    source_fields: relationship.source_fields().to_vec(),
+                    target_key_values: target_key_values.clone(),
+                });
+            }
+        }
+
+        let aggregate = active_schema
+            .aggregate_for_entity(entity_id)
+            .ok_or_else(CommandValidationError::integrity)?;
+        if !aggregate.invariants().is_empty() {
+            if entity_id == aggregate.root() {
+                if !mutation.is_delete()
+                    && let Some(rejection) = evaluate_active_invariants(
+                        aggregate.invariants(),
+                        aggregate.root(),
+                        mutation.post_image().fields(),
+                        logical_time,
+                    )?
+                {
+                    return Ok(ActiveConstraintDecision::Rejected(rejection));
+                }
+            } else {
+                let child_key_values = active_entity
+                    .primary_key()
+                    .decode_entity(mutation.target().key())
+                    .map_err(|_| CommandValidationError::integrity())?;
+                let root_entity = active_schema
+                    .entity(aggregate.root())
+                    .ok_or_else(CommandValidationError::integrity)?;
+                let root_prefix = child_key_values
+                    .get(..root_entity.primary_key_fields().len())
+                    .ok_or_else(CommandValidationError::integrity)?;
+                let root_key = root_entity
+                    .primary_key()
+                    .encode_entity(root_prefix)
+                    .map_err(|_| CommandValidationError::integrity())?;
+                let root_target = EntityTarget::new(aggregate.root(), root_key)
+                    .map_err(|_| CommandValidationError::integrity())?;
+                match mutated_by_target.get(&root_target) {
+                    Some(root_mutation) if root_mutation.is_delete() => {
+                        if !mutation.is_delete() {
+                            return Ok(ActiveConstraintDecision::Rejected(
+                                CandidateValidationRejection::CommitCheckRejected,
+                            ));
+                        }
+                    }
+                    Some(root_mutation) => {
+                        if let Some(rejection) = evaluate_active_invariants(
+                            aggregate.invariants(),
+                            aggregate.root(),
+                            root_mutation.post_image().fields(),
+                            logical_time,
+                        )? {
+                            return Ok(ActiveConstraintDecision::Rejected(rejection));
+                        }
+                    }
+                    None => {
+                        aggregate_roots_to_read.insert(root_target, aggregate.id());
+                    }
+                }
+            }
+        }
+    }
+
+    if outbound_targets_to_read.is_empty()
+        && aggregate_roots_to_read.is_empty()
+        && restrict_ranges.is_empty()
+    {
+        return Ok(ActiveConstraintDecision::Satisfied);
+    }
+
+    let mut entity_targets_set = outbound_targets_to_read.clone();
+    for root_target in aggregate_roots_to_read.keys() {
+        entity_targets_set.insert(root_target.clone());
+    }
+    let entity_targets: Vec<EntityTarget> = entity_targets_set.into_iter().collect();
+
+    let (observations, range_entries) = match candidate.read_transaction_current_active_constraints(
+        &entity_targets,
+        &restrict_ranges,
+        MAX_ACTIVE_DELETE_RESTRICT_SCAN,
+    ) {
+        Ok(result) => result,
+        Err(error) => return Ok(ActiveConstraintDecision::StorageFailure(error)),
+    };
+    if observations.len() != entity_targets.len() || range_entries.len() != restrict_ranges.len() {
+        return Err(CommandValidationError::integrity());
+    }
+
+    let mut observation_by_target = BTreeMap::<&EntityTarget, &EntityObservation>::new();
+    for (target, observation) in entity_targets.iter().zip(&observations) {
+        if observation.target() != target {
+            return Err(CommandValidationError::integrity());
+        }
+        observation_by_target.insert(target, observation);
+    }
+
+    for outbound_target in &outbound_targets_to_read {
+        let Some(observation) = observation_by_target.get(outbound_target) else {
+            return Err(CommandValidationError::integrity());
+        };
+        if !matches!(observation, EntityObservation::Present(_)) {
+            return Ok(ActiveConstraintDecision::Rejected(
+                CandidateValidationRejection::CommitCheckRejected,
+            ));
+        }
+    }
+
+    for (root_target, aggregate_id) in &aggregate_roots_to_read {
+        let Some(observation) = observation_by_target.get(root_target) else {
+            return Err(CommandValidationError::integrity());
+        };
+        let EntityObservation::Present(root_record) = observation else {
+            return Ok(ActiveConstraintDecision::Rejected(
+                CandidateValidationRejection::CommitCheckRejected,
+            ));
+        };
+        let normalized_root = shim
+            .normalize_stored_record_to_active(active_validated, root_record)
+            .map_err(|_| CommandValidationError::integrity())?;
+        let aggregate = active_schema
+            .aggregate(*aggregate_id)
+            .ok_or_else(CommandValidationError::integrity)?;
+        if let Some(rejection) = evaluate_active_invariants(
+            aggregate.invariants(),
+            aggregate.root(),
+            normalized_root.fields(),
+            logical_time,
+        )? {
+            return Ok(ActiveConstraintDecision::Rejected(rejection));
+        }
+    }
+
+    for check in &inbound_checks {
+        let entries = range_entries
+            .get(check.range_index)
+            .ok_or_else(CommandValidationError::integrity)?;
+        if entries.len() >= MAX_ACTIVE_DELETE_RESTRICT_SCAN {
+            return Ok(ActiveConstraintDecision::Rejected(
+                CandidateValidationRejection::CommitCheckRejected,
+            ));
+        }
+        let source_entity = active_schema
+            .entity(check.source_entity)
+            .ok_or_else(CommandValidationError::integrity)?;
+        let reverse_index = source_entity
+            .indexes()
+            .iter()
+            .find(|index| index.id() == check.index_id)
+            .ok_or_else(CommandValidationError::integrity)?;
+        for entry_key in entries {
+            let decoded = reverse_index
+                .key_schema()
+                .decode_index(entry_key)
+                .map_err(|_| CommandValidationError::integrity())?;
+            let source_row_target =
+                EntityTarget::new(check.source_entity, decoded.entity_key().clone())
+                    .map_err(|_| CommandValidationError::integrity())?;
+            match mutated_by_target.get(&source_row_target) {
+                Some(EntityMutation::Delete { .. }) => {}
+                Some(EntityMutation::Replace { post_image, .. }) => {
+                    let mut values = Vec::with_capacity(check.source_fields.len());
+                    for field in &check.source_fields {
+                        values.push(
+                            record_field(post_image.fields(), *field)
+                                .ok_or_else(CommandValidationError::integrity)?
+                                .clone(),
+                        );
+                    }
+                    if values == check.target_key_values {
+                        return Ok(ActiveConstraintDecision::Rejected(
+                            CandidateValidationRejection::CommitCheckRejected,
+                        ));
+                    }
+                }
+                Some(EntityMutation::Create(_)) | None => {
+                    return Ok(ActiveConstraintDecision::Rejected(
+                        CandidateValidationRejection::CommitCheckRejected,
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(ActiveConstraintDecision::Satisfied)
+}
+
 /// Projects only physically present fields; version order is not ancestry evidence.
 fn materialize_current_entity_record(
     schema: &SchemaIr,
@@ -2402,90 +2977,6 @@ fn materialize_current_entity_record(
         }
     }
     CanonicalRecord::new(fields).map_err(|_| CommandValidationError::integrity())
-}
-
-fn validate_post_image_and_project(
-    schema: &SchemaIr,
-    entity: &riffdb_contract_ir::EntitySchema,
-    target: &EntityTarget,
-    post_image: &CanonicalRecord,
-    mode: BindingMode,
-    current: &EntityObservation,
-    plan: &ExecutablePlanRef,
-) -> Result<CanonicalRecord, CommandValidationError> {
-    if target.entity_type_id() != entity.id() {
-        return Err(CommandValidationError::integrity());
-    }
-    let key_values = entity
-        .primary_key()
-        .decode_entity(target.key())
-        .map_err(|_| CommandValidationError::integrity())?;
-    if key_values.len() != entity.primary_key_fields().len() {
-        return Err(CommandValidationError::integrity());
-    }
-
-    let mut declared_fields = Vec::with_capacity(entity.record().fields().len());
-    for field in entity.record().fields() {
-        let value = record_field(post_image, field.id())
-            .ok_or_else(CommandValidationError::integrity)?
-            .clone();
-        validate_semantic_value(schema, field.value_type(), &value)?;
-        declared_fields.push((field.id(), value));
-    }
-    for (field, expected) in entity.primary_key_fields().iter().zip(key_values) {
-        if declared_fields
-            .binary_search_by_key(field, |(candidate, _)| *candidate)
-            .ok()
-            .map(|index| &declared_fields[index].1)
-            != Some(&expected)
-        {
-            return Err(CommandValidationError::integrity());
-        }
-    }
-
-    let post_unknown = post_image
-        .fields()
-        .iter()
-        .filter(|(field, _)| entity.record().field(*field).is_none())
-        .collect::<Vec<_>>();
-    match (mode, current) {
-        (BindingMode::Create, EntityObservation::Absent(_)) if post_unknown.is_empty() => {}
-        (BindingMode::InitOrMutate, EntityObservation::Absent(_)) if post_unknown.is_empty() => {}
-        (BindingMode::ObserveOrInitialize, EntityObservation::Absent(_))
-            if post_unknown.is_empty() => {}
-        (BindingMode::InitOrMutate, EntityObservation::Present(record))
-        | (BindingMode::ObserveOrInitialize, EntityObservation::Present(record))
-        | (BindingMode::Mutate, EntityObservation::Present(record)) => {
-            materialize_current_entity_record(schema, entity, target, record, plan)?;
-            let current_unknown = record
-                .fields()
-                .fields()
-                .iter()
-                .filter(|(field, _)| entity.record().field(*field).is_none())
-                .collect::<Vec<_>>();
-            if post_unknown != current_unknown {
-                return Err(CommandValidationError::integrity());
-            }
-        }
-        (BindingMode::Delete, EntityObservation::Present(record)) => {
-            let current = materialize_current_entity_record(schema, entity, target, record, plan)?;
-            if post_image != &current {
-                return Err(CommandValidationError::integrity());
-            }
-        }
-        (
-            BindingMode::Read
-            | BindingMode::Create
-            | BindingMode::Mutate
-            | BindingMode::InitOrMutate
-            | BindingMode::ObserveOrInitialize
-            | BindingMode::Delete,
-            _,
-        ) => {
-            return Err(CommandValidationError::integrity());
-        }
-    }
-    CanonicalRecord::new(declared_fields).map_err(|_| CommandValidationError::integrity())
 }
 
 fn validate_exact_record(

@@ -169,7 +169,7 @@ fn every_client_vector_passes_its_strict_public_boundary() {
         }
         count += 1;
     }
-    assert_eq!(count, 176);
+    assert_eq!(count, 177);
     assert_eq!(rpcs.len(), 30);
     assert_eq!(request_rpcs, rpcs);
     assert_eq!(visible_rpcs, rpcs);
@@ -1831,9 +1831,19 @@ fn expected_optional_registry() -> BTreeSet<String> {
             "ContractService.GetActiveContract:response:present-successor",
         ),
         (
+            "riffdb.v1.ContractDescriptor.serving_floor_version",
+            "ContractService.GetActiveContract:response:present",
+            "ContractService.GetActiveContract:response:present-successor",
+        ),
+        (
             "riffdb.v1.Decimal.precision",
             "CommandService.Execute:request:decimal-legacy-no-precision",
             "CommandService.Execute:request:decimal-with-precision",
+        ),
+        (
+            "riffdb.v1.DeployContractRequest.retire_serving_versions_before",
+            "ContractService.DeployContract:request:expect-absent",
+            "ContractService.DeployContract:request:retire-serving-floor",
         ),
         (
             "riffdb.v1.ExecuteCommandResponse.outcome_uri",
@@ -2025,6 +2035,23 @@ fn optional_field_present(field: &str, vector: &FixtureVector<'_>) -> bool {
                 }
                 _ => unreachable!("closed compatibility optional registry"),
             }
+        }
+        "riffdb.v1.ContractDescriptor.serving_floor_version" => {
+            let response = strict_decode::<v1::GetActiveContractResponse>(
+                vector,
+                "riffdb.v1.GetActiveContractResponse",
+            );
+            let v1::get_active_contract_response::Result::Present(descriptor) =
+                response.result.expect("registered active-contract result")
+            else {
+                panic!("serving-floor fixture must contain an active contract");
+            };
+            descriptor.serving_floor_version.is_some()
+        }
+        "riffdb.v1.DeployContractRequest.retire_serving_versions_before" => {
+            strict_decode::<v1::DeployContractRequest>(vector, "riffdb.v1.DeployContractRequest")
+                .retire_serving_versions_before
+                .is_some()
         }
         field if field.starts_with("riffdb.v1.ReplicationStatistics.") => {
             let response = strict_decode::<v1::StatsResponse>(vector, "riffdb.v1.StatsResponse");
@@ -2295,7 +2322,7 @@ fn assert_unspecified_enum_rejected(enumeration: &str, message_type: &str, bytes
 #[test]
 fn wp137_enum_optional_and_page_registry_is_complete() {
     let (vectors, registry) = fixture_sections();
-    assert_eq!(vectors.len(), 176);
+    assert_eq!(vectors.len(), 177);
 
     let expected_enums = expected_enum_values();
     let expected_optionals = expected_optional_registry();

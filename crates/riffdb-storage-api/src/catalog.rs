@@ -152,6 +152,8 @@ pub struct CatalogActivationIntentV1 {
     principal: AuditPrincipalV1,
     timestamp: Timestamp,
     approval_id: Option<ApprovalId>,
+    preserves_serving_floor: bool,
+    retire_serving_versions_before: Option<ContractVersion>,
 }
 
 impl CatalogActivationIntentV1 {
@@ -172,7 +174,33 @@ impl CatalogActivationIntentV1 {
             principal,
             timestamp,
             approval_id,
+            preserves_serving_floor: true,
+            retire_serving_versions_before: None,
         }
+    }
+
+    /// Overrides the serving-floor preservation and explicit floor-retirement policy.
+    #[must_use]
+    pub const fn with_serving_floor_policy(
+        mut self,
+        preserves_serving_floor: bool,
+        retire_serving_versions_before: Option<ContractVersion>,
+    ) -> Self {
+        self.preserves_serving_floor = preserves_serving_floor;
+        self.retire_serving_versions_before = retire_serving_versions_before;
+        self
+    }
+
+    /// Returns whether compatible/non-destructive activation preserves the prior serving floor.
+    #[must_use]
+    pub const fn preserves_serving_floor(&self) -> bool {
+        self.preserves_serving_floor
+    }
+
+    /// Returns an optional operator-requested floor retirement version.
+    #[must_use]
+    pub const fn retire_serving_versions_before(&self) -> Option<ContractVersion> {
+        self.retire_serving_versions_before
     }
 
     /// Returns the expected prior active version, including expected absence.
@@ -346,6 +374,8 @@ pub enum CatalogActivationResult {
     },
     /// The immutable identity already exists with different bundle bytes.
     BundleConflict,
+    /// Retiring predecessor serving versions is blocked by non-terminal sagas or pending admissions.
+    RetirementBlockedByPendingWork,
 }
 
 /// Bounded immutable-bundle and active-pointer reads.
@@ -378,6 +408,15 @@ pub trait CatalogRepository {
         &self,
         _lineage: &ContractLineage,
     ) -> Result<Option<ContractVersion>, StorageError> {
+        Ok(None)
+    }
+
+    /// Resolves the canonical `MigrationBundleV1` bytes retained for a
+    /// completed migration edge so forward command shims can be reconstructed.
+    fn read_contract_migration_bundle(
+        &self,
+        _migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(None)
     }
 }

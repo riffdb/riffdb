@@ -1917,7 +1917,7 @@ pub(crate) struct RedbWriteAccess {
     journal_mutation_start: u32,
     journal_checkpoint: Option<JournalRuntime>,
     composite_predecessor: Option<OwnedCapacitySharedV1<RedbCompositeReadView>>,
-    composite_stage: Option<RefCell<crate::composite_view::RedbCompositeMutationStage>>,
+    pub(crate) composite_stage: Option<RefCell<crate::composite_view::RedbCompositeMutationStage>>,
     command_prefix_capture: RefCell<crate::command_prefix::CommandMutationCapture>,
 }
 
@@ -5658,6 +5658,20 @@ fn migrate_byte_table(
                 scanned_bytes = scanned_bytes
                     .checked_add(original.len())
                     .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
+                if crate::administration::validate_non_envelope_migration_or_retirement_row(
+                    definition.name(),
+                    &key,
+                    original,
+                )? {
+                    last = Some(key);
+                    if scanned_rows >= FORMAT_MIGRATION_MAX_ROWS
+                        || scanned_bytes >= FORMAT_MIGRATION_MAX_BYTES
+                    {
+                        reached_end = false;
+                        break;
+                    }
+                    continue;
+                }
                 let compact = match transcode_durable_record_to_v2(original) {
                     Ok(compact) => compact,
                     Err(_) if derived_and_rebuildable => {
@@ -7822,7 +7836,7 @@ impl SharedRedb {
         self.derived.get()
     }
 
-    fn checkpoint_published_journal_suffix_for_barrier(
+    pub(crate) fn checkpoint_published_journal_suffix_for_barrier(
         self: &Arc<Self>,
     ) -> Result<(), StorageError> {
         self.poll_async_checkpoint_locked(true)?;
@@ -8039,7 +8053,7 @@ impl SharedRedb {
     /// The caller owns the mutation gate, so no later journal frame can enter
     /// the queue between selecting the tail and publishing through it. Fence
     /// results remain retained on their tickets for the original callers.
-    fn publish_pending_journal_prefix(&self) -> Result<(), StorageError> {
+    pub(crate) fn publish_pending_journal_prefix(&self) -> Result<(), StorageError> {
         let tail = self
             .publication_queue
             .lock()

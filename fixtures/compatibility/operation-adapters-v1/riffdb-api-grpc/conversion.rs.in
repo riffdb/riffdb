@@ -1628,15 +1628,42 @@ pub fn deploy_contract_request_from_proto(
             &request.expected_candidate_bundle_hash,
         )?))
     };
+    let retire_before = request
+        .retire_serving_versions_before
+        .map(|version| ContractVersion::new(version).ok_or_else(invalid_request))
+        .transpose()?;
     let request = if let Some(candidate_hash) = expected_candidate_hash {
-        DeployContractRequest::new_exact(source, expected, expected_active_hash, candidate_hash)
+        let deploy =
+            DeployContractRequest::new_exact(source, expected, expected_active_hash, candidate_hash)
+                .map_err(|_| invalid_request())?;
+        if let Some(retire_before) = retire_before {
+            deploy
+                .with_retire_serving_versions_before(retire_before)
+                .map_err(|_| invalid_request())?
+        } else {
+            deploy
+        }
     } else {
         if expected_active_hash.is_some() {
             return Err(invalid_request());
         }
-        DeployContractRequest::new(source, expected)
-    }
-    .map_err(|_| invalid_request())?;
+        if source.as_str().is_empty()
+            && let Some(retire_before) = retire_before
+        {
+            DeployContractRequest::new_retire_before(retire_before, expected)
+                .map_err(|_| invalid_request())?
+        } else {
+            let deploy =
+                DeployContractRequest::new(source, expected).map_err(|_| invalid_request())?;
+            if let Some(retire_before) = retire_before {
+                deploy
+                    .with_retire_serving_versions_before(retire_before)
+                    .map_err(|_| invalid_request())?
+            } else {
+                deploy
+            }
+        }
+    };
     Ok((request_id, request))
 }
 
@@ -5696,6 +5723,9 @@ pub fn contract_descriptor_to_proto(descriptor: &ContractDescriptor) -> v1::Cont
                 })
                 .collect(),
         }),
+        serving_floor_version: descriptor
+            .serving_floor_version()
+            .map(ContractVersion::get),
     }
 }
 
@@ -6961,6 +6991,7 @@ mod tests {
             expected_active_version: Some(1),
             expected_active_bundle_hash: parent.to_vec(),
             expected_candidate_bundle_hash: candidate.to_vec(),
+            retire_serving_versions_before: None,
         })
         .expect("exact deployment request");
         assert_eq!(
@@ -6983,6 +7014,7 @@ mod tests {
                 expected_active_version: Some(1),
                 expected_active_bundle_hash: Vec::new(),
                 expected_candidate_bundle_hash: candidate.to_vec(),
+                retire_serving_versions_before: None,
             })
             .is_err(),
             "partial parent identities fail closed"

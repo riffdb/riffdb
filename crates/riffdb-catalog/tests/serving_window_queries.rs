@@ -43,6 +43,7 @@ struct InMemoryWindowRepo {
     active_pointer: Option<ActiveCatalogPointerV1>,
     bundles: BTreeMap<(String, ContractVersion), StoredContractBundleV1>,
     migration_edges: BTreeMap<ContractBundleHash, StoredContractMigrationEdgeV1>,
+    migration_bundles: BTreeMap<MigrationBundleHash, Vec<u8>>,
     serving_floor: Option<ContractVersion>,
     active_query_modules:
         BTreeMap<(String, ContractVersion, ContractBundleHash), ActiveQueryModulePointerV1>,
@@ -53,13 +54,10 @@ struct InMemoryWindowRepo {
 fn synthetic_migration_edge(
     parent: ContractBundleHash,
     candidate: ContractBundleHash,
+    migration_hash: MigrationBundleHash,
     seq: u64,
 ) -> StoredContractMigrationEdgeV1 {
-    let artifacts = ContractMigrationArtifactsV1::new(
-        parent,
-        candidate,
-        MigrationBundleHash::from_bytes([seq as u8; 32]),
-    );
+    let artifacts = ContractMigrationArtifactsV1::new(parent, candidate, migration_hash);
     let op_id =
         ContractMigrationOperationId::from_unix_milliseconds_and_random(seq, [seq as u8; 10])
             .expect("operation id");
@@ -101,6 +99,7 @@ impl InMemoryWindowRepo {
     ) -> Self {
         let mut bundles = BTreeMap::new();
         let mut migration_edges = BTreeMap::new();
+        let mut migration_bundles = BTreeMap::new();
         for (idx, bundle) in chain.iter().enumerate() {
             let stored = bundle.to_stored().expect("stored bundle");
             bundles.insert(
@@ -114,11 +113,27 @@ impl InMemoryWindowRepo {
                 && migrated_from_versions.contains(&bundle.contract_version().get())
             {
                 let next = &chain[idx + 1];
+                let (contract_src, migration_src) = match bundle.contract_version().get() {
+                    2 => (V3_GATE_A_REQUIRED_CONTRACT, V3_GATE_A_MIGRATION),
+                    3 => (V4_GATE_B_RENAME_CONTRACT, V4_RENAME_MIGRATION),
+                    4 => (V5_DESTRUCTIVE_RETIRE_CONTRACT, V5_RETIRE_MIGRATION),
+                    other => panic!("unexpected migrated parent version {other}"),
+                };
+                let (_compiled_next, migration_bundle) = compile_contract_migration_successor(
+                    contract_src,
+                    migration_src,
+                    bundle.bundle(),
+                )
+                .expect("migration bundle compiles");
+                let migration_hash = migration_bundle.bundle_hash();
+                let migration_bytes = migration_bundle.canonical_bytes().to_vec();
+                migration_bundles.insert(migration_hash, migration_bytes);
                 migration_edges.insert(
                     bundle.bundle_hash(),
                     synthetic_migration_edge(
                         bundle.bundle_hash(),
                         next.bundle_hash(),
+                        migration_hash,
                         (idx + 1) as u64,
                     ),
                 );
@@ -134,6 +149,7 @@ impl InMemoryWindowRepo {
             active_pointer,
             bundles,
             migration_edges,
+            migration_bundles,
             serving_floor,
             active_query_modules: BTreeMap::new(),
             query_modules: BTreeMap::new(),
@@ -193,6 +209,13 @@ impl CatalogRepository for InMemoryWindowRepo {
         predecessor: ContractBundleHash,
     ) -> Result<Option<StoredContractMigrationEdgeV1>, StorageError> {
         Ok(self.migration_edges.get(&predecessor).cloned())
+    }
+
+    fn read_contract_migration_bundle(
+        &self,
+        migration_bundle_hash: MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(self.migration_bundles.get(&migration_bundle_hash).cloned())
     }
 
     fn read_serving_floor_version(

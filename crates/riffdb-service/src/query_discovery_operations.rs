@@ -358,6 +358,9 @@ async fn get_entity(
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::GetEntity;
     let bundle =
         prepare_selected_contract(&service, &context, request.contract(), OPERATION).await?;
+    if matches!(request.contract(), ContractSelection::Exact { .. }) {
+        ensure_contract_within_serving_window(&service, &context, &bundle)?;
+    }
     let contract = bundle.bundle();
     let lineage = contract.lineage().clone();
     let version = contract.contract_version();
@@ -788,6 +791,9 @@ async fn scan_index(
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ScanIndex;
     let bundle =
         prepare_selected_contract(&service, &context, request.contract(), OPERATION).await?;
+    if matches!(request.contract(), ContractSelection::Exact { .. }) {
+        ensure_contract_within_serving_window(&service, &context, &bundle)?;
+    }
     let contract = bundle.bundle();
     let lineage = contract.lineage().clone();
     let version = contract.contract_version();
@@ -1127,6 +1133,9 @@ async fn query_projection(
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::QueryProjection;
     let bundle =
         prepare_selected_contract(&service, &context, request.contract(), OPERATION).await?;
+    if matches!(request.contract(), ContractSelection::Exact { .. }) {
+        ensure_contract_within_serving_window(&service, &context, &bundle)?;
+    }
     let contract = bundle.bundle();
     let lineage = contract.lineage().clone();
     let version = contract.contract_version();
@@ -2994,6 +3003,24 @@ pub(crate) async fn prepare_selected_contract(
     }
 }
 
+pub(crate) fn ensure_contract_within_serving_window(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    bundle: &ValidatedContractBundle,
+) -> ServiceResult<Option<riffdb_catalog::ActiveCatalogSnapshot>> {
+    let active = service
+        .providers
+        .catalog
+        .try_cached_active_catalog(context.control());
+    if let Some(active) = active.as_ref()
+        && active.pointer().lineage() == bundle.lineage()
+        && bundle.contract_version() < active.serving_floor_version()
+    {
+        return Err(PublicError::contract_mismatch(active.pointer().contract_version()).into());
+    }
+    Ok(active)
+}
+
 pub(crate) async fn prepare_selected_contract_for_query(
     service: &RiffDbServiceInner,
     context: &RequestContext,
@@ -3013,10 +3040,7 @@ pub(crate) async fn prepare_selected_contract_for_query(
         }
         ContractSelection::Exact { .. } => {
             let bundle = prepare_selected_contract(service, context, selection, operation).await?;
-            let active = service
-                .providers
-                .catalog
-                .try_cached_active_catalog(context.control());
+            let active = ensure_contract_within_serving_window(service, context, &bundle)?;
             Ok((bundle, active))
         }
     }

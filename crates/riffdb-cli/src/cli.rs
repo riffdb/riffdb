@@ -1004,6 +1004,13 @@ pub(crate) enum ContractCommand {
         #[arg(long, value_name = "VERSION")]
         expected_version: Option<String>,
     },
+    /// Advances the active serving-window floor to fence contract versions below VERSION.
+    RetireBefore {
+        #[arg(value_name = "VERSION")]
+        version: String,
+        #[arg(long, value_name = "VERSION")]
+        expected_version: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -89,6 +89,7 @@ pub(crate) enum PinnedLockPreview {
 pub(crate) struct ApplicationLockPreview {
     canonical_lock: Vec<u8>,
     contract: ContractBundle,
+    breaking_client_cutover: bool,
 }
 
 impl ApplicationLockPreview {
@@ -96,6 +97,10 @@ impl ApplicationLockPreview {
         ApplicationLock::decode_canonical(&self.canonical_lock)
             .expect("compiler-produced application lock is canonical")
             .identity()
+    }
+
+    pub(crate) const fn breaking_client_cutover(&self) -> bool {
+        self.breaking_client_cutover
     }
 
     pub(crate) fn into_contract(self) -> ContractBundle {
@@ -1234,15 +1239,48 @@ pub(crate) fn preview_application_lock(source_path: &Path) -> Result<Vec<u8>, Sc
         .to_vec())
 }
 
+fn compiled_has_breaking_client_cutover(
+    compiled: &CompiledSymbolicApplication,
+    candidate: &ContractBundle,
+) -> bool {
+    compiled.lock.migrations().iter().any(|entry| {
+        let parent = compiled
+            .outputs
+            .iter()
+            .find(|(path, _)| path == entry.parent_artifact_path())
+            .and_then(|(_, bytes)| ContractBundle::decode(bytes).ok());
+        let migration = compiled
+            .outputs
+            .iter()
+            .find(|(path, _)| path == entry.migration_artifact_path())
+            .and_then(|(_, bytes)| riffdb_contract_ir::MigrationBundleV1::decode(bytes).ok());
+        match (parent.as_ref(), migration.as_ref()) {
+            (Some(parent), Some(migration)) => {
+                !riffdb_contract_ir::contract_transition_preserves_serving_floor(
+                    parent,
+                    candidate,
+                    Some(migration),
+                )
+            }
+            (_, Some(migration)) => {
+                !riffdb_contract_ir::migration_bundle_preserves_serving_floor(migration)
+            }
+            _ => false,
+        }
+    })
+}
+
 pub(crate) fn preview_application_lock_with_bundle(
     source_path: &Path,
     contract: ContractBundle,
 ) -> Result<ApplicationLockPreview, ScaffoldError> {
     let compiled = compile_symbolic_application_with_bundle(source_path, contract)?;
     let contract = compiled_contract_bundle(&compiled)?;
+    let breaking_client_cutover = compiled_has_breaking_client_cutover(&compiled, &contract);
     Ok(ApplicationLockPreview {
         canonical_lock: compiled.lock.canonical_bytes().to_vec(),
         contract,
+        breaking_client_cutover,
     })
 }
 
@@ -1257,6 +1295,7 @@ pub(crate) fn preview_genesis_application_lock(
     Ok(ApplicationLockPreview {
         canonical_lock: compiled.lock.canonical_bytes().to_vec(),
         contract,
+        breaking_client_cutover: false,
     })
 }
 
@@ -1647,14 +1686,23 @@ fn plan_application_migrations_checked(
     )?)
     .map_err(|_| ScaffoldError::ApplicationLock)?;
     let mut parents = Vec::with_capacity(lock.migrations().len());
+    let mut any_breaking_client_cutover = false;
     for entry in lock.migrations() {
+        let parent = ContractBundle::decode(&read_workspace_file(
+            root,
+            entry.parent_artifact_path(),
+            riffdb_contract_ir::MAX_BUNDLE_BYTES,
+        )?)
+        .map_err(|_| ScaffoldError::ApplicationLock)?;
         let bundle = riffdb_contract_ir::MigrationBundleV1::decode(&read_workspace_file(
             root,
             entry.migration_artifact_path(),
             riffdb_contract_ir::MAX_MIGRATION_BUNDLE_BYTES_V1,
         )?)
         .map_err(|_| ScaffoldError::ApplicationLock)?;
-        if bundle.bundle_hash() != entry.migration_bundle_hash()
+        if parent.bundle_hash() != entry.parent_bundle_hash()
+            || parent.contract_version() != entry.parent_version()
+            || bundle.bundle_hash() != entry.migration_bundle_hash()
             || bundle.parent_version() != entry.parent_version()
             || bundle.parent_bundle_hash() != entry.parent_bundle_hash()
             || bundle.candidate_version() != candidate.contract_version()
@@ -1662,18 +1710,28 @@ fn plan_application_migrations_checked(
         {
             return Err(ScaffoldError::IdentityMismatch);
         }
+        let preserves_serving_floor =
+            riffdb_contract_ir::contract_transition_preserves_serving_floor(
+                &parent,
+                &candidate,
+                Some(&bundle),
+            );
+        let breaking_client_cutover = !preserves_serving_floor;
+        any_breaking_client_cutover |= breaking_client_cutover;
         let categories = bundle
             .steps()
             .iter()
             .map(|step| migration_step_category(step.kind()))
             .collect::<std::collections::BTreeSet<_>>();
         let bounds = bundle.resource_bounds();
-        parents.push(json!({
+        let mut parent_json = json!({
+            "breaking_client_cutover": breaking_client_cutover,
             "migration_bundle_hash": hex(bundle.bundle_hash().as_bytes()),
             "migration_bundle_path": entry.migration_artifact_path(),
             "parent_bundle_hash": hex(entry.parent_bundle_hash().as_bytes()),
             "parent_bundle_path": entry.parent_artifact_path(),
             "parent_version": entry.parent_version().get(),
+            "preserves_serving_floor": preserves_serving_floor,
             "resource_bounds": {
                 "maximum_bundle_bytes": bounds.maximum_bundle_bytes(),
                 "maximum_expression_nodes": bounds.maximum_expression_nodes(),
@@ -1684,24 +1742,44 @@ fn plan_application_migrations_checked(
             "source_path": entry.source_path(),
             "step_categories": categories,
             "step_count": bundle.steps().len(),
-        }));
+        });
+        if breaking_client_cutover && let Some(object) = parent_json.as_object_mut() {
+            object.insert(
+                "client_cutover_notice".to_owned(),
+                json!("[breaking_client_cutover]"),
+            );
+        }
+        parents.push(parent_json);
     }
-    Ok(json!({
+    let mut plan_json = json!({
+        "breaking_client_cutover": any_breaking_client_cutover,
         "candidate_bundle_hash": hex(candidate.bundle_hash().as_bytes()),
         "candidate_version": candidate.contract_version().get(),
         "lineage": candidate.lineage().as_str(),
         "schema": "riffdb.migration-plan/v1",
         "supported_parents": parents,
-    }))
+    });
+    if any_breaking_client_cutover && let Some(object) = plan_json.as_object_mut() {
+        object.insert(
+            "client_cutover_notice".to_owned(),
+            json!("[breaking_client_cutover]"),
+        );
+    }
+    Ok(plan_json)
 }
 
 pub(crate) struct LockedMigrationSubmission {
     candidate_bundle: Vec<u8>,
     migration_bundle: Vec<u8>,
     migration_hash: riffdb_types::MigrationBundleHash,
+    breaking_client_cutover: bool,
 }
 
 impl LockedMigrationSubmission {
+    pub(crate) const fn breaking_client_cutover(&self) -> bool {
+        self.breaking_client_cutover
+    }
+
     pub(crate) fn into_parts(self) -> (Vec<u8>, Vec<u8>, riffdb_types::MigrationBundleHash) {
         (
             self.candidate_bundle,
@@ -1786,10 +1864,16 @@ fn load_locked_migration_submission_checked(
     {
         return Err(ScaffoldError::IdentityMismatch);
     }
+    let breaking_client_cutover = !riffdb_contract_ir::contract_transition_preserves_serving_floor(
+        &parent,
+        &candidate,
+        Some(&migration),
+    );
     Ok(LockedMigrationSubmission {
         candidate_bundle,
         migration_bundle,
         migration_hash: migration.bundle_hash(),
+        breaking_client_cutover,
     })
 }
 
@@ -4113,41 +4197,61 @@ fn render_command_registry_entry(
     command: &GeneratedMcpCommand,
     contract: &ContractBundle,
 ) -> Result<serde_json::Value, ScaffoldError> {
-    let plan = contract
+    if let Some(plan) = contract
         .commands()
         .iter()
         .find(|plan| plan.command_id().get() == command.command_id)
-        .ok_or(ScaffoldError::IdentityMismatch)?;
-    let input_artifact = contract
-        .schema_artifacts()
-        .iter()
-        .find(|artifact| {
-            artifact.key() == riffdb_contract_ir::SchemaArtifactKey::CommandInput(plan.command_id())
-        })
-        .ok_or(ScaffoldError::IdentityMismatch)?;
-    let outcome_artifact = contract
-        .schema_artifacts()
-        .iter()
-        .find(|artifact| {
-            artifact.key()
-                == riffdb_contract_ir::SchemaArtifactKey::CommandOutcomeUnion(plan.command_id())
-        })
-        .ok_or(ScaffoldError::IdentityMismatch)?;
-    let mcp_name = contract
-        .mcp_command_names()
-        .get(plan.command_id())
-        .filter(|entry| entry.source_command_name() == plan.name())
-        .ok_or(ScaffoldError::IdentityMismatch)?;
-    if command.operation_name != plan.name()
-        || command.contract_bundle_hash != *contract.bundle_hash().as_bytes()
-        || command.plan_hash != *plan.plan_hash().as_bytes()
-        || command.mcp_tool_name != mcp_name.tool_name().as_str()
-        || command.compiler_input_schema != input_artifact.canonical_json()
-        || command.compiler_outcome_schema != outcome_artifact.canonical_json()
-        || command.input_schema_hash != *input_artifact.hash().as_bytes()
-        || command.outcome_schema_hash != *outcome_artifact.hash().as_bytes()
     {
-        return Err(ScaffoldError::IdentityMismatch);
+        let input_artifact = contract
+            .schema_artifacts()
+            .iter()
+            .find(|artifact| {
+                artifact.key()
+                    == riffdb_contract_ir::SchemaArtifactKey::CommandInput(plan.command_id())
+            })
+            .ok_or(ScaffoldError::IdentityMismatch)?;
+        let outcome_artifact = contract
+            .schema_artifacts()
+            .iter()
+            .find(|artifact| {
+                artifact.key()
+                    == riffdb_contract_ir::SchemaArtifactKey::CommandOutcomeUnion(plan.command_id())
+            })
+            .ok_or(ScaffoldError::IdentityMismatch)?;
+        let mcp_name = contract
+            .mcp_command_names()
+            .get(plan.command_id())
+            .filter(|entry| entry.source_command_name() == plan.name())
+            .ok_or(ScaffoldError::IdentityMismatch)?;
+        if command.operation_name != plan.name()
+            || command.contract_bundle_hash != *contract.bundle_hash().as_bytes()
+            || command.plan_hash != *plan.plan_hash().as_bytes()
+            || command.mcp_tool_name != mcp_name.tool_name().as_str()
+            || command.compiler_input_schema != input_artifact.canonical_json()
+            || command.compiler_outcome_schema != outcome_artifact.canonical_json()
+            || command.input_schema_hash != *input_artifact.hash().as_bytes()
+            || command.outcome_schema_hash != *outcome_artifact.hash().as_bytes()
+        {
+            return Err(ScaffoldError::IdentityMismatch);
+        }
+    } else {
+        let mut sagas = contract.schema().saga_plans().iter().collect::<Vec<_>>();
+        sagas.sort_by(|left, right| left.name().cmp(right.name()));
+        let idx = command
+            .command_id
+            .checked_sub(1_000_001)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(ScaffoldError::IdentityMismatch)?;
+        let saga = sagas
+            .get(idx)
+            .copied()
+            .ok_or(ScaffoldError::IdentityMismatch)?;
+        if command.operation_name != saga.name()
+            || command.contract_bundle_hash != *contract.bundle_hash().as_bytes()
+            || command.plan_hash != *saga.plan_hash().as_bytes()
+        {
+            return Err(ScaffoldError::IdentityMismatch);
+        }
     }
     let input_schema = SchemaDocument::from_public_generated(
         McpGeneratedSchemaKind::CommandInput,

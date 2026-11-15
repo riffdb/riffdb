@@ -959,7 +959,6 @@ pub struct RedbStructuralEvidenceSession {
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct EntityChainState {
     chains: std::collections::BTreeMap<riffdb_storage_api::EntityTarget, EntityChain>,
-    migrations: Vec<EntityMigrationEvidence>,
     /// Bounded sample of commit-referenced targets with no ENTITIES slot left.
     orphan_targets: Vec<riffdb_storage_api::EntityTarget>,
     /// True once any target was rejected from the map (capacity = entity_count).
@@ -980,6 +979,7 @@ struct EntityChainState {
 struct EntityMigrationEvidence {
     operation_id: ContractMigrationOperationId,
     migration: MigrationBundleHash,
+    parent: ContractBundleHash,
     candidate: ContractBundleHash,
     successor_frontier: Option<CommitSequence>,
     administration_sequence: riffdb_types::AdministrationSequence,
@@ -2966,6 +2966,11 @@ fn inspect_contract_migration_record_row(
     key: &[u8],
     value: &[u8],
 ) -> Result<Option<StructuralFinding>, StorageError> {
+    if keys::is_contract_migration_bundle_key(key) {
+        let migration = keys::decode_contract_migration_bundle_key(key).map_err(|_| corrupt())?;
+        keys::decode_contract_migration_bundle_value(migration, value).map_err(|_| corrupt())?;
+        return Ok(None);
+    }
     let operation = keys::decode_contract_migration_operation_key(key).map_err(|_| corrupt())?;
     let decoded = riffdb_storage_api::proto_codec::decode_contract_migration_record_v1(value)
         .map_err(crate::error::codec_error)?;
@@ -2979,6 +2984,11 @@ fn inspect_contract_write_retirement_row(
     key: &[u8],
     value: &[u8],
 ) -> Result<Option<StructuralFinding>, StorageError> {
+    if keys::is_catalog_serving_floor_key(key) {
+        let lineage = keys::decode_catalog_serving_floor_key(key).map_err(|_| corrupt())?;
+        keys::decode_catalog_serving_floor_value(&lineage, value).map_err(|_| corrupt())?;
+        return Ok(None);
+    }
     let parent = keys::decode_contract_write_retirement_key(key).map_err(|_| corrupt())?;
     let decoded = riffdb_storage_api::proto_codec::decode_contract_write_retirement_v1(value)
         .map_err(crate::error::codec_error)?;
@@ -4796,6 +4806,9 @@ fn collect_contract_migration_edge_locators(
         .map_err(table_error)?;
     for entry in retirements.iter().map_err(precommit_storage_error)? {
         let (key, _) = entry.map_err(precommit_storage_error)?;
+        if keys::is_catalog_serving_floor_key(key.value()) {
+            continue;
+        }
         let predecessor =
             keys::decode_contract_write_retirement_key(key.value()).map_err(|_| corrupt())?;
         let edge = read_contract_migration_edge(transaction, predecessor)?.ok_or_else(corrupt)?;
@@ -4949,6 +4962,7 @@ type SingleCommitPass = (
 type EntityChainRequest = (
     u64,
     Option<(
+        u64,
         u64,
         std::collections::BTreeMap<
             riffdb_storage_api::EntityTarget,
@@ -6112,7 +6126,10 @@ fn bundle_has_activation_cached(
         .open_table(CONTRACT_MIGRATIONS)
         .map_err(table_error)?;
     for entry in migrations.iter().map_err(precommit_storage_error)? {
-        let (_, value) = entry.map_err(precommit_storage_error)?;
+        let (key, value) = entry.map_err(precommit_storage_error)?;
+        if keys::is_contract_migration_bundle_key(key.value()) {
+            continue;
+        }
         let Ok(record) =
             riffdb_storage_api::proto_codec::decode_contract_migration_record_v1(value.value())
         else {
@@ -6242,10 +6259,12 @@ fn catalog_record_is_reciprocal_cached(
         return Ok(false);
     }
     let mut previous = None;
+    let mut previous_sequence = None;
     let mut found = false;
     for candidate in &cache.catalogs {
         if candidate.administration_sequence() < record.administration_sequence() {
             previous = Some(candidate.activated().clone());
+            previous_sequence = Some(candidate.administration_sequence());
             continue;
         }
         if candidate.administration_sequence() == record.administration_sequence() {
@@ -6253,7 +6272,81 @@ fn catalog_record_is_reciprocal_cached(
         }
         break;
     }
-    Ok(found && record.previous_active() == previous.as_ref())
+    if !found {
+        return Ok(false);
+    }
+
+    let migrations = transaction
+        .open_table(CONTRACT_MIGRATIONS)
+        .map_err(table_error)?;
+    let mut prior_migration = None;
+    for entry in migrations.iter().map_err(precommit_storage_error)? {
+        let (key, value) = entry.map_err(precommit_storage_error)?;
+        if keys::is_contract_migration_bundle_key(key.value()) {
+            continue;
+        }
+        let Ok(migration) =
+            riffdb_storage_api::proto_codec::decode_contract_migration_record_v1(value.value())
+        else {
+            return Ok(false);
+        };
+        let migration = migration.value();
+        let sequence = migration.administration_sequence();
+        if sequence == record.administration_sequence() {
+            return Ok(false);
+        }
+        if sequence < record.administration_sequence() {
+            if previous_sequence == Some(sequence)
+                || prior_migration
+                    .as_ref()
+                    .is_some_and(|(current, _)| *current == sequence)
+            {
+                return Ok(false);
+            }
+            if prior_migration
+                .as_ref()
+                .is_none_or(|(current, _)| sequence > *current)
+            {
+                prior_migration = Some((sequence, migration.artifacts().candidate()));
+            }
+        }
+    }
+    drop(migrations);
+
+    if let Some((migration_sequence, candidate_hash)) = prior_migration
+        && previous_sequence.is_none_or(|catalog_sequence| migration_sequence > catalog_sequence)
+    {
+        let bundles = transaction
+            .open_table(CONTRACT_BUNDLES)
+            .map_err(table_error)?;
+        let mut matched_pointer = None;
+        for entry in bundles.iter().map_err(precommit_storage_error)? {
+            let (key, value) = entry.map_err(precommit_storage_error)?;
+            let Ok((lineage, version)) = keys::decode_contract_bundle_key(key.value()) else {
+                return Ok(false);
+            };
+            let Ok(bundle) = decoded(codec::decode_contract_bundle_v1(value.value())) else {
+                return Ok(false);
+            };
+            if bundle.lineage() != &lineage || bundle.contract_version() != version {
+                return Ok(false);
+            }
+            if bundle.bundle_hash() == candidate_hash {
+                if matched_pointer.is_some() {
+                    return Ok(false);
+                }
+                matched_pointer = Some(riffdb_storage_api::ActiveCatalogPointerV1::from_bundle(
+                    &bundle,
+                ));
+            }
+        }
+        let Some(pointer) = matched_pointer else {
+            return Ok(false);
+        };
+        previous = Some(pointer);
+    }
+
+    Ok(record.previous_active() == previous.as_ref())
 }
 
 #[cfg(test)]
@@ -6283,7 +6376,10 @@ fn active_catalog_matches_last_activation_cached(
         .map_err(table_error)?;
     let mut last_migration = None;
     for entry in migrations.iter().map_err(precommit_storage_error)? {
-        let (_, value) = entry.map_err(precommit_storage_error)?;
+        let (key, value) = entry.map_err(precommit_storage_error)?;
+        if keys::is_contract_migration_bundle_key(key.value()) {
+            continue;
+        }
         let Ok(record) =
             riffdb_storage_api::proto_codec::decode_contract_migration_record_v1(value.value())
         else {
@@ -6838,6 +6934,11 @@ where
 struct EntityChainBuilder {
     has_exact_head_snapshot: bool,
     migrations: Vec<EntityMigrationEvidence>,
+    migration_plans: std::collections::BTreeMap<
+        ContractMigrationOperationId,
+        riffdb_catalog::ValidatedMigrationPlan,
+    >,
+    applied_migrations: usize,
     pruned_floor: u64,
     chains: std::collections::BTreeMap<riffdb_storage_api::EntityTarget, EntityChain>,
     transition_heads: std::collections::BTreeMap<
@@ -6860,6 +6961,7 @@ impl EntityChainBuilder {
         entity_count: u64,
         seed: Option<(
             u64,
+            u64,
             std::collections::BTreeMap<
                 riffdb_storage_api::EntityTarget,
                 riffdb_storage_api::EntityChainHeadV1,
@@ -6867,7 +6969,7 @@ impl EntityChainBuilder {
         )>,
     ) -> Result<Self, StorageError> {
         let has_exact_head_snapshot = seed.is_some();
-        let migrations = load_entity_migration_evidence(transaction)?;
+        let (migrations, migration_plans) = load_entity_migration_evidence(transaction)?;
         // Chains build from the RETAINED commit range only: below-watermark commit
         // bodies are tombstone-covered (verified before this walk began).
         let pruned_floor = retention_watermark_sequence(transaction)?;
@@ -6885,7 +6987,10 @@ impl EntityChainBuilder {
         let entity_count_usize = usize::try_from(entity_count).unwrap_or(usize::MAX);
         let mut walk_lower_bound = None;
         let mut walk_after = 0_u64;
-        if let Some((s, heads_at_s)) = seed {
+        let mut applied_migrations = 0_usize;
+        if let Some((s, audit_sequence_bound, heads_at_s)) = seed {
+            applied_migrations = migrations
+                .partition_point(|m| m.administration_sequence.get() <= audit_sequence_bound);
             for (target, head) in heads_at_s {
                 let (version, hash) = match head.state() {
                     riffdb_storage_api::EntityChainStateV1::Live {
@@ -6906,14 +7011,7 @@ impl EntityChainBuilder {
                         version,
                         hash,
                         expected_bundle: None,
-                        // Entity-chain heads describe application-command
-                        // transitions only. Offline contract migrations retain
-                        // their own predecessor evidence and can advance an
-                        // entity version without rewriting this head. Even an
-                        // exact at-S head snapshot must therefore replay the
-                        // bounded migration-evidence sequence before comparing a
-                        // current entity row or a later command transition.
-                        migration_cursor: 0,
+                        migration_cursor: applied_migrations,
                         intact: true,
                         consumed: false,
                     },
@@ -6929,6 +7027,8 @@ impl EntityChainBuilder {
         Ok(Self {
             has_exact_head_snapshot,
             migrations,
+            migration_plans,
+            applied_migrations,
             pruned_floor,
             chains,
             transition_heads,
@@ -6946,6 +7046,316 @@ impl EntityChainBuilder {
         self.walk_lower_bound.as_ref().map(<[u8; 8]>::as_slice)
     }
 
+    fn advance_migrations_before(
+        &mut self,
+        transaction: &ReadTransaction,
+        before_commit: Option<CommitSequence>,
+    ) -> Result<(), StorageError> {
+        while let Some(&migration) = self.migrations.get(self.applied_migrations) {
+            if before_commit.is_some_and(|commit| {
+                migration
+                    .successor_frontier
+                    .is_some_and(|frontier| frontier >= commit)
+            }) {
+                break;
+            }
+            self.apply_one_migration(transaction, self.applied_migrations, before_commit)?;
+            self.applied_migrations = self
+                .applied_migrations
+                .checked_add(1)
+                .ok_or_else(limit_exceeded)?;
+        }
+        Ok(())
+    }
+
+    fn apply_one_migration(
+        &mut self,
+        transaction: &ReadTransaction,
+        migration_index: usize,
+        before_commit: Option<CommitSequence>,
+    ) -> Result<(), StorageError> {
+        let migration = self.migrations[migration_index];
+        let retained = transaction
+            .open_table(RETIRED_ENTITIES)
+            .map_err(table_error)?;
+        let prefix = *migration.operation_id.as_bytes();
+        let upper = crate::reads::exclusive_prefix_end(&prefix);
+        let range = match upper.as_ref() {
+            Some(upper) => retained
+                .range::<&[u8]>(prefix.as_slice()..upper.as_slice())
+                .map_err(precommit_storage_error)?,
+            None => retained
+                .range::<&[u8]>(prefix.as_slice()..)
+                .map_err(precommit_storage_error)?,
+        };
+        let mut retired_rows = Vec::new();
+        for entry in range {
+            let (raw_key, raw_value) = entry.map_err(precommit_storage_error)?;
+            let Ok(retired) =
+                riffdb_storage_api::proto_codec::decode_retired_entity_record_v1(raw_value.value())
+            else {
+                self.overflow = true;
+                continue;
+            };
+            let retired = retired.into_parts().0;
+            let target = retired.original_target().clone();
+            let key_matches = keys::encode_retired_entity_key(migration.operation_id, &target)
+                .is_ok_and(|expected| expected.as_slice() == raw_key.value());
+            if !key_matches
+                || retired.operation_id() != migration.operation_id
+                || retired.migration() != migration.migration
+            {
+                if let Some(chain) = self.chains.get_mut(&target) {
+                    chain.intact = false;
+                } else {
+                    record_orphan_target(&mut self.orphan_targets, &mut self.overflow, target);
+                }
+                continue;
+            }
+            let Ok(source) = decoded(codec::decode_entity_record_v1(
+                retired.original_entity_envelope(),
+            )) else {
+                if let Some(chain) = self.chains.get_mut(&target) {
+                    chain.intact = false;
+                } else {
+                    record_orphan_target(&mut self.orphan_targets, &mut self.overflow, target);
+                }
+                continue;
+            };
+            if source.target() != &target {
+                if let Some(chain) = self.chains.get_mut(&target) {
+                    chain.intact = false;
+                } else {
+                    record_orphan_target(&mut self.orphan_targets, &mut self.overflow, target);
+                }
+                continue;
+            }
+            retired_rows.push((target, source));
+        }
+        drop(retained);
+
+        retired_rows.sort_by(|left, right| left.0.key().as_bytes().cmp(right.0.key().as_bytes()));
+        let next_cursor = migration_index.checked_add(1).ok_or_else(limit_exceeded)?;
+
+        for (source_target, source) in retired_rows {
+            let Some(chain) = self.chains.get(&source_target) else {
+                if self.pruned_floor == 0 {
+                    record_orphan_target(
+                        &mut self.orphan_targets,
+                        &mut self.overflow,
+                        source_target,
+                    );
+                }
+                continue;
+            };
+            let predecessor_matches = chain.intact
+                && chain.version == source.entity_version()
+                && match (chain.hash, chain.expected_bundle) {
+                    (Some(hash), _) => riffdb_storage_api::derive_entity_record_hash_v1(&source)
+                        .is_ok_and(|actual| actual == hash),
+                    (None, Some(bundle)) => source.schema_binding().bundle_hash() == bundle,
+                    (None, None) => false,
+                };
+            if !predecessor_matches {
+                if let Some(chain) = self.chains.get_mut(&source_target) {
+                    chain.intact = false;
+                }
+                continue;
+            }
+
+            if let Some(plan) = self.migration_plans.get(&migration.operation_id) {
+                let Ok(prepared) = plan.prepare_row(source) else {
+                    if let Some(chain) = self.chains.get_mut(&source_target) {
+                        chain.intact = false;
+                    }
+                    continue;
+                };
+                if let Some(post_image) = prepared.post_image() {
+                    let Ok(post_hash) =
+                        riffdb_storage_api::derive_entity_record_hash_v1(post_image)
+                    else {
+                        if let Some(chain) = self.chains.get_mut(&source_target) {
+                            chain.intact = false;
+                        }
+                        continue;
+                    };
+                    let post_state = riffdb_storage_api::EntityChainStateV1::Live {
+                        version: post_image.entity_version(),
+                        value_hash: post_hash,
+                    };
+                    if post_image.target() == &source_target {
+                        if let Some(prior_head) = self.transition_heads.get(&source_target).cloned()
+                        {
+                            let Ok(next_head) = prior_head
+                                .apply_contract_migration(migration.operation_id, post_state)
+                            else {
+                                if let Some(chain) = self.chains.get_mut(&source_target) {
+                                    chain.intact = false;
+                                }
+                                continue;
+                            };
+                            self.transition_heads
+                                .insert(source_target.clone(), next_head);
+                        }
+                        if let Some(chain) = self.chains.get_mut(&source_target) {
+                            chain.version = post_image.entity_version();
+                            chain.hash = Some(post_hash);
+                            chain.expected_bundle = None;
+                            chain.migration_cursor = next_cursor;
+                        }
+                    } else {
+                        let dest_target = post_image.target().clone();
+                        if let Some(prior_source_head) =
+                            self.transition_heads.get(&source_target).cloned()
+                        {
+                            let Ok(retired_head) = prior_source_head.apply_contract_migration(
+                                migration.operation_id,
+                                riffdb_storage_api::EntityChainStateV1::Deleted,
+                            ) else {
+                                if let Some(chain) = self.chains.get_mut(&source_target) {
+                                    chain.intact = false;
+                                }
+                                continue;
+                            };
+                            let Ok(dest_head) =
+                                riffdb_storage_api::EntityChainHeadV1::apply_contract_migration_rekey_target(
+                                    self.transition_heads.get(&dest_target),
+                                    &prior_source_head,
+                                    migration.operation_id,
+                                    dest_target.clone(),
+                                    post_state,
+                                )
+                            else {
+                                if let Some(chain) = self.chains.get_mut(&source_target) {
+                                    chain.intact = false;
+                                }
+                                continue;
+                            };
+                            self.transition_heads
+                                .insert(source_target.clone(), retired_head);
+                            self.transition_heads.insert(dest_target.clone(), dest_head);
+                            if let Some(chain) = self.chains.get_mut(&source_target) {
+                                chain.migration_cursor = next_cursor;
+                            }
+                        } else if let Some(chain) = self.chains.get_mut(&source_target) {
+                            chain.consumed = true;
+                            chain.migration_cursor = next_cursor;
+                        }
+                        if let Some(dest_chain) = self.chains.get_mut(&dest_target) {
+                            dest_chain.version = post_image.entity_version();
+                            dest_chain.hash = Some(post_hash);
+                            dest_chain.expected_bundle = None;
+                            dest_chain.migration_cursor = next_cursor;
+                        } else if self.chains.len() < self.entity_count_usize {
+                            self.chains.insert(
+                                dest_target,
+                                EntityChain {
+                                    version: post_image.entity_version(),
+                                    hash: Some(post_hash),
+                                    expected_bundle: None,
+                                    migration_cursor: next_cursor,
+                                    intact: true,
+                                    consumed: false,
+                                },
+                            );
+                        } else {
+                            record_orphan_target(
+                                &mut self.orphan_targets,
+                                &mut self.overflow,
+                                dest_target,
+                            );
+                        }
+                    }
+                } else {
+                    if let Some(prior_head) = self.transition_heads.get(&source_target).cloned() {
+                        let Ok(retired_head) = prior_head.apply_contract_migration(
+                            migration.operation_id,
+                            riffdb_storage_api::EntityChainStateV1::Deleted,
+                        ) else {
+                            if let Some(chain) = self.chains.get_mut(&source_target) {
+                                chain.intact = false;
+                            }
+                            continue;
+                        };
+                        self.transition_heads
+                            .insert(source_target.clone(), retired_head);
+                        if let Some(chain) = self.chains.get_mut(&source_target) {
+                            chain.migration_cursor = next_cursor;
+                        }
+                    } else if let Some(chain) = self.chains.get_mut(&source_target) {
+                        chain.consumed = true;
+                        chain.migration_cursor = next_cursor;
+                    }
+                }
+                continue;
+            }
+
+            let Some(next_version) = source.entity_version().checked_next() else {
+                if let Some(chain) = self.chains.get_mut(&source_target) {
+                    chain.intact = false;
+                }
+                continue;
+            };
+            let (fallback_hash, fallback_retired) = resolve_fallback_migration_post_state(
+                transaction,
+                &self.migrations,
+                migration_index,
+                &source_target,
+                next_version,
+                migration.candidate,
+                before_commit,
+            )?;
+            if fallback_retired {
+                if let Some(prior_head) = self.transition_heads.get(&source_target).cloned() {
+                    let Ok(retired_head) = prior_head.apply_contract_migration(
+                        migration.operation_id,
+                        riffdb_storage_api::EntityChainStateV1::Deleted,
+                    ) else {
+                        if let Some(chain) = self.chains.get_mut(&source_target) {
+                            chain.intact = false;
+                        }
+                        continue;
+                    };
+                    self.transition_heads
+                        .insert(source_target.clone(), retired_head);
+                    if let Some(chain) = self.chains.get_mut(&source_target) {
+                        chain.migration_cursor = next_cursor;
+                    }
+                } else if let Some(chain) = self.chains.get_mut(&source_target) {
+                    chain.consumed = true;
+                    chain.migration_cursor = next_cursor;
+                }
+            } else {
+                if let (Some(post_hash), Some(prior_head)) = (
+                    fallback_hash,
+                    self.transition_heads.get(&source_target).cloned(),
+                ) {
+                    let Ok(next_head) = prior_head.apply_contract_migration(
+                        migration.operation_id,
+                        riffdb_storage_api::EntityChainStateV1::Live {
+                            version: next_version,
+                            value_hash: post_hash,
+                        },
+                    ) else {
+                        if let Some(chain) = self.chains.get_mut(&source_target) {
+                            chain.intact = false;
+                        }
+                        continue;
+                    };
+                    self.transition_heads
+                        .insert(source_target.clone(), next_head);
+                }
+                if let Some(chain) = self.chains.get_mut(&source_target) {
+                    chain.version = next_version;
+                    chain.hash = fallback_hash;
+                    chain.expected_bundle = fallback_hash.is_none().then_some(migration.candidate);
+                    chain.migration_cursor = next_cursor;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Advances the chains across one `COMMITS` row, decoding its segment
     /// through `segments` when given (ADR-0287).
     fn row<E>(
@@ -6959,18 +7369,6 @@ impl EntityChainBuilder {
     where
         E: ReadableTable<&'static [u8], &'static [u8]>,
     {
-        let walk_after = self.walk_after;
-        let pruned_floor = self.pruned_floor;
-        let entity_count_usize = self.entity_count_usize;
-        let Self {
-            migrations,
-            chains,
-            transition_heads,
-            orphan_targets,
-            overflow,
-            suffix_is_transition_complete,
-            ..
-        } = self;
         let Ok(physical_sequence) = keys::decode_application_sequence_key(physical_key) else {
             return Ok(());
         };
@@ -6994,16 +7392,21 @@ impl EntityChainBuilder {
             }
         };
         for (commit_sequence, members) in histories {
-            if commit_sequence.get() <= walk_after {
+            if commit_sequence.get() <= self.walk_after {
                 continue;
             }
+            self.advance_migrations_before(transaction, Some(commit_sequence))?;
+            let walk_after = self.walk_after;
+            let pruned_floor = self.pruned_floor;
+            let entity_count_usize = self.entity_count_usize;
+            let applied_migrations = self.applied_migrations;
             let references = match members {
                 EntityHistoryMembers::Transitions(transitions) => {
                     apply_entity_transitions_to_startup_chains(
-                        chains,
-                        transition_heads,
-                        orphan_targets,
-                        overflow,
+                        &mut self.chains,
+                        &mut self.transition_heads,
+                        &mut self.orphan_targets,
+                        &mut self.overflow,
                         entity_count_usize,
                         walk_after.max(pruned_floor),
                         pruned_floor > 0 && pruned_floor >= walk_after,
@@ -7017,81 +7420,58 @@ impl EntityChainBuilder {
             // Frozen predecessor commit formats carry post-image references
             // but no transition heads. Their entities can legitimately have
             // migrated durable heads that this suffix walk cannot derive.
-            *suffix_is_transition_complete = false;
+            self.suffix_is_transition_complete = false;
             let mut seen_in_commit = std::collections::BTreeSet::new();
             for reference in references {
                 let target_key = reference.target().clone();
                 if !seen_in_commit.insert(target_key.clone()) {
                     // Duplicate target in one commit: mark chain broken if present.
-                    if let Some(chain) = chains.get_mut(&target_key) {
+                    if let Some(chain) = self.chains.get_mut(&target_key) {
                         chain.intact = false;
-                    } else if chains.len() < entity_count_usize {
-                        // INVARIANT: slot allocation assumes ENTITIES rows are never
-                        // removed (true today). If a removal path appears, a dead
-                        // target can steal a live entity's slot → false MissingCrossLink.
-                        chains.insert(
+                    } else if self.chains.len() < entity_count_usize {
+                        self.chains.insert(
                             target_key,
                             EntityChain {
                                 version: reference.entity_version(),
                                 hash: Some(reference.post_image_hash()),
                                 expected_bundle: None,
-                                migration_cursor: 0,
+                                migration_cursor: applied_migrations,
                                 intact: false,
                                 consumed: false,
                             },
                         );
                     } else {
-                        record_orphan_target(orphan_targets, overflow, target_key);
+                        record_orphan_target(
+                            &mut self.orphan_targets,
+                            &mut self.overflow,
+                            target_key,
+                        );
                     }
                     continue;
                 }
-                if let Some(chain) = chains.get_mut(&target_key) {
-                    let mut expected_next = chain.version.checked_next();
-                    while chain.intact && expected_next != Some(reference.entity_version()) {
-                        match advance_entity_chain_through_migration(
-                            transaction,
-                            migrations,
-                            &target_key,
-                            chain,
-                            Some(commit_sequence),
-                        )? {
-                            MigrationAdvance::Advanced | MigrationAdvance::Skipped => {
-                                expected_next = chain.version.checked_next();
-                            }
-                            MigrationAdvance::Invalid => {
-                                chain.intact = false;
-                            }
-                            MigrationAdvance::Exhausted => break,
-                        }
-                    }
-                    if expected_next != Some(reference.entity_version()) {
+                if let Some(chain) = self.chains.get_mut(&target_key) {
+                    if chain.version.checked_next() != Some(reference.entity_version()) {
                         chain.intact = false;
                     }
                     chain.version = reference.entity_version();
                     chain.hash = Some(reference.post_image_hash());
                     chain.expected_bundle = None;
-                } else if chains.len() < entity_count_usize {
-                    // INVARIANT: slot allocation assumes ENTITIES rows are never
-                    // removed (true today). If a removal path appears, a dead
-                    // target can steal a live entity's slot → false MissingCrossLink.
-                    // Under a pruned floor a chain may START at any version: its
-                    // earlier versions lived in tombstone-covered commits.
+                } else if self.chains.len() < entity_count_usize {
                     let intact = pruned_floor > 0
                         || reference.entity_version() == riffdb_types::EntityVersion::first();
-                    chains.insert(
+                    self.chains.insert(
                         target_key,
                         EntityChain {
                             version: reference.entity_version(),
                             hash: Some(reference.post_image_hash()),
                             expected_bundle: None,
-                            migration_cursor: 0,
+                            migration_cursor: applied_migrations,
                             intact,
                             consumed: false,
                         },
                     );
                 } else {
-                    // At capacity: never grow the map; bound orphan reporting.
-                    record_orphan_target(orphan_targets, overflow, target_key);
+                    record_orphan_target(&mut self.orphan_targets, &mut self.overflow, target_key);
                 }
             }
         }
@@ -7099,6 +7479,7 @@ impl EntityChainBuilder {
     }
 
     fn finish(mut self, transaction: &ReadTransaction) -> Result<EntityChainState, StorageError> {
+        self.advance_migrations_before(transaction, None)?;
         validate_transition_chain_heads(
             transaction,
             &mut self.chains,
@@ -7107,7 +7488,6 @@ impl EntityChainBuilder {
         )?;
         Ok(EntityChainState {
             chains: self.chains,
-            migrations: self.migrations,
             orphan_targets: self.orphan_targets,
             overflow: self.overflow,
             orphans_queued: false,
@@ -7120,6 +7500,7 @@ fn build_entity_chains(
     transaction: &ReadTransaction,
     entity_count: u64,
     seed: Option<(
+        u64,
         u64,
         std::collections::BTreeMap<
             riffdb_storage_api::EntityTarget,
@@ -7328,13 +7709,31 @@ fn validate_transition_chain_heads(
 
 fn load_entity_migration_evidence(
     transaction: &ReadTransaction,
-) -> Result<Vec<EntityMigrationEvidence>, StorageError> {
+) -> Result<
+    (
+        Vec<EntityMigrationEvidence>,
+        std::collections::BTreeMap<
+            ContractMigrationOperationId,
+            riffdb_catalog::ValidatedMigrationPlan,
+        >,
+    ),
+    StorageError,
+> {
     let table = transaction
         .open_table(CONTRACT_MIGRATIONS)
         .map_err(table_error)?;
     let mut migrations = Vec::new();
+    let mut migration_bundles = std::collections::BTreeMap::new();
     for entry in table.iter().map_err(precommit_storage_error)? {
         let (key, value) = entry.map_err(precommit_storage_error)?;
+        if keys::is_contract_migration_bundle_key(key.value()) {
+            if let Ok(hash) = keys::decode_contract_migration_bundle_key(key.value())
+                && let Ok(bytes) = keys::decode_contract_migration_bundle_value(hash, value.value())
+            {
+                migration_bundles.insert(hash, bytes);
+            }
+            continue;
+        }
         let Ok(operation_id) = keys::decode_contract_migration_operation_key(key.value()) else {
             continue;
         };
@@ -7349,11 +7748,13 @@ fn load_entity_migration_evidence(
         migrations.push(EntityMigrationEvidence {
             operation_id,
             migration: record.value().artifacts().migration(),
+            parent: record.value().artifacts().parent(),
             candidate: record.value().artifacts().candidate(),
             successor_frontier: record.value().successor_frontier(),
             administration_sequence: record.value().administration_sequence(),
         });
     }
+    drop(table);
     migrations.sort_unstable_by_key(|migration| migration.administration_sequence);
     if migrations
         .windows(2)
@@ -7361,84 +7762,149 @@ fn load_entity_migration_evidence(
     {
         migrations.clear();
     }
-    Ok(migrations)
+    let mut plans = std::collections::BTreeMap::new();
+    if !migrations.is_empty() && !migration_bundles.is_empty() {
+        let bundles_table = transaction
+            .open_table(CONTRACT_BUNDLES)
+            .map_err(table_error)?;
+        let mut by_hash = std::collections::BTreeMap::new();
+        let mut by_lineage = std::collections::BTreeMap::<
+            String,
+            std::collections::BTreeMap<ContractVersion, riffdb_catalog::ValidatedContractBundle>,
+        >::new();
+        for entry in bundles_table.iter().map_err(precommit_storage_error)? {
+            let (key, value) = entry.map_err(precommit_storage_error)?;
+            let Ok((lineage, version)) = keys::decode_contract_bundle_key(key.value()) else {
+                continue;
+            };
+            let Ok(stored) = decoded(codec::decode_contract_bundle_v1(value.value())) else {
+                continue;
+            };
+            if stored.lineage() != &lineage || stored.contract_version() != version {
+                continue;
+            }
+            let Ok(validated) = riffdb_catalog::ValidatedContractBundle::from_stored(&stored)
+            else {
+                continue;
+            };
+            by_hash.insert(validated.bundle_hash(), validated.clone());
+            by_lineage
+                .entry(lineage.as_str().to_owned())
+                .or_default()
+                .insert(version, validated);
+        }
+        for migration in &migrations {
+            let (Some(migration_bytes), Some(parent), Some(candidate)) = (
+                migration_bundles.get(&migration.migration),
+                by_hash.get(&migration.parent),
+                by_hash.get(&migration.candidate),
+            ) else {
+                continue;
+            };
+            let Some(lineage_versions) = by_lineage.get(parent.lineage().as_str()) else {
+                continue;
+            };
+            let parent_lineage = lineage_versions
+                .range(..=parent.contract_version())
+                .map(|(_, bundle)| bundle.clone())
+                .collect::<Vec<_>>();
+            let prior_migration_edges = migrations
+                .iter()
+                .filter(|prior| {
+                    prior.administration_sequence < migration.administration_sequence
+                        && by_hash.get(&prior.parent).is_some_and(|prior_parent| {
+                            prior_parent.lineage() == parent.lineage()
+                                && prior_parent.contract_version() < parent.contract_version()
+                        })
+                })
+                .map(|prior| (prior.parent, prior.candidate))
+                .collect::<std::collections::BTreeSet<_>>();
+            if let Ok(plan) =
+                riffdb_catalog::ValidatedMigrationPlan::from_lineage_artifact_bytes_with_migrations(
+                    parent_lineage,
+                    &prior_migration_edges,
+                    candidate.clone(),
+                    migration_bytes,
+                )
+            {
+                plans.insert(migration.operation_id, plan);
+            }
+        }
+    }
+    Ok((migrations, plans))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MigrationAdvance {
-    Advanced,
-    Skipped,
-    Invalid,
-    Exhausted,
-}
-
-fn advance_entity_chain_through_migration(
+fn resolve_fallback_migration_post_state(
     transaction: &ReadTransaction,
     migrations: &[EntityMigrationEvidence],
+    migration_index: usize,
     target: &riffdb_storage_api::EntityTarget,
-    chain: &mut EntityChain,
+    expected_version: riffdb_types::EntityVersion,
+    candidate_bundle: ContractBundleHash,
     before_commit: Option<CommitSequence>,
-) -> Result<MigrationAdvance, StorageError> {
-    let Some(migration) = migrations.get(chain.migration_cursor).copied() else {
-        return Ok(MigrationAdvance::Exhausted);
-    };
-    if before_commit.is_some_and(|commit| {
-        migration
-            .successor_frontier
-            .is_some_and(|frontier| frontier >= commit)
-    }) {
-        return Ok(MigrationAdvance::Exhausted);
-    }
-    chain.migration_cursor = chain
-        .migration_cursor
-        .checked_add(1)
-        .ok_or_else(limit_exceeded)?;
-
+) -> Result<(Option<riffdb_types::EntityRecordHash>, bool), StorageError> {
     let retained = transaction
         .open_table(RETIRED_ENTITIES)
         .map_err(table_error)?;
-    let retained_key =
-        keys::encode_retired_entity_key(migration.operation_id, target).map_err(|_| invariant())?;
-    let Some(encoded) = retained
-        .get(retained_key.as_slice())
-        .map_err(precommit_storage_error)?
-    else {
-        return Ok(MigrationAdvance::Skipped);
-    };
-    let Ok(retired) =
-        riffdb_storage_api::proto_codec::decode_retired_entity_record_v1(encoded.value())
-    else {
-        return Ok(MigrationAdvance::Invalid);
-    };
-    if retired.value().operation_id() != migration.operation_id
-        || retired.value().migration() != migration.migration
-        || retired.value().original_target() != target
-    {
-        return Ok(MigrationAdvance::Invalid);
+    for next_migration in &migrations[migration_index + 1..] {
+        if before_commit.is_some_and(|commit| {
+            next_migration
+                .successor_frontier
+                .is_some_and(|frontier| frontier >= commit)
+        }) {
+            break;
+        }
+        let Ok(retained_key) = keys::encode_retired_entity_key(next_migration.operation_id, target)
+        else {
+            break;
+        };
+        let Some(encoded) = retained
+            .get(retained_key.as_slice())
+            .map_err(precommit_storage_error)?
+        else {
+            continue;
+        };
+        if let Ok(retired) =
+            riffdb_storage_api::proto_codec::decode_retired_entity_record_v1(encoded.value())
+            && let Ok(source) = decoded(codec::decode_entity_record_v1(
+                retired.value().original_entity_envelope(),
+            ))
+            && source.target() == target
+            && source.entity_version() == expected_version
+            && source.schema_binding().bundle_hash() == candidate_bundle
+            && let Ok(hash) = riffdb_storage_api::derive_entity_record_hash_v1(&source)
+        {
+            return Ok((Some(hash), false));
+        }
+        break;
     }
-    let Ok(source) = codec::decode_entity_record_v1(retired.value().original_entity_envelope())
-    else {
-        return Ok(MigrationAdvance::Invalid);
-    };
-    if source.value().target() != target || source.value().entity_version() != chain.version {
-        return Ok(MigrationAdvance::Invalid);
+    drop(retained);
+    if before_commit.is_none() {
+        let key = keys::encode_entity_key(target.key());
+        let entities = transaction.open_table(ENTITIES).map_err(table_error)?;
+        if let Some(encoded) = entities.get(key).map_err(precommit_storage_error)? {
+            if let Ok(current) = decoded(codec::decode_entity_record_v1(encoded.value()))
+                && current.target() == target
+                && current.entity_version() == expected_version
+                && current.schema_binding().bundle_hash() == candidate_bundle
+                && let Ok(hash) = riffdb_storage_api::derive_entity_record_hash_v1(&current)
+            {
+                return Ok((Some(hash), false));
+            }
+        } else {
+            let stored_heads = transaction
+                .open_table(crate::layout::ENTITY_CHAIN_HEADS)
+                .map_err(table_error)?;
+            if let Some(head_bytes) = stored_heads.get(key).map_err(precommit_storage_error)?
+                && let Ok(head) =
+                    riffdb_storage_api::decode_entity_chain_head_v1(head_bytes.value())
+                && head.value().state() == riffdb_storage_api::EntityChainStateV1::Deleted
+            {
+                return Ok((None, true));
+            }
+        }
     }
-    let predecessor_matches = match (chain.hash, chain.expected_bundle) {
-        (Some(hash), _) => riffdb_storage_api::derive_entity_record_hash_v1(source.value())
-            .is_ok_and(|actual| actual == hash),
-        (None, Some(bundle)) => source.value().schema_binding().bundle_hash() == bundle,
-        (None, None) => false,
-    };
-    if !predecessor_matches {
-        return Ok(MigrationAdvance::Invalid);
-    }
-    let Some(next_version) = chain.version.checked_next() else {
-        return Ok(MigrationAdvance::Invalid);
-    };
-    chain.version = next_version;
-    chain.hash = None;
-    chain.expected_bundle = Some(migration.candidate);
-    Ok(MigrationAdvance::Advanced)
+    Ok((None, false))
 }
 
 fn record_orphan_target(
@@ -8214,6 +8680,22 @@ fn service_link_is_valid(
                     riffdb_types::ServiceOperationV1::DeployContract,
                 ) => true,
                 (
+                    riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(target),
+                    riffdb_types::ServiceOperationV1::DeployContract,
+                ) => {
+                    target.operation() == riffdb_types::ServiceOperationV1::ApplyContractMigration
+                        && record
+                            .targets()
+                            .as_slice()
+                            .iter()
+                            .all(|item| target.targets().as_slice().contains(item))
+                        && migration_service_link_is_valid(
+                            transaction,
+                            target,
+                            administration_sequence,
+                        )?
+                }
+                (
                     riffdb_storage_api::StoredAdministrationAuditRecordV1::QueryModule(_),
                     riffdb_types::ServiceOperationV1::DeployQueryModule,
                 ) => true,
@@ -8284,7 +8766,10 @@ fn migration_service_link_is_valid(
         .map_err(table_error)?;
     let mut matching = 0_u8;
     for row in migrations.iter().map_err(precommit_storage_error)? {
-        let (_, encoded) = row.map_err(precommit_storage_error)?;
+        let (key, encoded) = row.map_err(precommit_storage_error)?;
+        if keys::is_contract_migration_bundle_key(key.value()) {
+            continue;
+        }
         let Ok(record) =
             riffdb_storage_api::proto_codec::decode_contract_migration_record_v1(encoded.value())
         else {

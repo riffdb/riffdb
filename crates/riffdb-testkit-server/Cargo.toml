@@ -218,5 +218,10 @@ name = "public_guarantees"
 path = "../../tests/public_guarantees/main.rs"
 harness = false
 
+[[test]]
+name = "multi_version_coexistence"
+path = "../../tests/service/multi_version_coexistence.rs"
+harness = false
+
 [lints]
 workspace = true

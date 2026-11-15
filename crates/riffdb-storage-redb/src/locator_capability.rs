@@ -195,8 +195,10 @@ impl LocatorCapability {
         }
     }
 
-    #[cfg(any(test, feature = "test-fixtures"))]
-    pub(crate) fn wait_for_builder_for_test(&self) -> Result<(), StorageError> {
+    pub(crate) fn wait_for_builder(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), StorageError> {
         let state = self
             .completion
             .as_ref()
@@ -207,7 +209,7 @@ impl LocatorCapability {
             .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
         let (_predicate, _) = state
             .changed
-            .wait_timeout_while(predicate, std::time::Duration::from_secs(60), |_| {
+            .wait_timeout_while(predicate, timeout, |_| {
                 state.build_started.load(Ordering::Acquire)
             })
             .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
@@ -215,6 +217,11 @@ impl LocatorCapability {
             return Err(StorageError::new(StorageErrorKind::Unavailable, None));
         }
         self.require_complete().map(|_| ())
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn wait_for_builder_for_test(&self) -> Result<(), StorageError> {
+        self.wait_for_builder(std::time::Duration::from_secs(60))
     }
 
     /// Both pending control and complete native directories use the original

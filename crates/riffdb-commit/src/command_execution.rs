@@ -5088,6 +5088,9 @@ where
                 rejected.reject_storage_and_rollback(),
             );
         }
+        Ok(CheckedCandidateDecision::StorageFailure(error)) => {
+            return proven_storage_failure(error, lifecycle);
+        }
         Err(_) => return internal_defect(lifecycle),
     };
     let validated = match validated.recheck_row_policy() {
@@ -5407,6 +5410,9 @@ where
                 rejected.reject_storage_and_rollback(),
             ));
         }
+        Ok(CheckedCandidateDecision::StorageFailure(error)) => {
+            return Err(proven_storage_failure(error, lifecycle));
+        }
         Err(_) => return Err(internal_defect(lifecycle)),
     };
     let validated = match validated.recheck_row_policy() {
@@ -5539,6 +5545,9 @@ where
                 telemetry,
                 rejected.reject_storage_and_rollback(),
             ));
+        }
+        Ok(CheckedCandidateDecision::StorageFailure(error)) => {
+            return Err(proven_storage_failure(error, lifecycle));
         }
         Err(_) => return Err(internal_defect(lifecycle)),
     };
@@ -5691,6 +5700,9 @@ where
                 telemetry,
                 rejected.reject_storage_and_rollback(),
             ));
+        }
+        Ok(CheckedCandidateDecision::StorageFailure(error)) => {
+            return Err(proven_storage_failure(error, lifecycle));
         }
         Err(_) => return Err(internal_defect(lifecycle)),
     };

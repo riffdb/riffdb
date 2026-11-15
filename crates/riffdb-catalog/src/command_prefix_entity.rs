@@ -7,27 +7,33 @@ use riffdb_storage_api::{
 };
 
 pub(super) fn validate_images(
-    bundle: &ValidatedContractBundle,
+    plan_bundle: &ValidatedContractBundle,
+    writer_bundle: &ValidatedContractBundle,
     command: &StoredCommandCapsuleV2,
 ) -> Result<(), CatalogError> {
     let Some(prefix) = command.prefix_evidence() else {
         return Ok(());
     };
     let plan = command.base().commit().plan();
-    if bundle
+    if plan_bundle
         .bundle()
         .command(plan.command_id())
         .is_none_or(|p| p.plan_hash() != plan.command_plan_hash())
     {
         return Err(corrupt());
     }
+    let writer_binding = riffdb_storage_api::DurableKeySchemaBindingV1::new(
+        writer_bundle.lineage().clone(),
+        writer_bundle.contract_version(),
+        writer_bundle.bundle_hash(),
+    );
     for row in prefix
         .mutations()
         .iter()
         .filter(|row| row.namespace() == N::Entities)
     {
         let key = riffdb_types::EntityKey::from_bytes(row.key().to_vec()).map_err(|_| corrupt())?;
-        let schema = bundle.bundle().schema();
+        let schema = writer_bundle.bundle().schema();
         let entity = schema.entity(key.entity_type_id()).ok_or_else(corrupt)?;
         let partition = crate::history::derive_historical_partition(schema, entity, &key)?;
         // ADR-0170 permits different aggregate namespaces on one route.
@@ -53,10 +59,10 @@ pub(super) fn validate_images(
             let decoded =
                 riffdb_storage_api::decode_entity_record_v1(bytes).map_err(|_| corrupt())?;
             let record = decoded.value();
-            if record.target().key() != &key || !record.schema_binding().matches_plan(plan) {
+            if record.target().key() != &key || record.schema_binding() != &writer_binding {
                 return Err(corrupt());
             }
-            validate_record(bundle, record)?;
+            validate_record(writer_bundle, record)?;
         }
     }
     Ok(())
@@ -74,7 +80,7 @@ pub(super) fn validate_record(
     crate::materialization::validate_entity_record_key(entity, record).map_err(|_| corrupt())
 }
 
-fn validate_fields(
+pub(crate) fn validate_fields(
     schema: &riffdb_contract_ir::SchemaIr,
     declared: &riffdb_contract_ir::RecordSchema,
     fields: &riffdb_types::CanonicalRecord,
