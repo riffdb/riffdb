@@ -65,7 +65,11 @@ end
 
 def check_application_workspace(riffdb_bin, app_dir)
   manifest_path = File.join(app_dir, "riffdb.application.json")
-  manifest_doc = JSON.parse(File.read(manifest_path))
+  begin
+    manifest_doc = JSON.parse(File.read(manifest_path))
+  rescue JSON::ParserError => e
+    return [false, "invalid JSON in #{manifest_path}: #{e.message}"]
+  end
 
   check_out, check_status = Open3.capture2e(
     clean_env,
@@ -196,23 +200,28 @@ end
 contracts_filter = ->(paths) { paths.reject { |path| path.include?("/templates/") } }
 
 in_repository_contracts = contracts_filter.call(
-  Dir.glob(File.join(ROOT, "fixtures", "adapters", "**", "*.riff")).sort
+  (
+    Dir.glob(File.join(ROOT, "fixtures", "adapters", "**", "*.riff")) +
+    Dir.glob(File.join(ROOT, "fixtures", "announcement-readiness", "todos", "**", "*.riff"))
+  ).sort
 )
-in_repository_manifests = Dir.glob(
-  File.join(ROOT, "fixtures", "adapters", "*", "riffdb.application.json")
+in_repository_manifests = (
+  Dir.glob(File.join(ROOT, "fixtures", "adapters", "*", "riffdb.application.json")) +
+  Dir.glob(File.join(ROOT, "fixtures", "announcement-readiness", "todos", "riffdb.application.json"))
 ).sort
 
-if in_repository_contracts.length < 7
-  warn "expected at least 7 in-repository adapter contracts, found #{in_repository_contracts.length}"
+if in_repository_contracts.length < 8
+  warn "expected at least 8 in-repository adapter contracts, found #{in_repository_contracts.length}"
   exit 1
 end
-if in_repository_manifests.length < 6
-  warn "expected at least 6 in-repository adapter manifests, found #{in_repository_manifests.length}"
+if in_repository_manifests.length < 7
+  warn "expected at least 7 in-repository adapter manifests, found #{in_repository_manifests.length}"
   exit 1
 end
 
 siblings = Dir.glob(File.join(ROOT, "..", "riffdb*"))
               .select { |path| File.directory?(path) }
+              .select { |path| File.exist?(File.join(path, ".git")) }
               .reject { |path| File.expand_path(path) == ROOT }
               .reject { |path| File.file?(File.join(path, "SPEC.md")) }
               .sort

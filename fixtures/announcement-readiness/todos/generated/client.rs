@@ -235,7 +235,7 @@ impl GeneratedQuery for TodosByIdsQuery {
     fn named_query(self, options: QueryOptions) -> Result<NamedQuery, ApplicationClientError> {
         let mut parameters = BTreeMap::new();
         parameters.insert("workspace_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.workspace_id)?));
-        parameters.insert("todo_ids".to_owned(), ApplicationValue::List(self.0.todo_ids.into_iter().map(|value| ApplicationValue::Uuid(ApplicationUuid::from_text(value)?)).collect()));
+        parameters.insert("todo_ids".to_owned(), ApplicationValue::List(self.0.todo_ids.into_iter().map(|value| Ok::<ApplicationValue, ApplicationClientError>(ApplicationValue::Uuid(ApplicationUuid::from_text(value)?))).collect::<Result<Vec<_>, _>>()?));
         NamedQuery::new(
             ApplicationContract::Exact {
                 lineage: CONTRACT_LINEAGE.to_owned(),

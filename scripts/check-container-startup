@@ -17,16 +17,118 @@ set -euo pipefail
 # lands outside a mount fails here rather than on an operator's cluster.
 
 usage() {
-    echo "usage: ./scripts/check-container-startup [--keep]" >&2
+    cat >&2 <<'EOF'
+usage:
+  ./scripts/check-container-startup [--keep]
+  ./scripts/check-container-startup --qualify-artifacts \
+      --todo-app <DIR> \
+      --better-auth-tarball <TGZ> \
+      --openfga-archive <TGZ_OR_DIR> \
+      --langgraph-wheel <WHL> \
+      --mlflow-wheel <WHL> \
+      [--langgraph-deps-site-packages <DIR>] \
+      [--mlflow-deps-site-packages <DIR>] \
+      [--keep]
+EOF
     exit 2
 }
 
 keep=0
-case "${1:-}" in
-    "") ;;
-    --keep) keep=1 ;;
-    *) usage ;;
-esac
+qualify_artifacts=0
+todo_app_src=""
+better_auth_tarball=""
+openfga_archive=""
+langgraph_wheel=""
+mlflow_wheel=""
+langgraph_deps_sp=""
+mlflow_deps_sp=""
+
+while (($# > 0)); do
+    case "$1" in
+        --keep)
+            keep=1
+            shift
+            ;;
+        --qualify-artifacts)
+            qualify_artifacts=1
+            shift
+            ;;
+        --todo-app)
+            (($# >= 2)) || usage
+            todo_app_src="$2"
+            shift 2
+            ;;
+        --better-auth-tarball)
+            (($# >= 2)) || usage
+            better_auth_tarball="$2"
+            shift 2
+            ;;
+        --openfga-archive)
+            (($# >= 2)) || usage
+            openfga_archive="$2"
+            shift 2
+            ;;
+        --langgraph-wheel)
+            (($# >= 2)) || usage
+            langgraph_wheel="$2"
+            shift 2
+            ;;
+        --mlflow-wheel)
+            (($# >= 2)) || usage
+            mlflow_wheel="$2"
+            shift 2
+            ;;
+        --langgraph-deps-site-packages)
+            (($# >= 2)) || usage
+            langgraph_deps_sp="$2"
+            shift 2
+            ;;
+        --mlflow-deps-site-packages)
+            (($# >= 2)) || usage
+            mlflow_deps_sp="$2"
+            shift 2
+            ;;
+        *)
+            usage
+            ;;
+    esac
+done
+
+if ((qualify_artifacts)); then
+    if [[ -z "$todo_app_src" || -z "$better_auth_tarball" || -z "$openfga_archive" || -z "$langgraph_wheel" || -z "$mlflow_wheel" ]]; then
+        echo "--qualify-artifacts requires --todo-app, --better-auth-tarball, --openfga-archive, --langgraph-wheel, and --mlflow-wheel" >&2
+        usage
+    fi
+    [[ ! -L "$todo_app_src" && -d "$todo_app_src" && -f "$todo_app_src/riffdb.application.json" && -f "$todo_app_src/riffdb.application.lock.json" ]] || {
+        echo "missing or invalid --todo-app directory: $todo_app_src" >&2
+        exit 1
+    }
+    [[ ! -L "$better_auth_tarball" && -f "$better_auth_tarball" ]] || {
+        echo "missing or invalid --better-auth-tarball file: $better_auth_tarball" >&2
+        exit 1
+    }
+    [[ ! -L "$openfga_archive" && ( -f "$openfga_archive" || -d "$openfga_archive" ) ]] || {
+        echo "missing or invalid --openfga-archive path: $openfga_archive" >&2
+        exit 1
+    }
+    [[ ! -L "$langgraph_wheel" && -f "$langgraph_wheel" ]] || {
+        echo "missing or invalid --langgraph-wheel file: $langgraph_wheel" >&2
+        exit 1
+    }
+    [[ ! -L "$mlflow_wheel" && -f "$mlflow_wheel" ]] || {
+        echo "missing or invalid --mlflow-wheel file: $mlflow_wheel" >&2
+        exit 1
+    }
+    command -v uv >/dev/null 2>&1 || {
+        echo "--qualify-artifacts requires uv to install adapter wheels into isolated read-only site-packages" >&2
+        exit 1
+    }
+else
+    if [[ -n "$todo_app_src" || -n "$better_auth_tarball" || -n "$openfga_archive" || -n "$langgraph_wheel" || -n "$mlflow_wheel" || -n "$langgraph_deps_sp" || -n "$mlflow_deps_sp" ]]; then
+        echo "artifact path flags require --qualify-artifacts" >&2
+        usage
+    fi
+fi
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
@@ -178,10 +280,16 @@ single_cid=""
 #    where intermediate parent `data/backups` was not pre-created.
 # 3. Loopback `capability bootstrap --operator` inside the server container's
 #    network namespace, plus safe idempotent rerun.
-# 4. Adapter artifact packaging & extraction (`@riffdb/better-auth` tarball,
-#    `openfga-riffdb` archive, and `riffdb-langgraph` / `riffdb-mlflow` wheel
-#    installation into read-only `site-packages` + `*-deployment --copy-to`
-#    when sibling checkouts exist, with in-repo fixture fallback).
+# 4. Application staging:
+#    - Default mode (core CI smoke test): uses committed in-repository fixtures
+#      only, with no external checkout probing or fallback.
+#    - `--qualify-artifacts` mode (explicit external qualification): requires all
+#      specified adapter artifacts (`@riffdb/better-auth` tarball, `openfga-riffdb`
+#      archive/tree, and `riffdb-langgraph` / `riffdb-mlflow` wheels installed into
+#      read-only `site-packages` + `*-deployment --copy-to`) with no fallback.
+#    Both modes validate existing `riffdb.application.lock.json` files via
+#    `riffdb application check` and `riffdb application lock --check` without
+#    rewriting locks or regenerating bindings.
 # 5. Service-name deployment (`https://riffdbd:7443 --tls-server-name riffdbd`)
 #    on a container bridge network for all 5 applications, remote-identity hash
 #    verification, `riffdb-driverd` container connection over `https://riffdbd:7443`,
@@ -196,64 +304,56 @@ mkdir -p "$multi/secrets" "$multi/data" "$multi/runtime" "$multi/socket" "$multi
 chmod 0700 "$multi/secrets" "$multi/runtime" "$multi/socket" "$multi/creds" "$multi/creds/langgraph" "$multi/creds/mlflow"
 chmod 0755 "$multi/public" "$multi/apps"
 
-adapter_parent="${RIFFDB_ADAPTER_PARENT:-}"
-if [[ -z "$adapter_parent" ]]; then
-    primary_root="$(git worktree list --porcelain 2>/dev/null | awk 'NR==1 {print $2}')"
-    for candidate_parent in "${primary_root:+$(dirname "$primary_root")}" "$(dirname "$repo_root")"; do
-        if [[ -n "$candidate_parent" && -f "$candidate_parent/riffdb-langgraph/hatch_build.py" && -x "$candidate_parent/riffdb-langgraph/.venv/bin/python" && -x "$candidate_parent/riffdb-mlflow/.venv/bin/python" ]]; then
-            adapter_parent="$candidate_parent"
-            break
-        fi
-    done
-fi
+if ((qualify_artifacts)); then
+    pkg_stage="$work/pkg-stage"
+    mkdir -m 0700 -p "$pkg_stage"
 
-cp -R fixtures/announcement-readiness/todos "$multi/apps/todo"
-role_todo="TodoApplication"
+    cp -R "$todo_app_src" "$multi/apps/todo"
+    role_todo="TodoApplication"
 
-pkg_stage="$work/pkg-stage"
-mkdir -m 0700 -p "$pkg_stage"
-
-if [[ -n "$adapter_parent" && -d "$adapter_parent/riffdb-better-auth" ]] && command -v npm >/dev/null 2>&1; then
-    mkdir -m 0700 -p "$pkg_stage/npm-home" "$pkg_stage/npm-cache" "$pkg_stage/better-auth-pack"
-    ba_tgz="$(
-        cd "$pkg_stage/better-auth-pack"
-        PATH="$adapter_parent/riffdb-better-auth/node_modules/.bin:$PATH" \
-            HOME="$pkg_stage/npm-home" npm_config_cache="$pkg_stage/npm-cache" \
-            npm pack --silent --ignore-scripts "$adapter_parent/riffdb-better-auth"
-    )"
     mkdir -p "$multi/apps/better-auth"
-    tar -xzf "$pkg_stage/better-auth-pack/$ba_tgz" -C "$multi/apps/better-auth" --strip-components=1
+    tar -xzf "$better_auth_tarball" -C "$multi/apps/better-auth" --strip-components=1
     role_better_auth="BetterAuthServer"
-else
-    cp -R fixtures/adapters/better-auth "$multi/apps/better-auth"
-    role_better_auth="BetterAuthApplication"
-fi
 
-if [[ -n "$adapter_parent" && -d "$adapter_parent/riffdb-openfga" ]]; then
-    tar -czf "$pkg_stage/openfga.tgz" -C "$adapter_parent/riffdb-openfga" \
-        riffdb.application.json riffdb.application.lock.json riffdb.toml riffdb generated
     mkdir -p "$multi/apps/openfga"
-    tar -xzf "$pkg_stage/openfga.tgz" -C "$multi/apps/openfga"
+    if [[ -d "$openfga_archive" ]]; then
+        for member in riffdb.application.json riffdb.application.lock.json riffdb.toml riffdb generated src; do
+            [[ -e "$openfga_archive/$member" ]] || {
+                echo "missing $member in --openfga-archive directory: $openfga_archive" >&2
+                exit 1
+            }
+            cp -R "$openfga_archive/$member" "$multi/apps/openfga/"
+        done
+    else
+        tar -xzf "$openfga_archive" -C "$multi/apps/openfga"
+        if [[ ! -f "$multi/apps/openfga/riffdb.application.json" ]]; then
+            rm -rf "$multi/apps/openfga"
+            mkdir -p "$multi/apps/openfga"
+            tar -xzf "$openfga_archive" -C "$multi/apps/openfga" --strip-components=1
+        fi
+    fi
     role_openfga="OpenFGAServer"
-else
-    cp -R fixtures/driver/conformance-app "$multi/apps/openfga"
-    role_openfga="DriverConformanceApplication"
-fi
 
-if [[ -n "$adapter_parent" && -f "$adapter_parent/riffdb-langgraph/hatch_build.py" && -f "$adapter_parent/riffdb-mlflow/hatch_build.py" ]] && command -v uv >/dev/null 2>&1; then
-    mkdir -m 0700 -p "$pkg_stage/wheels"
-    uv build --wheel --quiet --out-dir "$pkg_stage/wheels" "$adapter_parent/riffdb-langgraph"
-    uv build --wheel --quiet --out-dir "$pkg_stage/wheels" "$adapter_parent/riffdb-mlflow"
     uv venv --quiet "$pkg_stage/ro-lg-venv"
     uv venv --quiet "$pkg_stage/ro-ml-venv"
     ro_lg_sp="$(find "$pkg_stage/ro-lg-venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
     ro_ml_sp="$(find "$pkg_stage/ro-ml-venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
-    lg_dep_sp="$(find "$adapter_parent/riffdb-langgraph/.venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
-    ml_dep_sp="$(find "$adapter_parent/riffdb-mlflow/.venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
-    printf '%s\n' "$lg_dep_sp" > "$ro_lg_sp/_deps.pth"
-    printf '%s\n' "$ml_dep_sp" > "$ro_ml_sp/_deps.pth"
-    uv pip install --quiet --python "$pkg_stage/ro-lg-venv/bin/python" --no-deps "$pkg_stage/wheels"/riffdb_langgraph-*.whl
-    uv pip install --quiet --python "$pkg_stage/ro-ml-venv/bin/python" --no-deps "$pkg_stage/wheels"/riffdb_mlflow-*.whl
+    if [[ -n "$langgraph_deps_sp" ]]; then
+        [[ ! -L "$langgraph_deps_sp" && -d "$langgraph_deps_sp" ]] || {
+            echo "invalid --langgraph-deps-site-packages directory: $langgraph_deps_sp" >&2
+            exit 1
+        }
+        printf '%s\n' "$langgraph_deps_sp" > "$ro_lg_sp/_deps.pth"
+    fi
+    if [[ -n "$mlflow_deps_sp" ]]; then
+        [[ ! -L "$mlflow_deps_sp" && -d "$mlflow_deps_sp" ]] || {
+            echo "invalid --mlflow-deps-site-packages directory: $mlflow_deps_sp" >&2
+            exit 1
+        }
+        printf '%s\n' "$mlflow_deps_sp" > "$ro_ml_sp/_deps.pth"
+    fi
+    uv pip install --quiet --python "$pkg_stage/ro-lg-venv/bin/python" --no-deps "$langgraph_wheel"
+    uv pip install --quiet --python "$pkg_stage/ro-ml-venv/bin/python" --no-deps "$mlflow_wheel"
     chmod -R a-w "$ro_lg_sp" "$ro_ml_sp"
     lg_in_place="$("$pkg_stage/ro-lg-venv/bin/riffdb-langgraph-deployment")"
     ml_in_place="$("$pkg_stage/ro-ml-venv/bin/riffdb-mlflow-deployment")"
@@ -271,18 +371,28 @@ if [[ -n "$adapter_parent" && -f "$adapter_parent/riffdb-langgraph/hatch_build.p
     role_langgraph="LangGraphCheckpointer"
     role_mlflow="MLflowTrackingServer"
 else
+    cp -R fixtures/announcement-readiness/todos "$multi/apps/todo"
+    cp -R fixtures/adapters/woodpecker "$multi/apps/better-auth"
+    cp -R fixtures/driver/conformance-app "$multi/apps/openfga"
     cp -R fixtures/adapters/operational-conformance "$multi/apps/langgraph"
     cp -R fixtures/adapters/mlflow "$multi/apps/mlflow"
+    role_todo="TodoApplication"
+    role_better_auth="WoodpeckerSchedulerWorker"
+    role_openfga="DriverConformanceApplication"
     role_langgraph="AdapterOperationalApplication"
     role_mlflow="MlflowSchedulerWorker"
 fi
 
+# Validate existing application manifests, locks, and generated bindings without
+# rewriting locks (`--write`) or regenerating bindings.
 for db in todo better-auth openfga langgraph mlflow; do
     app_dir="$multi/apps/$db"
-    chmod -R u+rwX "$app_dir"
-    target/release/riffdb application lock "$app_dir/riffdb.application.json" --write >/dev/null
-    target/release/riffdb application generate "$app_dir/riffdb.application.json" --locked >/dev/null
-    target/release/riffdb application lock "$app_dir/riffdb.application.json" --write >/dev/null
+    [[ -f "$app_dir/riffdb.application.json" && -f "$app_dir/riffdb.application.lock.json" ]] || {
+        echo "missing riffdb.application.json or riffdb.application.lock.json in $app_dir" >&2
+        exit 1
+    }
+    target/release/riffdb application check "$app_dir/riffdb.application.json" >/dev/null
+    target/release/riffdb application lock "$app_dir/riffdb.application.json" --check >/dev/null
 done
 chmod -R a+rX,go-w "$multi/apps"
 
@@ -626,6 +736,22 @@ OperationsByLineage = {
             "experiment_id": {"type": "u64", "value": "1"},
         },
     ),
+    "WoodpeckerScheduler": (
+        "ClaimPipeline",
+        {
+            "request_key": {"type": "string", "value": "wp-sched-req-1"},
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000221"},
+            "pipeline_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000222"},
+            "owner_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000223"},
+            "duration": {"type": "u64", "value": "60"},
+            "expected_revision": {"type": "u64", "value": "0"},
+        },
+        "GetPipeline",
+        {
+            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000221"},
+            "pipeline_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000222"},
+        },
+    ),
     "MlflowScheduler": (
         "ClaimRun",
         {
@@ -705,7 +831,7 @@ for db in ("todo", "better-auth", "openfga", "langgraph", "mlflow"):
             if pre_q.get("type") != "result":
                 raise SystemExit(f"retained-state query failed on {db} after restart: {pre_q}")
             pre_outcome = pre_q["value"]["value"]["outcome"]["value"]
-            if lineage not in ("AdapterOperationalConformance", "MlflowScheduler") and pre_outcome != "Found":
+            if lineage not in ("AdapterOperationalConformance", "MlflowScheduler", "WoodpeckerScheduler") and pre_outcome != "Found":
                 raise SystemExit(f"expected retained Found outcome on {db} after restart, got: {pre_q}")
 
         cmd_res = roundtrip(
@@ -751,13 +877,35 @@ for db in ("todo", "better-auth", "openfga", "langgraph", "mlflow"):
         if qry_res.get("type") != "result":
             raise SystemExit(f"driver query {qry_op} failed on {db} ({phase}): {qry_res}")
         outcome = qry_res["value"]["value"]["outcome"]["value"]
-        if lineage not in ("AdapterOperationalConformance", "MlflowScheduler") and outcome != "Found":
+        if lineage not in ("AdapterOperationalConformance", "MlflowScheduler", "WoodpeckerScheduler") and outcome != "Found":
             raise SystemExit(f"expected Found outcome on {db} ({phase}), got: {qry_res}")
 PY
 
-    # Also verify direct-TLS application queries over the service-name endpoint (`https://riffdbd:7443`)
+    # Verify direct-TLS application queries over the service-name endpoint (`https://riffdbd:7443`)
     # from a client container on the bridge network using the provisioned role credentials.
-    if [[ "$role_langgraph" == "LangGraphCheckpointer" && "$role_mlflow" == "MLflowTrackingServer" ]]; then
+    printf '{"workspace_id":"01900000-0000-7000-8000-000000000102","todo_id":"01900000-0000-7000-8000-000000000103"}\n' > "$multi/public/todo-query.json"
+    chmod 0644 "$multi/public/todo-query.json"
+    "$runtime" run --rm --read-only --user 65532:65532 "${map[@]}" \
+        --network "$net" \
+        -v "$multi/public:/var/lib/riffdb/public:ro,Z" \
+        -v "$multi/runtime:/var/lib/riffdb/runtime:ro,Z" \
+        -v "$multi/apps:/opt/riffdb-apps:ro,Z" \
+        "$image" /bin/sh -eu -c '
+            todo_out="$(cd /opt/riffdb-apps/todo && riffdb --output json \
+                --endpoint https://riffdbd:7443 \
+                --tls-trust-root /var/lib/riffdb/public/ca.pem \
+                --tls-server-name riffdbd \
+                --database todo \
+                --credential-file /var/lib/riffdb/runtime/roles/todo.credential \
+                query run-named GetTodo \
+                --parameters /var/lib/riffdb/public/todo-query.json)"
+            case "$todo_out" in
+                *"\"qualify container topology\""*"\"outcome\":\"Found\""*) ;;
+                *) echo "direct-TLS todo query failed: $todo_out" >&2; exit 1 ;;
+            esac
+        '
+
+    if ((qualify_artifacts)); then
         printf '{"scope":"global","thread_id":"thread-1","checkpoint_ns":""}\n' > "$multi/public/lg-query.json"
         printf '{"scope":"global","experiment_id":1}\n' > "$multi/public/ml-query.json"
         chmod 0644 "$multi/public/lg-query.json" "$multi/public/ml-query.json"

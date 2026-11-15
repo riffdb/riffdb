@@ -47,9 +47,14 @@ pub use application_error::*;
 #[doc(hidden)]
 pub use client_codec::{
     CLIENT_WIRE_CARRIER_ID_BASE, ClientQueryWireCarrierScopeGuard,
+    enter_client_query_wire_carrier_scope, lookup_client_query_wire_response,
+    take_captured_client_query_wire_response,
+};
+#[cfg(all(feature = "client", feature = "test-fixtures"))]
+#[doc(hidden)]
+pub use client_codec::{
     clear_client_query_wire_caches_for_test, clear_local_client_query_wire_cache_for_test,
-    enter_client_query_wire_carrier_scope, install_client_query_wire_decode_hook_for_test,
-    lookup_client_query_wire_response, take_captured_client_query_wire_response,
+    install_client_query_wire_decode_hook_for_test,
 };
 pub use command::*;
 pub use local_outbox_archive::*;

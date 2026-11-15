@@ -13,6 +13,7 @@ ignored = ["rustls-webpki"]
 
 [features]
 default = []
+test-fixtures = ["riffdb-proto/test-fixtures"]
 
 [dependencies]
 futures-util = { version = "=0.3.34", default-features = false, features = ["async-await", "std"] }

@@ -52,11 +52,13 @@ pub use application::{
     VectorStalenessSummary, VectorStateInspection, VectorStateInspectionKind,
     VectorStateInspectionResult,
 };
+#[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub use application::{
     clear_raised_query_caches_for_test, install_before_raise_query_result_hook_for_test,
-    raise_query_result, raise_value,
 };
+#[doc(hidden)]
+pub use application::{raise_query_result, raise_value};
 pub use capability::{
     BootstrapCapabilityCreateTemplate, CapabilityCreateTemplateError,
     NormalCapabilityCreateTemplate,

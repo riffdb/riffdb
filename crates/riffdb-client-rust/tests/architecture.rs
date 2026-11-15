@@ -16,6 +16,9 @@ const STATUS: &str = include_str!("../src/status.rs");
 const TLS: &str = include_str!("../src/tls.rs");
 const GENERATED: &str = include_str!("../src/generated/mod.rs");
 const LEGAL_SPEND: &str = include_str!("../src/generated/legal_spend.rs");
+const APPLICATION: &str = include_str!("../src/application.rs");
+const PROTO_LIB: &str = include_str!("../../riffdb-proto/src/lib.rs");
+const PROTO_CLIENT_CODEC: &str = include_str!("../../riffdb-proto/src/client_codec.rs");
 const PYTHON_NATIVE: &str = include_str!("../../riffdb-client-python-native/src/lib.rs");
 
 fn production_workspace_dependencies(package_name: &str) -> Vec<String> {
@@ -224,4 +227,20 @@ fn retry_and_credential_boundaries_remain_operation_specific() {
             "credential loader crossed its presentation-only boundary: {forbidden}"
         );
     }
+}
+
+#[test]
+fn query_wire_cache_test_hooks_are_gated_behind_test_fixtures() {
+    assert!(LIB.contains(
+        "#[cfg(feature = \"test-fixtures\")]\n#[doc(hidden)]\npub use application::{\n    clear_raised_query_caches_for_test, install_before_raise_query_result_hook_for_test,\n};"
+    ));
+    assert!(PROTO_LIB.contains(
+        "#[cfg(all(feature = \"client\", feature = \"test-fixtures\"))]\n#[doc(hidden)]\npub use client_codec::{\n    clear_client_query_wire_caches_for_test, clear_local_client_query_wire_cache_for_test,\n    install_client_query_wire_decode_hook_for_test,\n};"
+    ));
+    assert!(APPLICATION.contains(
+        "#[cfg(feature = \"test-fixtures\")]\n    if let Some(hook) = before_raise_query_result_hook_slot()"
+    ));
+    assert!(PROTO_CLIENT_CODEC.contains(
+        "#[cfg(feature = \"test-fixtures\")]\n        if can_use_carrier\n            && let Some(hook) = client_query_wire_decode_hook_slot()"
+    ));
 }

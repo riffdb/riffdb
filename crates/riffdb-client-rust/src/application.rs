@@ -3212,11 +3212,14 @@ struct SharedRaisedQueryShard {
 static SHARED_RAISED_QUERY_CACHE: OnceLock<
     [std::sync::RwLock<SharedRaisedQueryShard>; SHARED_RAISED_QUERY_SHARDS],
 > = OnceLock::new();
+#[cfg(feature = "test-fixtures")]
 type BeforeRaiseQueryResultHook = Arc<dyn Fn(i32) + Send + Sync>;
+#[cfg(feature = "test-fixtures")]
 static BEFORE_RAISE_QUERY_RESULT_HOOK: OnceLock<
     std::sync::RwLock<Option<BeforeRaiseQueryResultHook>>,
 > = OnceLock::new();
 
+#[cfg(feature = "test-fixtures")]
 fn before_raise_query_result_hook_slot()
 -> &'static std::sync::RwLock<Option<BeforeRaiseQueryResultHook>> {
     BEFORE_RAISE_QUERY_RESULT_HOOK.get_or_init(|| std::sync::RwLock::new(None))
@@ -3236,6 +3239,7 @@ std::thread_local! {
 
 /// Clears the current thread's local raised query cache and all process-shared
 /// raised query cache shards (for deterministic cache-eviction tests).
+#[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub fn clear_raised_query_caches_for_test() {
     LOCAL_RAISED_QUERY_CACHE.with(|cell| {
@@ -3253,6 +3257,7 @@ pub fn clear_raised_query_caches_for_test() {
 
 /// Installs or removes a deterministic test hook invoked immediately before
 /// reconstructing a `NamedQueryResult` from a decoded `ExecuteQueryResponse`.
+#[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub fn install_before_raise_query_result_hook_for_test(hook: Option<BeforeRaiseQueryResultHook>) {
     if let Ok(mut guard) = before_raise_query_result_hook_slot().write() {
@@ -3325,6 +3330,7 @@ fn raise_query_result_shared_from_client_wire(
     response: app_v1::ExecuteQueryResponse,
     captured_wire: Option<CapturedClientWireResponse>,
 ) -> Result<Arc<NamedQueryResult>, ApplicationClientError> {
+    #[cfg(feature = "test-fixtures")]
     if let Some(hook) = before_raise_query_result_hook_slot()
         .read()
         .ok()

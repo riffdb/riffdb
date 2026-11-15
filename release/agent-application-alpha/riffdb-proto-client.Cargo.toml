@@ -9,6 +9,7 @@ publish.workspace = true
 [features]
 default = []
 client = ["dep:tonic", "dep:tonic-prost"]
+test-fixtures = []
 
 [dependencies]
 base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }

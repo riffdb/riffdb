@@ -200,10 +200,13 @@ struct SharedClientQueryWireShard {
 static SHARED_CLIENT_QUERY_WIRE_CACHE: OnceLock<
     [RwLock<SharedClientQueryWireShard>; SHARED_CLIENT_QUERY_WIRE_SHARDS],
 > = OnceLock::new();
+#[cfg(feature = "test-fixtures")]
 type ClientQueryWireDecodeHook = Arc<dyn Fn(u64, u32) + Send + Sync>;
+#[cfg(feature = "test-fixtures")]
 static CLIENT_QUERY_WIRE_DECODE_HOOK: OnceLock<RwLock<Option<ClientQueryWireDecodeHook>>> =
     OnceLock::new();
 
+#[cfg(feature = "test-fixtures")]
 fn client_query_wire_decode_hook_slot() -> &'static RwLock<Option<ClientQueryWireDecodeHook>> {
     CLIENT_QUERY_WIRE_DECODE_HOOK.get_or_init(|| RwLock::new(None))
 }
@@ -216,6 +219,7 @@ fn shared_client_query_wire_cache()
 
 /// Clears only the current thread's local query wire cache (for deterministic
 /// migration/eviction tests).
+#[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub fn clear_local_client_query_wire_cache_for_test() {
     LOCAL_CLIENT_QUERY_WIRE_CACHE.with(|cell| {
@@ -227,6 +231,7 @@ pub fn clear_local_client_query_wire_cache_for_test() {
 
 /// Clears the current thread's local query wire cache and all process-shared
 /// query wire cache shards (for deterministic cache-eviction tests).
+#[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub fn clear_client_query_wire_caches_for_test() {
     clear_local_client_query_wire_cache_for_test();
@@ -241,6 +246,7 @@ pub fn clear_client_query_wire_caches_for_test() {
 /// Installs or removes a deterministic test hook invoked after decoding an
 /// uncached `ExecuteQueryResponse` and allocating its candidate `wire_cache_id`,
 /// before inserting into the shared wire cache.
+#[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub fn install_client_query_wire_decode_hook_for_test(hook: Option<ClientQueryWireDecodeHook>) {
     if let Ok(mut guard) = client_query_wire_decode_hook_slot().write() {
@@ -372,6 +378,7 @@ fn decode_cached_execute_query_response(
                 Ok(crate::app::v1::NamedResultEncoding::Unspecified
                     | crate::app::v1::NamedResultEncoding::LegacyRecords)
             );
+        #[cfg(feature = "test-fixtures")]
         if can_use_carrier
             && let Some(hook) = client_query_wire_decode_hook_slot()
                 .read()

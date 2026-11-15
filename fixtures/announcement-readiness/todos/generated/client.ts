@@ -58,6 +58,7 @@ export type ApplicationOperation = "DescribeContract" | "CheckQuery" | "ExplainQ
 export type ApplicationErrorCategory = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][1];
 export type ApplicationRecoveryAction = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][2];
 export type ApplicationFixCode = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][3][number];
+export type AuthorizationDiagnosticCode = "missing_permission" | "scan_budget_exceeded" | "tenant_scope_mismatch" | "partition_scope_mismatch" | "field_visibility_denied" | "row_policy_denied" | "approval_required" | "delegation_exceeds_authority" | "inactive_or_stale_capability";
 
 export interface ApplicationErrorDetails {
   readonly type: "application";
@@ -70,6 +71,7 @@ export interface ApplicationErrorDetails {
   readonly contractVersion?: number;
   readonly operationSymbol?: string;
   readonly symbolPath: ReadonlyArray<string>;
+  readonly authorizationDiagnostic?: AuthorizationDiagnosticCode;
   readonly sourceSpan?: { readonly start: number; readonly end: number };
   readonly fixes: ReadonlyArray<ApplicationFixCode>;
   readonly traceId?: string;
@@ -79,13 +81,18 @@ export interface ApplicationErrorDetails {
 export class RiffDbApplicationError extends Error {
   public override readonly name = "RiffDbApplicationError";
   public constructor(public readonly details: ApplicationErrorDetails) {
-    super(`${details.code}: ${details.message} [${details.operation}]`);
+    super(`${details.code}: ${details.message}${details.authorizationDiagnostic === undefined ? "" : ` [diagnostic: ${details.authorizationDiagnostic}]`} [${details.operation}]`);
   }
 }
 
 const APPLICATION_OPERATIONS: ReadonlySet<string> = new Set([
   "DescribeContract", "CheckQuery", "ExplainQuery", "ExecuteQuery",
   "DeployQueryModule", "GetQueryModule", "ExecuteCommand", "BatchCommand", "InspectVectorState",
+]);
+const AUTHORIZATION_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
+  "missing_permission", "scan_budget_exceeded", "tenant_scope_mismatch",
+  "partition_scope_mismatch", "field_visibility_denied", "row_policy_denied",
+  "approval_required", "delegation_exceeds_authority", "inactive_or_stale_capability",
 ]);
 const SAFE_SYMBOL = /^[A-Za-z0-9_.-]{1,256}$/;
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -104,6 +111,9 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
   const symbolPath = input.symbolPath;
   if (!Array.isArray(symbolPath) || symbolPath.length > 16
       || symbolPath.some((symbol) => typeof symbol !== "string" || !SAFE_SYMBOL.test(symbol))) throw new Error("invalid RiffDB application error");
+  if (input.authorizationDiagnostic !== undefined
+      && (code !== "RDB-AUTH-0214" || typeof input.authorizationDiagnostic !== "string"
+          || !AUTHORIZATION_DIAGNOSTIC_CODES.has(input.authorizationDiagnostic))) throw new Error("invalid RiffDB application error");
   for (const key of ["contractLineage", "operationSymbol"] as const) {
     if (input[key] !== undefined && (typeof input[key] !== "string" || !SAFE_SYMBOL.test(input[key]))) throw new Error("invalid RiffDB application error");
   }
@@ -123,6 +133,7 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
     category: rule[1], recoveryAction: rule[2], operation: input.operation as ApplicationOperation,
     symbolPath: symbolPath as ReadonlyArray<string>,
     fixes: rule[3],
+    ...(input.authorizationDiagnostic === undefined ? {} : { authorizationDiagnostic: input.authorizationDiagnostic as AuthorizationDiagnosticCode }),
     ...(input.contractLineage === undefined ? {} : { contractLineage: input.contractLineage as string }),
     ...(input.contractVersion === undefined ? {} : { contractVersion: input.contractVersion as number }),
     ...(input.operationSymbol === undefined ? {} : { operationSymbol: input.operationSymbol as string }),
@@ -138,7 +149,7 @@ export type ApplicationValueSchema =
   | { readonly kind: "decimal"; readonly precision?: number; readonly scale?: number }
   | { readonly kind: "money"; readonly precision?: number; readonly scale?: number; readonly currency?: string }
   | { readonly kind: "optional"; readonly value: ApplicationValueSchema }
-  | { readonly kind: "list"; readonly value: ApplicationValueSchema; readonly minimum?: number; readonly maximum?: number; readonly aggregateCanonicalElementBytes?: number }
+  | { readonly kind: "list"; readonly value: ApplicationValueSchema; readonly minimum?: number; readonly maximum?: number; readonly unique?: boolean; readonly aggregateCanonicalElementBytes?: number }
   | { readonly kind: "record"; readonly fields: ReadonlyArray<{ readonly name: string; readonly schema: ApplicationValueSchema; readonly wireId?: number }> };
 export interface DriverOperationIdentity { readonly name: string; readonly inputSchemaHash: string; }
 export interface CompactApplicationValue { readonly type: string; readonly value?: unknown; }
@@ -420,20 +431,20 @@ export class AnnouncementTodosClient {
 
   public static async connect(
     driver: { connect(config: { readonly socketPath: string; readonly identity: ContractDriverIdentity }): Promise<ApplicationTransport> } | ((config: { readonly socketPath: string; readonly identity: ContractDriverIdentity }) => Promise<ApplicationTransport>),
-    options: { readonly socketPath: string; readonly role: string; readonly database?: string; readonly commandAttemptBudget?: number },
+    options: { readonly socketPath: string; readonly role?: string; readonly database?: string; readonly commandAttemptBudget?: number },
   ): Promise<AnnouncementTodosClient> {
-    const identity = driverIdentity(options.role, options.database);
-    const transport = typeof driver === "function" ? await driver({ socketPath: options.socketPath, identity }) : await driver.connect({ socketPath: options.socketPath, identity });
+    const identity = driverIdentity(options.role ?? "", options.database);
+    const transport = "connect" in driver ? await driver.connect({ socketPath: options.socketPath, identity }) : await driver({ socketPath: options.socketPath, identity });
     return new AnnouncementTodosClient(transport, options.commandAttemptBudget ?? DEFAULT_COMMAND_ATTEMPT_BUDGET);
   }
 
   public static async connectFromEnv(
-    driver: { connectFromEnv(options: { readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly prefix?: string; readonly identity: typeof CONTRACT_DRIVER_IDENTITY }): Promise<ApplicationTransport> } | ((options: { readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly prefix?: string; readonly identity: typeof CONTRACT_DRIVER_IDENTITY }) => Promise<ApplicationTransport>),
-    options: { readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly prefix?: string; readonly commandAttemptBudget?: number } = {},
+    driver: { connectFromEnv(options: { readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly tenant?: string; readonly prefix?: string; readonly envPrefix?: string; readonly identity: typeof CONTRACT_DRIVER_IDENTITY }): Promise<ApplicationTransport> } | ((options: { readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly tenant?: string; readonly prefix?: string; readonly envPrefix?: string; readonly identity: typeof CONTRACT_DRIVER_IDENTITY }) => Promise<ApplicationTransport>),
+    options: { readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly tenant?: string; readonly prefix?: string; readonly envPrefix?: string; readonly commandAttemptBudget?: number } = {},
   ): Promise<AnnouncementTodosClient> {
     const { commandAttemptBudget, ...envOptions } = options;
     const connectInput = { ...envOptions, identity: CONTRACT_DRIVER_IDENTITY };
-    const transport = typeof driver === "function" ? await driver(connectInput) : await driver.connectFromEnv(connectInput);
+    const transport = "connectFromEnv" in driver ? await driver.connectFromEnv(connectInput) : await driver(connectInput);
     return new AnnouncementTodosClient(transport, commandAttemptBudget ?? DEFAULT_COMMAND_ATTEMPT_BUDGET);
   }
 
@@ -475,8 +486,11 @@ export class AnnouncementTodosClient {
 
   public async todosByIdsAll(parameters: TodosByIdsParams, maxPages: number = 64, options: QueryOptions = {}): Promise<TypedQueryResult<TodosByIdsFound>> {
     if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 1024) throw new RangeError("maxPages must be an integer from 1 through 1024");
-    const items = parameters.todo_ids;
+    if (options.cursor !== undefined) throw new Error("todosByIdsAll does not accept an initial cursor");
+    const items = Array.from(new Set(parameters.todo_ids));
     if (items.length === 0) throw new RangeError("todo_ids must contain at least 1 item");
+    if (items.length > maxPages * TODOS_BY_IDS_TODO_IDS_MAX_ITEMS) throw new RangeError("todosByIdsAll exceeded maxPages (1..=1024)");
+    items.sort((left, right) => { const l = left.toLowerCase(); const r = right.toLowerCase(); return l < r ? -1 : l > r ? 1 : 0; });
     const merged: Array<TodosByIdsFound["todos"][number]> = [];
     let latestIdentity: QueryResponseIdentity | undefined;
     let pinnedHead: bigint | undefined = options.readAfterCommit ?? this.lastCommitSeq;
@@ -484,7 +498,7 @@ export class AnnouncementTodosClient {
     let pagesRemaining = maxPages;
     for (let offset = 0; offset < items.length; offset += TODOS_BY_IDS_TODO_IDS_MAX_ITEMS) {
       const chunk = items.slice(offset, offset + TODOS_BY_IDS_TODO_IDS_MAX_ITEMS);
-      let chunkCursor: string | undefined = options.cursor;
+      let chunkCursor: string | undefined = undefined;
       while (true) {
         if (pagesRemaining < 1) throw new RangeError("todosByIdsAll exceeded maxPages (1..=1024)");
         pagesRemaining -= 1;
@@ -516,7 +530,7 @@ export class AnnouncementTodosClient {
     const start = options.checkpoint ?? 0;
     if (!Number.isInteger(start) || start < 0 || start > inputs.length) throw new Error("invalid command batch checkpoint");
     if (start === inputs.length) return { items: [], checkpoint: start };
-    if (this.transport.executeCommandBatch !== undefined) { const result = await this.transport.executeCommandBatch(applyOrganization(inputs[start]!), inputs, options.concurrency, start, this.commandAttemptBudget); options.onProgress?.({ completed: result.checkpoint, total: inputs.length, checkpoint: result.checkpoint }); return result; }
+    if (this.transport.executeCommandBatch !== undefined) { const normalizedInputs = inputs.map((input) => applyOrganization(input).input); const result = await this.transport.executeCommandBatch(applyOrganization(normalizedInputs[start]!), normalizedInputs, options.concurrency, start, this.commandAttemptBudget); const items = result.items.map((item) => { if (item.result === undefined) return item; if (item.result.contractVersion !== CONTRACT_VERSION || item.result.planHash !== APPLY_ORGANIZATION_PLAN_HASH) throw new Error("RiffDB application identity mismatch"); if (this.trackCausalWrites && item.result.commitSequence !== undefined && item.result.commitSequence > 0n && (this.lastCommitSeq === undefined || item.result.commitSequence > this.lastCommitSeq)) { this.lastCommitSeq = item.result.commitSequence; } return item; }); options.onProgress?.({ completed: result.checkpoint, total: inputs.length, checkpoint: result.checkpoint }); return { items, checkpoint: result.checkpoint }; }
     const items: CommandBatchItem<ApplyOrganizationOutcome>[] = [];
     let next = start;
     let completed = start;
@@ -542,7 +556,7 @@ export class AnnouncementTodosClient {
     const start = options.checkpoint ?? 0;
     if (!Number.isInteger(start) || start < 0 || start > inputs.length) throw new Error("invalid command batch checkpoint");
     if (start === inputs.length) return { items: [], checkpoint: start };
-    if (this.transport.executeCommandBatch !== undefined) { const result = await this.transport.executeCommandBatch(createTodo(inputs[start]!), inputs, options.concurrency, start, this.commandAttemptBudget); options.onProgress?.({ completed: result.checkpoint, total: inputs.length, checkpoint: result.checkpoint }); return result; }
+    if (this.transport.executeCommandBatch !== undefined) { const normalizedInputs = inputs.map((input) => createTodo(input).input); const result = await this.transport.executeCommandBatch(createTodo(normalizedInputs[start]!), normalizedInputs, options.concurrency, start, this.commandAttemptBudget); const items = result.items.map((item) => { if (item.result === undefined) return item; if (item.result.contractVersion !== CONTRACT_VERSION || item.result.planHash !== CREATE_TODO_PLAN_HASH) throw new Error("RiffDB application identity mismatch"); if (this.trackCausalWrites && item.result.commitSequence !== undefined && item.result.commitSequence > 0n && (this.lastCommitSeq === undefined || item.result.commitSequence > this.lastCommitSeq)) { this.lastCommitSeq = item.result.commitSequence; } return item; }); options.onProgress?.({ completed: result.checkpoint, total: inputs.length, checkpoint: result.checkpoint }); return { items, checkpoint: result.checkpoint }; }
     const items: CommandBatchItem<CreateTodoOutcome>[] = [];
     let next = start;
     let completed = start;
@@ -568,7 +582,7 @@ export class AnnouncementTodosClient {
     const start = options.checkpoint ?? 0;
     if (!Number.isInteger(start) || start < 0 || start > inputs.length) throw new Error("invalid command batch checkpoint");
     if (start === inputs.length) return { items: [], checkpoint: start };
-    if (this.transport.executeCommandBatch !== undefined) { const result = await this.transport.executeCommandBatch(deleteTodo(inputs[start]!), inputs, options.concurrency, start, this.commandAttemptBudget); options.onProgress?.({ completed: result.checkpoint, total: inputs.length, checkpoint: result.checkpoint }); return result; }
+    if (this.transport.executeCommandBatch !== undefined) { const normalizedInputs = inputs.map((input) => deleteTodo(input).input); const result = await this.transport.executeCommandBatch(deleteTodo(normalizedInputs[start]!), normalizedInputs, options.concurrency, start, this.commandAttemptBudget); const items = result.items.map((item) => { if (item.result === undefined) return item; if (item.result.contractVersion !== CONTRACT_VERSION || item.result.planHash !== DELETE_TODO_PLAN_HASH) throw new Error("RiffDB application identity mismatch"); if (this.trackCausalWrites && item.result.commitSequence !== undefined && item.result.commitSequence > 0n && (this.lastCommitSeq === undefined || item.result.commitSequence > this.lastCommitSeq)) { this.lastCommitSeq = item.result.commitSequence; } return item; }); options.onProgress?.({ completed: result.checkpoint, total: inputs.length, checkpoint: result.checkpoint }); return { items, checkpoint: result.checkpoint }; }
     const items: CommandBatchItem<DeleteTodoOutcome>[] = [];
     let next = start;
     let completed = start;
@@ -594,7 +608,7 @@ export class AnnouncementTodosClient {
     const start = options.checkpoint ?? 0;
     if (!Number.isInteger(start) || start < 0 || start > inputs.length) throw new Error("invalid command batch checkpoint");
     if (start === inputs.length) return { items: [], checkpoint: start };
-    if (this.transport.executeCommandBatch !== undefined) { const result = await this.transport.executeCommandBatch(updateTodo(inputs[start]!), inputs, options.concurrency, start, this.commandAttemptBudget); options.onProgress?.({ completed: result.checkpoint, total: inputs.length, checkpoint: result.checkpoint }); return result; }
+    if (this.transport.executeCommandBatch !== undefined) { const normalizedInputs = inputs.map((input) => updateTodo(input).input); const result = await this.transport.executeCommandBatch(updateTodo(normalizedInputs[start]!), normalizedInputs, options.concurrency, start, this.commandAttemptBudget); const items = result.items.map((item) => { if (item.result === undefined) return item; if (item.result.contractVersion !== CONTRACT_VERSION || item.result.planHash !== UPDATE_TODO_PLAN_HASH) throw new Error("RiffDB application identity mismatch"); if (this.trackCausalWrites && item.result.commitSequence !== undefined && item.result.commitSequence > 0n && (this.lastCommitSeq === undefined || item.result.commitSequence > this.lastCommitSeq)) { this.lastCommitSeq = item.result.commitSequence; } return item; }); options.onProgress?.({ completed: result.checkpoint, total: inputs.length, checkpoint: result.checkpoint }); return { items, checkpoint: result.checkpoint }; }
     const items: CommandBatchItem<UpdateTodoOutcome>[] = [];
     let next = start;
     let completed = start;
