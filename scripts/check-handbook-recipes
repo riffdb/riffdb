@@ -232,11 +232,11 @@ def start_two_db_riffdbd(
     os.chmod(idem_keys, 0o600)
 
     data_dir = work / "data"
-    backups_openfga = work / "backups-openfga"
-    backups_better_auth = work / "backups-better-auth"
-    proj_openfga = work / "projections-openfga"
-    proj_better_auth = work / "projections-better-auth"
-    for d in (data_dir, backups_openfga, backups_better_auth, proj_openfga, proj_better_auth):
+    backups_todos = work / "backups-todos"
+    backups_billing = work / "backups-billing"
+    proj_todos = work / "projections-todos"
+    proj_billing = work / "projections-billing"
+    for d in (data_dir, backups_todos, backups_billing, proj_todos, proj_billing):
         d.mkdir(mode=0o700)
 
     config_toml = work / "riffdbd.toml"
@@ -256,15 +256,15 @@ def start_two_db_riffdbd(
         "max_streams_per_connection = 128\n"
         "handshake_timeout_seconds = 5\n"
         "drain_timeout_seconds = 5\n\n"
-        "[databases.openfga]\n"
-        f"path = {json.dumps(str(data_dir / 'openfga.redb'))}\n"
-        f"backup_root = {json.dumps(str(backups_openfga))}\n"
-        f"projections_root = {json.dumps(str(proj_openfga))}\n"
+        "[databases.todos]\n"
+        f"path = {json.dumps(str(data_dir / 'todos.redb'))}\n"
+        f"backup_root = {json.dumps(str(backups_todos))}\n"
+        f"projections_root = {json.dumps(str(proj_todos))}\n"
         'environment = "development"\n\n'
-        "[databases.better-auth]\n"
-        f"path = {json.dumps(str(data_dir / 'better-auth.redb'))}\n"
-        f"backup_root = {json.dumps(str(backups_better_auth))}\n"
-        f"projections_root = {json.dumps(str(proj_better_auth))}\n"
+        "[databases.billing]\n"
+        f"path = {json.dumps(str(data_dir / 'billing.redb'))}\n"
+        f"backup_root = {json.dumps(str(backups_billing))}\n"
+        f"projections_root = {json.dumps(str(proj_billing))}\n"
         'environment = "development"\n'
     )
     os.chmod(config_toml, 0o600)
@@ -345,7 +345,7 @@ def verify_multi_db_bootstrap_recipe(
     tmp: pathlib.Path,
 ) -> None:
     match = re.search(
-        r"```bash\n(   for db in openfga better-auth; do\n.*?   done)\n   ```",
+        r"```bash\n(   for db in todos billing; do\n.*?   done)\n   ```",
         multi_db_doc_text,
         re.S,
     )
@@ -374,14 +374,14 @@ def verify_multi_db_bootstrap_recipe(
             "TMPDIR": str(work),
         }
 
-        openfga_cred = boot_dir / "operator-openfga.credential"
-        better_auth_cred = boot_dir / "operator-better-auth.credential"
+        todos_cred = boot_dir / "operator-todos.credential"
+        billing_cred = boot_dir / "operator-billing.credential"
 
         # Pre-existing unbound/stale nonempty credentials MUST NOT be accepted as valid bootstrap:
         # both documented recipes must authenticate existing files and fail closed with recovery guidance.
         stale_bytes = b"riffdb_cap_v1_unbound_stale_credential_0000000000000000000000000000\n"
         for label, recipe_body in (("exec-loop", adapted_loop), ("compose-init", adapted_compose_loop)):
-            for cred in (openfga_cred, better_auth_cred):
+            for cred in (todos_cred, billing_cred):
                 cred.write_bytes(stale_bytes)
                 os.chmod(cred, 0o600)
             stale_run = subprocess.run(
@@ -399,11 +399,11 @@ def verify_multi_db_bootstrap_recipe(
                 raise RuntimeError(
                     f"{label} failed on stale credential without actionable recovery guidance:\n{stale_run.stderr}"
                 )
-            for cred in (openfga_cred, better_auth_cred):
+            for cred in (todos_cred, billing_cred):
                 if not cred.is_file() or cred.read_bytes() != stale_bytes:
                     raise RuntimeError(f"{label} destroyed or modified existing credential {cred.name} on failure")
 
-        for cred in (openfga_cred, better_auth_cred):
+        for cred in (todos_cred, billing_cred):
             cred.unlink()
 
         run1 = subprocess.run(
@@ -418,17 +418,17 @@ def verify_multi_db_bootstrap_recipe(
                 f"multi-DB bootstrap loop failed on first run:\nstdout:\n{run1.stdout}\nstderr:\n{run1.stderr}"
             )
 
-        for cred in (openfga_cred, better_auth_cred):
+        for cred in (todos_cred, billing_cred):
             if not cred.is_file():
                 raise RuntimeError(f"bootstrap loop did not retain {cred.name}")
             mode = cred.stat().st_mode & 0o777
             if mode != 0o600:
                 raise RuntimeError(f"expected 0600 on {cred.name}, got {oct(mode)}")
 
-        openfga_bytes_1 = openfga_cred.read_bytes()
-        better_auth_bytes_1 = better_auth_cred.read_bytes()
-        openfga_ino_1 = openfga_cred.stat().st_ino
-        better_auth_ino_1 = better_auth_cred.stat().st_ino
+        todos_bytes_1 = todos_cred.read_bytes()
+        billing_bytes_1 = billing_cred.read_bytes()
+        todos_ino_1 = todos_cred.stat().st_ino
+        billing_ino_1 = billing_cred.stat().st_ino
 
         # Second invocation of both recipes must authenticate the retained credentials and preserve them untouched.
         for label, recipe_body in (("exec-loop", adapted_loop), ("compose-init", adapted_compose_loop)):
@@ -444,17 +444,17 @@ def verify_multi_db_bootstrap_recipe(
                     f"{label} failed on second idempotent run:\nstdout:\n{run2.stdout}\nstderr:\n{run2.stderr}"
                 )
             if (
-                openfga_cred.read_bytes() != openfga_bytes_1
-                or better_auth_cred.read_bytes() != better_auth_bytes_1
-                or openfga_cred.stat().st_ino != openfga_ino_1
-                or better_auth_cred.stat().st_ino != better_auth_ino_1
+                todos_cred.read_bytes() != todos_bytes_1
+                or billing_cred.read_bytes() != billing_bytes_1
+                or todos_cred.stat().st_ino != todos_ino_1
+                or billing_cred.stat().st_ino != billing_ino_1
             ):
                 raise RuntimeError(f"{label} overwrote an existing operator credential")
 
         # Verify each retained credential authenticates against its own database and fails closed on the other.
         for db, own_cred, other_cred in (
-            ("openfga", openfga_cred, better_auth_cred),
-            ("better-auth", better_auth_cred, openfga_cred),
+            ("todos", todos_cred, billing_cred),
+            ("billing", billing_cred, todos_cred),
         ):
             ok_health = subprocess.run(
                 [

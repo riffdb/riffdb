@@ -76,26 +76,26 @@ public_endpoint = "https://riffdbd:7443"
 certificate_chain = "/run/secrets/server.pem"
 private_key = "/run/secrets/server.key"
 
-[databases.openfga]
-path = "/var/lib/riffdb/data/openfga.redb"
-backup_root = "/var/lib/riffdb/backups/openfga"
-projections_root = "/var/lib/riffdb/data/projections/openfga"
+[databases.todos]
+path = "/var/lib/riffdb/data/todos.redb"
+backup_root = "/var/lib/riffdb/backups/todos"
+projections_root = "/var/lib/riffdb/data/projections/todos"
 environment = "playground"
 
-[databases.openfga.outbox]
+[databases.todos.outbox]
 kind = "durable_local"
-directory = "/var/lib/riffdb/data/outbox/openfga"
+directory = "/var/lib/riffdb/data/outbox/todos"
 quota_encoded_bytes = 268435456
 
-[databases.better-auth]
-path = "/var/lib/riffdb/data/better-auth.redb"
-backup_root = "/var/lib/riffdb/backups/better-auth"
-projections_root = "/var/lib/riffdb/data/projections/better-auth"
+[databases.billing]
+path = "/var/lib/riffdb/data/billing.redb"
+backup_root = "/var/lib/riffdb/backups/billing"
+projections_root = "/var/lib/riffdb/data/projections/billing"
 environment = "playground"
 
-[databases.better-auth.outbox]
+[databases.billing.outbox]
 kind = "durable_local"
-directory = "/var/lib/riffdb/data/outbox/better-auth"
+directory = "/var/lib/riffdb/data/outbox/billing"
 quota_encoded_bytes = 268435456
 ```
 
@@ -125,7 +125,7 @@ When running in Docker Compose with a published host port (for example
    can pass repeatable `--audience <AUDIENCE>` explicitly). You can bootstrap all
    configured databases in one loop:
    ```bash
-   for db in openfga better-auth; do
+   for db in todos billing; do
      cred="/var/lib/riffdb/bootstrap/operator-${db}.credential"
      docker compose exec -T riffdbd /bin/sh -eu -c '
        db="$1"
@@ -179,7 +179,7 @@ When running in Docker Compose with a published host port (for example
        entrypoint: ["/bin/sh", "-eu", "-c"]
        command:
          - |
-           for db in openfga better-auth; do
+           for db in todos billing; do
              cred="/var/lib/riffdb/bootstrap/operator-$${db}.credential"
              if [ -e "$$cred" ]; then
                if [ -s "$$cred" ] && riffdb --output json \
@@ -215,24 +215,19 @@ When running in Docker Compose with a published host port (for example
 ## Complete Multi-Database Container Recipe (Five Isolated Databases + `riffdb-driverd`)
 
 > [!WARNING]
-> **Unreleased candidate recipe (requires post-`0.2.5` artifacts or local candidate builds):**
-> The currently published `ghcr.io/riffdb/riffdb:0.2.5` image and PyPI wheels
-> (`riffdb-langgraph==0.2.5`, `riffdb-mlflow==0.2.6`) predate `/usr/local/bin/riffdb-driverd`
-> in the server image and the `riffdb-langgraph-deployment` / `riffdb-mlflow-deployment`
-> extraction entrypoints. Until the next release (`ghcr.io/riffdb/riffdb:0.2.6`,
-> `@riffdb/better-auth@0.2.6`, `riffdb-langgraph==0.2.6`, `riffdb-mlflow==0.2.7`,
-> `openfga-riffdb` `v0.3.6`) is cut and published, build the candidate base image
-> from `release/container/Dockerfile` (`riffdb-candidate:local`) and build the
-> adapter wheels/tarballs from source (as verified end-to-end by
-> `./scripts/check-container-startup`).
+> **Candidate container image requirement (`riffdb-driverd`):**
+> The published `ghcr.io/riffdb/riffdb:0.2.5` image predates `/usr/local/bin/riffdb-driverd`
+> in the server image. Until `ghcr.io/riffdb/riffdb:0.2.6` is published, build
+> the candidate base image from `release/container/Dockerfile` (`riffdb-candidate:local`),
+> as verified end-to-end by `./scripts/check-container-startup`.
 
-This consolidated candidate recipe runs one `riffdbd` server hosting five isolated
-databases (`todo`, `better-auth`, `openfga`, `langgraph`, and `mlflow`), one
-shared `riffdb-driverd` Unix-socket host, and idempotent provisioning stages
-that survive clean-volume startup, safe bootstrap/deploy reruns, and
-retained-state container restarts.
+This consolidated recipe runs one `riffdbd` server hosting five isolated
+application databases (`todos`, `billing`, `inventory`, `scheduling`, and
+`analytics`), one shared `riffdb-driverd` Unix-socket host, and idempotent
+provisioning stages that survive clean-volume startup, safe bootstrap/deploy
+reruns, and retained-state container restarts.
 
-### 1. Container image contents and adapter application artifacts
+### 1. Container image contents and locked application trees
 
 - **Candidate RiffDB container (`release/container/Dockerfile`, upcoming `ghcr.io/riffdb/riffdb:0.2.6`):**
   Runs as UID/GID `65532:65532` and installs `/usr/local/bin/riffdb`,
@@ -242,60 +237,25 @@ retained-state container restarts.
   `curl`. Generate 32-byte hex keys with `od -An -tx1 -N32 /dev/urandom | tr -d ' \n'`
   and issue TLS certificates with `riffdb tls issue`.
   *(Note: the earlier published `ghcr.io/riffdb/riffdb:0.2.5` image omitted `riffdb-driverd`.)*
-- **Packaging locked adapter application sources into a tools image:**
-  In the candidate adapter builds (upcoming `@riffdb/better-auth@0.2.6`,
-  `riffdb-langgraph==0.2.6`, `riffdb-mlflow==0.2.7`, `openfga-riffdb` `v0.3.6`),
-  each adapter distributes its complete locked RiffDB application (`riffdb.application.json`,
-  `riffdb.application.lock.json`, `riffdb/`, and generated bindings) directly in
-  its release artifact:
-  - `@riffdb/better-auth` (npm tarball or `node_modules/@riffdb/better-auth/profiles/<profile>/`)
-  - `riffdb-langgraph` and `riffdb-mlflow` (candidate wheels package the complete
-    deployable application tree inside `site-packages/<pkg>/_deployment/` and
-    expose `riffdb-langgraph-deployment --copy-to <dir>` and
-    `riffdb-mlflow-deployment --copy-to <dir>` without writing to `site-packages`
-    or shared `/tmp` paths; published `0.2.5` / `0.2.6` wheels do not include
-    these entrypoints)
-  - `openfga-riffdb` (GitHub release binary archive `openfga-riffdb_<ver>_linux_amd64.tar.gz`
-    plus source archive `riffdb-openfga-<ver>.tar.gz`)
+- **Packaging locked application trees into a tools image:**
+  Each application deployment requires its complete locked application tree:
+  `riffdb.application.json`, `riffdb.application.lock.json`, `riffdb/`
+  (`contract.riff` and `queries/*.riffq`), and `generated/`. Copy each locked
+  application directory into `/opt/riffdb-apps/<app>/` in a small derived tools
+  image so both `riffdb-deploy` and `riffdb-driverd` share the exact same
+  read-only lockfile paths:
 
 ```dockerfile
 # syntax=docker/dockerfile:1
-# Candidate recipe targeting upcoming 0.2.6 / 0.2.7 releases (or local candidate artifacts)
 ARG RIFFDB_BASE_IMAGE=ghcr.io/riffdb/riffdb:0.2.6
-ARG BETTER_AUTH_VERSION=0.2.6
-ARG LANGGRAPH_VERSION=0.2.6
-ARG MLFLOW_VERSION=0.2.7
-ARG OPENFGA_RIFFDB_VERSION=0.3.6
 
-FROM docker.io/library/node:22-bookworm-slim AS npm
-ARG BETTER_AUTH_VERSION
-WORKDIR /fetch
-RUN npm pack --silent "@riffdb/better-auth@${BETTER_AUTH_VERSION}" \
- && mkdir -p better-auth \
- && tar -xzf "riffdb-better-auth-${BETTER_AUTH_VERSION}.tgz" -C better-auth --strip-components=1
-
-FROM docker.io/library/python:3.12-slim AS py
-ARG LANGGRAPH_VERSION
-ARG MLFLOW_VERSION
-ARG OPENFGA_RIFFDB_VERSION
-WORKDIR /fetch
-RUN pip install --no-cache-dir "riffdb-langgraph==${LANGGRAPH_VERSION}" "riffdb-mlflow==${MLFLOW_VERSION}" \
- && riffdb-langgraph-deployment --copy-to /fetch/langgraph \
- && riffdb-mlflow-deployment --copy-to /fetch/mlflow \
- && python -c "import tarfile, urllib.request; \
-    urllib.request.urlretrieve('https://github.com/riffdb/riffdb-openfga/releases/download/v${OPENFGA_RIFFDB_VERSION}/riffdb-openfga-${OPENFGA_RIFFDB_VERSION}.tar.gz', 'openfga.tgz')" \
- && mkdir -p openfga && tar -xzf openfga.tgz -C openfga --strip-components=1
-
-# Extend the candidate RiffDB image (which includes riffdb, riffdbd, and riffdb-driverd)
 FROM ${RIFFDB_BASE_IMAGE}
 USER 0:0
-COPY --from=npm /fetch/better-auth /opt/riffdb-apps/better-auth
-COPY --from=py  /fetch/langgraph   /opt/riffdb-apps/langgraph
-COPY --from=py  /fetch/mlflow      /opt/riffdb-apps/mlflow
-COPY --from=py  /fetch/openfga     /opt/riffdb-apps/openfga
-COPY riffdb.application.json riffdb.application.lock.json riffdb.toml /opt/riffdb-apps/todo/
-COPY riffdb /opt/riffdb-apps/todo/riffdb
-COPY generated /opt/riffdb-apps/todo/generated
+COPY apps/todos      /opt/riffdb-apps/todos
+COPY apps/billing    /opt/riffdb-apps/billing
+COPY apps/inventory  /opt/riffdb-apps/inventory
+COPY apps/scheduling /opt/riffdb-apps/scheduling
+COPY apps/analytics  /opt/riffdb-apps/analytics
 RUN chmod -R a+rX,go-w /opt/riffdb-apps
 USER 65532:65532
 WORKDIR /var/lib/riffdb
@@ -340,59 +300,59 @@ public_endpoint = "https://riffdbd:7443"
 certificate_chain = "/var/lib/riffdb/secrets/tls/server.pem"
 private_key = "/var/lib/riffdb/secrets/tls/server.key"
 
-[databases.todo]
-path = "/var/lib/riffdb/data/todo.redb"
-backup_root = "/var/lib/riffdb/data/backups/todo"
-projections_root = "/var/lib/riffdb/data/projections/todo"
+[databases.todos]
+path = "/var/lib/riffdb/data/todos.redb"
+backup_root = "/var/lib/riffdb/data/backups/todos"
+projections_root = "/var/lib/riffdb/data/projections/todos"
 environment = "development"
 
-[databases.todo.outbox]
+[databases.todos.outbox]
 kind = "durable_local"
-directory = "/var/lib/riffdb/data/outbox/todo"
+directory = "/var/lib/riffdb/data/outbox/todos"
 quota_encoded_bytes = 268435456
 
-[databases.better-auth]
-path = "/var/lib/riffdb/data/better-auth.redb"
-backup_root = "/var/lib/riffdb/data/backups/better-auth"
-projections_root = "/var/lib/riffdb/data/projections/better-auth"
+[databases.billing]
+path = "/var/lib/riffdb/data/billing.redb"
+backup_root = "/var/lib/riffdb/data/backups/billing"
+projections_root = "/var/lib/riffdb/data/projections/billing"
 environment = "development"
 
-[databases.better-auth.outbox]
+[databases.billing.outbox]
 kind = "durable_local"
-directory = "/var/lib/riffdb/data/outbox/better-auth"
+directory = "/var/lib/riffdb/data/outbox/billing"
 quota_encoded_bytes = 268435456
 
-[databases.openfga]
-path = "/var/lib/riffdb/data/openfga.redb"
-backup_root = "/var/lib/riffdb/data/backups/openfga"
-projections_root = "/var/lib/riffdb/data/projections/openfga"
+[databases.inventory]
+path = "/var/lib/riffdb/data/inventory.redb"
+backup_root = "/var/lib/riffdb/data/backups/inventory"
+projections_root = "/var/lib/riffdb/data/projections/inventory"
 environment = "development"
 
-[databases.openfga.outbox]
+[databases.inventory.outbox]
 kind = "durable_local"
-directory = "/var/lib/riffdb/data/outbox/openfga"
+directory = "/var/lib/riffdb/data/outbox/inventory"
 quota_encoded_bytes = 268435456
 
-[databases.langgraph]
-path = "/var/lib/riffdb/data/langgraph.redb"
-backup_root = "/var/lib/riffdb/data/backups/langgraph"
-projections_root = "/var/lib/riffdb/data/projections/langgraph"
+[databases.scheduling]
+path = "/var/lib/riffdb/data/scheduling.redb"
+backup_root = "/var/lib/riffdb/data/backups/scheduling"
+projections_root = "/var/lib/riffdb/data/projections/scheduling"
 environment = "development"
 
-[databases.langgraph.outbox]
+[databases.scheduling.outbox]
 kind = "durable_local"
-directory = "/var/lib/riffdb/data/outbox/langgraph"
+directory = "/var/lib/riffdb/data/outbox/scheduling"
 quota_encoded_bytes = 268435456
 
-[databases.mlflow]
-path = "/var/lib/riffdb/data/mlflow.redb"
-backup_root = "/var/lib/riffdb/data/backups/mlflow"
-projections_root = "/var/lib/riffdb/data/projections/mlflow"
+[databases.analytics]
+path = "/var/lib/riffdb/data/analytics.redb"
+backup_root = "/var/lib/riffdb/data/backups/analytics"
+projections_root = "/var/lib/riffdb/data/projections/analytics"
 environment = "development"
 
-[databases.mlflow.outbox]
+[databases.analytics.outbox]
 kind = "durable_local"
-directory = "/var/lib/riffdb/data/outbox/mlflow"
+directory = "/var/lib/riffdb/data/outbox/analytics"
 quota_encoded_bytes = 268435456
 ```
 
@@ -404,7 +364,7 @@ namespace and endpoint required by RiffDB's security model:
 2. `riffdb-setup` (`user: "65532:65532"`): idempotently generates `0600` digest keys via `/dev/urandom`, issues the CA and server certificate with `SAN = DNS:riffdbd, DNS:localhost, IP:127.0.0.1` via `riffdb tls issue`, publishes `ca.pem` (`0644`) to the public volume, and writes `riffdbd.toml` (`0600`).
 3. `riffdbd` (`user: "65532:65532"`): runs the server with an unauthenticated liveness healthcheck against `https://127.0.0.1:7443` (omitting `--database` and `--tls-server-name`).
 4. `riffdb-bootstrap` (`network_mode: "service:riffdbd"`): runs inside `riffdbd`'s network namespace so `https://127.0.0.1:7443` is local loopback. Checks existing operator credentials first via `server health` so reruns and restarts are idempotent and never pass `--force` over a valid credential.
-5. `riffdb-deploy` (bridge network): runs `riffdb application deploy` against `https://riffdbd:7443 --tls-server-name riffdbd` — the **exact endpoint that `riffdb-driverd` and direct-TLS Python services use** — so `driverd.toml` and `RIFFDB_REMOTE_HASH` in `*.env` match without overrides.
+5. `riffdb-deploy` (bridge network): runs `riffdb application deploy` against `https://riffdbd:7443 --tls-server-name riffdbd` — the **exact endpoint that `riffdb-driverd` and direct-TLS application services use** — so `driverd.toml` and `RIFFDB_REMOTE_HASH` in `*.env` match without overrides.
 6. `riffdb-driverd` (`user: "65532:65532"`): runs `/usr/local/bin/riffdb-driverd /var/lib/riffdb/runtime/driver/driverd.toml` (installed in the candidate image built from `release/container/Dockerfile` / upcoming `ghcr.io/riffdb/riffdb:0.2.6` and inherited by `*riffdb-tools` alongside `/opt/riffdb-apps/*/riffdb.application.lock.json`), serving `/run/riffdb/driver.sock` to client containers that also run as `65532:65532` (`SO_PEERCRED`).
 
 ```yaml
@@ -423,8 +383,8 @@ services:
       - riffdb-data:/var/lib/riffdb/data
       - riffdb-runtime:/var/lib/riffdb/runtime
       - riffdb-public:/var/lib/riffdb/public
-      - mlflow-credential:/var/lib/riffdb/creds/mlflow
-      - langgraph-credential:/var/lib/riffdb/creds/langgraph
+      - analytics-credential:/var/lib/riffdb/creds/analytics
+      - scheduling-credential:/var/lib/riffdb/creds/scheduling
       - riffdb-socket:/run/riffdb
 
   riffdb-setup:
@@ -468,8 +428,8 @@ services:
     volumes:
       - riffdb-public:/var/lib/riffdb/public
       - riffdb-runtime:/var/lib/riffdb/runtime
-      - mlflow-credential:/var/lib/riffdb/creds/mlflow
-      - langgraph-credential:/var/lib/riffdb/creds/langgraph
+      - analytics-credential:/var/lib/riffdb/creds/analytics
+      - scheduling-credential:/var/lib/riffdb/creds/scheduling
 
   riffdb-driverd:
     <<: *riffdb-tools
@@ -491,8 +451,8 @@ volumes:
   riffdb-data:
   riffdb-runtime:
   riffdb-public:
-  mlflow-credential:
-  langgraph-credential:
+  analytics-credential:
+  scheduling-credential:
   riffdb-socket:
 ```
 
@@ -503,12 +463,12 @@ Where `/usr/local/bin/{volumes,setup,bootstrap,deploy}.sh` inside `*riffdb-tools
 #!/bin/sh
 set -eu
 for d in /var/lib/riffdb/secrets /var/lib/riffdb/data /var/lib/riffdb/runtime \
-         /var/lib/riffdb/public /var/lib/riffdb/creds/mlflow \
-         /var/lib/riffdb/creds/langgraph /run/riffdb; do
+         /var/lib/riffdb/public /var/lib/riffdb/creds/analytics \
+         /var/lib/riffdb/creds/scheduling /run/riffdb; do
   mkdir -p "$d" && chown 65532:65532 "$d"
 done
 chmod 0700 /run/riffdb /var/lib/riffdb/secrets /var/lib/riffdb/runtime \
-           /var/lib/riffdb/creds/mlflow /var/lib/riffdb/creds/langgraph
+           /var/lib/riffdb/creds/analytics /var/lib/riffdb/creds/scheduling
 chmod 0755 /var/lib/riffdb/public
 
 # /usr/local/bin/setup.sh (runs as 65532:65532)
@@ -537,7 +497,7 @@ set -eu
 CA=/var/lib/riffdb/secrets/tls/ca.pem
 OP=/var/lib/riffdb/runtime/operator
 mkdir -p "$OP" && chmod 0700 "$OP"
-for db in todo better-auth openfga langgraph mlflow; do
+for db in todos billing inventory scheduling analytics; do
   cred="$OP/$db.credential"
   if [ -s "$cred" ]; then
     if riffdb --output json --endpoint https://127.0.0.1:7443 \
@@ -580,14 +540,14 @@ deploy() {
     --deployment-dir "$RT/deployments" \
     --credential-output "$cred" "$@"
 }
-deploy todo        todo        TodoService           "$RT/roles/todo.credential" \
-  --driver-config-output "$DRIVER_CONF" --driver-socket "$SOCKET" --driver-env-output "$ENV_OUT/todo.env"
-deploy better-auth better-auth BetterAuthServer      "$RT/roles/better-auth.credential" \
-  --driver-config-output "$DRIVER_CONF" --driver-socket "$SOCKET" --driver-env-output "$ENV_OUT/better-auth.env"
-deploy openfga     openfga     OpenFGAServer         "$RT/roles/openfga.credential" \
-  --driver-config-output "$DRIVER_CONF" --driver-socket "$SOCKET" --driver-env-output "$ENV_OUT/openfga.env"
-deploy langgraph   langgraph   LangGraphCheckpointer /var/lib/riffdb/creds/langgraph/langgraph.credential
-deploy mlflow      mlflow      MLflowTrackingServer  /var/lib/riffdb/creds/mlflow/mlflow.credential
+deploy todos      todos      TodoService       "$RT/roles/todos.credential" \
+  --driver-config-output "$DRIVER_CONF" --driver-socket "$SOCKET" --driver-env-output "$ENV_OUT/todos.env"
+deploy billing    billing    BillingService    "$RT/roles/billing.credential" \
+  --driver-config-output "$DRIVER_CONF" --driver-socket "$SOCKET" --driver-env-output "$ENV_OUT/billing.env"
+deploy inventory  inventory  InventoryService  "$RT/roles/inventory.credential" \
+  --driver-config-output "$DRIVER_CONF" --driver-socket "$SOCKET" --driver-env-output "$ENV_OUT/inventory.env"
+deploy scheduling scheduling SchedulingWorker  /var/lib/riffdb/creds/scheduling/scheduling.credential
+deploy analytics  analytics  AnalyticsTracker  /var/lib/riffdb/creds/analytics/analytics.credential
 chmod 0644 "$ENV_OUT"/*.env
 ```
 
@@ -611,11 +571,11 @@ chmod 0644 "$ENV_OUT"/*.env
    for that environment in `riffdb.application.json` and running
    `riffdb application lock --write`:
    ```bash
-   riffdb --database openfga application deploy \
+   riffdb --database billing application deploy \
      --environment staging \
      --replace-role-credential \
      --lifetime-seconds 2592000 \
-     --credential-output /absolute/path/to/creds/role-openfga.credential
+     --credential-output /absolute/path/to/creds/role-billing.credential
    ```
    During `--replace-role-credential`, the CLI proves the successor credential
    against the server and atomically replaces the watched `driverd.toml`
@@ -623,19 +583,19 @@ chmod 0644 "$ENV_OUT"/*.env
    `<deployment-root>/driver-role.credential` by default) before revoking the
    predecessor capability, allowing a running `riffdb-driverd` host to reload
    the rotated credential without a restart.
-2. **Host-side `riffdb-driverd` deployment across all four adapters:**
+2. **Host-side `riffdb-driverd` deployment across multiple applications:**
    Every language runtime (Go, TypeScript, and Python) can also connect through
    one host-level `riffdb-driverd` Unix socket (`RIFFDB_DRIVER_SOCKET`):
    ```bash
-   riffdb --database openfga application deploy /path/to/riffdb-openfga/riffdb.application.json --environment staging --deployment-dir /run/user/1000/riffdb/deployments --driver-config-output /run/user/1000/riffdb/driverd.toml --driver-socket /run/user/1000/riffdb/driver.sock
-   riffdb --database better-auth application deploy /path/to/riffdb-better-auth/profiles/organization-security/riffdb.application.json --environment staging --deployment-dir /run/user/1000/riffdb/deployments --driver-config-output /run/user/1000/riffdb/driverd.toml --driver-socket /run/user/1000/riffdb/driver.sock
-   riffdb --database mlflow application deploy /path/to/riffdb-mlflow/riffdb.application.json --environment staging --deployment-dir /run/user/1000/riffdb/deployments --driver-config-output /run/user/1000/riffdb/driverd.toml --driver-socket /run/user/1000/riffdb/driver.sock
-   riffdb --database langgraph application deploy /path/to/riffdb-langgraph/riffdb.application.json --environment staging --deployment-dir /run/user/1000/riffdb/deployments --driver-config-output /run/user/1000/riffdb/driverd.toml --driver-socket /run/user/1000/riffdb/driver.sock
+   riffdb --database todos application deploy /path/to/apps/todos/riffdb.application.json --environment staging --deployment-dir /run/user/1000/riffdb/deployments --driver-config-output /run/user/1000/riffdb/driverd.toml --driver-socket /run/user/1000/riffdb/driver.sock
+   riffdb --database billing application deploy /path/to/apps/billing/riffdb.application.json --environment staging --deployment-dir /run/user/1000/riffdb/deployments --driver-config-output /run/user/1000/riffdb/driverd.toml --driver-socket /run/user/1000/riffdb/driver.sock
+   riffdb --database inventory application deploy /path/to/apps/inventory/riffdb.application.json --environment staging --deployment-dir /run/user/1000/riffdb/deployments --driver-config-output /run/user/1000/riffdb/driverd.toml --driver-socket /run/user/1000/riffdb/driver.sock
+   riffdb --database scheduling application deploy /path/to/apps/scheduling/riffdb.application.json --environment staging --deployment-dir /run/user/1000/riffdb/deployments --driver-config-output /run/user/1000/riffdb/driverd.toml --driver-socket /run/user/1000/riffdb/driver.sock
    export RIFFDB_DRIVER_SOCKET=/run/user/1000/riffdb/driver.sock
    ```
 3. **Container UID (`SO_PEERCRED`) and remote identity hash when sharing a socket across containers:**
    - `riffdb-driverd` enforces Linux `SO_PEERCRED` on every accepted Unix socket connection: the client process must run as the **same effective UID** as the owner of the socket directory (`65532:65532` in the Compose recipe above). If a container image defaults to `nonroot` (`65532`) while `riffdb-driverd` runs as your mapped host UID (`1000` with `userns_mode: "keep-id"`), set `user: "1000:100"` and `userns_mode: "keep-id"` on the client container as well.
-   - `RIFFDB_REMOTE_HASH` in the generated `driver.env` is `sha256("<endpoint>|<tls_server_name>")` for the endpoint used during `riffdb application deploy`. Because `riffdb-deploy` in the Compose recipe above runs on the bridge network against `https://riffdbd:7443 --tls-server-name riffdbd`, the emitted `driver.env` already matches `driverd.toml`. If you ever run `riffdb application deploy` on the host against `https://127.0.0.1:17443` while `driverd.toml` inside a container network connects to `https://riffdbd:7443`, either **omit `RIFFDB_REMOTE_HASH`** (`OPENFGA_RIFFDB_REMOTE_IDENTITY_HASH`) so `riffdb-driverd` resolves and returns its verified remote identity hash on handshake, or compute `printf 'https://riffdbd:7443|riffdbd' | sha256sum`.
+   - `RIFFDB_REMOTE_HASH` in the generated `driver.env` is `sha256("<endpoint>|<tls_server_name>")` for the endpoint used during `riffdb application deploy`. Because `riffdb-deploy` in the Compose recipe above runs on the bridge network against `https://riffdbd:7443 --tls-server-name riffdbd`, the emitted `driver.env` already matches `driverd.toml`. If you ever run `riffdb application deploy` on the host against `https://127.0.0.1:17443` while `driverd.toml` inside a container network connects to `https://riffdbd:7443`, either **omit `RIFFDB_REMOTE_HASH`** so `riffdb-driverd` resolves and returns its verified remote identity hash on handshake, or compute `printf 'https://riffdbd:7443|riffdbd' | sha256sum`.
 4. **Resetting a database after a failed bootstrap attempt:**
    Bootstrap is strictly one-shot per database. Each `<db>.redb` file has
    durable companion files in the same directory (`<db>.redb.journal*`,
@@ -646,9 +606,9 @@ chmod 0644 "$ENV_OUT"/*.env
    recovery or `credential_invalid` failures. To reset one database cleanly
    while `riffdbd` is stopped, remove all of its companion paths together:
    ```bash
-   rm -rf /var/lib/riffdb/data/openfga.redb* \
-          /var/lib/riffdb/data/outbox/openfga \
-          /var/lib/riffdb/data/projections/openfga
+   rm -rf /var/lib/riffdb/data/billing.redb* \
+          /var/lib/riffdb/data/outbox/billing \
+          /var/lib/riffdb/data/projections/billing
    ```
    When redeploying an application against a recreated database from the same
    working tree, either pass `--replace-role-credential` or remove the stale
@@ -661,10 +621,10 @@ chmod 0644 "$ENV_OUT"/*.env
    ```toml
    [client]
    endpoint = "https://127.0.0.1:17443"
-   database = "openfga"
+   database = "billing"
    output = "json"
    max_attempts = 3
-   credential_file = "/absolute/path/to/creds/operator-openfga.credential"
+   credential_file = "/absolute/path/to/creds/operator-billing.credential"
    tls_trust_root = "/absolute/path/to/secrets/ca.pem"
    ```
    *(In-network container peers that connect to `endpoint = "https://riffdbd:7443"`

@@ -5,7 +5,6 @@
 #
 # Compiles and verifies every in-repository adapter contract, application
 # manifest, RiffQL query module, synthesized role scan budget, and lockfile.
-# Also runs an advisory check across any sibling riffdb-* adapter checkouts.
 
 require "fileutils"
 require "json"
@@ -17,10 +16,9 @@ ROOT = File.expand_path("..", __dir__)
 USAGE = <<~TEXT
   usage: downstream-adapter-check [--self-test] [--help]
 
-  Compiles every adapter contract in this repository, checks every in-repository
-  adapter riffdb.application.json manifest (.riff, .riffq, role scan budgets,
-  and exact lockfiles), and reports advisory results for any sibling riffdb-*
-  adapter checkout when present.
+  Compiles every adapter contract in this repository and checks every
+  in-repository adapter riffdb.application.json manifest (.riff, .riffq, role
+  scan budgets, and exact lockfiles).
 TEXT
 
 def resolve_riffdb_bin
@@ -219,22 +217,6 @@ if in_repository_manifests.length < 7
   exit 1
 end
 
-siblings = Dir.glob(File.join(ROOT, "..", "riffdb*"))
-              .select { |path| File.directory?(path) }
-              .select { |path| File.exist?(File.join(path, ".git")) }
-              .reject { |path| File.expand_path(path) == ROOT }
-              .reject { |path| File.file?(File.join(path, "SPEC.md")) }
-              .sort
-
-sibling_contracts = contracts_filter.call(
-  siblings.flat_map { |path| Dir.glob(File.join(path, "**", "*.riff")) }
-          .reject { |path| path.include?("/target/") || path.include?("/node_modules/") }
-          .sort
-)
-sibling_manifests = siblings.flat_map { |path| Dir.glob(File.join(path, "**", "riffdb.application.json")) }
-                            .reject { |path| path.include?("/target/") || path.include?("/node_modules/") || path.include?("/templates/") }
-                            .sort
-
 puts "Checking #{in_repository_contracts.length} in-repository contract(s)."
 contracts_ok, contracts_output = compile_contracts(in_repository_contracts)
 puts contracts_output
@@ -252,27 +234,6 @@ Dir.mktmpdir("riffdb-adapter-check-") do |tmp|
     ok, detail = check_application_workspace(riffdb_bin, isolated_dir)
     puts "  #{detail}"
     manifests_ok = false unless ok
-  end
-end
-
-unless sibling_contracts.empty? && sibling_manifests.empty?
-  puts "Checking #{sibling_contracts.length} sibling adapter contract(s) and #{sibling_manifests.length} manifest(s) (advisory)."
-  unless sibling_contracts.empty?
-    _, sibling_output = compile_contracts(sibling_contracts)
-    puts sibling_output
-    refused = sibling_output.lines.grep(/^refused /).map { |line| line.split(":").first }.uniq
-    unless refused.empty?
-      warn ""
-      warn "A sibling adapter contract no longer compiles against this checkout:"
-      refused.each { |line| warn "  #{line.sub(/\Arefused /, '')}" }
-      warn "This does not fail the check, because the sibling's revision is not this"
-      warn "repository's to control. It is reported because nothing else reports it."
-    end
-  end
-  sibling_manifests.each do |manifest_path|
-    ok, detail = check_application_workspace(riffdb_bin, File.dirname(manifest_path))
-    puts "  [sibling] #{detail}" if ok
-    warn "  [sibling advisory] #{detail}" unless ok
   end
 end
 

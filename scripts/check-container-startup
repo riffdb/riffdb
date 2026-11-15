@@ -20,115 +20,22 @@ usage() {
     cat >&2 <<'EOF'
 usage:
   ./scripts/check-container-startup [--keep]
-  ./scripts/check-container-startup --qualify-artifacts \
-      --todo-app <DIR> \
-      --better-auth-tarball <TGZ> \
-      --openfga-archive <TGZ_OR_DIR> \
-      --langgraph-wheel <WHL> \
-      --mlflow-wheel <WHL> \
-      [--langgraph-deps-site-packages <DIR>] \
-      [--mlflow-deps-site-packages <DIR>] \
-      [--keep]
 EOF
     exit 2
 }
 
 keep=0
-qualify_artifacts=0
-todo_app_src=""
-better_auth_tarball=""
-openfga_archive=""
-langgraph_wheel=""
-mlflow_wheel=""
-langgraph_deps_sp=""
-mlflow_deps_sp=""
-
 while (($# > 0)); do
     case "$1" in
         --keep)
             keep=1
             shift
             ;;
-        --qualify-artifacts)
-            qualify_artifacts=1
-            shift
-            ;;
-        --todo-app)
-            (($# >= 2)) || usage
-            todo_app_src="$2"
-            shift 2
-            ;;
-        --better-auth-tarball)
-            (($# >= 2)) || usage
-            better_auth_tarball="$2"
-            shift 2
-            ;;
-        --openfga-archive)
-            (($# >= 2)) || usage
-            openfga_archive="$2"
-            shift 2
-            ;;
-        --langgraph-wheel)
-            (($# >= 2)) || usage
-            langgraph_wheel="$2"
-            shift 2
-            ;;
-        --mlflow-wheel)
-            (($# >= 2)) || usage
-            mlflow_wheel="$2"
-            shift 2
-            ;;
-        --langgraph-deps-site-packages)
-            (($# >= 2)) || usage
-            langgraph_deps_sp="$2"
-            shift 2
-            ;;
-        --mlflow-deps-site-packages)
-            (($# >= 2)) || usage
-            mlflow_deps_sp="$2"
-            shift 2
-            ;;
         *)
             usage
             ;;
     esac
 done
-
-if ((qualify_artifacts)); then
-    if [[ -z "$todo_app_src" || -z "$better_auth_tarball" || -z "$openfga_archive" || -z "$langgraph_wheel" || -z "$mlflow_wheel" ]]; then
-        echo "--qualify-artifacts requires --todo-app, --better-auth-tarball, --openfga-archive, --langgraph-wheel, and --mlflow-wheel" >&2
-        usage
-    fi
-    [[ ! -L "$todo_app_src" && -d "$todo_app_src" && -f "$todo_app_src/riffdb.application.json" && -f "$todo_app_src/riffdb.application.lock.json" ]] || {
-        echo "missing or invalid --todo-app directory: $todo_app_src" >&2
-        exit 1
-    }
-    [[ ! -L "$better_auth_tarball" && -f "$better_auth_tarball" ]] || {
-        echo "missing or invalid --better-auth-tarball file: $better_auth_tarball" >&2
-        exit 1
-    }
-    [[ ! -L "$openfga_archive" && ( -f "$openfga_archive" || -d "$openfga_archive" ) ]] || {
-        echo "missing or invalid --openfga-archive path: $openfga_archive" >&2
-        exit 1
-    }
-    [[ ! -L "$langgraph_wheel" && -f "$langgraph_wheel" ]] || {
-        echo "missing or invalid --langgraph-wheel file: $langgraph_wheel" >&2
-        exit 1
-    }
-    [[ ! -L "$mlflow_wheel" && -f "$mlflow_wheel" ]] || {
-        echo "missing or invalid --mlflow-wheel file: $mlflow_wheel" >&2
-        exit 1
-    }
-    command -v uv >/dev/null 2>&1 || {
-        echo "--qualify-artifacts requires uv to install adapter wheels into isolated read-only site-packages" >&2
-        exit 1
-    }
-else
-    if [[ -n "$todo_app_src" || -n "$better_auth_tarball" || -n "$openfga_archive" || -n "$langgraph_wheel" || -n "$mlflow_wheel" || -n "$langgraph_deps_sp" || -n "$mlflow_deps_sp" ]]; then
-        echo "artifact path flags require --qualify-artifacts" >&2
-        usage
-    fi
-fi
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
@@ -280,16 +187,10 @@ single_cid=""
 #    where intermediate parent `data/backups` was not pre-created.
 # 3. Loopback `capability bootstrap --operator` inside the server container's
 #    network namespace, plus safe idempotent rerun.
-# 4. Application staging:
-#    - Default mode (core CI smoke test): uses committed in-repository fixtures
-#      only, with no external checkout probing or fallback.
-#    - `--qualify-artifacts` mode (explicit external qualification): requires all
-#      specified adapter artifacts (`@riffdb/better-auth` tarball, `openfga-riffdb`
-#      archive/tree, and `riffdb-langgraph` / `riffdb-mlflow` wheels installed into
-#      read-only `site-packages` + `*-deployment --copy-to`) with no fallback.
-#    Both modes validate existing `riffdb.application.lock.json` files via
-#    `riffdb application check` and `riffdb application lock --check` without
-#    rewriting locks or regenerating bindings.
+# 4. Application staging from committed in-repository fixtures only, validating
+#    existing `riffdb.application.lock.json` files via `riffdb application check`
+#    and `riffdb application lock --check` without rewriting locks or
+#    regenerating bindings.
 # 5. Service-name deployment (`https://riffdbd:7443 --tls-server-name riffdbd`)
 #    on a container bridge network for all 5 applications, remote-identity hash
 #    verification, `riffdb-driverd` container connection over `https://riffdbd:7443`,
@@ -300,92 +201,24 @@ single_cid=""
 "$runtime" network create "$net" >/dev/null
 
 multi="$work/multi"
-mkdir -p "$multi/secrets" "$multi/data" "$multi/runtime" "$multi/socket" "$multi/public" "$multi/apps" "$multi/creds/langgraph" "$multi/creds/mlflow"
-chmod 0700 "$multi/secrets" "$multi/runtime" "$multi/socket" "$multi/creds" "$multi/creds/langgraph" "$multi/creds/mlflow"
+mkdir -p "$multi/secrets" "$multi/data" "$multi/runtime" "$multi/socket" "$multi/public" "$multi/apps" "$multi/creds/inventory" "$multi/creds/jobs"
+chmod 0700 "$multi/secrets" "$multi/runtime" "$multi/socket" "$multi/creds" "$multi/creds/inventory" "$multi/creds/jobs"
 chmod 0755 "$multi/public" "$multi/apps"
 
-if ((qualify_artifacts)); then
-    pkg_stage="$work/pkg-stage"
-    mkdir -m 0700 -p "$pkg_stage"
-
-    cp -R "$todo_app_src" "$multi/apps/todo"
-    role_todo="TodoApplication"
-
-    mkdir -p "$multi/apps/better-auth"
-    tar -xzf "$better_auth_tarball" -C "$multi/apps/better-auth" --strip-components=1
-    role_better_auth="BetterAuthServer"
-
-    mkdir -p "$multi/apps/openfga"
-    if [[ -d "$openfga_archive" ]]; then
-        for member in riffdb.application.json riffdb.application.lock.json riffdb.toml riffdb generated src; do
-            [[ -e "$openfga_archive/$member" ]] || {
-                echo "missing $member in --openfga-archive directory: $openfga_archive" >&2
-                exit 1
-            }
-            cp -R "$openfga_archive/$member" "$multi/apps/openfga/"
-        done
-    else
-        tar -xzf "$openfga_archive" -C "$multi/apps/openfga"
-        if [[ ! -f "$multi/apps/openfga/riffdb.application.json" ]]; then
-            rm -rf "$multi/apps/openfga"
-            mkdir -p "$multi/apps/openfga"
-            tar -xzf "$openfga_archive" -C "$multi/apps/openfga" --strip-components=1
-        fi
-    fi
-    role_openfga="OpenFGAServer"
-
-    uv venv --quiet "$pkg_stage/ro-lg-venv"
-    uv venv --quiet "$pkg_stage/ro-ml-venv"
-    ro_lg_sp="$(find "$pkg_stage/ro-lg-venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
-    ro_ml_sp="$(find "$pkg_stage/ro-ml-venv/lib" -maxdepth 2 -type d -name 'site-packages' | head -n 1)"
-    if [[ -n "$langgraph_deps_sp" ]]; then
-        [[ ! -L "$langgraph_deps_sp" && -d "$langgraph_deps_sp" ]] || {
-            echo "invalid --langgraph-deps-site-packages directory: $langgraph_deps_sp" >&2
-            exit 1
-        }
-        printf '%s\n' "$langgraph_deps_sp" > "$ro_lg_sp/_deps.pth"
-    fi
-    if [[ -n "$mlflow_deps_sp" ]]; then
-        [[ ! -L "$mlflow_deps_sp" && -d "$mlflow_deps_sp" ]] || {
-            echo "invalid --mlflow-deps-site-packages directory: $mlflow_deps_sp" >&2
-            exit 1
-        }
-        printf '%s\n' "$mlflow_deps_sp" > "$ro_ml_sp/_deps.pth"
-    fi
-    uv pip install --quiet --python "$pkg_stage/ro-lg-venv/bin/python" --no-deps "$langgraph_wheel"
-    uv pip install --quiet --python "$pkg_stage/ro-ml-venv/bin/python" --no-deps "$mlflow_wheel"
-    chmod -R a-w "$ro_lg_sp" "$ro_ml_sp"
-    lg_in_place="$("$pkg_stage/ro-lg-venv/bin/riffdb-langgraph-deployment")"
-    ml_in_place="$("$pkg_stage/ro-ml-venv/bin/riffdb-mlflow-deployment")"
-    case "$lg_in_place" in
-        "$ro_lg_sp"/*) ;;
-        *) echo "riffdb-langgraph-deployment fell back outside read-only site-packages: $lg_in_place" >&2; exit 1 ;;
-    esac
-    case "$ml_in_place" in
-        "$ro_ml_sp"/*) ;;
-        *) echo "riffdb-mlflow-deployment fell back outside read-only site-packages: $ml_in_place" >&2; exit 1 ;;
-    esac
-    "$pkg_stage/ro-lg-venv/bin/riffdb-langgraph-deployment" --copy-to "$multi/apps/langgraph" >/dev/null
-    "$pkg_stage/ro-ml-venv/bin/riffdb-mlflow-deployment" --copy-to "$multi/apps/mlflow" >/dev/null
-    chmod -R u+w "$ro_lg_sp" "$ro_ml_sp"
-    role_langgraph="LangGraphCheckpointer"
-    role_mlflow="MLflowTrackingServer"
-else
-    cp -R fixtures/announcement-readiness/todos "$multi/apps/todo"
-    cp -R fixtures/adapters/woodpecker "$multi/apps/better-auth"
-    cp -R fixtures/driver/conformance-app "$multi/apps/openfga"
-    cp -R fixtures/adapters/operational-conformance "$multi/apps/langgraph"
-    cp -R fixtures/adapters/mlflow "$multi/apps/mlflow"
-    role_todo="TodoApplication"
-    role_better_auth="WoodpeckerSchedulerWorker"
-    role_openfga="DriverConformanceApplication"
-    role_langgraph="AdapterOperationalApplication"
-    role_mlflow="MlflowSchedulerWorker"
-fi
+cp -R fixtures/announcement-readiness/todos "$multi/apps/todos"
+cp -R fixtures/adapters/woodpecker "$multi/apps/scheduling"
+cp -R fixtures/driver/conformance-app "$multi/apps/conformance"
+cp -R fixtures/adapters/operational-conformance "$multi/apps/inventory"
+cp -R fixtures/adapters/mlflow "$multi/apps/jobs"
+role_todos="TodoApplication"
+role_scheduling="WoodpeckerSchedulerWorker"
+role_conformance="DriverConformanceApplication"
+role_inventory="AdapterOperationalApplication"
+role_jobs="MlflowSchedulerWorker"
 
 # Validate existing application manifests, locks, and generated bindings without
 # rewriting locks (`--write`) or regenerating bindings.
-for db in todo better-auth openfga langgraph mlflow; do
+for db in todos scheduling conformance inventory jobs; do
     app_dir="$multi/apps/$db"
     [[ -f "$app_dir/riffdb.application.json" && -f "$app_dir/riffdb.application.lock.json" ]] || {
         echo "missing riffdb.application.json or riffdb.application.lock.json in $app_dir" >&2
@@ -426,7 +259,7 @@ public_endpoint = "https://riffdbd:7443"
 certificate_chain = "$S/tls/server.pem"
 private_key = "$S/tls/server.key"
 TOML
-            for db in todo better-auth openfga langgraph mlflow; do
+            for db in todos scheduling conformance inventory jobs; do
                 cat <<TOML
 
 [databases.$db]
@@ -455,7 +288,7 @@ run_bootstrap_pass() {
             CA=/var/lib/riffdb/secrets/tls/ca.pem
             OP=/var/lib/riffdb/runtime/operator
             mkdir -p "$OP" && chmod 0700 "$OP"
-            for db in todo better-auth openfga langgraph mlflow; do
+            for db in todos scheduling conformance inventory jobs; do
                 cred="$OP/$db.credential"
                 if [ -s "$cred" ]; then
                     riffdb --output json --endpoint https://127.0.0.1:7443 \
@@ -483,8 +316,8 @@ run_deploy_pass() {
         --network "$net" \
         -v "$multi/public:/var/lib/riffdb/public:Z" \
         -v "$multi/runtime:/var/lib/riffdb/runtime:Z" \
-        -v "$multi/creds/langgraph:/var/lib/riffdb/creds/langgraph:Z" \
-        -v "$multi/creds/mlflow:/var/lib/riffdb/creds/mlflow:Z" \
+        -v "$multi/creds/inventory:/var/lib/riffdb/creds/inventory:Z" \
+        -v "$multi/creds/jobs:/var/lib/riffdb/creds/jobs:Z" \
         -v "$multi/apps:/opt/riffdb-apps:ro,Z" \
         "$image" /bin/sh -eu -c "
             CA=/var/lib/riffdb/public/ca.pem
@@ -509,11 +342,11 @@ run_deploy_pass() {
                     --driver-socket \"\$SOCKET\" \
                     --driver-env-output \"\$ENV_OUT/\$db.env\" >/dev/null
             }
-            deploy todo        '$role_todo'        \"\$RT/roles/todo.credential\"
-            deploy better-auth '$role_better_auth' \"\$RT/roles/better-auth.credential\"
-            deploy openfga     '$role_openfga'     \"\$RT/roles/openfga.credential\"
-            deploy langgraph   '$role_langgraph'   /var/lib/riffdb/creds/langgraph/langgraph.credential
-            deploy mlflow      '$role_mlflow'      /var/lib/riffdb/creds/mlflow/mlflow.credential
+            deploy todos       '$role_todos'       \"\$RT/roles/todos.credential\"
+            deploy scheduling  '$role_scheduling'  \"\$RT/roles/scheduling.credential\"
+            deploy conformance '$role_conformance' \"\$RT/roles/conformance.credential\"
+            deploy inventory   '$role_inventory'   /var/lib/riffdb/creds/inventory/inventory.credential
+            deploy jobs        '$role_jobs'        /var/lib/riffdb/creds/jobs/jobs.credential
             chmod 0644 \"\$ENV_OUT\"/*.env
         "
 }
@@ -521,7 +354,6 @@ run_deploy_pass() {
 exercise_deployed_topology() {
     local phase="$1"
     python3 - "$multi" "$phase" <<'PY'
-import base64
 import hashlib
 import json
 from pathlib import Path
@@ -581,12 +413,6 @@ def find_op(catalog: dict, lock: dict, role_name: str, kind: str, op_symbol: str
     pub_name = next(q["name"] for q in all_q if q["operation_name"] == op_symbol)
     return pub_name, plan_hash
 
-b32 = base64.b64encode(b"\x11" * 32).decode("ascii")
-b_empty = base64.b64encode(b"").decode("ascii")
-b_cp = base64.b64encode(b'{"v":1}').decode("ascii")
-ts_val = {"type": "timestamp", "value": {"seconds": "1700000000", "nanos": 0}}
-ts_future = {"type": "timestamp", "value": {"seconds": "1893456000", "nanos": 0}}
-
 OperationsByLineage = {
     "AnnouncementTodos": (
         "CreateTodo",
@@ -603,103 +429,19 @@ OperationsByLineage = {
             "todo_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000103"},
         },
     ),
-    "RiffDBBetterAuthCore": (
-        "CreateUser",
-        {
-            "request_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000201"},
-            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000202"},
-            "id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000203"},
-            "name": {"type": "string", "value": "Ada Lovelace"},
-            "email": {"type": "string", "value": "ada@example.com"},
-            "email_verified": {"type": "bool", "value": True},
-            "image": {"type": "null"},
-            "created_at": ts_val,
-            "updated_at": ts_val,
-        },
-        "FindUserById",
-        {
-            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000202"},
-            "id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000203"},
-        },
-    ),
-    "BetterAuthAcceptance": (
-        "CreateUserAccountSessions",
-        {
-            "request_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000211"},
-            "signups": {
-                "type": "list",
-                "value": [
-                    {
-                        "type": "record",
-                        "value": {
-                            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000212"},
-                            "user_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000213"},
-                            "account_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000214"},
-                            "session_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000215"},
-                            "email": {"type": "string", "value": "ada@example.com"},
-                            "provider": {"type": "string", "value": "credential"},
-                            "provider_account_id": {"type": "string", "value": "acct-1"},
-                            "token_digest": {"type": "string", "value": "tok-1"},
-                            "expires_at": ts_future,
-                        },
-                    }
-                ],
-            },
-        },
-        "GetUser",
-        {
-            "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000212"},
-            "user_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000213"},
-        },
-    ),
-    "RiffDBOpenFGA": (
-        "CreateStore",
-        {
-            "request_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000301"},
-            "registry_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000302"},
-            "store_id": {"type": "string", "value": "01HV8G7Z8B0000000000000001"},
-            "name": {"type": "string", "value": "qual-store"},
-        },
-        "GetStore",
-        {
-            "registry_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000302"},
-            "store_id": {"type": "string", "value": "01HV8G7Z8B0000000000000001"},
-        },
-    ),
     "DriverConformance": (
         "CreateItem",
         {
-            "idempotency_key": {"type": "string", "value": "idem-openfga-fallback-1"},
+            "idempotency_key": {"type": "string", "value": "idem-conformance-1"},
             "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000311"},
             "item_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000312"},
-            "title": {"type": "string", "value": "fallback-item"},
+            "title": {"type": "string", "value": "conformance-item"},
             "token_digest": {"type": "string", "value": "digest-1"},
         },
         "ItemPage",
         {
             "organization_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000311"},
             "item_id": {"type": "uuid", "value": "01900000-0000-7000-8000-000000000312"},
-        },
-    ),
-    "RiffDBLangGraph": (
-        "PutCheckpoint",
-        {
-            "request_id": {"type": "string", "value": "lg-req-0001"},
-            "scope": {"type": "string", "value": "global"},
-            "thread_id": {"type": "string", "value": "thread-1"},
-            "checkpoint_ns": {"type": "string", "value": ""},
-            "checkpoint_id": {"type": "string", "value": "cp-0001"},
-            "parent_checkpoint_id": {"type": "null"},
-            "checkpoint_serde_type": {"type": "string", "value": "json"},
-            "checkpoint_payload": {"type": "bytes", "value": b_cp},
-            "metadata_serde_type": {"type": "string", "value": "json"},
-            "metadata_payload": {"type": "bytes", "value": b_cp},
-        },
-        "GetLatestCheckpoint",
-        {
-            "scope": {"type": "string", "value": "global"},
-            "thread_id": {"type": "string", "value": "thread-1"},
-            "checkpoint_ns": {"type": "string", "value": ""},
         },
     ),
     "AdapterOperationalConformance": (
@@ -717,23 +459,6 @@ OperationsByLineage = {
             "limit": {"type": "u64", "value": "10"},
             "offset": {"type": "u64", "value": "0"},
             "document_id": {"type": "null"},
-        },
-    ),
-    "RiffDBMLflow": (
-        "CreateExperiment",
-        {
-            "request_id": {"type": "string", "value": "mlflow-req-0001"},
-            "experiment_id": {"type": "u64", "value": "1"},
-            "name": {"type": "string", "value": "qual-experiment"},
-            "name_digest": {"type": "bytes", "value": b32},
-            "artifact_location": {"type": "string", "value": "mlflow-artifacts:/1"},
-            "packed_tags": {"type": "bytes", "value": b_empty},
-            "is_gateway": {"type": "bool", "value": False},
-        },
-        "GetExperiment",
-        {
-            "scope": {"type": "string", "value": "global"},
-            "experiment_id": {"type": "u64", "value": "1"},
         },
     ),
     "WoodpeckerScheduler": (
@@ -770,7 +495,7 @@ OperationsByLineage = {
     ),
 }
 
-for db in ("todo", "better-auth", "openfga", "langgraph", "mlflow"):
+for db in ("todos", "scheduling", "conformance", "inventory", "jobs"):
     env_map = parse_env(multi / "public" / f"{db}.env")
     if env_map.get("RIFFDB_REMOTE_HASH") != expected_remote_hash:
         raise SystemExit(
@@ -891,57 +616,19 @@ PY
         -v "$multi/runtime:/var/lib/riffdb/runtime:ro,Z" \
         -v "$multi/apps:/opt/riffdb-apps:ro,Z" \
         "$image" /bin/sh -eu -c '
-            todo_out="$(cd /opt/riffdb-apps/todo && riffdb --output json \
+            todo_out="$(cd /opt/riffdb-apps/todos && riffdb --output json \
                 --endpoint https://riffdbd:7443 \
                 --tls-trust-root /var/lib/riffdb/public/ca.pem \
                 --tls-server-name riffdbd \
-                --database todo \
-                --credential-file /var/lib/riffdb/runtime/roles/todo.credential \
+                --database todos \
+                --credential-file /var/lib/riffdb/runtime/roles/todos.credential \
                 query run-named GetTodo \
                 --parameters /var/lib/riffdb/public/todo-query.json)"
             case "$todo_out" in
                 *"\"qualify container topology\""*"\"outcome\":\"Found\""*) ;;
-                *) echo "direct-TLS todo query failed: $todo_out" >&2; exit 1 ;;
+                *) echo "direct-TLS todos query failed: $todo_out" >&2; exit 1 ;;
             esac
         '
-
-    if ((qualify_artifacts)); then
-        printf '{"scope":"global","thread_id":"thread-1","checkpoint_ns":""}\n' > "$multi/public/lg-query.json"
-        printf '{"scope":"global","experiment_id":1}\n' > "$multi/public/ml-query.json"
-        chmod 0644 "$multi/public/lg-query.json" "$multi/public/ml-query.json"
-        "$runtime" run --rm --read-only --user 65532:65532 "${map[@]}" \
-            --network "$net" \
-            -v "$multi/public:/var/lib/riffdb/public:ro,Z" \
-            -v "$multi/creds/langgraph:/var/lib/riffdb/creds/langgraph:ro,Z" \
-            -v "$multi/creds/mlflow:/var/lib/riffdb/creds/mlflow:ro,Z" \
-            -v "$multi/apps:/opt/riffdb-apps:ro,Z" \
-            "$image" /bin/sh -eu -c '
-                lg_out="$(cd /opt/riffdb-apps/langgraph && riffdb --output json \
-                    --endpoint https://riffdbd:7443 \
-                    --tls-trust-root /var/lib/riffdb/public/ca.pem \
-                    --tls-server-name riffdbd \
-                    --database langgraph \
-                    --credential-file /var/lib/riffdb/creds/langgraph/langgraph.credential \
-                    query run-named GetLatestCheckpoint \
-                    --parameters /var/lib/riffdb/public/lg-query.json)"
-                case "$lg_out" in
-                    *\"cp-0001\"*\"outcome\":\"Found\"*) ;;
-                    *) echo "direct-TLS LangGraph query failed: $lg_out" >&2; exit 1 ;;
-                esac
-                ml_out="$(cd /opt/riffdb-apps/mlflow && riffdb --output json \
-                    --endpoint https://riffdbd:7443 \
-                    --tls-trust-root /var/lib/riffdb/public/ca.pem \
-                    --tls-server-name riffdbd \
-                    --database mlflow \
-                    --credential-file /var/lib/riffdb/creds/mlflow/mlflow.credential \
-                    query run-named GetExperiment \
-                    --parameters /var/lib/riffdb/public/ml-query.json)"
-                case "$ml_out" in
-                    *\"qual-experiment\"*\"outcome\":\"Found\"*) ;;
-                    *) echo "direct-TLS MLflow query failed: $ml_out" >&2; exit 1 ;;
-                esac
-            '
-    fi
 }
 
 start_multi_driverd() {
@@ -949,8 +636,8 @@ start_multi_driverd() {
         --network "$net" \
         -v "$multi/public:/var/lib/riffdb/public:ro,Z" \
         -v "$multi/runtime:/var/lib/riffdb/runtime:ro,Z" \
-        -v "$multi/creds/langgraph:/var/lib/riffdb/creds/langgraph:ro,Z" \
-        -v "$multi/creds/mlflow:/var/lib/riffdb/creds/mlflow:ro,Z" \
+        -v "$multi/creds/inventory:/var/lib/riffdb/creds/inventory:ro,Z" \
+        -v "$multi/creds/jobs:/var/lib/riffdb/creds/jobs:ro,Z" \
         -v "$multi/apps:/opt/riffdb-apps:ro,Z" \
         -v "$multi/socket:/run/riffdb:Z" \
         "$image" riffdb-driverd /var/lib/riffdb/runtime/driver/driverd.toml)"
@@ -983,7 +670,7 @@ if ! wait_container_ready "$multi_cid" "$multi_log"; then
     exit 1
 fi
 
-for db in todo better-auth openfga langgraph mlflow; do
+for db in todos scheduling conformance inventory jobs; do
     [[ -d "$multi/data/backups/$db" ]] || {
         echo "missing prepared backup_root directory for $db" >&2
         exit 1
