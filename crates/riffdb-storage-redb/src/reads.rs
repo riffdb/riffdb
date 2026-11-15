@@ -1366,7 +1366,14 @@ mod tests {
     fn filtered_row(value: u64, partition: u64, lineage: &str) -> StoredIndexEntryV2 {
         StoredIndexEntryV2::new(
             filtered_index_key(value),
-            filtered_binding(lineage),
+            riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+                ContractLineage::new(lineage).expect("lineage"),
+                EntityTypeId::new(1).expect("entity type"),
+                IndexId::new(7).expect("index"),
+                riffdb_storage_api::IndexLayoutEpoch::new(
+                    std::num::NonZeroU64::new(1).expect("nonzero"),
+                ),
+            ),
             CanonicalRecord::new(Vec::new()).expect("covered values"),
             filtered_partition(partition),
         )
@@ -2131,7 +2138,14 @@ mod tests {
         );
         let stored = StoredIndexEntryV2::new(
             key.clone(),
-            binding(),
+            riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+                binding().lineage().clone(),
+                entity_target(1).entity_type_id(),
+                index_id,
+                riffdb_storage_api::IndexLayoutEpoch::new(
+                    std::num::NonZeroU64::new(1).expect("nonzero"),
+                ),
+            ),
             CanonicalRecord::new(Vec::new()).expect("covered values"),
             partition.clone(),
         )

@@ -31,6 +31,7 @@ impl StoredIndexEntryV2 {
         let Self {
             key,
             schema_binding,
+            legacy_key_binding,
             covered_values,
             covered_values_encoded,
             partition_key,
@@ -40,6 +41,7 @@ impl StoredIndexEntryV2 {
         Ok(Self {
             key,
             schema_binding,
+            legacy_key_binding,
             covered_values,
             covered_values_encoded: (*original).clone(),
             partition_key,

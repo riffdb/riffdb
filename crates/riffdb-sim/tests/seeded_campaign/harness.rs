@@ -497,9 +497,23 @@ fn build_command_fixture(
         stored_entity,
     )
     .expect("committed entity mutation");
+    let bundle = validated_contract_bundle();
+    let entity_schema = bundle.bundle().schema().entities().first().expect("entity");
+    let index_schema = entity_schema.indexes().first().expect("index");
+    let layout_epoch = riffdb_catalog::compute_index_layout_epoch_v1(
+        bundle.bundle().schema(),
+        entity_schema,
+        index_schema,
+    )
+    .expect("index layout epoch");
     let index_record = StoredIndexEntryV2::new(
         index_key,
-        DurableKeySchemaBindingV1::from_plan(&plan),
+        riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+            plan.contract_lineage().clone(),
+            entity_schema.id(),
+            index_schema.id(),
+            riffdb_storage_api::IndexLayoutEpoch::new(layout_epoch),
+        ),
         index_cover(payload, planned.note_len),
         pending.partition_key().clone(),
     )

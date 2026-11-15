@@ -18,8 +18,9 @@ use riffdb_contract_ir::{
 };
 use riffdb_invariant::{EvaluationError, ExpressionValueSource, evaluate_expression};
 use riffdb_storage_api::{
-    EvidencePageLimit, HistoricalBundleEvidence, HistoricalEvidenceCursor, HistoricalEvidenceEnd,
-    HistoricalEvidencePage, HistoricalPersistedKeyEvidenceV1, HistoricalSemanticEvidence,
+    DurableIndexSchemaBindingV1, EvidencePageLimit, HistoricalBundleEvidence,
+    HistoricalEvidenceCursor, HistoricalEvidenceEnd, HistoricalEvidencePage,
+    HistoricalPersistedKeyEvidenceV1, HistoricalSemanticEvidence, IndexLayoutEpoch,
     IndexMigrationCursor, IndexMigrationRowEvidence, IndexMigrationSemanticRow,
     IndexRangePrefixBuilder, IrOpaquePersistedKeyV1, MAX_INDEX_MIGRATION_PAGE_BYTES,
     MAX_INDEX_MIGRATION_PAGE_ENTRIES, OpenSessionId, StartupIndexMigrationPort, StorageError,
@@ -771,21 +772,49 @@ fn derive_index_migration_instruction(
     row: IndexMigrationRowEvidence,
     bundle_evidence: HistoricalBundleEvidence,
 ) -> Result<CatalogIndexMigrationInstruction, CatalogError> {
-    let binding = row.row().schema_binding();
-    if !context.bindings.iter().any(|candidate| {
-        candidate.lineage == *binding.lineage()
-            && candidate.version == binding.contract_version()
-            && candidate.bundle_hash == binding.bundle_hash()
-    }) || bundle_evidence.lineage() != binding.lineage()
-        || bundle_evidence.version() != binding.contract_version()
-        || bundle_evidence.bundle_hash() != binding.bundle_hash()
-    {
+    let mut bundle_registered = false;
+    for candidate in &context.bindings {
+        if candidate.lineage == *bundle_evidence.lineage()
+            && candidate.version == bundle_evidence.version()
+            && candidate.bundle_hash == bundle_evidence.bundle_hash()
+        {
+            bundle_registered = true;
+            break;
+        }
+    }
+    if !bundle_registered {
         return Err(invalid_migration_history());
+    }
+    match row.row() {
+        IndexMigrationSemanticRow::V1(source) => {
+            let binding = source.schema_binding();
+            if bundle_evidence.lineage() != binding.lineage()
+                || bundle_evidence.version() != binding.contract_version()
+                || bundle_evidence.bundle_hash() != binding.bundle_hash()
+            {
+                return Err(invalid_migration_history());
+            }
+        }
+        IndexMigrationSemanticRow::V2(source) => {
+            if let Some(legacy) = source.legacy_key_binding() {
+                if bundle_evidence.lineage() != legacy.lineage()
+                    || bundle_evidence.version() != legacy.contract_version()
+                    || bundle_evidence.bundle_hash() != legacy.bundle_hash()
+                {
+                    return Err(invalid_migration_history());
+                }
+            } else if bundle_evidence.lineage() != row.row().lineage() {
+                return Err(invalid_migration_history());
+            }
+        }
     }
 
     let bundle = validate_bundle_evidence(&bundle_evidence)?;
     let (entity, index) = find_index_owner(bundle.bundle().schema(), row.physical_key().index_id())
         .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalKey))?;
+    let layout_epoch =
+        riffdb_contract_ir::compute_index_layout_epoch_v1(bundle.bundle().schema(), entity, index)
+            .map_err(|_| invalid_migration_history())?;
     let decoded = index
         .key_schema()
         .decode_index(row.physical_key())
@@ -795,9 +824,15 @@ fn derive_index_migration_instruction(
 
     match row.row() {
         IndexMigrationSemanticRow::V1(source) => {
+            let index_binding = DurableIndexSchemaBindingV1::new(
+                source.schema_binding().lineage().clone(),
+                entity.id(),
+                index.id(),
+                IndexLayoutEpoch::new(layout_epoch),
+            );
             let replacement = StoredIndexEntryV2::new(
                 source.key().clone(),
-                source.schema_binding().clone(),
+                index_binding,
                 source.covered_values().clone(),
                 partition,
             )
@@ -810,8 +845,19 @@ fn derive_index_migration_instruction(
             ))
         }
         IndexMigrationSemanticRow::V2(source) => {
-            if source.partition_key() != &partition {
-                return Err(invalid_migration_history());
+            if source.legacy_key_binding().is_some() {
+                if source.partition_key() != &partition {
+                    return Err(invalid_migration_history());
+                }
+            } else {
+                let binding = source.schema_binding();
+                if binding.entity_type_id() != entity.id()
+                    || binding.index_id() != index.id()
+                    || binding.index_layout_epoch().as_non_zero() != layout_epoch
+                    || source.partition_key() != &partition
+                {
+                    return Err(invalid_migration_history());
+                }
             }
             Ok(CatalogIndexMigrationInstruction::V2Confirm(
                 CatalogIndexMigrationV2Confirm { expected: row },
@@ -1155,19 +1201,85 @@ fn validate_index_migration_row<S: ReadOnlyCatalogHistoryEvidenceV1>(
     lineage_proof: &LineageMaterializationProof,
     evidence: &IndexMigrationRowEvidence,
 ) -> Result<bool, CatalogError> {
-    let binding = evidence.row().schema_binding();
-    let bundle = load_historical_bundle(
-        session,
-        loaded_bundles,
-        binding.lineage(),
-        binding.contract_version(),
-        binding.bundle_hash(),
-    )?;
-    if lineage_proof.exact_binding_member(binding).is_none() {
-        return Err(CatalogError::new(
-            CatalogErrorKind::InvalidHistoricalEvidence,
-        ));
-    }
+    let bundle = match evidence.row() {
+        IndexMigrationSemanticRow::V1(source) => {
+            let binding = source.schema_binding();
+            if lineage_proof.exact_binding_member(binding).is_none() {
+                return Err(CatalogError::new(
+                    CatalogErrorKind::InvalidHistoricalEvidence,
+                ));
+            }
+            load_historical_bundle(
+                session,
+                loaded_bundles,
+                binding.lineage(),
+                binding.contract_version(),
+                binding.bundle_hash(),
+            )?
+            .clone()
+        }
+        IndexMigrationSemanticRow::V2(source) => {
+            if let Some(legacy) = source.legacy_key_binding() {
+                if lineage_proof.exact_binding_member(legacy).is_none() {
+                    return Err(CatalogError::new(
+                        CatalogErrorKind::InvalidHistoricalEvidence,
+                    ));
+                }
+                load_historical_bundle(
+                    session,
+                    loaded_bundles,
+                    legacy.lineage(),
+                    legacy.contract_version(),
+                    legacy.bundle_hash(),
+                )?
+                .clone()
+            } else {
+                let binding = source.schema_binding();
+                if binding.lineage() != lineage_proof.terminal().lineage()
+                    || binding.index_id() != evidence.physical_key().index_id()
+                {
+                    return Err(CatalogError::new(
+                        CatalogErrorKind::InvalidHistoricalEvidence,
+                    ));
+                }
+                let mut matched = None;
+                for candidate in lineage_proof.bundles().iter().rev() {
+                    let Some((entity, index)) =
+                        find_index_owner(candidate.bundle().schema(), binding.index_id())
+                    else {
+                        continue;
+                    };
+                    if entity.id() != binding.entity_type_id() {
+                        continue;
+                    }
+                    let Ok(epoch) = riffdb_contract_ir::compute_index_layout_epoch_v1(
+                        candidate.bundle().schema(),
+                        entity,
+                        index,
+                    ) else {
+                        continue;
+                    };
+                    if epoch == binding.index_layout_epoch().as_non_zero() {
+                        matched = Some(candidate.clone());
+                        break;
+                    }
+                }
+                let Some(matched) = matched else {
+                    return Err(CatalogError::new(
+                        CatalogErrorKind::InvalidHistoricalEvidence,
+                    ));
+                };
+                load_historical_bundle(
+                    session,
+                    loaded_bundles,
+                    matched.lineage(),
+                    matched.contract_version(),
+                    matched.bundle_hash(),
+                )?
+                .clone()
+            }
+        }
+    };
     let (entity, index) =
         find_index_owner(bundle.bundle().schema(), evidence.physical_key().index_id())
             .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalKey))?;
@@ -1657,10 +1769,29 @@ fn historical_order_key(item: &HistoricalSemanticEvidence) -> Vec<u8> {
         }
         HistoricalSemanticEvidence::IndexMigrationRow(evidence) => {
             key.push(0x04);
-            let binding = evidence.row().schema_binding();
-            push_lineage(&mut key, binding.lineage());
-            key.extend_from_slice(&binding.contract_version().to_be_bytes());
-            key.extend_from_slice(binding.bundle_hash().as_bytes());
+            match evidence.row() {
+                IndexMigrationSemanticRow::V1(source) => {
+                    let binding = source.schema_binding();
+                    push_lineage(&mut key, binding.lineage());
+                    key.extend_from_slice(&binding.contract_version().to_be_bytes());
+                    key.extend_from_slice(binding.bundle_hash().as_bytes());
+                }
+                IndexMigrationSemanticRow::V2(source) => {
+                    if let Some(legacy) = source.legacy_key_binding() {
+                        push_lineage(&mut key, legacy.lineage());
+                        key.extend_from_slice(&legacy.contract_version().to_be_bytes());
+                        key.extend_from_slice(legacy.bundle_hash().as_bytes());
+                    } else {
+                        let binding = source.schema_binding();
+                        push_lineage(&mut key, binding.lineage());
+                        key.extend_from_slice(&u64::MAX.to_be_bytes());
+                        key.extend_from_slice(&binding.entity_type_id().to_be_bytes());
+                        key.extend_from_slice(&binding.index_id().to_be_bytes());
+                        key.extend_from_slice(&binding.index_layout_epoch().get().to_be_bytes());
+                        key.extend_from_slice(&[0u8; 16]);
+                    }
+                }
+            }
             key.push(0x02);
             key.extend_from_slice(&evidence.physical_key().index_id().to_be_bytes());
             let bytes = evidence.physical_key().as_bytes();

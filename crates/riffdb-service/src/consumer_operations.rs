@@ -2330,6 +2330,14 @@ async fn hydrate_contextual_delivery(
                 InternalDefect::ProofMismatch,
             )
         })?;
+        let program = riffdb_types::OwnedCapacitySharedV1::new(
+            prepared.catalog.bind_query_program(&program).map_err(|_| {
+                service.internal_failure(
+                    ServiceOperationV1::ConsumeContextualSubscription,
+                    InternalDefect::ProofMismatch,
+                )
+            })?,
+        );
         compiled_hydrations.push((hydration, program));
     }
     let mut hydration_entities = compiled_hydrations

@@ -1560,7 +1560,12 @@ mod tests {
                     .expect("index entry key");
                 let entry = StoredIndexEntryV2::new(
                     entry_key,
-                    DurableKeySchemaBindingV1::from_plan(intent.evaluated().plan()),
+                    riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+                        intent.evaluated().plan().contract_lineage().clone(),
+                        entity_target.entity_type_id(),
+                        index_id,
+                        riffdb_storage_api::IndexLayoutEpoch::new(std::num::NonZeroU64::MIN),
+                    ),
                     CanonicalRecord::new(Vec::new()).expect("empty covered values"),
                     intent.pending().partition_key().clone(),
                 )

@@ -548,9 +548,25 @@ fn the_rebuilt_covering_index_carries_the_complete_cover_from_the_post_image() {
         Some(&CanonicalValue::U64(7)),
         "the covered value must be the converted successor value, not the retired one"
     );
+    let expected_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(
+        candidate.bundle().schema(),
+        &candidate.bundle().schema().entities()[0],
+        candidate.bundle().schema().entities()[0]
+            .indexes()
+            .iter()
+            .find(|index| index.id() == covering_id)
+            .expect("covering index in candidate"),
+    )
+    .expect("candidate index layout epoch");
+    assert_eq!(rebuilt.schema_binding().lineage(), candidate.lineage());
     assert_eq!(
-        rebuilt.schema_binding().bundle_hash(),
-        candidate.bundle_hash(),
-        "the rebuilt covering entry binds to the successor contract"
+        rebuilt.schema_binding().entity_type_id(),
+        candidate.bundle().schema().entities()[0].id()
+    );
+    assert_eq!(rebuilt.schema_binding().index_id(), covering_id);
+    assert_eq!(
+        rebuilt.schema_binding().index_layout_epoch().as_non_zero(),
+        expected_epoch,
+        "the rebuilt covering entry binds to the successor contract's physical index layout epoch"
     );
 }

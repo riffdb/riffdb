@@ -52,28 +52,27 @@ use riffdb_service::{
     AuthoritativeIndexRow, AuthoritativeJournaledOutcome, AuthoritativeOutcomeFacts,
     AuthoritativeOutcomeRequest, AuthoritativeOutcomeSnapshot, AuthoritativeProvenanceSnapshot,
     AuthoritativeReadError, AuthoritativeReadPort, AuthoritativeReadinessFailure,
-    AuthoritativeSchemaBinding, BootstrapCapabilityRequest, BootstrapRequestContext, BuildInfo,
-    CapabilityRevokeTargetSnapshot, CapabilityTokenIssueError, CapabilityTokenIssuer,
-    CatalogExecutablePlanRequest, CatalogReadPort, CommandDurability, CommitNotificationSource,
-    ComponentHealth, ContractSelection, ContractSource, CursorClockError, CursorMonotonicClock,
-    CursorTick, CursorTokenGenerationError, CursorTokenGenerator, DeclaredOutcomeView,
-    DeployContractRequest, DurableEventView, ExecuteCommandRequest, FieldSelection,
-    GetContractVersionRequest, GetEntityRequest, GetProjectionStatusRequest, HealthComponentKind,
-    HealthComponentStatus, HealthContext, JournaledCommandResult,
-    ListPendingOutboxDeliveriesRequest, LiveQueryClock, NormalCreateCapabilityRequest,
-    OperationalHealthSnapshot, OperationalStatisticsSnapshot, OperationalStatusError,
-    OperationalStatusPort, OutboxStatusPort, OutboxStatusPortError, OutboxStatusRequest,
-    OutboxStatusSnapshot, PageLimit, PageRequest, PortAdmissionError, PortCapacityPermit,
-    PortCompletionSender, PortFuture, PortReceipt, PreBootstrapHealthContextIssuer,
-    PreBootstrapLifecycle, ProjectionPageFence, ProjectionPortError, ProjectionPortReady,
-    ProjectionPortRequest, ProjectionPortResult, ProjectionQueryPort, ProjectionStatusSnapshot,
-    ProvenanceClaimsView, QueryModuleReadError, QueryModuleReadPort, QueryProjectionRequest,
-    ReactiveModuleReadError, ReactiveModuleReadPort, RequestCancellationHandle, RequestContext,
-    RequestControl, RequestDeadlineFuture, RequestDeadlineScheduler, ResolveCommandOutcomeRequest,
-    RevokeCapabilityRequest, RiffDbService, ScanCommitsRequest, ScanIndexRequest,
-    ServiceDiagnostics, ServiceExecutors, ServiceHealthHooks, ServiceIdentity, ServiceJob,
-    ServiceJobSpawner, ServiceProcessMetadata, ServiceProviders, ServiceTelemetry,
-    ServiceTelemetryEvent, SourceName, SubmittedRecord, TraceProvenanceRequest,
+    BootstrapCapabilityRequest, BootstrapRequestContext, BuildInfo, CapabilityRevokeTargetSnapshot,
+    CapabilityTokenIssueError, CapabilityTokenIssuer, CatalogExecutablePlanRequest,
+    CatalogReadPort, CommandDurability, CommitNotificationSource, ComponentHealth,
+    ContractSelection, ContractSource, CursorClockError, CursorMonotonicClock, CursorTick,
+    CursorTokenGenerationError, CursorTokenGenerator, DeclaredOutcomeView, DeployContractRequest,
+    DurableEventView, ExecuteCommandRequest, FieldSelection, GetContractVersionRequest,
+    GetEntityRequest, GetProjectionStatusRequest, HealthComponentKind, HealthComponentStatus,
+    HealthContext, JournaledCommandResult, ListPendingOutboxDeliveriesRequest, LiveQueryClock,
+    NormalCreateCapabilityRequest, OperationalHealthSnapshot, OperationalStatisticsSnapshot,
+    OperationalStatusError, OperationalStatusPort, OutboxStatusPort, OutboxStatusPortError,
+    OutboxStatusRequest, OutboxStatusSnapshot, PageLimit, PageRequest, PortAdmissionError,
+    PortCapacityPermit, PortCompletionSender, PortFuture, PortReceipt,
+    PreBootstrapHealthContextIssuer, PreBootstrapLifecycle, ProjectionPageFence,
+    ProjectionPortError, ProjectionPortReady, ProjectionPortRequest, ProjectionPortResult,
+    ProjectionQueryPort, ProjectionStatusSnapshot, ProvenanceClaimsView, QueryModuleReadError,
+    QueryModuleReadPort, QueryProjectionRequest, ReactiveModuleReadError, ReactiveModuleReadPort,
+    RequestCancellationHandle, RequestContext, RequestControl, RequestDeadlineFuture,
+    RequestDeadlineScheduler, ResolveCommandOutcomeRequest, RevokeCapabilityRequest, RiffDbService,
+    ScanCommitsRequest, ScanIndexRequest, ServiceDiagnostics, ServiceExecutors, ServiceHealthHooks,
+    ServiceIdentity, ServiceJob, ServiceJobSpawner, ServiceProcessMetadata, ServiceProviders,
+    ServiceTelemetry, ServiceTelemetryEvent, SourceName, SubmittedRecord, TraceProvenanceRequest,
     ValidateContractRequest, port_completion_channel,
 };
 use riffdb_service::{
@@ -1105,14 +1104,18 @@ impl ServiceHarness {
         index_key
             .push_i64(FISCAL_YEAR)
             .expect("fiscal-year index component");
+        let layout_epoch =
+            riffdb_contract_ir::compute_index_layout_epoch_v1(bundle.schema(), entity, index)
+                .expect("index layout epoch");
         AuthoritativeIndexRow::new(
             index_key
                 .finish(entity_key.finish().expect("budget entity key"))
                 .expect("budget index key"),
-            AuthoritativeSchemaBinding::new(
+            riffdb_service::AuthoritativeIndexSchemaBinding::new(
                 bundle.lineage().clone(),
-                bundle.contract_version(),
-                bundle.bundle_hash(),
+                entity.id(),
+                index.id(),
+                layout_epoch,
             ),
             CanonicalRecord::new(Vec::new()).expect("empty covered values"),
             stored_partition,
@@ -4549,6 +4552,23 @@ impl CatalogReadPort for HarnessPorts {
                 _ => panic!("invalid active-catalog test mode"),
             }
         })
+    }
+
+    fn try_cached_active_catalog(
+        &self,
+        _control: &RequestControl,
+    ) -> Option<ActiveCatalogSnapshot> {
+        if self.shared.prepare_active_mode.load(Ordering::Acquire) == CATALOG_READY {
+            Some(
+                self.shared
+                    .active_catalog
+                    .lock()
+                    .expect("active catalog mutex")
+                    .clone(),
+            )
+        } else {
+            None
+        }
     }
 
     fn prepare_contract_version<'a>(

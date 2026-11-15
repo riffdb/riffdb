@@ -176,8 +176,9 @@ fn an_unrelated_index_change_does_not_strip_an_existing_cover() {
     );
 }
 
-/// The rebuilt entry must bind to the successor contract, so a covered read
-/// compiled against that contract accepts it rather than rejecting the binding.
+/// The rebuilt entry must bind to the successor contract's physical index
+/// layout epoch, so a covered read compiled against that contract accepts it
+/// rather than rejecting the binding.
 #[test]
 fn rebuilt_covering_entries_bind_to_the_successor_contract() {
     let (parent, candidate, plan) = covering_index_plan();
@@ -185,14 +186,26 @@ fn rebuilt_covering_entries_bind_to_the_successor_contract() {
     MigrationCoordinator::apply(&plan, &mut stage).expect("covering-index migration applies");
 
     let entry = &stage.index_entries()[0];
+    let schema = candidate.bundle().schema();
+    let (entity, index) = schema
+        .entities()
+        .iter()
+        .find_map(|entity| {
+            entity
+                .indexes()
+                .iter()
+                .find(|index| index.id() == entry.key().index_id())
+                .map(|index| (entity, index))
+        })
+        .expect("successor index schema");
+    let expected_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(schema, entity, index)
+        .expect("successor index layout epoch");
     assert_eq!(entry.schema_binding().lineage(), candidate.lineage());
+    assert_eq!(entry.schema_binding().entity_type_id(), entity.id());
+    assert_eq!(entry.schema_binding().index_id(), index.id());
     assert_eq!(
-        entry.schema_binding().contract_version(),
-        candidate.contract_version()
-    );
-    assert_eq!(
-        entry.schema_binding().bundle_hash(),
-        candidate.bundle_hash()
+        entry.schema_binding().index_layout_epoch().as_non_zero(),
+        expected_epoch
     );
 }
 

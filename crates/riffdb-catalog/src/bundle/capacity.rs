@@ -17,7 +17,7 @@ riffdb_types::inspect_owned_capacity_struct_v1!(ActiveCommandPlanMap {
 });
 riffdb_types::inspect_owned_capacity_struct_v1!(ActiveCatalogPublished {
     owned: [pointer, bundle, lineage_proof, active_plans],
-    inline: [],
+    inline: [serving_floor_ordinal],
     lifecycle: lifecycle
 });
 riffdb_types::inspect_owned_capacity_struct_v1!(ActiveCatalogSnapshot {

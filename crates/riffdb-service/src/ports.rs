@@ -553,6 +553,15 @@ pub trait CatalogReadPort: Send + Sync {
         control: &RequestControl,
     ) -> PortFuture<'_, Option<ActiveCatalogSnapshot>, CatalogError>;
 
+    /// Returns a current resident active catalog snapshot without blocking-pool
+    /// dispatch when available.
+    fn try_cached_active_catalog(
+        &self,
+        _control: &RequestControl,
+    ) -> Option<ActiveCatalogSnapshot> {
+        None
+    }
+
     /// Resolves one checked historical bundle for exact request preparation or
     /// protected-output schema validation.
     ///

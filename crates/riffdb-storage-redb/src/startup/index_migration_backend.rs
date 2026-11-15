@@ -144,15 +144,42 @@ impl CatalogIndexMigrationBackend for RedbStartupIndexMigrationPort {
         self,
         request: CatalogIndexMigrationBundleRequest<Self>,
     ) -> Result<CatalogIndexMigrationBundleResponse<Self>, StorageError> {
-        let binding = request.evidence().row().schema_binding();
-        let lineage = binding.lineage().clone();
-        let version = binding.contract_version();
-        let bundle_hash = binding.bundle_hash();
         let transaction = self
             .shared
             .database
             .begin_read()
             .map_err(transaction_error)?;
+        let (lineage, version, bundle_hash) = match request.evidence().row() {
+            riffdb_storage_api::IndexMigrationSemanticRow::V1(source) => {
+                let binding = source.schema_binding();
+                (
+                    binding.lineage().clone(),
+                    binding.contract_version(),
+                    binding.bundle_hash(),
+                )
+            }
+            riffdb_storage_api::IndexMigrationSemanticRow::V2(source) => {
+                if let Some(legacy) = source.legacy_key_binding() {
+                    (
+                        legacy.lineage().clone(),
+                        legacy.contract_version(),
+                        legacy.bundle_hash(),
+                    )
+                } else {
+                    let active = read_active_pointer(&transaction)?
+                        .map_err(|_| corrupt())?
+                        .ok_or_else(corrupt)?;
+                    if active.lineage() != source.schema_binding().lineage() {
+                        return Err(corrupt());
+                    }
+                    (
+                        active.lineage().clone(),
+                        active.contract_version(),
+                        active.bundle_hash(),
+                    )
+                }
+            }
+        };
         let bundle = read_historical_bundle(&transaction, &lineage, version, bundle_hash)?
             .ok_or_else(corrupt)?;
         drop(transaction);

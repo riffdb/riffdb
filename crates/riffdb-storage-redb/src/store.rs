@@ -4470,14 +4470,19 @@ fn migrate_partition_index_generation_rows(
                         return Err(storage_error(StorageErrorKind::CorruptData));
                     }
                 } else {
-                    let Some((legacy_epoch, _)) = legacy_maxima.get(&target.index_id()) else {
+                    let Some((legacy_epoch, legacy_binding)) =
+                        legacy_maxima.get(&target.index_id())
+                    else {
                         return Err(storage_error(StorageErrorKind::CorruptData));
                     };
+                    if legacy_binding.lineage() != entry.schema_binding().lineage() {
+                        return Err(storage_error(StorageErrorKind::CorruptData));
+                    }
                     let generation = legacy_epoch
                         .checked_next()
                         .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
                     let current =
-                        StoredIndexEpochV1::new(target, entry.schema_binding().clone(), generation);
+                        StoredIndexEpochV1::new(target, legacy_binding.clone(), generation);
                     let encoded = encode_index_epoch_v1(&current)?;
                     replacements.insert(generation_key, encoded.into_bytes());
                 }

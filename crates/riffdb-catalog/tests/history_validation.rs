@@ -1762,12 +1762,29 @@ fn migration_v2_evidence(
     key: riffdb_types::IndexEntryKey,
     partition: PartitionKey,
 ) -> HistoricalSemanticEvidence {
+    let key_index_id = key.index_id();
+    let (entity, index) = bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .flat_map(|entity| entity.indexes().iter().map(move |index| (entity, index)))
+        .find(|(_, index)| index.id() == key_index_id)
+        .unwrap_or_else(|| {
+            let entity = bundle.bundle().schema().entities().first().expect("entity");
+            let index = entity.indexes().first().expect("index");
+            (entity, index)
+        });
+    let layout_epoch =
+        riffdb_contract_ir::compute_index_layout_epoch_v1(bundle.bundle().schema(), entity, index)
+            .expect("index layout epoch");
     let row = StoredIndexEntryV2::new(
         key.clone(),
-        DurableKeySchemaBindingV1::new(
+        riffdb_storage_api::DurableIndexSchemaBindingV1::new(
             bundle.lineage().clone(),
-            bundle.contract_version(),
-            bundle.bundle_hash(),
+            entity.id(),
+            index.id(),
+            riffdb_storage_api::IndexLayoutEpoch::new(layout_epoch),
         ),
         CanonicalRecord::new(Vec::new()).expect("covered values"),
         partition,

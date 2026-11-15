@@ -82,6 +82,7 @@ pub struct IndexSymbol {
     cover_fields: Vec<String>,
     encodings: Vec<IndexFieldEncodingV1>,
     key_schema: KeySchema,
+    layout_epoch: Option<std::num::NonZeroU64>,
     unique: bool,
 }
 
@@ -141,6 +142,7 @@ pub struct OperationalIndexDescriptorV1 {
     entity: String,
     index_id: IndexId,
     index: String,
+    index_layout_epoch: Option<std::num::NonZeroU64>,
     components: Vec<OperationalIndexComponentV1>,
     partition_key_schema: KeySchema,
     entity_key_schema: KeySchema,
@@ -153,6 +155,13 @@ impl OperationalIndexDescriptorV1 {
     #[must_use]
     pub const fn contract(&self) -> &ExactContractIdentity {
         &self.contract
+    }
+
+    /// Deterministic physical layout epoch for ordinary entity indexes.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn index_layout_epoch(&self) -> Option<std::num::NonZeroU64> {
+        self.index_layout_epoch
     }
 
     /// Returns one exact logical component only when its symbolic field agrees.
@@ -824,6 +833,12 @@ impl SymbolicCatalog {
                             .ok_or_else(|| invariant("index cover references an absent field"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                let layout_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(
+                    bundle.schema(),
+                    entity,
+                    index,
+                )
+                .map_err(|_| invariant("index layout epoch derivation failed"))?;
                 let symbol = IndexSymbol {
                     id: index.id(),
                     name: index.name().to_owned(),
@@ -832,6 +847,7 @@ impl SymbolicCatalog {
                     cover_fields: cover_names,
                     encodings: index.encodings().to_vec(),
                     key_schema: index.key_schema().clone(),
+                    layout_epoch: Some(layout_epoch),
                     unique: bundle.schema().unique_keys().iter().any(|key| {
                         key.source_entity() == entity.id() && key.index_id() == index.id()
                     }),
@@ -1181,6 +1197,7 @@ impl SymbolicCatalog {
                     cover_fields: measure_fields.clone(),
                     encodings: vec![IndexFieldEncodingV1::Canonical; group_key_fields.len()],
                     key_schema: index_key_schema,
+                    layout_epoch: None,
                     unique: true,
                 },
             );
@@ -1411,6 +1428,7 @@ impl SymbolicCatalog {
             entity: entity.name.clone(),
             index_id,
             index: index.name.clone(),
+            index_layout_epoch: index.layout_epoch,
             components,
             partition_key_schema: entity.partition_key_schema.clone(),
             entity_key_schema: entity.primary_key_schema.clone(),
@@ -1449,6 +1467,7 @@ impl SymbolicCatalog {
             fields,
             cover_fields: Vec::new(),
             key_schema: entity.primary_key_schema.clone(),
+            layout_epoch: None,
             unique: false,
         };
         entity.indexes.insert(index_name.to_owned(), symbol);
@@ -1608,7 +1627,7 @@ riffdb_types::inspect_owned_capacity_struct_v1!(OperationalIndexDescriptorV1 {
         entity_key_schema,
         index_key_schema
     ],
-    inline: [entity_id, index_id]
+    inline: [entity_id, index_id, index_layout_epoch]
 });
 
 riffdb_types::inspect_owned_capacity_struct_v1!(OperationalIndexComponentV1 {

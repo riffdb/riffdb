@@ -49,11 +49,13 @@ pub(super) fn validate_post_images(
         if let Some(bytes) = mutation.value() {
             let decoded = riffdb_storage_api::decode_index_entry_v2(bytes)?;
             let entry = decoded.value();
-            if entry.key() != &key
-                || !entry
+            let binding_matches = match entry.legacy_key_binding() {
+                Some(legacy) => legacy.matches_plan(command.base().commit().plan()),
+                None => entry
                     .schema_binding()
-                    .matches_plan(command.base().commit().plan())
-            {
+                    .matches_plan_and_index(command.base().commit().plan(), key.index_id()),
+            };
+            if entry.key() != &key || !binding_matches {
                 return Err(corrupt());
             }
             require_bucket(command, entry)?;

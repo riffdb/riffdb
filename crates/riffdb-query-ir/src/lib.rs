@@ -35,9 +35,10 @@ pub use order_family::*;
 pub use plan::{
     AccessDirection, AuthorizationEntityAccess, CoveredResultFieldV1, CoveredResultLayoutV1,
     CoveredResultSourceV1, ProjectedTableSourceV1, ProjectedVectorFreshnessV1,
-    ProjectedVectorSourceV1, QueryAccessKind, QueryAccessProgramV1, QueryAccessStep, QueryLiteral,
-    QueryPartitionRouteV1, QueryPlanExplain, QueryPlanIdentity, QueryPredicate,
-    QueryPredicateOperator, QueryPredicateValue, QueryRootOrderTermV1, QueryRowLimit,
+    ProjectedVectorSourceV1, QueryAccessKind, QueryAccessProgramV1, QueryAccessStep,
+    QueryEntityLineageRuleV1, QueryLineageMaterializationV1, QueryLiteral, QueryPartitionRouteV1,
+    QueryPlanExplain, QueryPlanIdentity, QueryPredicate, QueryPredicateOperator,
+    QueryPredicateValue, QueryRootOrderTermV1, QueryRowLimit, QueryWriterMaterializationV1,
     candidate_source_binding_name,
 };
 pub use reactive::*;

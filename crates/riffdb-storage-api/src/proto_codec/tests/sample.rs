@@ -378,9 +378,15 @@ pub(super) fn index_records() -> (StoredIndexEntryV2, StoredIndexEpochV1) {
     let index_key = index_key
         .finish(entity_target().key().clone())
         .expect("index key");
+    let index_binding = crate::DurableIndexSchemaBindingV1::new(
+        plan.contract_lineage().clone(),
+        entity_target().entity_type_id(),
+        index_id,
+        crate::IndexLayoutEpoch::new(std::num::NonZeroU64::MIN),
+    );
     let entry = StoredIndexEntryV2::new(
         index_key,
-        DurableKeySchemaBindingV1::from_plan(&plan),
+        index_binding,
         canonical_record(0x44),
         partition_key(),
     )
@@ -394,10 +400,11 @@ pub(super) fn index_records() -> (StoredIndexEntryV2, StoredIndexEpochV1) {
 }
 
 pub(super) fn legacy_index_record() -> StoredIndexEntryV1 {
+    let plan = plan();
     let (current, _) = index_records();
     StoredIndexEntryV1::new(
         current.key().clone(),
-        current.schema_binding().clone(),
+        DurableKeySchemaBindingV1::from_plan(&plan),
         current.covered_values().clone(),
     )
     .expect("legacy index entry")

@@ -250,9 +250,34 @@ fn build_for_bundle(
         )
         .expect("committed entity mutation")
     };
+    let resolved_bundle = match bundle {
+        Some(bundle) => bundle,
+        None => validated_contract_bundle(),
+    };
+    let entity_schema = resolved_bundle
+        .bundle()
+        .schema()
+        .entities()
+        .first()
+        .expect("fixture entity schema");
+    let index_schema = entity_schema
+        .indexes()
+        .first()
+        .expect("fixture index schema");
+    let layout_epoch = compute_index_layout_epoch_v1(
+        resolved_bundle.bundle().schema(),
+        entity_schema,
+        index_schema,
+    )
+    .expect("fixture index layout epoch");
     let index_record = StoredIndexEntryV2::new(
         index_key.clone(),
-        DurableKeySchemaBindingV1::from_plan(&plan),
+        riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+            plan.contract_lineage().clone(),
+            entity_schema.id(),
+            index_schema.id(),
+            riffdb_storage_api::IndexLayoutEpoch::new(layout_epoch),
+        ),
         CanonicalRecord::new(Vec::new()).unwrap(),
         pending.partition_key().clone(),
     )

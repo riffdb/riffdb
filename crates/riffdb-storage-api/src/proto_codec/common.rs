@@ -175,6 +175,32 @@ pub(super) fn binding_from_proto(
     ))
 }
 
+pub(super) fn index_binding_to_proto(
+    value: &crate::DurableIndexSchemaBindingV1,
+) -> wire::DurableIndexSchemaBindingV1 {
+    wire::DurableIndexSchemaBindingV1 {
+        contract_lineage: value.lineage().as_str().to_owned(),
+        entity_type_id: value.entity_type_id().get(),
+        index_id: value.index_id().get(),
+        index_layout_epoch: value.index_layout_epoch().get(),
+    }
+}
+
+pub(super) fn index_binding_from_proto(
+    value: wire::DurableIndexSchemaBindingV1,
+) -> Result<crate::DurableIndexSchemaBindingV1, DurableCodecError> {
+    Ok(crate::DurableIndexSchemaBindingV1::new(
+        ContractLineage::new(value.contract_lineage).map_err(|_| DurableCodecError::corrupt())?,
+        riffdb_types::EntityTypeId::new(value.entity_type_id)
+            .ok_or_else(DurableCodecError::corrupt)?,
+        riffdb_types::IndexId::new(value.index_id).ok_or_else(DurableCodecError::corrupt)?,
+        crate::IndexLayoutEpoch::new(
+            std::num::NonZeroU64::new(value.index_layout_epoch)
+                .ok_or_else(DurableCodecError::corrupt)?,
+        ),
+    ))
+}
+
 pub(super) fn identity_to_proto(value: &IdempotencyIdentity) -> wire::IdempotencyIdentityV1 {
     let digest = value.caller_key_digest();
     wire::IdempotencyIdentityV1 {

@@ -1432,6 +1432,145 @@ impl QueryPlanExplain {
     }
 }
 
+/// Catalog-proved writer materialization rule for one `(version, bundle_hash)` writer.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryWriterMaterializationV1 {
+    writer_version: riffdb_types::ContractVersion,
+    writer_bundle_hash: riffdb_types::ContractBundleHash,
+    null_fill_fields: Vec<FieldId>,
+}
+
+impl QueryWriterMaterializationV1 {
+    /// Constructs one checked writer materialization entry with canonical sorted `null_fill_fields`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(
+        writer_version: riffdb_types::ContractVersion,
+        writer_bundle_hash: riffdb_types::ContractBundleHash,
+        mut null_fill_fields: Vec<FieldId>,
+    ) -> Self {
+        null_fill_fields.sort_unstable();
+        null_fill_fields.dedup();
+        Self {
+            writer_version,
+            writer_bundle_hash,
+            null_fill_fields,
+        }
+    }
+
+    /// Writer contract version.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn writer_version(&self) -> riffdb_types::ContractVersion {
+        self.writer_version
+    }
+
+    /// Writer immutable bundle hash.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn writer_bundle_hash(&self) -> riffdb_types::ContractBundleHash {
+        self.writer_bundle_hash
+    }
+
+    /// Canonical sorted optional fields absent in `writer_version` that materialize as `null`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn null_fill_fields(&self) -> &[FieldId] {
+        &self.null_fill_fields
+    }
+}
+
+/// Catalog-proved lineage materialization rules for one entity in a bound query program.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryEntityLineageRuleV1 {
+    entity_id: EntityTypeId,
+    admitted_writers: Vec<QueryWriterMaterializationV1>,
+}
+
+impl QueryEntityLineageRuleV1 {
+    /// Constructs one checked per-entity rule with canonical sorted writer entries.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(
+        entity_id: EntityTypeId,
+        mut admitted_writers: Vec<QueryWriterMaterializationV1>,
+    ) -> Self {
+        admitted_writers.sort_by_key(|entry| (entry.writer_version, entry.writer_bundle_hash));
+        admitted_writers.dedup_by_key(|entry| (entry.writer_version, entry.writer_bundle_hash));
+        Self {
+            entity_id,
+            admitted_writers,
+        }
+    }
+
+    /// Stable entity type ID.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn entity_id(&self) -> EntityTypeId {
+        self.entity_id
+    }
+
+    /// Resolves the admitted null-fill field slice for `(writer_version, writer_bundle_hash)`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn null_fill_for_writer(
+        &self,
+        writer_version: riffdb_types::ContractVersion,
+        writer_bundle_hash: riffdb_types::ContractBundleHash,
+    ) -> Option<&[FieldId]> {
+        self.admitted_writers
+            .binary_search_by_key(&(writer_version, writer_bundle_hash), |entry| {
+                (entry.writer_version, entry.writer_bundle_hash)
+            })
+            .ok()
+            .map(|index| self.admitted_writers[index].null_fill_fields())
+    }
+}
+
+/// Runtime catalog-proved lineage materialization envelope attached to an executing query program.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryLineageMaterializationV1 {
+    terminal_bundle_hash: riffdb_types::ContractBundleHash,
+    entities: Vec<QueryEntityLineageRuleV1>,
+}
+
+impl QueryLineageMaterializationV1 {
+    /// Constructs one checked lineage materialization proof envelope.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(
+        terminal_bundle_hash: riffdb_types::ContractBundleHash,
+        mut entities: Vec<QueryEntityLineageRuleV1>,
+    ) -> Self {
+        entities.sort_by_key(QueryEntityLineageRuleV1::entity_id);
+        entities.dedup_by_key(|rule| rule.entity_id);
+        Self {
+            terminal_bundle_hash,
+            entities,
+        }
+    }
+
+    /// Terminal active bundle hash under which this proof was derived.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn terminal_bundle_hash(&self) -> riffdb_types::ContractBundleHash {
+        self.terminal_bundle_hash
+    }
+
+    /// Looks up the entity rule by stable `entity_id`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn entity_rule(&self, entity_id: EntityTypeId) -> Option<&QueryEntityLineageRuleV1> {
+        self.entities
+            .binary_search_by_key(&entity_id, QueryEntityLineageRuleV1::entity_id)
+            .ok()
+            .map(|index| &self.entities[index])
+    }
+}
+
 /// Closed, ordered, same-partition RiffQL v1 access program.
 #[derive(Clone, Eq, PartialEq)]
 pub struct QueryAccessProgramV1 {
@@ -1447,6 +1586,7 @@ pub struct QueryAccessProgramV1 {
     canonical_bytes: Vec<u8>,
     identity: QueryPlanIdentity,
     explain: QueryPlanExplain,
+    lineage_materialization: Option<QueryLineageMaterializationV1>,
     // Last: attached allocation charges outlive all semantic data fields.
     ownership_lifecycle: riffdb_types::OwnedCapacityLifecycleV1,
 }
@@ -1655,7 +1795,26 @@ impl QueryAccessProgramV1 {
             canonical_bytes,
             identity,
             explain,
+            lineage_materialization: None,
         })
+    }
+
+    /// Attaches catalog-proved lineage materialization rules for query execution.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_lineage_materialization(
+        mut self,
+        lineage_materialization: QueryLineageMaterializationV1,
+    ) -> Self {
+        self.lineage_materialization = Some(lineage_materialization);
+        self
+    }
+
+    /// Borrows the catalog-proved lineage materialization rules, if bound.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn internal_lineage_materialization(&self) -> Option<&QueryLineageMaterializationV1> {
+        self.lineage_materialization.as_ref()
     }
 
     /// Exact contract identity.
@@ -2575,6 +2734,21 @@ fn build_explain(
 }
 
 // Exhaustive non-durable ownership inventories for exact-provider admission.
+riffdb_types::inspect_owned_capacity_struct_v1!(QueryWriterMaterializationV1 {
+    owned: [null_fill_fields],
+    inline: [writer_version, writer_bundle_hash]
+});
+
+riffdb_types::inspect_owned_capacity_struct_v1!(QueryEntityLineageRuleV1 {
+    owned: [admitted_writers],
+    inline: [entity_id]
+});
+
+riffdb_types::inspect_owned_capacity_struct_v1!(QueryLineageMaterializationV1 {
+    owned: [entities],
+    inline: [terminal_bundle_hash]
+});
+
 riffdb_types::inspect_owned_capacity_struct_v1!(QueryAccessProgramV1 {
     owned: [
         contract,
@@ -2586,7 +2760,8 @@ riffdb_types::inspect_owned_capacity_struct_v1!(QueryAccessProgramV1 {
         steps,
         authorization,
         canonical_bytes,
-        explain
+        explain,
+        lineage_materialization
     ],
     inline: [cost, identity],
     lifecycle: ownership_lifecycle

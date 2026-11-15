@@ -678,12 +678,30 @@ impl IndexMigrationSemanticRow {
         }
     }
 
-    /// Borrows the exact retained historical schema binding.
+    /// Borrows the exact contract lineage owning this migration-scan row.
     #[must_use]
-    pub const fn schema_binding(&self) -> &DurableKeySchemaBindingV1 {
+    pub const fn lineage(&self) -> &ContractLineage {
         match self {
-            Self::V1(row) => row.schema_binding(),
-            Self::V2(row) => row.schema_binding(),
+            Self::V1(row) => row.schema_binding().lineage(),
+            Self::V2(row) => row.schema_binding().lineage(),
+        }
+    }
+
+    /// Borrows the exact retained historical schema binding for a V1 row.
+    #[must_use]
+    pub const fn v1_schema_binding(&self) -> Option<&DurableKeySchemaBindingV1> {
+        match self {
+            Self::V1(row) => Some(row.schema_binding()),
+            Self::V2(_) => None,
+        }
+    }
+
+    /// Borrows the stable physical index-layout binding for a V2 row.
+    #[must_use]
+    pub const fn v2_schema_binding(&self) -> Option<&crate::DurableIndexSchemaBindingV1> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(row) => Some(row.schema_binding()),
         }
     }
 
@@ -815,18 +833,34 @@ impl IndexMigrationRowEvidence {
     }
 
     fn canonical_order_key(&self) -> Vec<u8> {
-        let binding = self.row.schema_binding();
         let mut output = Vec::new();
-        push_lineage(&mut output, binding.lineage());
-        output.extend_from_slice(&binding.contract_version().to_be_bytes());
-        output.extend_from_slice(binding.bundle_hash().as_bytes());
+        match &self.row {
+            IndexMigrationSemanticRow::V1(row) => {
+                let binding = row.schema_binding();
+                push_lineage(&mut output, binding.lineage());
+                output.extend_from_slice(&binding.contract_version().to_be_bytes());
+                output.extend_from_slice(binding.bundle_hash().as_bytes());
+            }
+            IndexMigrationSemanticRow::V2(row) => {
+                if let Some(legacy) = row.legacy_key_binding() {
+                    push_lineage(&mut output, legacy.lineage());
+                    output.extend_from_slice(&legacy.contract_version().to_be_bytes());
+                    output.extend_from_slice(legacy.bundle_hash().as_bytes());
+                } else {
+                    let binding = row.schema_binding();
+                    push_lineage(&mut output, binding.lineage());
+                    output.extend_from_slice(&u64::MAX.to_be_bytes());
+                    output.extend_from_slice(&binding.entity_type_id().to_be_bytes());
+                    output.extend_from_slice(&binding.index_id().to_be_bytes());
+                    output.extend_from_slice(&binding.index_layout_epoch().get().to_be_bytes());
+                    output.extend_from_slice(&[0u8; 16]);
+                }
+            }
+        }
         output.push(0x02);
         output.extend_from_slice(&self.physical_key.index_id().to_be_bytes());
-        output.extend_from_slice(
-            &u32::try_from(self.physical_key.as_bytes().len())
-                .expect("foundational key hard bound fits u32")
-                .to_be_bytes(),
-        );
+        let len = u32::try_from(self.physical_key.as_bytes().len()).unwrap_or(u32::MAX);
+        output.extend_from_slice(&len.to_be_bytes());
         output.extend_from_slice(self.physical_key.as_bytes());
         output
     }

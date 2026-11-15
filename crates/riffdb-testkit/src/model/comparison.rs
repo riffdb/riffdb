@@ -1252,7 +1252,14 @@ mod tests {
         .expect("mutation");
         let index_record = StoredIndexEntryV2::new(
             index_key,
-            DurableKeySchemaBindingV1::from_plan(&plan),
+            riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+                plan.contract_lineage().clone(),
+                riffdb_types::EntityTypeId::first(),
+                index_id,
+                riffdb_storage_api::IndexLayoutEpoch::new(
+                    std::num::NonZeroU64::new(1).expect("nonzero"),
+                ),
+            ),
             record.clone(),
             partition.clone(),
         )
@@ -1568,10 +1575,13 @@ mod tests {
         let (key, row) = model.index_entries().next().expect("one index row");
         let tampered = StoredIndexEntryV2::new(
             key.clone(),
-            DurableKeySchemaBindingV1::new(
+            riffdb_storage_api::DurableIndexSchemaBindingV1::new(
                 row.schema_binding().lineage().clone(),
-                ContractVersion::new(2).expect("version"),
-                plan().contract_bundle_hash(),
+                row.schema_binding().entity_type_id(),
+                row.schema_binding().index_id(),
+                riffdb_storage_api::IndexLayoutEpoch::new(
+                    std::num::NonZeroU64::new(2).expect("tampered epoch"),
+                ),
             ),
             row.covered_values().clone(),
             row.partition_key().clone(),

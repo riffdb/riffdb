@@ -1745,6 +1745,15 @@ fn derive_grammar_v1_indexes(
                 .unique_keys()
                 .iter()
                 .any(|unique| unique.index_id() == index.id());
+            let index_layout_epoch =
+                riffdb_contract_ir::compute_index_layout_epoch_v1(bundle.schema(), entity, index)
+                    .map_err(|_| CommandIndexError::internal_defect())?;
+            let index_schema_binding = riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+                schema_binding.lineage().clone(),
+                entity.id(),
+                index.id(),
+                riffdb_storage_api::IndexLayoutEpoch::new(index_layout_epoch),
+            );
             let new_values = index_values(index, mutation.post_image().fields())?;
             let new_covered = covered_values(index, mutation.post_image().fields())?;
             let new_key = index
@@ -1765,7 +1774,7 @@ fn derive_grammar_v1_indexes(
                     builder.push_entry(IndexEntryMutationV1::Put(
                         StoredIndexEntryV2::new(
                             new_key,
-                            schema_binding.clone(),
+                            index_schema_binding,
                             new_covered,
                             command_partition.clone(),
                         )
@@ -1798,7 +1807,7 @@ fn derive_grammar_v1_indexes(
                     builder.push_entry(IndexEntryMutationV1::Put(
                         StoredIndexEntryV2::new(
                             new_key,
-                            schema_binding.clone(),
+                            index_schema_binding,
                             new_covered,
                             command_partition.clone(),
                         )
@@ -2694,12 +2703,21 @@ contract DeleteRestrict version 1 {
             .clone();
         let mut entries = (0..count)
             .map(|ordinal| {
-                let mut key = IndexEntryKeyBuilder::new(IndexId::new(17).expect("index ID"));
+                let index_id = IndexId::new(17).expect("index ID");
+                let mut key = IndexEntryKeyBuilder::new(index_id);
                 key.push_u64(ordinal).expect("unique index component");
                 let key = key.finish(entity_key.clone()).expect("synthetic index key");
+                let entity_id = fixture.intent.evaluated().mutations()[0]
+                    .target()
+                    .entity_type_id();
                 StoredIndexEntryV2::new(
                     key,
-                    DurableKeySchemaBindingV1::from_plan(fixture.intent.evaluated().plan()),
+                    riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+                        fixture.intent.evaluated().plan().contract_lineage().clone(),
+                        entity_id,
+                        index_id,
+                        riffdb_storage_api::IndexLayoutEpoch::new(std::num::NonZeroU64::MIN),
+                    ),
                     covered_values.clone(),
                     fixture.intent.pending().partition_key().clone(),
                 )
@@ -2910,7 +2928,7 @@ contract DeleteRestrict version 1 {
             assert!(
                 record
                     .schema_binding()
-                    .matches_plan(fixture.resolved.reference())
+                    .matches_plan_and_index(fixture.resolved.reference(), record.key().index_id())
             );
         }
         let tenant = index(&fixture, "by_tenant_category");

@@ -24,11 +24,11 @@ use riffdb_service::{
     AuthoritativeCommitSubscriptionRequest, AuthoritativeEntityRequest,
     AuthoritativeEntitySnapshot, AuthoritativeEventReplayDisposition, AuthoritativeEventReplayPage,
     AuthoritativeEventReplayRequest, AuthoritativeIndexPage, AuthoritativeIndexRequest,
-    AuthoritativeIndexRow, AuthoritativeJournaledOutcome, AuthoritativeOutcomeFacts,
-    AuthoritativeOutcomeRequest, AuthoritativeOutcomeSelectorRef, AuthoritativeOutcomeSnapshot,
-    AuthoritativeProvenanceSnapshot, AuthoritativeReactiveEventWindow,
-    AuthoritativeReactiveEventWindowRequest, AuthoritativeReadError, AuthoritativeReadPort,
-    AuthoritativeSchemaBinding, AuthoritativeVectorEvidencePage,
+    AuthoritativeIndexRow, AuthoritativeIndexSchemaBinding, AuthoritativeJournaledOutcome,
+    AuthoritativeOutcomeFacts, AuthoritativeOutcomeRequest, AuthoritativeOutcomeSelectorRef,
+    AuthoritativeOutcomeSnapshot, AuthoritativeProvenanceSnapshot,
+    AuthoritativeReactiveEventWindow, AuthoritativeReactiveEventWindowRequest,
+    AuthoritativeReadError, AuthoritativeReadPort, AuthoritativeVectorEvidencePage,
     AuthoritativeVectorEvidenceRequest, AuthoritativeVectorEvidenceRow,
     AuthoritativeVectorObservation, AuthoritativeVectorTarget, BoxPortCapacityPermit,
     CapabilityRevokeTargetSnapshot, CatalogExecutablePlanRequest, CatalogReadPort,
@@ -633,6 +633,15 @@ impl<S: CatalogReadSource> CatalogReadPort for ServerCatalogReadPort<S> {
     ) -> PortFuture<'_, Option<ActiveCatalogSnapshot>, CatalogError> {
         let result = read_active_catalog_cached(&self.active_storage, &self.active_cache);
         Box::pin(async move { result })
+    }
+
+    fn try_cached_active_catalog(&self, control: &RequestControl) -> Option<ActiveCatalogSnapshot> {
+        if self.active.precheck(control).is_err() {
+            return None;
+        }
+        read_active_catalog_cached(&self.active_storage, &self.active_cache)
+            .ok()
+            .flatten()
     }
 
     fn prepare_contract_version<'a>(
@@ -1930,10 +1939,11 @@ fn scan_index_filtered(
             let binding = entry.schema_binding();
             AuthoritativeIndexRow::new(
                 entry.key().clone(),
-                AuthoritativeSchemaBinding::new(
+                AuthoritativeIndexSchemaBinding::new(
                     binding.lineage().clone(),
-                    binding.contract_version(),
-                    binding.bundle_hash(),
+                    binding.entity_type_id(),
+                    binding.index_id(),
+                    binding.index_layout_epoch().as_non_zero(),
                 ),
                 entry.covered_values().clone(),
                 entry.partition_key().clone(),
@@ -2345,12 +2355,12 @@ mod tests {
     use riffdb_policy::PartitionConstraint;
     use riffdb_storage_api::{
         AdmissionRequestV1, AdmissionResultV1, AuthoritativeIndexScanPage,
-        AuthoritativeIndexScanRequest, DurableKeySchemaBindingV1, EncodedContentCharge,
-        EncodedPageItem, StoredIndexEntryV2,
+        AuthoritativeIndexScanRequest, DurableIndexSchemaBindingV1, EncodedContentCharge,
+        EncodedPageItem, IndexLayoutEpoch, StoredIndexEntryV2,
     };
     use riffdb_types::{
-        ActorId, AggregateTypeId, CanonicalRecord, CanonicalString, CommandId, ContractBundleHash,
-        DigestKeyId, EntityKeyBuilder, EntityTypeId, EventId, IdempotencyKey, IndexEntryKey,
+        ActorId, AggregateTypeId, CanonicalRecord, CanonicalString, CommandId, DigestKeyId,
+        EntityKeyBuilder, EntityTypeId, EventId, IdempotencyKey, IndexEntryKey,
         IndexEntryKeyBuilder, IndexEpoch, IndexId, PartitionKey, PartitionKeyBuilder,
         PartitionScopeV1, ProvenanceId, ScopedPartitionV1, TenantScope,
     };
@@ -2617,10 +2627,11 @@ mod tests {
     fn adapter_index_row(partition: PartitionKey) -> EncodedPageItem<StoredIndexEntryV2> {
         let row = StoredIndexEntryV2::new(
             adapter_index_key(7),
-            DurableKeySchemaBindingV1::new(
+            DurableIndexSchemaBindingV1::new(
                 adapter_lineage(),
-                ContractVersion::new(1).expect("version"),
-                ContractBundleHash::from_bytes([0x44; 32]),
+                EntityTypeId::first(),
+                IndexId::new(7).expect("index"),
+                IndexLayoutEpoch::new(std::num::NonZeroU64::new(0x44).expect("non-zero epoch")),
             ),
             CanonicalRecord::new(Vec::new()).expect("covered values"),
             partition,

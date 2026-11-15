@@ -977,9 +977,20 @@ impl CorrelatedIndexWorkModel {
                     .expect("encode seeded index prefix")
                     .as_bytes()
                     .to_vec();
+                let layout_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(
+                    self.bundle.schema(),
+                    state_entity,
+                    index,
+                )
+                .expect("compute seeded index layout epoch");
                 let entry = StoredIndexEntryV2::new(
                     key.clone(),
-                    self.seed_schema_binding.clone(),
+                    riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+                        self.seed_schema_binding.lineage().clone(),
+                        state_entity.id(),
+                        index.id(),
+                        riffdb_storage_api::IndexLayoutEpoch::new(layout_epoch),
+                    ),
                     covered,
                     self.partition_key.clone(),
                 )
@@ -1098,9 +1109,20 @@ impl CorrelatedIndexWorkModel {
                     self.live_index_entries.remove(&old_key);
                     delta_count += 1;
                 }
+                let layout_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(
+                    self.bundle.schema(),
+                    state_entity,
+                    index,
+                )
+                .expect("compute updated index layout epoch");
                 let entry = StoredIndexEntryV2::new(
                     new_key.clone(),
-                    self.apply_schema_binding.clone(),
+                    riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+                        self.apply_schema_binding.lineage().clone(),
+                        state_entity.id(),
+                        index.id(),
+                        riffdb_storage_api::IndexLayoutEpoch::new(layout_epoch),
+                    ),
                     new_covered,
                     self.partition_key.clone(),
                 )
@@ -1143,9 +1165,20 @@ impl CorrelatedIndexWorkModel {
                     .expect("encode MutationChange index prefix")
                     .as_bytes()
                     .to_vec();
+                let layout_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(
+                    self.bundle.schema(),
+                    change_entity,
+                    index,
+                )
+                .expect("compute MutationChange index layout epoch");
                 let entry = StoredIndexEntryV2::new(
                     key.clone(),
-                    self.apply_schema_binding.clone(),
+                    riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+                        self.apply_schema_binding.lineage().clone(),
+                        change_entity.id(),
+                        index.id(),
+                        riffdb_storage_api::IndexLayoutEpoch::new(layout_epoch),
+                    ),
                     covered,
                     self.partition_key.clone(),
                 )

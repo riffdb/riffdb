@@ -329,19 +329,13 @@ fn an_optional_field_can_be_populated_by_a_new_command() {
     );
 }
 
-/// An existing command's input list is not frozen, and the finding that
-/// refuses is not about the input at all.
-///
-/// The optional input reports `RDB-K013`, `Compatible` -- the same code an
-/// optional entity field gets. What refuses is `RDB-K110`, an existing plan
-/// change, because the command gained the instruction that uses the input.
-///
-/// This is deliberately asserted at the level of findings rather than the
-/// overall class. "Adding an optional input is incompatible" would be the
-/// wrong summary of a run whose input finding is Compatible, and the earlier
-/// draft of this file said exactly that about required inputs.
+/// Under ADR-0351, an existing command may append an optional input and write
+/// a newly added optional field using that optional input without `RDB-K110`,
+/// whereas mutating an existing field or writing a non-null constant to the
+/// added optional field still refuses with `RDB-K110`.
 #[test]
-fn an_optional_input_is_compatible_and_the_plan_change_is_what_refuses() {
+fn an_optional_input_writing_an_added_optional_field_is_compatible_while_non_null_or_existing_field_plan_changes_refuse()
+ {
     let parent =
         riffdb_contract_compiler::compile_contract_source(GENESIS).expect("genesis compiles");
     let candidate =
@@ -367,11 +361,40 @@ fn an_optional_input_is_compatible_and_the_plan_change_is_what_refuses() {
         "an optional input is a compatible addition"
     );
     assert!(
-        report
+        !report
             .entries()
             .iter()
             .any(|entry| entry.code().as_str() == "RDB-K110"),
-        "what refuses is the plan change that uses it"
+        "setting a newly added optional field from an added optional input must not emit RDB-K110: {report:?}"
+    );
+    assert_eq!(
+        report.overall(),
+        CompatibilityClass::RequiresExplicitVersion,
+        "returning the expanded entity record classifies as RequiresExplicitVersion (online deploy, no migration)"
+    );
+
+    let non_null_constant = ADDS_AN_OPTIONAL_INPUT.replace(
+        "set document.note = note",
+        r#"set document.note = "default""#,
+    );
+    let non_null_candidate =
+        riffdb_contract_compiler::compile_contract_successor(&non_null_constant, &parent)
+            .expect("non-null successor compiles");
+    let non_null_checked = ContractCandidateV1::new(
+        non_null_candidate.schema(),
+        non_null_candidate.commands(),
+        non_null_candidate.projections(),
+        non_null_candidate.mcp_command_names(),
+    )
+    .expect("checked non-null candidate");
+    let non_null_report =
+        compare_successor(&parent, non_null_checked).expect("comparable non-null successor");
+    assert!(
+        non_null_report
+            .entries()
+            .iter()
+            .any(|entry| entry.code().as_str() == "RDB-K110"),
+        "setting a non-null constant on an existing command still refuses with RDB-K110"
     );
 }
 

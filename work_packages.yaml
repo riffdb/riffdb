@@ -35565,6 +35565,23 @@ work_packages:
     scale: "`CatalogServingWindowV1` caps retained active serving versions at 8 and avoids rewriting unchanged secondary indexes on compatible contract version bumps."
   human_review_triggers:
   - Query row materialization or covered index scanning fabricates a non-null default without a `LineageMaterializationProof` null-fill mask or skips capability field-visibility checks.
+  closure:
+    status: complete
+    completed_at: '2026-11-14'
+    requirements_satisfied:
+    - EVL-007
+    - EVL-008
+    evidence: ./scripts/acceptance --wp WP-935
+    decision: Implemented ADR-0351 Decisions 1 and 3 across proto/riffdb/storage/v1/index_v2.proto, riffdb-proto, riffdb-contract-ir, riffdb-catalog, riffdb-storage-api, riffdb-storage-redb, riffdb-commit, riffdb-query-ir, riffdb-query-executor, riffdb-service, and public-guarantee tests.
+    decisions_taken:
+    - Added `CatalogServingWindowV1` (`[v_floor ..= v_active]`, `MAX_ACTIVE_SERVING_VERSIONS = 8`) in `riffdb-catalog` retaining consecutive validated lineage bundles with their pinned `QueryModule` and `ReactiveModule` artifacts, preserving `v_floor` across `Compatible`, `RequiresExplicitVersion`, Gate A migrations, and Gate B symbolic renames while advancing `v_floor = v_active` on destructive Gate B/C steps.
+    - Relaxed `RDB-K110` in `riffdb-contract-ir` so existing commands may append `optional<T>` input fields and populate newly added `optional<T>` entity/event/outcome fields when ancestor callers supply implicit `Null`.
+    - Emitted `DurableIndexSchemaBindingV1` (`(lineage, entity_type_id, index_id, index_layout_epoch)` via domain-separated `compute_index_layout_epoch_v1`) on `StoredIndexEntryV2` field 5 across `index_v2.proto`, `riffdb-storage-api`, `riffdb-commit`, `riffdb-query-executor`, and `riffdb-storage-redb` (while retaining legacy field 2 decoding for frozen pre-WP-941 fixtures), avoiding $O(N)$ index rewrites on compatible contract bumps.
+    - Wired numeric `FieldId` projection and catalog-proved `LineageMaterializationProof` `NullFillMask` materialization into `RowMaterializePlan`, `StorageQueryExecutor`, `RedbOwnedSnapshot`, and `riffdb-service` query/live-query/consumer resolution across `[v_floor ..= v_active]`.
+    known_limitations: null
+    follow_ups:
+    - WP-936
+    - WP-937
 - id: WP-936
   name: Compiler-synthesized forward command shims across Gate A and Gate B renames and multi-version service dispatch
   tier: guarantee

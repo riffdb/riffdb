@@ -4,9 +4,17 @@ package riffdb.storage.v1;
 
 import "riffdb/storage/v1/application.proto";
 
+message DurableIndexSchemaBindingV1 {
+  string contract_lineage = 1;
+  uint32 entity_type_id = 2;
+  uint32 index_id = 3;
+  uint64 index_layout_epoch = 4;
+}
+
 message StoredIndexEntryV2 {
   bytes index_entry_key = 1;
   DurableKeySchemaBindingV1 schema_binding = 2;
   bytes canonical_covered_values = 3;
   bytes partition_key = 4;
+  DurableIndexSchemaBindingV1 index_schema_binding = 5;
 }

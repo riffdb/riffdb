@@ -3356,22 +3356,79 @@ impl fmt::Debug for AuthoritativeSchemaBinding {
     }
 }
 
+/// Stable physical schema ownership reported by an authoritative V2 index row.
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct AuthoritativeIndexSchemaBinding {
+    lineage: ContractLineage,
+    entity_type_id: EntityTypeId,
+    index_id: IndexId,
+    index_layout_epoch: NonZeroU64,
+}
+
+impl AuthoritativeIndexSchemaBinding {
+    /// Joins the exact lineage, numeric entity/index identities, and layout epoch.
+    #[must_use]
+    pub const fn new(
+        lineage: ContractLineage,
+        entity_type_id: EntityTypeId,
+        index_id: IndexId,
+        index_layout_epoch: NonZeroU64,
+    ) -> Self {
+        Self {
+            lineage,
+            entity_type_id,
+            index_id,
+            index_layout_epoch,
+        }
+    }
+
+    /// Borrows the exact contract lineage.
+    #[must_use]
+    pub const fn lineage(&self) -> &ContractLineage {
+        &self.lineage
+    }
+
+    /// Returns the owning entity numeric identity.
+    #[must_use]
+    pub const fn entity_type_id(&self) -> EntityTypeId {
+        self.entity_type_id
+    }
+
+    /// Returns the index numeric identity.
+    #[must_use]
+    pub const fn index_id(&self) -> IndexId {
+        self.index_id
+    }
+
+    /// Returns the deterministic physical index layout epoch.
+    #[must_use]
+    pub const fn index_layout_epoch(&self) -> NonZeroU64 {
+        self.index_layout_epoch
+    }
+}
+
+impl fmt::Debug for AuthoritativeIndexSchemaBinding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AuthoritativeIndexSchemaBinding([REDACTED])")
+    }
+}
+
 /// One complete authoritative index row before service obligations.
 #[derive(Clone, Eq, PartialEq)]
 pub struct AuthoritativeIndexRow {
     key: IndexEntryKey,
-    schema_binding: AuthoritativeSchemaBinding,
+    schema_binding: AuthoritativeIndexSchemaBinding,
     values: CanonicalRecord,
     stored_partition: PartitionKey,
 }
 
 impl AuthoritativeIndexRow {
-    /// Joins one complete canonical key, exact historical binding, covered
+    /// Joins one complete canonical key, exact index schema binding, covered
     /// values, and the exact stored partition observed by the lower port.
     #[must_use]
     pub const fn new(
         key: IndexEntryKey,
-        schema_binding: AuthoritativeSchemaBinding,
+        schema_binding: AuthoritativeIndexSchemaBinding,
         values: CanonicalRecord,
         stored_partition: PartitionKey,
     ) -> Self {
@@ -3389,9 +3446,9 @@ impl AuthoritativeIndexRow {
         &self.key
     }
 
-    /// Borrows the exact historical schema identity retained by this row.
+    /// Borrows the stable index schema identity retained by this row.
     #[must_use]
-    pub const fn schema_binding(&self) -> &AuthoritativeSchemaBinding {
+    pub const fn schema_binding(&self) -> &AuthoritativeIndexSchemaBinding {
         &self.schema_binding
     }
 
@@ -10537,10 +10594,11 @@ contract OutcomeShapes version 1 {
             index_key
                 .finish(entity_key.finish().expect("bounded entity key"))
                 .expect("bounded index key"),
-            AuthoritativeSchemaBinding::new(
+            AuthoritativeIndexSchemaBinding::new(
                 ContractLineage::new("dto-index").expect("lineage"),
-                ContractVersion::new(1).expect("contract version"),
-                ContractBundleHash::from_bytes([3; 32]),
+                EntityTypeId::first(),
+                index_id,
+                NonZeroU64::new(1).expect("nonzero epoch"),
             ),
             CanonicalRecord::new(Vec::new()).expect("empty record"),
             partition.finish().expect("bounded partition key"),

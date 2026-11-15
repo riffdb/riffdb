@@ -30,13 +30,15 @@ use riffdb_query_executor::{
 };
 use riffdb_query_ir::{
     AccessDirection, CoveredResultSourceV1, QueryAccessKind, QueryAccessProgramV1, QueryAccessStep,
-    QueryPredicateOperator,
+    QueryEntityLineageRuleV1, QueryPredicateOperator,
 };
 use riffdb_storage_api::{
-    EntityTarget, PartitionIndexTarget, StorageError, StorageErrorKind, VectorObservationTargetV1,
+    DurableIndexSchemaBindingV1, EntityTarget, IndexLayoutEpoch, PartitionIndexTarget,
+    StorageError, StorageErrorKind, VectorObservationTargetV1,
 };
 use riffdb_types::{
-    ApplicationRoleHash, CanonicalValue, EntityKey, EntityTypeId, FieldId, IndexEntryKey,
+    ApplicationRoleHash, CanonicalRecord, CanonicalValue, ContractLineage, EntityKey, EntityTypeId,
+    FieldId, IndexEntryKey, IndexId,
 };
 
 use crate::codec::{
@@ -1103,8 +1105,10 @@ impl RedbQueryView<'_> {
             .internal_partition_key_schema()
             .encode_partition(std::slice::from_ref(partition_value))
             .map_err(|_| invariant())?;
-        let generation_target =
-            PartitionIndexTarget::new(partition, step.internal_index_id().ok_or_else(invariant)?);
+        let index_id = step.internal_index_id().ok_or_else(invariant)?;
+        let expected_index_binding =
+            expected_index_schema_binding_v1(self.program, step, index_id)?;
+        let generation_target = PartitionIndexTarget::new(partition, index_id);
         if let (Some(profile), Some(started)) = (self.profile.as_mut(), setup_started) {
             profile.stage_ns[SCAN_SETUP] =
                 profile.stage_ns[SCAN_SETUP].saturating_add(elapsed_nanos(started));
@@ -1183,6 +1187,13 @@ impl RedbQueryView<'_> {
                     partition_candidates = partition_candidates
                         .checked_add(1)
                         .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
+                    validate_index_entry_binding_v1(
+                        &decoded.1,
+                        self.program.contract().lineage(),
+                        step.internal_entity_id(),
+                        index_id,
+                        expected_index_binding.as_ref(),
+                    )?;
                     // This scan reads the owning entity row, so the index key's
                     // leading component values are never looked at. Validating the
                     // key without materializing them keeps every rejection this
@@ -1197,12 +1208,11 @@ impl RedbQueryView<'_> {
                             .saturating_add(elapsed_nanos(started));
                     }
                     let record = self.read_entity(&target)?.ok_or_else(corrupt)?;
+                    let null_fill = plan.resolve_null_fill(&record)?;
+                    let policy_row = normalized_policy_record(&record, null_fill)?;
                     let policy_started = self.profile.as_ref().map(|_| Instant::now());
-                    let allowed = self.allows_policy_record(
-                        policy,
-                        step.internal_entity_id(),
-                        record.fields(),
-                    )?;
+                    let allowed =
+                        self.allows_policy_record(policy, step.internal_entity_id(), &policy_row)?;
                     if let (Some(profile), Some(started)) = (self.profile.as_mut(), policy_started)
                     {
                         profile.stage_ns[ROW_POLICY] =
@@ -1212,7 +1222,7 @@ impl RedbQueryView<'_> {
                         continue;
                     }
                     let materialize_started = self.profile.as_ref().map(|_| Instant::now());
-                    let row = plan.materialize(&record)?;
+                    let row = plan.materialize_with_null_fill(&record, null_fill)?;
                     if let (Some(profile), Some(started)) =
                         (self.profile.as_mut(), materialize_started)
                     {
@@ -1303,8 +1313,10 @@ impl RedbQueryView<'_> {
             .internal_partition_key_schema()
             .encode_partition(std::slice::from_ref(partition_value))
             .map_err(|_| invariant())?;
-        let generation_target =
-            PartitionIndexTarget::new(partition, step.internal_index_id().ok_or_else(invariant)?);
+        let index_id = step.internal_index_id().ok_or_else(invariant)?;
+        let expected_index_binding =
+            expected_index_schema_binding_v1(self.program, step, index_id)?;
+        let generation_target = PartitionIndexTarget::new(partition, index_id);
         if let (Some(profile), Some(started)) = (self.profile.as_mut(), setup_started) {
             profile.stage_ns[SCAN_SETUP] =
                 profile.stage_ns[SCAN_SETUP].saturating_add(elapsed_nanos(started));
@@ -1384,13 +1396,13 @@ impl RedbQueryView<'_> {
                     partition_candidates = partition_candidates
                         .checked_add(1)
                         .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
-                    let contract = self.program.contract();
-                    if stored.schema_binding().lineage() != contract.lineage()
-                        || stored.schema_binding().contract_version() != contract.version()
-                        || stored.schema_binding().bundle_hash() != contract.bundle_hash()
-                    {
-                        return Err(corrupt());
-                    }
+                    validate_index_entry_binding_v1(
+                        &stored,
+                        self.program.contract().lineage(),
+                        step.internal_entity_id(),
+                        index_id,
+                        expected_index_binding.as_ref(),
+                    )?;
                     let covered_fields = stored.covered_values().fields();
                     if covered_fields.len() != expected_cover_ids.len()
                         || covered_fields
@@ -1528,9 +1540,10 @@ impl RedbQueryView<'_> {
         let Some(record) = self.read_entity(&target)? else {
             return Ok(None);
         };
+        let null_fill = plan.resolve_null_fill(&record)?;
+        let policy_row = normalized_policy_record(&record, null_fill)?;
         let policy_started = self.profile.as_ref().map(|_| Instant::now());
-        let allowed =
-            self.allows_policy_record(policy, step.internal_entity_id(), record.fields())?;
+        let allowed = self.allows_policy_record(policy, step.internal_entity_id(), &policy_row)?;
         if let (Some(profile), Some(started)) = (self.profile.as_mut(), policy_started) {
             profile.stage_ns[ROW_POLICY] =
                 profile.stage_ns[ROW_POLICY].saturating_add(elapsed_nanos(started));
@@ -1539,7 +1552,9 @@ impl RedbQueryView<'_> {
             return Ok(None);
         }
         let materialize_started = self.profile.as_ref().map(|_| Instant::now());
-        let result = plan.materialize(&record).map(Some);
+        let result = plan
+            .materialize_with_null_fill(&record, null_fill)
+            .map(Some);
         if let (Some(profile), Some(started)) = (self.profile.as_mut(), materialize_started) {
             profile.stage_ns[ROW_MATERIALIZE] =
                 profile.stage_ns[ROW_MATERIALIZE].saturating_add(elapsed_nanos(started));
@@ -1688,6 +1703,8 @@ fn exact_value(predicates: &[BoundPredicate], field: &str) -> Result<CanonicalVa
 /// entity/field `Arc<str>` names are not reconstructed per row.
 struct RowMaterializePlan {
     entity: Arc<str>,
+    lineage: ContractLineage,
+    lineage_rule: Option<QueryEntityLineageRuleV1>,
     /// Needed `(FieldId, name)` pairs sorted by field ID for a dual-pointer merge
     /// against the canonically ordered stored record.
     needed: Vec<(FieldId, Arc<str>)>,
@@ -1706,15 +1723,38 @@ impl RowMaterializePlan {
             .map(|(name, id)| (id, Arc::<str>::from(name)))
             .collect::<Vec<_>>();
         needed.sort_by_key(|(id, _)| id.get());
+        let lineage = program.contract().lineage().clone();
+        let lineage_rule = program
+            .internal_lineage_materialization()
+            .and_then(|mat| mat.entity_rule(step.internal_entity_id()).cloned());
         Ok(Self {
             entity: Arc::<str>::from(step.entity()),
+            lineage,
+            lineage_rule,
             needed,
         })
     }
 
-    fn materialize(
+    fn resolve_null_fill<'a>(
+        &'a self,
+        record: &riffdb_storage_api::StoredEntityRecordV1,
+    ) -> Result<&'a [FieldId], StorageError> {
+        let binding = record.schema_binding();
+        if binding.lineage() != &self.lineage {
+            return Err(corrupt());
+        }
+        match &self.lineage_rule {
+            Some(rule) => rule
+                .null_fill_for_writer(binding.contract_version(), binding.bundle_hash())
+                .ok_or_else(corrupt),
+            None => Ok(&[]),
+        }
+    }
+
+    fn materialize_with_null_fill(
         &self,
         record: &riffdb_storage_api::StoredEntityRecordV1,
+        null_fill: &[FieldId],
     ) -> Result<QueryRow, StorageError> {
         let stored = record.fields().fields();
         let mut fields = BTreeMap::new();
@@ -1725,16 +1765,87 @@ impl RowMaterializePlan {
             while store_index < stored.len() && stored[store_index].0.get() < need_id.get() {
                 store_index += 1;
             }
-            if store_index >= stored.len() || stored[store_index].0 != *need_id {
+            if store_index < stored.len() && stored[store_index].0 == *need_id {
+                fields.insert(Arc::clone(name), stored[store_index].1.clone());
+                store_index += 1;
+            } else if null_fill.binary_search(need_id).is_ok() {
+                fields.insert(Arc::clone(name), CanonicalValue::Null);
+            } else {
                 return Err(corrupt());
             }
-            // Single ownership transfer into the row pipeline for this field value.
-            fields.insert(Arc::clone(name), stored[store_index].1.clone());
-            store_index += 1;
         }
         QueryRow::from_shared(Arc::clone(&self.entity), fields)
             .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))
     }
+}
+
+fn expected_index_schema_binding_v1(
+    program: &QueryAccessProgramV1,
+    step: &QueryAccessStep,
+    index_id: IndexId,
+) -> Result<Option<DurableIndexSchemaBindingV1>, StorageError> {
+    let descriptor = step
+        .internal_operational_index_descriptor()
+        .ok_or_else(invariant)?;
+    Ok(descriptor.index_layout_epoch().map(|epoch| {
+        DurableIndexSchemaBindingV1::new(
+            program.contract().lineage().clone(),
+            step.internal_entity_id(),
+            index_id,
+            IndexLayoutEpoch::new(epoch),
+        )
+    }))
+}
+
+fn validate_index_entry_binding_v1(
+    entry: &riffdb_storage_api::StoredIndexEntryV2,
+    expected_lineage: &ContractLineage,
+    expected_entity: EntityTypeId,
+    expected_index: IndexId,
+    expected_exact: Option<&DurableIndexSchemaBindingV1>,
+) -> Result<(), StorageError> {
+    if let Some(legacy) = entry.legacy_key_binding() {
+        if legacy.lineage() != expected_lineage || entry.key().index_id() != expected_index {
+            return Err(corrupt());
+        }
+        return Ok(());
+    }
+    let actual = entry.schema_binding();
+    if let Some(expected) = expected_exact {
+        if actual != expected {
+            return Err(corrupt());
+        }
+    } else if actual.lineage() != expected_lineage
+        || actual.entity_type_id() != expected_entity
+        || actual.index_id() != expected_index
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+fn normalized_policy_record<'a>(
+    record: &'a riffdb_storage_api::StoredEntityRecordV1,
+    null_fill: &[FieldId],
+) -> Result<std::borrow::Cow<'a, CanonicalRecord>, StorageError> {
+    if null_fill.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(record.fields()));
+    }
+    let existing = record.fields().fields();
+    let mut merged = Vec::with_capacity(existing.len().saturating_add(null_fill.len()));
+    merged.extend(existing.iter().cloned());
+    for field_id in null_fill {
+        if existing
+            .binary_search_by_key(&field_id.get(), |(id, _)| id.get())
+            .is_err()
+        {
+            merged.push((*field_id, CanonicalValue::Null));
+        }
+    }
+    merged.sort_by_key(|(id, _)| id.get());
+    CanonicalRecord::new(merged)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| corrupt())
 }
 
 const fn invariant() -> StorageError {
@@ -1828,6 +1939,26 @@ query ProjectMembersInRange(
     const BOARD_QUERY: &str = include_str!("../../../queries/ticketdesk/board_page_450.riffq");
     const EXPANSION_QUERY: &str =
         include_str!("../../../fixtures/riffql/ticket_comments_expansion.riffql");
+
+    fn step_index_binding(
+        binding: &DurableKeySchemaBindingV1,
+        step: &QueryAccessStep,
+        index_key: &IndexEntryKey,
+    ) -> DurableIndexSchemaBindingV1 {
+        let descriptor = step
+            .internal_operational_index_descriptor()
+            .expect("index descriptor");
+        DurableIndexSchemaBindingV1::new(
+            binding.lineage().clone(),
+            step.internal_entity_id(),
+            index_key.index_id(),
+            IndexLayoutEpoch::new(
+                descriptor
+                    .index_layout_epoch()
+                    .unwrap_or_else(|| std::num::NonZeroU64::new(1).expect("nonzero")),
+            ),
+        )
+    }
 
     fn expansion_rows(
         binding: &DurableKeySchemaBindingV1,
@@ -1923,10 +2054,11 @@ query ProjectMembersInRange(
                     .expect("index schema")
                     .encode_index(&index_values, entity_key)
                     .expect("index key");
+                let index_binding = step_index_binding(binding, step, &index_key);
                 indexes.push(
                     StoredIndexEntryV2::new(
                         index_key,
-                        binding.clone(),
+                        index_binding,
                         CanonicalRecord::new(Vec::new()).expect("cover"),
                         step.internal_partition_key_schema()
                             .encode_partition(std::slice::from_ref(&organization))
@@ -2018,10 +2150,11 @@ query ProjectMembersInRange(
                 .expect("index schema")
                 .encode_index(&index_values, entity_key)
                 .expect("index key");
+            let index_binding = step_index_binding(binding, step, &index_key);
             indexes.push(
                 StoredIndexEntryV2::new(
                     index_key,
-                    binding.clone(),
+                    index_binding,
                     CanonicalRecord::new(Vec::new()).expect("cover"),
                     step.internal_partition_key_schema()
                         .encode_partition(std::slice::from_ref(&organization))
@@ -2463,10 +2596,11 @@ query ProjectMembersInRange(
             partition
                 .push_uuid(&[partition_ordinal; 16])
                 .expect("partition component");
+            let index_binding = step_index_binding(&binding, step, &index_key);
             indexes.push(
                 StoredIndexEntryV2::new(
                     index_key,
-                    binding.clone(),
+                    index_binding,
                     CanonicalRecord::new(Vec::new()).expect("cover"),
                     partition.finish().expect("partition"),
                 )
@@ -2958,9 +3092,10 @@ query ProjectMembersInRange(
             .internal_partition_key_schema()
             .encode_partition(std::slice::from_ref(&organization))
             .expect("partition");
+        let index_binding = step_index_binding(&binding, step, &index_key);
         let index = StoredIndexEntryV2::new(
             index_key.clone(),
-            binding.clone(),
+            index_binding.clone(),
             covered_values,
             partition.clone(),
         )
@@ -3029,7 +3164,7 @@ query ProjectMembersInRange(
 
         let missing_cover = StoredIndexEntryV2::new(
             index_key,
-            binding,
+            index_binding,
             CanonicalRecord::new(vec![
                 (
                     access.internal_field_id("title").expect("title"),
@@ -3146,10 +3281,11 @@ query list_members_exact(
             partition
                 .push_uuid(&[partition_ordinal; 16])
                 .expect("partition component");
+            let index_binding = step_index_binding(&binding, step, &index_key);
             indexes.push(
                 StoredIndexEntryV2::new(
                     index_key,
-                    binding.clone(),
+                    index_binding,
                     CanonicalRecord::new(Vec::new()).expect("cover"),
                     partition.finish().expect("partition"),
                 )
@@ -3538,10 +3674,11 @@ query ListTraceSpans(
             let mut partition =
                 PartitionKeyBuilder::new(AggregateTypeId::new(1).expect("aggregate"));
             partition.push_str("tr-1").expect("partition string");
+            let index_binding = step_index_binding(&binding, step, &index_key);
             indexes.push(
                 StoredIndexEntryV2::new(
                     index_key,
-                    binding.clone(),
+                    index_binding,
                     CanonicalRecord::new(Vec::new()).expect("cover"),
                     partition.finish().expect("partition"),
                 )

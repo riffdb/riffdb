@@ -1583,7 +1583,8 @@ impl riffdb_storage_api::MigrationUniqueValidation for FinalUniqueValidation<'_>
         prefix: &riffdb_storage_api::StructurallyDecodedIndexRangePrefixV1,
         expected: &riffdb_storage_api::StoredIndexEntryV2,
     ) -> Result<(), MigrationStageError> {
-        if expected.schema_binding().bundle_hash() != self.0.context.artifacts.candidate()
+        if expected.schema_binding().entity_type_id() != entity
+            || expected.schema_binding().index_id() != prefix.index_id()
             || expected.key().index_id() != prefix.index_id()
             || !expected.key().as_bytes().starts_with(prefix.as_bytes())
         {

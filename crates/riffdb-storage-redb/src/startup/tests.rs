@@ -236,6 +236,26 @@ fn compiled_migration_partition(value: u64) -> riffdb_types::PartitionKey {
     partition.finish().expect("partition key")
 }
 
+fn compiled_migration_index_binding() -> riffdb_storage_api::DurableIndexSchemaBindingV1 {
+    let bundle = validated_migration_bundle();
+    let entity = bundle
+        .bundle()
+        .schema()
+        .entities()
+        .first()
+        .expect("migration entity");
+    let index = entity.indexes().first().expect("migration index");
+    let epoch =
+        riffdb_catalog::compute_index_layout_epoch_v1(bundle.bundle().schema(), entity, index)
+            .expect("migration index layout epoch");
+    riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+        bundle.lineage().clone(),
+        entity.id(),
+        index.id(),
+        riffdb_storage_api::IndexLayoutEpoch::new(epoch),
+    )
+}
+
 #[test]
 fn cached_bundle_bindings_preserve_index_cross_link_verdicts() {
     let path = TestDatabasePath::new("cached-index-bundle-binding");
@@ -1444,7 +1464,7 @@ fn migration_compare_mismatch_rolls_back_the_complete_catalog_batch() {
 
     let substituted = StoredIndexEntryV2::new(
         rows[1].key().clone(),
-        rows[1].schema_binding().clone(),
+        compiled_migration_index_binding(),
         CanonicalRecord::new(vec![(FieldId::first(), CanonicalValue::U64(999))])
             .expect("substituted covered values"),
         compiled_migration_partition(2),

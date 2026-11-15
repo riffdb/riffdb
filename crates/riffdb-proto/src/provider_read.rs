@@ -58,12 +58,16 @@ mod sealed {
                 schema_binding,
                 canonical_covered_values,
                 partition_key,
+                index_schema_binding,
             } = self;
             buffer(index_entry_key);
             buffer(canonical_covered_values);
             buffer(partition_key);
             if let Some(binding) = schema_binding {
                 schema_binding_shape(binding);
+            }
+            if let Some(binding) = index_schema_binding {
+                index_schema_binding_shape(binding);
             }
         }
     }
@@ -221,6 +225,18 @@ mod sealed {
         string(contract_lineage);
         inline(contract_version);
         buffer(contract_bundle_hash);
+    }
+    fn index_schema_binding_shape(binding: &crate::storage::v1::DurableIndexSchemaBindingV1) {
+        let crate::storage::v1::DurableIndexSchemaBindingV1 {
+            contract_lineage,
+            entity_type_id,
+            index_id,
+            index_layout_epoch,
+        } = binding;
+        string(contract_lineage);
+        inline(entity_type_id);
+        inline(index_id);
+        inline(index_layout_epoch);
     }
 }
 /// Closed first-party provider source roles; arbitrary messages cannot opt in.

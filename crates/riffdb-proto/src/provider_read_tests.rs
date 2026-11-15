@@ -109,9 +109,15 @@ fn all_closed_provider_source_roles_preserve_v1_and_v2_decoding() {
     });
     check(wire::StoredIndexEntryV2 {
         index_entry_key: vec![1; 16],
-        schema_binding: entity().schema_binding,
+        schema_binding: None,
         canonical_covered_values: canonical,
         partition_key: vec![1; 16],
+        index_schema_binding: Some(wire::DurableIndexSchemaBindingV1 {
+            contract_lineage: "example".to_owned(),
+            entity_type_id: 1,
+            index_id: 1,
+            index_layout_epoch: 1,
+        }),
     });
 }
 

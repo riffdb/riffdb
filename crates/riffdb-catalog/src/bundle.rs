@@ -36,13 +36,24 @@ use riffdb_contract_ir::{
     GRAMMAR_VERSION_V23, GRAMMAR_VERSION_V24, GRAMMAR_VERSION_V25, GRAMMAR_VERSION_V26,
     MCP_COMMAND_NAME_REGISTRY_VERSION_V2, McpCommandToolNameV2,
 };
-use riffdb_storage_api::{
-    ActiveCatalogPointerV1, CatalogRepository, ExecutablePlanRef, StoredContractBundleV1,
+use riffdb_query_ir::{
+    QueryAccessProgramV1, QueryEntityLineageRuleV1, QueryLineageMaterializationV1,
+    QueryWriterMaterializationV1,
 };
-use riffdb_types::{CommandId, ContractBundleHash, ContractLineage, ContractVersion, PlanHash};
+use riffdb_storage_api::{
+    ActiveCatalogPointerV1, CatalogRepository, DurableKeySchemaBindingV1, ExecutablePlanRef,
+    QueryModuleRepository, ReactiveModuleRepository, StoredContractBundleV1,
+};
+use riffdb_types::{
+    CommandId, ContractBundleHash, ContractLineage, ContractVersion, PlanHash, ReactiveModuleHash,
+};
 
-use crate::lineage::LineageMaterializationProof;
-use crate::{CatalogError, CatalogErrorKind};
+use crate::lineage::{LineageMaterializationProof, RecordOwnerV1, WriterRelation};
+use crate::{
+    CatalogError, CatalogErrorKind, CatalogServingWindowV1, MAX_ACTIVE_SERVING_VERSIONS,
+    ServingVersionMemberV1, ValidatedQueryModule, ValidatedReactiveModule,
+    transition_preserves_serving_floor,
+};
 
 /// Shared enum display-name table for one published contract schema.
 ///
@@ -294,6 +305,7 @@ struct ActiveCatalogPublished {
     pointer: ActiveCatalogPointerV1,
     bundle: ValidatedContractBundle,
     lineage_proof: riffdb_types::OwnedCapacitySharedV1<LineageMaterializationProof>,
+    serving_floor_ordinal: u16,
     active_plans: riffdb_types::OwnedCapacitySharedV1<ActiveCommandPlanMap>,
     lifecycle: riffdb_types::OwnedCapacityLifecycleV1,
 }
@@ -329,6 +341,9 @@ impl ActiveCatalogSnapshot {
                 CatalogErrorKind::InvalidHistoricalEvidence,
             ));
         }
+        let persisted_floor = repository.read_serving_floor_version(pointer.lineage())?;
+        let serving_floor_ordinal =
+            compute_serving_floor_ordinal(lineage_proof.bundles(), persisted_floor)?;
         let active_plans = bundle
             .bundle()
             .commands()
@@ -345,6 +360,7 @@ impl ActiveCatalogSnapshot {
                 pointer,
                 bundle,
                 lineage_proof,
+                serving_floor_ordinal,
                 active_plans: riffdb_types::OwnedCapacitySharedV1::new(ActiveCommandPlanMap {
                     plans: active_plans,
                     lifecycle: riffdb_types::OwnedCapacityLifecycleV1::default(),
@@ -425,6 +441,280 @@ impl ActiveCatalogSnapshot {
             command_plan_hash,
         ))
     }
+
+    /// Lowest admitted contract version in the active serving window (`v_floor`).
+    #[must_use]
+    pub fn serving_floor_version(&self) -> ContractVersion {
+        self.published.lineage_proof.bundles()[usize::from(self.published.serving_floor_ordinal)]
+            .contract_version()
+    }
+
+    /// Consecutive validated bundles in `[v_floor ..= v_active]` in ascending version order.
+    #[must_use]
+    pub fn serving_window_bundles(&self) -> &[ValidatedContractBundle] {
+        &self.published.lineage_proof.bundles()[usize::from(self.published.serving_floor_ordinal)..]
+    }
+
+    /// Resolves a serving-window member bundle by `ContractVersion` within `[v_floor ..= v_active]`.
+    #[must_use]
+    pub fn serving_window_bundle(
+        &self,
+        version: ContractVersion,
+    ) -> Option<&ValidatedContractBundle> {
+        let slice = self.serving_window_bundles();
+        let index = slice
+            .binary_search_by_key(&version, ValidatedContractBundle::contract_version)
+            .ok()?;
+        slice.get(index)
+    }
+
+    /// Resolves a serving-window member bundle by exact `(ContractVersion, ContractBundleHash)`.
+    #[must_use]
+    pub fn serving_window_exact_bundle(
+        &self,
+        version: ContractVersion,
+        bundle_hash: ContractBundleHash,
+    ) -> Option<&ValidatedContractBundle> {
+        self.serving_window_bundle(version)
+            .filter(|bundle| bundle.bundle_hash() == bundle_hash)
+    }
+
+    /// Loads the complete [`CatalogServingWindowV1`] with each member's pinned active query module.
+    pub fn load_serving_window<Q: QueryModuleRepository>(
+        &self,
+        query_repo: &Q,
+    ) -> Result<CatalogServingWindowV1, CatalogError> {
+        let mut members = Vec::with_capacity(self.serving_window_bundles().len());
+        for bundle in self.serving_window_bundles() {
+            let query_module = load_member_active_query_module(query_repo, bundle)?;
+            members.push(ServingVersionMemberV1::new(
+                bundle.clone(),
+                query_module,
+                Vec::new(),
+            )?);
+        }
+        CatalogServingWindowV1::new(members)
+    }
+
+    /// Loads [`CatalogServingWindowV1`] and binds verified reactive modules by hash to their owning members.
+    pub fn load_serving_window_with_reactive<
+        Q: QueryModuleRepository,
+        R: ReactiveModuleRepository,
+    >(
+        &self,
+        query_repo: &Q,
+        reactive_repo: &R,
+        reactive_hashes: &[ReactiveModuleHash],
+    ) -> Result<CatalogServingWindowV1, CatalogError> {
+        let mut reactive_by_version: BTreeMap<ContractVersion, Vec<ValidatedReactiveModule>> =
+            BTreeMap::new();
+        for hash in reactive_hashes {
+            let stored = reactive_repo
+                .read_reactive_module(*hash)?
+                .ok_or_else(|| CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch))?;
+            if stored.contract_lineage() != self.pointer().lineage() {
+                return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
+            }
+            let bundle = self
+                .serving_window_exact_bundle(
+                    stored.contract_version(),
+                    stored.contract_bundle_hash(),
+                )
+                .ok_or_else(|| CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch))?;
+            let mut dependencies = Vec::with_capacity(stored.query_module_hashes().len());
+            for dependency in stored.query_module_hashes() {
+                let stored_query = query_repo
+                    .read_query_module(*dependency)?
+                    .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
+                dependencies.push(
+                    ValidatedQueryModule::from_stored(&stored_query, bundle)
+                        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidBundle))?,
+                );
+            }
+            let validated = ValidatedReactiveModule::from_stored(&stored, bundle, &dependencies)
+                .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
+            reactive_by_version
+                .entry(bundle.contract_version())
+                .or_default()
+                .push(validated);
+        }
+        let mut members = Vec::with_capacity(self.serving_window_bundles().len());
+        for bundle in self.serving_window_bundles() {
+            let query_module = load_member_active_query_module(query_repo, bundle)?;
+            let reactive = reactive_by_version
+                .remove(&bundle.contract_version())
+                .unwrap_or_default();
+            members.push(ServingVersionMemberV1::new(
+                bundle.clone(),
+                query_module,
+                reactive,
+            )?);
+        }
+        CatalogServingWindowV1::new(members)
+    }
+
+    /// Attaches catalog-proved [`QueryLineageMaterializationV1`] rules (`NullFillMask`
+    /// optional-field materialization and allowed lineage writer bindings) to a query
+    /// program bound to any version in `[v_floor ..= v_active]`.
+    pub fn bind_query_program(
+        &self,
+        program: &QueryAccessProgramV1,
+    ) -> Result<QueryAccessProgramV1, CatalogError> {
+        if program.contract().lineage() != self.pointer().lineage() {
+            return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
+        }
+        let Some((executing_ordinal, executing_bundle)) =
+            self.published.lineage_proof.exact_member(
+                program.contract().version(),
+                program.contract().bundle_hash(),
+            )
+        else {
+            return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
+        };
+        if executing_ordinal < self.published.serving_floor_ordinal {
+            return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
+        }
+
+        let mut entities = BTreeSet::new();
+        for access in program.authorization() {
+            let entity = executing_bundle
+                .bundle()
+                .schema()
+                .entities()
+                .iter()
+                .find(|entity| entity.name() == access.entity())
+                .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
+            entities.insert(entity.id());
+        }
+        for step in program.steps() {
+            entities.insert(step.internal_entity_id());
+        }
+
+        let mut entity_rules = Vec::with_capacity(entities.len());
+        for entity_id in entities {
+            let executing_entity = executing_bundle
+                .bundle()
+                .schema()
+                .entity(entity_id)
+                .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
+            let mut allowed_writers = Vec::new();
+            for (writer_index, writer_bundle) in
+                self.published.lineage_proof.bundles().iter().enumerate()
+            {
+                let Some(writer_entity) = writer_bundle.bundle().schema().entity(entity_id) else {
+                    continue;
+                };
+                let keys_compatible = if writer_index <= usize::from(executing_ordinal) {
+                    crate::serving_window::entity_key_layout_compatible(
+                        writer_entity,
+                        executing_entity,
+                    )
+                } else {
+                    crate::serving_window::entity_key_layout_compatible(
+                        executing_entity,
+                        writer_entity,
+                    )
+                };
+                if !keys_compatible {
+                    continue;
+                }
+                let writer_binding = DurableKeySchemaBindingV1::new(
+                    writer_bundle.lineage().clone(),
+                    writer_bundle.contract_version(),
+                    writer_bundle.bundle_hash(),
+                );
+                let Ok((relation, mask)) = self.published.lineage_proof.writer_materialization(
+                    RecordOwnerV1::Entity(entity_id),
+                    &writer_binding,
+                    executing_ordinal,
+                ) else {
+                    continue;
+                };
+                let mut null_fill_fields = Vec::new();
+                let mut fields_compatible = true;
+                for (position, schema_field) in
+                    executing_entity.record().fields().iter().enumerate()
+                {
+                    let eligible = mask.as_ref().is_some_and(|m| m.allows(position));
+                    if eligible {
+                        if relation != WriterRelation::Ancestor
+                            || !schema_field.value_type().is_optional()
+                        {
+                            fields_compatible = false;
+                            break;
+                        }
+                        null_fill_fields.push(schema_field.id());
+                    } else if !writer_entity.record().field(schema_field.id()).is_some_and(
+                        |writer_field| writer_field.value_type() == schema_field.value_type(),
+                    ) {
+                        fields_compatible = false;
+                        break;
+                    }
+                }
+                if fields_compatible {
+                    allowed_writers.push(QueryWriterMaterializationV1::new(
+                        writer_bundle.contract_version(),
+                        writer_bundle.bundle_hash(),
+                        null_fill_fields,
+                    ));
+                }
+            }
+            entity_rules.push(QueryEntityLineageRuleV1::new(entity_id, allowed_writers));
+        }
+
+        let materialization =
+            QueryLineageMaterializationV1::new(self.pointer().bundle_hash(), entity_rules);
+        Ok(program
+            .clone()
+            .with_lineage_materialization(materialization))
+    }
+}
+
+fn compute_serving_floor_ordinal(
+    bundles: &[ValidatedContractBundle],
+    persisted_floor: Option<ContractVersion>,
+) -> Result<u16, CatalogError> {
+    let Some(active_index) = bundles.len().checked_sub(1) else {
+        return Err(CatalogError::new(
+            CatalogErrorKind::InvalidHistoricalEvidence,
+        ));
+    };
+    let mut floor_index = 0usize;
+    for index in 0..active_index {
+        if !transition_preserves_serving_floor(&bundles[index], &bundles[index + 1]) {
+            floor_index = index + 1;
+        }
+    }
+    let cap_floor = (active_index + 1).saturating_sub(MAX_ACTIVE_SERVING_VERSIONS);
+    floor_index = floor_index.max(cap_floor);
+    if let Some(persisted) = persisted_floor {
+        let persisted_index = bundles
+            .binary_search_by_key(&persisted, ValidatedContractBundle::contract_version)
+            .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+        floor_index = floor_index.max(persisted_index);
+    }
+    u16::try_from(floor_index)
+        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))
+}
+
+fn load_member_active_query_module<Q: QueryModuleRepository>(
+    query_repo: &Q,
+    bundle: &ValidatedContractBundle,
+) -> Result<Option<ValidatedQueryModule>, CatalogError> {
+    let Some(pointer) = query_repo.read_active_query_module(
+        bundle.lineage(),
+        bundle.contract_version(),
+        bundle.bundle_hash(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let stored = query_repo
+        .read_query_module(pointer.module_hash())?
+        .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+    let validated = ValidatedQueryModule::from_stored(&stored, bundle)
+        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+    Ok(Some(validated))
 }
 
 fn map_stored_lineage_error(error: CatalogError) -> CatalogError {

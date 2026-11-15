@@ -129,7 +129,7 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredIndexEntryV2",
-        "1be795682748d69f9da74f2d9697dd9a041b7c5e642f757fe4daf902e78368f8",
+        "686e4fc853fddaceef9365d6fd433512f9752f11c842f71491e07efc074d761d",
     ),
     (
         "riffdb.storage.v1.StoredRecordRegistryV2",
@@ -512,7 +512,7 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredIndexEntryV2",
-        "1be795682748d69f9da74f2d9697dd9a041b7c5e642f757fe4daf902e78368f8",
+        "686e4fc853fddaceef9365d6fd433512f9752f11c842f71491e07efc074d761d",
     ),
     (
         "riffdb.storage.v1.StoredIndexGenerationV2",

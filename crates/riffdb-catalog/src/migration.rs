@@ -13,8 +13,9 @@ use riffdb_invariant::{
     EvaluationError, ExpressionValueSource, evaluate_expression, evaluate_predicate,
 };
 use riffdb_storage_api::{
-    CatalogRepository, DurableKeySchemaBindingV1, EntityTarget, MigrationScanCursor,
-    MigrationStageError, MigrationStagePort, StoredEntityRecordV1, StoredIndexEntryV2,
+    CatalogRepository, DurableIndexSchemaBindingV1, DurableKeySchemaBindingV1, EntityTarget,
+    IndexLayoutEpoch, MigrationScanCursor, MigrationStageError, MigrationStagePort,
+    StoredEntityRecordV1, StoredIndexEntryV2,
 };
 use riffdb_types::{
     AggregateTypeId, CanonicalList, CanonicalRecord, CanonicalValue, ContractBundleHash,
@@ -1483,6 +1484,22 @@ enum GateAStepKey {
     Conflict(AggregateTypeId),
 }
 
+pub(crate) fn is_migration_authorized_edge(
+    parent: &riffdb_contract_ir::ContractBundle,
+    candidate: &riffdb_contract_ir::ContractBundle,
+) -> bool {
+    let report = candidate.compatibility();
+    !matches!(
+        report.overall(),
+        CompatibilityClass::Compatible | CompatibilityClass::RequiresExplicitVersion
+    ) && !report.entries().is_empty()
+        && supported_gate_c_schema_diff(parent, candidate)
+        && report
+            .entries()
+            .iter()
+            .all(|entry| migration_compatible_finding(entry, parent, candidate))
+}
+
 fn migration_compatible_finding(
     entry: &CompatibilityEntry,
     parent: &riffdb_contract_ir::ContractBundle,
@@ -2204,17 +2221,28 @@ fn derive_indexes(
     if !rebuild_all && required.is_none() {
         return Ok(Vec::new());
     }
-    let binding = DurableKeySchemaBindingV1::new(
-        plan.candidate.lineage().clone(),
-        plan.candidate.contract_version(),
-        plan.candidate.bundle_hash(),
-    );
     entity
         .indexes()
         .iter()
         .filter(|index| rebuild_all || required.is_some_and(|ids| ids.contains(&index.id())))
         .map(|index| {
             let index_id = index.id();
+            let layout_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(
+                plan.candidate.bundle().schema(),
+                entity,
+                index,
+            )
+            .map_err(|_| {
+                MigrationFinding::new(migration_finding_code::INDEX_INVALID)
+                    .entity(entity.id())
+                    .with_index(index_id)
+            })?;
+            let binding = DurableIndexSchemaBindingV1::new(
+                plan.candidate.lineage().clone(),
+                entity.id(),
+                index_id,
+                IndexLayoutEpoch::new(layout_epoch),
+            );
             let values = riffdb_contract_ir::encode_operational_index_values_v1(index, record)
                 .map_err(|_| {
                     MigrationFinding::new(migration_finding_code::INDEX_INVALID)
@@ -2238,13 +2266,11 @@ fn derive_indexes(
                         .entity(entity.id())
                         .with_index(index_id)
                 })?;
-            StoredIndexEntryV2::new(key, binding.clone(), covered, partition.clone()).map_err(
-                |_| {
-                    MigrationFinding::new(migration_finding_code::INDEX_INVALID)
-                        .entity(entity.id())
-                        .with_index(index_id)
-                },
-            )
+            StoredIndexEntryV2::new(key, binding, covered, partition.clone()).map_err(|_| {
+                MigrationFinding::new(migration_finding_code::INDEX_INVALID)
+                    .entity(entity.id())
+                    .with_index(index_id)
+            })
         })
         .collect()
 }

@@ -371,6 +371,15 @@ pub trait CatalogRepository {
     ) -> Result<Option<StoredContractMigrationEdgeV1>, StorageError> {
         Ok(None)
     }
+
+    /// Resolves an explicit operator-retired or migration-advanced serving
+    /// floor version for `lineage`, if persisted.
+    fn read_serving_floor_version(
+        &self,
+        _lineage: &ContractLineage,
+    ) -> Result<Option<ContractVersion>, StorageError> {
+        Ok(None)
+    }
 }
 
 /// Coordinator-only typed catalog activation transition.

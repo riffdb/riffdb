@@ -3209,6 +3209,17 @@ pub struct StoredIndexGenerationV2 {
     pub generation: u64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DurableIndexSchemaBindingV1 {
+    #[prost(string, tag = "1")]
+    pub contract_lineage: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub entity_type_id: u32,
+    #[prost(uint32, tag = "3")]
+    pub index_id: u32,
+    #[prost(uint64, tag = "4")]
+    pub index_layout_epoch: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredIndexEntryV2 {
     #[prost(bytes = "vec", tag = "1")]
     pub index_entry_key: ::prost::alloc::vec::Vec<u8>,
@@ -3218,6 +3229,8 @@ pub struct StoredIndexEntryV2 {
     pub canonical_covered_values: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "4")]
     pub partition_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    pub index_schema_binding: ::core::option::Option<DurableIndexSchemaBindingV1>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredApplicationInstallationCampaignV1 {

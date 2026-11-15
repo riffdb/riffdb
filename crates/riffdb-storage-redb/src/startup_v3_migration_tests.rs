@@ -28,7 +28,7 @@ fn migration_store_with_confirmation(
             if confirm_last && offset == 1 {
                 let current = StoredIndexEntryV2::new(
                     row.key().clone(),
-                    row.schema_binding().clone(),
+                    compiled_migration_index_binding(),
                     row.covered_values().clone(),
                     compiled_migration_partition(2),
                 )
@@ -213,7 +213,7 @@ fn actual_v3_epoch_generation_repair_receipts_put_delete_and_marker_in_original_
     let row = compiled_migration_legacy_row(1);
     let current = StoredIndexEntryV2::new(
         row.key().clone(),
-        row.schema_binding().clone(),
+        compiled_migration_index_binding(),
         row.covered_values().clone(),
         compiled_migration_partition(1),
     )
@@ -315,7 +315,7 @@ fn actual_v3_migration_stale_compare_aborts_prior_row_rewrite_and_receipt() {
     let row = compiled_migration_legacy_row(2);
     let replacement = StoredIndexEntryV2::new(
         row.key().clone(),
-        row.schema_binding().clone(),
+        compiled_migration_index_binding(),
         CanonicalRecord::new(vec![(FieldId::first(), CanonicalValue::U64(999))]).unwrap(),
         compiled_migration_partition(2),
     )

@@ -640,7 +640,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.message_type.len())
             .sum::<usize>(),
-        229,
+        230,
         "exact top-level semantic messages, StoredEnvelope and registry support"
     );
     assert_eq!(
@@ -1512,7 +1512,7 @@ fn tag_67_successor_registry_digest_is_frozen() {
         .collect::<String>();
     assert_eq!(
         actual,
-        "9c44ee378921101a16324eb22326c26c048eddab0fcfe5cb9a1408890a5f54ed"
+        "ef73ce5653874c3d03bc5ab9b19ae47832eb51a949170d39c0a95cdae34b253c"
     );
 }
 
@@ -2339,7 +2339,7 @@ fn legacy_durable_schema_hashes_are_frozen_source_literals() {
         ),
         (
             "riffdb.storage.v1.StoredIndexEntryV2",
-            "1be795682748d69f9da74f2d9697dd9a041b7c5e642f757fe4daf902e78368f8",
+            "686e4fc853fddaceef9365d6fd433512f9752f11c842f71491e07efc074d761d",
         ),
         (
             "riffdb.storage.v1.StoredRecordRegistryV2",
@@ -2544,7 +2544,7 @@ fn registry_completion_descriptor_is_exact_and_predecessor_digest_remains_frozen
         .collect::<String>();
     assert_eq!(
         digest_hex,
-        "a141b765c2d468a7c270461553aad6a56f9d2af3a0e4f63027151227ed4b40a3"
+        "a11ee30947b58d6d20e33286a9545ac5b67baf629993d3ba701a99bb4d5ebc5a"
     );
     assert_ne!(digest, record_registry_digest());
 }

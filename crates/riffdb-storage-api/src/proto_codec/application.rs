@@ -149,11 +149,21 @@ pub(super) fn entity_from_proto(
 }
 
 pub(super) fn index_entry_to_proto(value: &StoredIndexEntryV2) -> wire::StoredIndexEntryV2 {
+    let (schema_binding, index_schema_binding) = match value.legacy_key_binding() {
+        Some(legacy) => (Some(binding_to_proto(legacy)), None),
+        None => (
+            None,
+            Some(super::common::index_binding_to_proto(
+                value.schema_binding(),
+            )),
+        ),
+    };
     wire::StoredIndexEntryV2 {
         index_entry_key: value.key().as_bytes().to_vec(),
-        schema_binding: Some(binding_to_proto(value.schema_binding())),
+        schema_binding,
         canonical_covered_values: value.covered_values_encoded().to_vec(),
         partition_key: value.partition_key().as_bytes().to_vec(),
+        index_schema_binding,
     }
 }
 
@@ -171,13 +181,30 @@ fn legacy_index_entry_from_proto(
 pub(super) fn index_entry_from_proto(
     value: wire::StoredIndexEntryV2,
 ) -> Result<StoredIndexEntryV2, DurableCodecError> {
-    storage_result(StoredIndexEntryV2::from_verified_canonical_covered_values(
-        IndexEntryKey::from_bytes(value.index_entry_key)
-            .map_err(|_| DurableCodecError::corrupt())?,
-        binding_from_proto(require(value.schema_binding)?)?,
-        verified_canonical_record_from_bytes(&value.canonical_covered_values)?,
-        PartitionKey::from_bytes(value.partition_key).map_err(|_| DurableCodecError::corrupt())?,
-    ))
+    let key = IndexEntryKey::from_bytes(value.index_entry_key)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    let covered = verified_canonical_record_from_bytes(&value.canonical_covered_values)?;
+    let partition =
+        PartitionKey::from_bytes(value.partition_key).map_err(|_| DurableCodecError::corrupt())?;
+    match (value.schema_binding, value.index_schema_binding) {
+        (None, Some(index_binding)) => {
+            storage_result(StoredIndexEntryV2::from_verified_canonical_covered_values(
+                key,
+                super::common::index_binding_from_proto(index_binding)?,
+                covered,
+                partition,
+            ))
+        }
+        (Some(legacy_binding), None) => storage_result(
+            StoredIndexEntryV2::from_legacy_verified_canonical_covered_values(
+                key,
+                binding_from_proto(legacy_binding)?,
+                covered,
+                partition,
+            ),
+        ),
+        (None, None) | (Some(_), Some(_)) => Err(DurableCodecError::corrupt()),
+    }
 }
 
 pub(super) fn index_epoch_to_proto(value: &StoredIndexEpochV1) -> wire::StoredIndexGenerationV2 {
@@ -581,12 +608,31 @@ pub fn decode_index_migration_row(
 fn conservative_index_v2_envelope_charge(
     row: &IndexMigrationSemanticRow,
 ) -> Result<crate::EncodedContentCharge, DurableCodecError> {
+    let (schema_binding, index_schema_binding) = match row {
+        IndexMigrationSemanticRow::V1(v1) => (
+            None,
+            Some(wire::DurableIndexSchemaBindingV1 {
+                contract_lineage: v1.schema_binding().lineage().as_str().to_owned(),
+                entity_type_id: u32::MAX,
+                index_id: v1.key().index_id().get(),
+                index_layout_epoch: u64::MAX,
+            }),
+        ),
+        IndexMigrationSemanticRow::V2(v2) => match v2.legacy_key_binding() {
+            Some(legacy) => (Some(binding_to_proto(legacy)), None),
+            None => (
+                None,
+                Some(super::common::index_binding_to_proto(v2.schema_binding())),
+            ),
+        },
+    };
     let message = wire::StoredIndexEntryV2 {
         index_entry_key: row.key().as_bytes().to_vec(),
-        schema_binding: Some(binding_to_proto(row.schema_binding())),
+        schema_binding,
         canonical_covered_values: encode_canonical_record(row.covered_values())
             .map_err(|_| DurableCodecError::invariant())?,
         partition_key: vec![0; MAX_KEY_BYTES],
+        index_schema_binding,
     };
     let schema = riffdb_proto::durable::current_record_schema(INDEX_ENTRY)
         .ok_or_else(DurableCodecError::invariant)?;

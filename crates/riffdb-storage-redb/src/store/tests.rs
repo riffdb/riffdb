@@ -830,7 +830,14 @@ fn install_pre_generation_fixture(path: &Path) {
     );
     let entry = StoredIndexEntryV2::new(
         index_key.clone(),
-        binding.clone(),
+        riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+            binding.lineage().clone(),
+            EntityTypeId::first(),
+            index_id,
+            riffdb_storage_api::IndexLayoutEpoch::new(
+                std::num::NonZeroU64::new(1).expect("nonzero"),
+            ),
+        ),
         CanonicalRecord::new(Vec::new()).expect("covered values"),
         partition,
     )
@@ -1861,7 +1868,14 @@ fn current_digest_still_runs_index_generation_row_repair() {
     );
     let entry = StoredIndexEntryV2::new(
         index_key.clone(),
-        binding.clone(),
+        riffdb_storage_api::DurableIndexSchemaBindingV1::new(
+            binding.lineage().clone(),
+            EntityTypeId::first(),
+            index_id,
+            riffdb_storage_api::IndexLayoutEpoch::new(
+                std::num::NonZeroU64::new(1).expect("nonzero"),
+            ),
+        ),
         CanonicalRecord::new(Vec::new()).expect("covered values"),
         partition,
     )

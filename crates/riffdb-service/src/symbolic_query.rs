@@ -77,7 +77,7 @@ use crate::command_operations::{SubmittedValueMaterializationError, materialize_
 use crate::orchestration::AuditScope;
 use crate::query_discovery_operations::{
     finish_discovery_result, finish_failure, finish_success, prepare_selected_contract,
-    read_active_query_module_for_discovery,
+    prepare_selected_contract_for_query, read_active_query_module_for_discovery,
 };
 use crate::wait::{ControlledWaitError, wait_with_control};
 use crate::{
@@ -3301,14 +3301,22 @@ async fn execute_named_query(
         }
         _ => None,
     };
-    let (bundle, module, query_index) = if let Some(resolution) = fast_resolution {
+    let (bundle, active_snapshot, module, query_index) = if let Some(resolution) = fast_resolution {
         let (bundle, module, query_index) = resolution.into_parts();
         ensure_selected_hash(&request.contract, &bundle)?;
-        (bundle, module, query_index)
+        let active_snapshot = service
+            .providers
+            .catalog
+            .try_cached_active_catalog(context.control());
+        (bundle, active_snapshot, module, query_index)
     } else {
-        let bundle =
-            prepare_selected_contract(&service, &context, request.contract.selection(), OPERATION)
-                .await?;
+        let (bundle, active_snapshot) = prepare_selected_contract_for_query(
+            &service,
+            &context,
+            request.contract.selection(),
+            OPERATION,
+        )
+        .await?;
         ensure_selected_hash(&request.contract, &bundle)?;
         let module = load_query_module(
             &service,
@@ -3334,7 +3342,7 @@ async fn execute_named_query(
                     ApplicationErrorCode::QueryUnavailable,
                 )
             })?;
-        (bundle, module, query_index)
+        (bundle, active_snapshot, module, query_index)
     };
     let module_hash = module.identity();
     let query = &module.module().queries()[query_index];
@@ -3518,6 +3526,7 @@ async fn execute_named_query(
         service,
         context,
         bundle,
+        active_snapshot,
         program,
         aggregates,
         query.shared_document(),
@@ -6556,6 +6565,11 @@ pub(crate) async fn execute_reimport_observation(
     let program = query
         .select_program(&presence)
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    let program = riffdb_types::OwnedCapacitySharedV1::new(
+        catalog
+            .bind_query_program(&program)
+            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?,
+    );
     let aggregates = query
         .operational_family()
         .map_or_else(|| Arc::from([]), |family| Arc::from(family.aggregates()));
@@ -6748,7 +6762,7 @@ async fn execute_query(
     request: ExecuteSymbolicQueryRequest,
 ) -> ServiceResult<ExecuteSymbolicQueryResult> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ExecuteQuery;
-    let bundle = prepare_selected_contract(
+    let (bundle, active_snapshot) = prepare_selected_contract_for_query(
         &service,
         &context,
         request.contract().selection(),
@@ -6766,6 +6780,7 @@ async fn execute_query(
         service,
         context,
         bundle,
+        active_snapshot,
         riffdb_types::OwnedCapacitySharedV1::new(compiled.program),
         CompiledQueryAggregates::Empty,
         Arc::new(compiled.document),
@@ -7203,6 +7218,7 @@ async fn execute_compiled_query(
     service: Arc<RiffDbServiceInner>,
     context: RequestContext,
     bundle: riffdb_catalog::ValidatedContractBundle,
+    active_snapshot: Option<riffdb_catalog::ActiveCatalogSnapshot>,
     program: riffdb_types::OwnedCapacitySharedV1<QueryAccessProgramV1>,
     aggregates: CompiledQueryAggregates,
     document: Arc<Document>,
@@ -7221,6 +7237,16 @@ async fn execute_compiled_query(
     if program.steps().len() > MAX_SYMBOLIC_QUERY_STEPS {
         return Err(validation_failure(ValidationCode::InvalidValue));
     }
+    let program = if let Some(active) = active_snapshot.as_ref()
+        && active.pointer().lineage() == program.contract().lineage()
+    {
+        let bound = active
+            .bind_query_program(&program)
+            .map_err(|_| PublicError::contract_mismatch(active.pointer().contract_version()))?;
+        riffdb_types::OwnedCapacitySharedV1::new(bound)
+    } else {
+        program
+    };
     // Candidate sources must observe one admission-fenced participant set.
     // This is compiler-derived consistency, never an optional caller
     // downgrade. Ordinary queries preserve the submitted consistency mode.

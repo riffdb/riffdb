@@ -361,7 +361,8 @@ impl StoredIndexEntryV1 {
 #[derive(Clone, Eq, PartialEq)]
 pub struct StoredIndexEntryV2 {
     key: IndexEntryKey,
-    schema_binding: DurableKeySchemaBindingV1,
+    schema_binding: crate::DurableIndexSchemaBindingV1,
+    legacy_key_binding: Option<DurableKeySchemaBindingV1>,
     covered_values: CanonicalRecord,
     covered_values_encoded: Arc<[u8]>,
     partition_key: PartitionKey,
@@ -373,10 +374,13 @@ impl StoredIndexEntryV2 {
     /// Constructs a bounded canonical current index-entry record.
     pub fn new(
         key: IndexEntryKey,
-        schema_binding: DurableKeySchemaBindingV1,
+        schema_binding: crate::DurableIndexSchemaBindingV1,
         covered_values: CanonicalRecord,
         partition_key: PartitionKey,
     ) -> Result<Self, StorageValueError> {
+        if schema_binding.index_id() != key.index_id() {
+            return Err(StorageValueError::IdentityMismatch);
+        }
         let covered_values_encoded = encode_canonical_record(&covered_values)
             .map_err(|error| canonical_codec_storage_error(&error))?;
         if covered_values_encoded.len() > MAX_CANONICAL_DOCUMENT_BYTES {
@@ -385,6 +389,7 @@ impl StoredIndexEntryV2 {
         let record = Self {
             key,
             schema_binding,
+            legacy_key_binding: None,
             covered_values,
             covered_values_encoded: Arc::from(covered_values_encoded),
             partition_key,
@@ -403,10 +408,13 @@ impl StoredIndexEntryV2 {
     /// second time. Every check [`Self::new`] performs is preserved.
     pub(crate) fn from_verified_canonical_covered_values(
         key: IndexEntryKey,
-        schema_binding: DurableKeySchemaBindingV1,
+        schema_binding: crate::DurableIndexSchemaBindingV1,
         covered_values: VerifiedCanonicalRecordV1,
         partition_key: PartitionKey,
     ) -> Result<Self, StorageValueError> {
+        if schema_binding.index_id() != key.index_id() {
+            return Err(StorageValueError::IdentityMismatch);
+        }
         let (covered_values, covered_values_encoded) = covered_values.into_parts();
         if covered_values_encoded.len() > MAX_CANONICAL_DOCUMENT_BYTES {
             return Err(StorageValueError::LimitExceeded);
@@ -414,6 +422,36 @@ impl StoredIndexEntryV2 {
         let record = Self {
             key,
             schema_binding,
+            legacy_key_binding: None,
+            covered_values,
+            covered_values_encoded: Arc::from(covered_values_encoded),
+            partition_key,
+            provider_encoded: ProviderIndexEncodedCaptureV1::default(),
+        };
+        let _ = record.semantic_bytes()?;
+        Ok(record)
+    }
+
+    pub(crate) fn from_legacy_verified_canonical_covered_values(
+        key: IndexEntryKey,
+        legacy_key_binding: DurableKeySchemaBindingV1,
+        covered_values: VerifiedCanonicalRecordV1,
+        partition_key: PartitionKey,
+    ) -> Result<Self, StorageValueError> {
+        let (covered_values, covered_values_encoded) = covered_values.into_parts();
+        if covered_values_encoded.len() > MAX_CANONICAL_DOCUMENT_BYTES {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        let schema_binding = crate::DurableIndexSchemaBindingV1::new(
+            legacy_key_binding.lineage().clone(),
+            riffdb_types::EntityTypeId::new(1).expect("non-zero placeholder entity id"),
+            key.index_id(),
+            crate::IndexLayoutEpoch::new(std::num::NonZeroU64::MIN),
+        );
+        let record = Self {
+            key,
+            schema_binding,
+            legacy_key_binding: Some(legacy_key_binding),
             covered_values,
             covered_values_encoded: Arc::from(covered_values_encoded),
             partition_key,
@@ -429,10 +467,16 @@ impl StoredIndexEntryV2 {
         &self.key
     }
 
-    /// Borrows the exact retained bundle owning this persisted key post-image.
+    /// Borrows the stable physical index-layout binding owning this post-image.
     #[must_use]
-    pub const fn schema_binding(&self) -> &DurableKeySchemaBindingV1 {
+    pub const fn schema_binding(&self) -> &crate::DurableIndexSchemaBindingV1 {
         &self.schema_binding
+    }
+
+    /// Borrows the legacy exact-bundle binding when decoded from a pre-WP-935 V2 row.
+    #[must_use]
+    pub const fn legacy_key_binding(&self) -> Option<&DurableKeySchemaBindingV1> {
+        self.legacy_key_binding.as_ref()
     }
 
     /// Borrows the complete canonical covered-value record.
@@ -467,8 +511,12 @@ impl StoredIndexEntryV2 {
 
     pub(crate) fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
         let covered_bytes = framed_bytes(self.covered_values_encoded.len())?;
+        let binding_bytes = match &self.legacy_key_binding {
+            Some(legacy) => legacy.semantic_bytes()?,
+            None => self.schema_binding.semantic_bytes()?,
+        };
         framed_bytes(self.key.as_bytes().len())?
-            .checked_add(self.schema_binding.semantic_bytes()?)
+            .checked_add(binding_bytes)
             .and_then(|value| value.checked_add(covered_bytes))
             .and_then(|value| {
                 value.checked_add(framed_bytes(self.partition_key.as_bytes().len()).ok()?)
@@ -3428,7 +3476,9 @@ fn validate_post_image_bindings(
     if entries.iter().any(|entry| match entry {
         IndexEntryMutationV1::Delete(_) => false,
         IndexEntryMutationV1::Put(record) => {
-            !record.schema_binding().matches_plan(plan)
+            !record
+                .schema_binding()
+                .matches_plan_and_index(plan, record.key().index_id())
                 || !index_entry_partition_is_admissible(record.partition_key(), command_partition)
         }
     }) || epochs

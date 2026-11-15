@@ -9,7 +9,7 @@ use riffdb_types::{
 };
 
 use crate::{
-    DurableKeySchemaBindingV1, EncodedPageItem, EntityTarget, IdempotencyIdentity,
+    DurableIndexSchemaBindingV1, EncodedPageItem, EntityTarget, IdempotencyIdentity,
     IndexEpochPosition, IndexRangeEntry, IndexRangeTarget, MAX_COMMIT_SCAN_PAGE_BYTES,
     MAX_INDEX_PARTITION_FILTER_BYTES, MAX_INDEX_PARTITION_FILTER_KEYS, MAX_SCAN_PAGE_BYTES,
     MAX_SCAN_PAGE_ENTRIES, StorageError, StorageErrorKind, StorageValueError, StoredCommitRecordV1,
@@ -251,7 +251,7 @@ impl IndexPartitionFilter {
     #[must_use]
     pub fn allows(
         &self,
-        schema_binding: &DurableKeySchemaBindingV1,
+        schema_binding: &DurableIndexSchemaBindingV1,
         partition_key: &PartitionKey,
     ) -> bool {
         if schema_binding.lineage() != &self.target_lineage {
@@ -929,23 +929,26 @@ redacted_debug!(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use riffdb_types::{
-        AggregateTypeId, CanonicalRecord, ContractBundleHash, ContractVersion, EntityKeyBuilder,
-        EntityTypeId, IndexEntryKeyBuilder, IndexId, PartitionKeyBuilder,
+        AggregateTypeId, CanonicalRecord, EntityKeyBuilder, EntityTypeId, IndexEntryKeyBuilder,
+        IndexId, PartitionKeyBuilder,
     };
 
     use super::*;
-    use crate::{EncodedContentCharge, IndexRangePrefixBuilder};
+    use crate::{EncodedContentCharge, IndexLayoutEpoch, IndexRangePrefixBuilder};
 
     fn lineage(value: &str) -> ContractLineage {
         ContractLineage::new(value).expect("lineage")
     }
 
-    fn binding(value: &str) -> DurableKeySchemaBindingV1 {
-        DurableKeySchemaBindingV1::new(
+    fn binding(value: &str) -> DurableIndexSchemaBindingV1 {
+        DurableIndexSchemaBindingV1::new(
             lineage(value),
-            ContractVersion::new(1).expect("version"),
-            ContractBundleHash::from_bytes([0x11; 32]),
+            EntityTypeId::new(1).expect("entity type"),
+            IndexId::new(1).expect("index"),
+            IndexLayoutEpoch::new(NonZeroU64::MIN),
         )
     }
 

@@ -1800,6 +1800,7 @@ dependencies = [
  "riffdb-invariant",
  "riffdb-observability",
  "riffdb-query-compiler",
+ "riffdb-query-ir",
  "riffdb-query-module",
  "riffdb-riffql-syntax",
  "riffdb-storage-api",

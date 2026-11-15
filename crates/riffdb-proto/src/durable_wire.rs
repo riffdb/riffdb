@@ -196,6 +196,9 @@ shape!(SCHEMA_BINDING: DurableKeySchemaBindingV1 [
     string(1, MAX_TEXT_ID_BYTES),
     fixed_bytes(3, 32),
 ]);
+shape!(INDEX_SCHEMA_BINDING: DurableIndexSchemaBindingV1 [
+    string(1, MAX_TEXT_ID_BYTES),
+]);
 shape!(IDEMPOTENCY_DIGEST: IdempotencyKeyDigestV1 [fixed_bytes(3, 32)]);
 shape!(IDEMPOTENCY_IDENTITY: IdempotencyIdentityV1 [
     fixed_bytes(1, 16),
@@ -243,6 +246,7 @@ shape!(INDEX_ENTRY_V2 [
     message(2, &SCHEMA_BINDING),
     bytes(3, MAX_DOCUMENT_BYTES),
     bytes(4, MAX_KEY_BYTES),
+    message(5, &INDEX_SCHEMA_BINDING),
 ]);
 shape!(INDEX_EPOCH [
     bytes(1, MAX_KEY_BYTES),

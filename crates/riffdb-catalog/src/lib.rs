@@ -27,6 +27,7 @@ mod projection_provider;
 mod projection_source_capture;
 mod query_module;
 mod reactive_module;
+mod serving_window;
 
 pub use application_catalog::*;
 pub use bundle::*;
@@ -47,3 +48,5 @@ pub use projection_provider::*;
 pub use projection_source_capture::*;
 pub use query_module::*;
 pub use reactive_module::*;
+pub use riffdb_contract_ir::compute_index_layout_epoch_v1;
+pub use serving_window::*;

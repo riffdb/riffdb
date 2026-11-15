@@ -1,7 +1,7 @@
 //! Test-only extraction of the existing compiled storage-recovery fixture.
 //! Application mutations still pass through the actual admitted coordinator.
 use crate::RedbOperationalPorts;
-use riffdb_catalog::ValidatedContractBundle;
+use riffdb_catalog::{ValidatedContractBundle, compute_index_layout_epoch_v1};
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_storage_api::*;
 use riffdb_types::*;

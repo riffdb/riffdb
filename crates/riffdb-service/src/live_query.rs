@@ -946,6 +946,11 @@ async fn prepare_live_query(
     let program = named_query
         .shared_ordinary_program()
         .ok_or_else(invalid_live_query_request)?;
+    let program = riffdb_types::OwnedCapacitySharedV1::new(
+        catalog
+            .bind_query_program(&program)
+            .map_err(|_| invalid_live_query_request())?,
+    );
     let live_plan = LiveQueryPlanV1::derive(&program, *update_mode, patch_key)
         .map_err(|_| invalid_live_query_request())?;
     let dependencies = bind_live_query_dependencies(&program, selection.parameters())

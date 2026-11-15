@@ -266,6 +266,21 @@ pub fn downgrade_all_index_rows_to_v1_fixture(path: &Path) -> Result<usize, Stor
     let database = Database::create(path).map_err(database_error)?;
     let transaction = database.begin_write().map_err(transaction_error)?;
     let replacements = {
+        let active_table = transaction
+            .open_table(CATALOG_ACTIVE)
+            .map_err(table_error)?;
+        let active_bytes = active_table
+            .get(CATALOG_ACTIVE_KEY.as_slice())
+            .map_err(precommit_storage_error)?
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let active_pointer = crate::codec::decode_active_catalog_pointer_v1(active_bytes.value())?
+            .into_parts()
+            .0;
+        let legacy_binding = riffdb_storage_api::DurableKeySchemaBindingV1::new(
+            active_pointer.lineage().clone(),
+            active_pointer.contract_version(),
+            active_pointer.bundle_hash(),
+        );
         let table = transaction
             .open_table(SECONDARY_INDEXES)
             .map_err(table_error)?;
@@ -276,12 +291,14 @@ pub fn downgrade_all_index_rows_to_v1_fixture(path: &Path) -> Result<usize, Stor
                 riffdb_types::IndexEntryKey::from_bytes(physical_key.value().to_vec())
                     .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
             let current = crate::codec::decode_index_entry_v2(envelope.value())?;
-            if current.value().key() != &physical_key {
+            if current.value().key() != &physical_key
+                || current.value().schema_binding().lineage() != legacy_binding.lineage()
+            {
                 return Err(storage_error(StorageErrorKind::CorruptData));
             }
             let legacy = StoredIndexEntryV1::new(
                 physical_key.clone(),
-                current.value().schema_binding().clone(),
+                legacy_binding.clone(),
                 current.value().covered_values().clone(),
             )
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;

@@ -125,9 +125,15 @@ fn one_maximum_valid_row_and_replacement_fit_the_migration_page_bound() {
     let evidence = decode_index_migration_row(&physical_key, legacy_envelope.as_bytes())
         .expect("maximum row has a bounded replacement reservation");
 
+    let replacement_binding = crate::DurableIndexSchemaBindingV1::new(
+        binding.lineage().clone(),
+        riffdb_types::EntityTypeId::new(u32::MAX).expect("max entity type"),
+        physical_key.index_id(),
+        crate::IndexLayoutEpoch::new(std::num::NonZeroU64::MAX),
+    );
     let replacement = StoredIndexEntryV2::new(
         physical_key,
-        binding,
+        replacement_binding,
         covered_values,
         maximum_partition_key(),
     )

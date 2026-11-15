@@ -1123,9 +1123,22 @@ fn sizing_affected_entity_len(
 }
 
 fn sizing_index_entry_len(value: &crate::StoredIndexEntryV2) -> Result<usize, DurableCodecError> {
+    let binding_field = match value.legacy_key_binding() {
+        Some(legacy) => message_field_len(2, binding_to_proto(legacy).encoded_len()),
+        None => {
+            let binding = value.schema_binding();
+            let binding_len = sum_proto_fields([
+                bytes_field_len(1, binding.lineage().as_bytes().len()),
+                varint_field_len(2, u64::from(binding.entity_type_id().get())),
+                varint_field_len(3, u64::from(binding.index_id().get())),
+                varint_field_len(4, binding.index_layout_epoch().get()),
+            ])?;
+            message_field_len(5, binding_len)
+        }
+    };
     sum_proto_fields([
         bytes_field_len(1, value.key().as_bytes().len()),
-        message_field_len(2, binding_to_proto(value.schema_binding()).encoded_len()),
+        binding_field,
         bytes_field_len(3, value.covered_values_encoded_len()),
         bytes_field_len(4, value.partition_key().as_bytes().len()),
     ])

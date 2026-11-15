@@ -477,13 +477,7 @@ fn validate_forward_edge(
         || parent_reference.contract_version() != parent.contract_version()
         || parent_reference.bundle_hash() != parent.bundle_hash()
         || if migrated {
-            candidate.bundle().compatibility().overall() != CompatibilityClass::RequiresMigration
-                || candidate
-                    .bundle()
-                    .compatibility()
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.class() == CompatibilityClass::Incompatible)
+            !crate::migration::is_migration_authorized_edge(parent.bundle(), candidate.bundle())
         } else {
             candidate.bundle().compatibility().overall() == CompatibilityClass::RequiresMigration
                 || validate_successor_compatibility(candidate, parent).is_err()
@@ -504,8 +498,10 @@ fn derive_field_introductions(
         let ordinal = u16::try_from(index)
             .map_err(|_| CatalogError::new(CatalogErrorKind::LineageBundleCountLimit))?;
         let previous = index.checked_sub(1).map(|prior| &bundles[prior]);
-        let migrated_transition = previous.is_some()
-            && bundle.bundle().compatibility().overall() == CompatibilityClass::RequiresMigration;
+        let migrated_transition = match previous {
+            Some(prior) => validate_forward_edge(prior, bundle, false).is_err(),
+            None => false,
+        };
 
         for entity in bundle.bundle().schema().entities() {
             register_record_fields(

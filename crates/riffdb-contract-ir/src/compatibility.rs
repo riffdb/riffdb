@@ -620,6 +620,7 @@ struct CompatibleSchemaChanges {
     added_entities: BTreeSet<EntityTypeId>,
     optional_entities: BTreeSet<EntityTypeId>,
     optional_events: BTreeSet<riffdb_types::EventTypeId>,
+    added_optional_entity_fields: BTreeMap<EntityTypeId, BTreeSet<FieldId>>,
     required_fields: BTreeMap<EntityTypeId, BTreeSet<FieldId>>,
     added_entity_invariants: BTreeMap<EntityTypeId, BTreeSet<InvariantId>>,
 }
@@ -653,6 +654,18 @@ fn compare_schema(
             .iter()
             .map(|field| field.id())
             .collect::<BTreeSet<_>>();
+        let optional_fields = entity
+            .record()
+            .fields()
+            .iter()
+            .filter(|field| !old_fields.contains(&field.id()) && field.value_type().is_optional())
+            .map(|field| field.id())
+            .collect::<BTreeSet<_>>();
+        if !optional_fields.is_empty() {
+            compatible
+                .added_optional_entity_fields
+                .insert(entity.id(), optional_fields);
+        }
         let required_fields = entity
             .record()
             .fields()
@@ -1103,8 +1116,28 @@ fn command_semantics_compatible(
     {
         return Ok(false);
     }
-    let Some(added_requirements) =
-        instructions_compatible(old, next, next_schema, compatible_schema)?
+    let old_input_fields = old
+        .input()
+        .record()
+        .fields()
+        .iter()
+        .map(|field| field.id())
+        .collect::<BTreeSet<_>>();
+    let added_optional_inputs = next
+        .input()
+        .record()
+        .fields()
+        .iter()
+        .filter(|field| !old_input_fields.contains(&field.id()) && field.value_type().is_optional())
+        .map(|field| field.id())
+        .collect::<BTreeSet<_>>();
+    let Some(added_requirements) = instructions_compatible(
+        old,
+        next,
+        next_schema,
+        compatible_schema,
+        &added_optional_inputs,
+    )?
     else {
         return Ok(false);
     };
@@ -1122,6 +1155,19 @@ fn command_semantics_compatible(
             allowed_fields[binding.get() as usize].insert(*field);
         }
     }
+    for right in next.bindings() {
+        let index = right.id().get() as usize;
+        if let Some(added_opt_fields) = compatible_schema
+            .added_optional_entity_fields
+            .get(&right.entity_type())
+        {
+            for field in right.accessed_fields() {
+                if added_opt_fields.contains(field) {
+                    allowed_fields[index].insert(*field);
+                }
+            }
+        }
+    }
     for (left, right) in old.bindings().iter().zip(next.bindings()) {
         let index = right.id().get() as usize;
         if !bindings_compatible(
@@ -1129,6 +1175,9 @@ fn command_semantics_compatible(
             left,
             next,
             right,
+            next_schema,
+            compatible_schema,
+            &added_optional_inputs,
             &allowed_fields[index],
             allowed_complete[index],
         )? {
@@ -1227,6 +1276,7 @@ fn instructions_compatible<'a>(
     next: &'a CommandPlan,
     next_schema: &SchemaIr,
     compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
 ) -> Result<Option<Vec<&'a Instruction>>, IrValidationError> {
     let old_outcomes = old
         .outcomes()
@@ -1252,7 +1302,38 @@ fn instructions_compatible<'a>(
                 .is_some_and(|fields| fields.contains(field)),
             _ => false,
         };
-        if added_requirement || added_required_field_initializer {
+        let added_optional_field_write = match next_instruction {
+            Instruction::SetField {
+                binding,
+                field,
+                value,
+                ..
+            } => {
+                let is_added_optional_field = next
+                    .bindings()
+                    .get(binding.get() as usize)
+                    .and_then(|binding_plan| {
+                        compatible_schema
+                            .added_optional_entity_fields
+                            .get(&binding_plan.entity_type())
+                    })
+                    .is_some_and(|fields| fields.contains(field));
+                if is_added_optional_field {
+                    expr_compatible_for_added_optional_set_field(
+                        next,
+                        *value,
+                        *binding,
+                        *field,
+                        compatible_schema,
+                        added_optional_inputs,
+                    )?
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if added_requirement || added_required_field_initializer || added_optional_field_write {
             added.push(next_instruction);
             next_index += 1;
             continue;
@@ -1267,6 +1348,7 @@ fn instructions_compatible<'a>(
             next_instruction,
             next_schema,
             compatible_schema,
+            added_optional_inputs,
         )? {
             return Ok(None);
         }
@@ -1286,6 +1368,7 @@ fn existing_instruction_compatible(
     next: &Instruction,
     next_schema: &SchemaIr,
     compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
 ) -> Result<bool, IrValidationError> {
     match (old, next) {
         (
@@ -1309,6 +1392,8 @@ fn existing_instruction_compatible(
             left_reject,
             next_plan,
             right_reject,
+            compatible_schema,
+            added_optional_inputs,
         )?),
         (
             Instruction::SetField {
@@ -1373,14 +1458,22 @@ fn existing_instruction_compatible(
             event_constructions_compatible(
                 old_plan.expressions(),
                 left,
-                next_plan.expressions(),
+                next_plan,
                 right,
                 next_schema,
-                &compatible_schema.optional_events,
+                compatible_schema,
+                added_optional_inputs,
             )
         }
         (Instruction::Return(left), Instruction::Return(right)) => {
-            outcome_constructions_compatible(old_plan, left, next_plan, right)
+            outcome_constructions_compatible(
+                old_plan,
+                left,
+                next_plan,
+                right,
+                compatible_schema,
+                added_optional_inputs,
+            )
         }
         _ => Ok(false),
     }
@@ -1423,11 +1516,15 @@ fn added_requirement_dependencies(
     Ok((fields, complete))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bindings_compatible(
     old_plan: &CommandPlan,
     old: &BindingPlan,
     next_plan: &CommandPlan,
     next: &BindingPlan,
+    next_schema: &SchemaIr,
+    compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
     allowed_fields: &BTreeSet<FieldId>,
     allowed_complete: bool,
 ) -> Result<bool, IrValidationError> {
@@ -1465,28 +1562,52 @@ fn bindings_compatible(
             return Ok(false);
         }
     }
-    match (old.failure(), next.failure()) {
-        (Some(old), Some(next)) => outcome_constructions_compatible(old_plan, old, next_plan, next),
-        (None, None) => {
-            if old.initializer().len() != next.initializer().len() {
-                return Ok(false);
-            }
-            for (old_field, next_field) in old.initializer().iter().zip(next.initializer()) {
-                if old_field.field_id() != next_field.field_id()
-                    || !expression_trees_equal(
-                        old_plan.expressions(),
-                        old_field.expression(),
-                        next_plan.expressions(),
-                        next_field.expression(),
-                    )?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        (Some(_), None) | (None, Some(_)) => Ok(false),
+    let failure_ok = match (old.failure(), next.failure()) {
+        (Some(old_fail), Some(next_fail)) => outcome_constructions_compatible(
+            old_plan,
+            old_fail,
+            next_plan,
+            next_fail,
+            compatible_schema,
+            added_optional_inputs,
+        )?,
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    };
+    if !failure_ok {
+        return Ok(false);
     }
+    if compatible_schema
+        .optional_entities
+        .contains(&next.entity_type())
+        && let Some(entity_schema) = next_schema.entity(next.entity_type())
+    {
+        return object_constructions_compatible(
+            old_plan.expressions(),
+            old.initializer(),
+            next_plan,
+            next.initializer(),
+            entity_schema.record(),
+            compatible_schema,
+            added_optional_inputs,
+        );
+    }
+    if old.initializer().len() != next.initializer().len() {
+        return Ok(false);
+    }
+    for (old_field, next_field) in old.initializer().iter().zip(next.initializer()) {
+        if old_field.field_id() != next_field.field_id()
+            || !expression_trees_equal(
+                old_plan.expressions(),
+                old_field.expression(),
+                next_plan.expressions(),
+                next_field.expression(),
+            )?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn locality_semantics_equal(
@@ -1536,6 +1657,8 @@ fn outcome_constructions_compatible(
     old: &OutcomeConstruction,
     next_plan: &CommandPlan,
     next: &OutcomeConstruction,
+    compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
 ) -> Result<bool, IrValidationError> {
     if old.outcome_id() != next.outcome_id() {
         return Ok(false);
@@ -1551,28 +1674,34 @@ fn outcome_constructions_compatible(
     object_constructions_compatible(
         old_plan.expressions(),
         old.payload().fields(),
-        next_plan.expressions(),
+        next_plan,
         next.payload().fields(),
         next_schema,
+        compatible_schema,
+        added_optional_inputs,
     )
 }
 
 fn event_constructions_compatible(
     old_arena: &ExpressionArena,
     old: &EventConstruction,
-    next_arena: &ExpressionArena,
+    next_plan: &CommandPlan,
     next: &EventConstruction,
     next_schema: &SchemaIr,
-    optional_events: &BTreeSet<riffdb_types::EventTypeId>,
+    compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
 ) -> Result<bool, IrValidationError> {
     if old.event_type() != next.event_type() {
         return Ok(false);
     }
-    if !optional_events.contains(&next.event_type()) {
+    if !compatible_schema
+        .optional_events
+        .contains(&next.event_type())
+    {
         return object_constructions_exact(
             old_arena,
             old.payload().fields(),
-            next_arena,
+            next_plan.expressions(),
             next.payload().fields(),
         );
     }
@@ -1585,9 +1714,11 @@ fn event_constructions_compatible(
     object_constructions_compatible(
         old_arena,
         old.payload().fields(),
-        next_arena,
+        next_plan,
         next.payload().fields(),
         schema,
+        compatible_schema,
+        added_optional_inputs,
     )
 }
 
@@ -1618,10 +1749,13 @@ fn object_constructions_exact(
 fn object_constructions_compatible(
     old_arena: &ExpressionArena,
     old: &[FieldExpression],
-    next_arena: &ExpressionArena,
+    next_plan: &CommandPlan,
     next: &[FieldExpression],
     next_schema: &RecordSchema,
+    compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
 ) -> Result<bool, IrValidationError> {
+    let next_arena = next_plan.expressions();
     let old_fields = old
         .iter()
         .map(|field| (field.field_id(), field))
@@ -1651,10 +1785,13 @@ fn object_constructions_compatible(
                     },
                 )?;
                 if !declared.value_type().is_optional()
-                    || !matches!(
-                        next_arena.get(field.expression()).map(|node| node.kind()),
-                        Some(ExpressionKind::Constant(riffdb_types::CanonicalValue::Null))
-                    )
+                    || !expr_omitted_inputs_yield_null(
+                        next_plan,
+                        field.expression(),
+                        compatible_schema,
+                        added_optional_inputs,
+                        0,
+                    )?
                 {
                     return Ok(false);
                 }
@@ -1662,6 +1799,110 @@ fn object_constructions_compatible(
         }
     }
     Ok(old.len() <= next.len())
+}
+
+fn expr_omitted_inputs_yield_null(
+    next_plan: &CommandPlan,
+    expr_id: crate::ExprId,
+    compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
+    depth: usize,
+) -> Result<bool, IrValidationError> {
+    if depth >= crate::MAX_EXPRESSION_NODES {
+        return Err(IrValidationError::LimitExceeded {
+            kind: "compatibility optional expression depth",
+            actual: depth + 1,
+            maximum: crate::MAX_EXPRESSION_NODES,
+        });
+    }
+    let arena = next_plan.expressions();
+    let node = arena
+        .get(expr_id)
+        .ok_or(IrValidationError::InvalidReference {
+            kind: "compatibility optional expression",
+        })?;
+    match node.kind() {
+        ExpressionKind::Constant(riffdb_types::CanonicalValue::Null) => Ok(true),
+        ExpressionKind::InputField(field) => Ok(added_optional_inputs.contains(field)),
+        ExpressionKind::BoundField { binding, field } => Ok(next_plan
+            .bindings()
+            .get(binding.get() as usize)
+            .and_then(|binding_plan| {
+                compatible_schema
+                    .added_optional_entity_fields
+                    .get(&binding_plan.entity_type())
+            })
+            .is_some_and(|fields| fields.contains(field))),
+        ExpressionKind::Binary {
+            operator: crate::BinaryOperator::Coalesce,
+            left,
+            right,
+        } => Ok(expr_omitted_inputs_yield_null(
+            next_plan,
+            *left,
+            compatible_schema,
+            added_optional_inputs,
+            depth + 1,
+        )? && expr_omitted_inputs_yield_null(
+            next_plan,
+            *right,
+            compatible_schema,
+            added_optional_inputs,
+            depth + 1,
+        )?),
+        _ => Ok(false),
+    }
+}
+
+fn expr_compatible_for_added_optional_set_field(
+    next_plan: &CommandPlan,
+    expr_id: crate::ExprId,
+    target_binding: crate::BindingId,
+    target_field: FieldId,
+    compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
+) -> Result<bool, IrValidationError> {
+    if expr_omitted_inputs_yield_null(
+        next_plan,
+        expr_id,
+        compatible_schema,
+        added_optional_inputs,
+        0,
+    )? {
+        return Ok(true);
+    }
+    let arena = next_plan.expressions();
+    let node = arena
+        .get(expr_id)
+        .ok_or(IrValidationError::InvalidReference {
+            kind: "compatibility optional set_field expression",
+        })?;
+    if let ExpressionKind::Binary {
+        operator: crate::BinaryOperator::Coalesce,
+        left,
+        right,
+    } = node.kind()
+    {
+        let right_node = arena
+            .get(*right)
+            .ok_or(IrValidationError::InvalidReference {
+                kind: "compatibility optional set_field coalesce fallback",
+            })?;
+        if matches!(
+            right_node.kind(),
+            ExpressionKind::BoundField { binding, field }
+                if *binding == target_binding && *field == target_field
+        ) {
+            return expr_omitted_inputs_yield_null(
+                next_plan,
+                *left,
+                compatible_schema,
+                added_optional_inputs,
+                1,
+            );
+        }
+    }
+    Ok(false)
 }
 
 fn expression_trees_equal(

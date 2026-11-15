@@ -1,8 +1,14 @@
 //! Compiler-sealed physical values for operational secondary indexes.
 
-use riffdb_types::{CanonicalRecord, CanonicalValue, Date, FieldId, Timestamp};
+use std::num::NonZeroU64;
 
-use crate::{IndexFieldEncodingV1, IndexSchema, IrValidationError, TextKeyProfileV1, ValueTypeTag};
+use riffdb_types::{CanonicalRecord, CanonicalValue, Date, FieldId, Timestamp, hash_schema};
+
+use crate::{
+    EntitySchema, ExprId, ExpressionArena, ExpressionKind, IndexFieldEncodingV1, IndexSchema,
+    IrValidationError, KeyComponentCodecV1, KeyPurpose, KeySchema, MAX_EXPRESSION_NODES, SchemaIr,
+    TextKeyProfileV1, ValueTypeTag, bundle::encode_value_type, codec::Writer,
+};
 
 /// Missing-field discriminator in a presence-aware index.
 pub const PRESENCE_MISSING_V1: u64 = 0;
@@ -181,4 +187,228 @@ fn record_value(record: &CanonicalRecord, field: FieldId) -> Option<&CanonicalVa
         .binary_search_by_key(&field, |(candidate, _)| *candidate)
         .ok()
         .map(|position| &record.fields()[position].1)
+}
+
+const INDEX_LAYOUT_EPOCH_DOMAIN_V1: &[u8] = b"riffdb.index-layout-epoch/v1\0";
+const MAX_INDEX_LAYOUT_FINGERPRINT_BYTES: usize = 65_536;
+
+/// Computes the deterministic physical layout epoch (`NonZeroU64`) for one
+/// secondary index under `schema`.
+///
+/// The epoch hashes only physical layout facts (owning aggregate partition
+/// derivation, entity primary-key layout, index key fields/encodings/physical
+/// component codecs, and sorted covered field IDs + value types). Unrelated
+/// entity fields, command/event/projection changes, and symbolic renames
+/// preserving numeric stable IDs leave the epoch unchanged.
+pub fn compute_index_layout_epoch_v1(
+    schema: &SchemaIr,
+    entity: &EntitySchema,
+    index: &IndexSchema,
+) -> Result<NonZeroU64, IrValidationError> {
+    if index.key_schema().purpose()
+        != (KeyPurpose::Index {
+            index_id: index.id(),
+            entity_type: entity.id(),
+        })
+    {
+        return Err(IrValidationError::InvalidReference {
+            kind: "index owner entity",
+        });
+    }
+    let mut writer = Writer::new(MAX_INDEX_LAYOUT_FINGERPRINT_BYTES);
+    writer.raw(INDEX_LAYOUT_EPOCH_DOMAIN_V1)?;
+
+    if let Some(aggregate) = schema.aggregate_for_entity(entity.id()) {
+        writer.bool(true)?;
+        writer.u32(aggregate.id().get())?;
+        writer.u32(aggregate.root().get())?;
+        encode_physical_key_schema(&mut writer, aggregate.keys().partition_schema())?;
+        encode_expression_subtree(
+            &mut writer,
+            aggregate.keys().expressions(),
+            aggregate.keys().partition_expression(),
+            0,
+        )?;
+        let route = schema.partition_route_fields(entity.id())?;
+        writer.u32(route.len() as u32)?;
+        for field in route {
+            writer.u32(field.get())?;
+        }
+    } else {
+        writer.bool(false)?;
+    }
+
+    writer.u32(entity.id().get())?;
+    writer.u32(entity.primary_key_fields().len() as u32)?;
+    for field in entity.primary_key_fields() {
+        writer.u32(field.get())?;
+    }
+    encode_physical_key_schema(&mut writer, entity.primary_key())?;
+
+    writer.u32(index.id().get())?;
+    writer.u32(index.fields().len() as u32)?;
+    for field in index.fields() {
+        writer.u32(field.get())?;
+    }
+    writer.u32(index.encodings().len() as u32)?;
+    let mut component_cursor = 0usize;
+    for encoding in index.encodings() {
+        match encoding {
+            IndexFieldEncodingV1::Canonical => {
+                writer.u8(0)?;
+                component_cursor += 1;
+            }
+            IndexFieldEncodingV1::Presence => {
+                writer.u8(1)?;
+                let payload_component = index
+                    .key_schema()
+                    .components()
+                    .get(component_cursor + 1)
+                    .ok_or(IrValidationError::InvalidKey {
+                    reason: "presence payload component is missing",
+                })?;
+                if payload_component.value_type().tag() == ValueTypeTag::Enum {
+                    let placeholder_variant = payload_component.enum_variants().first().ok_or(
+                        IrValidationError::InvalidKey {
+                            reason: "presence enum placeholder has no variant",
+                        },
+                    )?;
+                    writer.u32(placeholder_variant.get())?;
+                }
+                component_cursor += 2;
+            }
+            IndexFieldEncodingV1::TextKey(TextKeyProfileV1::BinaryUtf8) => {
+                writer.u8(2)?;
+                writer.u8(0)?;
+                component_cursor += 1;
+            }
+            IndexFieldEncodingV1::TextKey(TextKeyProfileV1::UnicodeFold) => {
+                writer.u8(2)?;
+                writer.u8(1)?;
+                component_cursor += 1;
+            }
+        }
+    }
+    encode_physical_key_schema(&mut writer, index.key_schema())?;
+
+    let mut sorted_cover = index.cover_fields().to_vec();
+    sorted_cover.sort_unstable();
+    writer.u32(sorted_cover.len() as u32)?;
+    for field_id in sorted_cover {
+        writer.u32(field_id.get())?;
+        let field = entity
+            .record()
+            .field(field_id)
+            .ok_or(IrValidationError::InvalidReference {
+                kind: "covered index field",
+            })?;
+        encode_value_type(&mut writer, field.value_type())?;
+    }
+
+    let digest = hash_schema(&writer.finish());
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&digest.as_bytes()[..8]);
+    let raw = u64::from_be_bytes(prefix);
+    Ok(NonZeroU64::new(if raw == 0 { 1 } else { raw }).expect("mapped non-zero epoch"))
+}
+
+fn encode_physical_key_schema(
+    writer: &mut Writer,
+    schema: &KeySchema,
+) -> Result<(), IrValidationError> {
+    let codec_version = schema.codec_version();
+    writer.u32(codec_version)?;
+    writer.u8(schema.purpose().tag())?;
+    match schema.purpose() {
+        KeyPurpose::Entity(id) => writer.u32(id.get())?,
+        KeyPurpose::Partition(id) | KeyPurpose::Conflict(id) => writer.u32(id.get())?,
+        KeyPurpose::Index {
+            index_id,
+            entity_type,
+        } => {
+            writer.u32(index_id.get())?;
+            writer.u32(entity_type.get())?;
+        }
+    }
+    writer.u32(schema.components().len() as u32)?;
+    for component in schema.components() {
+        encode_value_type(writer, component.value_type())?;
+        writer.u8(match component.codec() {
+            KeyComponentCodecV1::Canonical => 0,
+            KeyComponentCodecV1::OrderedBytes => 1,
+        })?;
+        writer.u32(component.maximum_payload_bytes() as u32)?;
+    }
+    writer.u32(schema.maximum_encoded_bytes() as u32)?;
+    writer.bool(schema.entity_key_schema().is_some())?;
+    if let Some(entity) = schema.entity_key_schema() {
+        encode_physical_key_schema(writer, entity)?;
+    }
+    Ok(())
+}
+
+fn encode_expression_subtree(
+    writer: &mut Writer,
+    arena: &ExpressionArena,
+    expr_id: ExprId,
+    depth: usize,
+) -> Result<(), IrValidationError> {
+    if depth >= MAX_EXPRESSION_NODES {
+        return Err(IrValidationError::LimitExceeded {
+            kind: "index layout expression depth",
+            actual: depth + 1,
+            maximum: MAX_EXPRESSION_NODES,
+        });
+    }
+    let node = arena
+        .get(expr_id)
+        .ok_or(IrValidationError::InvalidReference {
+            kind: "index layout partition expression",
+        })?;
+    writer.u8(node.kind().tag())?;
+    encode_value_type(writer, node.result_type())?;
+    match node.kind() {
+        ExpressionKind::Constant(value) => writer.canonical_value(
+            value,
+            IrValidationError::TypeMismatch {
+                context: "index layout constant encoding",
+            },
+        )?,
+        ExpressionKind::InputField(field)
+        | ExpressionKind::ServiceValue(field)
+        | ExpressionKind::CollectionElementField(field)
+        | ExpressionKind::SourceEventField(field) => {
+            writer.u32(field.get())?;
+        }
+        ExpressionKind::CollectionElement
+        | ExpressionKind::TransactionTime
+        | ExpressionKind::TransactionDate => {}
+        ExpressionKind::CompleteBinding(binding) => writer.u32(binding.get())?,
+        ExpressionKind::BoundField { binding, field } => {
+            writer.u32(binding.get())?;
+            writer.u32(field.get())?;
+        }
+        ExpressionKind::SchemaField { entity_type, field } => {
+            writer.u32(entity_type.get())?;
+            writer.u32(field.get())?;
+        }
+        ExpressionKind::RootValidationField { read, field } => {
+            writer.u32(read.get())?;
+            writer.u32(field.get())?;
+        }
+        ExpressionKind::Unary { operator, operand } => {
+            writer.u8(*operator as u8)?;
+            encode_expression_subtree(writer, arena, *operand, depth + 1)?;
+        }
+        ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } => {
+            writer.u8(*operator as u8)?;
+            encode_expression_subtree(writer, arena, *left, depth + 1)?;
+            encode_expression_subtree(writer, arena, *right, depth + 1)?;
+        }
+    }
+    Ok(())
 }

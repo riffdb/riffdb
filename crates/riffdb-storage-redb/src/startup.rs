@@ -3659,8 +3659,22 @@ fn inspect_index_row(
             return Ok(Some(authoritative(code)));
         }
     };
-    Ok((!binding_bundles.contains(record.row().schema_binding()))
-        .then(|| authoritative(StructuralFindingCode::MissingCrossLink)))
+    let missing = match record.row() {
+        riffdb_storage_api::IndexMigrationSemanticRow::V1(source) => {
+            !binding_bundles.contains(source.schema_binding())
+        }
+        riffdb_storage_api::IndexMigrationSemanticRow::V2(source) => {
+            if let Some(legacy) = source.legacy_key_binding() {
+                !binding_bundles.contains(legacy)
+            } else {
+                source.schema_binding().index_id() != key.index_id()
+                    || !binding_bundles
+                        .iter()
+                        .any(|candidate| candidate.lineage() == source.schema_binding().lineage())
+            }
+        }
+    };
+    Ok(missing.then(|| authoritative(StructuralFindingCode::MissingCrossLink)))
 }
 
 #[expect(
@@ -5768,15 +5782,29 @@ fn historical_order_key(evidence: &HistoricalSemanticEvidence) -> Vec<u8> {
         }
         HistoricalSemanticEvidence::IndexMigrationRow(evidence) => {
             key.push(0x04);
-            push_lineage(&mut key, evidence.row().schema_binding().lineage());
-            key.extend_from_slice(
-                &evidence
-                    .row()
-                    .schema_binding()
-                    .contract_version()
-                    .to_be_bytes(),
-            );
-            key.extend_from_slice(evidence.row().schema_binding().bundle_hash().as_bytes());
+            match evidence.row() {
+                riffdb_storage_api::IndexMigrationSemanticRow::V1(source) => {
+                    let binding = source.schema_binding();
+                    push_lineage(&mut key, binding.lineage());
+                    key.extend_from_slice(&binding.contract_version().to_be_bytes());
+                    key.extend_from_slice(binding.bundle_hash().as_bytes());
+                }
+                riffdb_storage_api::IndexMigrationSemanticRow::V2(source) => {
+                    if let Some(legacy) = source.legacy_key_binding() {
+                        push_lineage(&mut key, legacy.lineage());
+                        key.extend_from_slice(&legacy.contract_version().to_be_bytes());
+                        key.extend_from_slice(legacy.bundle_hash().as_bytes());
+                    } else {
+                        let binding = source.schema_binding();
+                        push_lineage(&mut key, binding.lineage());
+                        key.extend_from_slice(&u64::MAX.to_be_bytes());
+                        key.extend_from_slice(&binding.entity_type_id().to_be_bytes());
+                        key.extend_from_slice(&binding.index_id().to_be_bytes());
+                        key.extend_from_slice(&binding.index_layout_epoch().get().to_be_bytes());
+                        key.extend_from_slice(&[0u8; 16]);
+                    }
+                }
+            }
             key.push(0x02);
             key.extend_from_slice(&evidence.physical_key().index_id().to_be_bytes());
             push_bytes(&mut key, evidence.physical_key().as_bytes());

@@ -1,4 +1,4 @@
-// req: TEST-001, TEST-003, TXN-001, TXN-002, CMP-001, QRY-001, QRY-004, AAA-003, AAA-004, DRV-005, DX-003
+// req: TEST-001, TEST-003, TXN-001, TXN-002, CMP-001, QRY-001, QRY-004, AAA-003, AAA-004, DRV-005, DX-003, EVL-007, EVL-008
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![forbid(unsafe_code)]
 
@@ -7,11 +7,12 @@
 //! Exercises real `riffdbd` listeners, `redb` (`Standard`/`Group` and
 //! `Hardened`/`Sync` commit profiles), `riffdb-driverd` Unix sockets, hosted
 //! MCP Streamable HTTP, `riffdb` CLI JSON, and `StableApplicationClient`
-//! verified-TLS gRPC across five composed guarantee boundaries.
+//! verified-TLS gRPC across composed guarantee boundaries.
 
 mod idempotency_group_epochs;
 mod invariant_rejection_boundary;
 mod query_role_auth_agreement;
+mod serving_window_evolution;
 mod support;
 mod uncertainty_and_restart_recovery;
 mod wide_cursor_pagination;
@@ -105,6 +106,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         uncertainty_and_restart_recovery::run().await?;
         eprintln!(
             "[public_guarantees] uncertainty_and_restart_recovery passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "serving_window_evolution") {
+        let started = Instant::now();
+        serving_window_evolution::run().await?;
+        eprintln!(
+            "[public_guarantees] serving_window_evolution passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;

@@ -10,18 +10,20 @@ use riffdb_policy::{
 };
 use riffdb_query_ir::{
     AccessDirection, CoveredResultSourceV1, OperationalAggregateV1, QueryAccessKind,
-    QueryAccessProgramV1, QueryAccessStep, QueryPlanIdentity, QueryPredicateOperator,
+    QueryAccessProgramV1, QueryAccessStep, QueryEntityLineageRuleV1, QueryLineageMaterializationV1,
+    QueryPlanIdentity, QueryPredicateOperator,
 };
 use riffdb_storage_api::{
-    AuthoritativePointReader, CapabilityLifecycleV1, CapabilityReader, EntityTarget,
-    EventPolicyAdmissionFenceV1, EventPolicyAdmissionObservationV1,
-    EventPolicyRelationshipObservationV1, OwnedSnapshotHandle, OwnedSnapshotReader,
-    PartitionIndexTarget, SnapshotIndexDirectionV1, SnapshotIndexRangeRequestV1, StorageError,
-    StorageErrorKind, StorageScanLimit, VectorEvidenceIndexScanRequestV1,
-    VectorObservationTargetV1,
+    AuthoritativePointReader, CapabilityLifecycleV1, CapabilityReader, DurableIndexSchemaBindingV1,
+    EntityTarget, EventPolicyAdmissionFenceV1, EventPolicyAdmissionObservationV1,
+    EventPolicyRelationshipObservationV1, IndexLayoutEpoch, OwnedSnapshotHandle,
+    OwnedSnapshotReader, PartitionIndexTarget, SnapshotIndexDirectionV1,
+    SnapshotIndexRangeRequestV1, StorageError, StorageErrorKind, StorageScanLimit,
+    VectorEvidenceIndexScanRequestV1, VectorObservationTargetV1,
 };
 use riffdb_types::{
-    ApplicationRoleHash, CanonicalValue, EntityKey, EntityTypeId, EventId, FieldId, Timestamp,
+    ApplicationRoleHash, CanonicalRecord, CanonicalValue, ContractBundleHash, ContractLineage,
+    EntityKey, EntityTypeId, EventId, FieldId, Timestamp,
 };
 
 use crate::{
@@ -516,16 +518,19 @@ where
         let Some(record) = self.snapshot.read_entity(&target)? else {
             return Ok(None);
         };
+        let null_fill = plan.resolve_null_fill(&record)?;
+        let policy_row = normalized_policy_record(&record, null_fill)?;
         if !allows_policy_record(
             self.snapshot,
             &mut self.relationship_cache,
             policy,
             step.internal_entity_id(),
-            record.fields(),
+            &policy_row,
         )? {
             return Ok(None);
         }
-        plan.materialize(&record).map(Some)
+        plan.materialize_with_null_fill(&record, null_fill)
+            .map(Some)
     }
 
     fn read_range_rows(
@@ -645,6 +650,8 @@ where
             plan.partition_predicate_index,
         )?;
         let index_id = step.internal_index_id().ok_or_else(invariant)?;
+        let expected_index_binding =
+            expected_index_schema_binding_v1(self.program, step, index_id)?;
         let (target, epoch) = if let Some((cached_idx, cached_val, cached_target, cached_epoch)) =
             &self.last_index_epoch
             && *cached_idx == index_id
@@ -788,6 +795,13 @@ where
                         continue;
                     }
                     eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
+                    validate_index_entry_binding_v1(
+                        entry,
+                        self.program.contract().lineage(),
+                        step.internal_entity_id(),
+                        index_id,
+                        expected_index_binding.as_ref(),
+                    )?;
                     let entity_key = schema
                         .decode_index_entity_key(entry.key())
                         .map_err(|_| corrupt())?;
@@ -797,16 +811,18 @@ where
                         .snapshot
                         .read_entity(&entity_target)?
                         .ok_or_else(corrupt)?;
+                    let null_fill = plan.resolve_null_fill(&fetched)?;
+                    let policy_row = normalized_policy_record(&fetched, null_fill)?;
                     if !allows_policy_record(
                         self.snapshot,
                         &mut self.relationship_cache,
                         policy,
                         step.internal_entity_id(),
-                        fetched.fields(),
+                        &policy_row,
                     )? {
                         continue;
                     }
-                    let row = plan.materialize(&fetched)?;
+                    let row = plan.materialize_with_null_fill(&fetched, null_fill)?;
                     let row_verified = !plan.has_lossy_index_predicate
                         && row.entity() == step.entity()
                         && crate::predicates_match_at_positions(
@@ -939,8 +955,10 @@ where
             .internal_partition_key_schema()
             .encode_partition(std::slice::from_ref(partition_value))
             .map_err(|_| invariant())?;
-        let target =
-            PartitionIndexTarget::new(partition, step.internal_index_id().ok_or_else(invariant)?);
+        let index_id = step.internal_index_id().ok_or_else(invariant)?;
+        let expected_index_binding =
+            expected_index_schema_binding_v1(self.program, step, index_id)?;
+        let target = PartitionIndexTarget::new(partition, index_id);
         let epoch = self.snapshot.index_epoch(&target)?;
         let page_limit = usize::try_from(limit).map_err(|_| limit_exceeded())?;
         let fetch_limit = page_limit.saturating_add(1);
@@ -997,14 +1015,13 @@ where
                         continue;
                     }
                     eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
-                    let binding = entry.schema_binding();
-                    let contract = self.program.contract();
-                    if binding.lineage() != contract.lineage()
-                        || binding.contract_version() != contract.version()
-                        || binding.bundle_hash() != contract.bundle_hash()
-                    {
-                        return Err(corrupt());
-                    }
+                    validate_index_entry_binding_v1(
+                        entry,
+                        self.program.contract().lineage(),
+                        step.internal_entity_id(),
+                        index_id,
+                        expected_index_binding.as_ref(),
+                    )?;
                     let covered = entry.covered_values().fields();
                     if covered.len() != expected_cover_ids.len()
                         || covered
@@ -1217,6 +1234,8 @@ where
             covered_plan.partition_predicate_index,
         )?;
         let index_id = step.internal_index_id().ok_or_else(invariant)?;
+        let expected_index_binding =
+            expected_index_schema_binding_v1(self.program, step, index_id)?;
         let (target, epoch) = if let Some((cached_idx, cached_val, cached_target, cached_epoch)) =
             &self.last_index_epoch
             && *cached_idx == index_id
@@ -1362,14 +1381,13 @@ where
                     }
                     eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
                     let values_arc = {
-                        let binding = entry.schema_binding();
-                        let contract = self.program.contract();
-                        if binding.lineage() != contract.lineage()
-                            || binding.contract_version() != contract.version()
-                            || binding.bundle_hash() != contract.bundle_hash()
-                        {
-                            return Err(corrupt());
-                        }
+                        validate_index_entry_binding_v1(
+                            entry,
+                            self.program.contract().lineage(),
+                            step.internal_entity_id(),
+                            index_id,
+                            expected_index_binding.as_ref(),
+                        )?;
                         let covered = entry.covered_values().fields();
                         if covered.len() != expected_cover_ids.len()
                             || covered
@@ -2321,6 +2339,8 @@ type EntityNeededSpec = (Arc<str>, NeededFieldsSlice);
 
 struct RowMaterializePlan {
     entity: Arc<str>,
+    lineage: ContractLineage,
+    lineage_rule: Option<QueryEntityLineageRuleV1>,
     needed: NeededFieldsSlice,
     field_names: Arc<[Arc<str>]>,
     needed_to_name_pos: Vec<usize>,
@@ -2449,8 +2469,14 @@ impl RowMaterializePlan {
         let field_names: Arc<[Arc<str>]> = sorted_arcs.into();
         let empty_fields = Arc::new(BTreeMap::new());
         let has_lossy_index_predicate = step_has_lossy_index_predicate(step);
+        let lineage = program.contract().lineage().clone();
+        let lineage_rule = program
+            .internal_lineage_materialization()
+            .and_then(|mat| mat.entity_rule(step.internal_entity_id()).cloned());
         Self {
             entity,
+            lineage,
+            lineage_rule,
             needed,
             field_names,
             needed_to_name_pos,
@@ -2463,9 +2489,26 @@ impl RowMaterializePlan {
         }
     }
 
-    fn materialize(
+    fn resolve_null_fill<'a>(
+        &'a self,
+        record: &riffdb_storage_api::StoredEntityRecordV1,
+    ) -> Result<&'a [FieldId], StorageError> {
+        let binding = record.schema_binding();
+        if binding.lineage() != &self.lineage {
+            return Err(corrupt());
+        }
+        match &self.lineage_rule {
+            Some(rule) => rule
+                .null_fill_for_writer(binding.contract_version(), binding.bundle_hash())
+                .ok_or_else(corrupt),
+            None => Ok(&[]),
+        }
+    }
+
+    fn materialize_with_null_fill(
         &self,
         record: &riffdb_storage_api::StoredEntityRecordV1,
+        null_fill: &[FieldId],
     ) -> Result<QueryRow, StorageError> {
         let record_fields = record.fields().fields();
         let mut values = vec![CanonicalValue::Null; self.needed.len()];
@@ -2474,12 +2517,16 @@ impl RowMaterializePlan {
             while cursor < record_fields.len() && record_fields[cursor].0.get() < field_id.get() {
                 cursor = cursor.saturating_add(1);
             }
-            let (actual_id, value) = record_fields.get(cursor).ok_or_else(corrupt)?;
-            if actual_id != field_id {
+            if let Some((actual_id, value)) = record_fields.get(cursor)
+                && actual_id == field_id
+            {
+                values[self.needed_to_name_pos[idx]] = value.clone();
+                cursor = cursor.saturating_add(1);
+            } else if null_fill.binary_search(field_id).is_ok() {
+                values[self.needed_to_name_pos[idx]] = CanonicalValue::Null;
+            } else {
                 return Err(corrupt());
             }
-            values[self.needed_to_name_pos[idx]] = value.clone();
-            cursor = cursor.saturating_add(1);
         }
         QueryRow::from_lazy_values(
             (self.entity).clone(),
@@ -2490,6 +2537,75 @@ impl RowMaterializePlan {
         )
         .ok_or_else(limit_exceeded)
     }
+}
+
+fn expected_index_schema_binding_v1(
+    program: &QueryAccessProgramV1,
+    step: &QueryAccessStep,
+    index_id: riffdb_types::IndexId,
+) -> Result<Option<DurableIndexSchemaBindingV1>, StorageError> {
+    let descriptor = step
+        .internal_operational_index_descriptor()
+        .ok_or_else(invariant)?;
+    Ok(descriptor.index_layout_epoch().map(|epoch| {
+        DurableIndexSchemaBindingV1::new(
+            program.contract().lineage().clone(),
+            step.internal_entity_id(),
+            index_id,
+            IndexLayoutEpoch::new(epoch),
+        )
+    }))
+}
+
+fn validate_index_entry_binding_v1(
+    entry: &riffdb_storage_api::StoredIndexEntryV2,
+    expected_lineage: &ContractLineage,
+    expected_entity: EntityTypeId,
+    expected_index: riffdb_types::IndexId,
+    expected_exact: Option<&DurableIndexSchemaBindingV1>,
+) -> Result<(), StorageError> {
+    if let Some(legacy) = entry.legacy_key_binding() {
+        if legacy.lineage() != expected_lineage || entry.key().index_id() != expected_index {
+            return Err(corrupt());
+        }
+        return Ok(());
+    }
+    let actual = entry.schema_binding();
+    if let Some(expected) = expected_exact {
+        if actual != expected {
+            return Err(corrupt());
+        }
+    } else if actual.lineage() != expected_lineage
+        || actual.entity_type_id() != expected_entity
+        || actual.index_id() != expected_index
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+fn normalized_policy_record<'a>(
+    record: &'a riffdb_storage_api::StoredEntityRecordV1,
+    null_fill: &[FieldId],
+) -> Result<std::borrow::Cow<'a, CanonicalRecord>, StorageError> {
+    if null_fill.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(record.fields()));
+    }
+    let existing = record.fields().fields();
+    let mut merged = Vec::with_capacity(existing.len().saturating_add(null_fill.len()));
+    merged.extend(existing.iter().cloned());
+    for field_id in null_fill {
+        if existing
+            .binary_search_by_key(&field_id.get(), |(id, _)| id.get())
+            .is_err()
+        {
+            merged.push((*field_id, CanonicalValue::Null));
+        }
+    }
+    merged.sort_by_key(|(id, _)| id.get());
+    CanonicalRecord::new(merged)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| corrupt())
 }
 
 const MAX_CACHED_STORAGE_PROGRAM_PLANS: usize = 256;
@@ -2656,23 +2772,30 @@ struct PreparedStorageProgramPlans {
     steps: Vec<PreparedStorageStepPlan>,
 }
 
+type PreparedProgramCacheKey = (QueryPlanIdentity, Option<ContractBundleHash>);
+
 fn prepared_storage_program_plans(
     program: &QueryAccessProgramV1,
 ) -> Arc<PreparedStorageProgramPlans> {
     std::thread_local! {
-        static CACHE: std::cell::RefCell<BTreeMap<QueryPlanIdentity, Arc<PreparedStorageProgramPlans>>> =
+        static CACHE: std::cell::RefCell<BTreeMap<PreparedProgramCacheKey, Arc<PreparedStorageProgramPlans>>> =
             const { std::cell::RefCell::new(BTreeMap::new()) };
     }
     static SHARED_CACHE: std::sync::OnceLock<
-        std::sync::RwLock<BTreeMap<QueryPlanIdentity, Arc<PreparedStorageProgramPlans>>>,
+        std::sync::RwLock<BTreeMap<PreparedProgramCacheKey, Arc<PreparedStorageProgramPlans>>>,
     > = std::sync::OnceLock::new();
-    let identity = program.identity();
-    if let Some(plan) = CACHE.with(|cache| cache.try_borrow().ok()?.get(&identity).cloned()) {
+    let cache_key = (
+        program.identity(),
+        program
+            .internal_lineage_materialization()
+            .map(QueryLineageMaterializationV1::terminal_bundle_hash),
+    );
+    if let Some(plan) = CACHE.with(|cache| cache.try_borrow().ok()?.get(&cache_key).cloned()) {
         return plan;
     }
     let shared = SHARED_CACHE.get_or_init(|| std::sync::RwLock::new(BTreeMap::new()));
     if let Ok(guard) = shared.read()
-        && let Some(plan) = guard.get(&identity).cloned()
+        && let Some(plan) = guard.get(&cache_key).cloned()
     {
         drop(guard);
         CACHE.with(|cache| {
@@ -2680,7 +2803,7 @@ fn prepared_storage_program_plans(
                 if local.len() >= MAX_CACHED_STORAGE_PROGRAM_PLANS {
                     local.clear();
                 }
-                local.insert(identity, Arc::clone(&plan));
+                local.insert(cache_key, Arc::clone(&plan));
             }
         });
         return plan;
@@ -2721,13 +2844,13 @@ fn prepared_storage_program_plans(
         .collect();
     let mut prepared = Arc::new(PreparedStorageProgramPlans { steps });
     if let Ok(mut guard) = shared.write() {
-        if let Some(existing) = guard.get(&identity) {
+        if let Some(existing) = guard.get(&cache_key) {
             prepared = Arc::clone(existing);
         } else {
             if guard.len() >= MAX_CACHED_STORAGE_PROGRAM_PLANS {
                 guard.clear();
             }
-            guard.insert(identity, Arc::clone(&prepared));
+            guard.insert(cache_key, Arc::clone(&prepared));
         }
     }
     CACHE.with(|cache| {
@@ -2735,7 +2858,7 @@ fn prepared_storage_program_plans(
             if guard.len() >= MAX_CACHED_STORAGE_PROGRAM_PLANS {
                 guard.clear();
             }
-            guard.insert(identity, Arc::clone(&prepared));
+            guard.insert(cache_key, Arc::clone(&prepared));
         }
     });
     prepared
@@ -3353,9 +3476,21 @@ contract TeamPolicy version 1 {
             .key_schema()
             .encode_index(&member_values, member_key)
             .unwrap();
+        let member_index = &member_schema.indexes()[0];
+        let member_index_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(
+            bundle.schema(),
+            member_schema,
+            member_index,
+        )
+        .unwrap();
         let allowed_index_entry = StoredIndexEntryV2::new(
             index_entry_key,
-            schema_binding,
+            DurableIndexSchemaBindingV1::new(
+                lineage,
+                member_schema.id(),
+                member_index.id(),
+                IndexLayoutEpoch::new(member_index_epoch),
+            ),
             riffdb_types::CanonicalRecord::new(Vec::new()).unwrap(),
             allowed_lookup.partition().clone(),
         )

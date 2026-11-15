@@ -1,6 +1,6 @@
 //! Authoritative query, projection, and policy-filtered discovery orchestration.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -40,27 +40,27 @@ use crate::wait::{ControlledWaitError, wait_with_control};
 use crate::{
     AuthoritativeEntityRequest, AuthoritativeEntitySnapshot, AuthoritativeIndexPage,
     AuthoritativeIndexRequest, AuthoritativeReadError, AuthoritativeReadinessFailure,
-    AuthoritativeSchemaBinding, CommandDiscoveryCursorLookup, CommandDiscoveryCursorState,
-    CommandToolDescriptor, CommandToolDiscoveryItem, ContractSelection,
-    DiscoverCommandToolsRequest, DiscoverCommandToolsResult, DiscoverResourcesRequest,
-    DiscoverResourcesResult, DiscoveryCatalogFence, DiscoveryRepresentation, EntityView,
-    FieldSelection, FixedToolKind, GetEntityRequest, GetEntityResult, GetProjectionStatusRequest,
-    GetProjectionStatusResult, GetReactiveWakeupResult, IndexRowView, IndexScanCursorLookup,
-    IndexScanCursorPolicy, IndexScanCursorState, IndexScanFence, InspectVectorStateRequest,
-    InspectVectorStateResult, InternalDefect, NamedQueryToolDescriptor,
-    NamedQueryToolSchemaArtifact, OperationSchemaCatalog, Page, PageLimit, PortAdmissionError,
-    PortDriverStopped, ProjectionCursorLookup, ProjectionCursorPolicy, ProjectionCursorState,
-    ProjectionPageFence, ProjectionPortError, ProjectionPortReady, ProjectionPortRequest,
-    ProjectionPortResult, ProjectionStateFence, QueryApplication, QueryProjectionReady,
-    QueryProjectionRequest, QueryProjectionResult, ReactiveWakeupGeneration, RequestContext,
-    ResourceDescriptor, ResourceDiscoveryCursorLookup, ResourceDiscoveryCursorState,
-    ResourceDiscoveryCursorVisibility, RiffDbService, RiffDbServiceInner, ScanIndexRequest,
-    ScanIndexResult, ServiceAuditTargetMap, ServiceFailure, ServiceFuture, ServiceResult,
-    ServiceTelemetryEvent, SubmittedValue, VectorInspectionCursorLookup,
-    VectorInspectionCursorState, VectorModelVersionItem, VectorModelVersionPage,
-    VectorModelVersionReport, VectorStalenessItem, VectorStalenessPage, VectorStalenessReport,
-    VectorStateInspectionKind, ensure_response_budget, fit_full_command_discovery_page_items,
-    fit_full_resource_discovery_page_items, fit_page_items, fit_sparse_page_items,
+    CommandDiscoveryCursorLookup, CommandDiscoveryCursorState, CommandToolDescriptor,
+    CommandToolDiscoveryItem, ContractSelection, DiscoverCommandToolsRequest,
+    DiscoverCommandToolsResult, DiscoverResourcesRequest, DiscoverResourcesResult,
+    DiscoveryCatalogFence, DiscoveryRepresentation, EntityView, FieldSelection, FixedToolKind,
+    GetEntityRequest, GetEntityResult, GetProjectionStatusRequest, GetProjectionStatusResult,
+    GetReactiveWakeupResult, IndexRowView, IndexScanCursorLookup, IndexScanCursorPolicy,
+    IndexScanCursorState, IndexScanFence, InspectVectorStateRequest, InspectVectorStateResult,
+    InternalDefect, NamedQueryToolDescriptor, NamedQueryToolSchemaArtifact, OperationSchemaCatalog,
+    Page, PageLimit, PortAdmissionError, PortDriverStopped, ProjectionCursorLookup,
+    ProjectionCursorPolicy, ProjectionCursorState, ProjectionPageFence, ProjectionPortError,
+    ProjectionPortReady, ProjectionPortRequest, ProjectionPortResult, ProjectionStateFence,
+    QueryApplication, QueryProjectionReady, QueryProjectionRequest, QueryProjectionResult,
+    ReactiveWakeupGeneration, RequestContext, ResourceDescriptor, ResourceDiscoveryCursorLookup,
+    ResourceDiscoveryCursorState, ResourceDiscoveryCursorVisibility, RiffDbService,
+    RiffDbServiceInner, ScanIndexRequest, ScanIndexResult, ServiceAuditTargetMap, ServiceFailure,
+    ServiceFuture, ServiceResult, ServiceTelemetryEvent, SubmittedValue,
+    VectorInspectionCursorLookup, VectorInspectionCursorState, VectorModelVersionItem,
+    VectorModelVersionPage, VectorModelVersionReport, VectorStalenessItem, VectorStalenessPage,
+    VectorStalenessReport, VectorStateInspectionKind, ensure_response_budget,
+    fit_full_command_discovery_page_items, fit_full_resource_discovery_page_items, fit_page_items,
+    fit_sparse_page_items,
 };
 use crate::{CursorAccessError, CursorContractIdentity};
 
@@ -1004,9 +1004,7 @@ async fn scan_index(
     {
         return Err(finish_failure(&service, &context, &begun, invalid_cursor_failure()).await);
     }
-    let derived_partitions = match validate_authoritative_index_rows(
-        &service,
-        &context,
+    let derived_partitions = validate_authoritative_index_rows(
         &bundle,
         &lineage,
         entity.id(),
@@ -1014,20 +1012,10 @@ async fn scan_index(
         effective_policy.partition_constraint(),
         &lower_page,
     )
-    .await
-    {
+    .map_err(|IndexRowValidationError::Integrity| lower_integrity_failure(&service, OPERATION));
+    let derived_partitions = match derived_partitions {
         Ok(partitions) => partitions,
-        Err(IndexRowValidationError::Controlled(error)) => {
-            return Err(finish_controlled_wait(&service, &context, &begun, error).await);
-        }
-        Err(IndexRowValidationError::Catalog(error)) => {
-            let failure = catalog_failure(&service, OPERATION, error);
-            return Err(finish_failure(&service, &context, &begun, failure).await);
-        }
-        Err(IndexRowValidationError::Integrity) => {
-            let failure = lower_integrity_failure(&service, OPERATION);
-            return Err(finish_failure(&service, &context, &begun, failure).await);
-        }
+        Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
     let return_authorization = begun.reauthorize(&service, &context).await?;
     let Some(return_current_policy) = current_scan_policy(
@@ -3006,12 +2994,40 @@ pub(crate) async fn prepare_selected_contract(
     }
 }
 
-async fn prepare_active_contract(
+pub(crate) async fn prepare_selected_contract_for_query(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    selection: &ContractSelection,
+    operation: ServiceOperationV1,
+) -> ServiceResult<(
+    ValidatedContractBundle,
+    Option<riffdb_catalog::ActiveCatalogSnapshot>,
+)> {
+    match selection {
+        ContractSelection::Active => {
+            let snapshot = prepare_active_catalog_snapshot(service, context, operation)
+                .await?
+                .ok_or_else(PublicError::storage_unavailable)?;
+            let bundle = snapshot.bundle().clone();
+            Ok((bundle, Some(snapshot)))
+        }
+        ContractSelection::Exact { .. } => {
+            let bundle = prepare_selected_contract(service, context, selection, operation).await?;
+            let active = service
+                .providers
+                .catalog
+                .try_cached_active_catalog(context.control());
+            Ok((bundle, active))
+        }
+    }
+}
+
+pub(crate) async fn prepare_active_catalog_snapshot(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     operation: ServiceOperationV1,
-) -> ServiceResult<Option<ValidatedContractBundle>> {
-    let active = wait_with_control(
+) -> ServiceResult<Option<riffdb_catalog::ActiveCatalogSnapshot>> {
+    wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
         service
@@ -3021,7 +3037,15 @@ async fn prepare_active_contract(
     )
     .await
     .map_err(controlled_wait_failure)?
-    .map_err(|error| catalog_failure(service, operation, error))?;
+    .map_err(|error| catalog_failure(service, operation, error))
+}
+
+async fn prepare_active_contract(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    operation: ServiceOperationV1,
+) -> ServiceResult<Option<ValidatedContractBundle>> {
+    let active = prepare_active_catalog_snapshot(service, context, operation).await?;
     Ok(active.map(|snapshot| snapshot.bundle().clone()))
 }
 
@@ -3050,15 +3074,10 @@ fn validate_field_selection(entity: &EntitySchema, fields: &[FieldId]) -> Servic
 }
 
 enum IndexRowValidationError {
-    Controlled(ControlledWaitError),
-    Catalog(CatalogError),
     Integrity,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn validate_authoritative_index_rows(
-    service: &RiffDbServiceInner,
-    context: &RequestContext,
+fn validate_authoritative_index_rows(
     selected_bundle: &ValidatedContractBundle,
     target_lineage: &ContractLineage,
     expected_entity: riffdb_types::EntityTypeId,
@@ -3070,62 +3089,38 @@ async fn validate_authoritative_index_rows(
         return Err(IndexRowValidationError::Integrity);
     }
 
-    let selected_binding = AuthoritativeSchemaBinding::new(
-        selected_bundle.lineage().clone(),
-        selected_bundle.contract_version(),
-        selected_bundle.bundle_hash(),
-    );
-    #[expect(
-        clippy::mutable_key_type,
-        reason = "Schema identity ordering uses immutable lineage text, version and bundle hash; accounting is nonsemantic."
-    )]
-    let mut bundles = BTreeMap::new();
-    bundles.insert(selected_binding, selected_bundle.clone());
+    let (entity, index) = find_index(selected_bundle.bundle().schema(), index_id)
+        .ok_or(IndexRowValidationError::Integrity)?;
+    if entity.id() != expected_entity {
+        return Err(IndexRowValidationError::Integrity);
+    }
+    let expected_epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(
+        selected_bundle.bundle().schema(),
+        &entity,
+        &index,
+    )
+    .map_err(|_| IndexRowValidationError::Integrity)?;
     let mut partitions = Vec::with_capacity(page.rows().len());
 
     for row in page.rows() {
         let binding = row.schema_binding();
-        if binding.lineage() != target_lineage {
-            return Err(IndexRowValidationError::Integrity);
-        }
-        if !bundles.contains_key(binding) {
-            let observed = wait_with_control(
-                context.control(),
-                service.providers.deadline_scheduler.as_ref(),
-                service.providers.catalog.prepare_contract_version(
-                    context.control(),
-                    binding.lineage().clone(),
-                    binding.contract_version(),
-                ),
-            )
-            .await
-            .map_err(IndexRowValidationError::Controlled)?
-            .map_err(IndexRowValidationError::Catalog)?;
-            let historical = observed.ok_or(IndexRowValidationError::Integrity)?;
-            if historical.lineage() != binding.lineage()
-                || historical.contract_version() != binding.contract_version()
-                || historical.bundle_hash() != binding.bundle_hash()
-            {
-                return Err(IndexRowValidationError::Integrity);
-            }
-            bundles.insert(binding.clone(), historical);
-        }
-
-        let historical = bundles
-            .get(binding)
-            .ok_or(IndexRowValidationError::Integrity)?;
-        let (entity, index) = find_index(historical.bundle().schema(), index_id)
-            .ok_or(IndexRowValidationError::Integrity)?;
-        if entity.id() != expected_entity {
+        if binding.lineage() != target_lineage
+            || binding.entity_type_id() != expected_entity
+            || binding.index_id() != index_id
+            || binding.index_layout_epoch() != expected_epoch
+        {
             return Err(IndexRowValidationError::Integrity);
         }
         let decoded = index
             .key_schema()
             .decode_index(row.key())
             .map_err(|_| IndexRowValidationError::Integrity)?;
-        let partition =
-            derive_entity_partition(historical.bundle().schema(), &entity, decoded.entity_key())
-                .map_err(|_| IndexRowValidationError::Integrity)?;
+        let partition = derive_entity_partition(
+            selected_bundle.bundle().schema(),
+            &entity,
+            decoded.entity_key(),
+        )
+        .map_err(|_| IndexRowValidationError::Integrity)?;
         if &partition != row.stored_partition()
             || !partition_allowed(read_constraint, target_lineage, &partition)
         {

@@ -1711,8 +1711,8 @@ fn index_rows_share_one_exact_historical_bundle_lookup() {
         assert_eq!(result.page().items().len(), 2);
         assert_eq!(
             harness.ports.prepare_contract_version_calls(),
-            1,
-            "both rows share one exact historical binding"
+            0,
+            "stable index layout epoch validates directly against selected successor bundle without historical bundle reads"
         );
         assert_eq!(harness.ports.index_submissions(), 1);
         harness.stop_coordinator();

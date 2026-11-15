@@ -786,6 +786,11 @@ messages
   riffdb.storage.v1.DeclaredOutcomeV1 fields=2
     1 outcome_id optional uint32
     2 canonical_value optional bytes
+  riffdb.storage.v1.DurableIndexSchemaBindingV1 fields=4
+    1 contract_lineage optional string
+    2 entity_type_id optional uint32
+    3 index_id optional uint32
+    4 index_layout_epoch optional uint64
   riffdb.storage.v1.DurableKeySchemaBindingV1 fields=3
     1 contract_lineage optional string
     2 contract_version optional uint64
@@ -1517,11 +1522,12 @@ messages
     1 index_entry_key optional bytes
     2 schema_binding optional .riffdb.storage.v1.DurableKeySchemaBindingV1
     3 canonical_covered_values optional bytes
-  riffdb.storage.v1.StoredIndexEntryV2 fields=4
+  riffdb.storage.v1.StoredIndexEntryV2 fields=5
     1 index_entry_key optional bytes
     2 schema_binding optional .riffdb.storage.v1.DurableKeySchemaBindingV1
     3 canonical_covered_values optional bytes
     4 partition_key optional bytes
+    5 index_schema_binding optional .riffdb.storage.v1.DurableIndexSchemaBindingV1
   riffdb.storage.v1.StoredIndexEpochV1 fields=3
     1 canonical_index_range_prefix optional bytes
     2 schema_binding optional .riffdb.storage.v1.DurableKeySchemaBindingV1
