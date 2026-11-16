@@ -38,6 +38,41 @@ impl From<ChangelogV3Error> for ReplicationStreamErrorV3 {
     }
 }
 
+/// Default production replication catalog version (`AuthoritativeStateCatalogV2`).
+pub const DEFAULT_REPLICATION_CATALOG_VERSION_V3: u32 = 2;
+
+/// Highest replication catalog version supported by this binary (`AuthoritativeStateCatalogV3`).
+pub const MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3: u32 = 3;
+
+/// Negotiates the effective `Changelog V3` catalog version across same or adjacent
+/// compatible binary releases (`v(N)` <-> `v(N+1)`, `ADR-0353` Decision 3).
+///
+/// An absent/zero wire field denotes [`DEFAULT_REPLICATION_CATALOG_VERSION_V3`] (`2`).
+pub fn negotiate_replication_catalog_version(
+    source_max: u32,
+    follower_max: u32,
+) -> Result<u32, ReplicationStreamErrorV3> {
+    let source = if source_max == 0 {
+        DEFAULT_REPLICATION_CATALOG_VERSION_V3
+    } else {
+        source_max
+    };
+    let follower = if follower_max == 0 {
+        DEFAULT_REPLICATION_CATALOG_VERSION_V3
+    } else {
+        follower_max
+    };
+    if !(DEFAULT_REPLICATION_CATALOG_VERSION_V3..=MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3)
+        .contains(&source)
+        || !(DEFAULT_REPLICATION_CATALOG_VERSION_V3..=MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3)
+            .contains(&follower)
+        || source.abs_diff(follower) > 1
+    {
+        return Err(ReplicationStreamErrorV3::UnsupportedCatalog);
+    }
+    Ok(source.min(follower))
+}
+
 /// Exact negotiation values, not an authorization or bootstrap permit.
 /// The service must authenticate the administrative capability and establish
 /// transport confidentiality before opening or exposing any source bytes.
@@ -45,6 +80,7 @@ impl From<ChangelogV3Error> for ReplicationStreamErrorV3 {
 pub struct ReplicationHandshakeV3 {
     lineage: ChangelogLineageV3,
     after: ChangelogHistoryPointV3,
+    effective_catalog_version: u32,
 }
 
 impl ReplicationHandshakeV3 {
@@ -57,18 +93,51 @@ impl ReplicationHandshakeV3 {
         maximum_frame_bytes: u64,
         maximum_transitions: u64,
     ) -> Result<Self, ReplicationStreamErrorV3> {
+        Self::with_catalog_negotiation(
+            lineage,
+            after,
+            readable_format,
+            catalog_digest,
+            maximum_frame_bytes,
+            maximum_transitions,
+            DEFAULT_REPLICATION_CATALOG_VERSION_V3,
+            DEFAULT_REPLICATION_CATALOG_VERSION_V3,
+        )
+    }
+
+    /// Negotiates `effective_catalog_version = min(source, follower)` across
+    /// same or adjacent compatible binary releases (`ADR-0353` Decision 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_catalog_negotiation(
+        lineage: ChangelogLineageV3,
+        after: ChangelogHistoryPointV3,
+        readable_format: &str,
+        catalog_digest: [u8; 32],
+        maximum_frame_bytes: u64,
+        maximum_transitions: u64,
+        source_max_catalog_version: u32,
+        follower_max_catalog_version: u32,
+    ) -> Result<Self, ReplicationStreamErrorV3> {
         if readable_format != ChangelogFrameV3::IDENTITY {
             return Err(ReplicationStreamErrorV3::UnsupportedFormat);
         }
         if catalog_digest != lineage.catalog_digest() {
             return Err(ReplicationStreamErrorV3::UnsupportedCatalog);
         }
+        let effective_catalog_version = negotiate_replication_catalog_version(
+            source_max_catalog_version,
+            follower_max_catalog_version,
+        )?;
         if maximum_frame_bytes != MAX_CHANGELOG_FRAME_BYTES as u64
             || maximum_transitions != MAX_STAGED_COMMANDS as u64
         {
             return Err(ReplicationStreamErrorV3::UnsupportedBounds);
         }
-        Ok(Self { lineage, after })
+        Ok(Self {
+            lineage,
+            after,
+            effective_catalog_version,
+        })
     }
 
     /// Exact requested database, incarnation, and leadership epoch.
@@ -81,6 +150,12 @@ impl ReplicationHandshakeV3 {
     #[must_use]
     pub const fn after(self) -> ChangelogHistoryPointV3 {
         self.after
+    }
+
+    /// Negotiated `min(source, follower)` catalog version for this stream.
+    #[must_use]
+    pub const fn effective_catalog_version(self) -> u32 {
+        self.effective_catalog_version
     }
 }
 
@@ -154,6 +229,7 @@ pub struct ChangelogFrameCursorV3 {
     lineage: ChangelogLineageV3,
     position: ChangelogHistoryPointV3,
     prior_frame_hash: [u8; 32],
+    effective_catalog_version: u32,
     cursor: Box<dyn ChangelogReceiptCursorV3>,
     lookahead: Option<AuthoritativeTransactionV3>,
     failure: Option<ReplicationStreamErrorV3>,
@@ -172,6 +248,7 @@ impl ChangelogFrameCursorV3 {
             lineage: handshake.lineage,
             position: handshake.after,
             prior_frame_hash: handshake.after.history_hash(),
+            effective_catalog_version: handshake.effective_catalog_version,
             cursor,
             lookahead: None,
             failure: None,
@@ -290,6 +367,15 @@ impl ChangelogFrameCursorV3 {
                 || (binding.sequence == tail.sequence() && successor != tail)
             {
                 return Err(ReplicationStreamErrorV3::CorruptHistory);
+            }
+            if self.lineage.catalog_digest() == crate::AuthoritativeStateCatalogV3.digest()
+                && self.effective_catalog_version == DEFAULT_REPLICATION_CATALOG_VERSION_V3
+            {
+                super::frame::validate_receipt_catalog(
+                    &receipt,
+                    crate::AuthoritativeStateCatalogV2.digest(),
+                )
+                .map_err(|_| ReplicationStreamErrorV3::UnsupportedCatalog)?;
             }
             let next_transitions = transitions
                 .checked_add(receipt.transition_count())

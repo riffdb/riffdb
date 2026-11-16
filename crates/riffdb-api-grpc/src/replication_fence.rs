@@ -75,6 +75,7 @@ fn validate(value: &v1::ReplicationFenceEvidence) -> Result<(), Failure> {
             value.clone(),
         )),
         source_head: None,
+        negotiated_catalog_version: 0,
     })
     .map_err(|_| corrupt())
 }

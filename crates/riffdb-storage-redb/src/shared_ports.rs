@@ -93,6 +93,15 @@ impl RedbSharedPorts {
     pub fn try_cached_application_frontier(&self) -> Option<Option<CommitSequence>> {
         self.read_application_frontier().ok()
     }
+
+    /// Reads the current snapshot-visible V3 changelog history state (`ADR-0353`).
+    #[doc(hidden)]
+    pub fn read_current_history_state_v3(
+        &self,
+    ) -> Result<riffdb_storage_api::ChangelogHistoryStateV3, StorageError> {
+        let access = self.operational().begin_composite_read()?;
+        crate::changelog_v3_cursor::capture_history_position_v1(&access)
+    }
 }
 
 impl RedbSharedPorts {

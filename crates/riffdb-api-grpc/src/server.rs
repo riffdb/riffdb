@@ -93,6 +93,13 @@ pub trait GrpcLifecycleRoute: Send + Sync {
         None
     }
 
+    /// Admits only the dedicated, FenceReplicationPrimary-authorized demotion service.
+    fn admit_primary_demotion(
+        &self,
+    ) -> Option<Arc<dyn riffdb_service::PrimaryDemotionApplication>> {
+        None
+    }
+
     /// Admits the administrative replication service only in the ready stage.
     fn admit_replication(&self) -> Option<Arc<dyn riffdb_service::ReplicationApplication>> {
         None
@@ -1585,6 +1592,8 @@ where
                 | "/riffdb.v1.CommitService/SubscribeCommits"
                 | "/riffdb.v1.EventService/StreamEventConsumer"
                 | "/riffdb.v1.ReplicationService/StreamChangelog"
+                | "/riffdb.v1.AdminService/PromoteFollower"
+                | "/riffdb.v1.AdminService/DemotePrimaryToFollower"
         );
         let immediate_cutover_guard = if is_long_lived_stream {
             None
@@ -2134,7 +2143,8 @@ impl GrpcApplication {
         }
 
         match path {
-            "/riffdb.v1.AdminService/PromoteFollower" => {
+            "/riffdb.v1.AdminService/PromoteFollower"
+            | "/riffdb.v1.AdminService/DemotePrimaryToFollower" => {
                 let lifecycle = self.select_lifecycle(&metadata)?;
                 let deadline = self.limits.deadline(&metadata)?;
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
@@ -4648,6 +4658,34 @@ impl AdminService for GrpcApplication {
         };
         let result = map_service(completion.await)?;
         Ok(Response::new(promote_follower_result_to_proto(result)))
+    }
+
+    async fn demote_primary_to_follower(
+        &self,
+        request: Request<v1::DemotePrimaryToFollowerRequest>,
+    ) -> Result<Response<v1::DemotePrimaryToFollowerResponse>, Status> {
+        let (metadata, _peer, message) = split_request(request);
+        // Scope these references before awaiting so the daemon demotion owner can
+        // drain and shut down the predecessor primary graph in Phase 2.
+        let (completion, _cancellation) = {
+            let lifecycle = self.select_lifecycle(&metadata)?;
+            let service = lifecycle
+                .admit_primary_demotion()
+                .ok_or_else(service_not_ready)?;
+            let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
+            let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
+            let (request_id, request) = demote_primary_to_follower_request_from_proto(message)?;
+            let (context, cancellation) =
+                Self::finish_normal_invocation(request_id, principal, deadline);
+            (
+                service.demote_primary_to_follower(context, request),
+                cancellation,
+            )
+        };
+        let result = map_service(completion.await)?;
+        Ok(Response::new(demote_primary_to_follower_result_to_proto(
+            result,
+        )))
     }
 
     async fn fence_replication_primary(

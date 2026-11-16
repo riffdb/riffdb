@@ -145,7 +145,12 @@ impl RegistrationLinksValidation {
         // permanent database ID. It grants no current hold. A future incarnation
         // or another epoch of this incarnation is conflicting source evidence.
         if source != history.lineage() {
-            if source.history_incarnation() >= history.lineage().history_incarnation() {
+            if (source.history_incarnation(), source.leadership_epoch())
+                >= (
+                    history.lineage().history_incarnation(),
+                    history.lineage().leadership_epoch(),
+                )
+            {
                 return Err(corrupt());
             }
             return Ok(());
@@ -191,7 +196,10 @@ impl RegistrationLinksValidation {
         }
         match record.action() {
             Action::RegisterFollower => {
-                if entry.registered || entry.released || !matches_registration(record, current) {
+                if entry.registered
+                    || entry.released
+                    || !matches_registration(record, current, history)
+                {
                     return Err(corrupt());
                 }
                 entry.registered = true;
@@ -298,16 +306,26 @@ fn validate_physical_record(
     Ok(())
 }
 
-fn matches_registration(record: &Record, current: Policy) -> bool {
+fn matches_registration(record: &Record, current: Policy, history: History) -> bool {
     let original = record.after();
+    let fence_order_valid = original
+        .hold()
+        .fence()
+        .precedes_or_equals(current.hold().fence())
+        || (history.anchor().sequence().get() > 1
+            && current.phase() != Phase::AwaitingBootstrap
+            && history
+                .minimum_resume()
+                .precedes_or_equals(current.hold().fence())
+            && current
+                .hold()
+                .fence()
+                .precedes_or_equals(original.hold().fence()));
     original.registered_at() == current.registered_at()
         && original.generation() == current.generation()
         && original.budget() == current.budget()
         && original.expires_at() == current.expires_at()
-        && original
-            .hold()
-            .fence()
-            .precedes_or_equals(current.hold().fence())
+        && fence_order_valid
         && (current.phase() != Phase::AwaitingBootstrap
             || original.phase() == Phase::AwaitingBootstrap)
 }

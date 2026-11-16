@@ -5,7 +5,22 @@ use riffdb_storage_api::{
     ReplicationSourceHoldV1 as Hold, ReplicationSourceHoldV2 as Policy,
 };
 
+pub(super) fn permits_delta_switchover_attach(prior: Policy, hold: Hold, history: History) -> bool {
+    prior.phase() == Phase::AwaitingBootstrap
+        && hold.kind() == Kind::FollowerAcknowledgement
+        && history.anchor().sequence().get() > 1
+        && prior.hold().id() == hold.id()
+        && prior.hold().lineage() == hold.lineage()
+        && history.minimum_resume().precedes_or_equals(hold.fence())
+        && hold.fence().precedes_or_equals(history.tail())
+        && (hold.fence().precedes_or_equals(prior.registered_at())
+            || prior.registered_at().precedes_or_equals(hold.fence()))
+}
+
 pub(super) fn advance(prior: Policy, hold: Hold, history: History) -> Result<Policy, Error> {
+    if permits_delta_switchover_attach(prior, hold, history) {
+        return with_fence(prior, hold, history);
+    }
     if prior.phase() != Phase::Attached
         || prior.hold().id() != hold.id()
         || prior.hold().lineage() != hold.lineage()

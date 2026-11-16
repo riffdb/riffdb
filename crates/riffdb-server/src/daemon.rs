@@ -5,6 +5,8 @@
 
 //! Hosted `riffdbd` process lifecycle for the runnable P1 checkpoint.
 
+#[path = "daemon_demotion.rs"]
+mod demotion;
 #[path = "daemon_follower.rs"]
 mod follower;
 #[path = "daemon_promotion.rs"]
@@ -141,12 +143,14 @@ enum ReadyProcessTrigger {
     HttpTransport(Result<(), HostedHttpStopError>),
     Maintenance(MaintenanceTrigger),
     OnlineRestoreCutover(Box<PreparedOnlineRestore>),
+    DemoteToFollower(Box<crate::demotion_admission::DemotionTrigger>),
 }
 
 enum ReadyProcessCompletion {
     Stopped,
     Maintenance(MaintenanceTrigger),
     OnlineRestoreCutover(Box<PreparedOnlineRestore>),
+    NextGeneration(Box<ReadyGeneration>),
 }
 
 enum RecoveryProcessTrigger {
@@ -177,6 +181,9 @@ struct ReadyGeneration {
     transport: HostedGrpc,
     hosted_mcp: Option<HostedMcp>,
     hosted_http: Option<HostedHttp>,
+    demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
+    demotion_receiver:
+        Option<tokio::sync::mpsc::Receiver<crate::demotion_admission::DemotionTrigger>>,
 }
 
 pub(crate) struct GenerationInputs {
@@ -1092,6 +1099,7 @@ async fn run_server(
             return Err(source);
         }
     };
+    let (demotion, demotion_receiver) = crate::demotion_admission::DemotionController::channel();
     let graph = match ProductionGraphBuilder::new(
         startup,
         activator,
@@ -1105,6 +1113,7 @@ async fn run_server(
         lifecycle.clone(),
         maintenance.clone(),
     )
+    .with_demotion(Some(demotion.clone()))
     .build()
     {
         Ok(graph) => graph,
@@ -1251,6 +1260,8 @@ async fn run_server(
             transport,
             hosted_mcp,
             hosted_http,
+            demotion: Some(demotion),
+            demotion_receiver: Some(demotion_receiver),
         },
         publish_initial,
         maintenance_lifecycle,
@@ -1275,6 +1286,9 @@ pub(crate) struct MultiDatabaseGraph {
     pub(crate) _promotion: Option<Arc<crate::promotion_admission::PromotionController>>,
     pub(crate) promotion_receiver:
         Option<tokio::sync::mpsc::Receiver<crate::promotion_admission::PromotionTrigger>>,
+    pub(crate) _demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
+    pub(crate) demotion_receiver:
+        Option<tokio::sync::mpsc::Receiver<crate::demotion_admission::DemotionTrigger>>,
     pub(crate) hibernatable: Option<Arc<crate::hibernation::HibernatableDatabaseRoute>>,
     pub(crate) cutover_route: Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>>,
     pub(crate) idle_hibernate: Option<Duration>,
@@ -1309,6 +1323,8 @@ impl MultiDatabaseGraph {
             generation: 0,
             _promotion: None,
             promotion_receiver: None,
+            _demotion: None,
+            demotion_receiver: None,
             hibernatable,
             cutover_route,
             idle_hibernate,
@@ -1390,6 +1406,10 @@ pub(crate) enum MultiDatabaseEvent {
     Promotion {
         database_index: usize,
         trigger: crate::promotion_admission::PromotionTrigger,
+    },
+    Demotion {
+        database_index: usize,
+        trigger: crate::demotion_admission::DemotionTrigger,
     },
     Maintenance {
         database_index: usize,
@@ -1597,6 +1617,8 @@ async fn run_multi_database_server(
                 follower: Some(follower),
                 _promotion: Some(promotion),
                 promotion_receiver: Some(promotion_receiver),
+                _demotion: None,
+                demotion_receiver: None,
                 lifecycle: pending.lifecycle,
                 routing: pending.routing,
                 maintenance_lifecycle: pending.maintenance_lifecycle,
@@ -1992,6 +2014,8 @@ async fn run_multi_database_server(
             }
         };
         let build = build_info(&startup)?;
+        let (demotion, demotion_receiver) =
+            crate::demotion_admission::DemotionController::channel();
         let graph = match ProductionGraphBuilder::new(
             startup,
             pending.activator,
@@ -2005,6 +2029,7 @@ async fn run_multi_database_server(
             pending.lifecycle.clone(),
             maintenance.clone(),
         )
+        .with_demotion(Some(demotion.clone()))
         .build()
         {
             Ok(graph) => graph,
@@ -2043,6 +2068,8 @@ async fn run_multi_database_server(
             follower: None,
             _promotion: None,
             promotion_receiver: None,
+            _demotion: Some(demotion),
+            demotion_receiver: Some(demotion_receiver),
             lifecycle: pending.lifecycle,
             routing: pending.routing,
             maintenance_lifecycle: pending.maintenance_lifecycle,
@@ -2219,6 +2246,23 @@ async fn run_multi_database_server(
                 }
             }));
         }
+        if let Some(mut receiver) = graph.demotion_receiver.take() {
+            let sender = event_sender.clone();
+            monitors.push(tokio::spawn(async move {
+                while let Some(trigger) = receiver.recv().await {
+                    if sender
+                        .send(MultiDatabaseEvent::Demotion {
+                            database_index,
+                            trigger,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }));
+        }
         let mut receiver = graph
             .maintenance_receiver
             .take()
@@ -2370,12 +2414,92 @@ async fn run_multi_database_server(
                         let replacement = promotion::run(&config, started_at, database_index, trigger,
                             &routes, &hosted_mcp, &hosted_http, &mut graphs).await;
                         match replacement {
-                            Ok(true) => monitors.push(spawn_multi_runtime_monitor(
-                                database_index, graphs[database_index].generation,
-                                graphs[database_index].routing.clone(), event_sender.clone(),
-                            )),
+                            Ok(true) => {
+                                let promoted_alias = graphs[database_index].alias.clone();
+                                if let Some(db_mut) = config.databases_mut().iter_mut().find(|db| db.alias() == &promoted_alias) {
+                                    db_mut.set_follower_override(None);
+                                }
+                                let any_follower = config.databases().iter().any(|db| db.follower().is_some());
+                                config.set_mode_override(if any_follower {
+                                    crate::config::ServerMode::Follower
+                                } else {
+                                    crate::config::ServerMode::Primary
+                                });
+                                if let Some(mut demote_rx) = graphs[database_index].demotion_receiver.take() {
+                                    let sender = event_sender.clone();
+                                    monitors.push(tokio::spawn(async move {
+                                        while let Some(trigger) = demote_rx.recv().await {
+                                            if sender
+                                                .send(MultiDatabaseEvent::Demotion {
+                                                    database_index,
+                                                    trigger,
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }));
+                                }
+                                monitors.push(spawn_multi_runtime_monitor(
+                                    database_index, graphs[database_index].generation,
+                                    graphs[database_index].routing.clone(), event_sender.clone(),
+                                ));
+                            },
                             Ok(false) => {},
                             Err(_) => quarantine_multi_database_generation(database_index, &routes, &hosted_mcp, &hosted_http, &mut graphs).await?,
+                        }
+                        continue;
+                    }
+                    MultiDatabaseEvent::Demotion { database_index, trigger } => {
+                        let demoted = demotion::run_multi(
+                            &mut config,
+                            database_index,
+                            trigger,
+                            &routes,
+                            &hosted_mcp,
+                            &hosted_http,
+                            &mut graphs,
+                        )
+                        .await;
+                        match demoted {
+                            Ok(true) => {
+                                if let Some(mut promo_rx) = graphs[database_index].promotion_receiver.take() {
+                                    let sender = event_sender.clone();
+                                    monitors.push(tokio::spawn(async move {
+                                        while let Some(trigger) = promo_rx.recv().await {
+                                            if sender
+                                                .send(MultiDatabaseEvent::Promotion {
+                                                    database_index,
+                                                    trigger,
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }));
+                                }
+                                monitors.push(spawn_multi_runtime_monitor(
+                                    database_index,
+                                    graphs[database_index].generation,
+                                    graphs[database_index].routing.clone(),
+                                    event_sender.clone(),
+                                ));
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                quarantine_multi_database_generation(
+                                    database_index,
+                                    &routes,
+                                    &hosted_mcp,
+                                    &hosted_http,
+                                    &mut graphs,
+                                )
+                                .await?;
+                            }
                         }
                         continue;
                     }
@@ -3318,6 +3442,7 @@ async fn replace_multi_database_generation(
         lifecycle.clone(),
         maintenance.clone(),
     )
+    .with_demotion(generation._demotion.clone())
     .build()
     .map_err(DaemonError::GraphBuild)?;
     let new_cutover_route = generation
@@ -3469,6 +3594,8 @@ async fn run_ready_generations(
     loop {
         let retained_target_history_incarnation = generation.graph.retained_history_incarnation();
         let retained_metrics = Some(generation.graph.metrics());
+        let demotion_handle = generation.demotion.clone();
+        let mut demotion_rx = generation.demotion_receiver.take();
         let completion = match supervise_ready_process(
             config,
             started_at,
@@ -3484,6 +3611,8 @@ async fn run_ready_generations(
             &maintenance_lifecycle,
             &maintenance,
             maintenance_receiver,
+            demotion_handle,
+            &mut demotion_rx,
             recovery,
         )
         .await
@@ -3499,6 +3628,11 @@ async fn run_ready_generations(
         let (offline_operation_id, migration_operation_id, prepared_online_restore, trigger) =
             match completion {
                 ReadyProcessCompletion::Stopped => return Ok(()),
+                ReadyProcessCompletion::NextGeneration(mut next) => {
+                    retained_hosted_mcp = next.hosted_mcp.take();
+                    generation = *next;
+                    continue;
+                }
                 ReadyProcessCompletion::OnlineRestoreCutover(prepared) => {
                     (Some(prepared.operation_id()), None, Some(*prepared), None)
                 }
@@ -4329,6 +4463,7 @@ async fn start_generation_with_hosted_mcp(
             return Err(source);
         }
     };
+    let (demotion, demotion_receiver) = crate::demotion_admission::DemotionController::channel();
     let graph = match ProductionGraphBuilder::new(
         startup,
         activator,
@@ -4342,6 +4477,7 @@ async fn start_generation_with_hosted_mcp(
         lifecycle.clone(),
         maintenance,
     )
+    .with_demotion(Some(demotion.clone()))
     .build()
     {
         Ok(graph) => graph,
@@ -4492,6 +4628,8 @@ async fn start_generation_with_hosted_mcp(
         transport,
         hosted_mcp,
         hosted_http,
+        demotion: Some(demotion),
+        demotion_receiver: Some(demotion_receiver),
     })
 }
 
@@ -4601,6 +4739,10 @@ async fn supervise_ready_process(
     maintenance_lifecycle: &Arc<MaintenanceLifecycle>,
     maintenance: &MaintenanceController,
     maintenance_receiver: &mut tokio::sync::mpsc::Receiver<MaintenanceTrigger>,
+    demotion_controller: Option<Arc<crate::demotion_admission::DemotionController>>,
+    demotion_receiver: &mut Option<
+        tokio::sync::mpsc::Receiver<crate::demotion_admission::DemotionTrigger>,
+    >,
     recovery: &MaintenanceRecoveryController,
 ) -> Result<ReadyProcessCompletion, DaemonError> {
     let mut online_migration_worker = if maintenance_lifecycle.online_execution_enabled() {
@@ -4659,6 +4801,7 @@ async fn supervise_ready_process(
                             cutover_route,
                             maintenance_lifecycle,
                             maintenance,
+                            demotion_controller.clone(),
                             recovery,
                             *prepared,
                         )
@@ -4840,6 +4983,33 @@ async fn supervise_ready_process(
                     )),
                 }
             },
+            demotion_event = async {
+                match demotion_receiver.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match demotion_event {
+                    Some(trigger) => {
+                        if demotion::is_complete_attachment(&trigger) {
+                            Some(ReadyProcessTrigger::DemoteToFollower(Box::new(trigger)))
+                        } else {
+                            demotion::execute_prepare_handoff(
+                                &config.databases()[0],
+                                &graph,
+                                Some(cutover_route),
+                                trigger,
+                            )
+                            .await;
+                            None
+                        }
+                    }
+                    None => {
+                        *demotion_receiver = None;
+                        None
+                    }
+                }
+            },
         };
         if let Some(trigger) = selected {
             break trigger;
@@ -4847,6 +5017,24 @@ async fn supervise_ready_process(
     };
     if let Some(worker) = online_migration_worker.take() {
         worker.cancel_and_join().await;
+    }
+    if let ReadyProcessTrigger::DemoteToFollower(trigger) = trigger {
+        return demotion::complete_single_db_demotion_and_supervise(
+            config,
+            started_at,
+            graph,
+            cutover_route,
+            transport,
+            hosted_mcp,
+            hosted_http,
+            shutdown,
+            stdin_thread,
+            process_signal,
+            maintenance_lifecycle,
+            maintenance,
+            *trigger,
+        )
+        .await;
     }
     if let ReadyProcessTrigger::Maintenance(ref mut trigger) = trigger {
         trigger
@@ -4914,7 +5102,8 @@ async fn supervise_ready_process(
         | ReadyProcessTrigger::McpTransport(_)
         | ReadyProcessTrigger::HttpTransport(_)
         | ReadyProcessTrigger::Maintenance(_)
-        | ReadyProcessTrigger::OnlineRestoreCutover(_) => transport.drain_after_signal().await,
+        | ReadyProcessTrigger::OnlineRestoreCutover(_)
+        | ReadyProcessTrigger::DemoteToFollower(_) => transport.drain_after_signal().await,
     };
     let mcp_result = match (&trigger, stopping_hosted_mcp.as_mut()) {
         (ReadyProcessTrigger::McpTransport(completion), _) => *completion,
@@ -5173,6 +5362,7 @@ async fn supervise_ready_process(
         ReadyProcessTrigger::OnlineRestoreCutover(prepared) => {
             Ok(ReadyProcessCompletion::OnlineRestoreCutover(prepared))
         }
+        ReadyProcessTrigger::DemoteToFollower(_) => Err(DaemonError::MaintenanceDriver),
     };
 
     if notification_stop_failed {
@@ -6737,6 +6927,8 @@ impl MultiDatabaseGraph {
             generation: 0,
             _promotion: None,
             promotion_receiver: None,
+            _demotion: None,
+            demotion_receiver: None,
             hibernatable: Some(hibernatable),
             cutover_route: None,
             idle_hibernate,
@@ -7202,8 +7394,8 @@ mod tests {
             supervisor
                 .matches("quarantine_multi_database_generation(")
                 .count(),
-            6,
-            "runtime, maintenance-channel, promotion, online-migration, and replacement failures remain database-local"
+            7,
+            "runtime, maintenance-channel, promotion, demotion, online-migration, and replacement failures remain database-local"
         );
         assert!(
             supervisor.contains("let replacement = replace_multi_database_generation("),

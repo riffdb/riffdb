@@ -20,6 +20,7 @@ use crate::{
 pub struct SourcePromotionRetryService {
     service: RiffDbService,
     record: Arc<StoredPromotionAdministrationV1>,
+    handoff_promotion_receipt: Option<Arc<[u8]>>,
 }
 
 impl SourcePromotionRetryService {
@@ -29,7 +30,15 @@ impl SourcePromotionRetryService {
         Self {
             service,
             record: Arc::new(record),
+            handoff_promotion_receipt: None,
         }
+    }
+
+    /// Attaches the canonical promotion anchor receipt for lossless switchover retries (`ADR-0353`).
+    #[must_use]
+    pub fn with_handoff_promotion_receipt(mut self, receipt: Vec<u8>) -> Self {
+        self.handoff_promotion_receipt = Some(Arc::from(receipt));
+        self
     }
 }
 
@@ -41,11 +50,12 @@ impl FollowerPromotionApplication for SourcePromotionRetryService {
     ) -> ServiceFuture<'static, PromoteFollowerResult> {
         let service = self.service.inner.clone();
         let record = self.record.clone();
+        let handoff_receipt = self.handoff_promotion_receipt.clone();
         self.service.spawn_operation(
             context.control().fork(),
             ServiceOperationV1::PromoteFollower,
             context.ingress(),
-            execute(service, context, request, record),
+            execute(service, context, request, record, handoff_receipt),
         )
     }
 }
@@ -55,6 +65,7 @@ async fn execute(
     context: RequestContext,
     request: PromoteFollowerRequest,
     record: Arc<StoredPromotionAdministrationV1>,
+    handoff_promotion_receipt: Option<Arc<[u8]>>,
 ) -> ServiceResult<PromoteFollowerResult> {
     let begun = service
         .begin_promotion_retry_invocation(&context, request)
@@ -92,8 +103,11 @@ async fn execute(
                 },
             ));
         }
-        let result =
+        let mut result =
             PromoteFollowerResult::from_committed_record(&record, true).ok_or_else(unavailable)?;
+        if let Some(receipt_bytes) = handoff_promotion_receipt {
+            result = result.with_handoff_promotion_receipt(receipt_bytes.to_vec());
+        }
         ensure_response_budget(&result)
             .map_err(|failure| (ServiceAuditPhaseV1::Failed, failure))?;
         Ok(result)

@@ -326,6 +326,40 @@ impl RedbFollowerApplier {
         )
     }
 
+    /// Reads any persisted `OnlineMigrationPrepareV1` sync record for `operation_id`
+    /// so a follower restarted between `Prepare` and `Cutover` can reconstruct its
+    /// stage on cutover (`MIG-023`, `ADR-0353`).
+    pub fn read_online_migration_prepare_sync(
+        &self,
+        operation_id: riffdb_types::ContractMigrationOperationId,
+    ) -> Result<Option<riffdb_storage_api::OnlineMigrationPrepareV1>, StorageError> {
+        let read = self
+            .shared
+            .database
+            .begin_read()
+            .map_err(transaction_error)?;
+        let table = match read.open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(err) => return Err(crate::error::table_error(err)),
+        };
+        let key = crate::keys::encode_online_migration_sync_key(operation_id);
+        let Some(guard) = table
+            .get(key.as_slice())
+            .map_err(crate::error::precommit_storage_error)?
+        else {
+            return Ok(None);
+        };
+        match riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(guard.value())
+            .map_err(|_| storage_error(StorageErrorKind::CorruptData))?
+        {
+            riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(prepare) => {
+                Ok(Some(prepare))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn from_validated_shared(shared: Arc<SharedRedb>) -> Result<Self, StorageError> {
         if shared.open_mode != OpenMode::Follower {
             return Err(storage_error(StorageErrorKind::InvariantViolation));

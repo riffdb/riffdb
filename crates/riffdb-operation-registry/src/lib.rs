@@ -1030,9 +1030,9 @@ macro_rules! maintenance_declaration {
     };
 }
 
-/// Exactly one declaration per public receipted maintenance or online-migration
-/// control RPC, in `AdminService` method order.
-pub const MAINTENANCE_OPERATIONS: [MaintenanceOperationDeclaration; 9] = [
+/// Exactly one declaration per public receipted maintenance, online-migration
+/// control, or planned replication demotion RPC, in `AdminService` method order.
+pub const MAINTENANCE_OPERATIONS: [MaintenanceOperationDeclaration; 10] = [
     maintenance_declaration!(
         "CreateOfflineBackup",
         "CreateOfflineBackupRequest",
@@ -1094,6 +1094,13 @@ pub const MAINTENANCE_OPERATIONS: [MaintenanceOperationDeclaration; 9] = [
         "AbortContractMigrationRequest",
         "ControlContractMigrationResult",
         MigrateContract,
+        IdempotentMutation
+    ),
+    maintenance_declaration!(
+        "DemotePrimaryToFollower",
+        "DemotePrimaryToFollowerRequest",
+        "DemotePrimaryToFollowerResult",
+        FenceReplicationPrimary,
         IdempotentMutation
     ),
 ];
@@ -1182,6 +1189,8 @@ mod tests {
             assert_eq!(entry.ingress, &[ServiceIngressKindV1::Grpc]);
             let expected_permission = if entry.method.ends_with("ContractMigration") {
                 CapabilityPermissionKindV1::MigrateContract
+            } else if entry.method.ends_with("DemotePrimaryToFollower") {
+                CapabilityPermissionKindV1::FenceReplicationPrimary
             } else {
                 CapabilityPermissionKindV1::AdministerCapabilities
             };

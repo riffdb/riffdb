@@ -287,18 +287,31 @@ impl Barrier {
         let state = *decode_replication_source_hold(row.value())
             .map_err(crate::error::codec_error)?
             .value();
+        let is_delta_switchover_attach = matches!(
+            state,
+            State::Registered(policy)
+                if registered_ack::permits_delta_switchover_attach(
+                    policy,
+                    hold,
+                    self.observation.history,
+                )
+        );
         let prior = match state {
             State::Legacy(prior) => prior,
-            State::Registered(policy) if policy.phase() == Phase::Attached => policy.hold(),
+            State::Registered(policy)
+                if policy.phase() == Phase::Attached || is_delta_switchover_attach =>
+            {
+                policy.hold()
+            }
             State::Registered(_) => return Err(Refusal::InvalidPosition),
         };
         if prior.id() != hold.id() || prior.lineage() != hold.lineage() {
             return Err(Refusal::InvalidPosition);
         }
-        if prior == hold {
+        if prior == hold && !is_delta_switchover_attach {
             return Ok(Some(AcknowledgementPublication { successor: None }));
         }
-        if prior.fence().sequence() >= hold.fence().sequence() {
+        if !is_delta_switchover_attach && prior.fence().sequence() >= hold.fence().sequence() {
             return Err(Refusal::InvalidPosition);
         }
         let encoded = match state {

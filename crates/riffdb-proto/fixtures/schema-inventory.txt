@@ -2494,6 +2494,29 @@ messages
     1 outcome_id optional uint32
     2 outcome_name optional string
     3 value optional .riffdb.v1.ValueRecord
+  riffdb.v1.DemotePrimaryToFollowerRequest fields=11
+    1 request_id optional bytes
+    2 fence_operation_id optional bytes
+    3 target optional .riffdb.v1.ReplicationFollowerTarget
+    4 registration_generation optional uint64
+    5 new_source_endpoint optional string
+    6 new_source_server_name optional string
+    7 new_follower_hold_id optional bytes
+    8 new_leadership_epoch optional uint64
+    9 handoff_promotion_receipt optional bytes
+    10 new_source_trust_root_path optional string
+    11 new_source_credential_path optional string
+  riffdb.v1.DemotePrimaryToFollowerResponse fields=2
+    1 receipt optional .riffdb.v1.DemotedPrimaryReceipt oneof=result
+    2 refusal optional .riffdb.v1.PrimaryFenceRefusal oneof=result
+  riffdb.v1.DemotedPrimaryReceipt fields=7
+    1 fence_operation_id optional bytes
+    2 target optional .riffdb.v1.ReplicationFollowerTarget
+    3 registration_generation optional uint64
+    4 handoff_position optional .riffdb.v1.ReplicationPosition
+    5 new_leadership_epoch optional uint64
+    6 attached_as_follower optional bool
+    7 replayed optional bool
   riffdb.v1.DeployContractRequest fields=6
     1 request_id optional bytes
     2 source optional string
@@ -2679,7 +2702,7 @@ messages
     1 administration_sequence optional uint64
     2 registration_generation optional uint64
     3 replayed optional bool
-  riffdb.v1.FollowerPromotionReceipt fields=9
+  riffdb.v1.FollowerPromotionReceipt fields=10
     1 operation_id optional bytes
     2 target optional .riffdb.v1.ReplicationFollowerTarget
     3 registration_generation optional uint64
@@ -2689,6 +2712,7 @@ messages
     7 leadership_epoch optional uint64
     8 application_rpo optional uint64
     9 replayed optional bool
+    10 handoff_promotion_receipt optional bytes
   riffdb.v1.FrontierPosition fields=2
     1 before_first optional .riffdb.v1.Unit oneof=position
     2 applied_through optional uint64 oneof=position
@@ -3025,12 +3049,13 @@ messages
     1 building optional .riffdb.v1.Unit oneof=reason
     2 rebuilding optional .riffdb.v1.Unit oneof=reason
     3 failure optional .riffdb.v1.ProjectionFailureCode oneof=reason
-  riffdb.v1.PromoteFollowerRequest fields=5
+  riffdb.v1.PromoteFollowerRequest fields=6
     1 request_id optional bytes
     2 operation_id optional bytes
     3 fence_operation_id optional bytes
     4 target optional .riffdb.v1.ReplicationFollowerTarget
     5 registration_generation optional uint64
+    6 lossless_switchover optional bool
   riffdb.v1.PromoteFollowerResponse fields=1
     1 receipt optional .riffdb.v1.FollowerPromotionReceipt
   riffdb.v1.ProtectedEventConsumerStatus fields=2
@@ -3309,7 +3334,7 @@ messages
   riffdb.v1.StorageScrubHealth fields=2
     1 state optional .riffdb.v1.StorageScrubHealthState
     2 incident_id optional bytes proto3-optional oneof=_incident_id
-  riffdb.v1.StreamChangelogRequest fields=13
+  riffdb.v1.StreamChangelogRequest fields=14
     1 request_id optional bytes
     2 database_id optional bytes
     3 history_incarnation optional uint64
@@ -3323,13 +3348,15 @@ messages
     11 attachment optional .riffdb.v1.ReplicationBootstrapAttachment
     12 follower_hold_id optional bytes
     13 fence_evidence optional .riffdb.v1.ReplicationFenceEvidenceRequest
-  riffdb.v1.StreamChangelogResponse fields=6
+    14 max_catalog_version optional uint32
+  riffdb.v1.StreamChangelogResponse fields=7
     1 frame optional bytes oneof=item
     2 refusal optional .riffdb.v1.ReplicationRefusal oneof=item
     3 bootstrap_manifest optional bytes oneof=item
     4 bootstrap_page optional bytes oneof=item
     6 fence_evidence optional .riffdb.v1.ReplicationFenceEvidence oneof=item
     5 source_head optional .riffdb.v1.ReplicationSourceHead
+    7 negotiated_catalog_version optional uint32
   riffdb.v1.SubscribeCommitsRequest fields=4
     1 request_id optional bytes
     2 after_sequence optional uint64 proto3-optional oneof=_after_sequence
@@ -4366,6 +4393,7 @@ services
     RetireFollower .riffdb.v1.RetireFollowerRequest -> .riffdb.v1.RetireFollowerResponse (unary)
     FenceReplicationPrimary .riffdb.v1.FenceReplicationPrimaryRequest -> .riffdb.v1.FenceReplicationPrimaryResponse (unary)
     PromoteFollower .riffdb.v1.PromoteFollowerRequest -> .riffdb.v1.PromoteFollowerResponse (unary)
+    DemotePrimaryToFollower .riffdb.v1.DemotePrimaryToFollowerRequest -> .riffdb.v1.DemotePrimaryToFollowerResponse (unary)
   riffdb.v1.ApplicationSessionService
     Open .riffdb.v1.ApplicationSessionRequest -> .riffdb.v1.ApplicationSessionResponse (bidirectional-streaming)
   riffdb.v1.CommandService

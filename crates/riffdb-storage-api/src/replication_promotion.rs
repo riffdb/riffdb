@@ -30,6 +30,7 @@ pub struct ReplicationPromotionRequestV1 {
     fence_operation_id: ReplicationFenceOperationId,
     target: ReplicationFollowerAuditTargetV1,
     generation: ChangelogTransactionSequence,
+    lossless_switchover: bool,
 }
 
 impl ReplicationPromotionRequestV1 {
@@ -42,11 +43,26 @@ impl ReplicationPromotionRequestV1 {
         target: ReplicationFollowerAuditTargetV1,
         generation: ChangelogTransactionSequence,
     ) -> Self {
+        Self::new_with_mode(operation_id, fence_operation_id, target, generation, false)
+    }
+
+    /// Binds the source fence, registered follower generation, and whether
+    /// coordinated lossless switchover (`RPO = 0`, preserved `history_incarnation`)
+    /// is requested (`ADR-0353` Decision 3).
+    #[must_use]
+    pub const fn new_with_mode(
+        operation_id: ReplicationPromotionOperationId,
+        fence_operation_id: ReplicationFenceOperationId,
+        target: ReplicationFollowerAuditTargetV1,
+        generation: ChangelogTransactionSequence,
+        lossless_switchover: bool,
+    ) -> Self {
         Self {
             operation_id,
             fence_operation_id,
             target,
             generation,
+            lossless_switchover,
         }
     }
     /// Stable promotion identity, separate from source fencing and transport.
@@ -68,6 +84,11 @@ impl ReplicationPromotionRequestV1 {
     #[must_use]
     pub const fn generation(self) -> ChangelogTransactionSequence {
         self.generation
+    }
+    /// True only for coordinated lossless switchover (`RPO = 0`, preserved `history_incarnation`).
+    #[must_use]
+    pub const fn lossless_switchover(self) -> bool {
+        self.lossless_switchover
     }
 }
 
@@ -96,7 +117,19 @@ impl ReplicationPromotionSelectionV1 {
         if lineage != evidence.fence().lineage() || applied != evidence.applied() {
             return Err(StorageValueError::IdentityMismatch);
         }
-        let published = successor_lineage(lineage)?;
+        let published = if request.lossless_switchover {
+            let fence = evidence.fence();
+            if evidence.application_rpo() != 0
+                || evidence.applied().sequence() <= fence.observed().sequence()
+                || evidence.applied().frontier().administration()
+                    < Some(fence.administration_sequence())
+            {
+                return Err(StorageValueError::IdentityMismatch);
+            }
+            switchover_lineage(lineage)?
+        } else {
+            successor_lineage(lineage)?
+        };
         let rpo = evidence.application_rpo();
         Self::from_canonical_parts(request, evidence, published, rpo)
     }
@@ -110,10 +143,22 @@ impl ReplicationPromotionSelectionV1 {
         application_rpo: u64,
     ) -> Result<Self, StorageValueError> {
         let fence = evidence.fence();
+        let expected_lineage = if request.lossless_switchover {
+            if application_rpo != 0
+                || evidence.applied().sequence() <= fence.observed().sequence()
+                || evidence.applied().frontier().administration()
+                    < Some(fence.administration_sequence())
+            {
+                return Err(StorageValueError::IdentityMismatch);
+            }
+            switchover_lineage(fence.lineage())?
+        } else {
+            successor_lineage(fence.lineage())?
+        };
         if request.fence_operation_id != fence.operation_id()
             || request.target != fence.target()
             || request.generation != fence.generation()
-            || published_lineage != successor_lineage(fence.lineage())?
+            || published_lineage != expected_lineage
             || application_rpo != evidence.application_rpo()
         {
             return Err(StorageValueError::IdentityMismatch);
@@ -145,10 +190,15 @@ impl ReplicationPromotionSelectionV1 {
     pub const fn application_rpo(&self) -> u64 {
         self.evidence.application_rpo()
     }
-    /// Same database and catalog with exact incremented incarnation and epoch.
+    /// Same database and catalog with exact successor epoch (and incremented incarnation on failover).
     #[must_use]
     pub const fn published_lineage(&self) -> ChangelogLineageV3 {
         self.published_lineage
+    }
+    /// True when this promotion preserved `history_incarnation` via lossless switchover.
+    #[must_use]
+    pub const fn is_lossless_switchover(&self) -> bool {
+        self.request.lossless_switchover
     }
 }
 
@@ -164,6 +214,20 @@ fn successor_lineage(source: ChangelogLineageV3) -> Result<ChangelogLineageV3, S
     ChangelogLineageV3::new_with_catalog(
         source.database_id(),
         incarnation,
+        epoch,
+        source.catalog_digest(),
+    )
+    .map_err(|_| StorageValueError::InvalidShape)
+}
+
+fn switchover_lineage(source: ChangelogLineageV3) -> Result<ChangelogLineageV3, StorageValueError> {
+    let epoch = source
+        .leadership_epoch()
+        .checked_next()
+        .ok_or(StorageValueError::SizeOverflow)?;
+    ChangelogLineageV3::new_with_catalog(
+        source.database_id(),
+        source.history_incarnation(),
         epoch,
         source.catalog_digest(),
     )

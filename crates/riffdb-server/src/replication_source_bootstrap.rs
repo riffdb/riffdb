@@ -19,13 +19,15 @@ pub(super) fn handshake(
     lineage: ChangelogLineageV3,
     after: ChangelogHistoryPointV3,
 ) -> Result<ReplicationHandshakeV3, ReplicationFailure> {
-    ReplicationHandshakeV3::new(
+    ReplicationHandshakeV3::with_catalog_negotiation(
         lineage,
         after,
         &request.readable_format,
         request.catalog_digest,
         request.maximum_frame_bytes,
         request.maximum_transitions,
+        riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
+        request.max_catalog_version,
     )
     .map_err(ReplicationFailure::Source)
 }
@@ -141,6 +143,10 @@ impl BootstrapItems {
     }
 }
 impl ReplicationItemSource for BootstrapItems {
+    fn negotiated_catalog_version(&self) -> u32 {
+        self.handshake.effective_catalog_version()
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             // Move the sole artifact owner out before any wait; failure or

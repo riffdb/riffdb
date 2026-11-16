@@ -57,8 +57,9 @@ pub use state_cursor::{
     AuthoritativeStateCursorV3, AuthoritativeStateRowV3, AuthoritativeStateStepV3,
 };
 pub use stream::{
-    ChangelogFrameCursorV3, EmittedChangelogFrameV3, ReplicationHandshakeV3,
-    ReplicationStreamErrorV3,
+    ChangelogFrameCursorV3, DEFAULT_REPLICATION_CATALOG_VERSION_V3, EmittedChangelogFrameV3,
+    MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3, ReplicationHandshakeV3, ReplicationStreamErrorV3,
+    negotiate_replication_catalog_version,
 };
 
 /// A bounded, value-free V3 refusal. Never includes keys, values or hashes.

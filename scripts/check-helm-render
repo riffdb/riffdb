@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# req: REP-002, REP-004, REP-005, DX-014
+# req: REP-002, REP-004, REP-005, REP-011, DX-014
 set -euo pipefail
 
 # Renders the RiffDB chart against pinned values and compares the result with a
@@ -76,6 +76,35 @@ grep -Fq 'key: replication-source.credential' <<<"$follower_manifest" || {
 }
 if render --set server.mode=follower >/dev/null 2>&1; then
     echo "follower render unexpectedly succeeded without required replicationSource fields" >&2
+    exit 1
+fi
+
+ha_manifest="$(
+    render \
+        --set server.rollOnConfigChange=false \
+        --set server.replication.commitAcknowledgement=quorum \
+        --set server.replication.quorumAckFollowers=1 \
+        --set server.replication.autoFailover=true \
+        --set 'server.replication.voters[0]=0102030405060708090a0b0c0d0e0f10@https://riffdb-follower.riffdb-alpha.svc:7443#riffdb-follower.riffdb-alpha.svc'
+)"
+grep -Fq '[server.replication]' <<<"$ha_manifest" || {
+    echo "HA render omitted [server.replication]" >&2
+    exit 1
+}
+grep -Fq 'commit_acknowledgement = "quorum"' <<<"$ha_manifest" || {
+    echo "HA render omitted commit_acknowledgement = \"quorum\"" >&2
+    exit 1
+}
+grep -Fq 'key: replication-source.credential' <<<"$ha_manifest" || {
+    echo "HA primary render omitted replication-source.credential mount for switchover" >&2
+    exit 1
+}
+if grep -Fq 'riffdb.dev/config-checksum' <<<"$ha_manifest"; then
+    echo "HA render included riffdb.dev/config-checksum despite rollOnConfigChange=false" >&2
+    exit 1
+fi
+if render --set server.replication.autoFailover=true >/dev/null 2>&1; then
+    echo "HA render unexpectedly succeeded with autoFailover=true and empty voters" >&2
     exit 1
 fi
 

@@ -32,6 +32,19 @@ server:
   environment: kubernetes-alpha
   audience: riffdb-container-application
   terminationGracePeriodSeconds: 25
+  # Set to false during HA StatefulSet operations when runtime role state in
+  # /var/lib/riffdb/data/replication-role-state-v1.json owns pod roles and you
+  # do not want ConfigMap edits to trigger automatic pod recreation.
+  rollOnConfigChange: true
+
+  replication:
+    commitAcknowledgement: local
+    quorumAckFollowers: 1
+    quorumAckTimeoutMilliseconds: 5000
+    autoFailover: false
+    leaseDurationMilliseconds: 3000
+    electionTimeoutMilliseconds: 6000
+    voters: []
 
   replicationSource:
     endpoint: ""

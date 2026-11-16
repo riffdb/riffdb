@@ -81,6 +81,7 @@ async fn live_promotion(profile: &str) {
         fence_operation_id: request_id(182),
         target: Some(target.clone()),
         registration_generation: registered.registration_generation,
+        lossless_switchover: false,
     };
     let result = promoted
         .promote_follower(request.clone(), &admin)

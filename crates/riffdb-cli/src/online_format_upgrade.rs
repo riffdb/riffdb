@@ -1161,6 +1161,7 @@ pub(crate) async fn online_storage_upgrade(
                 fence_operation_id: fence_op_id.to_vec(),
                 target: Some(target_selection),
                 registration_generation,
+                lossless_switchover: false,
             },
             &metadata,
         )

@@ -485,6 +485,22 @@ pub(crate) fn resolve_secondary(
     endpoint_override: Option<&str>,
     credential_override: Option<&OsStr>,
 ) -> Result<EffectiveConfig, ConfigError> {
+    resolve_secondary_with_server_name(
+        base,
+        config_path,
+        endpoint_override,
+        None,
+        credential_override,
+    )
+}
+
+pub(crate) fn resolve_secondary_with_server_name(
+    base: &EffectiveConfig,
+    config_path: Option<&OsStr>,
+    endpoint_override: Option<&str>,
+    server_name_override: Option<&str>,
+    credential_override: Option<&OsStr>,
+) -> Result<EffectiveConfig, ConfigError> {
     let client = match config_path {
         Some(path) => {
             validate_path(path).map_err(|_| ConfigError::Invalid)?;
@@ -553,7 +569,7 @@ pub(crate) fn resolve_secondary(
     let tls = build_cli_tls_config(
         &endpoint,
         client.tls_trust_root.as_deref(),
-        client.tls_server_name.as_deref(),
+        server_name_override.or(client.tls_server_name.as_deref()),
         client.tls_client_cert.as_deref(),
         client.tls_client_key.as_deref(),
         base.tls.as_ref().map(TlsClientConfig::trust_root_config),

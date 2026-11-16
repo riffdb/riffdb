@@ -178,6 +178,32 @@ riffdb --config ./follower-operator.toml follower promote \
   --fence-operation-id <FENCE_UUIDV7>
 ```
 
+For planned maintenance and rolling binary upgrades where both the current primary and
+caught-up follower are reachable, use `riffdb follower switchover` instead of
+`failover`:
+
+```bash
+riffdb --config ./follower-operator.toml --output json follower switchover \
+  --primary https://primary.example.com:7443 \
+  --target https://follower-1.example.com:7443 \
+  --database-id 018f22a1-7b3c-7def-8123-456789abcdef \
+  --history-incarnation 1 --leadership-epoch 1 \
+  --hold-id 71717171717171717171717171717171 \
+  --registration-generation 10 \
+  --reattach-hold-id 70707070707070707070707070707070 \
+  --reattach-trust-root-path /etc/riffdb/source-ca.pem \
+  --reattach-credential-path /etc/riffdb/source.token
+```
+
+`riffdb follower switchover` drains in-flight commits on `--primary` behind
+`CutoverHoldGate` to `S_handoff`, verifies `RPO = 0` on `--target`, promotes
+`--target` at `leadership_epoch + 1` while preserving `history_incarnation` (so
+event consumers and query cursors remain valid), registers `--reattach-hold-id` on
+the promoted primary, and converts `--primary` in place into an attached follower
+at `S_handoff + 1` via delta catch-up without disk wipe or re-bootstrap. Uncoordinated
+crash or quorum failover (`riffdb follower failover` or `auto_failover = true`)
+continues to advance `history_incarnation + 1`.
+
 Success reports the exact applied application sequence, new incarnation and
 leadership epoch, administration sequence and application-sequence RPO.
 Scoped causal tokens from the former incarnation return `RDB-HISTORY-0101`

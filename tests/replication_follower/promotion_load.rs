@@ -244,6 +244,7 @@ async fn drill(profile: &str, lagging: bool) {
                 fence_operation_id: request_id(232),
                 target: Some(target),
                 registration_generation: registered.registration_generation,
+                lossless_switchover: false,
             },
             &admin,
         )

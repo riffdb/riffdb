@@ -98,20 +98,22 @@ pub fn decode_promotion_administration_v1(
             })
             .collect::<Result<Vec<_>, _>>()?;
         let fence = fence_from_wire(require(v.fence)?)?;
-        let request = Request::new(
-            ReplicationPromotionOperationId::from_bytes(fixed(v.promotion_operation_id)?)
-                .map_err(|_| DurableCodecError::corrupt())?,
-            fence.operation_id(),
-            fence.target(),
-            fence.generation(),
-        );
         let evidence = PrimaryFenceSourceEvidenceV1::new(
-            fence,
+            fence.clone(),
             decode_position(require(v.applied)?)?,
             history_from_wire(require(v.source_history)?)?,
         )
         .map_err(|_| DurableCodecError::corrupt())?;
         let source = evidence.source_history().lineage();
+        let lossless_switchover = v.published_incarnation == source.history_incarnation();
+        let request = Request::new_with_mode(
+            ReplicationPromotionOperationId::from_bytes(fixed(v.promotion_operation_id)?)
+                .map_err(|_| DurableCodecError::corrupt())?,
+            fence.operation_id(),
+            fence.target(),
+            fence.generation(),
+            lossless_switchover,
+        );
         let published = ChangelogLineageV3::new_with_catalog(
             source.database_id(),
             v.published_incarnation,

@@ -11,10 +11,17 @@ and binds each database file to a SemVer-decoupled `.riffdb-format-v2` marker re
   `min_reader_version <= binary_reader_version` open primaries and attached followers
   directly in place via `OnlineCompatibleAdvance`, recovering in under one second via
   the validated checkpoint and snapshot locator without offline backups or `2x`-disk copies.
-- **Physical epoch transitions (`online_epoch_upgrade`):** Single-node deployments stage
+- **Single-node online epoch transitions (`online_epoch_upgrade`):** Single-node deployments stage
   a successor store online while the predecessor serves foreground traffic via
   `riffdb storage upgrade --online`, streaming logical `Changelog V3` bootstrap and live
   delta catch-up into a loopback candidate follower before an RPO=0 cutover.
+- **HA rolling binary upgrades and lossless switchover (`riffdb follower switchover`):**
+  Adjacent releases negotiate `effective_catalog_version = min(source, follower)` on
+  `StreamChangelog` handshakes so followers upgrade in place first, catch up to zero lag,
+  and take over leadership via `riffdb follower switchover` without advancing
+  `history_incarnation` or resetting event and query cursors. The former primary upgrades
+  in place and re-attaches via delta catch-up at `S_handoff + 1` without disk wipe or
+  re-bootstrap.
 - **Fail-closed safety:** Any database with an unknown `storage_epoch`, mismatched
   `physical_layout_version`, or `min_reader_version > binary_reader_version` is refused
   before modifying any byte on disk.
@@ -78,6 +85,44 @@ sibling directory while foreground writes continue, fences the predecessor at cu
 drains the final delta sequence (`RPO = 0`), promotes the successor store, stops the
 predecessor cleanly when `--predecessor-pid` is provided, retains predecessor artifacts in
 `predecessor-retained/`, and swaps the promoted store into `--database-path`.
+
+### Multi-Node HA Rolling Binary Upgrade (`riffdb follower switchover`)
+
+For replicated deployments, upgrade followers first and execute a coordinated lossless
+switchover (`RPO = 0`) so client traffic, event stream cursors, and query continuation
+tokens remain uninterrupted:
+
+1. Run `riffdb server upgrade-check` against each node's `.redb` path with the candidate CLI.
+2. Upgrade each follower pod or daemon binary one at a time. Each upgraded follower opens
+   in under one second via `OnlineCompatibleAdvance` and negotiates
+   `min(source, follower)` on `StreamChangelog` with the existing primary until the
+   entire cluster has upgraded.
+3. Verify the target follower has caught up (`riffdb follower status`) and run a coordinated
+   lossless switchover:
+
+   ```bash
+   riffdb --config /etc/riffdb/operator.toml follower switchover \
+     --primary https://riffdb-0.example.com:7443 \
+     --target https://riffdb-1.example.com:7443 \
+     --database-id 018f22a1-7b3c-7def-8123-456789abcdef \
+     --history-incarnation 1 \
+     --leadership-epoch 1 \
+     --hold-id 71717171717171717171717171717171 \
+     --registration-generation 2 \
+     --reattach-hold-id 70707070707070707070707070707070 \
+     --reattach-trust-root-path /run/riffdb-protected/riffdb-ca.pem \
+     --reattach-credential-path /run/riffdb-protected/replication-source.credential
+   ```
+
+   `follower switchover` drains in-flight commits on `--primary` behind `CutoverHoldGate`
+   to `S_handoff`, promotes `--target` at `leadership_epoch + 1` while preserving
+   `history_incarnation`, registers `--reattach-hold-id` on the promoted primary, and
+   converts `--primary` in place into an attached follower streaming delta frames from
+   `S_handoff + 1` without disk wipe or re-bootstrap. Both nodes persist CRC32C-verified
+   `<data_dir>/replication-role-state-v1.json` so subsequent restarts preserve their
+   runtime roles regardless of static bootstrap `ConfigMap` settings.
+4. Upgrade the former primary's binary and restart it; it opens in under one second via
+   `OnlineCompatibleAdvance` as an attached follower and catches up any delta commits.
 
 ### Offline Backup-Bound Upgrade Procedure
 

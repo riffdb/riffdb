@@ -4693,7 +4693,7 @@ pub(crate) fn highest_extent_generation_beside(database: &Path) -> Result<u64, S
 }
 
 /// Sealed journal extents retained beside `database`, in generation order.
-fn sealed_extents_beside(database: &Path) -> Result<Vec<(u64, PathBuf)>, StorageError> {
+pub(crate) fn sealed_extents_beside(database: &Path) -> Result<Vec<(u64, PathBuf)>, StorageError> {
     let directory = database.parent().ok_or_else(corrupt)?;
     let prefix = format!(
         "{}.riffjournal.sealed.",

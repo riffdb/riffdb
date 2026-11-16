@@ -215,7 +215,11 @@ impl FenceValidation {
             return Err(corrupt());
         }
         if record.lineage() != lineage {
-            if record.lineage().history_incarnation() >= lineage.history_incarnation() {
+            if (
+                record.lineage().history_incarnation(),
+                record.lineage().leadership_epoch(),
+            ) >= (lineage.history_incarnation(), lineage.leadership_epoch())
+            {
                 return Err(corrupt());
             }
             return Ok(());

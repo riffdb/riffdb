@@ -29,6 +29,9 @@ impl RunningFollowerGeneration {
     pub(super) fn hosted_http_dependencies(&self) -> crate::process_graph::HostedHttpDependencies {
         self.service.hosted_http_dependencies()
     }
+    pub(super) fn active_generation_routes(&self) -> crate::hibernation::ActiveGenerationRoutes {
+        self.service.active_generation_routes()
+    }
     pub(super) async fn shutdown(self) -> Result<(), DaemonError> {
         let worker = self
             .worker
@@ -59,16 +62,83 @@ pub(super) async fn start(
     promotion: Arc<crate::promotion_admission::PromotionController>,
     maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
 ) -> Result<Option<RunningFollowerGeneration>, DaemonError> {
+    start_inner(
+        config,
+        database,
+        inputs,
+        keys,
+        clocks,
+        activator,
+        lifecycle,
+        Some(signal),
+        promotion,
+        maintenance_storage,
+    )
+    .await
+}
+
+/// Online in-place start for a freshly demoted primary attaching to its successor (`ADR-0353`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn start_online(
+    config: &ServerConfig,
+    database: &DatabaseConfig,
+    inputs: StartupValidationInputs,
+    keys: ProductionDigestKeys,
+    clocks: &ProductionWallClocks,
+    activator: riffdb_service::RiffDbServiceActivator,
+    lifecycle: Arc<ProductionLifecycleRoute>,
+    promotion: Arc<crate::promotion_admission::PromotionController>,
+    maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
+) -> Result<RunningFollowerGeneration, DaemonError> {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        start_inner(
+            config,
+            database,
+            inputs,
+            keys,
+            clocks,
+            activator,
+            lifecycle,
+            None,
+            promotion,
+            maintenance_storage,
+        ),
+    )
+    .await
+    .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
+    .and_then(|opt| opt.ok_or(DaemonError::Replication(ReplicationFailure::Unavailable)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_inner(
+    config: &ServerConfig,
+    database: &DatabaseConfig,
+    inputs: StartupValidationInputs,
+    keys: ProductionDigestKeys,
+    clocks: &ProductionWallClocks,
+    activator: riffdb_service::RiffDbServiceActivator,
+    lifecycle: Arc<ProductionLifecycleRoute>,
+    mut signal: Option<&mut ProductionShutdownSignal>,
+    promotion: Arc<crate::promotion_admission::PromotionController>,
+    maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
+) -> Result<Option<RunningFollowerGeneration>, DaemonError> {
     let source = database.follower().ok_or(DaemonError::Config(
         ServerConfigError::InvalidFollowerConfiguration,
     ))?;
-    let peer = tokio::select! {
-        biased;
-        result = signal.received() => {
-            result.map_err(DaemonError::ShutdownSignal)?;
-            return Ok(None);
-        },
-        result = connect(source.clone()) => result.map_err(DaemonError::Replication)?,
+    let peer = if let Some(sig) = signal.as_deref_mut() {
+        tokio::select! {
+            biased;
+            result = sig.received() => {
+                result.map_err(DaemonError::ShutdownSignal)?;
+                return Ok(None);
+            },
+            result = connect(source.clone()) => result.map_err(DaemonError::Replication)?,
+        }
+    } else {
+        connect(source.clone())
+            .await
+            .map_err(DaemonError::Replication)?
     };
     let root = database.replication_receiver_root();
     let repository =
@@ -85,10 +155,14 @@ pub(super) async fn start(
         inputs,
         source,
     );
-    let opened = tokio::select! {
-        biased;
-        result = signal.received() => result.map(|()| None).map_err(DaemonError::ShutdownSignal),
-        result = opening => result.map(Some).map_err(DaemonError::Replication),
+    let opened = if let Some(sig) = signal {
+        tokio::select! {
+            biased;
+            result = sig.received() => result.map(|()| None).map_err(DaemonError::ShutdownSignal),
+            result = opening => result.map(Some).map_err(DaemonError::Replication),
+        }
+    } else {
+        opening.await.map(Some).map_err(DaemonError::Replication)
     };
     let mut receiver = match opened {
         Ok(Some(receiver)) => receiver,
@@ -287,6 +361,7 @@ pub(super) async fn open_managed(
         catalog_digest: source.lineage.catalog_digest(),
         maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
+        max_catalog_version: riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
     };
     let mut transfer = jobs.connect_managed(peer, request).await?;
     while !transfer.receive_next().await? {}

@@ -99,6 +99,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     cutover_route: &Arc<CutoverHoldRoute>,
     maintenance_lifecycle: &Arc<MaintenanceLifecycle>,
     maintenance: &MaintenanceController,
+    demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
     recovery: &MaintenanceRecoveryController,
     prepared: PreparedOnlineMigrationCutover,
 ) -> Result<(RunningProductionGraph, RuntimeRoutingState), DaemonError> {
@@ -211,6 +212,7 @@ pub(crate) async fn execute_single_db_online_cutover(
         next_lifecycle,
         maintenance.clone(),
     )
+    .with_demotion(demotion)
     .build()
     {
         Ok(g) => g,
@@ -471,6 +473,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         next_lifecycle,
         maintenance.clone(),
     )
+    .with_demotion(generation._demotion.clone())
     .build()
     {
         Ok(graph) => graph,

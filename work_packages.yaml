@@ -36149,3 +36149,18 @@ work_packages:
   human_review_triggers:
   - Uncoordinated primary crash or quorum failover skips `history_incarnation` advancement (`REP-005`), or `DemotePrimaryToFollower` acknowledges handoff before draining all in-flight commits to `S_handoff`.
   - A promoted or demoted StatefulSet pod reverts its replication role from static `ConfigMap` defaults on container restart.
+  closure:
+    status: complete
+    completed_at: '2026-11-16'
+    requirements_satisfied:
+    - REP-010
+    - REP-011
+    evidence: ./scripts/acceptance --wp WP-942
+    decision: Implemented ADR-0353 Decisions 3 and 4 across proto/gRPC, riffdb-storage-api, riffdb-storage-redb, riffdb-service, riffdb-server, riffdb-client-rust, riffdb-cli, release/helm/riffdb, docs, scripts/rehearse-rolling-upgrade, and tests/zero_downtime_evolution, delivering mixed-version Changelog V3 negotiation, lossless coordinated follower switchover with delta re-attach, CRC32C-verified runtime replication role persistence, role-safe StatefulSet rolling upgrades, and end-to-end zero-downtime evolution verification.
+    decisions_taken:
+    - Added negotiated StreamChangelog catalog version handshake (`max_catalog_version` / `negotiated_catalog_version = min(source, follower)`, baseline `2`, current max `3`) and enforced V2 record-encoding bounds in `ChangelogFrameCursorV3` so adjacent compatible releases stream cleanly (`REP-010`).
+    - Added two-phase `DemotePrimaryToFollower` (`PrepareHandoff` + `CompleteAttachment`), lossless `PromoteFollower` mode (`lossless_switchover = true`, continuous V3 anchor at `S_handoff + 1` preserving `history_incarnation` while advancing `leadership_epoch + 1`, with crash/quorum failover preserving `history_incarnation + 1` under `REP-005`), in-place `apply_demotion_to_attached_follower` + delta-switchover hold acknowledgement, and CLI `riffdb follower switchover` (`REP-011`).
+    - Persisted CRC32C-verified `<data_dir>/replication-role-state-v1.json` overriding static `ConfigMap` bootstrap roles across restarts, exposed `[server.replication]` settings and role-safe StatefulSet configuration in `release/helm/riffdb`, rewrote `docs/upgrade-removal.md`, and updated `docs/operations/HELM-OPERATIONS.md`, `docs/operations/FOLLOWER-ADMINISTRATION.md`, and `docs/reference/CLI.md`.
+    - Added `tests/zero_downtime_evolution/` and CI-wired `scripts/rehearse-rolling-upgrade` proving zero failed foreground requests across online Gate A/B contract migration, `v1`->`v2` application coexistence, 3-node HA rolling binary upgrades, lossless switchover, delta re-attach, and persisted role restarts.
+    known_limitations: null
+    follow_ups: []

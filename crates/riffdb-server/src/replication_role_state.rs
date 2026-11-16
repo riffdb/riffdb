@@ -1,0 +1,383 @@
+//! CRC32C-verified runtime replication role persistence (`ADR-0353` Decision 4, `REP-011`).
+//!
+//! Persists `<data_dir>/replication-role-state-v1.json` across `PromoteFollower`
+//! and `DemotePrimaryToFollower` transitions so restarting a `StatefulSet` pod
+//! or systemd unit never reverts its runtime role to stale static `ConfigMap`
+//! bootstrap `server.mode` defaults.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use riffdb_config::{
+    CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
+};
+use riffdb_storage_api::{
+    AuthoritativeStateCatalogV2, ChangelogLineageV3, LeadershipEpochV1, ReplicationSourceHoldIdV1,
+};
+use riffdb_types::{DatabaseAlias, DatabaseId, parse_hex16};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{FollowerSourceConfig, ServerConfig, ServerConfigError, ServerMode};
+
+const ROLE_STATE_SCHEMA_V1: &str = "riffdb.replication.role-state/v1";
+const ROLE_STATE_FILE_NAME: &str = "replication-role-state-v1.json";
+const MAX_ROLE_STATE_BYTES: u64 = 8_192;
+
+/// Runtime replication role persisted beside the database file (`ADR-0353` Decision 4).
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum PersistedReplicationRoleV1 {
+    Primary {
+        database_id: String,
+        history_incarnation: u64,
+        leadership_epoch: u64,
+    },
+    DemotedStandby {
+        database_id: String,
+        history_incarnation: u64,
+        leadership_epoch: u64,
+        fence_operation_id: String,
+        target_hold_id: String,
+        registration_generation: u64,
+        handoff_sequence: u64,
+        handoff_history_hash: String,
+    },
+    AttachedFollower {
+        endpoint: String,
+        server_name: String,
+        trust_root: String,
+        credential_file: String,
+        database: String,
+        database_id: String,
+        history_incarnation: u64,
+        leadership_epoch: u64,
+        hold_id: String,
+    },
+}
+
+impl std::fmt::Debug for PersistedReplicationRoleV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PersistedReplicationRoleV1([redacted])")
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalPayloadRef<'a> {
+    schema: &'static str,
+    database_alias: &'a str,
+    state: &'a PersistedReplicationRoleV1,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleStateEnvelopeV1 {
+    schema: String,
+    database_alias: String,
+    state: PersistedReplicationRoleV1,
+    crc32c_hex: String,
+}
+
+/// Computes the `<data_dir>/replication-role-state-v1.json` path for `database_path` and `alias`.
+#[must_use]
+pub(crate) fn role_state_path(database_path: &Path, alias: &DatabaseAlias) -> PathBuf {
+    let dir = database_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if alias.as_str() == "default" {
+        dir.join(ROLE_STATE_FILE_NAME)
+    } else {
+        dir.join(format!("{}-{ROLE_STATE_FILE_NAME}", alias.as_str()))
+    }
+}
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn compute_crc_hex(
+    alias: &str,
+    state: &PersistedReplicationRoleV1,
+) -> Result<String, std::io::Error> {
+    let payload = serde_json::to_vec(&CanonicalPayloadRef {
+        schema: ROLE_STATE_SCHEMA_V1,
+        database_alias: alias,
+        state,
+    })
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "serialize role payload"))?;
+    let crc = crc32c(&payload);
+    Ok(format!("{crc:08x}"))
+}
+
+/// Atomically writes and fsyncs `<data_dir>/replication-role-state-v1.json` with CRC32C.
+pub(crate) fn persist_role_state(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+    state: &PersistedReplicationRoleV1,
+) -> Result<(), std::io::Error> {
+    let path = role_state_path(database_path, alias);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let crc32c_hex = compute_crc_hex(alias.as_str(), state)?;
+    let envelope = RoleStateEnvelopeV1 {
+        schema: ROLE_STATE_SCHEMA_V1.to_owned(),
+        database_alias: alias.as_str().to_owned(),
+        state: state.clone(),
+        crc32c_hex,
+    };
+    let mut encoded = serde_json::to_vec_pretty(&envelope)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "serialize envelope"))?;
+    encoded.push(b'\n');
+
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, &path)?;
+    if let Ok(dir_file) = OpenOptions::new().read(true).open(parent) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
+
+/// Loads and CRC32C-verifies `<data_dir>/replication-role-state-v1.json` if present.
+pub(crate) fn load_verified_role_state(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+) -> Result<Option<PersistedReplicationRoleV1>, ServerConfigError> {
+    let path = role_state_path(database_path, alias);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ServerConfigError::InvalidFollowerConfiguration),
+    };
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_ROLE_STATE_BYTES {
+        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    }
+    let mut file =
+        fs::File::open(&path).map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_ROLE_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    if bytes.len() as u64 > MAX_ROLE_STATE_BYTES {
+        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    }
+    let envelope: RoleStateEnvelopeV1 = serde_json::from_slice(&bytes)
+        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    if envelope.schema != ROLE_STATE_SCHEMA_V1 || envelope.database_alias != alias.as_str() {
+        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    }
+    let expected_crc = compute_crc_hex(alias.as_str(), &envelope.state)
+        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    if envelope.crc32c_hex != expected_crc {
+        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    }
+    Ok(Some(envelope.state))
+}
+
+/// Resolves an `AttachedFollower` role state into a validated `FollowerSourceConfig`.
+pub(crate) fn resolve_attached_follower_config(
+    role: &PersistedReplicationRoleV1,
+) -> Result<FollowerSourceConfig, ServerConfigError> {
+    let invalid = || ServerConfigError::InvalidFollowerConfiguration;
+    let PersistedReplicationRoleV1::AttachedFollower {
+        endpoint,
+        server_name,
+        trust_root,
+        credential_file,
+        database,
+        database_id: database_id_str,
+        history_incarnation,
+        leadership_epoch,
+        hold_id: hold_id_hex,
+    } = role
+    else {
+        return Err(invalid());
+    };
+    let parsed_endpoint = CanonicalHttpsEndpoint::parse(endpoint).map_err(|_| invalid())?;
+    let trust_path = PathBuf::from(trust_root);
+    let cred_path = PathBuf::from(credential_file);
+    if !trust_path.is_absolute() || !cred_path.is_absolute() {
+        return Err(invalid());
+    }
+    let trust_protected = ProtectedFilePath::new(trust_path).map_err(|_| invalid())?;
+    let cred_protected = ProtectedFilePath::new(cred_path).map_err(|_| invalid())?;
+    let identity = TlsServerIdentity::parse(server_name).map_err(|_| invalid())?;
+    let tls = TlsClientConfig::new(
+        parsed_endpoint,
+        trust_protected,
+        identity,
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+        NonZeroU32::MIN,
+        NonZeroU32::MIN,
+    )
+    .map_err(|_| invalid())?;
+    if database_id_str.len() != 36
+        || database_id_str
+            .bytes()
+            .enumerate()
+            .any(|(i, b)| matches!(i, 8 | 13 | 18 | 23) && b != b'-')
+    {
+        return Err(invalid());
+    }
+    let compact: String = database_id_str.chars().filter(|c| *c != '-').collect();
+    let database_id = DatabaseId::from_bytes(parse_hex16(&compact).map_err(|_| invalid())?)
+        .map_err(|_| invalid())?;
+    let lineage = ChangelogLineageV3::new_with_catalog(
+        database_id,
+        *history_incarnation,
+        LeadershipEpochV1::new(*leadership_epoch).ok_or_else(invalid)?,
+        AuthoritativeStateCatalogV2.digest(),
+    )
+    .map_err(|_| invalid())?;
+    let hold = ReplicationSourceHoldIdV1::new(parse_hex16(hold_id_hex).map_err(|_| invalid())?)
+        .ok_or_else(invalid)?;
+    let db_alias = DatabaseAlias::new(database.clone()).map_err(|_| invalid())?;
+    Ok(FollowerSourceConfig {
+        tls,
+        credential: cred_protected,
+        database: db_alias,
+        lineage,
+        hold,
+    })
+}
+
+/// Applies persisted `<data_dir>/replication-role-state-v1.json` overrides over static bootstrap `ServerConfig`.
+pub(crate) fn apply_persisted_role_overrides(
+    config: &mut ServerConfig,
+    current_directory: &Path,
+) -> Result<(), ServerConfigError> {
+    let mut any_override = false;
+    let mut any_follower = false;
+    for db in config.databases_mut() {
+        let resolved_db_path = if db.database_path().is_absolute() {
+            db.database_path().to_path_buf()
+        } else {
+            current_directory.join(db.database_path())
+        };
+        if let Some(persisted) = load_verified_role_state(&resolved_db_path, db.alias())? {
+            any_override = true;
+            match &persisted {
+                PersistedReplicationRoleV1::Primary { .. }
+                | PersistedReplicationRoleV1::DemotedStandby { .. } => {
+                    db.set_follower_override(None);
+                }
+                PersistedReplicationRoleV1::AttachedFollower { .. } => {
+                    let source_cfg = resolve_attached_follower_config(&persisted)?;
+                    db.set_follower_override(Some(source_cfg));
+                }
+            }
+        }
+        if db.follower().is_some() {
+            any_follower = true;
+        }
+    }
+    if any_override {
+        config.set_mode_override(if any_follower {
+            ServerMode::Follower
+        } else {
+            ServerMode::Primary
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn format_uuid_hyphenated(bytes: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+pub(crate) fn format_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // req: REP-011
+    #[test]
+    fn role_state_roundtrips_and_fails_closed_on_crc32c_tampering() {
+        let dir =
+            std::env::temp_dir().join(format!("riffdb-role-state-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("riffdb.redb");
+        let alias = DatabaseAlias::new("default".to_owned()).unwrap();
+
+        assert!(
+            load_verified_role_state(&db_path, &alias)
+                .unwrap()
+                .is_none()
+        );
+
+        let state = PersistedReplicationRoleV1::Primary {
+            database_id: "018f0f8b-7c6d-7e31-8a4f-2c2d37a52b10".to_owned(),
+            history_incarnation: 1,
+            leadership_epoch: 2,
+        };
+        persist_role_state(&db_path, &alias, &state).unwrap();
+        assert_eq!(
+            load_verified_role_state(&db_path, &alias).unwrap(),
+            Some(state)
+        );
+
+        let file_path = role_state_path(&db_path, &alias);
+        let mut tampered = fs::read_to_string(&file_path).unwrap();
+        tampered = tampered.replace("\"leadership_epoch\": 2", "\"leadership_epoch\": 9");
+        fs::write(&file_path, tampered).unwrap();
+        assert!(load_verified_role_state(&db_path, &alias).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

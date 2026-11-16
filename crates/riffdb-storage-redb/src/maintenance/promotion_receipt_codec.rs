@@ -18,14 +18,19 @@ use std::num::NonZeroU64;
 pub(in crate::maintenance) const MAX_PROMOTION_RECEIPT_BYTES: usize = 8 * 1024;
 const MAGIC: &[u8] = b"RIFFDB-PROMOTION-RECEIPT\0";
 const VERSION: u32 = 1;
+const VERSION_LOSSLESS_SWITCHOVER: u32 = 2;
 
 pub(in crate::maintenance) fn encode_promotion_receipt(
     receipt: &Receipt,
 ) -> Result<Vec<u8>, StorageError> {
     let mut out = Encoder::new_with_limit(MAX_PROMOTION_RECEIPT_BYTES - SHA256_BYTES);
     out.bytes(MAGIC)?;
-    out.u32(VERSION)?;
     let request = receipt.request();
+    out.u32(if request.lossless_switchover() {
+        VERSION_LOSSLESS_SWITCHOVER
+    } else {
+        VERSION
+    })?;
     out.bytes(request.operation_id().as_bytes())?;
     out.bytes(request.fence_operation_id().as_bytes())?;
     let target = request.target();
@@ -103,9 +108,14 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
         return Err(corrupt());
     }
     let mut input = Decoder::new(body);
-    if input.bytes(MAGIC.len())? != MAGIC || input.u32()? != VERSION {
+    if input.bytes(MAGIC.len())? != MAGIC {
         return Err(incompatible());
     }
+    let lossless_switchover = match input.u32()? {
+        VERSION => false,
+        VERSION_LOSSLESS_SWITCHOVER => true,
+        _ => return Err(incompatible()),
+    };
     let operation =
         ReplicationPromotionOperationId::from_bytes(input.array()?).map_err(|_| corrupt())?;
     let fence = ReplicationFenceOperationId::from_bytes(input.array()?).map_err(|_| corrupt())?;
@@ -115,7 +125,13 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
     let hold = ReplicationSourceHoldIdV1::new(input.array()?).ok_or_else(corrupt)?;
     let target = ReplicationFollowerAuditTargetV1::new(database, incarnation, epoch, hold)
         .ok_or_else(corrupt)?;
-    let request = Request::new(operation, fence, target, sequence(&mut input)?);
+    let request = Request::new_with_mode(
+        operation,
+        fence,
+        target,
+        sequence(&mut input)?,
+        lossless_switchover,
+    );
     let request_id = RequestId::from_bytes(input.array()?).map_err(|_| corrupt())?;
     let actor_kind = ActorKind::from_tag(input.u8()?).ok_or_else(corrupt)?;
     let actor = ActorId::new(input.text_u16(MAX_ACTOR_ID_BYTES)?).map_err(|_| corrupt())?;

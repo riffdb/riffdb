@@ -1597,10 +1597,92 @@ pub(crate) struct FollowerSelectionArgs {
     pub(crate) hold_id: String,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "CLI subcommand variants hold clap-parsed flag structs once per invocation"
+)]
 #[derive(Debug, Subcommand)]
 pub(crate) enum FollowerCommand {
     /// Inspects replication role, frontiers, lag sequences, and registered followers.
     Status,
+    /// Coordinates a lossless primary-to-follower switchover and delta re-attachment (`RPO = 0`).
+    Switchover {
+        #[command(flatten)]
+        target_selection: FollowerSelectionArgs,
+        #[arg(long)]
+        registration_generation: std::num::NonZeroU64,
+        /// Current primary endpoint URI to drain and demote.
+        #[arg(
+            long = "primary",
+            visible_alias = "primary-endpoint",
+            value_name = "URI",
+            required_unless_present = "primary_config",
+            conflicts_with = "primary_config"
+        )]
+        primary: Option<String>,
+        /// Operator client configuration file targeting the current primary.
+        #[arg(
+            long = "primary-config",
+            value_name = "PATH",
+            required_unless_present = "primary",
+            conflicts_with = "primary"
+        )]
+        primary_config: Option<OsString>,
+        /// Optional TLS server name override when connecting to `--primary`.
+        #[arg(long = "primary-server-name", value_name = "HOST")]
+        primary_server_name: Option<String>,
+        /// Optional credential file for authenticating to `--primary`.
+        #[arg(long = "primary-credential-file", value_name = "PATH")]
+        primary_credential_file: Option<OsString>,
+        /// Target follower endpoint URI to promote (defaults to the CLI's `--endpoint` / `--config`).
+        #[arg(
+            long = "target",
+            visible_alias = "target-endpoint",
+            value_name = "URI",
+            conflicts_with = "target_config"
+        )]
+        target: Option<String>,
+        /// Optional client configuration file targeting the follower to promote.
+        #[arg(long = "target-config", value_name = "PATH", conflicts_with = "target")]
+        target_config: Option<OsString>,
+        /// Optional TLS server name override when connecting to `--target`.
+        #[arg(long = "target-server-name", value_name = "HOST")]
+        target_server_name: Option<String>,
+        /// Optional credential file for authenticating to `--target`.
+        #[arg(long = "target-credential-file", value_name = "PATH")]
+        target_credential_file: Option<OsString>,
+        /// Optional follower hold ID registered on the promoted primary for the demoted node.
+        #[arg(long = "reattach-hold-id", value_name = "32_LOWERCASE_HEX_DIGITS")]
+        reattach_hold_id: Option<String>,
+        /// Sequence hold budget registered on the promoted primary for the demoted node.
+        #[arg(
+            long = "reattach-hold-budget-sequences",
+            default_value = "4096",
+            value_name = "NONZERO_U64"
+        )]
+        reattach_hold_budget_sequences: std::num::NonZeroU64,
+        /// Optional cluster-internal HTTPS endpoint URI that the demoted node uses to stream from the new primary.
+        #[arg(long = "reattach-source-endpoint", value_name = "URI")]
+        reattach_source_endpoint: Option<String>,
+        /// Optional TLS server name that the demoted node uses to verify the new primary.
+        #[arg(long = "reattach-source-server-name", value_name = "HOST")]
+        reattach_source_server_name: Option<String>,
+        /// Optional server-side TLS trust root path on the demoted node when re-attaching.
+        #[arg(long = "reattach-trust-root-path", value_name = "PATH")]
+        reattach_trust_root_path: Option<String>,
+        /// Optional server-side replication credential file path on the demoted node when re-attaching.
+        #[arg(long = "reattach-credential-path", value_name = "PATH")]
+        reattach_credential_path: Option<String>,
+        /// Stops after draining `--primary` and losslessly promoting `--target` without re-attaching `--primary`.
+        #[arg(long = "skip-reattach")]
+        skip_reattach: bool,
+        /// Promotion operation UUIDv7 (minted automatically when omitted).
+        #[arg(long, value_name = "PROMOTION_OPERATION_UUIDV7")]
+        operation_id: Option<String>,
+        /// Primary fence operation UUIDv7 (minted automatically when omitted).
+        #[arg(long, value_name = "FENCE_OPERATION_UUIDV7")]
+        fence_operation_id: Option<String>,
+    },
     /// Fences the primary and promotes this follower in one audited cutover sequence.
     Failover {
         #[command(flatten)]
@@ -1950,6 +2032,45 @@ mod tests {
             TopLevel::Follower { command: FollowerCommand::FencePrimary { registration_generation, .. } } if registration_generation.get() == u64::MAX));
         args[12] = "0";
         assert!(Cli::try_parse_from(&args).is_err());
+    }
+
+    #[test]
+    // req: REP-011
+    fn switchover_accepts_primary_and_target_endpoints_and_reattach_controls() {
+        let args = [
+            "riffdb",
+            "follower",
+            "switchover",
+            "--primary",
+            "https://riffdb-0.example:7443",
+            "--target",
+            "https://riffdb-1.example:7443",
+            "--database-id",
+            "018f22a1-7b3c-7def-8123-456789abcdef",
+            "--history-incarnation",
+            "1",
+            "--leadership-epoch",
+            "1",
+            "--hold-id",
+            "71717171717171717171717171717171",
+            "--registration-generation",
+            "2",
+            "--reattach-hold-id",
+            "72727272727272727272727272727272",
+        ];
+        let parsed = Cli::try_parse_from(args).expect("valid switchover CLI");
+        assert!(matches!(
+            parsed.command,
+            TopLevel::Follower {
+                command: FollowerCommand::Switchover {
+                    ref primary,
+                    ref target,
+                    skip_reattach: false,
+                    ..
+                }
+            } if primary.as_deref() == Some("https://riffdb-0.example:7443")
+                && target.as_deref() == Some("https://riffdb-1.example:7443")
+        ));
     }
 
     #[test]

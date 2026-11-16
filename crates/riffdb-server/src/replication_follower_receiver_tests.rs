@@ -442,6 +442,7 @@ async fn continuous_receiver_cancelled_blocking_apply_retains_the_sole_writer_un
             catalog_digest: lineage.catalog_digest(),
             maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
             maximum_transitions: MAX_STAGED_COMMANDS as u64,
+            max_catalog_version: 0,
         })
         .await
         .unwrap();

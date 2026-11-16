@@ -49,6 +49,8 @@ pub struct ReplicationRequest {
     pub maximum_frame_bytes: u64,
     /// Peer maximum transitions; never overrides the production ceiling.
     pub maximum_transitions: u64,
+    /// Maximum replication catalog version advertised by the follower (`0` defaults to `2`).
+    pub max_catalog_version: u32,
 }
 
 /// API-neutral phase selection. Manifest bytes use the accepted external V1
@@ -168,6 +170,11 @@ pub trait ReplicationSourcePort: Send + Sync {
 /// frame or bootstrap page under backpressure. Drop cancels waits; in-flight
 /// blocking work retains its capacity until completion.
 pub trait ReplicationItemSource: Send {
+    /// Negotiated `min(source, follower)` catalog version for this stream.
+    fn negotiated_catalog_version(&self) -> u32 {
+        2
+    }
+
     /// Returns one whole item, or the end of this bounded connection lifetime.
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>>;
 }
@@ -251,12 +258,18 @@ pub struct ReplicationSubscription {
     source: Option<ItemCustody>,
     emission: Emission,
     finished: bool,
+    negotiated_catalog_version: u32,
 }
 
 struct ItemCustody(Option<Box<dyn ReplicationItemSource>>);
 impl ItemCustody {
     fn new(source: Box<dyn ReplicationItemSource>) -> Self {
         Self(Some(source))
+    }
+    fn negotiated_catalog_version(&self) -> u32 {
+        self.0
+            .as_ref()
+            .map_or(2, |s| s.negotiated_catalog_version())
     }
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         match self.0.as_mut() {
@@ -310,6 +323,12 @@ impl Emission {
 }
 
 impl ReplicationSubscription {
+    /// Negotiated `min(source, follower)` catalog version for this stream (`REP-010`).
+    #[must_use]
+    pub const fn negotiated_catalog_version(&self) -> u32 {
+        self.negotiated_catalog_version
+    }
+
     /// Pulls one item under fresh authority; emission never acknowledges remote
     /// durability or releases a source retention hold.
     pub async fn next_item(&mut self) -> Result<Option<ReplicationItem>, ReplicationFailure> {

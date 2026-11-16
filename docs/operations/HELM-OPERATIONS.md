@@ -87,6 +87,32 @@ chart refuses follower rendering if any required `replicationSource` identity
 field is omitted. See [Follower administration](FOLLOWER-ADMINISTRATION.md) for
 hold registration, status inspection, and audited failover.
 
+## HA quorum, runtime role persistence, and rolling switchover
+
+To configure quorum commit durability, voter epoch fencing, or automatic failover
+on the chart, populate `server.replication` (`commitAcknowledgement`,
+`quorumAckFollowers`, `quorumAckTimeoutMilliseconds`, `autoFailover`,
+`leaseDurationMilliseconds`, `electionTimeoutMilliseconds`, and `voters`). When
+`server.replication.voters` is non-empty on a primary release, the chart also
+projects `server.replicationSource.credentialSecretKey` into
+`/run/riffdb-protected/` so the pod can transition cleanly into an attached
+follower during a planned `riffdb follower switchover`.
+
+Whenever a pod executes `PromoteFollower` or `DemotePrimaryToFollower` (`riffdb
+follower switchover`), `riffdbd` atomically writes and fsyncs a CRC32C-verified
+`/var/lib/riffdb/data/replication-role-state-v1.json` record on its persistent
+data volume. On container restart or rolling image update, that persisted role
+overrides the static bootstrap `server.mode` in `riffdbd.toml` (failing closed
+if tampered or corrupted). Set `server.rollOnConfigChange: false` during HA
+operations when you want `ConfigMap` edits to remain decoupled from automatic
+StatefulSet pod restarts.
+
+For compatible binary releases (`riffdb server upgrade-check` reporting
+`compatible_restart`), upgrade follower StatefulSets first, run `riffdb follower
+switchover` to move primary leadership losslessly (`RPO = 0`, preserving
+`history_incarnation`), and then upgrade the former primary StatefulSet—without
+stopping the cluster or wiping persistent volumes.
+
 ## Drain
 
 Stop new application, MCP, and administrative submissions at ingress, then

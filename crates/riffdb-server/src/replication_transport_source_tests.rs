@@ -149,6 +149,7 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
         catalog_digest: history.lineage().catalog_digest(),
         maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        max_catalog_version: 0,
     };
     let receiver = crate::replication_bootstrap::BootstrapReceiverJobs::new();
     let receiver_path = path.parent().unwrap().join("received");
@@ -405,6 +406,7 @@ async fn replication_peer_rejects_invalid_trust_before_sending_any_credential() 
             catalog_digest: AuthoritativeStateCatalogV1.digest(),
             maximum_frame_bytes: 32 * 1024 * 1024,
             maximum_transitions: 256,
+            max_catalog_version: 0,
         })
         .await;
     let refusal = match denied {

@@ -26,6 +26,23 @@ data:
     telemetry_flight_recorder = "/var/lib/riffdb/data/telemetry-flight.ndjson"
     telemetry_flight_interval_ms = {{ .Values.server.telemetry.flightRecorder.intervalMilliseconds }}
     {{- end }}
+    {{- if or (ne .Values.server.replication.commitAcknowledgement "local") .Values.server.replication.autoFailover (gt (len .Values.server.replication.voters) 0) }}
+
+    [server.replication]
+    commit_acknowledgement = {{ .Values.server.replication.commitAcknowledgement | quote }}
+    {{- if eq .Values.server.replication.commitAcknowledgement "quorum" }}
+    quorum_ack_followers = {{ .Values.server.replication.quorumAckFollowers }}
+    quorum_ack_timeout_ms = {{ .Values.server.replication.quorumAckTimeoutMilliseconds }}
+    {{- end }}
+    auto_failover = {{ .Values.server.replication.autoFailover }}
+    lease_duration_ms = {{ .Values.server.replication.leaseDurationMilliseconds }}
+    election_timeout_ms = {{ .Values.server.replication.electionTimeoutMilliseconds }}
+    voters = [
+      {{- range .Values.server.replication.voters }}
+      {{ . | quote }},
+      {{- end }}
+    ]
+    {{- end }}
     {{- if eq .Values.server.mode "follower" }}
 
     [server.replication_source]

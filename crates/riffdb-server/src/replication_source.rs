@@ -225,9 +225,11 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     evidence: Some(evidence),
                     publications,
                     expires,
+                    negotiated_catalog_version: handshake.effective_catalog_version(),
                     _permit: permit,
                 }) as Box<dyn ReplicationItemSource>);
             }
+            let negotiated_catalog_version = handshake.effective_catalog_version();
             let cursor = bounded_read(Arc::clone(&permit), move || {
                 ChangelogFrameCursorV3::open(pin.as_ref(), handshake)
             })
@@ -288,6 +290,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 idle_limit,
                 lease_tracker: self.lease_tracker.clone(),
                 voter_hold_id,
+                negotiated_catalog_version,
                 permit,
             }) as Box<dyn ReplicationItemSource>)
         })
@@ -298,9 +301,14 @@ struct FenceItems {
     evidence: Option<PrimaryFenceSourceEvidenceV1>,
     publications: ReplicationPublishedSnapshots,
     expires: tokio::time::Instant,
+    negotiated_catalog_version: u32,
     _permit: Arc<OwnedSemaphorePermit>,
 }
 impl ReplicationItemSource for FenceItems {
+    fn negotiated_catalog_version(&self) -> u32 {
+        self.negotiated_catalog_version
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
         Box::pin(async move {
             let Some(evidence) = self.evidence.take() else {
@@ -328,6 +336,7 @@ struct PublishedFrames {
     idle_limit: Duration,
     lease_tracker: Option<Arc<PrimaryQuorumLeaseTracker>>,
     voter_hold_id: Option<riffdb_storage_api::ReplicationSourceHoldIdV1>,
+    negotiated_catalog_version: u32,
     permit: Arc<OwnedSemaphorePermit>,
 }
 
@@ -340,6 +349,10 @@ impl PublishedFrames {
 }
 
 impl ReplicationItemSource for PublishedFrames {
+    fn negotiated_catalog_version(&self) -> u32 {
+        self.negotiated_catalog_version
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
         Box::pin(async move {
             self.refresh_voter_contact();

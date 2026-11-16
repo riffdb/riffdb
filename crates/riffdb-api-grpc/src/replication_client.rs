@@ -159,6 +159,7 @@ impl ReplicationWireClient {
             attachment,
             follower_hold_id,
             fence_evidence,
+            max_catalog_version: input.max_catalog_version,
         });
 
         authorization.set_sensitive(true);

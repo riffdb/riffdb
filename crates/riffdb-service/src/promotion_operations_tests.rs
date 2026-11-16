@@ -217,7 +217,7 @@ fn promotion_completion_releases_old_policy_and_owner_before_waiting() {
             Poll::Pending
         ));
         cancellation.cancel();
-        sender.complete(Ok(result));
+        sender.complete(Ok(result.clone()));
         assert_eq!(
             completion.await.unwrap(),
             result,

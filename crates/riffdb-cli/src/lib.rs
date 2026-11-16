@@ -10,6 +10,7 @@ mod config;
 mod config_diagnostics;
 mod contract_explain;
 mod credential;
+mod follower_switchover;
 mod input;
 mod local_diagnostics;
 mod local_outbox;

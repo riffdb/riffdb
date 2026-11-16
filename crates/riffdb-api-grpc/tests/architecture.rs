@@ -308,7 +308,7 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
             .lines()
             .filter(|line| line.trim_start().starts_with("rpc "))
             .count(),
-        67
+        68
     );
     assert_eq!(services.matches("rpc ExecuteBatch(").count(), 1);
     for rpc in [
@@ -594,8 +594,9 @@ fn every_maintenance_declaration_routes_through_maintenance_admission() {
         assert!(
             handler.contains("admit_offline_maintenance(")
                 || handler.contains("ready_maintenance_admission(")
-                || handler.contains("ready_migration_admission("),
-            "{method} must admit through the dedicated maintenance or contract-migration route"
+                || handler.contains("ready_migration_admission(")
+                || handler.contains("admit_primary_demotion("),
+            "{method} must admit through the dedicated maintenance, contract-migration, or primary-demotion route"
         );
     }
 }

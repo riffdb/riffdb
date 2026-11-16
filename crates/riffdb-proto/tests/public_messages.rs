@@ -250,7 +250,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
         Err(PublicWireError::MalformedEncoding)
     );
     let mut unknown = follower.encode_to_vec();
-    unknown.extend_from_slice(&[0x72, 1, 1]); // field 14 remains unknown; 13 is fence evidence
+    unknown.extend_from_slice(&[0x7a, 1, 1]); // field 15 remains unknown; 13 is fence evidence, 14 is max_catalog_version
     assert_eq!(
         decode_public_message::<v1::StreamChangelogRequest>(&unknown).unwrap(),
         follower
@@ -274,6 +274,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
         let response = v1::StreamChangelogResponse {
             source_head: None,
             item: Some(v1::stream_changelog_response::Item::Refusal(code)),
+            ..Default::default()
         };
         assert_eq!(
             decode_public_message::<v1::StreamChangelogResponse>(&response.encode_to_vec())
@@ -286,6 +287,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
             validate_public_message(&v1::StreamChangelogResponse {
                 source_head: None,
                 item: Some(v1::stream_changelog_response::Item::Refusal(code)),
+                ..Default::default()
             })
             .is_err()
         );
@@ -298,6 +300,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
                 * 1024
                 + 1
         ])),
+        ..Default::default()
     };
     assert!(validate_public_message(&oversized).is_err());
 }
@@ -318,6 +321,7 @@ fn replication_source_head_is_optional_bounded_and_only_valid_with_a_frame() {
     let original = v1::StreamChangelogResponse {
         item: Some(v1::stream_changelog_response::Item::Frame(vec![1, 2, 3])),
         source_head: Some(head),
+        ..Default::default()
     };
     assert_eq!(
         decode_public_message::<v1::StreamChangelogResponse>(&original.encode_to_vec()).unwrap(),
@@ -394,6 +398,7 @@ fn replication_source_head_is_optional_bounded_and_only_valid_with_a_frame() {
                 * 1024
         ])),
         source_head: Some(head),
+        ..Default::default()
     };
     assert_eq!(
         decode_public_message::<v1::StreamChangelogResponse>(&maximum_frame.encode_to_vec())
@@ -2745,6 +2750,7 @@ fn bootstrap_replication_uses_the_same_rpc_with_bounded_manifest_page_and_attach
         item: Some(v1::stream_changelog_response::Item::BootstrapManifest(
             vec![1; 512],
         )),
+        ..Default::default()
     };
     assert!(validate_public_message(&manifest).is_ok());
     let page = v1::StreamChangelogResponse {
@@ -2752,6 +2758,7 @@ fn bootstrap_replication_uses_the_same_rpc_with_bounded_manifest_page_and_attach
         item: Some(v1::stream_changelog_response::Item::BootstrapPage(
             vec![1; 32 * 1024 * 1024 + 512],
         )),
+        ..Default::default()
     };
     assert!(validate_public_message(&page).is_ok());
     for item in [
@@ -2762,7 +2769,8 @@ fn bootstrap_replication_uses_the_same_rpc_with_bounded_manifest_page_and_attach
         assert!(
             validate_public_message(&v1::StreamChangelogResponse {
                 source_head: None,
-                item: Some(item)
+                item: Some(item),
+                ..Default::default()
             })
             .is_err()
         );
@@ -2841,6 +2849,7 @@ fn fence_evidence_phase_checks_selection_and_complete_wire_bounds() {
             evidence.clone(),
         )),
         source_head: None,
+        ..Default::default()
     };
     assert_eq!(
         decode_public_message::<v1::StreamChangelogResponse>(&response.encode_to_vec()).unwrap(),

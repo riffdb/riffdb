@@ -113,17 +113,33 @@ impl FollowerOnlineMigrationTracker {
         let follower_db_path = applier.database_path().to_path_buf();
 
         if self.active.is_none() {
-            let Some((prep_idx, prepare)) = prepare_in_frame else {
-                return Err(corrupt());
+            let prefix_applied = if cutover_idx > 0 {
+                let prefix_receipts = frame.receipts()[..cutover_idx].to_vec();
+                let prefix_frame = ChangelogFrameV3::new(frame.binding(), prefix_receipts)
+                    .map_err(|_| corrupt())?;
+                let prefix_bytes = prefix_frame.encode().map_err(|_| corrupt())?;
+                applier.apply_frame(&prefix_bytes)?
+            } else {
+                applier.durable_position()?
             };
-            if prep_idx >= cutover_idx || prepare.operation_id() != cutover.operation_id() {
-                return Err(corrupt());
-            }
-            let prefix_receipts = frame.receipts()[..cutover_idx].to_vec();
-            let prefix_frame =
-                ChangelogFrameV3::new(frame.binding(), prefix_receipts).map_err(|_| corrupt())?;
-            let prefix_bytes = prefix_frame.encode().map_err(|_| corrupt())?;
-            let prefix_applied = applier.apply_frame(&prefix_bytes)?;
+            let prepare = match prepare_in_frame {
+                Some((prep_idx, prep)) => {
+                    if prep_idx >= cutover_idx || prep.operation_id() != cutover.operation_id() {
+                        return Err(corrupt());
+                    }
+                    prep
+                }
+                None => {
+                    let recovered = applier
+                        .read_online_migration_prepare_sync(cutover.operation_id())?
+                        .ok_or_else(corrupt)?;
+                    let _ = discard_follower_online_migration_stage(
+                        &follower_db_path,
+                        cutover.operation_id(),
+                    );
+                    recovered
+                }
+            };
             let active_stage =
                 stage_and_backfill_follower(&applier, prepare, prefix_applied, cancellation)?
                     .ok_or_else(corrupt)?;

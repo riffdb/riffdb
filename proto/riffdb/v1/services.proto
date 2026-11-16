@@ -99,4 +99,5 @@ service AdminService {
   rpc RetireFollower(RetireFollowerRequest) returns (RetireFollowerResponse);
   rpc FenceReplicationPrimary(FenceReplicationPrimaryRequest) returns (FenceReplicationPrimaryResponse);
   rpc PromoteFollower(PromoteFollowerRequest) returns (PromoteFollowerResponse);
+  rpc DemotePrimaryToFollower(DemotePrimaryToFollowerRequest) returns (DemotePrimaryToFollowerResponse);
 }

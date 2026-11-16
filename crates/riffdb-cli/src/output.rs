@@ -104,6 +104,7 @@ pub(crate) enum CommandIdentity {
     FollowerPromote,
     FollowerStatus,
     FollowerFailover,
+    FollowerSwitchover,
     ServerHealth,
     ServerUpgradeCheck,
     BackupCreate,
@@ -216,6 +217,7 @@ impl CommandIdentity {
             Self::FollowerPromote => "follower.promote",
             Self::FollowerStatus => "follower.status",
             Self::FollowerFailover => "follower.failover",
+            Self::FollowerSwitchover => "follower.switchover",
             Self::ServerHealth => "server.health",
             Self::ServerUpgradeCheck => "server.upgrade_check",
             Self::BackupCreate => "backup.create",
@@ -441,6 +443,34 @@ pub(crate) fn installation_uncertain(
         },
         "outcome_unknown",
         "the installation campaign outcome remains unknown",
+        3,
+    )
+}
+
+pub(crate) fn follower_switchover_uncertain(
+    stage: &'static str,
+    fence_operation_id: &[u8; 16],
+    operation_id: &[u8; 16],
+) -> Terminal {
+    let Some(fence_operation_id) = format_uuid(fence_operation_id) else {
+        return rendering_failure(CommandIdentity::FollowerSwitchover);
+    };
+    let Some(operation_id) = format_uuid(operation_id) else {
+        return rendering_failure(CommandIdentity::FollowerSwitchover);
+    };
+    error_with_exit(
+        CommandIdentity::FollowerSwitchover,
+        &FollowerFailoverUncertainError {
+            kind: "uncertain",
+            code: "outcome_unknown",
+            message: "the lossless switchover outcome remains unknown",
+            recovery_action: "retry_with_same_operation_ids",
+            stage,
+            fence_operation_id: &fence_operation_id,
+            operation_id: &operation_id,
+        },
+        "outcome_unknown",
+        "the lossless switchover outcome remains unknown",
         3,
     )
 }

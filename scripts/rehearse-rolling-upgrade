@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# req: REP-010, REP-011
+set -euo pipefail
+
+usage() {
+    echo "usage: ./scripts/rehearse-rolling-upgrade [--binary-dir <dir> | --self-test]" >&2
+    exit 2
+}
+
+self_test=0
+binary_dir="target/debug"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --self-test)
+            self_test=1
+            shift
+            ;;
+        --binary-dir)
+            [[ $# -ge 2 ]] || usage
+            binary_dir="$2"
+            shift 2
+            ;;
+        *)
+            usage
+            ;;
+    esac
+done
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+if ((self_test)); then
+    [[ -f "tests/zero_downtime_evolution/main.rs" ]] || {
+        echo "rehearse-rolling-upgrade self-test: missing tests/zero_downtime_evolution/main.rs" >&2
+        exit 1
+    }
+    if "$0" --unknown-flag >/dev/null 2>&1; then
+        echo "rehearse-rolling-upgrade self-test: expected unknown flag refusal" >&2
+        exit 1
+    fi
+    if "$0" --binary-dir /nonexistent/riffdb-zde-binaries >/dev/null 2>&1; then
+        echo "rehearse-rolling-upgrade self-test: expected missing binary-dir refusal" >&2
+        exit 1
+    fi
+    if command -v helm >/dev/null 2>&1; then
+        ./scripts/check-helm-render >/dev/null
+    fi
+    echo "rehearse-rolling-upgrade self-test passed."
+    exit 0
+fi
+
+build_if_missing=0
+if [[ "$binary_dir" == "target/debug" ]]; then
+    build_if_missing=1
+fi
+if [[ "$binary_dir" != /* ]]; then
+    binary_dir="$repo_root/$binary_dir"
+fi
+
+if ((build_if_missing)) && [[ ! -x "$binary_dir/riffdbd" || ! -x "$binary_dir/riffdb" ]]; then
+    cargo build --locked -p riffdb-server --bin riffdbd -p riffdb-cli --bin riffdb
+fi
+
+[[ -x "$binary_dir/riffdbd" ]] || {
+    echo "rehearse-rolling-upgrade: missing executable $binary_dir/riffdbd" >&2
+    exit 1
+}
+[[ -x "$binary_dir/riffdb" ]] || {
+    echo "rehearse-rolling-upgrade: missing executable $binary_dir/riffdb" >&2
+    exit 1
+}
+
+if command -v helm >/dev/null 2>&1; then
+    ./scripts/check-helm-render
+fi
+
+RIFFDB_ZDE_BINARY_DIR="$binary_dir" \
+    cargo test --locked -p riffdb-testkit-server --test zero_downtime_evolution --all-features
+
+echo "rehearse-rolling-upgrade-v1	ok	binary_dir=$binary_dir"

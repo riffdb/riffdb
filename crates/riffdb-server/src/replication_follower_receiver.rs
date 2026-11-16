@@ -417,6 +417,8 @@ impl FollowerReceiver {
                     catalog_digest: lineage.catalog_digest(),
                     maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
                     maximum_transitions: MAX_STAGED_COMMANDS as u64,
+                    max_catalog_version:
+                        riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
                 };
                 let deadline = owner.deadline;
                 let open_deadline = match self

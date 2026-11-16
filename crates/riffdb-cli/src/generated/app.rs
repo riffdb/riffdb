@@ -16186,6 +16186,9 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
         TopLevel::Follower {
             command: FollowerCommand::Failover { .. },
         } => CommandIdentity::FollowerFailover,
+        TopLevel::Follower {
+            command: FollowerCommand::Switchover { .. },
+        } => CommandIdentity::FollowerSwitchover,
         TopLevel::Server {
             command: ServerCommand::Health,
         } => CommandIdentity::ServerHealth,
@@ -16980,6 +16983,55 @@ async fn follower_command(
     config: &EffectiveConfig,
     environment: &dyn Environment,
 ) -> Terminal {
+    if let FollowerCommand::Switchover {
+        target_selection,
+        registration_generation,
+        primary,
+        primary_config,
+        primary_server_name,
+        primary_credential_file,
+        target,
+        target_config,
+        target_server_name,
+        target_credential_file,
+        reattach_hold_id,
+        reattach_hold_budget_sequences,
+        reattach_source_endpoint,
+        reattach_source_server_name,
+        reattach_trust_root_path,
+        reattach_credential_path,
+        skip_reattach,
+        operation_id,
+        fence_operation_id,
+    } = command
+    {
+        return crate::follower_switchover::execute_switchover(
+            crate::follower_switchover::FollowerSwitchoverArgs {
+                target_selection,
+                registration_generation,
+                primary,
+                primary_config,
+                primary_server_name,
+                primary_credential_file,
+                target,
+                target_config,
+                target_server_name,
+                target_credential_file,
+                reattach_hold_id,
+                reattach_hold_budget_sequences,
+                reattach_source_endpoint,
+                reattach_source_server_name,
+                reattach_trust_root_path,
+                reattach_credential_path,
+                skip_reattach,
+                operation_id,
+                fence_operation_id,
+            },
+            config,
+            environment,
+        )
+        .await;
+    }
     let identity = match &command {
         FollowerCommand::Register { .. } => CommandIdentity::FollowerRegister,
         FollowerCommand::Retire { .. } => CommandIdentity::FollowerRetire,
@@ -16987,6 +17039,7 @@ async fn follower_command(
         FollowerCommand::Promote { .. } => CommandIdentity::FollowerPromote,
         FollowerCommand::Status => CommandIdentity::FollowerStatus,
         FollowerCommand::Failover { .. } => CommandIdentity::FollowerFailover,
+        FollowerCommand::Switchover { .. } => CommandIdentity::FollowerSwitchover,
     };
     let metadata = match required_metadata(identity, config, environment) {
         Ok(metadata) => metadata,
@@ -16998,6 +17051,7 @@ async fn follower_command(
     };
     // Validate the entire selection before opening a transport connection.
     let (register, retire) = match command {
+        FollowerCommand::Switchover { .. } => return invalid_input(identity),
         FollowerCommand::Status => {
             let mut client = match connect(config).await {
                 Ok(client) => client,
@@ -17135,6 +17189,7 @@ async fn follower_command(
                 fence_operation_id: fence_operation_id.to_vec(),
                 target: Some(target),
                 registration_generation: registration_generation.get(),
+                lossless_switchover: false,
             };
             return match follower_client
                 .promote_follower(promote_request, &metadata)
@@ -17177,6 +17232,7 @@ async fn follower_command(
                 fence_operation_id: fence_operation_id.to_vec(),
                 target: Some(target),
                 registration_generation: registration_generation.get(),
+                lossless_switchover: false,
             };
             let mut client = match connect(config).await {
                 Ok(client) => client,
@@ -21095,6 +21151,7 @@ query GetDocument(
                         leadership_epoch: 2,
                         application_rpo: 0,
                         replayed: false,
+                        handoff_promotion_receipt: Vec::new(),
                     }),
                 },
             )

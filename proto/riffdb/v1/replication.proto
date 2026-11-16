@@ -68,6 +68,8 @@ message StreamChangelogRequest {
   // register an absent hold, rewind it, or cross a lineage fence.
   bytes follower_hold_id = 12;
   ReplicationFenceEvidenceRequest fence_evidence = 13;
+  // Maximum replication catalog version supported by the follower (0 defaults to 2).
+  uint32 max_catalog_version = 14;
 }
 
 enum ReplicationRefusal {
@@ -110,6 +112,8 @@ message StreamChangelogResponse {
   }
   // Optional only on a frame. Durable V3 frame bytes are unchanged.
   ReplicationSourceHead source_head = 5;
+  // Negotiated effective catalog version min(source, follower); 0 defaults to 2.
+  uint32 negotiated_catalog_version = 7;
 }
 
 // Exact operator-selected registration. No field is an authorization capability.
@@ -204,6 +208,9 @@ message PromoteFollowerRequest {
   bytes fence_operation_id = 3;
   ReplicationFollowerTarget target = 4;
   uint64 registration_generation = 5;
+  // Coordinated lossless switchover: requires RPO=0 at S_handoff and preserves
+  // history_incarnation while advancing leadership_epoch + 1.
+  bool lossless_switchover = 6;
 }
 
 // Bounded summary, released only after ordinary source validation and exact
@@ -218,8 +225,47 @@ message FollowerPromotionReceipt {
   uint64 leadership_epoch = 7;
   uint64 application_rpo = 8;
   bool replayed = 9;
+  // Canonical AuthoritativeTransactionV3 promotion anchor receipt when
+  // lossless_switchover is true; empty for crash/manual failover.
+  bytes handoff_promotion_receipt = 10;
 }
 
 message PromoteFollowerResponse {
   FollowerPromotionReceipt receipt = 1;
+}
+
+// Coordinated primary demotion for planned lossless switchover (ADR-0353).
+// Phase 1 (empty handoff_promotion_receipt) drains writes behind CutoverHoldGate
+// to S_handoff, ships S_handoff to the target follower, and persists DemotedStandby.
+// Phase 2 (nonempty handoff_promotion_receipt) converts the local store in place
+// to an attached follower at S_handoff + 1 and starts follower replication.
+message DemotePrimaryToFollowerRequest {
+  bytes request_id = 1;
+  bytes fence_operation_id = 2;
+  ReplicationFollowerTarget target = 3;
+  uint64 registration_generation = 4;
+  string new_source_endpoint = 5;
+  string new_source_server_name = 6;
+  bytes new_follower_hold_id = 7;
+  uint64 new_leadership_epoch = 8;
+  bytes handoff_promotion_receipt = 9;
+  string new_source_trust_root_path = 10;
+  string new_source_credential_path = 11;
+}
+
+message DemotedPrimaryReceipt {
+  bytes fence_operation_id = 1;
+  ReplicationFollowerTarget target = 2;
+  uint64 registration_generation = 3;
+  ReplicationPosition handoff_position = 4;
+  uint64 new_leadership_epoch = 5;
+  bool attached_as_follower = 6;
+  bool replayed = 7;
+}
+
+message DemotePrimaryToFollowerResponse {
+  oneof result {
+    DemotedPrimaryReceipt receipt = 1;
+    PrimaryFenceRefusal refusal = 2;
+  }
 }

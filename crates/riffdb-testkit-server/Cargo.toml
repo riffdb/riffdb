@@ -223,5 +223,10 @@ name = "multi_version_coexistence"
 path = "../../tests/service/multi_version_coexistence.rs"
 harness = false
 
+[[test]]
+name = "zero_downtime_evolution"
+path = "../../tests/zero_downtime_evolution/main.rs"
+harness = false
+
 [lints]
 workspace = true

@@ -287,6 +287,7 @@ pub(crate) struct ProductionGraphBuilder {
     server_generation: ProductionServerGenerationSource,
     lifecycle: Arc<ProductionLifecycleRoute>,
     maintenance: MaintenanceController,
+    demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
     projections: Vec<ConfiguredProjection>,
     projections_root: std::path::PathBuf,
     replication_root: std::path::PathBuf,
@@ -344,6 +345,7 @@ impl ProductionGraphBuilder {
             server_generation: ProductionServerGenerationSource::new(),
             lifecycle,
             maintenance,
+            demotion: None,
             projections: database.projections().to_vec(),
             projections_root: database.projections_root().to_path_buf(),
             replication_root: database.replication_root(),
@@ -381,6 +383,14 @@ impl ProductionGraphBuilder {
         }
     }
 
+    pub(crate) fn with_demotion(
+        mut self,
+        demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
+    ) -> Self {
+        self.demotion = demotion;
+        self
+    }
+
     /// Constructs each production authority exactly once and publishes it atomically.
     pub(crate) fn build(self) -> Result<RunningProductionGraph, ProductionGraphBuildError> {
         let graph_build_started = std::time::Instant::now();
@@ -407,6 +417,7 @@ impl ProductionGraphBuilder {
             server_generation,
             lifecycle,
             maintenance,
+            demotion,
             projections,
             projections_root,
             replication_root,
@@ -947,6 +958,8 @@ impl ProductionGraphBuilder {
         let saga_worker_id = server_generation.bytes();
         // Retained for the bounded journal/checkpoint/lifecycle close ceremony.
         let shutdown_storage = storage.clone();
+        let demotion_policy = Arc::clone(&policy);
+        let demotion_environment = environment.clone();
         let providers = ServiceProviders::new(
             catalog,
             policy,
@@ -1024,11 +1037,29 @@ impl ProductionGraphBuilder {
                 Arc::new(source),
             )) as Arc<dyn riffdb_service::ReplicationApplication>
         });
-        let promotion_retry = promotion_record.map(|record| {
-            Arc::new(riffdb_service::SourcePromotionRetryService::new(
-                service.as_ref().clone(),
-                record,
-            )) as Arc<dyn riffdb_service::FollowerPromotionApplication>
+        let promotion_retry = match promotion_record {
+            Some(record) => {
+                let mut svc = riffdb_service::SourcePromotionRetryService::new(
+                    service.as_ref().clone(),
+                    record.clone(),
+                );
+                if record.attempt().request().lossless_switchover() {
+                    let (_, bytes) =
+                        riffdb_storage_redb::encode_committed_promotion_anchor_receipt(&record)
+                            .map_err(|_| ProductionGraphBuildError::CurrentView)?;
+                    svc = svc.with_handoff_promotion_receipt(bytes);
+                }
+                Some(Arc::new(svc) as Arc<dyn riffdb_service::FollowerPromotionApplication>)
+            }
+            None => None,
+        };
+        let demotion_service = demotion.map(|controller| {
+            Arc::new(riffdb_service::PrimaryDemotionService::new(
+                database_id,
+                demotion_environment,
+                demotion_policy,
+                controller,
+            )) as Arc<dyn riffdb_service::PrimaryDemotionApplication>
         });
         let application_service: Arc<dyn ApplicationService> = Arc::new(
             crate::lifecycle_service::ProductionApplicationService::new(
@@ -1048,6 +1079,7 @@ impl ProductionGraphBuilder {
         let migration_service: Arc<dyn ContractMigrationApplication> = service.clone();
         let export_service: Arc<dyn ApplicationExportApplication> = service.clone();
         let reimport_service: Arc<dyn ApplicationReimportApplication> = service.clone();
+        let raw_service = Some(service.clone());
         let saga_service = service;
 
         if let Err(source) = lifecycle.install_activated_with_telemetry(
@@ -1122,6 +1154,20 @@ impl ProductionGraphBuilder {
         }
         if let Some(promotion_retry) = promotion_retry
             && let Err(source) = lifecycle.install_promotion(promotion_retry)
+        {
+            lifecycle.stop();
+            let cleanup = cleanup_unpublished_graph(
+                exact_worker,
+                columnar_worker,
+                projection_worker,
+                coordinator,
+                blocking,
+                &notifications,
+            );
+            return Err(ProductionGraphBuildError::Activation { source, cleanup });
+        }
+        if let Some(demotion_service) = demotion_service
+            && let Err(source) = lifecycle.install_demotion(demotion_service)
         {
             lifecycle.stop();
             let cleanup = cleanup_unpublished_graph(
@@ -1218,6 +1264,7 @@ impl ProductionGraphBuilder {
             .as_ref()
             .map(crate::replication_source::PrimaryQuorumLeaseTracker::spawn_monitor);
         Ok(RunningProductionGraph {
+            raw_service,
             lease_monitor,
             registration_worker,
             saga_worker,
@@ -1304,6 +1351,7 @@ impl fmt::Debug for ProductionGraphBuilder {
 /// Owning guard for every thread, service job, and process-local authority in P1.
 #[must_use = "the production graph must be explicitly shut down and joined"]
 pub(crate) struct RunningProductionGraph {
+    raw_service: Option<Arc<riffdb_service::RiffDbService>>,
     lease_monitor: Option<tokio::task::JoinHandle<()>>,
     registration_worker: crate::replication_registration_worker::RunningRegistrationMaintenance,
     saga_worker: crate::saga_worker::RunningSagaWorker,
@@ -1426,6 +1474,11 @@ impl RunningProductionGraph {
         self.observability.metrics().clone()
     }
 
+    /// Borrows the underlying API-neutral `RiffDbService` while running.
+    pub(crate) fn raw_service(&self) -> Option<Arc<riffdb_service::RiffDbService>> {
+        self.raw_service.clone()
+    }
+
     /// Cloneable pure-read shared handle over the live redb database.
     pub(crate) fn shared_read_ports(&self) -> riffdb_storage_redb::RedbSharedPorts {
         self.storage.shared_read_ports()
@@ -1494,6 +1547,16 @@ impl RunningProductionGraph {
         self.notifications.shutdown()
     }
 
+    /// Signals active `StreamChangelog` subscribers to close immediately before an
+    /// in-place role transition (`ADR-0353` Decision 3) where `HostedGrpc` remains open.
+    pub(crate) fn notify_replication_unavailable(&self) {
+        if let Some(publisher) = &self.replication_publisher {
+            riffdb_storage_api::ChangelogPublicationPort::observe_source_unavailable_v3(
+                publisher.as_ref(),
+            );
+        }
+    }
+
     /// Closes admission, drains accepted work, and joins every retained worker.
     ///
     /// The hosted transport must first stop accepting requests and drain every
@@ -1527,6 +1590,7 @@ impl RunningProductionGraph {
         // health classification.
         let _scrub_stop = self.scrub_worker.shutdown();
         let started = begin_shutdown_stage(0);
+        drop(self.raw_service.take());
         self.registration_worker.shutdown();
         self.saga_worker.shutdown();
         self.spawner.wait_for_idle().await;
@@ -1669,6 +1733,7 @@ impl RunningProductionGraph {
         let _retention_stop = self.retention_lane.shutdown_for_maintenance();
         let _scrub_stop = self.scrub_worker.shutdown();
         let started = Instant::now();
+        drop(self.raw_service.take());
         self.registration_worker.shutdown();
         self.saga_worker.shutdown();
         self.spawner.wait_for_idle().await;

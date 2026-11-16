@@ -220,10 +220,11 @@ impl RedbMaintenanceStorage {
             }
         }
         edge("lineage");
+        let anchor_key = after.anchor().sequence().get().to_be_bytes();
         transaction
             .open_table(HISTORY)
             .map_err(table_error)?
-            .insert(1u64.to_be_bytes().as_slice(), encoded_receipt.as_slice())
+            .insert(anchor_key.as_slice(), encoded_receipt.as_slice())
             .map_err(precommit_storage_error)?;
         if crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
             != Some(after)

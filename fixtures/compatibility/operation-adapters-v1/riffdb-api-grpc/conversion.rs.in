@@ -8591,11 +8591,12 @@ pub fn fence_replication_primary_result_to_proto(result: riffdb_service::FenceRe
 pub fn promote_follower_request_from_proto(request: v1::PromoteFollowerRequest)
     -> Result<(RequestId, riffdb_service::PromoteFollowerRequest), Status> {
     riffdb_proto::validate_public_message(&request).map_err(|_| invalid_request())?;
-    Ok((request_id_from_bytes(&request.request_id)?, riffdb_service::PromoteFollowerRequest::new(
+    Ok((request_id_from_bytes(&request.request_id)?, riffdb_service::PromoteFollowerRequest::new_with_mode(
         riffdb_types::ReplicationPromotionOperationId::from_bytes(request.operation_id.try_into().map_err(|_| invalid_request())?).map_err(|_| invalid_request())?,
         riffdb_types::ReplicationFenceOperationId::from_bytes(request.fence_operation_id.try_into().map_err(|_| invalid_request())?).map_err(|_| invalid_request())?,
         follower_target_from_proto(request.target)?,
         riffdb_auth::ChangelogTransactionSequence::new(request.registration_generation).ok_or_else(invalid_request)?,
+        request.lossless_switchover,
     )))
 }
 /// Emits the reconciled result after the lifecycle owner has installed the source graph.
@@ -8611,5 +8612,112 @@ pub fn promote_follower_result_to_proto(result: riffdb_service::PromoteFollowerR
         applied_application_frontier: Some(frontier_to_proto(result.applied_application().map_or(FrontierPosition::BeforeFirst, FrontierPosition::AppliedThrough))),
         history_incarnation: result.history_incarnation(), leadership_epoch: result.leadership_epoch().get(),
         application_rpo: result.application_rpo(), replayed: result.replayed(),
+        handoff_promotion_receipt: result.handoff_promotion_receipt().to_vec(),
     }) }
+}
+
+/// Validates a coordinated lossless primary demotion request (`ADR-0353`).
+pub fn demote_primary_to_follower_request_from_proto(
+    request: v1::DemotePrimaryToFollowerRequest,
+) -> Result<(RequestId, riffdb_service::DemotePrimaryToFollowerRequest), Status> {
+    riffdb_proto::validate_public_message(&request).map_err(|_| invalid_request())?;
+    let request_id = request_id_from_bytes(&request.request_id)?;
+    let fence_operation_id = riffdb_types::ReplicationFenceOperationId::from_bytes(
+        request.fence_operation_id.try_into().map_err(|_| invalid_request())?,
+    )
+    .map_err(|_| invalid_request())?;
+    let target = follower_target_from_proto(request.target)?;
+    let generation = riffdb_auth::ChangelogTransactionSequence::new(request.registration_generation)
+        .ok_or_else(invalid_request)?;
+    let phase = if request.handoff_promotion_receipt.is_empty() {
+        riffdb_service::DemotePrimaryPhase::PrepareHandoff
+    } else {
+        let hold_bytes: [u8; 16] = request
+            .new_follower_hold_id
+            .try_into()
+            .map_err(|_| invalid_request())?;
+        let new_follower_hold_id =
+            riffdb_types::ReplicationSourceHoldIdV1::new(hold_bytes).ok_or_else(invalid_request)?;
+        let new_leadership_epoch =
+            riffdb_types::LeadershipEpochV1::new(request.new_leadership_epoch)
+                .ok_or_else(invalid_request)?;
+        riffdb_service::DemotePrimaryPhase::CompleteAttachment {
+            new_source_endpoint: request.new_source_endpoint,
+            new_source_server_name: request.new_source_server_name,
+            new_follower_hold_id,
+            new_leadership_epoch,
+            handoff_promotion_receipt: request.handoff_promotion_receipt,
+            new_source_trust_root_path: (!request.new_source_trust_root_path.is_empty())
+                .then_some(request.new_source_trust_root_path),
+            new_source_credential_path: (!request.new_source_credential_path.is_empty())
+                .then_some(request.new_source_credential_path),
+        }
+    };
+    Ok((
+        request_id,
+        riffdb_service::DemotePrimaryToFollowerRequest::new(
+            fence_operation_id,
+            target,
+            generation,
+            phase,
+        ),
+    ))
+}
+
+fn demoted_primary_receipt_to_proto(
+    receipt: riffdb_service::DemotedPrimaryReceipt,
+    replayed: bool,
+) -> v1::DemotedPrimaryReceipt {
+    let target = receipt.target();
+    let pos = receipt.handoff_position();
+    v1::DemotedPrimaryReceipt {
+        fence_operation_id: receipt.fence_operation_id().as_bytes().to_vec(),
+        target: Some(v1::ReplicationFollowerTarget {
+            database_id: target.database_id().as_bytes().to_vec(),
+            history_incarnation: target.history_incarnation(),
+            leadership_epoch: target.leadership_epoch().get(),
+            hold_id: target.hold_id().as_bytes().to_vec(),
+        }),
+        registration_generation: receipt.generation().get(),
+        handoff_position: Some(v1::ReplicationPosition {
+            transaction_sequence: pos.sequence().get(),
+            history_hash: pos.history_hash().to_vec(),
+            application_frontier: Some(frontier_to_proto(
+                pos.frontier()
+                    .application()
+                    .map_or(FrontierPosition::BeforeFirst, FrontierPosition::AppliedThrough),
+            )),
+            administration_frontier: Some(v1::FrontierPosition {
+                position: Some(match pos.frontier().administration() {
+                    Some(seq) => v1::frontier_position::Position::AppliedThrough(seq.get()),
+                    None => v1::frontier_position::Position::BeforeFirst(v1::Unit {}),
+                }),
+            }),
+        }),
+        new_leadership_epoch: receipt.new_leadership_epoch().map_or(0, |e| e.get()),
+        attached_as_follower: receipt.attached_as_follower(),
+        replayed,
+    }
+}
+
+/// Converts `DemotePrimaryToFollowerResult` into wire response.
+#[must_use]
+pub fn demote_primary_to_follower_result_to_proto(
+    result: riffdb_service::DemotePrimaryToFollowerResult,
+) -> v1::DemotePrimaryToFollowerResponse {
+    use riffdb_service::{DemotePrimaryToFollowerResult as Result, PrimaryFenceRefusal as Refusal};
+    use v1::demote_primary_to_follower_response::Result as Wire;
+    v1::DemotePrimaryToFollowerResponse {
+        result: Some(match result {
+            Result::Applied(receipt) => Wire::Receipt(demoted_primary_receipt_to_proto(receipt, false)),
+            Result::Replayed(receipt) => Wire::Receipt(demoted_primary_receipt_to_proto(receipt, true)),
+            Result::Refused(refusal) => Wire::Refusal(match refusal {
+                Refusal::LineageMismatch => v1::PrimaryFenceRefusal::LineageMismatch,
+                Refusal::RegistrationMissingOrStale => {
+                    v1::PrimaryFenceRefusal::RegistrationMissingOrStale
+                }
+                Refusal::FenceConflict => v1::PrimaryFenceRefusal::FenceConflict,
+            } as i32),
+        }),
+    }
 }

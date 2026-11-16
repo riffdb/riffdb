@@ -265,8 +265,9 @@ expected_maintenance = %w[
   CreateOfflineBackup RestoreOfflineBackup RestoreArchivedBackup
   RetireOfflineBackup GetOfflineMaintenanceOperation StartOfflineStorageScrub
   PauseContractMigration ResumeContractMigration AbortContractMigration
+  DemotePrimaryToFollower
 ].map { |method| "riffdb.v1.AdminService/#{method}" }
-abort "maintenance registry must declare the nine receipted RPCs" unless maintenance.map { |fields| fields.fetch(1) } == expected_maintenance
+abort "maintenance registry must declare the ten receipted RPCs" unless maintenance.map { |fields| fields.fetch(1) } == expected_maintenance
 maintenance_rows = maintenance.map do |fields|
   abort "malformed maintenance registry export" unless fields.length == 11
   method, request, response = fields.fetch(1), fields.fetch(2), fields.fetch(3)
@@ -275,7 +276,13 @@ maintenance_rows = maintenance.map do |fields|
   abort "maintenance request message is absent from descriptor: #{request}" unless request_fields
   abort "maintenance response message is absent from descriptor: #{response}" unless response_fields
   abort "maintenance declaration must admit exactly gRPC: #{method}" unless fields.fetch(9) == "Grpc"
-  expected_perm = method.end_with?("ContractMigration") ? "MigrateContract" : "AdministerCapabilities"
+  expected_perm = if method.end_with?("ContractMigration")
+                    "MigrateContract"
+                  elsif method.end_with?("DemotePrimaryToFollower")
+                    "FenceReplicationPrimary"
+                  else
+                    "AdministerCapabilities"
+                  end
   abort "maintenance declaration must require #{expected_perm}: #{method}" unless fields.fetch(6) == expected_perm
   bounds = validate_exchange_bounds!(method.split("/").last, fields.fetch(10).split(","))
   [method, request, request_fields, response, response_fields,

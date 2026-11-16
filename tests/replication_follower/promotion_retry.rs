@@ -210,6 +210,7 @@ async fn scenario(profile: &str, abort: Option<&str>) {
         fence_operation_id: request_id(202),
         target: Some(wire_target.clone()),
         registration_generation: registered.registration_generation,
+        lossless_switchover: false,
     };
     let mut foreign = invocation(207);
     foreign.operation_id = request_id(208);

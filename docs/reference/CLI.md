@@ -812,6 +812,7 @@ Usage: riffdb follower [OPTIONS] <COMMAND>
 
 Commands:
   status         Inspects replication role, frontiers, lag sequences, and registered followers
+  switchover     Coordinates a lossless primary-to-follower switchover and delta re-attachment (`RPO = 0`)
   failover       Fences the primary and promotes this follower in one audited cutover sequence
   promote        Promotes a follower using the configured source's authenticated fence proof
   fence-primary  Permanently fences this primary; it may remain unavailable if promotion fails
@@ -3467,6 +3468,82 @@ Options:
       --tls-client-cert <PATH>
       --tls-client-key <PATH>
   -h, --help                               Print help
+```
+
+#### `riffdb follower switchover`
+
+```text
+Coordinates a lossless primary-to-follower switchover and delta re-attachment (`RPO = 0`)
+
+Usage: riffdb follower switchover [OPTIONS] --database-id <SOURCE_DATABASE_UUIDV7> --history-incarnation <NONZERO_U64> --leadership-epoch <NONZERO_U64> --hold-id <32_LOWERCASE_HEX_DIGITS> --registration-generation <REGISTRATION_GENERATION>
+
+Options:
+      --config <PATH>
+
+      --database-id <SOURCE_DATABASE_UUIDV7>
+
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --history-incarnation <NONZERO_U64>
+
+      --database <DATABASE>
+
+      --leadership-epoch <NONZERO_U64>
+
+      --hold-id <32_LOWERCASE_HEX_DIGITS>
+
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+
+      --registration-generation <REGISTRATION_GENERATION>
+
+      --credential-file <PATH>
+
+      --primary <URI>
+          Current primary endpoint URI to drain and demote [alias: --primary-endpoint]
+      --primary-config <PATH>
+          Operator client configuration file targeting the current primary
+      --tls-trust-root <PATH>
+
+      --primary-server-name <HOST>
+          Optional TLS server name override when connecting to `--primary`
+      --tls-server-name <SERVER_NAME>
+
+      --primary-credential-file <PATH>
+          Optional credential file for authenticating to `--primary`
+      --tls-client-cert <PATH>
+
+      --target <URI>
+          Target follower endpoint URI to promote (defaults to the CLI's `--endpoint` / `--config`) [alias: --target-endpoint]
+      --tls-client-key <PATH>
+
+      --target-config <PATH>
+          Optional client configuration file targeting the follower to promote
+      --target-server-name <HOST>
+          Optional TLS server name override when connecting to `--target`
+      --target-credential-file <PATH>
+          Optional credential file for authenticating to `--target`
+      --reattach-hold-id <32_LOWERCASE_HEX_DIGITS>
+          Optional follower hold ID registered on the promoted primary for the demoted node
+      --reattach-hold-budget-sequences <NONZERO_U64>
+          Sequence hold budget registered on the promoted primary for the demoted node [default: 4096]
+      --reattach-source-endpoint <URI>
+          Optional cluster-internal HTTPS endpoint URI that the demoted node uses to stream from the new primary
+      --reattach-source-server-name <HOST>
+          Optional TLS server name that the demoted node uses to verify the new primary
+      --reattach-trust-root-path <PATH>
+          Optional server-side TLS trust root path on the demoted node when re-attaching
+      --reattach-credential-path <PATH>
+          Optional server-side replication credential file path on the demoted node when re-attaching
+      --skip-reattach
+          Stops after draining `--primary` and losslessly promoting `--target` without re-attaching `--primary`
+      --operation-id <PROMOTION_OPERATION_UUIDV7>
+          Promotion operation UUIDv7 (minted automatically when omitted)
+      --fence-operation-id <FENCE_OPERATION_UUIDV7>
+          Primary fence operation UUIDv7 (minted automatically when omitted)
+  -h, --help
+          Print help
 ```
 
 #### `riffdb follower failover`

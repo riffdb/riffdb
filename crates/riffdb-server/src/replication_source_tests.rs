@@ -51,6 +51,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         catalog_digest: history.lineage().catalog_digest(),
         maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        max_catalog_version: 0,
     };
     for changed in 0..4 {
         let mut wrong = request.clone();

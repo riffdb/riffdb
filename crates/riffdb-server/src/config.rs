@@ -326,6 +326,12 @@ impl DatabaseConfig {
     pub(crate) fn follower(&self) -> Option<&FollowerSourceConfig> {
         self.follower.as_ref()
     }
+    pub(crate) fn set_follower_override(&mut self, follower: Option<FollowerSourceConfig>) {
+        if follower.is_some() {
+            self.outbox = None;
+        }
+        self.follower = follower;
+    }
     pub(crate) fn replication(&self) -> &ReplicationQuorumConfig {
         &self.replication
     }
@@ -389,6 +395,12 @@ impl fmt::Debug for DatabaseConfig {
 impl ServerConfig {
     pub(crate) const fn mode(&self) -> ServerMode {
         self.mode
+    }
+    pub(crate) fn set_mode_override(&mut self, mode: ServerMode) {
+        self.mode = mode;
+    }
+    pub(crate) fn databases_mut(&mut self) -> &mut [DatabaseConfig] {
+        &mut self.databases
     }
     pub(crate) fn from_process_args() -> Result<Self, ServerConfigError> {
         let current_directory =
@@ -798,7 +810,7 @@ impl ServerConfig {
             server.logging,
             telemetry_signals.logs.is_some(),
         )?;
-        let config = Self {
+        let mut config = Self {
             logging,
             telemetry_signals,
             config_file_path: config_path,
@@ -820,6 +832,10 @@ impl ServerConfig {
             redb_commit_profile,
         };
         config.validate_disjoint_paths(current_directory)?;
+        crate::replication_role_state::apply_persisted_role_overrides(
+            &mut config,
+            current_directory,
+        )?;
         Ok(config)
     }
 

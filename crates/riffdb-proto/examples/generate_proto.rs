@@ -925,6 +925,7 @@ const EXPECTED_METHODS: &[(&str, &str, bool)] = &[
     ("AdminService", "RetireFollower", false),
     ("AdminService", "FenceReplicationPrimary", false),
     ("AdminService", "PromoteFollower", false),
+    ("AdminService", "DemotePrimaryToFollower", false),
     ("AdminService", "Stats", false),
     ("AdminService", "StartApplicationInstallation", false),
     ("CommandService", "Execute", false),

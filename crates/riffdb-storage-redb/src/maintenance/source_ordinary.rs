@@ -67,6 +67,14 @@ pub trait SourceMaintenanceAccessV1:
         &mut self,
         record: &StoredPromotionAdministrationV1,
     ) -> Result<(), StorageError>;
+    /// Delegates lossless demotion conversion from a drained primary to an attached follower.
+    fn apply_demotion_to_attached_follower(
+        &mut self,
+        expected_handoff: riffdb_storage_api::ChangelogHistoryPointV3,
+        new_lineage: riffdb_storage_api::ChangelogLineageV3,
+        hold_id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        encoded_promotion_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
     fn persist_promotion_receipt(
         &mut self,
@@ -185,6 +193,21 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
     ) -> Result<(), StorageError> {
         RedbMaintenanceStorage::apply_promotion_cutover(self, record)
     }
+    fn apply_demotion_to_attached_follower(
+        &mut self,
+        expected_handoff: riffdb_storage_api::ChangelogHistoryPointV3,
+        new_lineage: riffdb_storage_api::ChangelogLineageV3,
+        hold_id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        encoded_promotion_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, StorageError> {
+        RedbMaintenanceStorage::apply_demotion_to_attached_follower(
+            self,
+            expected_handoff,
+            new_lineage,
+            hold_id,
+            encoded_promotion_anchor_receipt,
+        )
+    }
     fn persist_promotion_receipt(
         &mut self,
         receipt: &riffdb_storage_api::ReplicationPromotionReceiptV1,
@@ -300,6 +323,20 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
         record: &StoredPromotionAdministrationV1,
     ) -> Result<(), StorageError> {
         self.owner.apply_promotion_cutover(record)
+    }
+    fn apply_demotion_to_attached_follower(
+        &mut self,
+        expected_handoff: riffdb_storage_api::ChangelogHistoryPointV3,
+        new_lineage: riffdb_storage_api::ChangelogLineageV3,
+        hold_id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        encoded_promotion_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, StorageError> {
+        self.owner.apply_demotion_to_attached_follower(
+            expected_handoff,
+            new_lineage,
+            hold_id,
+            encoded_promotion_anchor_receipt,
+        )
     }
     fn persist_promotion_receipt(
         &mut self,

@@ -1,0 +1,863 @@
+//! Coordinated lossless primary demotion and delta follower re-attachment (`ADR-0353` Decision 3).
+
+use super::*;
+use crate::cutover_hold_gate::CutoverHoldRoute;
+use crate::demotion_admission::DemotionTrigger;
+use crate::promotion_admission::PromotionController;
+use crate::replication_role_state::{
+    PersistedReplicationRoleV1, format_hex, format_uuid_hyphenated, persist_role_state,
+    resolve_attached_follower_config,
+};
+use riffdb_policy::UntrustedInvocationClaims;
+use riffdb_service::{
+    AdministrationApplication, DemotePrimaryPhase, DemotePrimaryToFollowerRequest,
+    DemotePrimaryToFollowerResult, DemotedPrimaryReceipt, FenceReplicationPrimaryRequest,
+    FenceReplicationPrimaryResult, PrimaryDemotionAdmission, PrimaryDemotionPortError,
+    RequestContext, RequestControl,
+};
+
+struct HoldReleaseGuard<'a>(Option<&'a CutoverHoldRoute>);
+
+impl Drop for HoldReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(route) = self.0.take() {
+            route.gate().release_hold();
+        }
+    }
+}
+
+pub(super) fn is_complete_attachment(trigger: &DemotionTrigger) -> bool {
+    matches!(
+        trigger.submission_phase(),
+        DemotePrimaryPhase::CompleteAttachment { .. }
+    )
+}
+
+impl DemotionTrigger {
+    pub(super) fn submission_phase(&self) -> &DemotePrimaryPhase {
+        self.submission.request_phase()
+    }
+}
+
+/// Executes Phase 1 (`PrepareHandoff`) on an active primary graph:
+/// drains in-flight ordinary operations via `CutoverHoldGate`, commits `PrimaryFence`
+/// at `S_handoff`, persists `DemotedStandby` in `replication-role-state-v1.json`,
+/// and releases `CutoverHoldGate` while keeping `StreamChangelog` open.
+pub(super) async fn execute_prepare_handoff(
+    database: &DatabaseConfig,
+    graph: &RunningProductionGraph,
+    cutover_route: Option<&Arc<CutoverHoldRoute>>,
+    trigger: DemotionTrigger,
+) {
+    let DemotionTrigger {
+        submission,
+        completion,
+    } = trigger;
+    let (request, request_id, principal, ingress, admission) = submission.into_parts();
+    match admission {
+        PrimaryDemotionAdmission::Denied => {
+            completion.complete(Err(PrimaryDemotionPortError::AuthorizationDenied));
+            return;
+        }
+        PrimaryDemotionAdmission::Unavailable => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return;
+        }
+        PrimaryDemotionAdmission::Authorized(_) => {}
+    }
+
+    let raw_service = match graph.raw_service() {
+        Some(svc) => svc,
+        None => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return;
+        }
+    };
+
+    if let Some(route) = cutover_route {
+        route.gate().begin_hold();
+        route.gate().wait_for_in_flight_drain().await;
+    }
+    let _hold_guard = HoldReleaseGuard(cutover_route.map(Arc::as_ref));
+
+    let (control, _cancel_guard) =
+        RequestControl::new(std::time::Instant::now() + Duration::from_secs(30));
+    let ctx = RequestContext::new(
+        request_id,
+        principal,
+        ingress,
+        UntrustedInvocationClaims::new(None, None, None, None, None),
+        control,
+        None,
+    );
+    let fence_req = FenceReplicationPrimaryRequest::new(
+        request.fence_operation_id(),
+        request.target(),
+        request.generation(),
+    );
+    let fence_outcome = raw_service.fence_replication_primary(ctx, fence_req).await;
+    let replayed = match fence_outcome {
+        Ok(FenceReplicationPrimaryResult::Applied(_)) => false,
+        Ok(FenceReplicationPrimaryResult::Replayed(_)) => true,
+        Ok(FenceReplicationPrimaryResult::Refused(refusal)) => {
+            completion.complete(Ok(DemotePrimaryToFollowerResult::Refused(refusal)));
+            return;
+        }
+        Err(failure) => {
+            let err = match failure.public_error().map(|e| e.kind()) {
+                Some(riffdb_errors::PublicErrorKind::AuthorizationDenied) => {
+                    PrimaryDemotionPortError::AuthorizationDenied
+                }
+                Some(riffdb_errors::PublicErrorKind::IdempotencyKeyReuse) => {
+                    PrimaryDemotionPortError::SelectionConflict
+                }
+                _ => PrimaryDemotionPortError::Unavailable,
+            };
+            completion.complete(Err(err));
+            return;
+        }
+    };
+
+    let handoff_point = match graph.shared_read_ports().read_current_history_state_v3() {
+        Ok(state) => state.tail(),
+        Err(_) => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return;
+        }
+    };
+
+    let target = request.target();
+    let role_state = PersistedReplicationRoleV1::DemotedStandby {
+        database_id: format_uuid_hyphenated(target.database_id().as_bytes()),
+        history_incarnation: target.history_incarnation(),
+        leadership_epoch: target.leadership_epoch().get(),
+        fence_operation_id: format_uuid_hyphenated(request.fence_operation_id().as_bytes()),
+        target_hold_id: format_hex(target.hold_id().as_bytes()),
+        registration_generation: request.generation().get(),
+        handoff_sequence: handoff_point.sequence().get(),
+        handoff_history_hash: format_hex(&handoff_point.history_hash()),
+    };
+    if persist_role_state(database.database_path(), database.alias(), &role_state).is_err() {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return;
+    }
+
+    let receipt = DemotedPrimaryReceipt::new(
+        request.fence_operation_id(),
+        target,
+        request.generation(),
+        handoff_point,
+        None,
+        false,
+    );
+    let result = if replayed {
+        DemotePrimaryToFollowerResult::Replayed(receipt)
+    } else {
+        DemotePrimaryToFollowerResult::Applied(receipt)
+    };
+    completion.complete(Ok(result));
+}
+
+fn resolve_attachment_source_config(
+    database: &DatabaseConfig,
+    request: &DemotePrimaryToFollowerRequest,
+) -> Result<
+    (
+        crate::config::FollowerSourceConfig,
+        PersistedReplicationRoleV1,
+    ),
+    PrimaryDemotionPortError,
+> {
+    let DemotePrimaryPhase::CompleteAttachment {
+        new_source_endpoint,
+        new_source_server_name,
+        new_follower_hold_id,
+        new_leadership_epoch,
+        new_source_trust_root_path,
+        new_source_credential_path,
+        ..
+    } = request.phase()
+    else {
+        return Err(PrimaryDemotionPortError::Unavailable);
+    };
+    let fallback_trust = database
+        .follower()
+        .and_then(|f| f.tls.trust_root().as_path().to_str());
+    let fallback_cred = database
+        .follower()
+        .and_then(|f| f.credential.as_path().to_str());
+    let trust_root = new_source_trust_root_path
+        .as_deref()
+        .or(fallback_trust)
+        .ok_or(PrimaryDemotionPortError::Unavailable)?;
+    let credential_file = new_source_credential_path
+        .as_deref()
+        .or(fallback_cred)
+        .ok_or(PrimaryDemotionPortError::Unavailable)?;
+    let target = request.target();
+    let database_id_str = format_uuid_hyphenated(target.database_id().as_bytes());
+    let hold_hex = format_hex(new_follower_hold_id.as_bytes());
+    let persisted = PersistedReplicationRoleV1::AttachedFollower {
+        endpoint: new_source_endpoint.clone(),
+        server_name: new_source_server_name.clone(),
+        trust_root: trust_root.to_owned(),
+        credential_file: credential_file.to_owned(),
+        database: database.alias().as_str().to_owned(),
+        database_id: database_id_str,
+        history_incarnation: target.history_incarnation(),
+        leadership_epoch: new_leadership_epoch.get(),
+        hold_id: hold_hex,
+    };
+    let source_cfg = resolve_attached_follower_config(&persisted)
+        .map_err(|_| PrimaryDemotionPortError::Unavailable)?;
+    Ok((source_cfg, persisted))
+}
+
+/// Executes Phase 1 or Phase 2 on a `MultiDatabaseGraph` (`run_multi_database_server`).
+/// Returns `Ok(true)` when Phase 2 installed a new `RunningFollowerGeneration` (requiring runtime
+/// and promotion monitor registration), `Ok(false)` when Phase 1 or a pre-drain refusal completed
+/// without changing the generation, or `Err` if post-drain cutover requires quarantine.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_multi(
+    config: &mut ServerConfig,
+    database_index: usize,
+    trigger: DemotionTrigger,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    graphs: &mut [MultiDatabaseGraph],
+) -> Result<bool, DaemonError> {
+    let generation = graphs
+        .get_mut(database_index)
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    if generation.deprovisioned {
+        return Ok(false);
+    }
+    let db_alias = generation.alias.clone();
+
+    if !is_complete_attachment(&trigger) {
+        let Some(database) = config.databases().iter().find(|db| db.alias() == &db_alias) else {
+            return Ok(false);
+        };
+        let Some(graph) = generation.graph.as_ref() else {
+            trigger
+                .completion
+                .complete(Err(PrimaryDemotionPortError::Unavailable));
+            return Ok(false);
+        };
+        execute_prepare_handoff(database, graph, generation.cutover_route.as_ref(), trigger).await;
+        return Ok(false);
+    }
+
+    let DemotionTrigger {
+        submission,
+        completion,
+    } = trigger;
+    let (request, _request_id, _principal, _ingress, admission) = submission.into_parts();
+    match admission {
+        PrimaryDemotionAdmission::Denied => {
+            completion.complete(Err(PrimaryDemotionPortError::AuthorizationDenied));
+            return Ok(false);
+        }
+        PrimaryDemotionAdmission::Unavailable => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return Ok(false);
+        }
+        PrimaryDemotionAdmission::Authorized(_) => {}
+    }
+
+    let DemotePrimaryPhase::CompleteAttachment {
+        new_follower_hold_id,
+        new_leadership_epoch,
+        handoff_promotion_receipt,
+        ..
+    } = request.phase().clone()
+    else {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return Ok(false);
+    };
+
+    if generation.follower.is_some() {
+        if let Some(db) = config.databases().iter().find(|db| db.alias() == &db_alias)
+            && let Some(src) = db.follower()
+            && src.lineage.leadership_epoch() == new_leadership_epoch
+            && src.hold == new_follower_hold_id
+            && let Some(history) = generation.lifecycle.follower_history()
+        {
+            let receipt = DemotedPrimaryReceipt::new(
+                request.fence_operation_id(),
+                request.target(),
+                request.generation(),
+                history.tail(),
+                Some(new_leadership_epoch),
+                true,
+            );
+            completion.complete(Ok(DemotePrimaryToFollowerResult::Replayed(receipt)));
+            return Ok(false);
+        }
+        completion.complete(Err(PrimaryDemotionPortError::SelectionConflict));
+        return Ok(false);
+    }
+
+    let Some(database_snapshot) = config
+        .databases()
+        .iter()
+        .find(|db| db.alias() == &db_alias)
+        .cloned()
+    else {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return Ok(false);
+    };
+
+    let (source_cfg, persisted_role) =
+        match resolve_attachment_source_config(&database_snapshot, &request) {
+            Ok(v) => v,
+            Err(err) => {
+                completion.complete(Err(err));
+                return Ok(false);
+            }
+        };
+
+    let expected_handoff = match generation
+        .graph
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .shared_read_ports()
+        .read_current_history_state_v3()
+    {
+        Ok(state) => state.tail(),
+        Err(_) => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return Ok(false);
+        }
+    };
+
+    let prepared = match GenerationInputs::load(config) {
+        Ok(p) => p,
+        Err(_) => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return Ok(false);
+        }
+    };
+    let maintenance = match generation.maintenance.as_ref() {
+        Some(m) => m.clone(),
+        None => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return Ok(false);
+        }
+    };
+
+    // Park and drain active transport routes before closing the primary graph.
+    if let Some(cutover_route) = generation.cutover_route.as_ref() {
+        cutover_route.gate().begin_hold();
+        cutover_route.gate().wait_for_in_flight_drain().await;
+        let _ = cutover_route.clear_active_for_swap();
+    }
+    generation.generation = match generation.generation.checked_add(1) {
+        Some(g) => g,
+        None => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+    };
+    generation.lifecycle.stop();
+    let (initializing, _unused_activator, issuer) = RiffDbService::begin_initialization();
+    let offline = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
+        initializing,
+        issuer,
+        RuntimeRoutingState::new(),
+        generation.maintenance_lifecycle.clone(),
+    ));
+    let _ = routes.replace(&db_alias, offline.clone());
+    generation.lifecycle = offline;
+    if let Some(hosted) = hosted_mcp {
+        let _ = hosted.suspend(&db_alias);
+    }
+    if let Some(hosted) = hosted_http {
+        let _ = hosted.suspend(&db_alias);
+    }
+    generation._demotion = None;
+    generation.demotion_receiver = None;
+    if let Some(cutover_route) = generation.cutover_route.take() {
+        cutover_route.stop();
+    }
+    if let Some(graph) = generation.graph.take() {
+        graph.notify_replication_unavailable();
+        let _ = graph.begin_transport_shutdown();
+        if graph
+            .shutdown_for_maintenance(&MaintenanceRecoveryController::disabled())
+            .await
+            .is_err()
+        {
+            completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+    }
+
+    let owner = maintenance.storage();
+    let new_lineage = source_cfg.lineage;
+    let receipt_bytes = handoff_promotion_receipt;
+    let anchor_res = tokio::task::spawn_blocking(move || {
+        let mut slot = owner
+            .lock()
+            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)?;
+        let mut maint = slot
+            .ordinary_mut()
+            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)?;
+        maint
+            .apply_demotion_to_attached_follower(
+                expected_handoff,
+                new_lineage,
+                new_follower_hold_id,
+                &receipt_bytes,
+            )
+            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)
+    })
+    .await
+    .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)
+    .and_then(|r| r);
+
+    let anchor_point = match anchor_res {
+        Ok(pt) => pt,
+        Err(err) => {
+            completion.complete(Err(err));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+    };
+
+    if persist_role_state(
+        database_snapshot.database_path(),
+        database_snapshot.alias(),
+        &persisted_role,
+    )
+    .is_err()
+    {
+        completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+        return Err(DaemonError::MaintenanceDriver);
+    }
+
+    if let Some(db_mut) = config
+        .databases_mut()
+        .iter_mut()
+        .find(|db| db.alias() == &db_alias)
+    {
+        db_mut.set_follower_override(Some(source_cfg));
+    }
+    let any_follower = config.databases().iter().any(|db| db.follower().is_some());
+    config.set_mode_override(if any_follower {
+        crate::config::ServerMode::Follower
+    } else {
+        crate::config::ServerMode::Primary
+    });
+
+    let Some(updated_db) = config.databases().iter().find(|db| db.alias() == &db_alias) else {
+        completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+        return Err(DaemonError::MaintenanceDriver);
+    };
+
+    let (promotion, promotion_receiver) = PromotionController::channel();
+    let (follower_init, follower_activator, follower_issuer) =
+        RiffDbService::begin_initialization();
+    let follower_routing = RuntimeRoutingState::new();
+    let follower_lifecycle = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
+        follower_init,
+        follower_issuer,
+        follower_routing.clone(),
+        generation.maintenance_lifecycle.clone(),
+    ));
+    let started_follower = match follower::start_online(
+        config,
+        updated_db,
+        prepared.startup_inputs,
+        prepared.digest_keys,
+        &prepared.clocks,
+        follower_activator,
+        follower_lifecycle.clone(),
+        promotion.clone(),
+        maintenance.storage(),
+    )
+    .await
+    {
+        Ok(f) => f,
+        Err(_) => {
+            completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+    };
+
+    generation.follower = Some(started_follower);
+    generation._promotion = Some(promotion);
+    generation.promotion_receiver = Some(promotion_receiver);
+    generation.lifecycle = follower_lifecycle;
+    generation.routing = follower_routing;
+
+    if let Some(hosted) = hosted_mcp
+        && let Some(deps) = generation.hosted_mcp_dependencies()
+        && hosted.replace(&db_alias, deps).is_err()
+    {
+        completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+        return Err(DaemonError::MaintenanceDriver);
+    }
+    if let Some(hosted) = hosted_http
+        && let Some(deps) = generation.hosted_http_dependencies()
+        && hosted.replace(&db_alias, deps).is_err()
+    {
+        completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+        return Err(DaemonError::MaintenanceDriver);
+    }
+    if routes.replace(&db_alias, generation.grpc_route()).is_err() {
+        completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+        return Err(DaemonError::MaintenanceDriver);
+    }
+
+    let receipt = DemotedPrimaryReceipt::new(
+        request.fence_operation_id(),
+        request.target(),
+        request.generation(),
+        anchor_point,
+        Some(new_leadership_epoch),
+        true,
+    );
+    completion.complete(Ok(DemotePrimaryToFollowerResult::Applied(receipt)));
+    Ok(true)
+}
+
+/// Executes Phase 2 (`CompleteAttachment`) on a single-DB `ReadyGeneration` (`run_server`),
+/// attaches as an online follower behind `cutover_route`, and supervises the follower until
+/// process shutdown or subsequent promotion back into `ReadyGeneration`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn complete_single_db_demotion_and_supervise(
+    config: &ServerConfig,
+    started_at: riffdb_types::Timestamp,
+    graph: RunningProductionGraph,
+    cutover_route: &Arc<CutoverHoldRoute>,
+    mut transport: HostedGrpc,
+    hosted_mcp: &mut Option<HostedMcp>,
+    mut hosted_http: Option<HostedHttp>,
+    shutdown: &mut Option<ShutdownReceiver>,
+    stdin_thread: &mut Option<JoinHandle<()>>,
+    process_signal: &mut ProductionShutdownSignal,
+    maintenance_lifecycle: &Arc<MaintenanceLifecycle>,
+    maintenance: &MaintenanceController,
+    trigger: DemotionTrigger,
+) -> Result<ReadyProcessCompletion, DaemonError> {
+    let DemotionTrigger {
+        submission,
+        completion,
+    } = trigger;
+    let (request, _request_id, _principal, _ingress, admission) = submission.into_parts();
+    match admission {
+        PrimaryDemotionAdmission::Denied => {
+            completion.complete(Err(PrimaryDemotionPortError::AuthorizationDenied));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+        PrimaryDemotionAdmission::Unavailable => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+        PrimaryDemotionAdmission::Authorized(_) => {}
+    }
+
+    let DemotePrimaryPhase::CompleteAttachment {
+        new_follower_hold_id,
+        new_leadership_epoch,
+        handoff_promotion_receipt,
+        ..
+    } = request.phase().clone()
+    else {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return Err(DaemonError::MaintenanceDriver);
+    };
+
+    let mut follower_config = config.clone();
+    let database_snapshot = follower_config.databases()[0].clone();
+    let (source_cfg, persisted_role) =
+        match resolve_attachment_source_config(&database_snapshot, &request) {
+            Ok(v) => v,
+            Err(err) => {
+                completion.complete(Err(err));
+                // Keep running the current primary generation if attachment args were invalid!
+                let routing = graph.active_generation_routes().lifecycle.runtime_routing();
+                let (demotion, demotion_receiver) =
+                    crate::demotion_admission::DemotionController::channel();
+                return Ok(ReadyProcessCompletion::NextGeneration(Box::new(
+                    ReadyGeneration {
+                        graph,
+                        routing,
+                        cutover_route: cutover_route.clone(),
+                        transport,
+                        hosted_mcp: hosted_mcp.take(),
+                        hosted_http,
+                        demotion: Some(demotion),
+                        demotion_receiver: Some(demotion_receiver),
+                    },
+                )));
+            }
+        };
+
+    let expected_handoff = match graph.shared_read_ports().read_current_history_state_v3() {
+        Ok(state) => state.tail(),
+        Err(_) => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+    };
+
+    let prepared = match GenerationInputs::load(&follower_config) {
+        Ok(p) => p,
+        Err(err) => {
+            completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+            return Err(err);
+        }
+    };
+
+    cutover_route.gate().begin_hold();
+    cutover_route.gate().wait_for_in_flight_drain().await;
+    let _ = cutover_route.clear_active_for_swap();
+    graph.notify_replication_unavailable();
+    let _ = graph.begin_transport_shutdown();
+    if let Err(err) = graph
+        .shutdown_for_maintenance(&MaintenanceRecoveryController::disabled())
+        .await
+    {
+        cutover_route.stop();
+        completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+        return Err(DaemonError::GraphShutdown(err));
+    }
+
+    let owner = maintenance.storage();
+    let new_lineage = source_cfg.lineage;
+    let anchor_res = tokio::task::spawn_blocking(move || {
+        let mut slot = owner
+            .lock()
+            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)?;
+        let mut maint = slot
+            .ordinary_mut()
+            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)?;
+        maint
+            .apply_demotion_to_attached_follower(
+                expected_handoff,
+                new_lineage,
+                new_follower_hold_id,
+                &handoff_promotion_receipt,
+            )
+            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)
+    })
+    .await
+    .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)
+    .and_then(|r| r);
+
+    let anchor_point = match anchor_res {
+        Ok(pt) => pt,
+        Err(err) => {
+            cutover_route.stop();
+            completion.complete(Err(err));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+    };
+
+    if persist_role_state(
+        database_snapshot.database_path(),
+        database_snapshot.alias(),
+        &persisted_role,
+    )
+    .is_err()
+    {
+        cutover_route.stop();
+        completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+        return Err(DaemonError::MaintenanceDriver);
+    }
+
+    follower_config.databases_mut()[0].set_follower_override(Some(source_cfg));
+    follower_config.set_mode_override(crate::config::ServerMode::Follower);
+
+    let (promotion, mut promotion_receiver) = PromotionController::channel();
+    let (follower_init, follower_activator, follower_issuer) =
+        RiffDbService::begin_initialization();
+    let follower_routing = RuntimeRoutingState::new();
+    let follower_lifecycle = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
+        follower_init,
+        follower_issuer,
+        follower_routing.clone(),
+        Arc::clone(maintenance_lifecycle),
+    ));
+
+    let started_follower = match follower::start_online(
+        &follower_config,
+        &follower_config.databases()[0],
+        prepared.startup_inputs,
+        prepared.digest_keys,
+        &prepared.clocks,
+        follower_activator,
+        follower_lifecycle.clone(),
+        promotion.clone(),
+        maintenance.storage(),
+    )
+    .await
+    {
+        Ok(f) => f,
+        Err(err) => {
+            cutover_route.stop();
+            completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+            return Err(err);
+        }
+    };
+
+    cutover_route.install_and_release(started_follower.active_generation_routes());
+
+    let receipt = DemotedPrimaryReceipt::new(
+        request.fence_operation_id(),
+        request.target(),
+        request.generation(),
+        anchor_point,
+        Some(new_leadership_epoch),
+        true,
+    );
+    completion.complete(Ok(DemotePrimaryToFollowerResult::Applied(receipt)));
+
+    let alias = follower_config.databases()[0].alias().clone();
+    let route_for_dummy: Arc<dyn GrpcLifecycleRoute> = follower_lifecycle.clone();
+    let dummy_routes = GrpcDatabaseRoutes::new(vec![(alias.clone(), route_for_dummy)])
+        .map_err(|_| DaemonError::GrpcConfiguration)?;
+    let mut single_slot = vec![MultiDatabaseGraph {
+        alias,
+        graph: None,
+        follower: Some(started_follower),
+        lifecycle: follower_lifecycle,
+        routing: follower_routing,
+        maintenance_lifecycle: Arc::clone(maintenance_lifecycle),
+        maintenance: Some(maintenance.clone()),
+        maintenance_receiver: None,
+        generation: 1,
+        _promotion: Some(promotion),
+        promotion_receiver: None,
+        _demotion: None,
+        demotion_receiver: None,
+        hibernatable: None,
+        cutover_route: None,
+        idle_hibernate: None,
+        deprovisioned: false,
+    }];
+
+    loop {
+        tokio::select! {
+            signal = process_signal.received() => {
+                signal.map_err(DaemonError::ShutdownSignal)?;
+                break;
+            }
+            input = wait_for_shutdown_input(shutdown) => {
+                match input {
+                    Some(ReadyProcessTrigger::Command) => break,
+                    Some(ReadyProcessTrigger::ShutdownInputFailure) => {
+                        return Err(DaemonError::ShutdownInput);
+                    }
+                    None => continue,
+                    Some(_) => return Err(DaemonError::ShutdownInput),
+                }
+            }
+            completion = transport.completed() => {
+                completion?;
+                cutover_route.stop();
+                if let Some(slot) = single_slot.pop() {
+                    let _ = slot.shutdown().await;
+                }
+                return Err(DaemonError::TransportEnded);
+            }
+            mcp_done = wait_for_hosted_mcp(hosted_mcp) => {
+                mcp_done.map_err(DaemonError::McpStop)?;
+                cutover_route.stop();
+                if let Some(slot) = single_slot.pop() {
+                    let _ = slot.shutdown().await;
+                }
+                return Err(DaemonError::McpTransportEnded);
+            }
+            http_done = wait_for_hosted_http(&mut hosted_http) => {
+                http_done.map_err(DaemonError::HttpStop)?;
+                cutover_route.stop();
+                if let Some(slot) = single_slot.pop() {
+                    let _ = slot.shutdown().await;
+                }
+                return Err(DaemonError::HttpTransportEnded);
+            }
+            maybe_promo = promotion_receiver.recv() => {
+                let Some(promo_trigger) = maybe_promo else {
+                    continue;
+                };
+                cutover_route.gate().begin_hold();
+                cutover_route.gate().wait_for_in_flight_drain().await;
+                let _ = cutover_route.clear_active_for_swap();
+                let promo_res = promotion::run(
+                    &follower_config,
+                    started_at,
+                    0,
+                    promo_trigger,
+                    &dummy_routes,
+                    &None,
+                    &None,
+                    &mut single_slot,
+                )
+                .await;
+                match promo_res {
+                    Ok(true) => {
+                        let next_graph = single_slot[0]
+                            .graph
+                            .take()
+                            .ok_or(DaemonError::MaintenanceDriver)?;
+                        cutover_route.install_and_release(next_graph.active_generation_routes());
+                        let next_routing = single_slot[0].routing.clone();
+                        let next_demotion = single_slot[0]._demotion.take();
+                        let next_demotion_rx = single_slot[0].demotion_receiver.take();
+                        return Ok(ReadyProcessCompletion::NextGeneration(Box::new(
+                            ReadyGeneration {
+                                graph: next_graph,
+                                routing: next_routing,
+                                cutover_route: cutover_route.clone(),
+                                transport,
+                                hosted_mcp: hosted_mcp.take(),
+                                hosted_http,
+                                demotion: next_demotion,
+                                demotion_receiver: next_demotion_rx,
+                            },
+                        )));
+                    }
+                    Ok(false) => {
+                        if let Some(f) = single_slot[0].follower.as_ref() {
+                            cutover_route.install_and_release(f.active_generation_routes());
+                        } else {
+                            cutover_route.stop();
+                            return Err(DaemonError::MaintenanceDriver);
+                        }
+                    }
+                    Err(err) => {
+                        cutover_route.stop();
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+
+    drop(stdin_thread.take());
+    if let Some(mcp) = hosted_mcp.as_mut() {
+        mcp.begin_shutdown();
+    }
+    if let Some(http) = hosted_http.as_mut() {
+        http.begin_shutdown();
+    }
+    cutover_route.stop();
+    transport.drain_after_signal().await?;
+    if let Some(mut mcp) = hosted_mcp.take() {
+        mcp.drain_after_signal()
+            .await
+            .map_err(DaemonError::McpStop)?;
+    }
+    if let Some(mut http) = hosted_http.take() {
+        http.drain_after_signal()
+            .await
+            .map_err(DaemonError::HttpStop)?;
+    }
+    if let Some(slot) = single_slot.pop() {
+        slot.shutdown().await?;
+    }
+    Ok(ReadyProcessCompletion::Stopped)
+}

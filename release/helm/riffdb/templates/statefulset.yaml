@@ -15,10 +15,12 @@ spec:
     metadata:
       labels:
         {{- include "riffdb.selectorLabels" . | nindent 8 }}
+      {{- if .Values.server.rollOnConfigChange }}
       annotations:
         # Roll the pod when the rendered configuration changes, so a values edit
         # applies rather than sitting inert until the next unrelated restart.
         riffdb.dev/config-checksum: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.server.terminationGracePeriodSeconds }}
@@ -140,7 +142,7 @@ spec:
                 path: {{ .Values.server.tlsTrustRootFile }}
               - key: readiness.credential
                 path: readiness.credential
-              {{- if eq .Values.server.mode "follower" }}
+              {{- if or (eq .Values.server.mode "follower") (gt (len .Values.server.replication.voters) 0) }}
               - key: {{ .Values.server.replicationSource.credentialSecretKey }}
                 path: {{ .Values.server.replicationSource.credentialSecretKey }}
               {{- if ne .Values.server.replicationSource.tlsTrustRootFile .Values.server.tlsTrustRootFile }}

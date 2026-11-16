@@ -416,8 +416,22 @@ impl GrpcLifecycleRoute for CutoverHoldRoute {
         self.current_active()?.lifecycle.admit_follower_promotion()
     }
 
+    fn admit_primary_demotion(
+        &self,
+    ) -> Option<Arc<dyn riffdb_service::PrimaryDemotionApplication>> {
+        self.current_active()?.lifecycle.admit_primary_demotion()
+    }
+
     fn admit_replication(&self) -> Option<Arc<dyn ReplicationApplication>> {
         self.current_active()?.lifecycle.admit_replication()
+    }
+
+    fn admit_replication_epoch_vote(
+        &self,
+    ) -> Option<Arc<dyn riffdb_api_grpc::ReplicationEpochVoteHandler>> {
+        self.current_active()?
+            .lifecycle
+            .admit_replication_epoch_vote()
     }
 
     fn admit_authenticated(

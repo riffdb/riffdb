@@ -84,20 +84,22 @@ pub fn decode_promotion_administration_v2(
             })
             .collect::<Result<Vec<_>, _>>()?;
         let fence = catalog_fencing_v2_from_wire(require(value.fence)?)?;
-        let request = Request::new(
-            ReplicationPromotionOperationId::from_bytes(fixed(value.promotion_operation_id)?)
-                .map_err(|_| DurableCodecError::corrupt())?,
-            fence.operation_id(),
-            fence.target(),
-            fence.generation(),
-        );
         let evidence = PrimaryFenceSourceEvidenceV1::new(
-            fence,
+            fence.clone(),
             decode_position(require(value.applied)?)?,
             history_from_wire(require(value.source_history)?)?,
         )
         .map_err(|_| DurableCodecError::corrupt())?;
         let source = evidence.source_history().lineage();
+        let lossless_switchover = value.published_incarnation == source.history_incarnation();
+        let request = Request::new_with_mode(
+            ReplicationPromotionOperationId::from_bytes(fixed(value.promotion_operation_id)?)
+                .map_err(|_| DurableCodecError::corrupt())?,
+            fence.operation_id(),
+            fence.target(),
+            fence.generation(),
+            lossless_switchover,
+        );
         catalog_fencing_require_v3(source)?;
         if published_catalog != source.catalog_digest() {
             return Err(DurableCodecError::corrupt());

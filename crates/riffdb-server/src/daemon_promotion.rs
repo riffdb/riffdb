@@ -242,7 +242,7 @@ async fn execute(
         .lifecycle
         .follower_history()
         .ok_or(Failure::DrainFailed)?;
-    let before = before_history.tail();
+    let mut before = before_history.tail();
     let request = attempt.request();
     let maintenance = generation
         .maintenance
@@ -294,7 +294,7 @@ async fn execute(
                     .await
                     .map_err(|_| Failure::FenceUnavailable)?
                     .map_err(|_| Failure::FenceUnavailable)?;
-            let initial = tokio::time::timeout(
+            let mut initial = tokio::time::timeout(
                 Duration::from_secs(30),
                 peer.authenticated_primary_fence(proof_request()?, before),
             )
@@ -305,6 +305,41 @@ async fn execute(
                 _ => Failure::FenceInvalid,
             })?
             .into_evidence();
+            if request.lossless_switchover()
+                && (initial.application_rpo() > 0
+                    || before.sequence() <= initial.fence().observed().sequence()
+                    || before.frontier().administration()
+                        < Some(initial.fence().administration_sequence()))
+            {
+                let observed_seq = initial.fence().observed().sequence();
+                let fence_admin_seq = initial.fence().administration_sequence();
+                let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                while tokio::time::Instant::now() < catchup_deadline {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let current_tail = generation
+                        .lifecycle
+                        .follower_history()
+                        .ok_or(Failure::DrainFailed)?
+                        .tail();
+                    before = current_tail;
+                    if current_tail.sequence() > observed_seq
+                        && current_tail.frontier().administration() >= Some(fence_admin_seq)
+                    {
+                        break;
+                    }
+                }
+                initial = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    peer.authenticated_primary_fence(proof_request()?, before),
+                )
+                .await
+                .map_err(|_| Failure::FenceUnavailable)?
+                .map_err(|error| match error {
+                    riffdb_service::ReplicationFailure::Unavailable => Failure::FenceUnavailable,
+                    _ => Failure::FenceInvalid,
+                })?
+                .into_evidence();
+            }
             Ok::<_, Failure>((peer, initial))
         }
         .await;
@@ -477,8 +512,19 @@ async fn execute(
     phase(&owner, attempt, Phase::CutoverPending)?;
     let record = StoredPromotionAdministrationV1::new(attempt.clone(), timestamp, ingress)
         .map_err(|_| Failure::CounterExhausted)?;
-    let result = PromoteFollowerResult::from_committed_record(&record, false)
+    let mut result = PromoteFollowerResult::from_committed_record(&record, false)
         .ok_or(Failure::FenceInvalid)?;
+    if record.attempt().request().lossless_switchover() {
+        let (_, receipt_bytes) =
+            riffdb_storage_redb::encode_committed_promotion_anchor_receipt(&record)
+                .map_err(|_| Failure::FenceInvalid)?;
+        result = result.with_handoff_promotion_receipt(receipt_bytes);
+    }
+    let published_lineage = record
+        .attempt()
+        .selection()
+        .ok_or(Failure::FenceInvalid)?
+        .published_lineage();
     let inputs = prepared.startup_inputs.clone();
     let profile = config.redb_commit_profile();
     let startup = tokio::task::spawn_blocking(move || {
@@ -500,6 +546,19 @@ async fn execute(
     })
     .await
     .map_err(|_| Failure::StorageUnavailable)??;
+    crate::replication_role_state::persist_role_state(
+        database.database_path(),
+        database.alias(),
+        &crate::replication_role_state::PersistedReplicationRoleV1::Primary {
+            database_id: crate::replication_role_state::format_uuid_hyphenated(
+                published_lineage.database_id().as_bytes(),
+            ),
+            history_incarnation: published_lineage.history_incarnation(),
+            leadership_epoch: published_lineage.leadership_epoch().get(),
+        },
+    )
+    .map_err(|_| Failure::StorageUnavailable)?;
+    let (demotion, demotion_receiver) = crate::demotion_admission::DemotionController::channel();
     let (initializing, activator, issuer) = RiffDbService::begin_initialization();
     let routing = RuntimeRoutingState::new();
     let lifecycle = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
@@ -522,6 +581,7 @@ async fn execute(
         lifecycle.clone(),
         maintenance,
     )
+    .with_demotion(Some(demotion.clone()))
     .build()
     .map_err(|_| Failure::ValidationFailed)?;
     // Retain the graph before fallible public installation, so the caller's
@@ -531,6 +591,8 @@ async fn execute(
         .is_none()
         .then(|| crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes()));
     generation.graph = Some(graph);
+    generation._demotion = Some(demotion);
+    generation.demotion_receiver = Some(demotion_receiver);
     generation.lifecycle = lifecycle;
     generation.routing = routing;
     if let Some(hosted) = hosted_mcp {

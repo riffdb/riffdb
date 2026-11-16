@@ -711,8 +711,21 @@ impl ServiceResponseCharge for crate::PromoteFollowerResult {
     fn service_response_charge_v1(
         &self,
     ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
-        // Covers all fixed-width nested target, operation and frontier fields.
-        fixed_charge(20)
+        let base = fixed_charge(20)?;
+        let total = base
+            .bytes()
+            .checked_add(self.handoff_promotion_receipt().len())
+            .ok_or(ServiceResponseChargeOverflow)?;
+        apply_type_local_charge_limit(ServiceResponseChargeV1(total), MAX_SERVICE_RESPONSE_BYTES)
+    }
+}
+
+impl sealed::Sealed for crate::DemotePrimaryToFollowerResult {}
+impl ServiceResponseCharge for crate::DemotePrimaryToFollowerResult {
+    fn service_response_charge_v1(
+        &self,
+    ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
+        fixed_charge(24)
     }
 }
 

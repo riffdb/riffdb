@@ -188,7 +188,8 @@ fn promotion_receipt_codec_refuses_resigned_unknown_tags_bounds_and_false_rpo() 
     let initial = encode_promotion_receipt(&attempted()).unwrap();
     let end = initial.len() - 32;
     for (offset, value) in [
-        (b"RIFFDB-PROMOTION-RECEIPT\0".len() + 3, 2),
+        (b"RIFFDB-PROMOTION-RECEIPT\0".len() + 3, 0),
+        (b"RIFFDB-PROMOTION-RECEIPT\0".len() + 3, 3),
         (end - 3, 0),
         (end - 3, 17), // zero / excessive step count
         (end - 2, 0xff),
@@ -209,6 +210,9 @@ fn promotion_receipt_codec_refuses_resigned_unknown_tags_bounds_and_false_rpo() 
     let mut selected_receipt = offline();
     selected_receipt.record_selection(selected()).unwrap();
     let mut encoded = encode_promotion_receipt(&selected_receipt).unwrap();
+    let mut mismatched_v2 = encoded.clone();
+    mismatched_v2[b"RIFFDB-PROMOTION-RECEIPT\0".len() + 3] = 2;
+    assert!(decode_promotion_receipt(&checksum(mismatched_v2)).is_err());
     let rpo_last_byte = encoded.len() - 32 - (1 + selected_receipt.steps().len() * 2) - 1;
     encoded[rpo_last_byte] ^= 1;
     assert!(decode_promotion_receipt(&checksum(encoded)).is_err());

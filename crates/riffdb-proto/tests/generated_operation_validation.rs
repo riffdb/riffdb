@@ -184,7 +184,7 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
             "riffdb.v1.StreamChangelogResponse"
         )
     );
-    assert_eq!((stream.request_fields, stream.response_fields), (13, 6));
+    assert_eq!((stream.request_fields, stream.response_fields), (14, 7));
     assert_eq!(
         (stream.request_bytes, stream.response_bytes),
         (1024, 32 * 1024 * 1024 + 1024)
@@ -203,7 +203,7 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
     );
     assert_eq!(
         (promotion.request_fields, promotion.response_fields),
-        (5, 1)
+        (6, 1)
     );
     for (index, entry) in riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES
         .iter()

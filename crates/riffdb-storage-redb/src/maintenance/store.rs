@@ -48,6 +48,8 @@ mod archive_reconciliation;
 mod archive_receipts;
 use archive_receipts::{archive_receipt_file_name, read_archive_receipt_file};
 
+#[path = "demotion_cutover_store.rs"]
+mod demotion_cutover;
 #[path = "promotion_cutover_store.rs"]
 mod promotion_cutover;
 #[path = "promotion_reconciliation.rs"]

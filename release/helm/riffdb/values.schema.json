@@ -58,6 +58,8 @@
         "environment",
         "audience",
         "terminationGracePeriodSeconds",
+        "rollOnConfigChange",
+        "replication",
         "replicationSource",
         "listener",
         "resources",
@@ -73,6 +75,34 @@
         "environment": { "$ref": "#/definitions/nonemptyBoundedString" },
         "audience": { "$ref": "#/definitions/nonemptyBoundedString" },
         "terminationGracePeriodSeconds": { "type": "integer", "minimum": 2, "maximum": 600 },
+        "rollOnConfigChange": { "type": "boolean" },
+        "replication": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "commitAcknowledgement",
+            "quorumAckFollowers",
+            "quorumAckTimeoutMilliseconds",
+            "autoFailover",
+            "leaseDurationMilliseconds",
+            "electionTimeoutMilliseconds",
+            "voters"
+          ],
+          "properties": {
+            "commitAcknowledgement": { "type": "string", "enum": ["local", "quorum"] },
+            "quorumAckFollowers": { "type": "integer", "minimum": 1, "maximum": 8 },
+            "quorumAckTimeoutMilliseconds": { "type": "integer", "minimum": 100, "maximum": 30000 },
+            "autoFailover": { "type": "boolean" },
+            "leaseDurationMilliseconds": { "type": "integer", "minimum": 100, "maximum": 30000 },
+            "electionTimeoutMilliseconds": { "type": "integer", "minimum": 200, "maximum": 60000 },
+            "voters": {
+              "type": "array",
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": { "type": "string", "minLength": 32, "maxLength": 256 }
+            }
+          }
+        },
         "replicationSource": {
           "type": "object",
           "additionalProperties": false,

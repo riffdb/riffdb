@@ -113,6 +113,8 @@ mod primary_admission_roots;
 mod primary_fence_write;
 mod projection_replay;
 mod promotion_cutover;
+#[doc(hidden)]
+pub use promotion_cutover::encode_committed_promotion_anchor_receipt;
 mod replication_registration_links;
 mod restore_history;
 #[cfg(feature = "test-fixtures")]

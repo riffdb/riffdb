@@ -432,13 +432,21 @@ impl ReplicationSourceControl {
                     .map_err(crate::error::codec_error)
             })
             .transpose()?;
+        let mut is_delta_switchover_attach = false;
         let (prior, policy) = match prior {
             None => (None, None),
             Some(State::Legacy(hold)) => (Some(hold), None),
             Some(State::Registered(policy)) => {
+                is_delta_switchover_attach = advancing
+                    && registered_ack::permits_delta_switchover_attach(
+                        policy,
+                        hold,
+                        barrier.observation().history,
+                    );
                 // Neither a legacy registration retry nor an equal ack may
                 // bypass the registered lifecycle or downgrade its policy.
-                if !advancing || policy.phase() != Phase::Attached {
+                if !advancing || (policy.phase() != Phase::Attached && !is_delta_switchover_attach)
+                {
                     return Err(Refusal::InvalidPosition);
                 }
                 (Some(policy.hold()), Some(policy))
@@ -469,7 +477,7 @@ impl ReplicationSourceControl {
                 _ => {}
             }
         }
-        if prior == Some(hold) {
+        if prior == Some(hold) && !is_delta_switchover_attach {
             return Ok(false);
         }
         match (advancing, prior) {
@@ -479,7 +487,9 @@ impl ReplicationSourceControl {
                     return Err(storage_error(StorageErrorKind::LimitExceeded).into());
                 }
             }
-            (true, Some(prior)) if prior.fence().sequence() < hold.fence().sequence() => {}
+            (true, Some(prior))
+                if is_delta_switchover_attach
+                    || prior.fence().sequence() < hold.fence().sequence() => {}
             _ => return Err(Refusal::InvalidPosition),
         }
         drop(table);

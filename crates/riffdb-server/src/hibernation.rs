@@ -336,6 +336,12 @@ impl GrpcLifecycleRoute for HibernatableDatabaseRoute {
         self.ensure_active()?.lifecycle.admit_follower_promotion()
     }
 
+    fn admit_primary_demotion(
+        &self,
+    ) -> Option<Arc<dyn riffdb_service::PrimaryDemotionApplication>> {
+        self.ensure_active()?.lifecycle.admit_primary_demotion()
+    }
+
     fn admit_replication(&self) -> Option<Arc<dyn ReplicationApplication>> {
         self.ensure_active()?.lifecycle.admit_replication()
     }

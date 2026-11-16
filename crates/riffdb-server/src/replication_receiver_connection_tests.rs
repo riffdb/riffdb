@@ -56,6 +56,7 @@ async fn receiver_connection_recovers_exact_durable_pages_and_requires_source_eo
         catalog_digest: history.lineage().catalog_digest(),
         maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        max_catalog_version: 0,
     };
     let jobs = BootstrapReceiverJobs::new();
     let path = root.join("transfer");
@@ -199,6 +200,7 @@ fn wire_fixture() -> (Manifest, Vec<u8>, ReplicationRequest) {
         catalog_digest: AuthoritativeStateCatalogV1.digest(),
         maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        max_catalog_version: 0,
     };
     (manifest, page, request)
 }

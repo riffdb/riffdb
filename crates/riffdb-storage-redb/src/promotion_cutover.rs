@@ -149,21 +149,49 @@ pub(crate) fn receipt(record: &Record) -> Result<AuthoritativeTransactionV3, Sto
         .map_err(|_| corrupt())?,
     );
     mutations.sort_by(|a, b| (a.namespace(), a.key()).cmp(&(b.namespace(), b.key())));
+    let (predecessor, sequence, prior_history_hash) = if selection.is_lossless_switchover() {
+        (
+            Some(selection.applied().sequence()),
+            selection
+                .applied()
+                .sequence()
+                .checked_next()
+                .ok_or_else(corrupt)?,
+            selection.applied().history_hash(),
+        )
+    } else {
+        (
+            None,
+            ChangelogTransactionSequence::new(1).ok_or_else(corrupt)?,
+            [0; 32],
+        )
+    };
     AuthoritativeTransactionV3::new_for_catalog(
         AuthoritativeTransactionBindingV3 {
             database_id: lineage.database_id(),
             history_incarnation: lineage.history_incarnation(),
-            predecessor: None,
-            sequence: ChangelogTransactionSequence::new(1).ok_or_else(corrupt)?,
+            predecessor,
+            sequence,
             predecessor_frontier: selection.applied().frontier(),
             covered_frontier: record.covered_frontier(),
-            prior_history_hash: [0; 32],
+            prior_history_hash,
         },
         ChangelogAttributionV3::Promotion,
         mutations,
         lineage.catalog_digest(),
     )
     .map_err(|_| corrupt())
+}
+
+/// Encodes the canonical `AuthoritativeTransactionV3` anchor receipt and point
+/// produced by a committed promotion (`ADR-0353` Decision 3 lossless handoff).
+pub fn encode_committed_promotion_anchor_receipt(
+    record: &Record,
+) -> Result<(ChangelogHistoryPointV3, Vec<u8>), StorageError> {
+    let tx = receipt(record)?;
+    let point = ChangelogHistoryPointV3::from_receipt(&tx).map_err(|_| corrupt())?;
+    let encoded = tx.encode().map_err(|_| corrupt())?;
+    Ok((point, encoded))
 }
 
 pub(crate) fn history(record: &Record) -> Result<ChangelogHistoryStateV3, StorageError> {
@@ -192,7 +220,13 @@ pub(crate) fn validate_record(
 ) -> Result<(), StorageError> {
     let expected = history(record)?;
     if expected.lineage().database_id() != retained.lineage().database_id()
-        || expected.lineage().history_incarnation() > retained.lineage().history_incarnation()
+        || (
+            expected.lineage().history_incarnation(),
+            expected.lineage().leadership_epoch(),
+        ) > (
+            retained.lineage().history_incarnation(),
+            retained.lineage().leadership_epoch(),
+        )
         || Some(record.succeeded_sequence()) > retained.tail().frontier().administration()
     {
         return Err(corrupt());
@@ -227,7 +261,13 @@ pub(crate) fn validate_record(
             return Err(corrupt());
         }
     }
-    if expected.lineage().history_incarnation() == retained.lineage().history_incarnation() {
+    if (
+        expected.lineage().history_incarnation(),
+        expected.lineage().leadership_epoch(),
+    ) == (
+        retained.lineage().history_incarnation(),
+        retained.lineage().leadership_epoch(),
+    ) {
         if expected.lineage() != retained.lineage() || expected.anchor() != retained.anchor() {
             return Err(corrupt());
         }

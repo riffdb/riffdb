@@ -498,7 +498,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         }
     }
     methods.sort();
-    assert_eq!(methods.len(), 78);
+    assert_eq!(methods.len(), 79);
     let descriptor_order = descriptors
         .file
         .iter()
@@ -620,6 +620,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             "RetireFollower",
             "FenceReplicationPrimary",
             "PromoteFollower",
+            "DemotePrimaryToFollower",
         ]
     );
     assert_eq!(
@@ -816,6 +817,9 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         "NegativeAcknowledgeContextualSubscriptionRequest",
         "GetContextualSubscriptionStatusRequest",
         "ExecuteContextualReactionRequest",
+        "DemotePrimaryToFollowerRequest",
+        "DemotedPrimaryReceipt",
+        "DemotePrimaryToFollowerResponse",
     ];
     assert!(
         completed
@@ -827,7 +831,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .keys()
             .filter(|name| name.starts_with("riffdb.v1."))
             .count(),
-        318
+        321
     );
     assert_eq!(
         messages

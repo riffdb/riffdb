@@ -6135,6 +6135,8 @@ pub struct StreamChangelogRequest {
     pub follower_hold_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, optional, tag = "13")]
     pub fence_evidence: ::core::option::Option<ReplicationFenceEvidenceRequest>,
+    #[prost(uint32, tag = "14")]
+    pub max_catalog_version: u32,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReplicationSourceHead {
@@ -6149,6 +6151,8 @@ pub struct ReplicationSourceHead {
 pub struct StreamChangelogResponse {
     #[prost(message, optional, tag = "5")]
     pub source_head: ::core::option::Option<ReplicationSourceHead>,
+    #[prost(uint32, tag = "7")]
+    pub negotiated_catalog_version: u32,
     #[prost(oneof = "stream_changelog_response::Item", tags = "1, 2, 3, 4, 6")]
     pub item: ::core::option::Option<stream_changelog_response::Item>,
 }
@@ -6291,6 +6295,8 @@ pub struct PromoteFollowerRequest {
     pub target: ::core::option::Option<ReplicationFollowerTarget>,
     #[prost(uint64, tag = "5")]
     pub registration_generation: u64,
+    #[prost(bool, tag = "6")]
+    pub lossless_switchover: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FollowerPromotionReceipt {
@@ -6312,11 +6318,70 @@ pub struct FollowerPromotionReceipt {
     pub application_rpo: u64,
     #[prost(bool, tag = "9")]
     pub replayed: bool,
+    #[prost(bytes = "vec", tag = "10")]
+    pub handoff_promotion_receipt: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PromoteFollowerResponse {
     #[prost(message, optional, tag = "1")]
     pub receipt: ::core::option::Option<FollowerPromotionReceipt>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DemotePrimaryToFollowerRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub fence_operation_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub target: ::core::option::Option<ReplicationFollowerTarget>,
+    #[prost(uint64, tag = "4")]
+    pub registration_generation: u64,
+    #[prost(string, tag = "5")]
+    pub new_source_endpoint: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub new_source_server_name: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "7")]
+    pub new_follower_hold_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "8")]
+    pub new_leadership_epoch: u64,
+    #[prost(bytes = "vec", tag = "9")]
+    pub handoff_promotion_receipt: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "10")]
+    pub new_source_trust_root_path: ::prost::alloc::string::String,
+    #[prost(string, tag = "11")]
+    pub new_source_credential_path: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DemotedPrimaryReceipt {
+    #[prost(bytes = "vec", tag = "1")]
+    pub fence_operation_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "2")]
+    pub target: ::core::option::Option<ReplicationFollowerTarget>,
+    #[prost(uint64, tag = "3")]
+    pub registration_generation: u64,
+    #[prost(message, optional, tag = "4")]
+    pub handoff_position: ::core::option::Option<ReplicationPosition>,
+    #[prost(uint64, tag = "5")]
+    pub new_leadership_epoch: u64,
+    #[prost(bool, tag = "6")]
+    pub attached_as_follower: bool,
+    #[prost(bool, tag = "7")]
+    pub replayed: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DemotePrimaryToFollowerResponse {
+    #[prost(oneof = "demote_primary_to_follower_response::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<demote_primary_to_follower_response::Result>,
+}
+/// Nested message and enum types in `DemotePrimaryToFollowerResponse`.
+pub mod demote_primary_to_follower_response {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Receipt(super::DemotedPrimaryReceipt),
+        #[prost(enumeration = "super::PrimaryFenceRefusal", tag = "2")]
+        Refusal(i32),
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

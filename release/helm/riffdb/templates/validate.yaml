@@ -10,6 +10,12 @@
 {{- if and .Values.server.telemetry.metrics.enabled (eq (int .Values.server.telemetry.metrics.port) (int .Values.server.listener.port)) -}}
 {{- fail "server.telemetry.metrics.port must not equal server.listener.port" -}}
 {{- end -}}
+{{- if le (int .Values.server.replication.electionTimeoutMilliseconds) (int .Values.server.replication.leaseDurationMilliseconds) -}}
+{{- fail "server.replication.electionTimeoutMilliseconds must exceed server.replication.leaseDurationMilliseconds" -}}
+{{- end -}}
+{{- if and .Values.server.replication.autoFailover (eq (len .Values.server.replication.voters) 0) -}}
+{{- fail "server.replication.voters must be non-empty when server.replication.autoFailover is true" -}}
+{{- end -}}
 {{- if .Values.acceptanceJobs.enabled -}}
 {{- if eq .Values.acceptanceJobs.applicationSecretName .Values.acceptanceJobs.operatorSecretName -}}
 {{- fail "acceptance Job Secret names must be distinct" -}}

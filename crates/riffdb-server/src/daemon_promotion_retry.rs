@@ -262,8 +262,14 @@ pub(super) async fn await_retry(
             phase(&mut pending.owner, &mut attempt, Phase::CutoverPending)?;
             let record = StoredPromotionAdministrationV1::new(attempt.clone(), timestamp, ingress)
                 .map_err(|_| Failure::CounterExhausted)?;
-            let result = PromoteFollowerResult::from_committed_record(&record, false)
+            let mut result = PromoteFollowerResult::from_committed_record(&record, false)
                 .ok_or(Failure::FenceInvalid)?;
+            if record.attempt().request().lossless_switchover() {
+                let (_, receipt_bytes) =
+                    riffdb_storage_redb::encode_committed_promotion_anchor_receipt(&record)
+                        .map_err(|_| Failure::FenceInvalid)?;
+                result = result.with_handoff_promotion_receipt(receipt_bytes);
+            }
             Ok((record, result))
         };
         let outcome = tokio::select! {
@@ -323,6 +329,18 @@ pub(super) async fn await_retry(
         };
         match outcome {
             Ok((startup, result)) => {
+                crate::replication_role_state::persist_role_state(
+                    database.database_path(),
+                    database.alias(),
+                    &crate::replication_role_state::PersistedReplicationRoleV1::Primary {
+                        database_id: crate::replication_role_state::format_uuid_hyphenated(
+                            result.target().database_id().as_bytes(),
+                        ),
+                        history_incarnation: result.history_incarnation(),
+                        leadership_epoch: result.leadership_epoch().get(),
+                    },
+                )
+                .map_err(|_| DaemonError::MaintenanceDriver)?;
                 let reconciliation = pending
                     .owner
                     .reconcile_for_startup()

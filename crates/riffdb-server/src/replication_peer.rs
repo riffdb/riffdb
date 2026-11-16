@@ -112,6 +112,7 @@ impl VerifiedReplicationPeer {
             catalog_digest: catalog,
             maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
             maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+            max_catalog_version: riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
         };
         let corrupt = || Failure::Source(riffdb_errors::ReplicationStreamErrorV3::CorruptHistory);
         let mut stream = self.open(input).await?;

@@ -32,6 +32,7 @@ pub(crate) struct ProductionLifecycleRoute {
     replication: OnceLock<Arc<dyn riffdb_service::ReplicationApplication>>,
     replication_epoch_vote: OnceLock<Arc<dyn riffdb_api_grpc::ReplicationEpochVoteHandler>>,
     promotion: OnceLock<Arc<dyn riffdb_service::FollowerPromotionApplication>>,
+    demotion: OnceLock<Arc<dyn riffdb_service::PrimaryDemotionApplication>>,
     migration: OnceLock<Arc<dyn ContractMigrationApplication>>,
     application_export: OnceLock<Arc<dyn ApplicationExportApplication>>,
     application_reimport: OnceLock<Arc<dyn ApplicationReimportApplication>>,
@@ -77,6 +78,7 @@ impl ProductionLifecycleRoute {
             replication: OnceLock::new(),
             replication_epoch_vote: OnceLock::new(),
             promotion: OnceLock::new(),
+            demotion: OnceLock::new(),
             migration: OnceLock::new(),
             application_export: OnceLock::new(),
             application_reimport: OnceLock::new(),
@@ -144,6 +146,15 @@ impl ProductionLifecycleRoute {
         service: Arc<dyn riffdb_service::FollowerPromotionApplication>,
     ) -> Result<(), LifecycleInstallError> {
         self.promotion
+            .set(service)
+            .map_err(|_| LifecycleInstallError::AlreadyInstalled)
+    }
+
+    pub(crate) fn install_demotion(
+        &self,
+        service: Arc<dyn riffdb_service::PrimaryDemotionApplication>,
+    ) -> Result<(), LifecycleInstallError> {
+        self.demotion
             .set(service)
             .map_err(|_| LifecycleInstallError::AlreadyInstalled)
     }
@@ -401,6 +412,20 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
                 self.runtime.is_routing_allowed(),
             ))
         .then(|| self.promotion.get().cloned())
+        .flatten()
+    }
+
+    fn admit_primary_demotion(
+        &self,
+    ) -> Option<Arc<dyn riffdb_service::PrimaryDemotionApplication>> {
+        let state = self.lock_state();
+        (self.maintenance.ordinary_admission_available()
+            && self.allows_operation(
+                state.model,
+                ServiceOperationV1::FenceReplicationPrimary,
+                self.runtime.is_routing_allowed(),
+            ))
+        .then(|| self.demotion.get().cloned())
         .flatten()
     }
 

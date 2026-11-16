@@ -155,6 +155,7 @@ pub(super) async fn establish(
         finish(&service, &context, &begun, ServiceAuditPhaseV1::Cancelled).await?;
         return Err(ReplicationFailure::Unavailable);
     }
+    let negotiated_catalog_version = source.negotiated_catalog_version();
     let subscription = ReplicationSubscription {
         service: service.clone(),
         context,
@@ -162,6 +163,7 @@ pub(super) async fn establish(
         source: Some(source),
         emission,
         finished: false,
+        negotiated_catalog_version,
     };
     finish(
         &service,

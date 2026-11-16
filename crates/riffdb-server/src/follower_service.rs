@@ -169,6 +169,13 @@ pub(crate) struct RunningFollowerService {
     columnar_worker: RunningFollowerColumnarWorker,
 }
 impl RunningFollowerService {
+    pub(crate) fn active_generation_routes(&self) -> crate::hibernation::ActiveGenerationRoutes {
+        crate::hibernation::ActiveGenerationRoutes {
+            lifecycle: Arc::clone(&self.lifecycle),
+            hosted_authenticator: Arc::clone(&self.hosted_http.authenticator),
+        }
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
