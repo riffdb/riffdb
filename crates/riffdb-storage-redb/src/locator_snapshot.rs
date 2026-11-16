@@ -506,14 +506,41 @@ pub(crate) fn write_locator_snapshot_atomic(
     Ok(())
 }
 
+fn resolve_access_binding(
+    access: &RedbReadAccess,
+) -> Result<(DatabaseId, u64, SchemaHash), StorageError> {
+    if let Ok(bound) = access.locator_capability().source_binding() {
+        return Ok(bound);
+    }
+    let db_bytes = access
+        .read_value(JournalTable::Meta, META_DATABASE_ID.as_bytes())?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    let history_bytes = access
+        .read_value(JournalTable::Meta, META_HISTORY_INCARNATION.as_bytes())?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    let registry_bytes = access
+        .read_value(JournalTable::Meta, META_RECORD_REGISTRY.as_bytes())?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    Ok((
+        *decode_database_identity_v1(&db_bytes)
+            .map_err(crate::error::codec_error)?
+            .value(),
+        *decode_history_incarnation_v1(&history_bytes)
+            .map_err(crate::error::codec_error)?
+            .value(),
+        *decode_record_registry_digest(&registry_bytes)
+            .map_err(crate::error::codec_error)?
+            .value(),
+    ))
+}
+
 /// Builds an in-memory `RiffLocatorSnapshotV1` from one validated read access
 /// (used during staged restore verification so publication can atomically write
 /// `<db>.locator.riffsnapshot` before the restored database opens).
 pub(crate) fn build_from_access(
     access: &RedbReadAccess,
 ) -> Result<RiffLocatorSnapshotV1, StorageError> {
-    let (database_id, history_incarnation, registry_digest) =
-        access.locator_capability().source_binding()?;
+    let (database_id, history_incarnation, registry_digest) = resolve_access_binding(access)?;
     let pool = crate::locator_memory::NativeLocatorPool::global();
     let owner = crate::locator_memory::LocatorOwner::try_new_with_bytes(
         &pool,
@@ -549,6 +576,69 @@ pub(crate) fn build_from_access(
         tail_segment,
         segments,
     })
+}
+
+/// Builds or $O(\text{delta})$-extends `<stage>.locator.riffsnapshot` for a
+/// migration stage `.redb` (`ADR-0335`, `ADR-0352`).
+pub(crate) fn build_or_extend_for_stage(
+    database_path: &Path,
+    access: &RedbReadAccess,
+) -> Result<(), StorageError> {
+    let snapshot_path = locator_snapshot_path(database_path);
+    if let Ok(bytes) = std::fs::read(&snapshot_path)
+        && let Ok(prior) = RiffLocatorSnapshotV1::decode(&bytes)
+    {
+        let (database_id, history_incarnation, registry_digest) = resolve_access_binding(access)?;
+        let retention_watermark =
+            CommitSequence::new(crate::retention::watermark_at_access(access)?);
+        let application_frontier = access.application_frontier()?;
+        let administration_frontier = access.administration_frontier()?;
+        if prior.database_id == database_id
+            && prior.history_incarnation == history_incarnation
+            && prior.registry_digest == registry_digest
+            && prior.retention_watermark == retention_watermark
+            && prior.checkpoint_application_sequence <= application_frontier
+            && prior.checkpoint_administration_sequence <= administration_frontier
+            && verify_snapshot_tail_against_access(&prior, access).is_ok()
+        {
+            if prior.checkpoint_application_sequence == application_frontier
+                && prior.checkpoint_administration_sequence == administration_frontier
+            {
+                return Ok(());
+            }
+            let pool = crate::locator_memory::NativeLocatorPool::global();
+            if let Ok(owner) = crate::locator_memory::LocatorOwner::try_new_with_bytes(
+                &pool,
+                LocatorAllocationClass::Maintenance,
+                crate::transient::LocatorGeneration::descriptor_bytes(),
+            ) && let Ok((indexes, _)) =
+                TransientIndexes::rebuild_from_snapshot_and_suffix_with_owner(
+                    access,
+                    &prior,
+                    owner,
+                    LocatorAllocationClass::Maintenance,
+                    || false,
+                )
+                && let Ok(generation) = indexes.locator_generation()
+            {
+                let (tail_segment, segments) =
+                    generation.snapshot_segments_through(application_frontier)?;
+                let updated = RiffLocatorSnapshotV1 {
+                    database_id,
+                    history_incarnation,
+                    registry_digest,
+                    retention_watermark,
+                    checkpoint_application_sequence: application_frontier,
+                    checkpoint_administration_sequence: administration_frontier,
+                    tail_segment,
+                    segments,
+                };
+                return write_locator_snapshot_atomic(database_path, &updated);
+            }
+        }
+    }
+    let built = build_from_access(access)?;
+    write_locator_snapshot_atomic(database_path, &built)
 }
 
 /// Best-effort persistence of `<db>.locator.riffsnapshot` for the current

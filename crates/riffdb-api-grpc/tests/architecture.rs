@@ -308,7 +308,7 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
             .lines()
             .filter(|line| line.trim_start().starts_with("rpc "))
             .count(),
-        64
+        67
     );
     assert_eq!(services.matches("rpc ExecuteBatch(").count(), 1);
     for rpc in [
@@ -324,6 +324,9 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
         "rpc CheckContractMigration(",
         "rpc ApplyContractMigration(",
         "rpc GetContractMigrationOperation(",
+        "rpc PauseContractMigration(",
+        "rpc ResumeContractMigration(",
+        "rpc AbortContractMigration(",
         "rpc StartApplicationInstallation(",
         "rpc GetApplicationInstallation(",
         "rpc StartApplicationExport(",
@@ -414,9 +417,15 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
         .nth(1)
         .and_then(|tail| tail.split("pub enum GrpcApplicationExportOperation").next())
         .expect("closed process-local migration registry");
-    assert_eq!(migration_registry.matches("Check").count(), 1);
-    assert_eq!(migration_registry.matches("Apply").count(), 1);
-    assert_eq!(migration_registry.matches("GetOperation").count(), 1);
+    for variant in ["Check", "Apply", "GetOperation", "Pause", "Resume", "Abort"] {
+        assert_eq!(
+            migration_registry
+                .matches(&format!("    {variant},"))
+                .count(),
+            1,
+            "missing exact migration admission variant {variant}"
+        );
+    }
     assert!(!migration_registry.contains("ServiceOperationV1::"));
 
     let export_registry = server
@@ -584,8 +593,9 @@ fn every_maintenance_declaration_routes_through_maintenance_admission() {
             .expect("maintenance handler");
         assert!(
             handler.contains("admit_offline_maintenance(")
-                || handler.contains("ready_maintenance_admission("),
-            "{method} must admit through the offline-maintenance route"
+                || handler.contains("ready_maintenance_admission(")
+                || handler.contains("ready_migration_admission("),
+            "{method} must admit through the dedicated maintenance or contract-migration route"
         );
     }
 }

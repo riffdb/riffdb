@@ -17,21 +17,21 @@ use riffdb_application::{
     InstallationSymbol, InstalledSeedEvidence, MAX_APPLICATION_PORTABILITY_DOCUMENT_BYTES,
 };
 use riffdb_client_rust::{
-    ApplicationContract, ApplicationError, ApplicationErrorContext, ApplicationExportOperationId,
-    ApplicationExportSelectionV1, ApplicationInstallationCampaignId, ApplicationOperation,
-    ApplicationUuid, ApplicationValue, ApplyContractMigration, AttemptBudget, BackupNameV1,
-    BootstrapCapabilityCreateTemplate, CallMetadata, CapabilityApplicationExportScopeV1,
-    CheckContractMigration, ClientError, CommitToken, ContractMigrationOperationId,
-    CreateOfflineBackup, FreshnessPolicy, IdempotentCommand, MigrationBundleHash,
-    NormalCapabilityCreateTemplate, OfflineMaintenanceOperationId,
-    OfflineMaintenanceReplacementConfirmation, ProjectedAggregate, ProjectedAggregateValue,
-    ProjectedOrder, ProjectedPredicate, ProjectedQuery, ProjectedQueryOutcome,
-    ProjectedResponseEncoding, ProjectedSortDirection, RestoreArchivedBackup, RestoreOfflineBackup,
-    RetireOfflineBackup, RiffDbClient, StartApplicationExport, StartApplicationInstallation,
-    StartApplicationReimport, StartOfflineStorageScrub, app_v1, canonical_value_from_proto,
-    canonical_value_to_proto, generate_application_export_operation_id,
-    generate_application_installation_campaign_id, generate_capability_id,
-    generate_offline_maintenance_operation_id, generate_request_id, v1,
+    AbortContractMigration, ApplicationContract, ApplicationError, ApplicationErrorContext,
+    ApplicationExportOperationId, ApplicationExportSelectionV1, ApplicationInstallationCampaignId,
+    ApplicationOperation, ApplicationUuid, ApplicationValue, ApplyContractMigration, AttemptBudget,
+    BackupNameV1, BootstrapCapabilityCreateTemplate, CallMetadata,
+    CapabilityApplicationExportScopeV1, CheckContractMigration, ClientError, CommitToken,
+    ContractMigrationOperationId, CreateOfflineBackup, FreshnessPolicy, IdempotentCommand,
+    MigrationBundleHash, NormalCapabilityCreateTemplate, OfflineMaintenanceOperationId,
+    OfflineMaintenanceReplacementConfirmation, PauseContractMigration, ProjectedAggregate,
+    ProjectedAggregateValue, ProjectedOrder, ProjectedPredicate, ProjectedQuery,
+    ProjectedQueryOutcome, ProjectedResponseEncoding, ProjectedSortDirection,
+    RestoreArchivedBackup, RestoreOfflineBackup, ResumeContractMigration, RetireOfflineBackup,
+    RiffDbClient, StartApplicationExport, StartApplicationInstallation, StartApplicationReimport,
+    StartOfflineStorageScrub, app_v1, canonical_value_from_proto, canonical_value_to_proto,
+    generate_application_export_operation_id, generate_application_installation_campaign_id,
+    generate_capability_id, generate_offline_maintenance_operation_id, generate_request_id, v1,
 };
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_contract_ir::{RecordTypeRef, SchemaIr, ValueType, ValueTypeTag};
@@ -84,8 +84,10 @@ use crate::output::{
     follower_failover_uncertain, local_error, local_error_with, local_error_with_hint,
     maintenance_uncertain, render_archive_restore_maintenance_start, render_bootstrap,
     render_commit, render_compilation_diagnostics, render_contract_deploy,
+    render_contract_migration_control, render_contract_migration_lookup,
     render_contract_migration_operation, render_contract_migration_start_with_notice,
-    render_contract_validation, render_create_maintenance_start, render_entity, render_execution,
+    render_contract_migration_waited_terminal, render_contract_validation,
+    render_create_maintenance_start, render_entity, render_execution,
     render_follower_status, render_health, render_installation_observation,
     render_installation_start, render_maintenance_operation, render_normal_create, render_outcome,
     render_projection, render_restore_maintenance_start, render_retire_maintenance_start,
@@ -741,17 +743,39 @@ pub async fn run() -> ExitCode {
             ProjectMigrationCommand::Apply {
                 operation_id,
                 confirm_apply,
+                offline,
             } => MigrationCommand::Apply {
                 application,
                 lock,
                 operation_id,
                 confirm_apply,
+                offline,
             },
-            ProjectMigrationCommand::Up { operation_id } => MigrationCommand::Up {
+            ProjectMigrationCommand::Up {
+                operation_id,
+                wait,
+                detach,
+                offline,
+            } => MigrationCommand::Up {
                 application,
                 lock,
                 operation_id,
+                wait,
+                detach,
+                offline,
             },
+            ProjectMigrationCommand::Status { operation_id } => {
+                MigrationCommand::Status { operation_id }
+            }
+            ProjectMigrationCommand::Pause { operation_id } => {
+                MigrationCommand::Pause { operation_id }
+            }
+            ProjectMigrationCommand::Resume { operation_id } => {
+                MigrationCommand::Resume { operation_id }
+            }
+            ProjectMigrationCommand::Abort { operation_id } => {
+                MigrationCommand::Abort { operation_id }
+            }
             ProjectMigrationCommand::Operation { operation_id } => {
                 MigrationCommand::Operation { operation_id }
             }
@@ -1345,14 +1369,39 @@ fn project_push_credential_terminal(error: CredentialError) -> Terminal {
     credential_terminal(CommandIdentity::ProjectPush, error)
 }
 
-async fn project_push(
-    accepted_lock: Option<&str>,
+struct ProjectPushInvocation<'a> {
+    accepted_lock: Option<&'a str>,
     generate: bool,
     migrate: bool,
+    offline: bool,
+    provision_role: Option<String>,
+    tenant: Option<String>,
+    lifetime_seconds: String,
+    replace_expired_credential: bool,
+    deployment_dir: Option<OsString>,
+    credential_output: Option<OsString>,
+    role_environment: Option<String>,
+}
+
+async fn project_push(
+    invocation: ProjectPushInvocation<'_>,
     config: &EffectiveConfig,
     environment: &dyn Environment,
     stdin: &mut dyn Read,
 ) -> Terminal {
+    let ProjectPushInvocation {
+        accepted_lock,
+        generate,
+        migrate,
+        offline,
+        provision_role,
+        tenant,
+        lifetime_seconds,
+        replace_expired_credential,
+        deployment_dir,
+        credential_output,
+        role_environment,
+    } = invocation;
     let identity = CommandIdentity::ProjectPush;
     let Some(project_path) = config.config_file.as_deref() else {
         return local_error(
@@ -1483,40 +1532,28 @@ async fn project_push(
     if generate && let Err(error) = generate_project_application_offline(source, &selected) {
         return project_error(identity, &ProjectError::Scaffold(error));
     }
-    if migrate
-        && (migration_required_from_preview
-            || load_locked_project_migration_submission(source, &selected, None).is_ok())
-    {
-        return migration_command(
-            MigrationCommand::Up {
-                application: source.as_os_str().to_owned(),
-                lock: OsString::from("riffdb.application.lock.json"),
-                operation_id: None,
-            },
-            config,
-            environment,
-        )
-        .await;
-    }
+    let _ = migration_required_from_preview;
 
     application_command(
         ApplicationCommand::Deploy {
             source: source.as_os_str().to_owned(),
             lock: OsString::from("riffdb.application.lock.json"),
-            provision_role: None,
-            tenant: None,
-            lifetime_seconds: "2592000".to_owned(),
+            provision_role,
+            tenant,
+            lifetime_seconds,
             seed: false,
             seed_concurrency: "8".to_owned(),
-            replace_expired_credential: false,
+            replace_expired_credential,
             installation_plan: None,
             installation_campaign_id: None,
-            deployment_dir: None,
-            credential_output: None,
+            deployment_dir,
+            credential_output,
             driver_config_output: None,
             driver_env_output: None,
             driver_socket: None,
-            role_environment: None,
+            role_environment,
+            migrate,
+            offline,
         },
         identity,
         Some(&selected),
@@ -2105,11 +2142,29 @@ async fn dispatch(
             accept_lock,
             generate,
             migrate,
+            offline,
+            provision_role,
+            tenant,
+            lifetime_seconds,
+            replace_expired_credential,
+            deployment_dir,
+            credential_output,
+            role_environment,
         } => {
             project_push(
-                accept_lock.as_deref(),
-                generate,
-                migrate,
+                ProjectPushInvocation {
+                    accepted_lock: accept_lock.as_deref(),
+                    generate,
+                    migrate,
+                    offline,
+                    provision_role,
+                    tenant,
+                    lifetime_seconds,
+                    replace_expired_credential,
+                    deployment_dir,
+                    credential_output,
+                    role_environment,
+                },
                 config,
                 environment,
                 stdin,
@@ -2212,6 +2267,10 @@ async fn migration_command(
         MigrationCommand::Apply { .. } | MigrationCommand::Up { .. } => {
             CommandIdentity::MigrationApply
         }
+        MigrationCommand::Status { .. } => CommandIdentity::MigrationStatus,
+        MigrationCommand::Pause { .. } => CommandIdentity::MigrationPause,
+        MigrationCommand::Resume { .. } => CommandIdentity::MigrationResume,
+        MigrationCommand::Abort { .. } => CommandIdentity::MigrationAbort,
         MigrationCommand::Operation { .. } => CommandIdentity::MigrationOperation,
     };
     let project_artifacts = if config.project_mode {
@@ -2312,6 +2371,7 @@ async fn migration_command(
             lock,
             operation_id,
             confirm_apply,
+            offline,
         } => {
             let operation_id = match parse_contract_migration_operation_id(&operation_id) {
                 Ok(value) => value,
@@ -2357,11 +2417,15 @@ async fn migration_command(
                     "--confirm-apply must equal the exact locked migration hash",
                 );
             }
-            let apply =
-                match ApplyContractMigration::new(operation_id, candidate, migration, confirmed) {
-                    Ok(value) => value,
-                    Err(_) => return invalid_input(identity),
-                };
+            let apply = match ApplyContractMigration::new(
+                operation_id,
+                candidate,
+                migration,
+                confirmed,
+            ) {
+                Ok(value) => value.with_offline(offline),
+                Err(_) => return invalid_input(identity),
+            };
             let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
             match client
                 .apply_contract_migration_with_retry(&apply, attempts, &metadata)
@@ -2383,12 +2447,21 @@ async fn migration_command(
             application,
             lock,
             operation_id,
+            wait,
+            detach,
+            offline,
         } => {
-            let apply_operation_id = match operation_id.as_deref() {
+            let _ = wait;
+            let wait_for_completion = !detach;
+            let explicit_operation_id = match operation_id.as_deref() {
                 Some(raw) => match parse_contract_migration_operation_id(raw) {
-                    Ok(value) => value,
+                    Ok(value) => Some(value),
                     Err(()) => return invalid_input(identity),
                 },
+                None => None,
+            };
+            let apply_operation_id = match explicit_operation_id {
+                Some(id) => id,
                 None => match generate_request_id().map_err(ClientError::IdentifierGeneration) {
                     Ok(id) => ContractMigrationOperationId::from_bytes(id.into_bytes())
                         .expect("generated request_id is UUIDv7"),
@@ -2425,7 +2498,9 @@ async fn migration_command(
             let breaking_cutover = submission.breaking_client_cutover();
             let (candidate, migration, migration_hash) = submission.into_parts();
             let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
-            if operation_id.is_none() {
+            if explicit_operation_id.is_none()
+                && !candidate_contract_already_active(&mut client, &metadata, &candidate).await
+            {
                 let check_operation_id =
                     match generate_request_id().map_err(ClientError::IdentifierGeneration) {
                         Ok(id) => ContractMigrationOperationId::from_bytes(id.into_bytes())
@@ -2472,21 +2547,145 @@ async fn migration_command(
                 migration,
                 migration_hash,
             ) {
-                Ok(value) => value,
+                Ok(value) => value.with_offline(offline),
                 Err(_) => return invalid_input(identity),
             };
             match client
                 .apply_contract_migration_with_retry(&apply, attempts, &metadata)
                 .await
             {
-                Ok(response) => render_contract_migration_start_with_notice(
-                    identity,
-                    response.disposition,
-                    response.operation.as_ref(),
-                    breaking_cutover,
-                ),
+                Ok(response) => {
+                    if !wait_for_completion
+                        || response.disposition
+                            == v1::ContractMigrationStartDisposition::AlreadyApplied as i32
+                    {
+                        return render_contract_migration_start_with_notice(
+                            identity,
+                            response.disposition,
+                            response.operation.as_ref(),
+                            breaking_cutover,
+                        );
+                    }
+                    match wait_for_contract_migration_completion(
+                        &mut client,
+                        config,
+                        &metadata,
+                        identity,
+                        apply_operation_id,
+                        response.operation.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(final_op) => render_contract_migration_waited_terminal(
+                            identity,
+                            &final_op,
+                            breaking_cutover,
+                        ),
+                        Err(terminal) => terminal,
+                    }
+                }
                 Err(ClientError::OutcomeUnknown(_)) => {
                     crate::output::migration_uncertain(identity, apply_operation_id)
+                }
+                Err(error) => client_error(identity, &error),
+            }
+        }
+        MigrationCommand::Status { operation_id } => {
+            let operation_id = match parse_optional_contract_migration_operation_id(
+                operation_id.as_deref(),
+            ) {
+                Ok(value) => value,
+                Err(()) => return invalid_input(identity),
+            };
+            let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
+            match client
+                .get_contract_migration_operation_with_retry(operation_id, attempts, &metadata)
+                .await
+            {
+                Ok(response) => render_contract_migration_lookup(identity, &response),
+                Err(error) => client_error(identity, &error),
+            }
+        }
+        MigrationCommand::Pause { operation_id } => {
+            let operation_id = match parse_optional_contract_migration_operation_id(
+                operation_id.as_deref(),
+            ) {
+                Ok(value) => value,
+                Err(()) => return invalid_input(identity),
+            };
+            let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
+            let pause = PauseContractMigration::new(operation_id);
+            match client
+                .pause_contract_migration_with_retry(&pause, attempts, &metadata)
+                .await
+            {
+                Ok(response) => {
+                    use v1::pause_contract_migration_response::Result as R;
+                    match response.result.as_ref() {
+                        Some(R::NotFound(_)) => {
+                            render_contract_migration_control(identity, "paused", None, true)
+                        }
+                        Some(R::Found(op)) => {
+                            render_contract_migration_control(identity, "paused", Some(op), false)
+                        }
+                        None => crate::output::rendering_failure(identity),
+                    }
+                }
+                Err(error) => client_error(identity, &error),
+            }
+        }
+        MigrationCommand::Resume { operation_id } => {
+            let operation_id = match parse_optional_contract_migration_operation_id(
+                operation_id.as_deref(),
+            ) {
+                Ok(value) => value,
+                Err(()) => return invalid_input(identity),
+            };
+            let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
+            let resume = ResumeContractMigration::new(operation_id);
+            match client
+                .resume_contract_migration_with_retry(&resume, attempts, &metadata)
+                .await
+            {
+                Ok(response) => {
+                    use v1::resume_contract_migration_response::Result as R;
+                    match response.result.as_ref() {
+                        Some(R::NotFound(_)) => {
+                            render_contract_migration_control(identity, "resumed", None, true)
+                        }
+                        Some(R::Found(op)) => {
+                            render_contract_migration_control(identity, "resumed", Some(op), false)
+                        }
+                        None => crate::output::rendering_failure(identity),
+                    }
+                }
+                Err(error) => client_error(identity, &error),
+            }
+        }
+        MigrationCommand::Abort { operation_id } => {
+            let operation_id = match parse_optional_contract_migration_operation_id(
+                operation_id.as_deref(),
+            ) {
+                Ok(value) => value,
+                Err(()) => return invalid_input(identity),
+            };
+            let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
+            let abort = AbortContractMigration::new(operation_id);
+            match client
+                .abort_contract_migration_with_retry(&abort, attempts, &metadata)
+                .await
+            {
+                Ok(response) => {
+                    use v1::abort_contract_migration_response::Result as R;
+                    match response.result.as_ref() {
+                        Some(R::NotFound(_)) => {
+                            render_contract_migration_control(identity, "aborted", None, true)
+                        }
+                        Some(R::Found(op)) => {
+                            render_contract_migration_control(identity, "aborted", Some(op), false)
+                        }
+                        None => crate::output::rendering_failure(identity),
+                    }
                 }
                 Err(error) => client_error(identity, &error),
             }
@@ -2581,6 +2780,8 @@ async fn application_command(
         driver_env_output,
         driver_socket,
         role_environment,
+        migrate,
+        offline,
     ) = match command {
         ApplicationCommand::Deploy {
             source,
@@ -2599,6 +2800,8 @@ async fn application_command(
             driver_env_output,
             driver_socket,
             role_environment,
+            migrate,
+            offline,
         } => (
             deployment_identity,
             source,
@@ -2617,6 +2820,8 @@ async fn application_command(
             driver_env_output,
             driver_socket,
             role_environment,
+            migrate,
+            offline,
         ),
         ApplicationCommand::BindDevRole {
             source,
@@ -2643,6 +2848,8 @@ async fn application_command(
             None,
             None,
             None,
+            false,
+            false,
         ),
         ApplicationCommand::Check { .. }
         | ApplicationCommand::Conformance { .. }
@@ -2890,6 +3097,8 @@ async fn application_command(
         Err(error) => return client_error(identity, &error),
     };
     let mut installation_was_installed = false;
+    let mut applied_migration_operation_id: Option<String> = None;
+    let mut applied_breaking_cutover = false;
     if let Some(installation) = deployment_installation.as_ref() {
         let mut progress = match reconcile_deployment_installation(
             installation,
@@ -2913,10 +3122,14 @@ async fn application_command(
                 config,
                 &mut client,
                 &metadata,
+                offline,
             )
             .await
             {
                 Ok(InstallationMigrationExecution::Complete) => {
+                    if let Ok(reconnected) = connect(config).await {
+                        client = reconnected;
+                    }
                     progress = match reconcile_deployment_installation(
                         installation,
                         identity,
@@ -2964,6 +3177,39 @@ async fn application_command(
                 "installation_seed_stage_not_ready",
                 "plan-bound seeds may run only after the campaign has exact driver proof; deploy without --seed, prove drivers, then resume with --seed",
             );
+        }
+    } else if migrate {
+        let submission_opt = match project_artifacts {
+            Some(selected) => {
+                load_locked_project_migration_submission(Path::new(&source), selected, None).ok()
+            }
+            None => load_locked_migration_submission(
+                Path::new(&source),
+                Some(Path::new(&lock)),
+                None,
+            )
+            .ok(),
+        };
+        if let Some(submission) = submission_opt {
+            match execute_inline_deploy_migration(
+                &mut client,
+                config,
+                &metadata,
+                identity,
+                submission,
+                offline,
+            )
+            .await
+            {
+                Ok((op_id, breaking)) => {
+                    applied_migration_operation_id = Some(op_id);
+                    applied_breaking_cutover = breaking;
+                    if let Ok(reconnected) = connect(config).await {
+                        client = reconnected;
+                    }
+                }
+                Err(terminal) => return terminal,
+            }
         }
     }
     let contract_source_path = locked.root().join(locked.manifest().contract().source());
@@ -3444,31 +3690,60 @@ async fn application_command(
                 "a credential rotation is in progress; rerun with --replace-role-credential to resume it",
             );
         }
-        let request_id = match request_id() {
-            Ok(request_id) => request_id,
-            Err(error) => return client_error(identity, &error),
-        };
-        let health = match client
-            .health(
-                v1::HealthRequest {
-                    request_id: Some(request_id),
-                },
-                &metadata,
-            )
-            .await
-        {
-            Ok(health)
-                if matches!(
-                    health.result.as_ref(),
-                    Some(v1::health_response::Result::Authenticated(ready))
-                        if ready.status == v1::HealthStatus::Ready as i32
-                ) && health.database_alias == config.database.as_str()
-                    && !health.authentication_audience.is_empty() =>
-            {
-                health
+        let health = {
+            const MAX_READINESS_POLLS: usize = 60;
+            let mut attempt = 0_usize;
+            loop {
+                let request_id = match request_id() {
+                    Ok(request_id) => request_id,
+                    Err(error) => return client_error(identity, &error),
+                };
+                match client
+                    .health(
+                        v1::HealthRequest {
+                            request_id: Some(request_id),
+                        },
+                        &metadata,
+                    )
+                    .await
+                {
+                    Ok(health)
+                        if matches!(
+                            health.result.as_ref(),
+                            Some(v1::health_response::Result::Authenticated(ready))
+                                if ready.status == v1::HealthStatus::Ready as i32
+                        ) && health.database_alias == config.database.as_str()
+                            && !health.authentication_audience.is_empty() =>
+                    {
+                        break health;
+                    }
+                    Ok(health) => {
+                        let transiently_catching_up = attempt + 1 < MAX_READINESS_POLLS
+                            && health.database_alias == config.database.as_str()
+                            && !health.authentication_audience.is_empty()
+                            && matches!(
+                                health.result.as_ref(),
+                                Some(v1::health_response::Result::Authenticated(auth))
+                                    if !auth.components.is_empty()
+                                        && auth.components.iter().all(|c| {
+                                            c.status != v1::HealthComponentStatus::Unavailable as i32
+                                                && c.status != v1::HealthComponentStatus::Unspecified as i32
+                                        })
+                            );
+                        if transiently_catching_up {
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                        return crate::readiness_diagnostics::refusal(
+                            identity,
+                            &config.database,
+                            &health,
+                        );
+                    }
+                    Err(error) => return client_error(identity, &error),
+                }
             }
-            Ok(health) => return crate::readiness_diagnostics::refusal(identity,&config.database,&health),
-            Err(error) => return client_error(identity, &error),
         };
         let authentication_audience = health.authentication_audience;
         if state
@@ -3808,23 +4083,34 @@ async fn application_command(
         None
     };
 
-    success(
-        identity,
-        "deployed",
-        &serde_json::json!({
-            "application": locked.manifest().application_name(),
-            "contract_lineage": locked.manifest().contract().lineage(),
-            "contract_version": locked.manifest().contract().version().to_string(),
-            "database": config.database.as_str(),
-            "lock_hash": hex(locked.lock_identity().as_bytes()),
-            "provisioned": application_credential.is_some(),
-            "seeded": seed,
-            "installation_campaign_id": deployment_installation.as_ref().map(|installation| installation.campaign_id.to_string()),
-            "installation_plan_hash": deployment_installation.as_ref().map(|installation| hex(installation.plan.identity().as_bytes())),
-            "installation_phase": installation_progress.map(|progress| progress.phase),
-            "installation_next_action": installation_progress.map(|progress| progress.next_action),
-        }),
-    )
+    let mut deployed_payload = serde_json::json!({
+        "application": locked.manifest().application_name(),
+        "contract_lineage": locked.manifest().contract().lineage(),
+        "contract_version": locked.manifest().contract().version().to_string(),
+        "database": config.database.as_str(),
+        "lock_hash": hex(locked.lock_identity().as_bytes()),
+        "provisioned": application_credential.is_some(),
+        "seeded": seed,
+        "installation_campaign_id": deployment_installation.as_ref().map(|installation| installation.campaign_id.to_string()),
+        "installation_plan_hash": deployment_installation.as_ref().map(|installation| hex(installation.plan.identity().as_bytes())),
+        "installation_phase": installation_progress.map(|progress| progress.phase),
+        "installation_next_action": installation_progress.map(|progress| progress.next_action),
+    });
+    if let Some(obj) = deployed_payload.as_object_mut() {
+        if let Some(mig_id) = applied_migration_operation_id {
+            obj.insert(
+                "migration_operation_id".to_owned(),
+                serde_json::Value::String(mig_id),
+            );
+        }
+        if applied_breaking_cutover {
+            obj.insert(
+                "client_cutover_notice".to_owned(),
+                serde_json::Value::String("[breaking_client_cutover]".to_owned()),
+            );
+        }
+    }
+    success(identity, "deployed", &deployed_payload)
 }
 
 fn check_adapter_conformance_manifest(manifest_path: &Path, plan_path: Option<&Path>) -> Terminal {
@@ -4318,6 +4604,10 @@ async fn reconcile_deployment_installation(
     Ok(DeploymentInstallationProgress { phase, next_action })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "campaign migration applies locked artifacts, waits for cutover, and classifies terminal outcome"
+)]
 async fn apply_deployment_installation_migration(
     installation: &DeploymentInstallation,
     source_path: &Path,
@@ -4326,6 +4616,7 @@ async fn apply_deployment_installation_migration(
     config: &EffectiveConfig,
     client: &mut RiffDbClient,
     metadata: &CallMetadata,
+    offline: bool,
 ) -> Result<InstallationMigrationExecution, Terminal> {
     let Some(migration) = installation.plan.input().migration else {
         return Err(local_error(
@@ -4376,7 +4667,8 @@ async fn apply_deployment_installation_migration(
             "installation_migration_artifact_invalid",
             "the exact migration artifacts exceed the public operation bounds",
         )
-    })?;
+    })?
+    .with_offline(offline);
     let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
     let response = client
         .apply_contract_migration_with_retry(&apply, attempts, metadata)
@@ -4387,12 +4679,334 @@ async fn apply_deployment_installation_migration(
             }
             error => client_error(identity, &error),
         })?;
-    classify_installation_migration_response(
+    if response.disposition == v1::ContractMigrationStartDisposition::AlreadyApplied as i32 {
+        return Ok(InstallationMigrationExecution::Complete);
+    }
+    let initial = classify_installation_migration_response(
         installation,
         operation_id,
         response.operation.as_ref(),
         identity,
+    )?;
+    match initial {
+        InstallationMigrationExecution::Complete => Ok(InstallationMigrationExecution::Complete),
+        InstallationMigrationExecution::Pending { .. } => {
+            let final_op = wait_for_contract_migration_completion(
+                client,
+                config,
+                metadata,
+                identity,
+                operation_id,
+                response.operation.as_ref(),
+            )
+            .await?;
+            classify_installation_migration_response(
+                installation,
+                operation_id,
+                Some(&final_op),
+                identity,
+            )
+        }
+    }
+}
+
+async fn execute_inline_deploy_migration(
+    client: &mut RiffDbClient,
+    config: &EffectiveConfig,
+    metadata: &CallMetadata,
+    identity: CommandIdentity,
+    submission: crate::scaffold::LockedMigrationSubmission,
+    offline: bool,
+) -> Result<(String, bool), Terminal> {
+    let breaking_cutover = submission.breaking_client_cutover();
+    let (candidate, migration, migration_hash) = submission.into_parts();
+    let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
+    if !candidate_contract_already_active(client, metadata, &candidate).await {
+        let check_operation_id =
+            generate_request_id()
+                .map_err(ClientError::IdentifierGeneration)
+                .map(|id| {
+                    ContractMigrationOperationId::from_bytes(id.into_bytes())
+                        .expect("generated request_id is UUIDv7")
+                })
+                .map_err(|error| client_error(identity, &error))?;
+        let check = CheckContractMigration::new(
+            check_operation_id,
+            candidate.clone(),
+            migration.clone(),
+        )
+        .map_err(|_| invalid_input(identity))?;
+        match client
+            .check_contract_migration_with_retry(&check, attempts, metadata)
+            .await
+        {
+            Ok(response) => {
+                let succeeded = response.operation.as_ref().is_some_and(|op| {
+                    op.phase == v1::ContractMigrationPhase::Succeeded as i32
+                });
+                if !succeeded {
+                    return Err(render_contract_migration_start_with_notice(
+                        CommandIdentity::MigrationCheck,
+                        response.disposition,
+                        response.operation.as_ref(),
+                        breaking_cutover,
+                    ));
+                }
+            }
+            Err(ClientError::OutcomeUnknown(_)) => {
+                return Err(crate::output::migration_uncertain(
+                    CommandIdentity::MigrationCheck,
+                    check_operation_id,
+                ));
+            }
+            Err(error) => return Err(client_error(CommandIdentity::MigrationCheck, &error)),
+        }
+    }
+    let apply_operation_id = generate_request_id()
+        .map_err(ClientError::IdentifierGeneration)
+        .map(|id| {
+            ContractMigrationOperationId::from_bytes(id.into_bytes())
+                .expect("generated request_id is UUIDv7")
+        })
+        .map_err(|error| client_error(identity, &error))?;
+    let apply =
+        ApplyContractMigration::new(apply_operation_id, candidate, migration, migration_hash)
+            .map_err(|_| invalid_input(identity))?
+            .with_offline(offline);
+    let response = match client
+        .apply_contract_migration_with_retry(&apply, attempts, metadata)
+        .await
+    {
+        Ok(resp) => resp,
+        Err(ClientError::OutcomeUnknown(_)) => {
+            return Err(crate::output::migration_uncertain(
+                identity,
+                apply_operation_id,
+            ));
+        }
+        Err(error) => return Err(client_error(identity, &error)),
+    };
+    if response.disposition == v1::ContractMigrationStartDisposition::AlreadyApplied as i32 {
+        let resolved_id = response
+            .operation
+            .as_ref()
+            .and_then(|op| format_uuid(&op.operation_id))
+            .unwrap_or_else(|| apply_operation_id.to_string());
+        return Ok((resolved_id, breaking_cutover));
+    }
+    let final_op = wait_for_contract_migration_completion(
+        client,
+        config,
+        metadata,
+        identity,
+        apply_operation_id,
+        response.operation.as_ref(),
     )
+    .await?;
+    if final_op.phase != v1::ContractMigrationPhase::Succeeded as i32 {
+        return Err(render_contract_migration_waited_terminal(
+            identity,
+            &final_op,
+            breaking_cutover,
+        ));
+    }
+    let resolved_id =
+        format_uuid(&final_op.operation_id).unwrap_or_else(|| apply_operation_id.to_string());
+    Ok((resolved_id, breaking_cutover))
+}
+
+async fn candidate_contract_already_active(
+    client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+    candidate_bundle_bytes: &[u8],
+) -> bool {
+    let Ok(candidate_bundle) = riffdb_contract_ir::ContractBundle::decode(candidate_bundle_bytes)
+    else {
+        return false;
+    };
+    let Ok(req_id) = request_id() else {
+        return false;
+    };
+    let Ok(active_resp) = client
+        .get_active_contract(v1::GetActiveContractRequest { request_id: req_id }, metadata)
+        .await
+    else {
+        return false;
+    };
+    matches!(
+        active_resp.result.as_ref(),
+        Some(v1::get_active_contract_response::Result::Present(desc))
+            if desc.bundle_hash.as_slice() == candidate_bundle.bundle_hash().as_bytes()
+    )
+}
+
+async fn wait_for_contract_migration_completion(
+    client: &mut RiffDbClient,
+    config: &EffectiveConfig,
+    metadata: &CallMetadata,
+    identity: CommandIdentity,
+    operation_id: ContractMigrationOperationId,
+    initial_operation: Option<&v1::ContractMigrationOperation>,
+) -> Result<v1::ContractMigrationOperation, Terminal> {
+    const MAX_POLLS: usize = 12_000;
+    const MAX_PROGRESS_LINES: usize = 256;
+    const MAX_TRANSIENT_RECONNECTS: usize = 120;
+
+    if let Some(op) = initial_operation
+        && is_contract_migration_wire_terminal(op)
+    {
+        return Ok(op.clone());
+    }
+
+    let mut last_sig: Option<(i32, i32, u64, u64, u64, u64, bool)> = None;
+    let mut emitted_lines = 0_usize;
+    let mut transient_errors = 0_usize;
+    if let Some(op) = initial_operation {
+        maybe_emit_migration_progress_stderr(
+            config.output,
+            operation_id,
+            op,
+            &mut last_sig,
+            &mut emitted_lines,
+            MAX_PROGRESS_LINES,
+        );
+    }
+
+    let attempts = AttemptBudget::new(config.max_attempts.max(3)).expect("configuration bound");
+    for _ in 0..MAX_POLLS {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        match client
+            .get_contract_migration_operation_with_retry(Some(operation_id), attempts, metadata)
+            .await
+        {
+            Ok(resp) => {
+                transient_errors = 0;
+                match resp.result {
+                    Some(v1::get_contract_migration_operation_response::Result::Found(op)) => {
+                        maybe_emit_migration_progress_stderr(
+                            config.output,
+                            operation_id,
+                            &op,
+                            &mut last_sig,
+                            &mut emitted_lines,
+                            MAX_PROGRESS_LINES,
+                        );
+                        if is_contract_migration_wire_terminal(&op) {
+                            return Ok(op);
+                        }
+                    }
+                    Some(v1::get_contract_migration_operation_response::Result::NotFound(_))
+                    | None => {
+                        return Err(local_error(
+                            identity,
+                            "migration_operation_not_found",
+                            "the accepted migration operation could not be observed",
+                        ));
+                    }
+                }
+            }
+            Err(err) if is_transient_migration_poll_error(&err) => {
+                transient_errors += 1;
+                if transient_errors > MAX_TRANSIENT_RECONNECTS {
+                    return Err(client_error(identity, &err));
+                }
+                if let Ok(reconnected) = connect(config).await {
+                    *client = reconnected;
+                }
+            }
+            Err(err) => return Err(client_error(identity, &err)),
+        }
+    }
+    Err(crate::output::migration_uncertain(identity, operation_id))
+}
+
+fn is_contract_migration_wire_terminal(op: &v1::ContractMigrationOperation) -> bool {
+    matches!(
+        v1::ContractMigrationPhase::try_from(op.phase),
+        Ok(v1::ContractMigrationPhase::Succeeded
+            | v1::ContractMigrationPhase::FailedClosed
+            | v1::ContractMigrationPhase::FailedRolledBack)
+    ) || matches!(
+        v1::OnlineContractMigrationPhase::try_from(op.online_phase),
+        Ok(v1::OnlineContractMigrationPhase::Complete
+            | v1::OnlineContractMigrationPhase::FailedClosed
+            | v1::OnlineContractMigrationPhase::Aborted)
+    )
+}
+
+fn is_transient_migration_poll_error(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::ConnectionFailure | ClientError::OutcomeUnknown(_)
+    ) || matches!(
+        error,
+        ClientError::Public(pub_err)
+            if matches!(
+                pub_err.kind(),
+                riffdb_client_rust::PublicErrorKind::StorageUnavailable
+                    | riffdb_client_rust::PublicErrorKind::Overloaded
+            )
+    )
+}
+
+fn maybe_emit_migration_progress_stderr(
+    output_mode: OutputMode,
+    operation_id: ContractMigrationOperationId,
+    op: &v1::ContractMigrationOperation,
+    last_sig: &mut Option<(i32, i32, u64, u64, u64, u64, bool)>,
+    emitted_lines: &mut usize,
+    max_lines: usize,
+) {
+    if output_mode != OutputMode::Human || *emitted_lines >= max_lines {
+        return;
+    }
+    let sig = (
+        op.phase,
+        op.online_phase,
+        op.checked_rows,
+        op.changed_rows,
+        op.delta_commits_applied,
+        op.lag_commits,
+        op.catch_up_lagging,
+    );
+    if *last_sig == Some(sig) {
+        return;
+    }
+    *last_sig = Some(sig);
+    *emitted_lines += 1;
+    let phase = v1::ContractMigrationPhase::try_from(op.phase)
+        .map(contract_migration_phase_name)
+        .unwrap_or("unknown");
+    if let Ok(online) = v1::OnlineContractMigrationPhase::try_from(op.online_phase)
+        && online != v1::OnlineContractMigrationPhase::Unspecified
+    {
+        let online_label = match online {
+            v1::OnlineContractMigrationPhase::Unspecified => "unspecified",
+            v1::OnlineContractMigrationPhase::Snapshotting => "snapshotting",
+            v1::OnlineContractMigrationPhase::Backfilling => "backfilling",
+            v1::OnlineContractMigrationPhase::Paused => "paused",
+            v1::OnlineContractMigrationPhase::CatchingUp => "catching_up",
+            v1::OnlineContractMigrationPhase::CuttingOver => "cutting_over",
+            v1::OnlineContractMigrationPhase::Complete => "complete",
+            v1::OnlineContractMigrationPhase::FailedClosed => "failed_closed",
+            v1::OnlineContractMigrationPhase::Aborted => "aborted",
+        };
+        let lag_note = if op.catch_up_lagging {
+            " [catch_up_lagging]"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            io::stderr(),
+            "migration {operation_id}: online_phase={online_label} checked_rows={} changed_rows={} delta_commits={} lag_commits={}{lag_note}",
+            op.checked_rows,
+            op.changed_rows,
+            op.delta_commits_applied,
+            op.lag_commits,
+        );
+    } else {
+        let _ = writeln!(io::stderr(), "migration {operation_id}: phase={phase}");
+    }
 }
 
 fn classify_installation_migration_response(
@@ -4814,10 +5428,15 @@ async fn write_successor_application_lock(
             "locked",
             &ApplicationLockResult { status: "locked" },
         ),
-        Err(_) => local_error(
-            identity,
-            "application_lock_inexact",
-            "the candidate does not exactly match the symbolic application sources",
+        Err(error) => error.diagnostics().map_or_else(
+            || {
+                local_error(
+                    identity,
+                    "application_lock_inexact",
+                    "the candidate does not exactly match the symbolic application sources",
+                )
+            },
+            |diagnostics| authoring_error(identity, diagnostics),
         ),
     }
 }
@@ -15245,6 +15864,12 @@ fn parse_contract_migration_operation_id(value: &str) -> Result<ContractMigratio
     ContractMigrationOperationId::from_bytes(parse_uuid_v7(value).ok_or(())?).map_err(|_| ())
 }
 
+fn parse_optional_contract_migration_operation_id(
+    value: Option<&str>,
+) -> Result<Option<ContractMigrationOperationId>, ()> {
+    value.map(parse_contract_migration_operation_id).transpose()
+}
+
 fn parse_application_export_operation_id(value: &str) -> Result<ApplicationExportOperationId, ()> {
     ApplicationExportOperationId::from_bytes(parse_uuid_v7(value).ok_or(())?).map_err(|_| ())
 }
@@ -15296,6 +15921,18 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
             command: ProjectMigrationCommand::Apply { .. } | ProjectMigrationCommand::Up { .. },
         } => CommandIdentity::MigrationApply,
         TopLevel::Migrate {
+            command: ProjectMigrationCommand::Status { .. },
+        } => CommandIdentity::MigrationStatus,
+        TopLevel::Migrate {
+            command: ProjectMigrationCommand::Pause { .. },
+        } => CommandIdentity::MigrationPause,
+        TopLevel::Migrate {
+            command: ProjectMigrationCommand::Resume { .. },
+        } => CommandIdentity::MigrationResume,
+        TopLevel::Migrate {
+            command: ProjectMigrationCommand::Abort { .. },
+        } => CommandIdentity::MigrationAbort,
+        TopLevel::Migrate {
             command: ProjectMigrationCommand::Operation { .. },
         } => CommandIdentity::MigrationOperation,
         TopLevel::Application {
@@ -15323,6 +15960,18 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
         TopLevel::Migration {
             command: MigrationCommand::Apply { .. } | MigrationCommand::Up { .. },
         } => CommandIdentity::MigrationApply,
+        TopLevel::Migration {
+            command: MigrationCommand::Status { .. },
+        } => CommandIdentity::MigrationStatus,
+        TopLevel::Migration {
+            command: MigrationCommand::Pause { .. },
+        } => CommandIdentity::MigrationPause,
+        TopLevel::Migration {
+            command: MigrationCommand::Resume { .. },
+        } => CommandIdentity::MigrationResume,
+        TopLevel::Migration {
+            command: MigrationCommand::Abort { .. },
+        } => CommandIdentity::MigrationAbort,
         TopLevel::Migration {
             command: MigrationCommand::Operation { .. },
         } => CommandIdentity::MigrationOperation,
@@ -17642,6 +18291,12 @@ mod tests {
             failure: v1::ContractMigrationFailureClass::Unspecified as i32,
             backup_name: String::new(),
             backup_manifest_hash: Vec::new(),
+            online_phase: v1::OnlineContractMigrationPhase::Unspecified as i32,
+            checked_rows: 0,
+            changed_rows: 0,
+            delta_commits_applied: 0,
+            lag_commits: 0,
+            catch_up_lagging: false,
         };
 
         let Ok(running) = classify_installation_migration_response(
@@ -18601,6 +19256,8 @@ mod tests {
                 command: ApplicationCommand::Deploy {
                     source: directory.join("riffdb.application.json").into_os_string(),
                     lock: OsString::from("riffdb.application.lock.json"),
+                    migrate: false,
+                    offline: false,
                     provision_role: Some("MissingRole".to_owned()),
                     tenant: None,
                     lifetime_seconds: "28800".to_owned(),
@@ -18642,6 +19299,8 @@ mod tests {
                 command: ApplicationCommand::Deploy {
                     source: directory.join("riffdb.application.json").into_os_string(),
                     lock: OsString::from("riffdb.application.lock.json"),
+                    migrate: false,
+                    offline: false,
                     provision_role: None,
                     tenant: None,
                     lifetime_seconds: "28800".to_owned(),

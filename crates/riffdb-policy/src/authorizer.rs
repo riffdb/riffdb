@@ -3379,6 +3379,21 @@ mod tests {
                 migration_operation_id(),
                 lineage(),
             ),
+            ContractMigrationAuthorizationRequest::control(
+                Some(migration_operation_id()),
+                ContractMigrationPolicyOperation::Pause,
+                lineage(),
+            ),
+            ContractMigrationAuthorizationRequest::control(
+                Some(migration_operation_id()),
+                ContractMigrationPolicyOperation::Resume,
+                lineage(),
+            ),
+            ContractMigrationAuthorizationRequest::control(
+                Some(migration_operation_id()),
+                ContractMigrationPolicyOperation::Abort,
+                lineage(),
+            ),
         ] {
             let expected_operation = request.operation();
             let expected_input_hash = request.input_hash();
@@ -3390,7 +3405,10 @@ mod tests {
             };
             assert_eq!(proof.database_id(), database_id);
             assert_eq!(proof.environment(), &environment);
-            assert_eq!(proof.request().operation_id(), migration_operation_id());
+            assert_eq!(
+                proof.request().target_operation_id(),
+                Some(migration_operation_id())
+            );
             assert_eq!(proof.request().operation(), expected_operation);
             assert_eq!(proof.request().lineage(), &lineage());
             assert_eq!(proof.request().input_hash(), expected_input_hash);

@@ -81,8 +81,9 @@ pub use ids::{
 };
 pub use installation::StartApplicationInstallation;
 pub use maintenance::{
-    ApplyContractMigration, CheckContractMigration, ContractMigrationSubmissionError,
-    CreateOfflineBackup, RestoreArchivedBackup, RestoreOfflineBackup, RetireOfflineBackup,
+    AbortContractMigration, ApplyContractMigration, CheckContractMigration,
+    ContractMigrationSubmissionError, CreateOfflineBackup, PauseContractMigration,
+    RestoreArchivedBackup, RestoreOfflineBackup, ResumeContractMigration, RetireOfflineBackup,
     StartOfflineStorageScrub,
 };
 pub use metadata::{

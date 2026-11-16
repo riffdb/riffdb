@@ -1,8 +1,9 @@
 //! Online catch-up contract migration background driver and `<500ms` cutover
 //! coordinator (`ADR-0352`, `MIG-015`, `MIG-021`, `MIG-022`, `MIG-023`).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use riffdb_catalog::{
     MigrationFinding, ValidatedContractBundle, ValidatedMigrationPlan, migration_finding_code,
@@ -54,6 +55,9 @@ pub(crate) enum OnlineCutoverStageOutcome {
     StageFinalized {
         administration_sequence: AdministrationSequence,
     },
+    /// Operator paused the online migration before `CuttingOver` began; keep `v1`
+    /// running and keep migration exclusion held.
+    PausedKeepV1,
     /// A final-delta transform/constraint/pending-admission check failed closed;
     /// stage and V3 hold were cleaned up and `v1` remains live and untouched.
     FailedClosedKeepV1,
@@ -68,6 +72,7 @@ pub(crate) fn drive_online_migration_to_convergence(
     commit_profile: RedbCommitProfile,
     build: &BackupBuildMetadataV1,
     cancel: &AtomicBool,
+    sync_handle: &OnlineWorkerSyncHandle,
 ) -> Result<OnlineMigrationBackgroundOutcome, ()> {
     let (mut receipt, candidate_bytes, migration_bytes) = {
         let slot = maintenance_storage.lock().map_err(|_| ())?;
@@ -114,6 +119,14 @@ pub(crate) fn drive_online_migration_to_convergence(
         if cancel.load(Ordering::Acquire) {
             return Err(());
         }
+        if let Some(reason) = sync_handle.stop_reason() {
+            return Ok(match reason {
+                OnlineWorkerStopReason::Pause => OnlineMigrationBackgroundOutcome::Paused,
+                OnlineWorkerStopReason::Abort => {
+                    OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id }
+                }
+            });
+        }
         let snapshot_res = {
             let slot = maintenance_storage.lock().map_err(|_| ())?;
             let maintenance = slot.ordinary_ref().map_err(|_| ())?;
@@ -124,7 +137,7 @@ pub(crate) fn drive_online_migration_to_convergence(
                 build,
                 riffdb_storage_redb::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
                 |_, _| {
-                    if cancel.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) || sync_handle.stop_reason().is_some() {
                         Err(riffdb_storage_api::StorageError::new(
                             riffdb_storage_api::StorageErrorKind::Unavailable,
                             None,
@@ -138,6 +151,20 @@ pub(crate) fn drive_online_migration_to_convergence(
         match snapshot_res {
             Ok(updated) => receipt = updated,
             Err(_) if cancel.load(Ordering::Acquire) => return Err(()),
+            Err(_) if sync_handle.stop_reason().is_some() => {
+                return Ok(match sync_handle.stop_reason() {
+                    Some(OnlineWorkerStopReason::Pause) => OnlineMigrationBackgroundOutcome::Paused,
+                    _ => OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id },
+                });
+            }
+            Err(_)
+                if matches!(
+                    inspect_phase_locked(maintenance_storage, operation_id),
+                    Ok(OnlineMigrationPhaseV1::Paused)
+                ) =>
+            {
+                return Ok(OnlineMigrationBackgroundOutcome::Paused);
+            }
             Err(err) => {
                 let failure = match err.kind() {
                     riffdb_storage_api::StorageErrorKind::LimitExceeded
@@ -174,6 +201,14 @@ pub(crate) fn drive_online_migration_to_convergence(
             if cancel.load(Ordering::Acquire) {
                 return Err(());
             }
+            if let Some(reason) = sync_handle.stop_reason() {
+                return Ok(match reason {
+                    OnlineWorkerStopReason::Pause => OnlineMigrationBackgroundOutcome::Paused,
+                    OnlineWorkerStopReason::Abort => {
+                        OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id }
+                    }
+                });
+            }
             match inspect_phase_locked(maintenance_storage, operation_id)? {
                 OnlineMigrationPhaseV1::Paused => {
                     return Ok(OnlineMigrationBackgroundOutcome::Paused);
@@ -192,10 +227,38 @@ pub(crate) fn drive_online_migration_to_convergence(
                 &mut stage,
                 &mut projections,
             ) {
-                Ok(MigrationBackfillStepOutcome::BatchApplied { .. }) => {}
-                Ok(MigrationBackfillStepOutcome::ReadyForCatchUp { .. }) => {
+                Ok(MigrationBackfillStepOutcome::BatchApplied {
+                    checked_rows,
+                    changed_rows,
+                    ..
+                }) => {
+                    update_backfill_progress_locked(
+                        maintenance_storage,
+                        operation_id,
+                        checked_rows,
+                        changed_rows,
+                    )?;
+                }
+                Ok(MigrationBackfillStepOutcome::ReadyForCatchUp {
+                    checked_rows,
+                    changed_rows,
+                    ..
+                }) => {
+                    update_backfill_progress_locked(
+                        maintenance_storage,
+                        operation_id,
+                        checked_rows,
+                        changed_rows,
+                    )?;
                     let slot = maintenance_storage.lock().map_err(|_| ())?;
                     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+                    if let Some(cur) = maintenance
+                        .read_online_contract_migration_receipt(operation_id)
+                        .map_err(|_| ())?
+                        && cur.current_phase() == OnlineMigrationPhaseV1::Paused
+                    {
+                        return Ok(OnlineMigrationBackgroundOutcome::Paused);
+                    }
                     receipt = RedbOnlineMigrationController::transition_phase(
                         maintenance,
                         operation_id,
@@ -241,6 +304,14 @@ pub(crate) fn drive_online_migration_to_convergence(
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(());
+            }
+            if let Some(reason) = sync_handle.stop_reason() {
+                return Ok(match reason {
+                    OnlineWorkerStopReason::Pause => OnlineMigrationBackgroundOutcome::Paused,
+                    OnlineWorkerStopReason::Abort => {
+                        OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id }
+                    }
+                });
             }
             match inspect_phase_locked(maintenance_storage, operation_id)? {
                 OnlineMigrationPhaseV1::Paused => {
@@ -384,6 +455,9 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
             .map_err(|_| ())?
         {
             Some(r) if r.current_phase() == OnlineMigrationPhaseV1::CatchingUp => {}
+            Some(r) if r.current_phase() == OnlineMigrationPhaseV1::Paused => {
+                return Ok(OnlineCutoverStageOutcome::PausedKeepV1);
+            }
             Some(r) if r.current_phase().is_terminal() => {
                 return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1);
             }
@@ -483,12 +557,24 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
         }
     };
 
-    let _ = stage.persist_locator_snapshot();
+    stage.persist_locator_snapshot().map_err(|_| ())?;
     drop(stage.into_ports());
 
     {
         let slot = maintenance_storage.lock().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        match maintenance
+            .read_online_contract_migration_receipt(operation_id)
+            .map_err(|_| ())?
+        {
+            Some(r) if r.current_phase() == OnlineMigrationPhaseV1::Paused => {
+                return Ok(OnlineCutoverStageOutcome::PausedKeepV1);
+            }
+            Some(r) if r.current_phase().is_terminal() => {
+                return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1);
+            }
+            _ => {}
+        }
         RedbOnlineMigrationController::transition_phase(
             maintenance,
             operation_id,
@@ -560,6 +646,33 @@ fn inspect_phase_locked(
     Ok(receipt.current_phase())
 }
 
+fn update_backfill_progress_locked(
+    maintenance_storage: &SharedMaintenanceStorage,
+    operation_id: ContractMigrationOperationId,
+    checked_rows: u64,
+    changed_rows: u64,
+) -> Result<(), ()> {
+    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+    let Some(current) = maintenance
+        .read_online_contract_migration_receipt(operation_id)
+        .map_err(|_| ())?
+    else {
+        return Err(());
+    };
+    if current.current_phase().is_terminal() {
+        return Ok(());
+    }
+    RedbOnlineMigrationController::update_backfill_progress(
+        maintenance,
+        operation_id,
+        checked_rows,
+        changed_rows,
+    )
+    .map(|_| ())
+    .map_err(|_| ())
+}
+
 fn update_catch_up_progress_locked(
     maintenance_storage: &SharedMaintenanceStorage,
     operation_id: ContractMigrationOperationId,
@@ -607,9 +720,92 @@ fn fail_closed_locked(
     .map_err(|_| ())
 }
 
+/// Operator action requesting a clean stop of the background online worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OnlineWorkerStopReason {
+    Pause,
+    Abort,
+}
+
+/// Synchronization handle allowing `PauseContractMigration` and
+/// `AbortContractMigration` to stop the background stage worker deterministically
+/// and wait until `<stage>.redb` is closed (`ADR-0352` Decision 3, `MIG-024`).
+pub(crate) struct OnlineWorkerSyncHandle {
+    operation_id: ContractMigrationOperationId,
+    stop_reason: AtomicU8,
+    finished: (Mutex<bool>, Condvar),
+}
+
+impl OnlineWorkerSyncHandle {
+    pub(crate) fn new(operation_id: ContractMigrationOperationId) -> Arc<Self> {
+        Arc::new(Self {
+            operation_id,
+            stop_reason: AtomicU8::new(0),
+            finished: (Mutex::new(false), Condvar::new()),
+        })
+    }
+
+    pub(crate) const fn operation_id(&self) -> ContractMigrationOperationId {
+        self.operation_id
+    }
+
+    pub(crate) fn stop_reason(&self) -> Option<OnlineWorkerStopReason> {
+        match self.stop_reason.load(Ordering::Acquire) {
+            1 => Some(OnlineWorkerStopReason::Pause),
+            2 => Some(OnlineWorkerStopReason::Abort),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn request_stop_and_wait(
+        &self,
+        reason: OnlineWorkerStopReason,
+        timeout: Duration,
+    ) -> bool {
+        let code = match reason {
+            OnlineWorkerStopReason::Pause => 1,
+            OnlineWorkerStopReason::Abort => 2,
+        };
+        self.stop_reason.store(code, Ordering::Release);
+        let deadline = Instant::now() + timeout;
+        let Ok(mut done) = self.finished.0.lock() else {
+            return false;
+        };
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let Ok((guard, _)) = self.finished.1.wait_timeout(done, deadline - now) else {
+                return false;
+            };
+            done = guard;
+        }
+        true
+    }
+
+    fn mark_finished(&self) {
+        if let Ok(mut done) = self.finished.0.lock() {
+            *done = true;
+            self.finished.1.notify_all();
+        }
+    }
+}
+
+struct WorkerFinishedGuard {
+    handle: Arc<OnlineWorkerSyncHandle>,
+}
+
+impl Drop for WorkerFinishedGuard {
+    fn drop(&mut self) {
+        self.handle.mark_finished();
+    }
+}
+
 /// Handle to a running background online migration worker task.
 pub(crate) struct RunningOnlineMigrationWorker {
     cancel: Arc<AtomicBool>,
+    sync_handle: Arc<OnlineWorkerSyncHandle>,
     pub(crate) join: tokio::task::JoinHandle<Result<OnlineMigrationBackgroundOutcome, ()>>,
 }
 
@@ -623,7 +819,12 @@ impl RunningOnlineMigrationWorker {
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let sync_handle = OnlineWorkerSyncHandle::new(operation_id);
+        let worker_sync = Arc::clone(&sync_handle);
         let join = tokio::task::spawn_blocking(move || {
+            let _guard = WorkerFinishedGuard {
+                handle: Arc::clone(&worker_sync),
+            };
             drive_online_migration_to_convergence(
                 &maintenance_storage,
                 &shared_ports,
@@ -631,9 +832,18 @@ impl RunningOnlineMigrationWorker {
                 commit_profile,
                 &build,
                 &worker_cancel,
+                &worker_sync,
             )
         });
-        Self { cancel, join }
+        Self {
+            cancel,
+            sync_handle,
+            join,
+        }
+    }
+
+    pub(crate) fn sync_handle(&self) -> Arc<OnlineWorkerSyncHandle> {
+        Arc::clone(&self.sync_handle)
     }
 
     pub(crate) async fn cancel_and_join(self) {

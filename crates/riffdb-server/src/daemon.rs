@@ -1276,6 +1276,7 @@ pub(crate) struct MultiDatabaseGraph {
     pub(crate) promotion_receiver:
         Option<tokio::sync::mpsc::Receiver<crate::promotion_admission::PromotionTrigger>>,
     pub(crate) hibernatable: Option<Arc<crate::hibernation::HibernatableDatabaseRoute>>,
+    pub(crate) cutover_route: Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>>,
     pub(crate) idle_hibernate: Option<Duration>,
     pub(crate) deprovisioned: bool,
 }
@@ -1293,6 +1294,9 @@ impl MultiDatabaseGraph {
         hibernatable: Option<Arc<crate::hibernation::HibernatableDatabaseRoute>>,
         idle_hibernate: Option<Duration>,
     ) -> Self {
+        let cutover_route = hibernatable.is_none().then(|| {
+            crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes())
+        });
         Self {
             alias,
             graph: Some(graph),
@@ -1306,8 +1310,19 @@ impl MultiDatabaseGraph {
             _promotion: None,
             promotion_receiver: None,
             hibernatable,
+            cutover_route,
             idle_hibernate,
             deprovisioned: false,
+        }
+    }
+
+    pub(crate) fn grpc_route(&self) -> Arc<dyn GrpcLifecycleRoute> {
+        if let Some(hibernatable) = self.hibernatable.as_ref() {
+            hibernatable.clone()
+        } else if let Some(cutover_route) = self.cutover_route.as_ref() {
+            cutover_route.clone()
+        } else {
+            self.lifecycle.clone()
         }
     }
 
@@ -1323,9 +1338,12 @@ impl MultiDatabaseGraph {
                     .as_ref()
                     .and_then(follower::RunningFollowerGeneration::hosted_mcp_dependencies)
             })?;
-        Some(match self.hibernatable.as_ref() {
-            Some(hibernatable) => hibernatable.wrap_hosted_mcp_dependencies(dependencies),
-            None => dependencies,
+        Some(if let Some(hibernatable) = self.hibernatable.as_ref() {
+            hibernatable.wrap_hosted_mcp_dependencies(dependencies)
+        } else if let Some(cutover_route) = self.cutover_route.as_ref() {
+            cutover_route.wrap_hosted_mcp_dependencies(dependencies)
+        } else {
+            dependencies
         })
     }
 
@@ -1341,9 +1359,12 @@ impl MultiDatabaseGraph {
                     .as_ref()
                     .map(follower::RunningFollowerGeneration::hosted_http_dependencies)
             })?;
-        Some(match self.hibernatable.as_ref() {
-            Some(hibernatable) => hibernatable.wrap_hosted_http_dependencies(dependencies),
-            None => dependencies,
+        Some(if let Some(hibernatable) = self.hibernatable.as_ref() {
+            hibernatable.wrap_hosted_http_dependencies(dependencies)
+        } else if let Some(cutover_route) = self.cutover_route.as_ref() {
+            cutover_route.wrap_hosted_http_dependencies(dependencies)
+        } else {
+            dependencies
         })
     }
 
@@ -1373,6 +1394,11 @@ pub(crate) enum MultiDatabaseEvent {
     Maintenance {
         database_index: usize,
         trigger: MaintenanceTrigger,
+    },
+    OnlineMigrationCutover {
+        database_index: usize,
+        generation: u64,
+        prepared: Box<crate::online_migration_driver::PreparedOnlineMigrationCutover>,
     },
     RuntimeStopped {
         database_index: usize,
@@ -1578,6 +1604,7 @@ async fn run_multi_database_server(
                 maintenance_receiver: Some(maintenance_receiver),
                 generation: 0,
                 hibernatable: None,
+                cutover_route: None,
                 idle_hibernate: None,
                 deprovisioned: false,
             });
@@ -2007,6 +2034,9 @@ async fn run_multi_database_server(
                 ),
             )
         });
+        let cutover_route = hibernatable.is_none().then(|| {
+            crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes())
+        });
         graphs.push(MultiDatabaseGraph {
             alias: pending.alias,
             graph: Some(graph),
@@ -2020,6 +2050,7 @@ async fn run_multi_database_server(
             maintenance_receiver: Some(maintenance_receiver),
             generation: 0,
             hibernatable,
+            cutover_route,
             idle_hibernate,
             deprovisioned: false,
         });
@@ -2036,12 +2067,8 @@ async fn run_multi_database_server(
         return Err(DaemonError::RuntimeStopped);
     }
     for graph in &graphs {
-        let route: Arc<dyn GrpcLifecycleRoute> = match graph.hibernatable.as_ref() {
-            Some(hibernatable) => hibernatable.clone(),
-            None => graph.lifecycle.clone(),
-        };
         routes
-            .replace(&graph.alias, route)
+            .replace(&graph.alias, graph.grpc_route())
             .map_err(|_| DaemonError::GrpcConfiguration)?;
     }
 
@@ -2352,10 +2379,106 @@ async fn run_multi_database_server(
                         }
                         continue;
                     }
+                    MultiDatabaseEvent::OnlineMigrationCutover {
+                        database_index,
+                        generation: expected_generation,
+                        prepared,
+                    } => {
+                        if graphs
+                            .get(database_index)
+                            .is_none_or(|g| g.deprovisioned || g.generation != expected_generation)
+                        {
+                            continue;
+                        }
+                        let cutover = {
+                            let generation_ref = &mut graphs[database_index];
+                            let Some(database) = config
+                                .databases()
+                                .iter()
+                                .find(|db| db.alias() == &generation_ref.alias)
+                            else {
+                                continue;
+                            };
+                            online_migration::execute_multi_db_online_cutover(
+                                &config,
+                                database,
+                                started_at,
+                                generation_ref,
+                                &routes,
+                                &hosted_mcp,
+                                &hosted_http,
+                                recovery,
+                                *prepared,
+                            )
+                            .await
+                        };
+                        if cutover.is_ok() {
+                            monitors.push(spawn_multi_runtime_monitor(
+                                database_index,
+                                graphs[database_index].generation,
+                                graphs[database_index].routing.clone(),
+                                event_sender.clone(),
+                            ));
+                        } else {
+                            quarantine_multi_database_generation(
+                                database_index,
+                                &routes,
+                                &hosted_mcp,
+                                &hosted_http,
+                                &mut graphs,
+                            )
+                            .await?;
+                        }
+                        continue;
+                    }
                     MultiDatabaseEvent::Maintenance {
                         database_index,
-                        trigger,
+                        mut trigger,
                     } => {
+                        if graphs.get(database_index).is_some_and(|g| {
+                            !g.deprovisioned
+                                && g.maintenance_lifecycle.online_execution_enabled()
+                                && matches!(
+                                    &trigger,
+                                    MaintenanceTrigger::OnlineContractMigrationApply { .. }
+                                )
+                        }) {
+                            let spawned = async {
+                                trigger
+                                    .wait_for_start_ready()
+                                    .await
+                                    .map_err(|()| DaemonError::MaintenanceDriver)?;
+                                let MaintenanceTrigger::OnlineContractMigrationApply {
+                                    operation_id,
+                                    ..
+                                } = trigger
+                                else {
+                                    return Err(DaemonError::MaintenanceDriver);
+                                };
+                                online_migration::spawn_multi_db_online_migration(
+                                    &config,
+                                    database_index,
+                                    &mut graphs[database_index],
+                                    event_sender.clone(),
+                                    operation_id,
+                                )
+                            }
+                            .await;
+                            match spawned {
+                                Ok(monitor) => monitors.push(monitor),
+                                Err(_) => {
+                                    quarantine_multi_database_generation(
+                                        database_index,
+                                        &routes,
+                                        &hosted_mcp,
+                                        &hosted_http,
+                                        &mut graphs,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            continue;
+                        }
                         let replacement = replace_multi_database_generation(
                             &config,
                             started_at,
@@ -2498,6 +2621,9 @@ async fn quarantine_multi_database_generation(
         .generation
         .checked_add(1)
         .ok_or(DaemonError::RuntimeStopped)?;
+    if let Some(cutover_route) = generation.cutover_route.take() {
+        cutover_route.stop();
+    }
     generation.lifecycle.stop();
     let routing = RuntimeRoutingState::new();
     let (offline_service, _offline_activator, offline_issuer) =
@@ -2949,20 +3075,9 @@ async fn replace_multi_database_generation(
         return Ok(());
     }
     if generation.maintenance_lifecycle.online_execution_enabled()
-        && let MaintenanceTrigger::OnlineContractMigrationApply { operation_id, .. } = &trigger
+        && let MaintenanceTrigger::OnlineContractMigrationApply { .. } = &trigger
     {
-        return online_migration::run_multi_db_online_migration(
-            config,
-            database,
-            started_at,
-            generation,
-            routes,
-            hosted_mcp,
-            hosted_http,
-            recovery,
-            *operation_id,
-        )
-        .await;
+        return Err(DaemonError::MaintenanceDriver);
     }
     let offline_operation_id = trigger.offline_operation_id();
     let migration_operation_id = trigger.migration_operation_id();
@@ -3049,6 +3164,9 @@ async fn replace_multi_database_generation(
         .graph
         .as_ref()
         .map(RunningProductionGraph::metrics);
+    if let Some(cutover_route) = generation.cutover_route.take() {
+        cutover_route.stop();
+    }
     generation.lifecycle.stop();
     let (offline_service, _offline_activator, offline_issuer) =
         RiffDbService::begin_initialization();
@@ -3202,6 +3320,10 @@ async fn replace_multi_database_generation(
     )
     .build()
     .map_err(DaemonError::GraphBuild)?;
+    let new_cutover_route = generation
+        .hibernatable
+        .is_none()
+        .then(|| crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes()));
     if let Some(hibernatable) = generation.hibernatable.as_ref() {
         hibernatable.install_active(graph.active_generation_routes());
     }
@@ -3209,9 +3331,12 @@ async fn replace_multi_database_generation(
         let dependencies = graph
             .hosted_mcp_dependencies()
             .ok_or(DaemonError::McpDependencies)?;
-        let dependencies = match generation.hibernatable.as_ref() {
-            Some(hibernatable) => hibernatable.wrap_hosted_mcp_dependencies(dependencies),
-            None => dependencies,
+        let dependencies = if let Some(hibernatable) = generation.hibernatable.as_ref() {
+            hibernatable.wrap_hosted_mcp_dependencies(dependencies)
+        } else if let Some(cutover_route) = new_cutover_route.as_ref() {
+            cutover_route.wrap_hosted_mcp_dependencies(dependencies)
+        } else {
+            dependencies
         };
         hosted_mcp
             .replace(&generation.alias, dependencies)
@@ -3219,18 +3344,25 @@ async fn replace_multi_database_generation(
     }
     if let Some(hosted_http) = hosted_http.as_ref() {
         let dependencies = graph.hosted_http_dependencies();
-        let dependencies = match generation.hibernatable.as_ref() {
-            Some(hibernatable) => hibernatable.wrap_hosted_http_dependencies(dependencies),
-            None => dependencies,
+        let dependencies = if let Some(hibernatable) = generation.hibernatable.as_ref() {
+            hibernatable.wrap_hosted_http_dependencies(dependencies)
+        } else if let Some(cutover_route) = new_cutover_route.as_ref() {
+            cutover_route.wrap_hosted_http_dependencies(dependencies)
+        } else {
+            dependencies
         };
         hosted_http
             .replace(&generation.alias, dependencies)
             .map_err(DaemonError::HttpStart)?;
     }
-    let route: Arc<dyn GrpcLifecycleRoute> = match generation.hibernatable.as_ref() {
-        Some(hibernatable) => hibernatable.clone(),
-        None => lifecycle.clone(),
-    };
+    let route: Arc<dyn GrpcLifecycleRoute> =
+        if let Some(hibernatable) = generation.hibernatable.as_ref() {
+            hibernatable.clone()
+        } else if let Some(cutover_route) = new_cutover_route.as_ref() {
+            cutover_route.clone()
+        } else {
+            lifecycle.clone()
+        };
     routes
         .replace(&generation.alias, route)
         .map_err(|_| DaemonError::GrpcConfiguration)?;
@@ -3248,6 +3380,7 @@ async fn replace_multi_database_generation(
             .finish_ready(offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?)
             .map_err(|_| DaemonError::MaintenanceDriver)?;
     }
+    generation.cutover_route = new_cutover_route;
     generation.graph = Some(graph);
     generation.lifecycle = lifecycle;
     generation.routing = routing;
@@ -6605,6 +6738,7 @@ impl MultiDatabaseGraph {
             _promotion: None,
             promotion_receiver: None,
             hibernatable: Some(hibernatable),
+            cutover_route: None,
             idle_hibernate,
             deprovisioned: false,
         }
@@ -7068,8 +7202,8 @@ mod tests {
             supervisor
                 .matches("quarantine_multi_database_generation(")
                 .count(),
-            4,
-            "runtime, maintenance-channel, promotion, and replacement failures remain database-local"
+            6,
+            "runtime, maintenance-channel, promotion, online-migration, and replacement failures remain database-local"
         );
         assert!(
             supervisor.contains("let replacement = replace_multi_database_generation("),

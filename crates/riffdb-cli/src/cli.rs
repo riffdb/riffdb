@@ -71,9 +71,37 @@ pub(crate) enum TopLevel {
         /// Regenerates configured SDK targets in the same invocation.
         #[arg(long)]
         generate: bool,
-        /// Runs staged contract migration check and confirmed apply when the successor requires migration.
+        /// Runs online catch-up contract migration through cutover and immediately deploys modules and roles.
         #[arg(long)]
         migrate: bool,
+        /// Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`).
+        #[arg(long, requires = "migrate")]
+        offline: bool,
+        /// Provisions or reconciles the named application role during deployment.
+        #[arg(long, value_name = "ROLE")]
+        provision_role: Option<String>,
+        /// Tenant identifier for a tenant-scoped provisioned role.
+        #[arg(long, requires = "provision_role", value_name = "TENANT")]
+        tenant: Option<String>,
+        /// Requested bearer credential lifetime in seconds when provisioning a role.
+        #[arg(long, default_value = "2592000", value_name = "SECONDS")]
+        lifetime_seconds: String,
+        /// Rotates the retained application credential when the lock or role identity changed.
+        #[arg(
+            long = "replace-role-credential",
+            alias = "replace-expired-credential",
+            requires = "provision_role"
+        )]
+        replace_expired_credential: bool,
+        /// External directory for per-database deployment state and credentials.
+        #[arg(long, value_name = "PATH")]
+        deployment_dir: Option<OsString>,
+        /// Explicit output path for the provisioned role bearer credential file (mode 0600).
+        #[arg(long, requires = "provision_role", value_name = "PATH")]
+        credential_output: Option<OsString>,
+        /// Target deployment environment override for the provisioned role.
+        #[arg(long = "environment", value_name = "ENVIRONMENT")]
+        role_environment: Option<String>,
     },
     /// Regenerates configured SDK targets from the exact project lock.
     Generate {
@@ -263,9 +291,41 @@ pub(crate) enum ProjectMigrationCommand {
         operation_id: String,
         #[arg(long, value_name = "64_LOWERCASE_HEX_HASH")]
         confirm_apply: String,
+        /// Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`).
+        #[arg(long)]
+        offline: bool,
     },
-    /// Runs server preflight check and confirmed apply in one step for the exact project migration.
+    /// Runs online catch-up migration (waiting through cutover by default) for the exact project migration.
     Up {
+        #[arg(long, value_name = "UUIDV7")]
+        operation_id: Option<String>,
+        /// Waits for migration completion and streams bounded live progress (default unless --detach).
+        #[arg(long, conflicts_with = "detach")]
+        wait: bool,
+        /// Returns immediately after durable migration acceptance without waiting for cutover.
+        #[arg(long, conflicts_with = "wait")]
+        detach: bool,
+        /// Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`).
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Observes the active/latest (or explicit `--operation-id`) project migration with live progress.
+    Status {
+        #[arg(long, value_name = "UUIDV7")]
+        operation_id: Option<String>,
+    },
+    /// Pauses an active online project migration between bounded batches (`MIG-024`).
+    Pause {
+        #[arg(long, value_name = "UUIDV7")]
+        operation_id: Option<String>,
+    },
+    /// Resumes a paused online project migration from the last committed journal batch (`MIG-024`).
+    Resume {
+        #[arg(long, value_name = "UUIDV7")]
+        operation_id: Option<String>,
+    },
+    /// Aborts an active or paused online project migration cleanly (`MIG-024`).
+    Abort {
         #[arg(long, value_name = "UUIDV7")]
         operation_id: Option<String>,
     },
@@ -446,8 +506,11 @@ pub(crate) enum MigrationCommand {
         operation_id: String,
         #[arg(long, value_name = "64_LOWERCASE_HEX_HASH")]
         confirm_apply: String,
+        /// Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`).
+        #[arg(long)]
+        offline: bool,
     },
-    /// Runs server preflight check and confirmed apply in one step for the exact locked migration.
+    /// Runs online catch-up migration (waiting through cutover by default) for the exact locked migration.
     Up {
         #[arg(
             long,
@@ -461,6 +524,35 @@ pub(crate) enum MigrationCommand {
             value_name = "APPLICATION_LOCK"
         )]
         lock: OsString,
+        #[arg(long, value_name = "UUIDV7")]
+        operation_id: Option<String>,
+        /// Waits for migration completion and streams bounded live progress (default unless --detach).
+        #[arg(long, conflicts_with = "detach")]
+        wait: bool,
+        /// Returns immediately after durable migration acceptance without waiting for cutover.
+        #[arg(long, conflicts_with = "wait")]
+        detach: bool,
+        /// Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`).
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Observes the active/latest (or explicit `--operation-id`) migration operation with live progress.
+    Status {
+        #[arg(long, value_name = "UUIDV7")]
+        operation_id: Option<String>,
+    },
+    /// Pauses an active online migration between bounded batches (`MIG-024`).
+    Pause {
+        #[arg(long, value_name = "UUIDV7")]
+        operation_id: Option<String>,
+    },
+    /// Resumes a paused online migration from the last committed journal batch (`MIG-024`).
+    Resume {
+        #[arg(long, value_name = "UUIDV7")]
+        operation_id: Option<String>,
+    },
+    /// Aborts an active or paused online migration cleanly (`MIG-024`).
+    Abort {
         #[arg(long, value_name = "UUIDV7")]
         operation_id: Option<String>,
     },
@@ -662,6 +754,12 @@ pub(crate) enum ApplicationCommand {
         /// Target deployment environment override for the provisioned role (or selects a matching role when --provision-role is omitted).
         #[arg(long = "environment", value_name = "ENVIRONMENT")]
         role_environment: Option<String>,
+        /// Runs online catch-up contract migration through cutover before deploying modules and roles (`MIG-024`).
+        #[arg(long)]
+        migrate: bool,
+        /// Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`).
+        #[arg(long, requires = "migrate")]
+        offline: bool,
     },
     /// Idempotently deploys and binds one explicit short-lived application role.
     BindDevRole {
@@ -2420,6 +2518,8 @@ mod tests {
                 accept_lock: Some(hash),
                 generate: true,
                 migrate: false,
+                offline: false,
+                ..
             } if hash == accepted
         ));
         assert!(matches!(
@@ -2479,6 +2579,7 @@ mod tests {
                 command: ProjectMigrationCommand::Apply {
                     operation_id,
                     confirm_apply,
+                    offline: false,
                 }
             } if operation_id == operation && confirm_apply == accepted
         ));

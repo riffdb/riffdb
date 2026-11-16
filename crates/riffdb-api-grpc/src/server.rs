@@ -441,6 +441,12 @@ pub enum GrpcContractMigrationOperation {
     Apply,
     /// Observe one protected external receipt.
     GetOperation,
+    /// Pause an active online migration (`MIG-024`).
+    Pause,
+    /// Resume a paused online migration (`MIG-024`).
+    Resume,
+    /// Abort an active or paused online migration (`MIG-024`).
+    Abort,
 }
 
 /// Closed transport-local application-export admission registry.
@@ -1874,6 +1880,15 @@ fn ready_migration_method(path: &str) -> Option<GrpcContractMigrationOperation> 
         }
         "/riffdb.v1.AdminService/GetContractMigrationOperation" => {
             Some(GrpcContractMigrationOperation::GetOperation)
+        }
+        "/riffdb.v1.AdminService/PauseContractMigration" => {
+            Some(GrpcContractMigrationOperation::Pause)
+        }
+        "/riffdb.v1.AdminService/ResumeContractMigration" => {
+            Some(GrpcContractMigrationOperation::Resume)
+        }
+        "/riffdb.v1.AdminService/AbortContractMigration" => {
+            Some(GrpcContractMigrationOperation::Abort)
         }
         _ => None,
     }
@@ -4971,6 +4986,62 @@ impl AdminService for GrpcApplication {
         Ok(Response::new(
             get_contract_migration_operation_result_to_proto(&result),
         ))
+    }
+
+    async fn pause_contract_migration(
+        &self,
+        request: Request<v1::PauseContractMigrationRequest>,
+    ) -> Result<Response<v1::PauseContractMigrationResponse>, Status> {
+        let (metadata, _peer, message) = split_request(request);
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        let (service, security) = self
+            .ready_migration_admission(lifecycle.as_ref(), GrpcContractMigrationOperation::Pause)?;
+        let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
+        let (request_id, request) = pause_contract_migration_request_from_proto(message)?;
+        let (context, _cancellation) =
+            Self::finish_normal_invocation(request_id, principal, deadline);
+        let result = map_service(service.pause_contract_migration(context, request).await)?;
+        Ok(Response::new(pause_contract_migration_result_to_proto(
+            &result,
+        )))
+    }
+
+    async fn resume_contract_migration(
+        &self,
+        request: Request<v1::ResumeContractMigrationRequest>,
+    ) -> Result<Response<v1::ResumeContractMigrationResponse>, Status> {
+        let (metadata, _peer, message) = split_request(request);
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        let (service, security) = self.ready_migration_admission(
+            lifecycle.as_ref(),
+            GrpcContractMigrationOperation::Resume,
+        )?;
+        let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
+        let (request_id, request) = resume_contract_migration_request_from_proto(message)?;
+        let (context, _cancellation) =
+            Self::finish_normal_invocation(request_id, principal, deadline);
+        let result = map_service(service.resume_contract_migration(context, request).await)?;
+        Ok(Response::new(resume_contract_migration_result_to_proto(
+            &result,
+        )))
+    }
+
+    async fn abort_contract_migration(
+        &self,
+        request: Request<v1::AbortContractMigrationRequest>,
+    ) -> Result<Response<v1::AbortContractMigrationResponse>, Status> {
+        let (metadata, _peer, message) = split_request(request);
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        let (service, security) = self
+            .ready_migration_admission(lifecycle.as_ref(), GrpcContractMigrationOperation::Abort)?;
+        let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
+        let (request_id, request) = abort_contract_migration_request_from_proto(message)?;
+        let (context, _cancellation) =
+            Self::finish_normal_invocation(request_id, principal, deadline);
+        let result = map_service(service.abort_contract_migration(context, request).await)?;
+        Ok(Response::new(abort_contract_migration_result_to_proto(
+            &result,
+        )))
     }
 
     async fn start_application_installation(

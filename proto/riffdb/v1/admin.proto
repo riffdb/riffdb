@@ -652,6 +652,18 @@ enum ContractMigrationFailureClass {
   CONTRACT_MIGRATION_FAILURE_CLASS_ROLLBACK_FAILED = 9;
 }
 
+enum OnlineContractMigrationPhase {
+  ONLINE_CONTRACT_MIGRATION_PHASE_UNSPECIFIED = 0;
+  ONLINE_CONTRACT_MIGRATION_PHASE_SNAPSHOTTING = 1;
+  ONLINE_CONTRACT_MIGRATION_PHASE_BACKFILLING = 2;
+  ONLINE_CONTRACT_MIGRATION_PHASE_PAUSED = 3;
+  ONLINE_CONTRACT_MIGRATION_PHASE_CATCHING_UP = 4;
+  ONLINE_CONTRACT_MIGRATION_PHASE_CUTTING_OVER = 5;
+  ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE = 6;
+  ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED = 7;
+  ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED = 8;
+}
+
 message ContractMigrationOperation {
   bytes operation_id = 1;
   ContractMigrationOperationKind kind = 2;
@@ -664,6 +676,12 @@ message ContractMigrationOperation {
   ContractMigrationFailureClass failure = 9;
   string backup_name = 10;
   bytes backup_manifest_hash = 11;
+  OnlineContractMigrationPhase online_phase = 12;
+  uint64 checked_rows = 13;
+  uint64 changed_rows = 14;
+  uint64 delta_commits_applied = 15;
+  uint64 lag_commits = 16;
+  bool catch_up_lagging = 17;
 }
 
 message CheckContractMigrationRequest {
@@ -685,6 +703,7 @@ message ApplyContractMigrationRequest {
   bytes migration_bundle = 4;
   ContractMigrationApplyConfirmation confirmation = 5;
   bytes confirmed_migration_hash = 6;
+  bool offline = 7;
 }
 
 message ApplyContractMigrationResponse {
@@ -698,6 +717,42 @@ message GetContractMigrationOperationRequest {
 }
 
 message GetContractMigrationOperationResponse {
+  oneof result {
+    Unit not_found = 1;
+    ContractMigrationOperation found = 2;
+  }
+}
+
+message PauseContractMigrationRequest {
+  bytes request_id = 1;
+  bytes operation_id = 2;
+}
+
+message PauseContractMigrationResponse {
+  oneof result {
+    Unit not_found = 1;
+    ContractMigrationOperation found = 2;
+  }
+}
+
+message ResumeContractMigrationRequest {
+  bytes request_id = 1;
+  bytes operation_id = 2;
+}
+
+message ResumeContractMigrationResponse {
+  oneof result {
+    Unit not_found = 1;
+    ContractMigrationOperation found = 2;
+  }
+}
+
+message AbortContractMigrationRequest {
+  bytes request_id = 1;
+  bytes operation_id = 2;
+}
+
+message AbortContractMigrationResponse {
   oneof result {
     Unit not_found = 1;
     ContractMigrationOperation found = 2;

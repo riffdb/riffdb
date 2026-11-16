@@ -7,8 +7,8 @@
 
 use std::fmt;
 use std::sync::mpsc as sync_mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use riffdb_catalog::{ValidatedContractBundle, ValidatedMigrationPlan};
 use riffdb_commit::MigrationCoordinator;
@@ -18,23 +18,25 @@ use riffdb_policy::{
     OfflineMaintenanceAuthorizationRequest,
 };
 use riffdb_service::{
-    AuthorizedContractMigrationObservation, AuthorizedContractMigrationStart,
-    AuthorizedOfflineMaintenanceObservation, AuthorizedOfflineMaintenanceStart,
-    AuthorizedRestoreRetryStart, ContractMigrationCoordinatorPort,
-    ContractMigrationObservationFailure, ContractMigrationObservationPermit,
-    ContractMigrationObservationPhase, ContractMigrationObservationPortError,
-    ContractMigrationOperationObservation, ContractMigrationStartDisposition,
-    ContractMigrationStartPermit, ContractMigrationStartPortError, ContractMigrationStartResult,
-    CreateOfflineBackupRequest, OfflineMaintenanceCoordinatorPort,
-    OfflineMaintenanceObservationFailure, OfflineMaintenanceObservationPermit,
-    OfflineMaintenanceObservationPhase, OfflineMaintenanceObservationPortError,
-    OfflineMaintenanceOperationObservation, OfflineMaintenanceStartDisposition,
-    OfflineMaintenanceStartPermit, OfflineMaintenanceStartPortError, OfflineMaintenanceStartResult,
-    PortAdmissionError, PortFuture, RecoveryOfflineMaintenanceCoordinatorPort,
-    RecoveryOfflineMaintenancePortError, RecoveryOfflineMaintenanceRestore,
-    RecoveryOfflineMaintenanceRestorePermit, RequestControl, RestoreOfflineBackupRequest,
-    RestoreRetryOfflineMaintenanceCoordinatorPort, RestoreRetryOfflineMaintenancePermit,
-    RetireOfflineBackupRequest,
+    AuthorizedContractMigrationControl, AuthorizedContractMigrationObservation,
+    AuthorizedContractMigrationStart, AuthorizedOfflineMaintenanceObservation,
+    AuthorizedOfflineMaintenanceStart, AuthorizedRestoreRetryStart, ContractMigrationControlAction,
+    ContractMigrationControlPermit, ContractMigrationControlPortError,
+    ContractMigrationCoordinatorPort, ContractMigrationObservationFailure,
+    ContractMigrationObservationPermit, ContractMigrationObservationPhase,
+    ContractMigrationObservationPortError, ContractMigrationOperationObservation,
+    ContractMigrationStartDisposition, ContractMigrationStartPermit,
+    ContractMigrationStartPortError, ContractMigrationStartResult, CreateOfflineBackupRequest,
+    OfflineMaintenanceCoordinatorPort, OfflineMaintenanceObservationFailure,
+    OfflineMaintenanceObservationPermit, OfflineMaintenanceObservationPhase,
+    OfflineMaintenanceObservationPortError, OfflineMaintenanceOperationObservation,
+    OfflineMaintenanceStartDisposition, OfflineMaintenanceStartPermit,
+    OfflineMaintenanceStartPortError, OfflineMaintenanceStartResult,
+    OnlineContractMigrationObservationPhase, OnlineContractMigrationProgress, PortAdmissionError,
+    PortFuture, RecoveryOfflineMaintenanceCoordinatorPort, RecoveryOfflineMaintenancePortError,
+    RecoveryOfflineMaintenanceRestore, RecoveryOfflineMaintenanceRestorePermit, RequestControl,
+    RestoreOfflineBackupRequest, RestoreRetryOfflineMaintenanceCoordinatorPort,
+    RestoreRetryOfflineMaintenancePermit, RetireOfflineBackupRequest,
 };
 use riffdb_storage_api::{
     AuditPrincipalV1, CatalogRepository, ContractMigrationAdmissionV1,
@@ -60,6 +62,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::maintenance_lifecycle::{MaintenanceLifecycle, MaintenanceReceiptClaim};
 use crate::maintenance_migration::classify_preflight_finding;
+use crate::online_migration_driver::{OnlineWorkerStopReason, OnlineWorkerSyncHandle};
 use crate::port_driver::{BlockingPortDriver, BlockingPortExecutor};
 use crate::storage::SharedRedbOperationalPorts;
 
@@ -348,6 +351,8 @@ pub(crate) struct MaintenanceController {
     triggers: mpsc::Sender<MaintenanceTrigger>,
     recovery_admission: Arc<Mutex<()>>,
     migration_exclusion: Arc<MigrationProcessExclusion>,
+    active_online_worker: Arc<Mutex<Option<Arc<OnlineWorkerSyncHandle>>>>,
+    cutover_finished: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl MaintenanceController {
@@ -377,6 +382,75 @@ impl MaintenanceController {
             triggers,
             recovery_admission: Arc::new(Mutex::new(())),
             migration_exclusion,
+            active_online_worker: Arc::new(Mutex::new(None)),
+            cutover_finished: Arc::new((Mutex::new(0), Condvar::new())),
+        }
+    }
+
+    /// Registers the synchronization handle for the currently running background online migration worker.
+    pub(crate) fn register_online_worker(&self, handle: Arc<OnlineWorkerSyncHandle>) {
+        if let Ok(mut slot) = self.active_online_worker.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    fn stop_online_worker_if_matching(
+        &self,
+        operation_id: ContractMigrationOperationId,
+        reason: OnlineWorkerStopReason,
+    ) {
+        let handle = self.active_online_worker.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .filter(|h| h.operation_id() == operation_id)
+                .cloned()
+        });
+        if let Some(handle) = handle {
+            let _ = handle.request_stop_and_wait(reason, Duration::from_secs(10));
+        }
+    }
+
+    fn wait_until_not_cutting_over(
+        &self,
+        operation_id: ContractMigrationOperationId,
+        timeout: Duration,
+    ) -> Result<riffdb_storage_api::OnlineMigrationPhaseV1, ContractMigrationControlPortError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let seen_epoch = self
+                .cutover_finished
+                .0
+                .lock()
+                .map(|g| *g)
+                .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+            {
+                let maintenance_slot = self
+                    .storage
+                    .lock()
+                    .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+                let maintenance = maintenance_slot
+                    .ordinary_ref()
+                    .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+                let online = maintenance
+                    .read_online_contract_migration_receipt(operation_id)
+                    .map_err(|_| ContractMigrationControlPortError::Unavailable)?
+                    .ok_or(ContractMigrationControlPortError::InvalidState)?;
+                if online.current_phase() != riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
+                {
+                    return Ok(online.current_phase());
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ContractMigrationControlPortError::Unavailable);
+            }
+            let guard = self
+                .cutover_finished
+                .0
+                .lock()
+                .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+            if *guard == seen_epoch {
+                let _ = self.cutover_finished.1.wait_timeout(guard, deadline - now);
+            }
         }
     }
 
@@ -478,12 +552,18 @@ impl MaintenanceController {
         if !receipt.current_phase().is_terminal() {
             return Err(());
         }
-        self.migration_exclusion
+        let res = self
+            .migration_exclusion
             .release(MigrationProcessOwner {
                 database_id: receipt.database_id(),
                 operation_id,
             })
-            .map_err(|_| ())
+            .map_err(|_| ());
+        if let Ok(mut epoch) = self.cutover_finished.0.lock() {
+            *epoch = epoch.wrapping_add(1);
+            self.cutover_finished.1.notify_all();
+        }
+        res
     }
 
     /// Re-claims process migration exclusion on startup when resuming an
@@ -521,10 +601,15 @@ struct ServerOfflineMaintenanceCoordinator {
     >,
 }
 
+type ContractMigrationLineageResolution = Option<(
+    Option<ContractMigrationOperationId>,
+    riffdb_types::ContractLineage,
+)>;
+
 struct ServerContractMigrationCoordinator {
     lineage: BlockingPortExecutor<
-        ContractMigrationOperationId,
-        Option<riffdb_types::ContractLineage>,
+        Option<ContractMigrationOperationId>,
+        ContractMigrationLineageResolution,
         ContractMigrationObservationPortError,
     >,
     start: BlockingPortExecutor<
@@ -536,6 +621,11 @@ struct ServerContractMigrationCoordinator {
         AuthorizedContractMigrationObservation,
         Option<ContractMigrationOperationObservation>,
         ContractMigrationObservationPortError,
+    >,
+    control: BlockingPortExecutor<
+        AuthorizedContractMigrationControl,
+        Option<ContractMigrationOperationObservation>,
+        ContractMigrationControlPortError,
     >,
 }
 
@@ -651,19 +741,26 @@ impl ServerContractMigrationCoordinator {
         storage: SharedRedbOperationalPorts,
     ) -> Self {
         let lineage_controller = controller.clone();
+        let lineage_storage = storage.clone();
         let observation_controller = controller.clone();
+        let control_controller = controller.clone();
+        let control_storage = storage.clone();
         let start = driver.executor(move |request| {
             admit_contract_migration_start(&controller, &storage, request)
         });
         let lineage = driver.executor(move |operation_id| {
-            resolve_contract_migration_lineage(&lineage_controller, operation_id)
+            resolve_contract_migration_lineage(&lineage_controller, &lineage_storage, operation_id)
         });
         let observation = driver
             .executor(move |request| observe_contract_migration(&observation_controller, request));
+        let control = driver.executor(move |request| {
+            control_contract_migration(&control_controller, &control_storage, request)
+        });
         Self {
             lineage,
             start,
             observation,
+            control,
         }
     }
 }
@@ -671,10 +768,16 @@ impl ServerContractMigrationCoordinator {
 impl ContractMigrationCoordinatorPort for ServerContractMigrationCoordinator {
     fn resolve_operation_lineage(
         &self,
-        operation_id: ContractMigrationOperationId,
+        operation_id: Option<ContractMigrationOperationId>,
         control: &RequestControl,
-    ) -> PortFuture<'_, Option<riffdb_types::ContractLineage>, ContractMigrationObservationPortError>
-    {
+    ) -> PortFuture<
+        '_,
+        Option<(
+            Option<ContractMigrationOperationId>,
+            riffdb_types::ContractLineage,
+        )>,
+        ContractMigrationObservationPortError,
+    > {
         let permit = self.lineage.reserve(control);
         Box::pin(async move {
             let permit = permit.map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
@@ -703,6 +806,14 @@ impl ContractMigrationCoordinatorPort for ServerContractMigrationCoordinator {
         let reservation = self.observation.reserve(control);
         Box::pin(async move { reservation })
     }
+
+    fn reserve_control(
+        &self,
+        control: &RequestControl,
+    ) -> PortFuture<'_, ContractMigrationControlPermit, PortAdmissionError> {
+        let reservation = self.control.reserve(control);
+        Box::pin(async move { reservation })
+    }
 }
 
 impl fmt::Debug for ServerContractMigrationCoordinator {
@@ -716,37 +827,47 @@ fn admit_contract_migration_start(
     storage: &SharedRedbOperationalPorts,
     start: AuthorizedContractMigrationStart,
 ) -> Result<ContractMigrationStartResult, ContractMigrationStartPortError> {
-    let (kind, request_id, ingress, operation_id, input_hash, artifacts, authorization) =
-        match start {
-            AuthorizedContractMigrationStart::Check {
-                request_id,
-                ingress,
-                request,
-                authorization,
-            } => (
-                ContractMigrationOperationKind::Check,
-                request_id,
-                ingress,
-                request.operation_id(),
-                request.input_hash(),
-                request.artifacts().clone(),
-                authorization,
-            ),
-            AuthorizedContractMigrationStart::Apply {
-                request_id,
-                ingress,
-                request,
-                authorization,
-            } => (
-                ContractMigrationOperationKind::Apply,
-                request_id,
-                ingress,
-                request.operation_id(),
-                request.input_hash(),
-                request.artifacts().clone(),
-                authorization,
-            ),
-        };
+    let (
+        kind,
+        request_id,
+        ingress,
+        operation_id,
+        input_hash,
+        artifacts,
+        apply_offline,
+        authorization,
+    ) = match start {
+        AuthorizedContractMigrationStart::Check {
+            request_id,
+            ingress,
+            request,
+            authorization,
+        } => (
+            ContractMigrationOperationKind::Check,
+            request_id,
+            ingress,
+            request.operation_id(),
+            request.input_hash(),
+            request.artifacts().clone(),
+            false,
+            authorization,
+        ),
+        AuthorizedContractMigrationStart::Apply {
+            request_id,
+            ingress,
+            request,
+            authorization,
+        } => (
+            ContractMigrationOperationKind::Apply,
+            request_id,
+            ingress,
+            request.operation_id(),
+            request.input_hash(),
+            request.artifacts().clone(),
+            request.offline(),
+            authorization,
+        ),
+    };
     let expected_policy = ContractMigrationAuthorizationRequest::start(
         operation_id,
         match kind {
@@ -774,6 +895,17 @@ fn admit_contract_migration_start(
     if let Some(existing) = read_any_contract_migration_receipt(maintenance, operation_id)
         .map_err(|_| ContractMigrationStartPortError::Unavailable)?
     {
+        if kind == ContractMigrationOperationKind::Apply
+            && controller.lifecycle.online_execution_enabled()
+        {
+            let existing_is_online = maintenance
+                .read_online_contract_migration_receipt(operation_id)
+                .map_err(|_| ContractMigrationStartPortError::Unavailable)?
+                .is_some();
+            if existing_is_online == apply_offline {
+                return Err(ContractMigrationStartPortError::InputMismatch);
+            }
+        }
         return resolve_existing_contract_migration(
             maintenance,
             kind,
@@ -835,6 +967,7 @@ fn admit_contract_migration_start(
         ingress,
     );
     if kind == ContractMigrationOperationKind::Apply
+        && !apply_offline
         && controller.lifecycle.online_execution_enabled()
     {
         let online_receipt = riffdb_storage_api::OnlineContractMigrationReceiptV1::accept(
@@ -1088,8 +1221,58 @@ fn resolve_existing_contract_migration(
 
 fn resolve_contract_migration_lineage(
     controller: &MaintenanceController,
-    operation_id: ContractMigrationOperationId,
-) -> Result<Option<riffdb_types::ContractLineage>, ContractMigrationObservationPortError> {
+    storage: &SharedRedbOperationalPorts,
+    operation_id: Option<ContractMigrationOperationId>,
+) -> Result<
+    Option<(
+        Option<ContractMigrationOperationId>,
+        riffdb_types::ContractLineage,
+    )>,
+    ContractMigrationObservationPortError,
+> {
+    let maintenance_slot = controller
+        .storage
+        .lock()
+        .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
+    let maintenance = maintenance_slot
+        .ordinary_ref()
+        .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
+    match operation_id {
+        Some(exact_id) => {
+            let Some(receipt) = read_any_contract_migration_receipt(maintenance, exact_id)
+                .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
+            else {
+                return Ok(None);
+            };
+            let lineage = receipt_lineage(maintenance, &receipt)?;
+            Ok(Some((Some(exact_id), lineage)))
+        }
+        None => {
+            if let Some(latest_id) = maintenance
+                .latest_contract_migration_operation_id()
+                .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
+            {
+                let Some(receipt) = read_any_contract_migration_receipt(maintenance, latest_id)
+                    .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
+                else {
+                    return Ok(None);
+                };
+                let lineage = receipt_lineage(maintenance, &receipt)?;
+                return Ok(Some((Some(latest_id), lineage)));
+            }
+            let active_lineage = CatalogRepository::read_active_catalog(storage)
+                .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
+                .map(|active| active.lineage().clone());
+            Ok(active_lineage.map(|lineage| (None, lineage)))
+        }
+    }
+}
+
+fn observe_contract_migration(
+    controller: &MaintenanceController,
+    observation: AuthorizedContractMigrationObservation,
+) -> Result<Option<ContractMigrationOperationObservation>, ContractMigrationObservationPortError> {
+    let (operation_id, authorization) = observation.into_parts();
     let maintenance_slot = controller
         .storage
         .lock()
@@ -1102,33 +1285,217 @@ fn resolve_contract_migration_lineage(
     else {
         return Ok(None);
     };
-    receipt_lineage(maintenance, &receipt).map(Some)
-}
-
-fn observe_contract_migration(
-    controller: &MaintenanceController,
-    observation: AuthorizedContractMigrationObservation,
-) -> Result<Option<ContractMigrationOperationObservation>, ContractMigrationObservationPortError> {
-    let (request, authorization) = observation.into_parts();
-    let maintenance_slot = controller
-        .storage
-        .lock()
-        .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
-    let maintenance = maintenance_slot
-        .ordinary_ref()
-        .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
-    let Some(receipt) = read_any_contract_migration_receipt(maintenance, request.operation_id())
-        .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
-    else {
-        return Ok(None);
-    };
     let lineage = receipt_lineage(maintenance, &receipt)?;
-    let expected =
-        ContractMigrationAuthorizationRequest::get_operation(request.operation_id(), lineage);
+    let expected = ContractMigrationAuthorizationRequest::control(
+        Some(operation_id),
+        riffdb_policy::ContractMigrationPolicyOperation::GetOperation,
+        lineage,
+    );
     if authorization.request() != &expected {
         return Err(ContractMigrationObservationPortError::Integrity);
     }
     contract_migration_observation(maintenance, &receipt).map(Some)
+}
+
+fn control_contract_migration(
+    controller: &MaintenanceController,
+    storage: &SharedRedbOperationalPorts,
+    control: AuthorizedContractMigrationControl,
+) -> Result<Option<ContractMigrationOperationObservation>, ContractMigrationControlPortError> {
+    use riffdb_storage_api::OnlineMigrationPhaseV1 as O;
+    use riffdb_storage_redb::RedbOnlineMigrationController;
+
+    let (action, operation_id, authorization) = control.into_parts();
+    let expected_policy_op = match action {
+        ContractMigrationControlAction::Pause => {
+            riffdb_policy::ContractMigrationPolicyOperation::Pause
+        }
+        ContractMigrationControlAction::Resume => {
+            riffdb_policy::ContractMigrationPolicyOperation::Resume
+        }
+        ContractMigrationControlAction::Abort => {
+            riffdb_policy::ContractMigrationPolicyOperation::Abort
+        }
+    };
+
+    // First inspect lineage and current online phase under maintenance lock.
+    let mut current_phase = {
+        let maintenance_slot = controller
+            .storage
+            .lock()
+            .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+        let maintenance = maintenance_slot
+            .ordinary_ref()
+            .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+        let Some(compat) = read_any_contract_migration_receipt(maintenance, operation_id)
+            .map_err(|_| ContractMigrationControlPortError::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        let lineage = receipt_lineage(maintenance, &compat)
+            .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+        let expected = ContractMigrationAuthorizationRequest::control(
+            Some(operation_id),
+            expected_policy_op,
+            lineage,
+        );
+        if authorization.request() != &expected {
+            return Err(ContractMigrationControlPortError::Integrity);
+        }
+        let Some(online) = maintenance
+            .read_online_contract_migration_receipt(operation_id)
+            .map_err(|_| ContractMigrationControlPortError::Unavailable)?
+        else {
+            return Err(ContractMigrationControlPortError::InvalidState);
+        };
+        online.current_phase()
+    };
+
+    if current_phase == O::CuttingOver {
+        current_phase =
+            controller.wait_until_not_cutting_over(operation_id, Duration::from_secs(5))?;
+    }
+
+    match (action, current_phase) {
+        (
+            ContractMigrationControlAction::Pause,
+            O::Snapshotting | O::Backfilling | O::CatchingUp,
+        ) => {
+            controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause);
+            let saw_cutting_over = {
+                let maintenance_slot = controller
+                    .storage
+                    .lock()
+                    .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+                let maintenance = maintenance_slot
+                    .ordinary_ref()
+                    .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+                match maintenance
+                    .read_online_contract_migration_receipt(operation_id)
+                    .map_err(|_| ContractMigrationControlPortError::Unavailable)?
+                {
+                    Some(online)
+                        if matches!(
+                            online.current_phase(),
+                            O::Snapshotting | O::Backfilling | O::CatchingUp
+                        ) =>
+                    {
+                        RedbOnlineMigrationController::pause(maintenance, operation_id)
+                            .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+                        false
+                    }
+                    Some(online) if online.current_phase() == O::CuttingOver => true,
+                    _ => false,
+                }
+            };
+            if saw_cutting_over {
+                let _ =
+                    controller.wait_until_not_cutting_over(operation_id, Duration::from_secs(5))?;
+            }
+        }
+        (
+            ContractMigrationControlAction::Pause,
+            O::Paused | O::Complete | O::FailedClosed | O::Aborted | O::CuttingOver,
+        ) => {}
+        (ContractMigrationControlAction::Resume, O::Paused) => {
+            controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause);
+            let maintenance_slot = controller
+                .storage
+                .lock()
+                .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+            let maintenance = maintenance_slot
+                .ordinary_ref()
+                .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+            let _ = RedbOnlineMigrationController::resume(maintenance, operation_id)
+                .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+            let (start_ready, ready) = oneshot::channel();
+            let trigger = MaintenanceTrigger::OnlineContractMigrationApply {
+                operation_id,
+                start_ready: ready,
+            };
+            if let Err(err) = controller.triggers.try_send(trigger) {
+                drop(err.into_inner());
+                return Err(ContractMigrationControlPortError::Unavailable);
+            }
+            let compat = read_any_contract_migration_receipt(maintenance, operation_id)
+                .map_err(|_| ContractMigrationControlPortError::Unavailable)?
+                .ok_or(ContractMigrationControlPortError::Integrity)?;
+            let obs = contract_migration_observation(maintenance, &compat)
+                .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+            drop(maintenance_slot);
+            let _ = start_ready.send(());
+            return Ok(Some(obs));
+        }
+        (
+            ContractMigrationControlAction::Resume,
+            O::Snapshotting | O::Backfilling | O::CatchingUp | O::CuttingOver | O::Complete,
+        ) => {}
+        (ContractMigrationControlAction::Resume, O::FailedClosed | O::Aborted) => {
+            return Err(ContractMigrationControlPortError::InvalidState);
+        }
+        (
+            ContractMigrationControlAction::Abort,
+            O::Snapshotting | O::Backfilling | O::Paused | O::CatchingUp,
+        ) => {
+            controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Abort);
+            let shared_ports = storage.shared_read_ports();
+            let mut aborted_now = false;
+            let mut saw_cutting_over = false;
+            {
+                let maintenance_slot = controller
+                    .storage
+                    .lock()
+                    .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+                let maintenance = maintenance_slot
+                    .ordinary_ref()
+                    .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+                if let Some(online) = maintenance
+                    .read_online_contract_migration_receipt(operation_id)
+                    .map_err(|_| ContractMigrationControlPortError::Unavailable)?
+                {
+                    if !online.current_phase().is_terminal()
+                        && online.current_phase() != O::CuttingOver
+                    {
+                        RedbOnlineMigrationController::abort(
+                            maintenance,
+                            &shared_ports,
+                            operation_id,
+                        )
+                        .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+                        aborted_now = true;
+                    } else if online.current_phase() == O::CuttingOver {
+                        saw_cutting_over = true;
+                    }
+                }
+            }
+            if aborted_now {
+                let _ = controller.finish_migration(operation_id);
+            } else if saw_cutting_over {
+                let _ =
+                    controller.wait_until_not_cutting_over(operation_id, Duration::from_secs(5))?;
+            }
+        }
+        (
+            ContractMigrationControlAction::Abort,
+            O::Aborted | O::Complete | O::FailedClosed | O::CuttingOver,
+        ) => {}
+    }
+
+    let maintenance_slot = controller
+        .storage
+        .lock()
+        .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+    let maintenance = maintenance_slot
+        .ordinary_ref()
+        .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+    let Some(compat) = read_any_contract_migration_receipt(maintenance, operation_id)
+        .map_err(|_| ContractMigrationControlPortError::Unavailable)?
+    else {
+        return Ok(None);
+    };
+    contract_migration_observation(maintenance, &compat)
+        .map(Some)
+        .map_err(|_| ContractMigrationControlPortError::Integrity)
 }
 
 fn receipt_lineage(
@@ -1197,7 +1564,21 @@ pub(crate) fn online_receipt_to_compat_v1(
                 vec![T::phase(P::Accepted)]
             }
         }
-        O::Backfilling | O::Paused => vec![
+        O::Paused => {
+            if online.backup_name().is_some() {
+                vec![
+                    T::phase(P::Accepted),
+                    T::phase(P::Draining),
+                    T::phase(P::Preflight),
+                    T::phase(P::BackupPublished),
+                    T::phase(P::Staging),
+                    T::phase(P::Transforming),
+                ]
+            } else {
+                vec![T::phase(P::Accepted)]
+            }
+        }
+        O::Backfilling => vec![
             T::phase(P::Accepted),
             T::phase(P::Draining),
             T::phase(P::Preflight),
@@ -1309,7 +1690,7 @@ fn contract_migration_observation(
                 .map_err(|_| ContractMigrationObservationPortError::Integrity)
         })
         .transpose()?;
-    ContractMigrationOperationObservation::new(
+    let mut obs = ContractMigrationOperationObservation::new(
         receipt.operation_id(),
         kind,
         receipt_lineage(maintenance, receipt)?,
@@ -1322,7 +1703,34 @@ fn contract_migration_observation(
         receipt.backup_name().cloned(),
         backup_manifest_hash,
     )
-    .map_err(|_| ContractMigrationObservationPortError::Integrity)
+    .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
+    if let Some(online) = maintenance
+        .read_online_contract_migration_receipt(receipt.operation_id())
+        .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
+    {
+        use riffdb_storage_api::OnlineMigrationPhaseV1 as O;
+        let online_phase = match online.current_phase() {
+            O::Snapshotting => OnlineContractMigrationObservationPhase::Snapshotting,
+            O::Backfilling => OnlineContractMigrationObservationPhase::Backfilling,
+            O::Paused => OnlineContractMigrationObservationPhase::Paused,
+            O::CatchingUp => OnlineContractMigrationObservationPhase::CatchingUp,
+            O::CuttingOver => OnlineContractMigrationObservationPhase::CuttingOver,
+            O::Complete => OnlineContractMigrationObservationPhase::Complete,
+            O::FailedClosed => OnlineContractMigrationObservationPhase::FailedClosed,
+            O::Aborted => OnlineContractMigrationObservationPhase::Aborted,
+        };
+        obs = obs
+            .with_online_progress(OnlineContractMigrationProgress {
+                online_phase,
+                checked_rows: online.checked_rows(),
+                changed_rows: online.changed_rows(),
+                delta_commits_applied: online.delta_commits_applied(),
+                lag_commits: online.lag_commits(),
+                catch_up_lagging: online.catch_up_lagging(),
+            })
+            .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
+    }
+    Ok(obs)
 }
 
 const fn migration_observation_phase(

@@ -686,6 +686,18 @@ pub struct ContractMigrationOperation {
     pub backup_name: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "11")]
     pub backup_manifest_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(enumeration = "OnlineContractMigrationPhase", tag = "12")]
+    pub online_phase: i32,
+    #[prost(uint64, tag = "13")]
+    pub checked_rows: u64,
+    #[prost(uint64, tag = "14")]
+    pub changed_rows: u64,
+    #[prost(uint64, tag = "15")]
+    pub delta_commits_applied: u64,
+    #[prost(uint64, tag = "16")]
+    pub lag_commits: u64,
+    #[prost(bool, tag = "17")]
+    pub catch_up_lagging: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CheckContractMigrationRequest {
@@ -719,6 +731,8 @@ pub struct ApplyContractMigrationRequest {
     pub confirmation: i32,
     #[prost(bytes = "vec", tag = "6")]
     pub confirmed_migration_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "7")]
+    pub offline: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ApplyContractMigrationResponse {
@@ -743,6 +757,72 @@ pub struct GetContractMigrationOperationResponse {
 }
 /// Nested message and enum types in `GetContractMigrationOperationResponse`.
 pub mod get_contract_migration_operation_response {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        NotFound(super::Unit),
+        #[prost(message, tag = "2")]
+        Found(super::ContractMigrationOperation),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PauseContractMigrationRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub operation_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PauseContractMigrationResponse {
+    #[prost(oneof = "pause_contract_migration_response::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<pause_contract_migration_response::Result>,
+}
+/// Nested message and enum types in `PauseContractMigrationResponse`.
+pub mod pause_contract_migration_response {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        NotFound(super::Unit),
+        #[prost(message, tag = "2")]
+        Found(super::ContractMigrationOperation),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResumeContractMigrationRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub operation_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResumeContractMigrationResponse {
+    #[prost(oneof = "resume_contract_migration_response::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<resume_contract_migration_response::Result>,
+}
+/// Nested message and enum types in `ResumeContractMigrationResponse`.
+pub mod resume_contract_migration_response {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        NotFound(super::Unit),
+        #[prost(message, tag = "2")]
+        Found(super::ContractMigrationOperation),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AbortContractMigrationRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub operation_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AbortContractMigrationResponse {
+    #[prost(oneof = "abort_contract_migration_response::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<abort_contract_migration_response::Result>,
+}
+/// Nested message and enum types in `AbortContractMigrationResponse`.
+pub mod abort_contract_migration_response {
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Result {
         #[prost(message, tag = "1")]
@@ -2227,6 +2307,53 @@ impl ContractMigrationFailureClass {
             "CONTRACT_MIGRATION_FAILURE_CLASS_ROLLBACK_FAILED" => {
                 Some(Self::RollbackFailed)
             }
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OnlineContractMigrationPhase {
+    Unspecified = 0,
+    Snapshotting = 1,
+    Backfilling = 2,
+    Paused = 3,
+    CatchingUp = 4,
+    CuttingOver = 5,
+    Complete = 6,
+    FailedClosed = 7,
+    Aborted = 8,
+}
+impl OnlineContractMigrationPhase {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "ONLINE_CONTRACT_MIGRATION_PHASE_UNSPECIFIED",
+            Self::Snapshotting => "ONLINE_CONTRACT_MIGRATION_PHASE_SNAPSHOTTING",
+            Self::Backfilling => "ONLINE_CONTRACT_MIGRATION_PHASE_BACKFILLING",
+            Self::Paused => "ONLINE_CONTRACT_MIGRATION_PHASE_PAUSED",
+            Self::CatchingUp => "ONLINE_CONTRACT_MIGRATION_PHASE_CATCHING_UP",
+            Self::CuttingOver => "ONLINE_CONTRACT_MIGRATION_PHASE_CUTTING_OVER",
+            Self::Complete => "ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE",
+            Self::FailedClosed => "ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED",
+            Self::Aborted => "ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ONLINE_CONTRACT_MIGRATION_PHASE_UNSPECIFIED" => Some(Self::Unspecified),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_SNAPSHOTTING" => Some(Self::Snapshotting),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_BACKFILLING" => Some(Self::Backfilling),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_PAUSED" => Some(Self::Paused),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_CATCHING_UP" => Some(Self::CatchingUp),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_CUTTING_OVER" => Some(Self::CuttingOver),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE" => Some(Self::Complete),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED" => Some(Self::FailedClosed),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED" => Some(Self::Aborted),
             _ => None,
         }
     }

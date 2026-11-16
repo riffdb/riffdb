@@ -48,6 +48,10 @@ pub(crate) enum CommandIdentity {
     MigrationPlan,
     MigrationCheck,
     MigrationApply,
+    MigrationStatus,
+    MigrationPause,
+    MigrationResume,
+    MigrationAbort,
     MigrationOperation,
     ContractValidate,
     ContractExplain,
@@ -155,6 +159,10 @@ impl CommandIdentity {
             Self::MigrationPlan => "migration.plan",
             Self::MigrationCheck => "migration.check",
             Self::MigrationApply => "migration.apply",
+            Self::MigrationStatus => "migration.status",
+            Self::MigrationPause => "migration.pause",
+            Self::MigrationResume => "migration.resume",
+            Self::MigrationAbort => "migration.abort",
             Self::MigrationOperation => "migration.operation",
             Self::ContractValidate => "contract.validate",
             Self::ContractExplain => "contract.explain",
@@ -1120,10 +1128,17 @@ pub(crate) fn render_contract_migration_start_with_notice(
 pub(crate) fn render_contract_migration_operation(
     response: &v1::GetContractMigrationOperationResponse,
 ) -> Terminal {
+    render_contract_migration_lookup(CommandIdentity::MigrationOperation, response)
+}
+
+pub(crate) fn render_contract_migration_lookup(
+    command: CommandIdentity,
+    response: &v1::GetContractMigrationOperationResponse,
+) -> Terminal {
     use v1::get_contract_migration_operation_response::Result;
     match response.result.as_ref() {
         Some(Result::NotFound(_)) => success(
-            CommandIdentity::MigrationOperation,
+            command,
             "not_found",
             &StatusResult {
                 status: "not_found",
@@ -1131,11 +1146,67 @@ pub(crate) fn render_contract_migration_operation(
         ),
         Some(Result::Found(operation)) => {
             let Some(operation) = MigrationOperationDto::new("found", operation) else {
-                return rendering_failure(CommandIdentity::MigrationOperation);
+                return rendering_failure(command);
             };
-            success(CommandIdentity::MigrationOperation, "found", &operation)
+            success(command, "found", &operation)
         }
-        None => rendering_failure(CommandIdentity::MigrationOperation),
+        None => rendering_failure(command),
+    }
+}
+
+pub(crate) fn render_contract_migration_control(
+    command: CommandIdentity,
+    action_status: &'static str,
+    found: Option<&v1::ContractMigrationOperation>,
+    not_found: bool,
+) -> Terminal {
+    if not_found {
+        return local_error(
+            command,
+            "migration_operation_not_found",
+            "no matching online contract migration operation was found on the selected database",
+        );
+    }
+    let Some(operation) = found else {
+        return rendering_failure(command);
+    };
+    let Some(dto) = MigrationOperationDto::new(action_status, operation) else {
+        return rendering_failure(command);
+    };
+    success(command, action_status, &dto)
+}
+
+pub(crate) fn render_contract_migration_waited_terminal(
+    command: CommandIdentity,
+    operation: &v1::ContractMigrationOperation,
+    breaking_client_cutover: bool,
+) -> Terminal {
+    let succeeded = operation.phase == v1::ContractMigrationPhase::Succeeded as i32;
+    let status = if succeeded { "succeeded" } else { "failed" };
+    let Some(mut dto) = MigrationOperationDto::new(status, operation) else {
+        return rendering_failure(command);
+    };
+    if breaking_client_cutover {
+        dto.client_cutover_notice = Some("[breaking_client_cutover]");
+    }
+    if succeeded {
+        success(command, "succeeded", &dto)
+    } else if dto.online_phase == Some("aborted") {
+        local_error_with(
+            command,
+            &dto,
+            "migration_aborted",
+            "online contract migration was aborted before cutover; live predecessor remains active",
+            1,
+        )
+    } else {
+        local_error_with(
+            command,
+            &dto,
+            "migration_failed_closed",
+            "contract migration failed closed without modifying live data",
+            1,
+        )
     }
 }
 
@@ -1320,7 +1391,7 @@ pub(crate) fn render_follower_status(response: &v1::HealthResponse) -> Terminal 
     )
 }
 
-fn rendering_failure(command: CommandIdentity) -> Terminal {
+pub(crate) fn rendering_failure(command: CommandIdentity) -> Terminal {
     Terminal {
         command,
         json: Err(RenderFailure::Failed),
@@ -3148,6 +3219,18 @@ struct MigrationOperationDto<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     backup_manifest_hash: Option<LowerHex<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    online_phase: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked_rows: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed_rows: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta_commits_applied: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lag_commits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catch_up_lagging: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     client_cutover_notice: Option<&'static str>,
 }
 
@@ -3204,6 +3287,19 @@ impl<'a> MigrationOperationDto<'a> {
         {
             return None;
         }
+        let online_phase =
+            match v1::OnlineContractMigrationPhase::try_from(operation.online_phase).ok()? {
+                v1::OnlineContractMigrationPhase::Unspecified => None,
+                v1::OnlineContractMigrationPhase::Snapshotting => Some("snapshotting"),
+                v1::OnlineContractMigrationPhase::Backfilling => Some("backfilling"),
+                v1::OnlineContractMigrationPhase::Paused => Some("paused"),
+                v1::OnlineContractMigrationPhase::CatchingUp => Some("catching_up"),
+                v1::OnlineContractMigrationPhase::CuttingOver => Some("cutting_over"),
+                v1::OnlineContractMigrationPhase::Complete => Some("complete"),
+                v1::OnlineContractMigrationPhase::FailedClosed => Some("failed_closed"),
+                v1::OnlineContractMigrationPhase::Aborted => Some("aborted"),
+            };
+        let is_online = online_phase.is_some();
         Some(Self {
             status,
             migration_operation_id: format_uuid(&operation.operation_id)?,
@@ -3218,6 +3314,12 @@ impl<'a> MigrationOperationDto<'a> {
             backup_name: &operation.backup_name,
             backup_manifest_hash: (!operation.backup_manifest_hash.is_empty())
                 .then_some(LowerHex(&operation.backup_manifest_hash)),
+            online_phase,
+            checked_rows: is_online.then_some(operation.checked_rows),
+            changed_rows: is_online.then_some(operation.changed_rows),
+            delta_commits_applied: is_online.then_some(operation.delta_commits_applied),
+            lag_commits: is_online.then_some(operation.lag_commits),
+            catch_up_lagging: is_online.then_some(operation.catch_up_lagging),
             client_cutover_notice: None,
         })
     }
@@ -3746,6 +3848,12 @@ mod tests {
             failure: v1::ContractMigrationFailureClass::Unspecified as i32,
             backup_name: "pre-migration-operation".to_owned(),
             backup_manifest_hash: vec![5; 32],
+            online_phase: v1::OnlineContractMigrationPhase::Unspecified as i32,
+            checked_rows: 0,
+            changed_rows: 0,
+            delta_commits_applied: 0,
+            lag_commits: 0,
+            catch_up_lagging: false,
         };
         let dto = MigrationOperationDto::new("found", &operation).expect("checked operation");
         let json = serde_json::to_value(dto).expect("migration JSON");

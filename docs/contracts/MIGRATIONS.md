@@ -5,13 +5,14 @@ existing authoritative rows or derived state to be checked or transformed.
 The latter is `RequiresMigration`: the candidate is valid, but deployment does
 not activate it without an exact migration artifact for the active parent.
 
-The current implementation compiles and locks Gate A additive, Gate B
+The implementation compiles and locks Gate A additive, Gate B
 structural, and Gate C key/ownership migration artifacts, checks and applies them through the public
-administration service, and drives
-the internal redb execution and startup-recovery path: complete
-preflight, an immutable automatic backup, bounded staged transforms, projection
-rebuild, complete validation, atomic publication, and automatic
-post-publication rollback. `riffdb migration plan` remains a local read-only
+administration service, and executes online four-phase catch-up migrations by default:
+complete preflight, a zero-drain MVCC snapshot backup (`pre-migration-<operation-id>`),
+bounded staged backfill, continuous changelog delta catch-up, projection generation
+parity, and a sub-second atomic cutover with automatic post-publication rollback.
+Operators may also explicitly opt into the drained offline path via `--offline`.
+`riffdb migration plan` (`riffdb migrate plan`) remains a local read-only
 inspection. The retained TicketDesk Gate-A, StructuralRows Gate-B, and
 KeyOwnershipRows Gate-C fixtures freeze the additive, structural, and
 key/ownership artifact boundaries.
@@ -59,38 +60,60 @@ reference model. The redb implementation realizes the same sealed ports; only
 the commit-owned coordinator can construct batches or cutover, and neither the
 server recovery controller nor a storage adapter interprets migration IR.
 
-## Durable redb lifecycle
+## Online catch-up lifecycle and explicit offline mode
 
 An accepted operation durably binds a UUIDv7 operation ID, canonical input
 hash, exact parent/candidate/migration hashes, exact protected artifact files,
 and restart-stable admission evidence. Same operation ID with different input
-fails before drain. The receipt uses a closed monotonic phase graph and contains
-no row value, credential, token, or absolute path.
+fails before any stage or drain work begins. The receipt uses a closed phase
+graph and contains no row value, credential, token, or absolute path.
 
-After the selected database drains, apply repeats the complete read-only
-preflight before allocating disk or creating a backup. RiffDB reserves a
-conservative amount of space, creates and verifies the immutable normal backup
-`pre-migration-<operation-id>`, and materializes a protected sibling stage on
-the target filesystem. It never stages through `/tmp`, accepts a caller-selected
-path, follows a symlink, or publishes across filesystems.
+By default, contract migrations execute online across four resumable phases
+while ordinary read and write admission on the target database remains `Ready`:
 
-A deterministic artifact, predecessor-data, pending-admission, capacity, or
-disk preflight rejection records a value-free `FailedClosed` reason, creates no
-backup, and reopens the freshly validated predecessor. Invalid predecessor data
-must then be repaired through ordinary predecessor commands before a new
-migration operation is attempted.
+1. **`Snapshotting`** — Runs complete read-only preflight, reserves disk
+   headroom, materializes and strictly verifies the immutable MVCC snapshot
+   backup `pre-migration-<operation-id>` at `anchor_seq` with zero live writer
+   drain, and pins changelog retention at `anchor_seq` until terminal cleanup.
+2. **`Backfilling`** — Populates `<stage>.redb` from the snapshot in bounded
+   pages (`<= 256` scanned rows, `<= 64` row/index mutations per atomic stage
+   batch) while checkpointing `checked_rows` and `changed_rows` in the checksummed
+   online receipt.
+3. **`CatchingUp`** — Streams committed predecessor mutations `(anchor_seq, S_live]`
+   from the durable V3 changelog into `<stage>.redb`, translating each
+   authoritative post-image through the pure row-local migration IR and updating
+   `delta_commits_applied` and `lag_commits`. If a newly committed predecessor
+   row violates a successor constraint (`require`, narrowing conversion, or
+   added uniqueness), the stage aborts fail-closed into `FailedClosed` while the
+   live predecessor database continues serving uninterrupted.
+4. **`CuttingOver`** — Once `lag_commits` converges within the cutover threshold,
+   acquires the bounded `CutoverHoldGate` (`<= 250ms` default budget), folds the
+   tiny final tail `(S_caught_up, S_freeze]`, verifies required projection
+   generation parity, atomically swaps the stage into place, activates the
+   candidate contract and multi-version serving window `[v_floor ..= v_active]`,
+   and releases parked writers onto the successor schema without surfacing
+   transient errors. If tail convergence or validation exceeds the cutover hold
+   budget, the gate releases cleanly and the worker returns to `CatchingUp`
+   with zero failed live requests.
 
-The stage journal advances atomically with each bounded mutation transaction.
-The coordinator scans at most 256 rows per page and writes at most 64 mutations
-per batch. Required projections build in fresh generations through the frozen
-application frontier. A complete startup-equivalent validation of the private
-stage is required before atomic rename and parent-directory synchronization.
+When a successor contract retains forward command shims for predecessor client
+versions, deployed `v1` and `v2` application instances serve concurrently across
+cutover. If a migration intentionally retires a command or narrows the supported
+client floor below `v_parent`, `riffdb.toml` must acknowledge that boundary
+under `[breaking_client_cutover]`:
 
-Cutover atomically activates the exact successor, installs the predecessor
-write fence, stores permanent migration evidence and terminal service audit,
-and consumes one administration sequence. It consumes no application sequence
-and does not rewrite command history. The automatic backup is retained after
-success.
+```toml
+[breaking_client_cutover]
+target_version = 3
+min_client_version = 3
+reason = "all v1/v2 workers drained prior to v3 cutover"
+```
+
+Passing `--offline` on `riffdb migrate up`, `riffdb migration apply`,
+`riffdb application deploy`, or `riffdb push --migrate` explicitly selects the
+drained offline execution path, which drains the selected database before
+staging and rejects ordinary traffic on that database until reopen while
+configured sibling databases continue serving.
 
 ## Restart and rollback behavior
 
@@ -380,60 +403,74 @@ built-in external approval integration, so leave it absent for an intentionally
 authorized local operator. Retain the returned capability ID so it can be
 revoked.
 
-## Check, apply, and observe
+## Unified push, online controls, and explicit apply
 
-First inspect the lock and retain the exact lowercase migration hash:
+For database-shaped projects (`riffdb.toml`), `riffdb push --migrate` (and
+`riffdb application deploy --migrate`) runs the complete online catch-up
+migration through cutover and immediately installs the successor `QueryModule`s,
+`ReactiveModule`s, and requested role bindings in one command:
+
+```bash
+riffdb push --migrate --accept-lock "$proposed_lock_hash"
+riffdb migrate status
+```
+
+To run and control the migration step independently from a project workspace:
+
+```bash
+riffdb migrate plan
+riffdb migrate up --detach
+riffdb migrate status
+riffdb migrate pause
+riffdb migrate resume
+riffdb migrate up --operation-id "$apply_operation_uuidv7"
+```
+
+`riffdb migrate up` waits through cutover by default (`--wait`) and streams
+bounded phase, row-count, and changelog-lag progress lines; `--detach` returns
+as soon as the online operation is durably accepted. Before `CuttingOver`,
+operators holding `MigrateContract` authority may `pause`, `resume`, or `abort`
+an active online migration (`riffdb migrate abort` cleanly removes
+`<stage>.redb` and releases the changelog retention hold while leaving the
+`pre-migration-<operation-id>` backup intact and keeping live traffic
+uninterrupted).
+
+Direct manifest-driven callers can also invoke the low-level administration
+verbs explicitly:
 
 ```bash
 riffdb migration plan \
   --application riffdb.application.json \
   --lock riffdb.application.lock.json
-```
 
-Use a fresh canonical UUIDv7 for check. A lock with multiple retained parents
-also requires `--migration-hash`; omitting it is accepted only when exactly one
-migration is locked.
-
-```bash
 riffdb --database ticketdesk \
   --credential-file "$HOME/.config/riffdb/migration.credential" \
   migration check \
   --operation-id "$check_operation_uuidv7" \
   --migration-hash "$migration_hash"
-```
 
-Check is durable and read-only. Retry an uncertain check with the same
-operation ID, artifacts, and migration hash. Apply is a different semantic
-operation and therefore requires a different UUIDv7. Its confirmation is both
-the exact selector and the destructive confirmation:
-
-```bash
 riffdb --database ticketdesk \
   --credential-file "$HOME/.config/riffdb/migration.credential" \
   migration apply \
   --operation-id "$apply_operation_uuidv7" \
   --confirm-apply "$migration_hash"
-```
 
-After durable acceptance, client cancellation does not cancel apply. The
-selected database rejects ordinary traffic while draining, offline, staging,
-publishing, and validating; configured siblings remain available. Poll after
-the selected database reopens:
-
-```bash
 riffdb --database ticketdesk \
   --credential-file "$HOME/.config/riffdb/migration.credential" \
-  migration operation "$apply_operation_uuidv7"
+  migration status "$apply_operation_uuidv7"
 ```
 
-Responses contain only the closed phase/failure classes, exact artifact hashes,
-and protected backup identity. They never contain row values,
-credentials, absolute paths, or internal error sources. Same operation ID with
-different input fails before drain. A successful repeat apply can resolve as
-`already_applied` only when the permanent migration edge and retained terminal
-receipt match exactly.
+Add `--offline` to `migrate up`, `migration apply`, `application deploy`, or
+`push --migrate` only when an explicit drained offline window is desired.
+
+Responses contain only the closed phase/failure classes, bounded row and lag
+counters, exact artifact hashes, and protected backup identity. They never
+contain row values, credentials, absolute paths, or internal error sources.
+Same operation ID with different input fails before staging. A successful
+repeat apply resolves as `already_applied` only when the permanent migration
+edge and retained terminal receipt match exactly.
 
 There remains no supported storage-level or manual file procedure for starting
-a migration. TypeScript, Python, generated application clients, and MCP expose
-no migration authority or operation; use the CLI, public gRPC administration
-API, or the stable Rust client facade.
+a migration. TypeScript, Python, Go, Rust generated application clients, and MCP
+expose no migration authority or operation; use the CLI, public gRPC
+administration API, or the stable Rust operator client facade.

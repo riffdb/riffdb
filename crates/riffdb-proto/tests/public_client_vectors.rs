@@ -1676,6 +1676,20 @@ fn expected_enum_values() -> BTreeSet<String> {
             ][..],
         ),
         (
+            "riffdb.v1.OnlineContractMigrationPhase",
+            &[
+                "ONLINE_CONTRACT_MIGRATION_PHASE_UNSPECIFIED",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_SNAPSHOTTING",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_BACKFILLING",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_PAUSED",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_CATCHING_UP",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_CUTTING_OVER",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED",
+            ][..],
+        ),
+        (
             "riffdb.v1.OfflineMaintenanceReplacementConfirmation",
             &[
                 "OFFLINE_MAINTENANCE_REPLACEMENT_CONFIRMATION_UNSPECIFIED",

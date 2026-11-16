@@ -517,10 +517,7 @@ fn install_provisioned_database_graph(
     monitors: &mut Vec<TokioJoinHandle<()>>,
     event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
 ) -> Result<(), InventoryReloadError> {
-    let route: Arc<dyn GrpcLifecycleRoute> = match graph.hibernatable.as_ref() {
-        Some(hibernatable) => hibernatable.clone(),
-        None => graph.lifecycle.clone(),
-    };
+    let route: Arc<dyn GrpcLifecycleRoute> = graph.grpc_route();
     let mcp_dependencies = if hosted_mcp.is_some() {
         Some(
             graph
@@ -645,6 +642,9 @@ async fn deprovision_database_alias(
         Arc::clone(&generation.maintenance_lifecycle),
     ));
     generation.hibernatable = None;
+    if let Some(cutover_route) = generation.cutover_route.take() {
+        cutover_route.stop();
+    }
     generation.maintenance = None;
     let _ = generation.maintenance_receiver.take();
     let _ = generation.promotion_receiver.take();
@@ -665,6 +665,9 @@ async fn stop_and_shutdown_graph(mut generation: MultiDatabaseGraph) {
     crate::hibernation::prepare_for_offline_or_shutdown(&mut generation);
     generation.lifecycle.stop();
     generation.hibernatable = None;
+    if let Some(cutover_route) = generation.cutover_route.take() {
+        cutover_route.stop();
+    }
     generation.maintenance = None;
     if let Some(graph) = generation.graph.take() {
         let _ = graph.begin_transport_shutdown();
@@ -809,10 +812,7 @@ extent_profile = "compact"
             let graph =
                 build_provisioned_database_graph(config, database, started_at, migration_exclusion)
                     .expect("build initial database graph");
-            let route: Arc<dyn GrpcLifecycleRoute> = match graph.hibernatable.as_ref() {
-                Some(hibernatable) => hibernatable.clone(),
-                None => graph.lifecycle.clone(),
-            };
+            let route: Arc<dyn GrpcLifecycleRoute> = graph.grpc_route();
             route_entries.push((database.alias().clone(), route));
             mcp_entries.push((
                 database.alias().clone(),

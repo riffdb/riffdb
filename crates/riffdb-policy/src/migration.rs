@@ -9,21 +9,27 @@ use riffdb_types::{
 
 use crate::{Obligations, PolicyCode};
 
-/// The three public contract-migration actions known to policy.
+/// The public contract-migration actions known to policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContractMigrationPolicyOperation {
     /// Run one complete read-only preflight.
     Check,
     /// Apply one exact checked migration.
     Apply,
-    /// Observe one caller-stable operation.
+    /// Observe one caller-stable or latest operation.
     GetOperation,
+    /// Pause an active online migration (`MIG-024`).
+    Pause,
+    /// Resume a paused online migration (`MIG-024`).
+    Resume,
+    /// Abort an active or paused online migration (`MIG-024`).
+    Abort,
 }
 
 /// Checked policy facts for one contract-migration authorization safe point.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ContractMigrationAuthorizationRequest {
-    operation_id: ContractMigrationOperationId,
+    operation_id: Option<ContractMigrationOperationId>,
     operation: ContractMigrationPolicyOperation,
     lineage: ContractLineage,
     input_hash: Option<ContractMigrationInputHash>,
@@ -39,7 +45,7 @@ impl ContractMigrationAuthorizationRequest {
         input_hash: ContractMigrationInputHash,
     ) -> Self {
         Self {
-            operation_id,
+            operation_id: Some(operation_id),
             operation,
             lineage,
             input_hash: Some(input_hash),
@@ -53,16 +59,32 @@ impl ContractMigrationAuthorizationRequest {
         lineage: ContractLineage,
     ) -> Self {
         Self {
-            operation_id,
+            operation_id: Some(operation_id),
             operation: ContractMigrationPolicyOperation::GetOperation,
             lineage,
             input_hash: None,
         }
     }
 
-    /// Returns the caller-stable operation identity.
+    /// Constructs one protected observation or operator control authorization request
+    /// whose operation identity may be omitted when targeting the database's active/latest migration.
     #[must_use]
-    pub const fn operation_id(&self) -> ContractMigrationOperationId {
+    pub const fn control(
+        operation_id: Option<ContractMigrationOperationId>,
+        operation: ContractMigrationPolicyOperation,
+        lineage: ContractLineage,
+    ) -> Self {
+        Self {
+            operation_id,
+            operation,
+            lineage,
+            input_hash: None,
+        }
+    }
+
+    /// Returns the caller-stable operation identity when targeting an exact operation.
+    #[must_use]
+    pub const fn target_operation_id(&self) -> Option<ContractMigrationOperationId> {
         self.operation_id
     }
 

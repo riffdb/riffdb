@@ -50,11 +50,11 @@ use crate::{
     CapabilityRevokeTargetSnapshot, CheckContractMigrationRequest,
     ContractMigrationOperationObservation, ContractMigrationStartResult,
     CreateOfflineBackupRequest, EventConsumerPortError, EventConsumerPortRequest,
-    EventConsumerPortResponse, GetContractMigrationOperationRequest,
-    GetOfflineMaintenanceOperationRequest, OfflineMaintenanceOperationObservation,
-    OfflineMaintenanceStartResult, OperationalHealthSnapshot, OperationalStatisticsSnapshot,
-    OutboxStatusRequest, OutboxStatusSnapshot, PageLimit, ProjectionPortRequest,
-    ProjectionPortResult, ProjectionStatusSnapshot, RequestControl, RestoreOfflineBackupRequest,
+    EventConsumerPortResponse, GetOfflineMaintenanceOperationRequest,
+    OfflineMaintenanceOperationObservation, OfflineMaintenanceStartResult,
+    OperationalHealthSnapshot, OperationalStatisticsSnapshot, OutboxStatusRequest,
+    OutboxStatusSnapshot, PageLimit, ProjectionPortRequest, ProjectionPortResult,
+    ProjectionStatusSnapshot, RequestControl, RestoreOfflineBackupRequest,
     RetireOfflineBackupRequest,
 };
 
@@ -3068,36 +3068,86 @@ impl std::fmt::Debug for AuthorizedContractMigrationStart {
 
 /// One exact receipt observation paired with current lineage-scoped authority.
 pub struct AuthorizedContractMigrationObservation {
-    request: GetContractMigrationOperationRequest,
+    operation_id: ContractMigrationOperationId,
     authorization: Box<AuthorizedContractMigration>,
 }
 
 impl AuthorizedContractMigrationObservation {
     pub(crate) const fn new(
-        request: GetContractMigrationOperationRequest,
+        operation_id: ContractMigrationOperationId,
         authorization: Box<AuthorizedContractMigration>,
     ) -> Self {
         Self {
-            request,
+            operation_id,
             authorization,
         }
     }
 
-    /// Separates the exact selector from the fresh proof.
+    /// Separates the exact resolved operation identity from the fresh proof.
     #[must_use]
     pub fn into_parts(
         self,
     ) -> (
-        GetContractMigrationOperationRequest,
+        ContractMigrationOperationId,
         Box<AuthorizedContractMigration>,
     ) {
-        (self.request, self.authorization)
+        (self.operation_id, self.authorization)
     }
 }
 
 impl std::fmt::Debug for AuthorizedContractMigrationObservation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("AuthorizedContractMigrationObservation([REDACTED])")
+    }
+}
+
+/// Closed operator control action for an active or paused online migration (`MIG-024`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContractMigrationControlAction {
+    /// Pause between bounded batches while retaining the V3 hold and stage.
+    Pause,
+    /// Resume a paused online migration from the last committed journal batch.
+    Resume,
+    /// Abort cleanly, releasing the V3 hold and discarding the private stage.
+    Abort,
+}
+
+/// One authorized online migration control request (`MIG-024`).
+pub struct AuthorizedContractMigrationControl {
+    action: ContractMigrationControlAction,
+    operation_id: ContractMigrationOperationId,
+    authorization: Box<AuthorizedContractMigration>,
+}
+
+impl AuthorizedContractMigrationControl {
+    pub(crate) const fn new(
+        action: ContractMigrationControlAction,
+        operation_id: ContractMigrationOperationId,
+        authorization: Box<AuthorizedContractMigration>,
+    ) -> Self {
+        Self {
+            action,
+            operation_id,
+            authorization,
+        }
+    }
+
+    /// Separates the control action, resolved operation identity, and fresh proof.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        ContractMigrationControlAction,
+        ContractMigrationOperationId,
+        Box<AuthorizedContractMigration>,
+    ) {
+        (self.action, self.operation_id, self.authorization)
+    }
+}
+
+impl std::fmt::Debug for AuthorizedContractMigrationControl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AuthorizedContractMigrationControl([REDACTED])")
     }
 }
 
@@ -3125,6 +3175,17 @@ pub enum ContractMigrationObservationPortError {
     Integrity,
 }
 
+/// Closed failure while pausing, resuming, or aborting an online migration (`MIG-024`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContractMigrationControlPortError {
+    /// Receipt or worker state could not be accessed safely.
+    Unavailable,
+    /// Target migration is an offline migration or in a state incompatible with the requested control.
+    InvalidState,
+    /// Receipt-derived state violated a checked semantic invariant.
+    Integrity,
+}
+
 /// Permit to start or resolve one exact migration operation.
 pub type ContractMigrationStartPermit = BoxPortCapacityPermit<
     AuthorizedContractMigrationStart,
@@ -3139,14 +3200,25 @@ pub type ContractMigrationObservationPermit = BoxPortCapacityPermit<
     ContractMigrationObservationPortError,
 >;
 
+/// Permit to pause, resume, or abort one online migration operation (`MIG-024`).
+pub type ContractMigrationControlPermit = BoxPortCapacityPermit<
+    AuthorizedContractMigrationControl,
+    Option<ContractMigrationOperationObservation>,
+    ContractMigrationControlPortError,
+>;
+
 /// Server-private migration receipt and selected-database lifecycle boundary.
 pub trait ContractMigrationCoordinatorPort: Send + Sync {
-    /// Resolves only the receipt lineage needed for exact observation policy.
+    /// Resolves the target operation identity (exact or latest) and lineage needed for policy.
     fn resolve_operation_lineage(
         &self,
-        operation_id: ContractMigrationOperationId,
+        operation_id: Option<ContractMigrationOperationId>,
         control: &RequestControl,
-    ) -> PortFuture<'_, Option<ContractLineage>, ContractMigrationObservationPortError>;
+    ) -> PortFuture<
+        '_,
+        Option<(Option<ContractMigrationOperationId>, ContractLineage)>,
+        ContractMigrationObservationPortError,
+    >;
 
     /// Reserves bounded capacity for one authorized start or idempotent retry.
     fn reserve_start(
@@ -3159,6 +3231,12 @@ pub trait ContractMigrationCoordinatorPort: Send + Sync {
         &self,
         control: &RequestControl,
     ) -> PortFuture<'_, ContractMigrationObservationPermit, PortAdmissionError>;
+
+    /// Reserves bounded capacity for one protected pause, resume, or abort control operation.
+    fn reserve_control(
+        &self,
+        control: &RequestControl,
+    ) -> PortFuture<'_, ContractMigrationControlPermit, PortAdmissionError>;
 }
 
 /// Closed ordinary/archive input for restricted restore coordinators.

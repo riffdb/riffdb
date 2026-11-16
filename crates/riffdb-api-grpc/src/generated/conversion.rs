@@ -14,18 +14,18 @@ use riffdb_application::{
 use riffdb_auth::AuthenticationContext;
 use riffdb_proto::{app::v1 as app_v1, canonical_value_from_proto, canonical_value_to_proto, v1};
 use riffdb_service::{
-    APPLICATION_CATALOG_SCHEMA_V1, ApplicationCatalogFeatureStateV1, ApplicationCatalogFeatureV1,
-    ApplicationCatalogRequest, ApplicationCatalogResult, ApplicationCatalogSymbolKindV1,
-    ApplicationExportCursor, ApplicationExportFailureV1, ApplicationExportOperationRequest,
-    ApplicationExportOperationV1, ApplicationExportPageV1, ApplicationExportPhaseV1,
-    ApplicationExportStartDispositionV1, ApplicationExportStartResultV1,
-    ApplicationReimportOperationRequestV1, ApplicationReimportOperationResultV1,
-    ApplyApplicationReimportPageRequestV1, ApplyContractMigrationRequest,
-    BootstrapCapabilityRequest, BootstrapCapabilityResult, CanonicalApplicationExportJsonDocument,
-    CanonicalApplicationExportJsonLine, CapabilityIdentityView, CapabilityTransitionView,
-    CheckContractMigrationRequest, CheckSymbolicQueryResult, CommandDurability,
-    CommandToolDescriptor, CommandToolDiscoveryItem, CommitSubscriptionEndReason,
-    CommitSubscriptionEvent, CommitView, CompactCommandToolDescriptor,
+    APPLICATION_CATALOG_SCHEMA_V1, AbortContractMigrationRequest,
+    ApplicationCatalogFeatureStateV1, ApplicationCatalogFeatureV1, ApplicationCatalogRequest,
+    ApplicationCatalogResult, ApplicationCatalogSymbolKindV1, ApplicationExportCursor,
+    ApplicationExportFailureV1, ApplicationExportOperationRequest, ApplicationExportOperationV1,
+    ApplicationExportPageV1, ApplicationExportPhaseV1, ApplicationExportStartDispositionV1,
+    ApplicationExportStartResultV1, ApplicationReimportOperationRequestV1,
+    ApplicationReimportOperationResultV1, ApplyApplicationReimportPageRequestV1,
+    ApplyContractMigrationRequest, BootstrapCapabilityRequest, BootstrapCapabilityResult,
+    CanonicalApplicationExportJsonDocument, CanonicalApplicationExportJsonLine,
+    CapabilityIdentityView, CapabilityTransitionView, CheckContractMigrationRequest,
+    CheckSymbolicQueryResult, CommandDurability, CommandToolDescriptor, CommandToolDiscoveryItem,
+    CommitSubscriptionEndReason, CommitSubscriptionEvent, CommitView, CompactCommandToolDescriptor,
     CompactCommandToolDiscoveryItem, CompactNamedQueryToolDescriptor, CompactResourceDescriptor,
     CompactResourceDescriptorRef, CompileSymbolicQueryRequest,
     ConsumeContextualSubscriptionRequest, ConsumeContextualSubscriptionResult,
@@ -34,24 +34,24 @@ use riffdb_service::{
     ContractMigrationArtifacts, ContractMigrationObservationFailure,
     ContractMigrationObservationPhase, ContractMigrationOperationObservation,
     ContractMigrationStartDisposition, ContractMigrationStartResult, ContractSelection,
-    ContractSource, ContractValidationResult, CreateCapabilityResult, CreateOfflineBackupRequest,
-    CursorToken, DeclaredOutcomeView, DeployContractRequest, DeployContractResult,
-    DeployQueryModuleRequest, DeployQueryModuleResult, DeployReactiveModuleRequest,
-    DeployReactiveModuleResult, DescribeEventRequest, DescribeEventResult,
-    DescribeSymbolicContractResult, DiscoverCommandToolsRequest, DiscoverCommandToolsResult,
-    DiscoverCommandToolsResultRef, DiscoverResourcesRequest, DiscoverResourcesResult,
-    DiscoverResourcesResultRef, DiscoveryCatalogFence, DiscoveryCatalogStateRef,
-    DiscoveryRepresentation, EventConsumerCheckpoint, EventConsumerLeaseSelection,
-    EventConsumerMutationResult, EventConsumerProgressCursor, EventConsumerPublicStatus,
-    EventConsumerPullDisposition, EventConsumerSelection, EventConsumerStatus,
-    EventPartitionComponent, EventSelection, ExecuteCommandRequest, ExecuteCommandResult,
-    ExecuteContextualReactionRequest, ExecuteSymbolicQueryRequest, ExecuteSymbolicQueryResult,
-    ExplainCommandRequest, ExplainCommandResult, ExplainSymbolicQueryResult, FieldSelection,
-    FixedToolKind, GeneratedSchemaIdentity, GetActiveContractRequest, GetActiveContractResult,
-    GetApplicationExportPageRequest, GetApplicationExportResultV1,
-    GetApplicationInstallationRequest, GetApplicationInstallationResult,
-    GetApplicationReimportResultV1, GetCommitRequest, GetCommitResult,
-    GetContractMigrationOperationRequest, GetContractMigrationOperationResult,
+    ContractSource, ContractValidationResult, ControlContractMigrationResult,
+    CreateCapabilityResult, CreateOfflineBackupRequest, CursorToken, DeclaredOutcomeView,
+    DeployContractRequest, DeployContractResult, DeployQueryModuleRequest, DeployQueryModuleResult,
+    DeployReactiveModuleRequest, DeployReactiveModuleResult, DescribeEventRequest,
+    DescribeEventResult, DescribeSymbolicContractResult, DiscoverCommandToolsRequest,
+    DiscoverCommandToolsResult, DiscoverCommandToolsResultRef, DiscoverResourcesRequest,
+    DiscoverResourcesResult, DiscoverResourcesResultRef, DiscoveryCatalogFence,
+    DiscoveryCatalogStateRef, DiscoveryRepresentation, EventConsumerCheckpoint,
+    EventConsumerLeaseSelection, EventConsumerMutationResult, EventConsumerProgressCursor,
+    EventConsumerPublicStatus, EventConsumerPullDisposition, EventConsumerSelection,
+    EventConsumerStatus, EventPartitionComponent, EventSelection, ExecuteCommandRequest,
+    ExecuteCommandResult, ExecuteContextualReactionRequest, ExecuteSymbolicQueryRequest,
+    ExecuteSymbolicQueryResult, ExplainCommandRequest, ExplainCommandResult,
+    ExplainSymbolicQueryResult, FieldSelection, FixedToolKind, GeneratedSchemaIdentity,
+    GetActiveContractRequest, GetActiveContractResult, GetApplicationExportPageRequest,
+    GetApplicationExportResultV1, GetApplicationInstallationRequest,
+    GetApplicationInstallationResult, GetApplicationReimportResultV1, GetCommitRequest,
+    GetCommitResult, GetContractMigrationOperationRequest, GetContractMigrationOperationResult,
     GetContractVersionRequest, GetContractVersionResult, GetEntityRequest, GetEntityResult,
     GetOfflineMaintenanceOperationRequest, GetOfflineMaintenanceOperationResult,
     GetProjectionStatusRequest, GetProjectionStatusResult, GetQueryModuleRequest,
@@ -64,20 +64,22 @@ use riffdb_service::{
     NegativeAcknowledgeEventStreamRequest, NormalCreateCapabilityRequest,
     NormalCreateCapabilityResult, OfflineMaintenanceObservationFailure,
     OfflineMaintenanceObservationPhase, OfflineMaintenanceOperationObservation,
-    OfflineMaintenanceStartDisposition, OfflineMaintenanceStartResult, OperationSchemaArtifact,
-    OperationSchemaCatalog, OperationSchemaCatalogIdentity, OperationSchemaIdentity,
-    OutboxDeliveryState, OutcomeResourceLocator, PageLimit, PageRequest, PreBootstrapLifecycle,
-    ProjectionFailureCode, ProjectionLifecycle, ProjectionUnavailableReason, ProvenanceSelection,
-    PublishedApplyMode, QueryModuleActiveExpectation, QueryModuleDeploymentDisposition,
-    QueryModuleInspection, QueryProjectionRequest, QueryProjectionResult, QueryResultValue,
-    QueryRow, ReactiveModuleDeploymentDisposition, ReplayEventsRequest, ReplayEventsResult,
-    ResolveCommandOutcomeRequest, ResolveCommandOutcomeResult, ResourceDescriptor,
-    ResourceDescriptorRef, ResourceDiscoveryKind, RestoreOfflineBackupRequest,
-    RetireOfflineBackupRequest, RevokeCapabilityRequest, RevokeCapabilityResult,
-    ScanCommitsRequest, ScanCommitsResult, ScanIndexRequest, ScanIndexResult,
-    SchemaBoundOutcomeRecord, SchemaBoundOutcomeValue, SeekEventStreamConsumerRequest, SourceName,
-    StartApplicationExportRequest, StartApplicationInstallationRequest,
-    StartApplicationReimportRequestV1, StatisticsRequest, StatisticsResult, SubmittedDecimal,
+    OfflineMaintenanceStartDisposition, OfflineMaintenanceStartResult,
+    OnlineContractMigrationObservationPhase, OperationSchemaArtifact, OperationSchemaCatalog,
+    OperationSchemaCatalogIdentity, OperationSchemaIdentity, OutboxDeliveryState,
+    OutcomeResourceLocator, PageLimit, PageRequest, PauseContractMigrationRequest,
+    PreBootstrapLifecycle, ProjectionFailureCode, ProjectionLifecycle, ProjectionUnavailableReason,
+    ProvenanceSelection, PublishedApplyMode, QueryModuleActiveExpectation,
+    QueryModuleDeploymentDisposition, QueryModuleInspection, QueryProjectionRequest,
+    QueryProjectionResult, QueryResultValue, QueryRow, ReactiveModuleDeploymentDisposition,
+    ReplayEventsRequest, ReplayEventsResult, ResolveCommandOutcomeRequest,
+    ResolveCommandOutcomeResult, ResourceDescriptor, ResourceDescriptorRef, ResourceDiscoveryKind,
+    RestoreOfflineBackupRequest, ResumeContractMigrationRequest, RetireOfflineBackupRequest,
+    RevokeCapabilityRequest, RevokeCapabilityResult, ScanCommitsRequest, ScanCommitsResult,
+    ScanIndexRequest, ScanIndexResult, SchemaBoundOutcomeRecord, SchemaBoundOutcomeValue,
+    SeekEventStreamConsumerRequest, SourceName, StartApplicationExportRequest,
+    StartApplicationInstallationRequest, StartApplicationReimportRequestV1, StatisticsRequest,
+    StatisticsResult, SubmittedDecimal,
     SubmittedEnum, SubmittedField, SubmittedFieldIdentity, SubmittedMoney, SubmittedRecord,
     SubmittedValue, SubscribeToCommitsRequest, SymbolicContractSelector, SymbolicDiagnostic,
     SymbolicEvent, SymbolicQueryIdentity, SymbolicQueryParameters, SymbolicQuerySchema,
@@ -4066,7 +4068,8 @@ pub fn apply_contract_migration_request_from_proto(
         confirmation,
         MigrationBundleHash::from_bytes(confirmed),
     )
-    .map_err(|_| invalid_request())?;
+    .map_err(|_| invalid_request())?
+    .with_offline(request.offline);
     Ok((request_id, request))
 }
 
@@ -4075,11 +4078,50 @@ pub fn get_contract_migration_operation_request_from_proto(
     request: v1::GetContractMigrationOperationRequest,
 ) -> Result<(RequestId, GetContractMigrationOperationRequest), Status> {
     let request_id = request_id_from_bytes(&request.request_id)?;
-    let operation_id = contract_migration_operation_id_from_bytes(&request.operation_id)?;
+    let operation_id = optional_contract_migration_operation_id_from_bytes(&request.operation_id)?;
     Ok((
         request_id,
-        GetContractMigrationOperationRequest::new(operation_id),
+        GetContractMigrationOperationRequest::from_optional(operation_id),
     ))
+}
+
+/// Converts one operator online-migration pause request.
+pub fn pause_contract_migration_request_from_proto(
+    request: v1::PauseContractMigrationRequest,
+) -> Result<(RequestId, PauseContractMigrationRequest), Status> {
+    let request_id = request_id_from_bytes(&request.request_id)?;
+    let operation_id = optional_contract_migration_operation_id_from_bytes(&request.operation_id)?;
+    Ok((request_id, PauseContractMigrationRequest::new(operation_id)))
+}
+
+/// Converts one operator online-migration resume request.
+pub fn resume_contract_migration_request_from_proto(
+    request: v1::ResumeContractMigrationRequest,
+) -> Result<(RequestId, ResumeContractMigrationRequest), Status> {
+    let request_id = request_id_from_bytes(&request.request_id)?;
+    let operation_id = optional_contract_migration_operation_id_from_bytes(&request.operation_id)?;
+    Ok((
+        request_id,
+        ResumeContractMigrationRequest::new(operation_id),
+    ))
+}
+
+/// Converts one operator online-migration abort request.
+pub fn abort_contract_migration_request_from_proto(
+    request: v1::AbortContractMigrationRequest,
+) -> Result<(RequestId, AbortContractMigrationRequest), Status> {
+    let request_id = request_id_from_bytes(&request.request_id)?;
+    let operation_id = optional_contract_migration_operation_id_from_bytes(&request.operation_id)?;
+    Ok((request_id, AbortContractMigrationRequest::new(operation_id)))
+}
+
+fn optional_contract_migration_operation_id_from_bytes(
+    bytes: &[u8],
+) -> Result<Option<ContractMigrationOperationId>, Status> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    contract_migration_operation_id_from_bytes(bytes).map(Some)
 }
 
 fn contract_migration_operation_id_from_bytes(
@@ -4746,6 +4788,66 @@ pub fn get_contract_migration_operation_result_to_proto(
     }
 }
 
+/// Converts one operator online-migration pause result.
+#[must_use]
+pub fn pause_contract_migration_result_to_proto(
+    result: &ControlContractMigrationResult,
+) -> v1::PauseContractMigrationResponse {
+    let result = match result {
+        ControlContractMigrationResult::NotFound => {
+            v1::pause_contract_migration_response::Result::NotFound(v1::Unit {})
+        }
+        ControlContractMigrationResult::Found(operation) => {
+            v1::pause_contract_migration_response::Result::Found(
+                contract_migration_operation_to_proto(operation),
+            )
+        }
+    };
+    v1::PauseContractMigrationResponse {
+        result: Some(result),
+    }
+}
+
+/// Converts one operator online-migration resume result.
+#[must_use]
+pub fn resume_contract_migration_result_to_proto(
+    result: &ControlContractMigrationResult,
+) -> v1::ResumeContractMigrationResponse {
+    let result = match result {
+        ControlContractMigrationResult::NotFound => {
+            v1::resume_contract_migration_response::Result::NotFound(v1::Unit {})
+        }
+        ControlContractMigrationResult::Found(operation) => {
+            v1::resume_contract_migration_response::Result::Found(
+                contract_migration_operation_to_proto(operation),
+            )
+        }
+    };
+    v1::ResumeContractMigrationResponse {
+        result: Some(result),
+    }
+}
+
+/// Converts one operator online-migration abort result.
+#[must_use]
+pub fn abort_contract_migration_result_to_proto(
+    result: &ControlContractMigrationResult,
+) -> v1::AbortContractMigrationResponse {
+    let result = match result {
+        ControlContractMigrationResult::NotFound => {
+            v1::abort_contract_migration_response::Result::NotFound(v1::Unit {})
+        }
+        ControlContractMigrationResult::Found(operation) => {
+            v1::abort_contract_migration_response::Result::Found(
+                contract_migration_operation_to_proto(operation),
+            )
+        }
+    };
+    v1::AbortContractMigrationResponse {
+        result: Some(result),
+    }
+}
+
 /// Converts one exact campaign start/resume result.
 #[must_use]
 pub fn application_installation_result_to_proto(
@@ -5284,6 +5386,59 @@ fn contract_migration_operation_to_proto(
             v1::ContractMigrationFailureClass::RollbackFailed
         }
     };
+    let (
+        online_phase,
+        checked_rows,
+        changed_rows,
+        delta_commits_applied,
+        lag_commits,
+        catch_up_lagging,
+    ) = match operation.online_progress() {
+        None => (
+            v1::OnlineContractMigrationPhase::Unspecified as i32,
+            0,
+            0,
+            0,
+            0,
+            false,
+        ),
+        Some(p) => {
+            let phase = match p.online_phase {
+                OnlineContractMigrationObservationPhase::Snapshotting => {
+                    v1::OnlineContractMigrationPhase::Snapshotting
+                }
+                OnlineContractMigrationObservationPhase::Backfilling => {
+                    v1::OnlineContractMigrationPhase::Backfilling
+                }
+                OnlineContractMigrationObservationPhase::Paused => {
+                    v1::OnlineContractMigrationPhase::Paused
+                }
+                OnlineContractMigrationObservationPhase::CatchingUp => {
+                    v1::OnlineContractMigrationPhase::CatchingUp
+                }
+                OnlineContractMigrationObservationPhase::CuttingOver => {
+                    v1::OnlineContractMigrationPhase::CuttingOver
+                }
+                OnlineContractMigrationObservationPhase::Complete => {
+                    v1::OnlineContractMigrationPhase::Complete
+                }
+                OnlineContractMigrationObservationPhase::FailedClosed => {
+                    v1::OnlineContractMigrationPhase::FailedClosed
+                }
+                OnlineContractMigrationObservationPhase::Aborted => {
+                    v1::OnlineContractMigrationPhase::Aborted
+                }
+            };
+            (
+                phase as i32,
+                p.checked_rows,
+                p.changed_rows,
+                p.delta_commits_applied,
+                p.lag_commits,
+                p.catch_up_lagging,
+            )
+        }
+    };
     v1::ContractMigrationOperation {
         operation_id: operation.operation_id().into_bytes().to_vec(),
         kind: kind as i32,
@@ -5300,6 +5455,12 @@ fn contract_migration_operation_to_proto(
         backup_manifest_hash: operation
             .backup_manifest_hash()
             .map_or_else(Vec::new, |hash| hash.to_vec()),
+        online_phase,
+        checked_rows,
+        changed_rows,
+        delta_commits_applied,
+        lag_commits,
+        catch_up_lagging,
     }
 }
 
@@ -7057,6 +7218,7 @@ mod tests {
             confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
                 as i32,
             confirmed_migration_hash: migration_hash.into_bytes().to_vec(),
+            offline: false,
         };
         let (_, checked_apply) = apply_contract_migration_request_from_proto(apply.clone())
             .expect("exactly confirmed apply request");

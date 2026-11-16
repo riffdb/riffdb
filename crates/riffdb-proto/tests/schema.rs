@@ -498,7 +498,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         }
     }
     methods.sort();
-    assert_eq!(methods.len(), 75);
+    assert_eq!(methods.len(), 78);
     let descriptor_order = descriptors
         .file
         .iter()
@@ -603,6 +603,9 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             "CheckContractMigration",
             "ApplyContractMigration",
             "GetContractMigrationOperation",
+            "PauseContractMigration",
+            "ResumeContractMigration",
+            "AbortContractMigration",
             "StartApplicationInstallation",
             "GetApplicationInstallation",
             "StartApplicationExport",
@@ -742,6 +745,12 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         "ApplyContractMigrationResponse",
         "GetContractMigrationOperationRequest",
         "GetContractMigrationOperationResponse",
+        "PauseContractMigrationRequest",
+        "PauseContractMigrationResponse",
+        "ResumeContractMigrationRequest",
+        "ResumeContractMigrationResponse",
+        "AbortContractMigrationRequest",
+        "AbortContractMigrationResponse",
         "StartApplicationInstallationRequest",
         "StartApplicationInstallationResponse",
         "GetApplicationInstallationRequest",
@@ -818,7 +827,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .keys()
             .filter(|name| name.starts_with("riffdb.v1."))
             .count(),
-        312
+        318
     );
     assert_eq!(
         messages

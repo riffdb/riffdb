@@ -504,6 +504,55 @@ pub fn validate_get_contract_migration_operation_exchange(
     validate_public_message(response)?;
     if let Some(v1::get_contract_migration_operation_response::Result::Found(operation)) =
         &response.result
+        && !request.operation_id.is_empty()
+        && operation.operation_id != request.operation_id
+    {
+        return Err(PublicWireError::InconsistentFields);
+    }
+    Ok(())
+}
+
+/// Validates online migration pause control exchange without disclosing absent identities.
+pub fn validate_pause_contract_migration_exchange(
+    request: &v1::PauseContractMigrationRequest,
+    response: &v1::PauseContractMigrationResponse,
+) -> Result<(), PublicWireError> {
+    validate_public_message(request)?;
+    validate_public_message(response)?;
+    if let Some(v1::pause_contract_migration_response::Result::Found(operation)) = &response.result
+        && !request.operation_id.is_empty()
+        && operation.operation_id != request.operation_id
+    {
+        return Err(PublicWireError::InconsistentFields);
+    }
+    Ok(())
+}
+
+/// Validates online migration resume control exchange without disclosing absent identities.
+pub fn validate_resume_contract_migration_exchange(
+    request: &v1::ResumeContractMigrationRequest,
+    response: &v1::ResumeContractMigrationResponse,
+) -> Result<(), PublicWireError> {
+    validate_public_message(request)?;
+    validate_public_message(response)?;
+    if let Some(v1::resume_contract_migration_response::Result::Found(operation)) = &response.result
+        && !request.operation_id.is_empty()
+        && operation.operation_id != request.operation_id
+    {
+        return Err(PublicWireError::InconsistentFields);
+    }
+    Ok(())
+}
+
+/// Validates online migration abort control exchange without disclosing absent identities.
+pub fn validate_abort_contract_migration_exchange(
+    request: &v1::AbortContractMigrationRequest,
+    response: &v1::AbortContractMigrationResponse,
+) -> Result<(), PublicWireError> {
+    validate_public_message(request)?;
+    validate_public_message(response)?;
+    if let Some(v1::abort_contract_migration_response::Result::Found(operation)) = &response.result
+        && !request.operation_id.is_empty()
         && operation.operation_id != request.operation_id
     {
         return Err(PublicWireError::InconsistentFields);
@@ -4273,6 +4322,22 @@ fn validate_contract_migration_operation(
     if failed != (failure != v1::ContractMigrationFailureClass::Unspecified) || !backup_valid {
         return Err(PublicWireError::InconsistentFields);
     }
+    let online_phase = v1::OnlineContractMigrationPhase::try_from(operation.online_phase)
+        .map_err(|_| PublicWireError::InvalidEnum)?;
+    if online_phase == v1::OnlineContractMigrationPhase::Unspecified
+        && (operation.checked_rows != 0
+            || operation.changed_rows != 0
+            || operation.delta_commits_applied != 0
+            || operation.lag_commits != 0
+            || operation.catch_up_lagging)
+    {
+        return Err(PublicWireError::InconsistentFields);
+    }
+    if operation.kind == v1::ContractMigrationOperationKind::Check as i32
+        && online_phase != v1::OnlineContractMigrationPhase::Unspecified
+    {
+        return Err(PublicWireError::InconsistentFields);
+    }
     Ok(())
 }
 
@@ -4372,11 +4437,18 @@ fn validate_apply_contract_migration_response(
     validate_contract_migration_start(message.disposition, message.operation.as_ref())
 }
 
+fn optional_contract_migration_operation_id(bytes: &[u8]) -> Result<(), PublicWireError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    contract_migration_operation_id(bytes)
+}
+
 fn validate_get_contract_migration_operation_request(
     message: &v1::GetContractMigrationOperationRequest,
 ) -> Result<(), PublicWireError> {
     request_id(&message.request_id)?;
-    contract_migration_operation_id(&message.operation_id)
+    optional_contract_migration_operation_id(&message.operation_id)
 }
 
 fn validate_get_contract_migration_operation_response(
@@ -4389,6 +4461,72 @@ fn validate_get_contract_migration_operation_response(
     {
         v1::get_contract_migration_operation_response::Result::NotFound(_) => Ok(()),
         v1::get_contract_migration_operation_response::Result::Found(operation) => {
+            validate_contract_migration_operation(operation)
+        }
+    }
+}
+
+fn validate_pause_contract_migration_request(
+    message: &v1::PauseContractMigrationRequest,
+) -> Result<(), PublicWireError> {
+    request_id(&message.request_id)?;
+    optional_contract_migration_operation_id(&message.operation_id)
+}
+
+fn validate_pause_contract_migration_response(
+    message: &v1::PauseContractMigrationResponse,
+) -> Result<(), PublicWireError> {
+    match message
+        .result
+        .as_ref()
+        .ok_or(PublicWireError::MissingRequiredField)?
+    {
+        v1::pause_contract_migration_response::Result::NotFound(_) => Ok(()),
+        v1::pause_contract_migration_response::Result::Found(operation) => {
+            validate_contract_migration_operation(operation)
+        }
+    }
+}
+
+fn validate_resume_contract_migration_request(
+    message: &v1::ResumeContractMigrationRequest,
+) -> Result<(), PublicWireError> {
+    request_id(&message.request_id)?;
+    optional_contract_migration_operation_id(&message.operation_id)
+}
+
+fn validate_resume_contract_migration_response(
+    message: &v1::ResumeContractMigrationResponse,
+) -> Result<(), PublicWireError> {
+    match message
+        .result
+        .as_ref()
+        .ok_or(PublicWireError::MissingRequiredField)?
+    {
+        v1::resume_contract_migration_response::Result::NotFound(_) => Ok(()),
+        v1::resume_contract_migration_response::Result::Found(operation) => {
+            validate_contract_migration_operation(operation)
+        }
+    }
+}
+
+fn validate_abort_contract_migration_request(
+    message: &v1::AbortContractMigrationRequest,
+) -> Result<(), PublicWireError> {
+    request_id(&message.request_id)?;
+    optional_contract_migration_operation_id(&message.operation_id)
+}
+
+fn validate_abort_contract_migration_response(
+    message: &v1::AbortContractMigrationResponse,
+) -> Result<(), PublicWireError> {
+    match message
+        .result
+        .as_ref()
+        .ok_or(PublicWireError::MissingRequiredField)?
+    {
+        v1::abort_contract_migration_response::Result::NotFound(_) => Ok(()),
+        v1::abort_contract_migration_response::Result::Found(operation) => {
             validate_contract_migration_operation(operation)
         }
     }
@@ -8183,7 +8321,7 @@ fn preflight_get_offline_maintenance_operation_response(
 }
 
 fn preflight_contract_migration_operation(input: &[u8]) -> Result<(), PublicWireError> {
-    preflight_nested_message(input, 11, &[], &[], &[], &[])
+    preflight_nested_message(input, 17, &[], &[], &[], &[])
 }
 
 fn preflight_contract_migration_start_response(input: &[u8]) -> Result<(), PublicWireError> {
@@ -10978,7 +11116,7 @@ impl_public_message!(
 impl_public_message!(
     v1::ApplyContractMigrationRequest,
     MAX_CONTRACT_MIGRATION_REQUEST_BYTES,
-    6,
+    7,
     &[],
     &[],
     preflight_noop,
@@ -11010,6 +11148,60 @@ impl_public_message!(
     &[&[1, 2]],
     preflight_get_contract_migration_operation_response,
     validate_get_contract_migration_operation_response
+);
+impl_public_message!(
+    v1::PauseContractMigrationRequest,
+    MAX_PUBLIC_REQUEST_BYTES,
+    2,
+    &[],
+    &[],
+    preflight_noop,
+    validate_pause_contract_migration_request
+);
+impl_public_message!(
+    v1::PauseContractMigrationResponse,
+    MAX_PUBLIC_RESPONSE_BYTES,
+    2,
+    &[],
+    &[&[1, 2]],
+    preflight_get_contract_migration_operation_response,
+    validate_pause_contract_migration_response
+);
+impl_public_message!(
+    v1::ResumeContractMigrationRequest,
+    MAX_PUBLIC_REQUEST_BYTES,
+    2,
+    &[],
+    &[],
+    preflight_noop,
+    validate_resume_contract_migration_request
+);
+impl_public_message!(
+    v1::ResumeContractMigrationResponse,
+    MAX_PUBLIC_RESPONSE_BYTES,
+    2,
+    &[],
+    &[&[1, 2]],
+    preflight_get_contract_migration_operation_response,
+    validate_resume_contract_migration_response
+);
+impl_public_message!(
+    v1::AbortContractMigrationRequest,
+    MAX_PUBLIC_REQUEST_BYTES,
+    2,
+    &[],
+    &[],
+    preflight_noop,
+    validate_abort_contract_migration_request
+);
+impl_public_message!(
+    v1::AbortContractMigrationResponse,
+    MAX_PUBLIC_RESPONSE_BYTES,
+    2,
+    &[],
+    &[&[1, 2]],
+    preflight_get_contract_migration_operation_response,
+    validate_abort_contract_migration_response
 );
 impl_public_message!(
     v1::StartApplicationInstallationRequest,
@@ -12237,7 +12429,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 25, operation: "ExplainQuery", request: "riffdb.app.v1.ExplainQueryRequest", request_fields: 5, response: "riffdb.app.v1.ExplainQueryResponse", response_fields: 4, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 26, operation: "ExecuteQuery", request: "riffdb.app.v1.ExecuteQueryRequest", request_fields: 10, response: "riffdb.app.v1.ExecuteQueryResponse", response_fields: 8, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 27, operation: "DeployQueryModule", request: "riffdb.app.v1.DeployQueryModuleRequest", request_fields: 8, response: "riffdb.app.v1.DeployQueryModuleResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedPublicValidationMessage { tag: 28, operation: "ApplyContractMigration", request: "riffdb.v1.ApplyContractMigrationRequest", request_fields: 6, response: "riffdb.v1.ApplyContractMigrationResponse", response_fields: 2, request_bytes: 33554432, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 28, operation: "ApplyContractMigration", request: "riffdb.v1.ApplyContractMigrationRequest", request_fields: 7, response: "riffdb.v1.ApplyContractMigrationResponse", response_fields: 2, request_bytes: 33554432, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 29, operation: "DescribeEvent", request: "riffdb.v1.DescribeEventRequest", request_fields: 2, response: "riffdb.v1.DescribeEventResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 30, operation: "ReplayEvents", request: "riffdb.v1.ReplayEventsRequest", request_fields: 5, response: "riffdb.v1.ReplayEventsResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 31, operation: "TailEvents", request: "riffdb.v1.TailEventsRequest", request_fields: 6, response: "riffdb.v1.TailEventsResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
@@ -12299,5 +12491,8 @@ pub const GENERATED_MAINTENANCE_VALIDATION_MESSAGES: &[GeneratedMaintenanceValid
     GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/RetireOfflineBackup", request: "riffdb.v1.RetireOfflineBackupRequest", request_fields: 3, response: "riffdb.v1.RetireOfflineBackupResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/GetOfflineMaintenanceOperation", request: "riffdb.v1.GetOfflineMaintenanceOperationRequest", request_fields: 2, response: "riffdb.v1.GetOfflineMaintenanceOperationResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/StartOfflineStorageScrub", request: "riffdb.v1.StartOfflineStorageScrubRequest", request_fields: 2, response: "riffdb.v1.StartOfflineStorageScrubResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/PauseContractMigration", request: "riffdb.v1.PauseContractMigrationRequest", request_fields: 2, response: "riffdb.v1.PauseContractMigrationResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/ResumeContractMigration", request: "riffdb.v1.ResumeContractMigrationRequest", request_fields: 2, response: "riffdb.v1.ResumeContractMigrationResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/AbortContractMigration", request: "riffdb.v1.AbortContractMigrationRequest", request_fields: 2, response: "riffdb.v1.AbortContractMigrationResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
 ];
 

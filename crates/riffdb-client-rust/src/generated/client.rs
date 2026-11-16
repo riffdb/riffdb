@@ -14,18 +14,20 @@ use riffdb_proto::generated::{
 use riffdb_proto::generated_app::application_query_service_client::ApplicationQueryServiceClient;
 use riffdb_proto::{
     MAX_EXECUTE_REQUEST_BYTES, MAX_EXECUTE_RESPONSE_BYTES, PublicMessage,
-    validate_apply_application_reimport_page_exchange, validate_apply_contract_migration_exchange,
-    validate_cancel_application_export_exchange, validate_cancel_application_reimport_exchange,
-    validate_check_contract_migration_exchange, validate_contract_validation_exchange,
-    validate_create_capability_exchange, validate_create_offline_backup_exchange,
-    validate_discover_command_tools_exchange, validate_discover_resources_exchange,
-    validate_explain_command_exchange, validate_get_application_export_exchange,
-    validate_get_application_export_page_exchange, validate_get_application_installation_exchange,
-    validate_get_application_reimport_exchange, validate_get_contract_migration_operation_exchange,
-    validate_get_contract_version_exchange, validate_get_offline_maintenance_operation_exchange,
-    validate_get_outcome_exchange, validate_get_projection_status_exchange,
-    validate_list_pending_outbox_deliveries_exchange, validate_public_message,
-    validate_query_projection_exchange, validate_restore_archived_backup_exchange, validate_restore_offline_backup_exchange,
+    validate_abort_contract_migration_exchange, validate_apply_application_reimport_page_exchange,
+    validate_apply_contract_migration_exchange, validate_cancel_application_export_exchange,
+    validate_cancel_application_reimport_exchange, validate_check_contract_migration_exchange,
+    validate_contract_validation_exchange, validate_create_capability_exchange,
+    validate_create_offline_backup_exchange, validate_discover_command_tools_exchange,
+    validate_discover_resources_exchange, validate_explain_command_exchange,
+    validate_get_application_export_exchange, validate_get_application_export_page_exchange,
+    validate_get_application_installation_exchange, validate_get_application_reimport_exchange,
+    validate_get_contract_migration_operation_exchange, validate_get_contract_version_exchange,
+    validate_get_offline_maintenance_operation_exchange, validate_get_outcome_exchange,
+    validate_get_projection_status_exchange, validate_list_pending_outbox_deliveries_exchange,
+    validate_pause_contract_migration_exchange, validate_public_message,
+    validate_query_projection_exchange, validate_restore_archived_backup_exchange,
+    validate_restore_offline_backup_exchange, validate_resume_contract_migration_exchange,
     validate_retire_offline_backup_exchange, validate_scan_commits_exchange,
     validate_scan_index_exchange, validate_start_application_export_exchange,
     validate_start_application_installation_exchange, validate_start_application_reimport_exchange,
@@ -45,9 +47,10 @@ use crate::status::{
     ClientError, ProtocolFailure, ProtocolFailureKind, checked_application_status, checked_status,
 };
 use crate::{
-    ApplyContractMigration, AttemptBudget, BootstrapCallMetadata,
+    AbortContractMigration, ApplyContractMigration, AttemptBudget, BootstrapCallMetadata,
     BootstrapCapabilityCreateTemplate, CallMetadata, CheckContractMigration, CreateOfflineBackup,
-    IdempotentCommand, NormalCapabilityCreateTemplate, RestoreArchivedBackup, RestoreOfflineBackup, RetireOfflineBackup,
+    IdempotentCommand, NormalCapabilityCreateTemplate, PauseContractMigration,
+    RestoreArchivedBackup, RestoreOfflineBackup, ResumeContractMigration, RetireOfflineBackup,
     StartApplicationExport, StartApplicationInstallation, StartApplicationReimport,
     StartOfflineStorageScrub, SystemIdSource,
 };
@@ -856,6 +859,30 @@ impl RiffDbClient {
         validate_get_contract_migration_operation_exchange
     );
     unary_exchange!(
+        pause_contract_migration,
+        admin,
+        pause_contract_migration,
+        v1::PauseContractMigrationRequest,
+        v1::PauseContractMigrationResponse,
+        validate_pause_contract_migration_exchange
+    );
+    unary_exchange!(
+        resume_contract_migration,
+        admin,
+        resume_contract_migration,
+        v1::ResumeContractMigrationRequest,
+        v1::ResumeContractMigrationResponse,
+        validate_resume_contract_migration_exchange
+    );
+    unary_exchange!(
+        abort_contract_migration,
+        admin,
+        abort_contract_migration,
+        v1::AbortContractMigrationRequest,
+        v1::AbortContractMigrationResponse,
+        validate_abort_contract_migration_exchange
+    );
+    unary_exchange!(
         start_application_installation,
         admin,
         start_application_installation,
@@ -1310,6 +1337,137 @@ impl RiffDbClient {
             retry.note_request_id(&request_id);
             match self
                 .apply_contract_migration(apply.request(request_id), metadata)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => match retry.handle_failure(error) {
+                    RetryDecision::Retry => {}
+                    RetryDecision::RetryAfter(delay) => apply_overloaded_backoff(delay).await,
+                    RetryDecision::Return(error) => return Err(error),
+                },
+            }
+        }
+    }
+
+    /// Observes one caller-stable or latest contract migration operation with bounded retry.
+    pub async fn get_contract_migration_operation_with_retry(
+        &mut self,
+        operation_id: Option<riffdb_types::ContractMigrationOperationId>,
+        attempt_budget: AttemptBudget,
+        metadata: &CallMetadata,
+    ) -> Result<v1::GetContractMigrationOperationResponse, ClientError> {
+        let mut request_ids = SystemIdSource::new();
+        let mut retry = RetryState::new(attempt_budget);
+        loop {
+            if !retry.begin_submission() {
+                return Err(ClientError::OutcomeUnknown(crate::OutcomeUnknown));
+            }
+            let request_id = request_ids
+                .next_request_id()
+                .map_err(|error| retry.request_id_failure(error))?;
+            retry.note_request_id(&request_id);
+            match self
+                .get_contract_migration_operation(
+                    v1::GetContractMigrationOperationRequest {
+                        request_id: request_id.into_bytes().to_vec(),
+                        operation_id: operation_id
+                            .map_or_else(Vec::new, |id| id.into_bytes().to_vec()),
+                    },
+                    metadata,
+                )
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => match retry.handle_failure(error) {
+                    RetryDecision::Retry => {}
+                    RetryDecision::RetryAfter(delay) => apply_overloaded_backoff(delay).await,
+                    RetryDecision::Return(error) => return Err(error),
+                },
+            }
+        }
+    }
+
+    /// Pauses an active online migration with bounded retry (`MIG-024`).
+    pub async fn pause_contract_migration_with_retry(
+        &mut self,
+        pause: &PauseContractMigration,
+        attempt_budget: AttemptBudget,
+        metadata: &CallMetadata,
+    ) -> Result<v1::PauseContractMigrationResponse, ClientError> {
+        let mut request_ids = SystemIdSource::new();
+        let mut retry = RetryState::new(attempt_budget);
+        loop {
+            if !retry.begin_submission() {
+                return Err(ClientError::OutcomeUnknown(crate::OutcomeUnknown));
+            }
+            let request_id = request_ids
+                .next_request_id()
+                .map_err(|error| retry.request_id_failure(error))?;
+            retry.note_request_id(&request_id);
+            match self
+                .pause_contract_migration(pause.request(request_id), metadata)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => match retry.handle_failure(error) {
+                    RetryDecision::Retry => {}
+                    RetryDecision::RetryAfter(delay) => apply_overloaded_backoff(delay).await,
+                    RetryDecision::Return(error) => return Err(error),
+                },
+            }
+        }
+    }
+
+    /// Resumes a paused online migration with bounded retry (`MIG-024`).
+    pub async fn resume_contract_migration_with_retry(
+        &mut self,
+        resume: &ResumeContractMigration,
+        attempt_budget: AttemptBudget,
+        metadata: &CallMetadata,
+    ) -> Result<v1::ResumeContractMigrationResponse, ClientError> {
+        let mut request_ids = SystemIdSource::new();
+        let mut retry = RetryState::new(attempt_budget);
+        loop {
+            if !retry.begin_submission() {
+                return Err(ClientError::OutcomeUnknown(crate::OutcomeUnknown));
+            }
+            let request_id = request_ids
+                .next_request_id()
+                .map_err(|error| retry.request_id_failure(error))?;
+            retry.note_request_id(&request_id);
+            match self
+                .resume_contract_migration(resume.request(request_id), metadata)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => match retry.handle_failure(error) {
+                    RetryDecision::Retry => {}
+                    RetryDecision::RetryAfter(delay) => apply_overloaded_backoff(delay).await,
+                    RetryDecision::Return(error) => return Err(error),
+                },
+            }
+        }
+    }
+
+    /// Aborts an active or paused online migration with bounded retry (`MIG-024`).
+    pub async fn abort_contract_migration_with_retry(
+        &mut self,
+        abort: &AbortContractMigration,
+        attempt_budget: AttemptBudget,
+        metadata: &CallMetadata,
+    ) -> Result<v1::AbortContractMigrationResponse, ClientError> {
+        let mut request_ids = SystemIdSource::new();
+        let mut retry = RetryState::new(attempt_budget);
+        loop {
+            if !retry.begin_submission() {
+                return Err(ClientError::OutcomeUnknown(crate::OutcomeUnknown));
+            }
+            let request_id = request_ids
+                .next_request_id()
+                .map_err(|error| retry.request_id_failure(error))?;
+            retry.note_request_id(&request_id);
+            match self
+                .abort_contract_migration(abort.request(request_id), metadata)
                 .await
             {
                 Ok(response) => return Ok(response),

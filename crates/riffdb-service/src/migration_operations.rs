@@ -14,12 +14,15 @@ use riffdb_types::{ContractMigrationOperationKind, TenantScope};
 use crate::service::{MaintenanceInternalDefect, MaintenanceSubmissionState, RiffDbServiceInner};
 use crate::wait::{ControlledWaitError, wait_with_control};
 use crate::{
-    ApplyContractMigrationRequest, AuthorizedContractMigrationObservation,
+    AbortContractMigrationRequest, ApplyContractMigrationRequest,
+    AuthorizedContractMigrationControl, AuthorizedContractMigrationObservation,
     AuthorizedContractMigrationStart, CheckContractMigrationRequest, ContractMigrationApplication,
+    ContractMigrationControlAction, ContractMigrationControlPortError,
     ContractMigrationObservationPortError, ContractMigrationOperationObservation,
-    ContractMigrationStartPortError, ContractMigrationStartResult,
-    GetContractMigrationOperationRequest, GetContractMigrationOperationResult, PortAdmissionError,
-    PortDriverStopped, RequestContext, RiffDbService, ServiceFailure, ServiceFuture, ServiceResult,
+    ContractMigrationStartPortError, ContractMigrationStartResult, ControlContractMigrationResult,
+    GetContractMigrationOperationRequest, GetContractMigrationOperationResult,
+    PauseContractMigrationRequest, PortAdmissionError, PortDriverStopped, RequestContext,
+    ResumeContractMigrationRequest, RiffDbService, ServiceFailure, ServiceFuture, ServiceResult,
     ensure_response_budget,
 };
 
@@ -58,6 +61,60 @@ impl ContractMigrationApplication for RiffDbService {
         let service = Arc::clone(&self.inner);
         self.spawn_maintenance_operation(context.control().fork(), async move {
             get_operation(service, context, request).await
+        })
+    }
+
+    fn pause_contract_migration(
+        &self,
+        context: RequestContext,
+        request: PauseContractMigrationRequest,
+    ) -> ServiceFuture<'_, ControlContractMigrationResult> {
+        let service = Arc::clone(&self.inner);
+        self.spawn_maintenance_operation(context.control().fork(), async move {
+            control_operation(
+                service,
+                context,
+                request.target_operation_id(),
+                ContractMigrationControlAction::Pause,
+                ContractMigrationPolicyOperation::Pause,
+            )
+            .await
+        })
+    }
+
+    fn resume_contract_migration(
+        &self,
+        context: RequestContext,
+        request: ResumeContractMigrationRequest,
+    ) -> ServiceFuture<'_, ControlContractMigrationResult> {
+        let service = Arc::clone(&self.inner);
+        self.spawn_maintenance_operation(context.control().fork(), async move {
+            control_operation(
+                service,
+                context,
+                request.target_operation_id(),
+                ContractMigrationControlAction::Resume,
+                ContractMigrationPolicyOperation::Resume,
+            )
+            .await
+        })
+    }
+
+    fn abort_contract_migration(
+        &self,
+        context: RequestContext,
+        request: AbortContractMigrationRequest,
+    ) -> ServiceFuture<'_, ControlContractMigrationResult> {
+        let service = Arc::clone(&self.inner);
+        self.spawn_maintenance_operation(context.control().fork(), async move {
+            control_operation(
+                service,
+                context,
+                request.target_operation_id(),
+                ContractMigrationControlAction::Abort,
+                ContractMigrationPolicyOperation::Abort,
+            )
+            .await
         })
     }
 }
@@ -159,23 +216,31 @@ async fn get_operation(
 ) -> ServiceResult<GetContractMigrationOperationResult> {
     ensure_control_open(&context)?;
     let coordinator = coordinator(&service)?;
-    let lineage = match wait_with_control(
+    let resolved = match wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
-        coordinator.resolve_operation_lineage(request.operation_id(), context.control()),
+        coordinator.resolve_operation_lineage(request.target_operation_id(), context.control()),
     )
     .await
     {
-        Ok(Ok(lineage)) => lineage,
+        Ok(Ok(resolved)) => resolved,
         Ok(Err(error)) => return Err(observation_failure(&service, error)),
         Err(error) => return Err(controlled_failure(error)),
     };
-    let Some(lineage) = lineage else {
+    let Some((resolved_id, lineage)) = resolved else {
         return Err(PublicError::authorization_denied().into());
     };
-    let policy =
-        ContractMigrationAuthorizationRequest::get_operation(request.operation_id(), lineage);
+    let policy = ContractMigrationAuthorizationRequest::control(
+        resolved_id,
+        ContractMigrationPolicyOperation::GetOperation,
+        lineage,
+    );
     authorize_current(&service, &context, policy.clone())?;
+    let Some(operation_id) = resolved_id else {
+        let result = GetContractMigrationOperationResult::NotFound;
+        ensure_response_budget(&result)?;
+        return Ok(result);
+    };
     let permit = match wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -191,7 +256,7 @@ async fn get_operation(
     let authorization = authorize_current(&service, &context, policy)?;
     let receipt = permit
         .submit(AuthorizedContractMigrationObservation::new(
-            request,
+            operation_id,
             authorization,
         ))
         .map_err(pre_submit_failure)?;
@@ -209,6 +274,75 @@ async fn get_operation(
     };
     let result = observation.map_or(GetContractMigrationOperationResult::NotFound, |operation| {
         GetContractMigrationOperationResult::Found(Box::new(operation))
+    });
+    ensure_response_budget(&result)?;
+    Ok(result)
+}
+
+async fn control_operation(
+    service: Arc<RiffDbServiceInner>,
+    context: RequestContext,
+    target_operation_id: Option<riffdb_types::ContractMigrationOperationId>,
+    action: ContractMigrationControlAction,
+    policy_op: ContractMigrationPolicyOperation,
+) -> ServiceResult<ControlContractMigrationResult> {
+    ensure_control_open(&context)?;
+    let coordinator = coordinator(&service)?;
+    let resolved = match wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        coordinator.resolve_operation_lineage(target_operation_id, context.control()),
+    )
+    .await
+    {
+        Ok(Ok(resolved)) => resolved,
+        Ok(Err(error)) => return Err(observation_failure(&service, error)),
+        Err(error) => return Err(controlled_failure(error)),
+    };
+    let Some((resolved_id, lineage)) = resolved else {
+        return Err(PublicError::authorization_denied().into());
+    };
+    let policy = ContractMigrationAuthorizationRequest::control(resolved_id, policy_op, lineage);
+    authorize_current(&service, &context, policy.clone())?;
+    let Some(operation_id) = resolved_id else {
+        let result = ControlContractMigrationResult::NotFound;
+        ensure_response_budget(&result)?;
+        return Ok(result);
+    };
+    let permit = match wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        coordinator.reserve_control(context.control()),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(error)) => return Err(pre_submit_failure(error)),
+        Err(error) => return Err(controlled_failure(error)),
+    };
+    ensure_control_open(&context)?;
+    let authorization = authorize_current(&service, &context, policy)?;
+    let receipt = permit
+        .submit(AuthorizedContractMigrationControl::new(
+            action,
+            operation_id,
+            authorization,
+        ))
+        .map_err(pre_submit_failure)?;
+    let observation = match wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        receipt,
+    )
+    .await
+    {
+        Ok(Ok(Ok(observation))) => observation,
+        Ok(Ok(Err(error))) => return Err(control_failure(&service, error)),
+        Ok(Err(PortDriverStopped)) => return Err(PublicError::storage_unavailable().into()),
+        Err(error) => return Err(controlled_failure(error)),
+    };
+    let result = observation.map_or(ControlContractMigrationResult::NotFound, |operation| {
+        ControlContractMigrationResult::Found(Box::new(operation))
     });
     ensure_response_budget(&result)?;
     Ok(result)
@@ -375,6 +509,23 @@ fn observation_failure(
             PublicError::storage_unavailable().into()
         }
         ContractMigrationObservationPortError::Integrity => integrity(service),
+    }
+}
+
+fn control_failure(
+    service: &RiffDbServiceInner,
+    error: ContractMigrationControlPortError,
+) -> ServiceFailure {
+    match error {
+        ContractMigrationControlPortError::Unavailable => PublicError::storage_unavailable().into(),
+        ContractMigrationControlPortError::InvalidState => {
+            PublicError::validation(ValidationIssues::one(ValidationIssue::new(
+                ValidationCode::InvalidValue,
+                ValidationPath::root(),
+            )))
+            .into()
+        }
+        ContractMigrationControlPortError::Integrity => integrity(service),
     }
 }
 

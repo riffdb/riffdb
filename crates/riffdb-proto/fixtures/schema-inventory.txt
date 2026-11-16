@@ -1943,6 +1943,12 @@ messages
     1 seconds optional sint64
     2 nanos optional uint32
   riffdb.storage.v1.UnitV1 fields=0
+  riffdb.v1.AbortContractMigrationRequest fields=2
+    1 request_id optional bytes
+    2 operation_id optional bytes
+  riffdb.v1.AbortContractMigrationResponse fields=2
+    1 not_found optional .riffdb.v1.Unit oneof=result
+    2 found optional .riffdb.v1.ContractMigrationOperation oneof=result
   riffdb.v1.AcknowledgeContextualSubscriptionRequest fields=5
     1 request_id optional bytes
     2 selection optional .riffdb.v1.EventConsumerSelection
@@ -2091,13 +2097,14 @@ messages
     3 page optional .riffdb.v1.ApplicationExportPage
   riffdb.v1.ApplyApplicationReimportPageResponse fields=1
     1 operation optional .riffdb.v1.ApplicationReimportOperation
-  riffdb.v1.ApplyContractMigrationRequest fields=6
+  riffdb.v1.ApplyContractMigrationRequest fields=7
     1 request_id optional bytes
     2 operation_id optional bytes
     3 candidate_bundle optional bytes
     4 migration_bundle optional bytes
     5 confirmation optional .riffdb.v1.ContractMigrationApplyConfirmation
     6 confirmed_migration_hash optional bytes
+    7 offline optional bool
   riffdb.v1.ApplyContractMigrationResponse fields=2
     1 disposition optional .riffdb.v1.ContractMigrationStartDisposition
     2 operation optional .riffdb.v1.ContractMigrationOperation
@@ -2432,7 +2439,7 @@ messages
     5 plan_root_hash optional bytes
     6 compatibility optional .riffdb.v1.ContractCompatibilitySummary
     7 serving_floor_version optional uint64 proto3-optional oneof=_serving_floor_version
-  riffdb.v1.ContractMigrationOperation fields=11
+  riffdb.v1.ContractMigrationOperation fields=17
     1 operation_id optional bytes
     2 kind optional .riffdb.v1.ContractMigrationOperationKind
     3 contract_lineage optional string
@@ -2444,6 +2451,12 @@ messages
     9 failure optional .riffdb.v1.ContractMigrationFailureClass
     10 backup_name optional string
     11 backup_manifest_hash optional bytes
+    12 online_phase optional .riffdb.v1.OnlineContractMigrationPhase
+    13 checked_rows optional uint64
+    14 changed_rows optional uint64
+    15 delta_commits_applied optional uint64
+    16 lag_commits optional uint64
+    17 catch_up_lagging optional bool
   riffdb.v1.ContractMismatchDetails fields=1
     1 active_contract_version optional uint64
   riffdb.v1.ContractSelection fields=2
@@ -2958,6 +2971,12 @@ messages
   riffdb.v1.PartitionScope fields=2
     1 all optional .riffdb.v1.Unit oneof=scope
     2 explicit optional .riffdb.v1.ExplicitPartitionScope oneof=scope
+  riffdb.v1.PauseContractMigrationRequest fields=2
+    1 request_id optional bytes
+    2 operation_id optional bytes
+  riffdb.v1.PauseContractMigrationResponse fields=2
+    1 not_found optional .riffdb.v1.Unit oneof=result
+    2 found optional .riffdb.v1.ContractMigrationOperation oneof=result
   riffdb.v1.PreBootstrapHealth fields=3
     1 lifecycle optional .riffdb.v1.PreBootstrapLifecycle
     2 liveness optional bool
@@ -3172,6 +3191,12 @@ messages
   riffdb.v1.RestoreOfflineBackupResponse fields=2
     1 disposition optional .riffdb.v1.OfflineMaintenanceStartDisposition
     2 operation optional .riffdb.v1.OfflineMaintenanceOperation
+  riffdb.v1.ResumeContractMigrationRequest fields=2
+    1 request_id optional bytes
+    2 operation_id optional bytes
+  riffdb.v1.ResumeContractMigrationResponse fields=2
+    1 not_found optional .riffdb.v1.Unit oneof=result
+    2 found optional .riffdb.v1.ContractMigrationOperation oneof=result
   riffdb.v1.RetireEventStreamConsumerRequest fields=2
     1 request_id optional bytes
     2 selection optional .riffdb.v1.EventConsumerSelection
@@ -4183,6 +4208,16 @@ enums
     1 OFFLINE_MAINTENANCE_START_DISPOSITION_ACCEPTED
     2 OFFLINE_MAINTENANCE_START_DISPOSITION_ALREADY_ACCEPTED
     3 OFFLINE_MAINTENANCE_START_DISPOSITION_TERMINAL
+  riffdb.v1.OnlineContractMigrationPhase values=9
+    0 ONLINE_CONTRACT_MIGRATION_PHASE_UNSPECIFIED
+    1 ONLINE_CONTRACT_MIGRATION_PHASE_SNAPSHOTTING
+    2 ONLINE_CONTRACT_MIGRATION_PHASE_BACKFILLING
+    3 ONLINE_CONTRACT_MIGRATION_PHASE_PAUSED
+    4 ONLINE_CONTRACT_MIGRATION_PHASE_CATCHING_UP
+    5 ONLINE_CONTRACT_MIGRATION_PHASE_CUTTING_OVER
+    6 ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE
+    7 ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED
+    8 ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED
   riffdb.v1.OutboxDeliveryState values=5
     0 OUTBOX_DELIVERY_STATE_UNSPECIFIED
     1 OUTBOX_DELIVERY_STATE_PENDING
@@ -4314,6 +4349,9 @@ services
     CheckContractMigration .riffdb.v1.CheckContractMigrationRequest -> .riffdb.v1.CheckContractMigrationResponse (unary)
     ApplyContractMigration .riffdb.v1.ApplyContractMigrationRequest -> .riffdb.v1.ApplyContractMigrationResponse (unary)
     GetContractMigrationOperation .riffdb.v1.GetContractMigrationOperationRequest -> .riffdb.v1.GetContractMigrationOperationResponse (unary)
+    PauseContractMigration .riffdb.v1.PauseContractMigrationRequest -> .riffdb.v1.PauseContractMigrationResponse (unary)
+    ResumeContractMigration .riffdb.v1.ResumeContractMigrationRequest -> .riffdb.v1.ResumeContractMigrationResponse (unary)
+    AbortContractMigration .riffdb.v1.AbortContractMigrationRequest -> .riffdb.v1.AbortContractMigrationResponse (unary)
     StartApplicationInstallation .riffdb.v1.StartApplicationInstallationRequest -> .riffdb.v1.StartApplicationInstallationResponse (unary)
     GetApplicationInstallation .riffdb.v1.GetApplicationInstallationRequest -> .riffdb.v1.GetApplicationInstallationResponse (unary)
     StartApplicationExport .riffdb.v1.StartApplicationExportRequest -> .riffdb.v1.StartApplicationExportResponse (unary)

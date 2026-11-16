@@ -6916,6 +6916,7 @@ pub struct ApplyContractMigrationRequest {
     operation_id: ContractMigrationOperationId,
     artifacts: ContractMigrationArtifacts,
     input_hash: ContractMigrationInputHash,
+    offline: bool,
 }
 
 impl ApplyContractMigrationRequest {
@@ -6942,7 +6943,15 @@ impl ApplyContractMigrationRequest {
             operation_id,
             artifacts,
             input_hash,
+            offline: false,
         })
+    }
+
+    /// Selects explicit offline database drain mode (`MIG-007`) instead of online catch-up.
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
     }
 
     /// Returns the caller-stable operation identity.
@@ -6962,6 +6971,12 @@ impl ApplyContractMigrationRequest {
     pub const fn input_hash(&self) -> ContractMigrationInputHash {
         self.input_hash
     }
+
+    /// Returns whether explicit `--offline` drain execution was requested.
+    #[must_use]
+    pub const fn offline(&self) -> bool {
+        self.offline
+    }
 }
 
 impl fmt::Debug for ApplyContractMigrationRequest {
@@ -6970,22 +6985,36 @@ impl fmt::Debug for ApplyContractMigrationRequest {
     }
 }
 
-/// Checked selector for one caller-stable migration operation.
+/// Checked selector for one caller-stable or latest migration operation.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct GetContractMigrationOperationRequest {
-    operation_id: ContractMigrationOperationId,
+    operation_id: Option<ContractMigrationOperationId>,
 }
 
 impl GetContractMigrationOperationRequest {
     /// Constructs one exact operation lookup.
     #[must_use]
     pub const fn new(operation_id: ContractMigrationOperationId) -> Self {
+        Self {
+            operation_id: Some(operation_id),
+        }
+    }
+
+    /// Constructs a lookup targeting the active or latest migration on the selected database.
+    #[must_use]
+    pub const fn latest() -> Self {
+        Self { operation_id: None }
+    }
+
+    /// Constructs a lookup from an optional caller-stable operation identity.
+    #[must_use]
+    pub const fn from_optional(operation_id: Option<ContractMigrationOperationId>) -> Self {
         Self { operation_id }
     }
 
-    /// Returns the caller-stable operation identity.
+    /// Returns the optional caller-stable operation identity.
     #[must_use]
-    pub const fn operation_id(self) -> ContractMigrationOperationId {
+    pub const fn target_operation_id(self) -> Option<ContractMigrationOperationId> {
         self.operation_id
     }
 }
@@ -6993,6 +7022,84 @@ impl GetContractMigrationOperationRequest {
 impl fmt::Debug for GetContractMigrationOperationRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("GetContractMigrationOperationRequest([REDACTED])")
+    }
+}
+
+/// Checked selector pausing an active online migration (`MIG-024`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct PauseContractMigrationRequest {
+    operation_id: Option<ContractMigrationOperationId>,
+}
+
+impl PauseContractMigrationRequest {
+    /// Constructs an operator pause request targeting an optional exact operation.
+    #[must_use]
+    pub const fn new(operation_id: Option<ContractMigrationOperationId>) -> Self {
+        Self { operation_id }
+    }
+
+    /// Returns the optional caller-stable operation identity.
+    #[must_use]
+    pub const fn target_operation_id(self) -> Option<ContractMigrationOperationId> {
+        self.operation_id
+    }
+}
+
+impl fmt::Debug for PauseContractMigrationRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PauseContractMigrationRequest([REDACTED])")
+    }
+}
+
+/// Checked selector resuming a paused online migration (`MIG-024`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ResumeContractMigrationRequest {
+    operation_id: Option<ContractMigrationOperationId>,
+}
+
+impl ResumeContractMigrationRequest {
+    /// Constructs an operator resume request targeting an optional exact operation.
+    #[must_use]
+    pub const fn new(operation_id: Option<ContractMigrationOperationId>) -> Self {
+        Self { operation_id }
+    }
+
+    /// Returns the optional caller-stable operation identity.
+    #[must_use]
+    pub const fn target_operation_id(self) -> Option<ContractMigrationOperationId> {
+        self.operation_id
+    }
+}
+
+impl fmt::Debug for ResumeContractMigrationRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ResumeContractMigrationRequest([REDACTED])")
+    }
+}
+
+/// Checked selector aborting an active or paused online migration (`MIG-024`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct AbortContractMigrationRequest {
+    operation_id: Option<ContractMigrationOperationId>,
+}
+
+impl AbortContractMigrationRequest {
+    /// Constructs an operator abort request targeting an optional exact operation.
+    #[must_use]
+    pub const fn new(operation_id: Option<ContractMigrationOperationId>) -> Self {
+        Self { operation_id }
+    }
+
+    /// Returns the optional caller-stable operation identity.
+    #[must_use]
+    pub const fn target_operation_id(self) -> Option<ContractMigrationOperationId> {
+        self.operation_id
+    }
+}
+
+impl fmt::Debug for AbortContractMigrationRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AbortContractMigrationRequest([REDACTED])")
     }
 }
 
@@ -7063,6 +7170,44 @@ pub enum ContractMigrationObservationFailure {
     RollbackFailed,
 }
 
+/// Non-durable public view of the four-phase online migration lifecycle (`ADR-0352`, `MIG-024`).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum OnlineContractMigrationObservationPhase {
+    /// Pinning `ReplicationSourceHoldIdV1` at `anchor_seq` and streaming MVCC `checkpoint_root`.
+    Snapshotting,
+    /// Executing bounded 256-row scan / 64-mutation backfill batches on the private stage.
+    Backfilling,
+    /// Operator-paused between bounded batches while retaining the V3 source hold.
+    Paused,
+    /// Iteratively replaying committed `ChangelogFrameV3` deltas `(stage_seq .. live_seq]`.
+    CatchingUp,
+    /// Draining behind `CutoverHoldGate`, replaying final delta, and swapping generation.
+    CuttingOver,
+    /// Online migration completed and `v2` generation is serving.
+    Complete,
+    /// Failed closed with zero disruption to live `v1` state.
+    FailedClosed,
+    /// Operator-aborted cleanly with zero disruption to live `v1` state.
+    Aborted,
+}
+
+/// Fixed-size live progress telemetry attached to online contract migration observations (`MIG-024`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnlineContractMigrationProgress {
+    /// Current online lifecycle phase.
+    pub online_phase: OnlineContractMigrationObservationPhase,
+    /// Cumulative base-snapshot rows checked on the stage.
+    pub checked_rows: u64,
+    /// Cumulative base-snapshot rows mutated or retired on the stage.
+    pub changed_rows: u64,
+    /// Cumulative `ChangelogFrameV3` delta commits replayed on the stage.
+    pub delta_commits_applied: u64,
+    /// Remaining committed primary frames ahead of the stage cursor.
+    pub lag_commits: u64,
+    /// Structured warning when sustained write saturation prevents delta convergence.
+    pub catch_up_lagging: bool,
+}
+
 /// One bounded API-neutral migration receipt observation.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ContractMigrationOperationObservation {
@@ -7077,6 +7222,7 @@ pub struct ContractMigrationOperationObservation {
     failure: Option<ContractMigrationObservationFailure>,
     backup_name: Option<BackupNameV1>,
     backup_manifest_hash: Option<[u8; 32]>,
+    online_progress: Option<OnlineContractMigrationProgress>,
 }
 
 impl ContractMigrationOperationObservation {
@@ -7126,7 +7272,20 @@ impl ContractMigrationOperationObservation {
             failure,
             backup_name,
             backup_manifest_hash,
+            online_progress: None,
         })
+    }
+
+    /// Attaches bounded online catch-up telemetry to an `Apply` observation (`MIG-024`).
+    pub fn with_online_progress(
+        mut self,
+        progress: OnlineContractMigrationProgress,
+    ) -> Result<Self, ServiceDtoError> {
+        if self.kind != ContractMigrationOperationKind::Apply {
+            return Err(ServiceDtoError::InvalidShape);
+        }
+        self.online_progress = Some(progress);
+        Ok(self)
     }
 
     /// Returns the caller-stable operation identity.
@@ -7193,6 +7352,12 @@ impl ContractMigrationOperationObservation {
     #[must_use]
     pub const fn backup_manifest_hash(&self) -> Option<[u8; 32]> {
         self.backup_manifest_hash
+    }
+
+    /// Returns fixed-size online catch-up progress when this apply ran in online mode.
+    #[must_use]
+    pub const fn online_progress(&self) -> Option<OnlineContractMigrationProgress> {
+        self.online_progress
     }
 }
 
@@ -7279,6 +7444,24 @@ impl fmt::Debug for GetContractMigrationOperationResult {
         formatter.write_str(match self {
             Self::NotFound => "GetContractMigrationOperationResult::NotFound",
             Self::Found(_) => "GetContractMigrationOperationResult::Found([REDACTED])",
+        })
+    }
+}
+
+/// Closed result of one protected migration pause, resume, or abort control request (`MIG-024`).
+#[derive(Clone, Eq, PartialEq)]
+pub enum ControlContractMigrationResult {
+    /// No matching online migration exists for the requested operation selector.
+    NotFound,
+    /// The online migration receipt was updated (or observed terminal/idempotent) under current policy.
+    Found(Box<ContractMigrationOperationObservation>),
+}
+
+impl fmt::Debug for ControlContractMigrationResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::NotFound => "ControlContractMigrationResult::NotFound",
+            Self::Found(_) => "ControlContractMigrationResult::Found([REDACTED])",
         })
     }
 }

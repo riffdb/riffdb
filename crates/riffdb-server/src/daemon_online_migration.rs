@@ -42,13 +42,15 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
         | riffdb_storage_api::OnlineMigrationPhaseV1::CatchingUp => {
             let _ = maintenance
                 .claim_resumed_online_migration(receipt.database_id(), receipt.operation_id());
-            Ok(Some(RunningOnlineMigrationWorker::spawn(
+            let worker = RunningOnlineMigrationWorker::spawn(
                 storage,
                 shared_ports,
                 receipt.operation_id(),
                 config.redb_commit_profile(),
                 build,
-            )))
+            );
+            maintenance.register_online_worker(worker.sync_handle());
+            Ok(Some(worker))
         }
         riffdb_storage_api::OnlineMigrationPhaseV1::Paused => {
             let _ = maintenance
@@ -72,13 +74,15 @@ pub(crate) fn spawn_online_migration_for_trigger(
 ) -> Result<RunningOnlineMigrationWorker, DaemonError> {
     let build =
         contract_migration_backup_build_metadata().map_err(|_| DaemonError::MaintenanceDriver)?;
-    Ok(RunningOnlineMigrationWorker::spawn(
+    let worker = RunningOnlineMigrationWorker::spawn(
         maintenance.storage(),
         graph.shared_read_ports(),
         operation_id,
         config.redb_commit_profile(),
         build,
-    ))
+    );
+    maintenance.register_online_worker(worker.sync_handle());
+    Ok(worker)
 }
 
 /// Executes `<500ms` single-DB online cutover behind `CutoverHoldGate` without
@@ -122,6 +126,10 @@ pub(crate) async fn execute_single_db_online_cutover(
     .map_err(|()| DaemonError::MaintenanceDriver)?;
 
     let admin_seq = match stage_outcome {
+        OnlineCutoverStageOutcome::PausedKeepV1 => {
+            cutover_route.gate().release_hold();
+            return Ok((graph, routing));
+        }
         OnlineCutoverStageOutcome::FailedClosedKeepV1 => {
             let _ = maintenance.finish_migration(operation_id);
             cutover_route.gate().release_hold();
@@ -221,24 +229,15 @@ pub(crate) async fn execute_single_db_online_cutover(
     Ok((next_graph, next_routing))
 }
 
-/// Drives an online contract migration on one database in multi-DB mode while
-/// both the target database (until `<500ms` cutover) and all sibling databases
-/// continue serving traffic (`ADR-0352`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "multi-database online migration coordinates alias routes, MCP/HTTP slots, and generation state"
-)]
-pub(crate) async fn run_multi_db_online_migration(
+/// Spawns a non-blocking background online migration worker for one database in
+/// multi-DB mode and forwards `ReadyForCutover` to `event_sender` (`ADR-0352`).
+pub(crate) fn spawn_multi_db_online_migration(
     config: &ServerConfig,
-    database: &DatabaseConfig,
-    started_at: riffdb_types::Timestamp,
+    database_index: usize,
     generation: &mut MultiDatabaseGraph,
-    routes: &GrpcDatabaseRoutes,
-    hosted_mcp: &Option<HostedMcp>,
-    hosted_http: &Option<HostedHttp>,
-    recovery: &MaintenanceRecoveryController,
+    event_sender: tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
     operation_id: riffdb_types::ContractMigrationOperationId,
-) -> Result<(), DaemonError> {
+) -> Result<tokio::task::JoinHandle<()>, DaemonError> {
     let maintenance = generation
         .maintenance
         .as_ref()
@@ -249,56 +248,95 @@ pub(crate) async fn run_multi_db_online_migration(
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?;
     let worker = spawn_online_migration_for_trigger(config, v1_graph, &maintenance, operation_id)?;
-    let outcome = worker
-        .join
-        .await
-        .map_err(|_| DaemonError::MaintenanceDriver)?
-        .map_err(|()| DaemonError::MaintenanceDriver)?;
-
-    let prepared = match outcome {
-        OnlineMigrationBackgroundOutcome::Paused => return Ok(()),
-        OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id } => {
-            let _ = maintenance.finish_migration(operation_id);
-            return Ok(());
+    let expected_generation = generation.generation;
+    Ok(tokio::spawn(async move {
+        match worker.join.await {
+            Ok(Ok(OnlineMigrationBackgroundOutcome::Paused)) => {}
+            Ok(Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id })) => {
+                let _ = maintenance.finish_migration(operation_id);
+            }
+            Ok(Ok(OnlineMigrationBackgroundOutcome::ReadyForCutover(prepared))) => {
+                let _ = event_sender
+                    .send(MultiDatabaseEvent::OnlineMigrationCutover {
+                        database_index,
+                        generation: expected_generation,
+                        prepared,
+                    })
+                    .await;
+            }
+            Ok(Err(())) | Err(_) => {
+                let _ = maintenance.finish_migration(operation_id);
+            }
         }
-        OnlineMigrationBackgroundOutcome::ReadyForCutover(prepared) => *prepared,
-    };
+    }))
+}
 
-    // Install or reuse CutoverHoldRoute on this alias so incoming callers park cleanly.
-    let active_routes = generation
-        .graph
+/// Executes `<500ms` online cutover on one database in multi-DB mode behind its
+/// persistent `CutoverHoldRoute` while all sibling databases continue serving
+/// uninterrupted (`ADR-0352`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "multi-database online cutover coordinates alias routes, MCP/HTTP slots, and generation state"
+)]
+pub(crate) async fn execute_multi_db_online_cutover(
+    config: &ServerConfig,
+    database: &DatabaseConfig,
+    started_at: riffdb_types::Timestamp,
+    generation: &mut MultiDatabaseGraph,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    recovery: &MaintenanceRecoveryController,
+    prepared: PreparedOnlineMigrationCutover,
+) -> Result<(), DaemonError> {
+    let operation_id = prepared.operation_id;
+    let maintenance = generation
+        .maintenance
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?
-        .active_generation_routes();
-    let cutover_route = CutoverHoldRoute::new(active_routes);
-    let dyn_route: Arc<dyn GrpcLifecycleRoute> = cutover_route.clone();
-    routes
-        .replace(&generation.alias, dyn_route)
-        .map_err(|_| DaemonError::GrpcConfiguration)?;
-    if let Some(mcp) = hosted_mcp.as_ref() {
-        let deps = generation
-            .graph
-            .as_ref()
-            .and_then(RunningProductionGraph::hosted_mcp_dependencies)
-            .ok_or(DaemonError::McpDependencies)?;
-        mcp.replace(
-            &generation.alias,
-            cutover_route.wrap_hosted_mcp_dependencies(deps),
-        )
-        .map_err(DaemonError::McpStart)?;
-    }
-    if let Some(http) = hosted_http.as_ref() {
-        let deps = generation
-            .graph
-            .as_ref()
-            .ok_or(DaemonError::MaintenanceDriver)?
-            .hosted_http_dependencies();
-        http.replace(
-            &generation.alias,
-            cutover_route.wrap_hosted_http_dependencies(deps),
-        )
-        .map_err(DaemonError::HttpStart)?;
-    }
+        .clone();
+
+    let persistent_cutover = generation.cutover_route.clone();
+    let cutover_route = match persistent_cutover.clone() {
+        Some(existing) => existing,
+        None => {
+            let active_routes = generation
+                .graph
+                .as_ref()
+                .ok_or(DaemonError::MaintenanceDriver)?
+                .active_generation_routes();
+            let transient = CutoverHoldRoute::new(active_routes);
+            let dyn_route: Arc<dyn GrpcLifecycleRoute> = transient.clone();
+            routes
+                .replace(&generation.alias, dyn_route)
+                .map_err(|_| DaemonError::GrpcConfiguration)?;
+            if let Some(mcp) = hosted_mcp.as_ref() {
+                let deps = generation
+                    .graph
+                    .as_ref()
+                    .and_then(RunningProductionGraph::hosted_mcp_dependencies)
+                    .ok_or(DaemonError::McpDependencies)?;
+                mcp.replace(
+                    &generation.alias,
+                    transient.wrap_hosted_mcp_dependencies(deps),
+                )
+                .map_err(DaemonError::McpStart)?;
+            }
+            if let Some(http) = hosted_http.as_ref() {
+                let deps = generation
+                    .graph
+                    .as_ref()
+                    .ok_or(DaemonError::MaintenanceDriver)?
+                    .hosted_http_dependencies();
+                http.replace(
+                    &generation.alias,
+                    transient.wrap_hosted_http_dependencies(deps),
+                )
+                .map_err(DaemonError::HttpStart)?;
+            }
+            transient
+        }
+    };
 
     cutover_route.gate().begin_hold();
     cutover_route.gate().wait_for_in_flight_drain().await;
@@ -323,10 +361,19 @@ pub(crate) async fn run_multi_db_online_migration(
     .map_err(|()| DaemonError::MaintenanceDriver)?;
 
     let admin_seq = match stage_outcome {
+        OnlineCutoverStageOutcome::PausedKeepV1 => {
+            cutover_route.gate().release_hold();
+            if persistent_cutover.is_none() {
+                restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
+            }
+            return Ok(());
+        }
         OnlineCutoverStageOutcome::FailedClosedKeepV1 => {
             let _ = maintenance.finish_migration(operation_id);
             cutover_route.gate().release_hold();
-            restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
+            if persistent_cutover.is_none() {
+                restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
+            }
             return Ok(());
         }
         OnlineCutoverStageOutcome::StageFinalized {
@@ -443,7 +490,9 @@ pub(crate) async fn run_multi_db_online_migration(
     cutover_route.install_and_release(next_active);
 
     generation.graph = Some(next_graph);
-    restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
+    if persistent_cutover.is_none() {
+        restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
+    }
     Ok(())
 }
 
@@ -453,36 +502,26 @@ fn restore_multi_db_routes(
     hosted_mcp: &Option<HostedMcp>,
     hosted_http: &Option<HostedHttp>,
 ) -> Result<(), DaemonError> {
-    let Some(graph) = generation.graph.as_ref() else {
+    if generation.graph.is_none() {
         return Ok(());
-    };
+    }
     if let Some(hosted_mcp) = hosted_mcp.as_ref() {
-        let dependencies = graph
+        let dependencies = generation
             .hosted_mcp_dependencies()
             .ok_or(DaemonError::McpDependencies)?;
-        let dependencies = match generation.hibernatable.as_ref() {
-            Some(hibernatable) => hibernatable.wrap_hosted_mcp_dependencies(dependencies),
-            None => dependencies,
-        };
         hosted_mcp
             .replace(&generation.alias, dependencies)
             .map_err(DaemonError::McpStart)?;
     }
     if let Some(hosted_http) = hosted_http.as_ref() {
-        let dependencies = graph.hosted_http_dependencies();
-        let dependencies = match generation.hibernatable.as_ref() {
-            Some(hibernatable) => hibernatable.wrap_hosted_http_dependencies(dependencies),
-            None => dependencies,
-        };
+        let dependencies = generation
+            .hosted_http_dependencies()
+            .ok_or(DaemonError::MaintenanceDriver)?;
         hosted_http
             .replace(&generation.alias, dependencies)
             .map_err(DaemonError::HttpStart)?;
     }
-    let route: Arc<dyn GrpcLifecycleRoute> = match generation.hibernatable.as_ref() {
-        Some(hibernatable) => hibernatable.clone(),
-        None => generation.lifecycle.clone(),
-    };
     routes
-        .replace(&generation.alias, route)
+        .replace(&generation.alias, generation.grpc_route())
         .map_err(|_| DaemonError::GrpcConfiguration)
 }

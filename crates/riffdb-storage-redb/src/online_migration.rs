@@ -175,6 +175,11 @@ impl RedbOnlineMigrationController {
             OnlineMigrationPhaseV1::Backfilling
             | OnlineMigrationPhaseV1::Paused
             | OnlineMigrationPhaseV1::CatchingUp => {
+                if receipt.current_phase() == OnlineMigrationPhaseV1::Paused
+                    && receipt.backup_name().is_none()
+                {
+                    return Ok(Some(receipt));
+                }
                 let Some(backup_name) = receipt.backup_name() else {
                     let failed = Self::fail_closed(
                         maintenance,
@@ -324,7 +329,9 @@ impl RedbOnlineMigrationController {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let stage_path = maintenance.online_contract_migration_stage_path(operation_id)?;
-        let target_phase = {
+        let target_phase = if current.backup_name().is_none() || !stage_path.is_file() {
+            OnlineMigrationPhaseV1::Snapshotting
+        } else {
             let store =
                 RedbStore::open_with_commit_profile(&stage_path, RedbCommitProfile::Standard)?;
             let stage = RedbContractMigrationStage::open_online(store, &current)?;
@@ -345,6 +352,25 @@ impl RedbOnlineMigrationController {
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         maintenance.replace_online_contract_migration_receipt(&resumed, &current)?;
         Ok(resumed)
+    }
+
+    /// Updates cumulative `checked_rows` and `changed_rows` telemetry on the
+    /// external online migration receipt after a committed backfill batch (`MIG-024`).
+    pub fn update_backfill_progress(
+        maintenance: &RedbMaintenanceStorage,
+        operation_id: ContractMigrationOperationId,
+        checked_rows: u64,
+        changed_rows: u64,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+        let current = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let updated = current
+            .clone()
+            .with_backfill_progress(checked_rows, changed_rows)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        maintenance.replace_online_contract_migration_receipt(&updated, &current)?;
+        Ok(updated)
     }
 
     /// Aborts an online migration at operator request, releasing the V3 hold

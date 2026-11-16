@@ -526,6 +526,10 @@ async fn execute(
     .map_err(|_| Failure::ValidationFailed)?;
     // Retain the graph before fallible public installation, so the caller's
     // quarantine path can drain it on every error.
+    generation.cutover_route = generation
+        .hibernatable
+        .is_none()
+        .then(|| crate::cutover_hold_gate::CutoverHoldRoute::new(graph.active_generation_routes()));
     generation.graph = Some(graph);
     generation.lifecycle = lifecycle;
     generation.routing = routing;
@@ -546,7 +550,7 @@ async fn execute(
             .map_err(|_| Failure::ValidationFailed)?;
     }
     routes
-        .replace(&generation.alias, generation.lifecycle.clone())
+        .replace(&generation.alias, generation.grpc_route())
         .map_err(|_| Failure::ValidationFailed)?;
     Ok(result)
 }

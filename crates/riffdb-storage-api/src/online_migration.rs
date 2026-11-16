@@ -643,6 +643,8 @@ pub struct OnlineContractMigrationReceiptV1 {
     backup_manifest: Option<OfflineBackupManifestIdentityV1>,
     stage_identity: Option<[u8; 32]>,
     phase: OnlineMigrationPhaseV1,
+    checked_rows: u64,
+    changed_rows: u64,
     delta_commits_applied: u64,
     lag_commits: u64,
     catch_up_lagging: bool,
@@ -698,6 +700,8 @@ impl OnlineContractMigrationReceiptV1 {
             backup_manifest: None,
             stage_identity: None,
             phase: OnlineMigrationPhaseV1::Snapshotting,
+            checked_rows: 0,
+            changed_rows: 0,
             delta_commits_applied: 0,
             lag_commits: 0,
             catch_up_lagging: false,
@@ -755,7 +759,7 @@ impl OnlineContractMigrationReceiptV1 {
         Ok(self)
     }
 
-    /// Transitions an active online migration to `Paused`, `Backfilling`, `CatchingUp`, or `CuttingOver`.
+    /// Transitions an active online migration to `Paused`, `Snapshotting`, `Backfilling`, `CatchingUp`, or `CuttingOver`.
     pub fn transition_phase(
         mut self,
         next: OnlineMigrationPhaseV1,
@@ -763,11 +767,15 @@ impl OnlineContractMigrationReceiptV1 {
         let valid = matches!(
             (self.phase, next),
             (
-                OnlineMigrationPhaseV1::Backfilling | OnlineMigrationPhaseV1::CatchingUp,
+                OnlineMigrationPhaseV1::Snapshotting
+                    | OnlineMigrationPhaseV1::Backfilling
+                    | OnlineMigrationPhaseV1::CatchingUp,
                 OnlineMigrationPhaseV1::Paused
             ) | (
                 OnlineMigrationPhaseV1::Paused,
-                OnlineMigrationPhaseV1::Backfilling | OnlineMigrationPhaseV1::CatchingUp
+                OnlineMigrationPhaseV1::Snapshotting
+                    | OnlineMigrationPhaseV1::Backfilling
+                    | OnlineMigrationPhaseV1::CatchingUp
             ) | (
                 OnlineMigrationPhaseV1::Backfilling,
                 OnlineMigrationPhaseV1::CatchingUp
@@ -780,6 +788,23 @@ impl OnlineContractMigrationReceiptV1 {
             return Err(StorageValueError::InvalidShape);
         }
         self.phase = next;
+        Ok(self)
+    }
+
+    /// Updates live `Backfilling` row telemetry (`ADR-0352` Decision 3, `MIG-024`).
+    pub fn with_backfill_progress(
+        mut self,
+        checked_rows: u64,
+        changed_rows: u64,
+    ) -> Result<Self, StorageValueError> {
+        if self.phase.is_terminal()
+            || checked_rows < self.checked_rows
+            || changed_rows < self.changed_rows
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.checked_rows = checked_rows;
+        self.changed_rows = changed_rows;
         Ok(self)
     }
 
@@ -954,6 +979,8 @@ impl OnlineContractMigrationReceiptV1 {
                 out.extend_from_slice(&seq.get().to_be_bytes());
             }
         }
+        out.extend_from_slice(&self.checked_rows.to_be_bytes());
+        out.extend_from_slice(&self.changed_rows.to_be_bytes());
         out.extend_from_slice(&self.delta_commits_applied.to_be_bytes());
         out.extend_from_slice(&self.lag_commits.to_be_bytes());
         out.push(u8::from(self.catch_up_lagging));
@@ -1118,6 +1145,8 @@ impl OnlineContractMigrationReceiptV1 {
             ),
             _ => return Err(StorageValueError::InvalidShape),
         };
+        let checked_rows = reader.read_u64()?;
+        let changed_rows = reader.read_u64()?;
         let delta_commits_applied = reader.read_u64()?;
         let lag_commits = reader.read_u64()?;
         let catch_up_lagging = match reader.read_u8()? {
@@ -1140,6 +1169,8 @@ impl OnlineContractMigrationReceiptV1 {
             backup_manifest,
             stage_identity,
             phase,
+            checked_rows,
+            changed_rows,
             delta_commits_applied,
             lag_commits,
             catch_up_lagging,
@@ -1147,6 +1178,17 @@ impl OnlineContractMigrationReceiptV1 {
             failure_finding_code,
             cutover_administration_sequence,
         })
+    }
+
+    /// Returns cumulative base-snapshot rows checked during `Backfilling`.
+    #[must_use]
+    pub const fn checked_rows(&self) -> u64 {
+        self.checked_rows
+    }
+    /// Returns cumulative base-snapshot rows mutated or retired during `Backfilling`.
+    #[must_use]
+    pub const fn changed_rows(&self) -> u64 {
+        self.changed_rows
     }
 
     /// Returns the database identity.

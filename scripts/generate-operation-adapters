@@ -258,13 +258,15 @@ rows.each do |tag, operation, request, request_fields, response, response_fields
 end
 inventory << "];\n"
 
-# ADR-0203 Decision 2: the six receipted-maintenance RPCs are declared by
-# method identity, audit-exempt, gRPC-only, and descriptor-checked here.
+# ADR-0203 Decision 2 + ADR-0352 Decision 3: the nine receipted-maintenance
+# and online-migration control RPCs are declared by method identity,
+# audit-exempt, gRPC-only, and descriptor-checked here.
 expected_maintenance = %w[
   CreateOfflineBackup RestoreOfflineBackup RestoreArchivedBackup
   RetireOfflineBackup GetOfflineMaintenanceOperation StartOfflineStorageScrub
+  PauseContractMigration ResumeContractMigration AbortContractMigration
 ].map { |method| "riffdb.v1.AdminService/#{method}" }
-abort "maintenance registry must declare exactly the six receipted RPCs" unless maintenance.map { |fields| fields.fetch(1) } == expected_maintenance
+abort "maintenance registry must declare the nine receipted RPCs" unless maintenance.map { |fields| fields.fetch(1) } == expected_maintenance
 maintenance_rows = maintenance.map do |fields|
   abort "malformed maintenance registry export" unless fields.length == 11
   method, request, response = fields.fetch(1), fields.fetch(2), fields.fetch(3)
@@ -273,7 +275,8 @@ maintenance_rows = maintenance.map do |fields|
   abort "maintenance request message is absent from descriptor: #{request}" unless request_fields
   abort "maintenance response message is absent from descriptor: #{response}" unless response_fields
   abort "maintenance declaration must admit exactly gRPC: #{method}" unless fields.fetch(9) == "Grpc"
-  abort "maintenance declaration must require AdministerCapabilities: #{method}" unless fields.fetch(6) == "AdministerCapabilities"
+  expected_perm = method.end_with?("ContractMigration") ? "MigrateContract" : "AdministerCapabilities"
+  abort "maintenance declaration must require #{expected_perm}: #{method}" unless fields.fetch(6) == expected_perm
   bounds = validate_exchange_bounds!(method.split("/").last, fields.fetch(10).split(","))
   [method, request, request_fields, response, response_fields,
    bounds.fetch("EncodedRequestBytes"), bounds.fetch("EncodedResponseBytes")]

@@ -269,6 +269,39 @@ impl RedbMaintenanceStorage {
         Ok(self.active_online_contract_migration_receipt()?.is_some())
     }
 
+    /// Resolves the active online migration operation on this database, or the
+    /// chronologically latest `Apply` (or any) contract migration receipt (`MIG-024`).
+    pub fn latest_contract_migration_operation_id(
+        &self,
+    ) -> Result<Option<ContractMigrationOperationId>, StorageError> {
+        let online = self.online_contract_migration_receipts()?;
+        if let Some(active) = online.iter().find(|r| !r.current_phase().is_terminal()) {
+            return Ok(Some(active.operation_id()));
+        }
+        let offline = self.validate_migration_inventory_mode(false)?;
+        if let Some(active_offline) = offline.iter().find(|r| !r.current_phase().is_terminal()) {
+            return Ok(Some(active_offline.operation_id()));
+        }
+        let latest_online = online
+            .last()
+            .map(OnlineContractMigrationReceiptV1::operation_id);
+        let latest_offline_apply = offline
+            .iter()
+            .filter(|r| {
+                r.operation_kind() == riffdb_storage_api::ContractMigrationOperationKindV1::Apply
+            })
+            .map(riffdb_storage_api::ContractMigrationReceiptV1::operation_id)
+            .max();
+        let latest_any_offline = offline
+            .last()
+            .map(riffdb_storage_api::ContractMigrationReceiptV1::operation_id);
+        Ok(latest_online
+            .into_iter()
+            .chain(latest_offline_apply)
+            .max()
+            .or(latest_any_offline))
+    }
+
     /// Creates or crash-resumes the online MVCC `pre-migration-<operation-id>`
     /// snapshot backup while pinning `ReplicationSourceHoldIdV1` at the exact
     /// snapshot `anchor_seq` (`MIG-010`, `MIG-021`) with `0ms` live writer drain.
@@ -419,6 +452,13 @@ impl RedbMaintenanceStorage {
             let database = redb::Database::open(&stage).map_err(crate::error::database_error)?;
             crate::history_stub::hydrate_history_stubs(&database)?;
         }
+        if materialized_now {
+            let live_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
+            let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
+            if let Ok(bytes) = fs::read(&live_locator) {
+                let _ = fs::write(&stage_locator, bytes);
+            }
+        }
         let stage_identity = migration_stage_identity(operation_id, expected_manifest)?;
         if receipt
             .stage_identity()
@@ -478,17 +518,25 @@ impl RedbMaintenanceStorage {
         self.database_parent_guard.sync()?;
         fs::rename(&stage, &self.database_file).map_err(io_unavailable)?;
         fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
+        let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
+        let stage_has_locator = stage_locator.try_exists().map_err(io_unavailable)?;
+        let target_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
+        let saved_target_locator = if !stage_has_locator {
+            fs::read(&target_locator).ok()
+        } else {
+            None
+        };
         crate::store::discard_replaced_derived_sidecar(&self.database_file)?;
         let stage_derived = crate::store::derived_store_path(&stage);
         if stage_derived.try_exists().map_err(io_unavailable)? {
             let target_derived = crate::store::derived_store_path(&self.database_file);
             fs::rename(&stage_derived, &target_derived).map_err(io_unavailable)?;
         }
-        let target_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
         remove_regular_file_if_present(&target_locator)?;
-        let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
-        if stage_locator.try_exists().map_err(io_unavailable)? {
+        if stage_has_locator {
             fs::rename(&stage_locator, &target_locator).map_err(io_unavailable)?;
+        } else if let Some(bytes) = saved_target_locator {
+            let _ = fs::write(&target_locator, bytes);
         }
         self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
         self.database_parent_guard.sync()?;

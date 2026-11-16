@@ -103,6 +103,7 @@ pub struct ApplyContractMigration {
     operation_id: ContractMigrationOperationId,
     artifacts: ContractMigrationArtifacts,
     confirmed_migration_hash: MigrationBundleHash,
+    offline: bool,
 }
 
 impl ApplyContractMigration {
@@ -117,7 +118,15 @@ impl ApplyContractMigration {
             operation_id,
             artifacts: ContractMigrationArtifacts::new(candidate_bundle, migration_bundle)?,
             confirmed_migration_hash,
+            offline: false,
         })
+    }
+
+    /// Selects explicit offline database drain mode (`MIG-007`) instead of online catch-up.
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
     }
 
     /// Returns the caller-stable migration operation identity.
@@ -132,6 +141,12 @@ impl ApplyContractMigration {
         self.confirmed_migration_hash
     }
 
+    /// Returns whether explicit `--offline` drain execution was requested.
+    #[must_use]
+    pub const fn offline(&self) -> bool {
+        self.offline
+    }
+
     pub(crate) fn request(&self, request_id: RequestId) -> v1::ApplyContractMigrationRequest {
         v1::ApplyContractMigrationRequest {
             request_id: request_id.into_bytes().to_vec(),
@@ -141,6 +156,7 @@ impl ApplyContractMigration {
             confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
                 as i32,
             confirmed_migration_hash: self.confirmed_migration_hash.into_bytes().to_vec(),
+            offline: self.offline,
         }
     }
 }
@@ -148,6 +164,111 @@ impl ApplyContractMigration {
 impl fmt::Debug for ApplyContractMigration {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("ApplyContractMigration([REDACTED_ARTIFACTS])")
+    }
+}
+
+/// Operator request pausing an active online contract migration (`MIG-024`).
+#[derive(Clone, Copy)]
+pub struct PauseContractMigration {
+    operation_id: Option<ContractMigrationOperationId>,
+}
+
+impl PauseContractMigration {
+    /// Targets either an explicit migration operation ID or the active migration on the selected database.
+    #[must_use]
+    pub const fn new(operation_id: Option<ContractMigrationOperationId>) -> Self {
+        Self { operation_id }
+    }
+
+    /// Returns the optional caller-stable migration operation identity.
+    #[must_use]
+    pub const fn operation_id(self) -> Option<ContractMigrationOperationId> {
+        self.operation_id
+    }
+
+    pub(crate) fn request(self, request_id: RequestId) -> v1::PauseContractMigrationRequest {
+        v1::PauseContractMigrationRequest {
+            request_id: request_id.into_bytes().to_vec(),
+            operation_id: self
+                .operation_id
+                .map_or_else(Vec::new, |id| id.into_bytes().to_vec()),
+        }
+    }
+}
+
+impl fmt::Debug for PauseContractMigration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PauseContractMigration([REDACTED])")
+    }
+}
+
+/// Operator request resuming a paused online contract migration (`MIG-024`).
+#[derive(Clone, Copy)]
+pub struct ResumeContractMigration {
+    operation_id: Option<ContractMigrationOperationId>,
+}
+
+impl ResumeContractMigration {
+    /// Targets either an explicit migration operation ID or the paused migration on the selected database.
+    #[must_use]
+    pub const fn new(operation_id: Option<ContractMigrationOperationId>) -> Self {
+        Self { operation_id }
+    }
+
+    /// Returns the optional caller-stable migration operation identity.
+    #[must_use]
+    pub const fn operation_id(self) -> Option<ContractMigrationOperationId> {
+        self.operation_id
+    }
+
+    pub(crate) fn request(self, request_id: RequestId) -> v1::ResumeContractMigrationRequest {
+        v1::ResumeContractMigrationRequest {
+            request_id: request_id.into_bytes().to_vec(),
+            operation_id: self
+                .operation_id
+                .map_or_else(Vec::new, |id| id.into_bytes().to_vec()),
+        }
+    }
+}
+
+impl fmt::Debug for ResumeContractMigration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ResumeContractMigration([REDACTED])")
+    }
+}
+
+/// Operator request aborting an active or paused online contract migration (`MIG-024`).
+#[derive(Clone, Copy)]
+pub struct AbortContractMigration {
+    operation_id: Option<ContractMigrationOperationId>,
+}
+
+impl AbortContractMigration {
+    /// Targets either an explicit migration operation ID or the active migration on the selected database.
+    #[must_use]
+    pub const fn new(operation_id: Option<ContractMigrationOperationId>) -> Self {
+        Self { operation_id }
+    }
+
+    /// Returns the optional caller-stable migration operation identity.
+    #[must_use]
+    pub const fn operation_id(self) -> Option<ContractMigrationOperationId> {
+        self.operation_id
+    }
+
+    pub(crate) fn request(self, request_id: RequestId) -> v1::AbortContractMigrationRequest {
+        v1::AbortContractMigrationRequest {
+            request_id: request_id.into_bytes().to_vec(),
+            operation_id: self
+                .operation_id
+                .map_or_else(Vec::new, |id| id.into_bytes().to_vec()),
+        }
+    }
+}
+
+impl fmt::Debug for AbortContractMigration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AbortContractMigration([REDACTED])")
     }
 }
 

@@ -4,28 +4,30 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::{
-    ApplicationInstallationOperationResult, ApplyContractMigrationRequest,
-    CheckContractMigrationRequest, ContractMigrationStartResult, ContractValidationResult,
-    CreateCapabilityInvocation, CreateCapabilityResult, CreateOfflineBackupRequest,
-    DeployContractRequest, DeployContractResult, DescribeEventRequest, DescribeEventResult,
-    DiscoverCommandToolsRequest, DiscoverCommandToolsResult, DiscoverResourcesRequest,
-    DiscoverResourcesResult, ExecuteCommandRequest, ExecuteCommandResult, ExplainCommandRequest,
-    ExplainCommandResult, GetActiveContractRequest, GetActiveContractResult,
-    GetApplicationInstallationRequest, GetApplicationInstallationResult, GetCommitRequest,
-    GetCommitResult, GetContractMigrationOperationRequest, GetContractMigrationOperationResult,
+    AbortContractMigrationRequest, ApplicationInstallationOperationResult,
+    ApplyContractMigrationRequest, CheckContractMigrationRequest, ContractMigrationStartResult,
+    ContractValidationResult, ControlContractMigrationResult, CreateCapabilityInvocation,
+    CreateCapabilityResult, CreateOfflineBackupRequest, DeployContractRequest,
+    DeployContractResult, DescribeEventRequest, DescribeEventResult, DiscoverCommandToolsRequest,
+    DiscoverCommandToolsResult, DiscoverResourcesRequest, DiscoverResourcesResult,
+    ExecuteCommandRequest, ExecuteCommandResult, ExplainCommandRequest, ExplainCommandResult,
+    GetActiveContractRequest, GetActiveContractResult, GetApplicationInstallationRequest,
+    GetApplicationInstallationResult, GetCommitRequest, GetCommitResult,
+    GetContractMigrationOperationRequest, GetContractMigrationOperationResult,
     GetContractVersionRequest, GetContractVersionResult, GetEntityRequest, GetEntityResult,
     GetOfflineMaintenanceOperationRequest, GetOfflineMaintenanceOperationResult,
     GetProjectionStatusRequest, GetProjectionStatusResult, GetReactiveWakeupResult, HealthContext,
     HealthRequest, HealthResult, InspectVectorStateRequest, InspectVectorStateResult,
     ListPendingOutboxDeliveriesRequest, ListPendingOutboxDeliveriesResult,
-    OfflineMaintenanceStartResult, QueryProjectionRequest, QueryProjectionResult,
-    RecoveryRestoreOfflineBackupInvocation, ReplayEventsRequest, ReplayEventsResult,
-    RequestContext, ResolveCommandOutcomeRequest, ResolveCommandOutcomeResult,
-    RestoreOfflineBackupInvocation, RetireOfflineBackupRequest, RevokeCapabilityRequest,
-    RevokeCapabilityResult, ScanCommitsRequest, ScanCommitsResult, ScanIndexRequest,
-    ScanIndexResult, ServiceResult, StartApplicationInstallationRequest, StatisticsRequest,
-    StatisticsResult, SubscribeToCommitsRequest, SubscribeToCommitsResult, TailEventsRequest,
-    TailEventsResult, TraceProvenanceRequest, TraceProvenanceResult, ValidateContractRequest,
+    OfflineMaintenanceStartResult, PauseContractMigrationRequest, QueryProjectionRequest,
+    QueryProjectionResult, RecoveryRestoreOfflineBackupInvocation, ReplayEventsRequest,
+    ReplayEventsResult, RequestContext, ResolveCommandOutcomeRequest, ResolveCommandOutcomeResult,
+    RestoreOfflineBackupInvocation, ResumeContractMigrationRequest, RetireOfflineBackupRequest,
+    RevokeCapabilityRequest, RevokeCapabilityResult, ScanCommitsRequest, ScanCommitsResult,
+    ScanIndexRequest, ScanIndexResult, ServiceResult, StartApplicationInstallationRequest,
+    StatisticsRequest, StatisticsResult, SubscribeToCommitsRequest, SubscribeToCommitsResult,
+    TailEventsRequest, TailEventsResult, TraceProvenanceRequest, TraceProvenanceResult,
+    ValidateContractRequest,
 };
 
 /// One boxed, sendable operation future used to keep service traits object-safe.
@@ -309,12 +311,33 @@ pub trait ContractMigrationApplication: Send + Sync {
         request: ApplyContractMigrationRequest,
     ) -> ServiceFuture<'_, ContractMigrationStartResult>;
 
-    /// Observes one caller-stable receipt after the selected database is ready.
+    /// Observes one caller-stable or latest receipt after the selected database is ready.
     fn get_contract_migration_operation(
         &self,
         context: RequestContext,
         request: GetContractMigrationOperationRequest,
     ) -> ServiceFuture<'_, GetContractMigrationOperationResult>;
+
+    /// Pauses an active online migration between bounded batches (`MIG-024`).
+    fn pause_contract_migration(
+        &self,
+        context: RequestContext,
+        request: PauseContractMigrationRequest,
+    ) -> ServiceFuture<'_, ControlContractMigrationResult>;
+
+    /// Resumes a paused online migration from the last committed journal batch (`MIG-024`).
+    fn resume_contract_migration(
+        &self,
+        context: RequestContext,
+        request: ResumeContractMigrationRequest,
+    ) -> ServiceFuture<'_, ControlContractMigrationResult>;
+
+    /// Aborts an active or paused online migration cleanly (`MIG-024`).
+    fn abort_contract_migration(
+        &self,
+        context: RequestContext,
+        request: AbortContractMigrationRequest,
+    ) -> ServiceFuture<'_, ControlContractMigrationResult>;
 }
 
 /// Policy-filtered exact application installation campaign orchestration.

@@ -1012,7 +1012,7 @@ pub struct MaintenanceOperationDeclaration {
 const GRPC_INGRESS: &[ServiceIngressKindV1] = &[ServiceIngressKindV1::Grpc];
 
 macro_rules! maintenance_declaration {
-    ($method:literal, $dto_request:literal, $dto_result:literal, $idempotency:ident) => {
+    ($method:literal, $dto_request:literal, $dto_result:literal, $permission:ident, $idempotency:ident) => {
         MaintenanceOperationDeclaration {
             method: concat!("riffdb.v1.AdminService/", $method),
             proto_request: concat!("riffdb.v1.", $method, "Request"),
@@ -1021,7 +1021,7 @@ macro_rules! maintenance_declaration {
             dto_result: concat!("riffdb_service::", $dto_result),
             bounds: STANDARD_EXCHANGE_BOUNDS,
             ingress: GRPC_INGRESS,
-            permission: CapabilityPermissionKindV1::AdministerCapabilities,
+            permission: CapabilityPermissionKindV1::$permission,
             idempotency: IdempotencyClass::$idempotency,
             output_redaction: OutputRedactionClass::OperatorProtected,
             audiences: OPERATOR_AUDIENCE,
@@ -1030,43 +1030,70 @@ macro_rules! maintenance_declaration {
     };
 }
 
-/// Exactly one declaration per public receipted offline-maintenance RPC, in
-/// `AdminService` method order.
-pub const MAINTENANCE_OPERATIONS: [MaintenanceOperationDeclaration; 6] = [
+/// Exactly one declaration per public receipted maintenance or online-migration
+/// control RPC, in `AdminService` method order.
+pub const MAINTENANCE_OPERATIONS: [MaintenanceOperationDeclaration; 9] = [
     maintenance_declaration!(
         "CreateOfflineBackup",
         "CreateOfflineBackupRequest",
         "OfflineMaintenanceStartResult",
+        AdministerCapabilities,
         IdempotentMutation
     ),
     maintenance_declaration!(
         "RestoreOfflineBackup",
         "RestoreOfflineBackupRequest",
         "OfflineMaintenanceStartResult",
+        AdministerCapabilities,
         IdempotentMutation
     ),
     maintenance_declaration!(
         "RestoreArchivedBackup",
         "RestoreArchivedBackupRequest",
         "OfflineMaintenanceStartResult",
+        AdministerCapabilities,
         IdempotentMutation
     ),
     maintenance_declaration!(
         "RetireOfflineBackup",
         "RetireOfflineBackupRequest",
         "OfflineMaintenanceStartResult",
+        AdministerCapabilities,
         IdempotentMutation
     ),
     maintenance_declaration!(
         "GetOfflineMaintenanceOperation",
         "GetOfflineMaintenanceOperationRequest",
         "GetOfflineMaintenanceOperationResult",
+        AdministerCapabilities,
         ReadOnly
     ),
     maintenance_declaration!(
         "StartOfflineStorageScrub",
         "StartOfflineStorageScrubRequest",
         "OfflineMaintenanceStartResult",
+        AdministerCapabilities,
+        IdempotentMutation
+    ),
+    maintenance_declaration!(
+        "PauseContractMigration",
+        "PauseContractMigrationRequest",
+        "ControlContractMigrationResult",
+        MigrateContract,
+        IdempotentMutation
+    ),
+    maintenance_declaration!(
+        "ResumeContractMigration",
+        "ResumeContractMigrationRequest",
+        "ControlContractMigrationResult",
+        MigrateContract,
+        IdempotentMutation
+    ),
+    maintenance_declaration!(
+        "AbortContractMigration",
+        "AbortContractMigrationRequest",
+        "ControlContractMigrationResult",
+        MigrateContract,
         IdempotentMutation
     ),
 ];
@@ -1153,10 +1180,12 @@ mod tests {
         for entry in MAINTENANCE_OPERATIONS {
             assert_eq!(maintenance_declaration(entry.method), Some(&entry));
             assert_eq!(entry.ingress, &[ServiceIngressKindV1::Grpc]);
-            assert_eq!(
-                entry.permission,
+            let expected_permission = if entry.method.ends_with("ContractMigration") {
+                CapabilityPermissionKindV1::MigrateContract
+            } else {
                 CapabilityPermissionKindV1::AdministerCapabilities
-            );
+            };
+            assert_eq!(entry.permission, expected_permission);
             assert_eq!(entry.audiences, OPERATOR_AUDIENCE);
             assert_eq!(
                 entry.output_redaction,

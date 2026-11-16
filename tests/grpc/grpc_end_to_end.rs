@@ -1582,6 +1582,24 @@ impl riffdb_service::ContractMigrationApplication for DeniedContractMigrationSer
         riffdb_service::GetContractMigrationOperationRequest,
         riffdb_service::GetContractMigrationOperationResult
     );
+    denied_operation!(
+        pause_contract_migration,
+        RequestContext,
+        riffdb_service::PauseContractMigrationRequest,
+        riffdb_service::ControlContractMigrationResult
+    );
+    denied_operation!(
+        resume_contract_migration,
+        RequestContext,
+        riffdb_service::ResumeContractMigrationRequest,
+        riffdb_service::ControlContractMigrationResult
+    );
+    denied_operation!(
+        abort_contract_migration,
+        RequestContext,
+        riffdb_service::AbortContractMigrationRequest,
+        riffdb_service::ControlContractMigrationResult
+    );
 }
 
 impl GrpcLifecycleRoute for ActiveRoute {

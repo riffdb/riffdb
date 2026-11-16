@@ -573,6 +573,11 @@ impl ProductionGraphBuilder {
         }
         if !bounded_clean_startup && outbox_destination.is_none() {
             outbox_health.refresh(&storage);
+        } else if bounded_clean_startup
+            && outbox_destination.is_none()
+            && let Ok(count) = storage.pending_outbox_delivery_count()
+        {
+            outbox_health.set_known(count > 0);
         }
         // No writer, projection worker, or pruning authority exists yet. The
         // all-or-nothing common-control batch therefore installs every fresh

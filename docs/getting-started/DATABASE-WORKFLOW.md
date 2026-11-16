@@ -153,10 +153,11 @@ riffdb push --generate
 
 A different or malformed value fails closed. Passing `--generate` refreshes the
 configured generated SDK bindings in the same step after deployment. Contract
-changes classified as
-requiring migration or incompatible are never deployed by `push`; after the
-same exact acceptance boundary, the command retains the candidate artifacts and
-points to `riffdb migrate plan`.
+changes classified as requiring migration are never applied implicitly by bare
+`push`; pass `--migrate` (`riffdb push --migrate --accept-lock <proposed-lock-hash>`)
+to execute the online catch-up migration through cutover and deploy updated
+query modules, reactive modules, and role bindings in a single command, or run
+`riffdb migrate plan` first to inspect the staged steps.
 
 ## Generate configured SDKs
 
@@ -200,24 +201,27 @@ database. Results distinguish `not_installed`, `exact`, and `different` and
 contain bounded symbolic names and lower-hex identities, never schema source or
 credentials.
 
-## Run a staged migration
+## Run and control an online migration
 
-The project wrappers preserve the existing migration gates:
+Project wrappers execute online catch-up migrations by default while live reads
+and writes remain open:
 
 ```bash
 riffdb migrate plan
 riffdb migrate check --operation-id <uuid-v7>
-riffdb migrate apply \
-  --operation-id <same-uuid-v7> \
-  --confirm-apply <exact-migration-hash>
-riffdb migrate operation <same-uuid-v7>
+riffdb migrate up
+riffdb migrate status
 ```
 
-`plan` is local and read-only. `check` is a read-only server preflight. `apply`
-requires the exact locked migration hash and preserves caller-stable outcome
-recovery. `operation` observes the retained operation after interruption or
-database restart. See [Contract Migrations](../contracts/MIGRATIONS.md) for the
-migration source and compatibility model.
+`plan` is local and read-only. `check` is a read-only server preflight. `up`
+runs the online four-phase migration through cutover by default (`--detach`
+starts in the background; `--offline` explicitly selects the drained offline
+path). Before cutover, operators with `MigrateContract` authority may run
+`riffdb migrate pause`, `riffdb migrate resume`, or `riffdb migrate abort`, and
+`riffdb migrate status` (`migration operation`) observes bounded progress and
+terminal receipts across restarts. See
+[Contract Migrations](../contracts/MIGRATIONS.md) for the online catch-up,
+multi-version serving window, and compatibility model.
 
 ## Operational requirements
 

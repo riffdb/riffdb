@@ -35971,6 +35971,21 @@ work_packages:
     scale: "Status polling and progress reporting return bounded fixed-size phase, batch, and lag summaries."
   human_review_triggers:
   - "`riffdb push --migrate` activates a migrated contract without deploying the application's updated `QueryModule`s, `ReactiveModule`s, and role bindings."
+  closure:
+    status: complete
+    completed_at: '2026-11-16'
+    requirements_satisfied:
+    - MIG-007
+    - MIG-024
+    evidence: ./scripts/acceptance --wp WP-940
+    decision: Implemented ADR-0352 Decision 3 across proto/gRPC, riffdb-service, riffdb-server, riffdb-storage-redb, riffdb-client-rust, riffdb-cli, and the public handbook so `riffdb migrate up` runs online by default with `--wait` progress telemetry and `status | pause | resume | abort` controls, and `riffdb push --migrate` / `riffdb application deploy --migrate` atomically complete online contract cutover plus `QueryModule`, `ReactiveModule`, and role deployment.
+    decisions_taken:
+    - Added `PauseContractMigration`, `ResumeContractMigration`, and `AbortContractMigration` (`MigrateContract`-gated, audited) plus latest-operation `GetContractMigrationOperation` resolution (`operation_id` optional) and online phase/lag telemetry (`online_phase`, `delta_commits_applied`, `lag_commits`, `catch_up_lagging`) across `proto/riffdb/v1/admin.proto`, `riffdb-operation-registry`, `riffdb-service`, `riffdb-api-grpc`, and `riffdb-client-rust`.
+    - Wired multi-database persistent `CutoverHoldRoute` and non-blocking `MultiDatabaseEvent::OnlineMigrationCutover` in `riffdb-server`, incremental `<stage>.locator.riffsnapshot` persistence (`build_or_extend_for_stage`) across migration cutover in `riffdb-storage-redb`, and bounded post-cutover worker readiness convergence polling in `riffdb-cli`.
+    - Defaulted `riffdb migrate up`, `riffdb migration apply`, `riffdb application deploy --migrate`, and `riffdb push --migrate` to online catch-up execution (`--wait` default, `--detach` and `--offline` opt-ins), added `riffdb migrate status | pause | resume | abort`, and unified `push --migrate` so one command completes online migration cutover and deploys updated `QueryModule`s, `ReactiveModule`s, and role bindings (`[breaking_client_cutover]` surfaced when `v_floor` advances).
+    - Updated `docs/contracts/MIGRATIONS.md`, `docs/getting-started/DATABASE-WORKFLOW.md`, and `docs/reference/CLI.md`, extended `scripts/check-handbook-recipes` (+ `--self-test` Canary 4), and added end-to-end boundary test `crates/riffdb-cli/tests/online_migration_workflow.rs` (`MIG-007`, `MIG-024`).
+    known_limitations: null
+    follow_ups: []
 - id: WP-941
   name: Durable format V2 SemVer decoupling, sub-second OnlineCompatibleAdvance, and single-node online epoch upgrade
   tier: guarantee

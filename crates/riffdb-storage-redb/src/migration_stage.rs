@@ -575,7 +575,11 @@ impl RedbContractMigrationStage {
         if self.ports.is_source_mode() {
             self.ports.checkpoint_journal_suffix_for_migration()?;
         }
-        crate::locator_snapshot::try_persist_for_shared(&self.ports.shared)?;
+        if self.ports.shared.is_native_file_backend_for_snapshot() {
+            let db_path = self.ports.shared.database_path_for_snapshot();
+            let access = self.ports.begin_composite_read()?;
+            crate::locator_snapshot::build_or_extend_for_stage(db_path, &access)?;
+        }
         locator_snapshot_digest(self.ports.shared.database_path_for_snapshot())
     }
 

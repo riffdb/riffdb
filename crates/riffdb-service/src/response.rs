@@ -25,32 +25,33 @@ use crate::{
     CompactResourceDescriptor, CompactResourceDescriptorRef, ConsumeContextualSubscriptionResult,
     ConsumeEventStreamResult, ConsumedEvent, ContextualHydration, ContextualWorkItem,
     ContractDescriptor, ContractMigrationOperationObservation, ContractMigrationStartResult,
-    ContractValidationResult, CreateCapabilityResult, CursorToken, DeclaredOutcomeView,
-    DeployContractResult, DeployQueryModuleResult, DeployReactiveModuleResult, DescribeEventResult,
-    DescribeSymbolicContractResult, DiscoverCommandToolsResult, DiscoverCommandToolsResultRef,
-    DiscoverResourcesResult, DiscoverResourcesResultRef, DiscoveryCatalogFence,
-    DiscoveryCatalogStateRef, DurableEventView, EntityView, EventConsumerMutationResult,
-    EventConsumerPublicStatus, EventConsumerStatus, EventDescriptor, EventFieldDescriptor,
-    EventPage, ExecuteCommandResult, ExecuteProjectedQueryResult, ExecuteSymbolicQueryResult,
-    ExplainCommandResult, ExplainSymbolicQueryResult, GeneratedSchemaIdentity,
-    GetActiveContractResult, GetApplicationExportResultV1, GetApplicationInstallationResult,
-    GetApplicationReimportResultV1, GetCommitResult, GetContractMigrationOperationResult,
-    GetContractVersionResult, GetEntityResult, GetOfflineMaintenanceOperationResult,
-    GetProjectionStatusResult, GetReactiveWakeupResult, HealthReport, HealthResult, IndexRowView,
-    IndexScanFence, InspectVectorStateResult, JournaledCommandResult,
-    ListPendingOutboxDeliveriesResult, LiveQueryPatchOperation, LiveQueryUpdate,
-    NamedQueryToolDescriptor, NamedQueryToolSchemaArtifact, NormalCreateCapabilityResult,
-    OfflineMaintenanceOperationObservation, OfflineMaintenanceStartResult, OperationSchemaArtifact,
-    OperationSchemaCatalog, OperationSchemaCatalogIdentity, OperationSchemaIdentity,
-    OutboxDeliverySummary, Page, ProjectionPageFence, ProjectionRow, ProjectionStatusSnapshot,
-    ProtectedEventConsumerStatus, ProvenanceClaimsView, ProvenanceView, QueryModuleInspection,
-    QueryProjectionResult, ReadOnlyCommandResult, ReplayEventsResult, ResolveCommandOutcomeResult,
-    ResourceDescriptor, ResourceDescriptorRef, RevokeCapabilityResult, ScanCommitsResult,
-    ScanIndexResult, SchemaBoundOutcomeRecord, SchemaBoundOutcomeValue, ServiceFailure,
-    StatisticsResult, SubscribeToCommitsResult, SymbolicDiagnostic, SymbolicEvent,
-    SymbolicEventField, SymbolicQueryIdentity, SymbolicQuerySchema, SymbolicResultField,
-    SymbolicResultRecord, TailEventsResult, TraceProvenanceResult, VectorModelVersionItem,
-    VectorStalenessItem, WatchLiveNamedQueryResult,
+    ContractValidationResult, ControlContractMigrationResult, CreateCapabilityResult, CursorToken,
+    DeclaredOutcomeView, DeployContractResult, DeployQueryModuleResult, DeployReactiveModuleResult,
+    DescribeEventResult, DescribeSymbolicContractResult, DiscoverCommandToolsResult,
+    DiscoverCommandToolsResultRef, DiscoverResourcesResult, DiscoverResourcesResultRef,
+    DiscoveryCatalogFence, DiscoveryCatalogStateRef, DurableEventView, EntityView,
+    EventConsumerMutationResult, EventConsumerPublicStatus, EventConsumerStatus, EventDescriptor,
+    EventFieldDescriptor, EventPage, ExecuteCommandResult, ExecuteProjectedQueryResult,
+    ExecuteSymbolicQueryResult, ExplainCommandResult, ExplainSymbolicQueryResult,
+    GeneratedSchemaIdentity, GetActiveContractResult, GetApplicationExportResultV1,
+    GetApplicationInstallationResult, GetApplicationReimportResultV1, GetCommitResult,
+    GetContractMigrationOperationResult, GetContractVersionResult, GetEntityResult,
+    GetOfflineMaintenanceOperationResult, GetProjectionStatusResult, GetReactiveWakeupResult,
+    HealthReport, HealthResult, IndexRowView, IndexScanFence, InspectVectorStateResult,
+    JournaledCommandResult, ListPendingOutboxDeliveriesResult, LiveQueryPatchOperation,
+    LiveQueryUpdate, NamedQueryToolDescriptor, NamedQueryToolSchemaArtifact,
+    NormalCreateCapabilityResult, OfflineMaintenanceOperationObservation,
+    OfflineMaintenanceStartResult, OperationSchemaArtifact, OperationSchemaCatalog,
+    OperationSchemaCatalogIdentity, OperationSchemaIdentity, OutboxDeliverySummary, Page,
+    ProjectionPageFence, ProjectionRow, ProjectionStatusSnapshot, ProtectedEventConsumerStatus,
+    ProvenanceClaimsView, ProvenanceView, QueryModuleInspection, QueryProjectionResult,
+    ReadOnlyCommandResult, ReplayEventsResult, ResolveCommandOutcomeResult, ResourceDescriptor,
+    ResourceDescriptorRef, RevokeCapabilityResult, ScanCommitsResult, ScanIndexResult,
+    SchemaBoundOutcomeRecord, SchemaBoundOutcomeValue, ServiceFailure, StatisticsResult,
+    SubscribeToCommitsResult, SymbolicDiagnostic, SymbolicEvent, SymbolicEventField,
+    SymbolicQueryIdentity, SymbolicQuerySchema, SymbolicResultField, SymbolicResultRecord,
+    TailEventsResult, TraceProvenanceResult, VectorModelVersionItem, VectorStalenessItem,
+    WatchLiveNamedQueryResult,
 };
 
 /// Exact POC ceiling for one API-neutral unary result or visible stream item.
@@ -1968,6 +1969,9 @@ impl ServiceResponseCharge for ContractMigrationOperationObservation {
                     .len(),
             )?;
         }
+        if self.online_progress().is_some() {
+            charge.fields(6)?;
+        }
         Ok(charge.finish())
     }
 }
@@ -1984,6 +1988,19 @@ impl ServiceResponseCharge for ContractMigrationStartResult {
 }
 
 impl ServiceResponseCharge for GetContractMigrationOperationResult {
+    fn service_response_charge_v1(
+        &self,
+    ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
+        let mut charge = ChargeAccumulator::message();
+        charge.fields(1)?;
+        if let Self::Found(operation) = self {
+            charge.nested(operation.as_ref())?;
+        }
+        Ok(charge.finish())
+    }
+}
+
+impl ServiceResponseCharge for ControlContractMigrationResult {
     fn service_response_charge_v1(
         &self,
     ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
@@ -2634,6 +2651,7 @@ seal_response_types!(
     ContractMigrationOperationObservation,
     ContractMigrationStartResult,
     GetContractMigrationOperationResult,
+    ControlContractMigrationResult,
     ApplicationInstallationOperationResult,
     GetApplicationInstallationResult,
     ApplicationExportOperationV1,

@@ -82,6 +82,9 @@ service AdminService {
   rpc CheckContractMigration(CheckContractMigrationRequest) returns (CheckContractMigrationResponse);
   rpc ApplyContractMigration(ApplyContractMigrationRequest) returns (ApplyContractMigrationResponse);
   rpc GetContractMigrationOperation(GetContractMigrationOperationRequest) returns (GetContractMigrationOperationResponse);
+  rpc PauseContractMigration(PauseContractMigrationRequest) returns (PauseContractMigrationResponse);
+  rpc ResumeContractMigration(ResumeContractMigrationRequest) returns (ResumeContractMigrationResponse);
+  rpc AbortContractMigration(AbortContractMigrationRequest) returns (AbortContractMigrationResponse);
   rpc StartApplicationInstallation(StartApplicationInstallationRequest) returns (StartApplicationInstallationResponse);
   rpc GetApplicationInstallation(GetApplicationInstallationRequest) returns (GetApplicationInstallationResponse);
   rpc StartApplicationExport(StartApplicationExportRequest) returns (StartApplicationExportResponse);

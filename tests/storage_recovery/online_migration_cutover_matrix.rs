@@ -952,6 +952,7 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
                 confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
                     as i32,
                 confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
             },
             &app_meta,
         )
@@ -1092,6 +1093,7 @@ async fn real_daemon_gate_b_c_rekey_and_retire_fences_retired_predecessor_writes
                 confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
                     as i32,
                 confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
             },
             &app_meta,
         )
@@ -1245,6 +1247,7 @@ async fn real_daemon_live_delta_violation_aborts_to_failed_closed_and_follower_d
                 confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
                     as i32,
                 confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
             },
             &app_meta,
         )

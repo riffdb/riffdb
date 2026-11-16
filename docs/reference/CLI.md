@@ -212,21 +212,37 @@ Options:
       --database <DATABASE>
 
       --migrate
-          Runs staged contract migration check and confirmed apply when the successor requires migration
+          Runs online catch-up contract migration through cutover and immediately deploys modules and roles
+      --offline
+          Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`)
       --output <human|json|json-v2>
           [possible values: human, json, json-v2]
       --max-attempts <1..10>
 
+      --provision-role <ROLE>
+          Provisions or reconciles the named application role during deployment
       --credential-file <PATH>
 
+      --tenant <TENANT>
+          Tenant identifier for a tenant-scoped provisioned role
+      --lifetime-seconds <SECONDS>
+          Requested bearer credential lifetime in seconds when provisioning a role [default: 2592000]
       --tls-trust-root <PATH>
 
+      --replace-role-credential
+          Rotates the retained application credential when the lock or role identity changed
       --tls-server-name <SERVER_NAME>
 
+      --deployment-dir <PATH>
+          External directory for per-database deployment state and credentials
       --tls-client-cert <PATH>
 
+      --credential-output <PATH>
+          Explicit output path for the provisioned role bearer credential file (mode 0600)
       --tls-client-key <PATH>
 
+      --environment <ENVIRONMENT>
+          Target deployment environment override for the provisioned role
   -h, --help
           Print help
 ```
@@ -344,7 +360,11 @@ Commands:
   plan       Prints the exact read-only migration plan for the project lock
   check      Runs one read-only server preflight for the exact project migration
   apply      Applies one exact project migration after hash confirmation
-  up         Runs server preflight check and confirmed apply in one step for the exact project migration
+  up         Runs online catch-up migration (waiting through cutover by default) for the exact project migration
+  status     Observes the active/latest (or explicit `--operation-id`) project migration with live progress
+  pause      Pauses an active online project migration between bounded batches (`MIG-024`)
+  resume     Resumes a paused online project migration from the last committed journal batch (`MIG-024`)
+  abort      Aborts an active or paused online project migration cleanly (`MIG-024`)
   operation  Observes one caller-stable project migration operation
 
 Options:
@@ -444,7 +464,11 @@ Commands:
   plan       Prints the exact read-only migration plan for a locked application
   check      Runs one read-only server preflight for the exact locked migration
   apply      Applies one exact locked migration after explicit hash confirmation
-  up         Runs server preflight check and confirmed apply in one step for the exact locked migration
+  up         Runs online catch-up migration (waiting through cutover by default) for the exact locked migration
+  status     Observes the active/latest (or explicit `--operation-id`) migration operation with live progress
+  pause      Pauses an active online migration between bounded batches (`MIG-024`)
+  resume     Resumes a paused online migration from the last committed journal batch (`MIG-024`)
+  abort      Aborts an active or paused online migration cleanly (`MIG-024`)
   operation  Observes one caller-stable migration operation after the database reopens
 
 Options:
@@ -1133,26 +1157,147 @@ Usage: riffdb migrate apply [OPTIONS] --operation-id <UUIDV7> --confirm-apply <6
 
 Options:
       --config <PATH>
+
       --operation-id <UUIDV7>
+
       --confirm-apply <64_LOWERCASE_HEX_HASH>
+
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --database <DATABASE>
+
+      --offline
+          Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`)
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+
+      --credential-file <PATH>
+
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
+```
+
+#### `riffdb migrate up`
+
+```text
+Runs online catch-up migration (waiting through cutover by default) for the exact project migration
+
+Usage: riffdb migrate up [OPTIONS]
+
+Options:
+      --config <PATH>
+
+      --operation-id <UUIDV7>
+
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --wait
+          Waits for migration completion and streams bounded live progress (default unless --detach)
+      --database <DATABASE>
+
+      --detach
+          Returns immediately after durable migration acceptance without waiting for cutover
+      --offline
+          Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`)
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+
+      --credential-file <PATH>
+
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
+```
+
+#### `riffdb migrate status`
+
+```text
+Observes the active/latest (or explicit `--operation-id`) project migration with live progress
+
+Usage: riffdb migrate status [OPTIONS]
+
+Options:
+      --config <PATH>
+      --operation-id <UUIDV7>
       --endpoint <HTTP_OR_HTTPS_ENDPOINT>
       --database <DATABASE>
-      --output <human|json|json-v2>            [possible values: human, json, json-v2]
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
       --max-attempts <1..10>
       --credential-file <PATH>
       --tls-trust-root <PATH>
       --tls-server-name <SERVER_NAME>
       --tls-client-cert <PATH>
       --tls-client-key <PATH>
-  -h, --help                                   Print help
+  -h, --help                               Print help
 ```
 
-#### `riffdb migrate up`
+#### `riffdb migrate pause`
 
 ```text
-Runs server preflight check and confirmed apply in one step for the exact project migration
+Pauses an active online project migration between bounded batches (`MIG-024`)
 
-Usage: riffdb migrate up [OPTIONS]
+Usage: riffdb migrate pause [OPTIONS]
+
+Options:
+      --config <PATH>
+      --operation-id <UUIDV7>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb migrate resume`
+
+```text
+Resumes a paused online project migration from the last committed journal batch (`MIG-024`)
+
+Usage: riffdb migrate resume [OPTIONS]
+
+Options:
+      --config <PATH>
+      --operation-id <UUIDV7>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb migrate abort`
+
+```text
+Aborts an active or paused online project migration cleanly (`MIG-024`)
+
+Usage: riffdb migrate abort [OPTIONS]
 
 Options:
       --config <PATH>
@@ -1505,6 +1650,10 @@ Options:
           Unix domain socket path written into driverd.toml and .env when emitting driver configuration
       --environment <ENVIRONMENT>
           Target deployment environment override for the provisioned role (or selects a matching role when --provision-role is omitted)
+      --migrate
+          Runs online catch-up contract migration through cutover before deploying modules and roles (`MIG-024`)
+      --offline
+          Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`)
   -h, --help
           Print help
 ```
@@ -1594,37 +1743,162 @@ Applies one exact locked migration after explicit hash confirmation
 Usage: riffdb migration apply [OPTIONS] --operation-id <UUIDV7> --confirm-apply <64_LOWERCASE_HEX_HASH>
 
 Options:
-      --application <APPLICATION_SOURCE>       [default: riffdb.application.json]
+      --application <APPLICATION_SOURCE>
+          [default: riffdb.application.json]
       --config <PATH>
+
       --endpoint <HTTP_OR_HTTPS_ENDPOINT>
-      --lock <APPLICATION_LOCK>                [default: riffdb.application.lock.json]
+
+      --lock <APPLICATION_LOCK>
+          [default: riffdb.application.lock.json]
       --database <DATABASE>
+
       --operation-id <UUIDV7>
+
       --confirm-apply <64_LOWERCASE_HEX_HASH>
-      --output <human|json|json-v2>            [possible values: human, json, json-v2]
+
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+
+      --offline
+          Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`)
+      --credential-file <PATH>
+
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
+```
+
+#### `riffdb migration up`
+
+```text
+Runs online catch-up migration (waiting through cutover by default) for the exact locked migration
+
+Usage: riffdb migration up [OPTIONS]
+
+Options:
+      --application <APPLICATION_SOURCE>
+          [default: riffdb.application.json]
+      --config <PATH>
+
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --lock <APPLICATION_LOCK>
+          [default: riffdb.application.lock.json]
+      --database <DATABASE>
+
+      --operation-id <UUIDV7>
+
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --wait
+          Waits for migration completion and streams bounded live progress (default unless --detach)
+      --detach
+          Returns immediately after durable migration acceptance without waiting for cutover
+      --max-attempts <1..10>
+
+      --credential-file <PATH>
+
+      --offline
+          Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`)
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
+```
+
+#### `riffdb migration status`
+
+```text
+Observes the active/latest (or explicit `--operation-id`) migration operation with live progress
+
+Usage: riffdb migration status [OPTIONS]
+
+Options:
+      --config <PATH>
+      --operation-id <UUIDV7>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
       --max-attempts <1..10>
       --credential-file <PATH>
       --tls-trust-root <PATH>
       --tls-server-name <SERVER_NAME>
       --tls-client-cert <PATH>
       --tls-client-key <PATH>
-  -h, --help                                   Print help
+  -h, --help                               Print help
 ```
 
-#### `riffdb migration up`
+#### `riffdb migration pause`
 
 ```text
-Runs server preflight check and confirmed apply in one step for the exact locked migration
+Pauses an active online migration between bounded batches (`MIG-024`)
 
-Usage: riffdb migration up [OPTIONS]
+Usage: riffdb migration pause [OPTIONS]
 
 Options:
-      --application <APPLICATION_SOURCE>   [default: riffdb.application.json]
       --config <PATH>
-      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
-      --lock <APPLICATION_LOCK>            [default: riffdb.application.lock.json]
-      --database <DATABASE>
       --operation-id <UUIDV7>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb migration resume`
+
+```text
+Resumes a paused online migration from the last committed journal batch (`MIG-024`)
+
+Usage: riffdb migration resume [OPTIONS]
+
+Options:
+      --config <PATH>
+      --operation-id <UUIDV7>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb migration abort`
+
+```text
+Aborts an active or paused online migration cleanly (`MIG-024`)
+
+Usage: riffdb migration abort [OPTIONS]
+
+Options:
+      --config <PATH>
+      --operation-id <UUIDV7>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
       --output <human|json|json-v2>        [possible values: human, json, json-v2]
       --max-attempts <1..10>
       --credential-file <PATH>
