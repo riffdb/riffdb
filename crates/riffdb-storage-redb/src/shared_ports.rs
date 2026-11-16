@@ -186,6 +186,94 @@ impl RedbSharedPorts {
             .advance_acknowledgement(hold)
     }
 
+    /// Pins a non-V3-sequence-consuming online migration source hold at the
+    /// current validated `Changelog V3` tail (`MIG-021`) so live V3 receipt and
+    /// application-commit reclamation never prune `anchor_seq` while staging or
+    /// delta catch-up is active.
+    pub fn pin_online_migration_source_hold_v3(
+        &self,
+        hold_id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    ) -> Result<
+        (
+            riffdb_storage_api::ChangelogHistoryStateV3,
+            Option<CommitSequence>,
+        ),
+        riffdb_storage_api::ChangelogCursorErrorV3,
+    > {
+        let access = self.operational().begin_composite_read()?;
+        let history = crate::changelog_v3_cursor::history(&access)?;
+        let application_frontier = access.application_frontier()?;
+        drop(crate::changelog_v3_cursor::open(
+            &access,
+            history.lineage(),
+            history.tail(),
+        )?);
+        self.0.derived_source_pins.register_migration_hold(
+            hold_id,
+            history.lineage(),
+            history.tail(),
+            application_frontier,
+        )?;
+        Ok((history, application_frontier))
+    }
+
+    /// Restores or advances an existing online migration source hold after a
+    /// process restart or delta catch-up pass, proving that the requested V3
+    /// point is still retained in `HISTORY`.
+    pub fn restore_online_migration_source_hold_v3(
+        &self,
+        hold_id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        point: riffdb_storage_api::ChangelogHistoryPointV3,
+        application_frontier: Option<CommitSequence>,
+    ) -> Result<(), riffdb_storage_api::ChangelogCursorErrorV3> {
+        let access = self.operational().begin_composite_read()?;
+        let current = crate::changelog_v3_cursor::history(&access)?;
+        if current.lineage() != lineage {
+            return Err(riffdb_storage_api::ChangelogCursorErrorV3::ForeignLineage);
+        }
+        drop(crate::changelog_v3_cursor::open(&access, lineage, point)?);
+        self.0.derived_source_pins.register_migration_hold(
+            hold_id,
+            lineage,
+            point,
+            application_frontier,
+        )?;
+        Ok(())
+    }
+
+    /// Releases an online migration source hold when migration completes,
+    /// aborts, or fails closed (`MIG-021`, `MIG-022`).
+    pub fn release_online_migration_source_hold_v3(
+        &self,
+        hold_id: &riffdb_storage_api::ReplicationSourceHoldIdV1,
+    ) -> Result<bool, StorageError> {
+        self.0.derived_source_pins.release_migration_hold(hold_id)
+    }
+
+    /// Inspects an active online migration source hold registered on this handle.
+    pub fn online_migration_source_hold_v3(
+        &self,
+        hold_id: &riffdb_storage_api::ReplicationSourceHoldIdV1,
+    ) -> Result<
+        Option<(
+            riffdb_storage_api::ChangelogLineageV3,
+            riffdb_storage_api::ChangelogHistoryPointV3,
+            Option<CommitSequence>,
+        )>,
+        StorageError,
+    > {
+        Ok(self
+            .0
+            .derived_source_pins
+            .migration_hold(hold_id)?
+            .map(|entry| (entry.lineage, entry.point, entry.application_frontier)))
+    }
+
+    pub(crate) fn shared_redb(&self) -> &Arc<SharedRedb> {
+        &self.0
+    }
+
     #[doc(hidden)]
     pub fn record_application_commit_sequence_for_test(
         &self,

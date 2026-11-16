@@ -2,26 +2,37 @@
 //! These pins grant reads only. Restart falls back to the validated checkpoint
 //! and available history; no process-local claim is persisted as replay proof.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use riffdb_storage_api::{
     ChangelogCursorErrorV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
-    ChangelogReceiptCursorV3, StorageError, StorageErrorKind,
+    ChangelogReceiptCursorV3, ReplicationSourceHoldIdV1, StorageError, StorageErrorKind,
 };
+use riffdb_types::CommitSequence;
 
 use crate::error::storage_error;
 use crate::store::RedbReadAccess;
 
 const MAX_DERIVED_SOURCE_PINS: usize = 2048;
+const MAX_ONLINE_MIGRATION_HOLDS: usize = 64;
 
 struct Position {
     lineage: ChangelogLineageV3,
     point: ChangelogHistoryPointV3,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OnlineMigrationHoldEntry {
+    pub(crate) lineage: ChangelogLineageV3,
+    pub(crate) point: ChangelogHistoryPointV3,
+    pub(crate) application_frontier: Option<CommitSequence>,
+}
+
 #[derive(Default)]
 struct Pins {
     live: Vec<Weak<Position>>,
+    migration_holds: BTreeMap<ReplicationSourceHoldIdV1, OnlineMigrationHoldEntry>,
     // A reclamation reservation is conservative even when its engine outcome
     // is unknown. No later registration may retroactively veto that deletion.
     reserved_floor: Option<(ChangelogLineageV3, ChangelogHistoryPointV3)>,
@@ -52,6 +63,65 @@ impl DerivedSourcePins {
         Ok(position)
     }
 
+    pub(crate) fn register_migration_hold(
+        &self,
+        hold_id: ReplicationSourceHoldIdV1,
+        lineage: ChangelogLineageV3,
+        point: ChangelogHistoryPointV3,
+        application_frontier: Option<CommitSequence>,
+    ) -> Result<(), StorageError> {
+        let mut pins = self.0.lock().map_err(|_| integrity())?;
+        if pins
+            .reserved_floor
+            .is_some_and(|(owner, floor)| owner == lineage && point.sequence() < floor.sequence())
+        {
+            return Err(storage_error(StorageErrorKind::HistoryPruned));
+        }
+        if !pins.migration_holds.contains_key(&hold_id)
+            && pins.migration_holds.len() >= MAX_ONLINE_MIGRATION_HOLDS
+        {
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
+        }
+        pins.migration_holds.insert(
+            hold_id,
+            OnlineMigrationHoldEntry {
+                lineage,
+                point,
+                application_frontier,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn release_migration_hold(
+        &self,
+        hold_id: &ReplicationSourceHoldIdV1,
+    ) -> Result<bool, StorageError> {
+        let mut pins = self.0.lock().map_err(|_| integrity())?;
+        Ok(pins.migration_holds.remove(hold_id).is_some())
+    }
+
+    pub(crate) fn migration_hold(
+        &self,
+        hold_id: &ReplicationSourceHoldIdV1,
+    ) -> Result<Option<OnlineMigrationHoldEntry>, StorageError> {
+        let pins = self.0.lock().map_err(|_| integrity())?;
+        Ok(pins.migration_holds.get(hold_id).copied())
+    }
+
+    pub(crate) fn migration_application_floor_in_incarnation(
+        &self,
+        incarnation: u64,
+    ) -> Result<Option<u64>, StorageError> {
+        let pins = self.0.lock().map_err(|_| integrity())?;
+        Ok(pins
+            .migration_holds
+            .values()
+            .filter(|entry| entry.lineage.history_incarnation() == incarnation)
+            .map(|entry| entry.application_frontier.map_or(0, CommitSequence::get))
+            .min())
+    }
+
     pub(crate) fn reclamation(&self) -> Result<Reclamation<'_>, StorageError> {
         self.0.lock().map(Reclamation).map_err(|_| integrity())
     }
@@ -64,13 +134,27 @@ pub(crate) struct Reclamation<'a>(MutexGuard<'a, Pins>);
 impl Reclamation<'_> {
     pub(crate) fn oldest(&mut self, lineage: ChangelogLineageV3) -> Option<u64> {
         self.0.live.retain(|pin| pin.strong_count() != 0);
-        self.0
+        let live_oldest = self
+            .0
             .live
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|pin| pin.lineage == lineage)
             .map(|pin| pin.point.sequence().get())
-            .min()
+            .min();
+        let migration_oldest = self
+            .0
+            .migration_holds
+            .values()
+            .filter(|entry| entry.lineage == lineage)
+            .map(|entry| entry.point.sequence().get())
+            .min();
+        match (live_oldest, migration_oldest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     pub(crate) fn reserve(&mut self, lineage: ChangelogLineageV3, floor: ChangelogHistoryPointV3) {

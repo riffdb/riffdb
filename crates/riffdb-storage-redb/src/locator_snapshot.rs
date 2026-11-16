@@ -557,7 +557,7 @@ pub(crate) fn persist_for_shared(shared: &SharedRedb) {
     let _ = try_persist_for_shared(shared);
 }
 
-fn try_persist_for_shared(shared: &SharedRedb) -> Result<(), StorageError> {
+pub(crate) fn try_persist_for_shared(shared: &SharedRedb) -> Result<(), StorageError> {
     if !shared.is_native_file_backend_for_snapshot() {
         return Ok(());
     }
@@ -632,6 +632,18 @@ fn try_persist_for_shared(shared: &SharedRedb) -> Result<(), StorageError> {
         segments,
     };
     write_locator_snapshot_atomic(shared.database_path_for_snapshot(), &snapshot)
+}
+
+/// Reads the raw `<db>.locator.riffsnapshot` sidecar bytes when present (`ADR-0335`, `ADR-0352`).
+pub(crate) fn read_locator_snapshot_bytes(
+    database_path: &Path,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    let path = locator_snapshot_path(database_path);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
+    }
 }
 
 fn record_snapshot_fallback(_reason: &'static str) {}

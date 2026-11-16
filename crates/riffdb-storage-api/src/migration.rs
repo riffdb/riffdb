@@ -5,8 +5,8 @@ use std::fmt;
 
 use riffdb_types::{
     AdministrationSequence, CanonicalValueHash, CommitSequence, ContractBundleHash,
-    ContractMigrationValidationDigest, EntityTypeId, IndexId, MigrationBundleHash, ProjectionId,
-    hash_canonical_value,
+    ContractMigrationValidationDigest, EntityTypeId, IndexEntryKey, IndexId, MigrationBundleHash,
+    ProjectionId, hash_canonical_value,
 };
 
 use crate::{
@@ -283,6 +283,7 @@ pub struct MigrationRowMutation {
     expected: MigrationRowEvidence,
     post_image: Option<StoredEntityRecordV1>,
     retire_source: bool,
+    obsolete_indexes: Vec<IndexEntryKey>,
     rebuilt_indexes: Vec<StoredIndexEntryV2>,
 }
 
@@ -305,6 +306,7 @@ impl MigrationRowMutation {
             expected,
             post_image,
             retire_source: false,
+            obsolete_indexes: Vec::new(),
             rebuilt_indexes,
         })
     }
@@ -315,8 +317,28 @@ impl MigrationRowMutation {
             expected,
             post_image: None,
             retire_source: true,
+            obsolete_indexes: Vec::new(),
             rebuilt_indexes: Vec::new(),
         }
+    }
+
+    /// Attaches canonical schema-derived obsolete index keys belonging to the source target.
+    pub fn with_obsolete_indexes(
+        mut self,
+        obsolete_indexes: Vec<IndexEntryKey>,
+    ) -> Result<Self, MigrationStageError> {
+        let source_entity_key = self.expected.source().target().key().as_bytes();
+        if obsolete_indexes
+            .iter()
+            .any(|key| !key.as_bytes().ends_with(source_entity_key))
+            || obsolete_indexes
+                .windows(2)
+                .any(|pair| pair[0].as_bytes() >= pair[1].as_bytes())
+        {
+            return Err(MigrationStageError::Integrity);
+        }
+        self.obsolete_indexes = obsolete_indexes;
+        Ok(self)
     }
 
     /// Borrows exact source evidence.
@@ -341,6 +363,12 @@ impl MigrationRowMutation {
     #[must_use]
     pub const fn removes_source_indexes(&self) -> bool {
         self.post_image.is_some() || self.retire_source
+    }
+
+    /// Borrows schema-derived predecessor index keys to delete in `O(entity_indexes)`.
+    #[must_use]
+    pub fn obsolete_indexes(&self) -> &[IndexEntryKey] {
+        &self.obsolete_indexes
     }
 
     /// Borrows complete successor index post-images.

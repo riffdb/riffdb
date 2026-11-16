@@ -19,8 +19,8 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{
     AggregateTypeId, CanonicalList, CanonicalRecord, CanonicalValue, ContractBundleHash,
-    ContractMigrationValidationDigest, EntityTypeId, EnumTypeId, EnumVariantId, FieldId, IndexId,
-    MigrationBundleHash, hash_contract_migration_validation,
+    ContractMigrationValidationDigest, EntityTypeId, EnumTypeId, EnumVariantId, FieldId,
+    IndexEntryKey, IndexId, MigrationBundleHash, hash_contract_migration_validation,
 };
 
 use crate::ValidatedContractBundle;
@@ -240,6 +240,7 @@ impl MigrationUniqueFact {
 pub struct PreparedMigrationRow {
     source: StoredEntityRecordV1,
     post_image: Option<StoredEntityRecordV1>,
+    obsolete_indexes: Vec<IndexEntryKey>,
     rebuilt_indexes: Vec<StoredIndexEntryV2>,
     relationships: Vec<MigrationRelationshipFact>,
     unique_keys: Vec<MigrationUniqueFact>,
@@ -287,6 +288,12 @@ impl PreparedMigrationRow {
     #[must_use]
     pub const fn post_image(&self) -> Option<&StoredEntityRecordV1> {
         self.post_image.as_ref()
+    }
+
+    /// Schema-derived predecessor index keys to delete in `O(entity_indexes)`.
+    #[must_use]
+    pub fn obsolete_indexes(&self) -> &[IndexEntryKey] {
+        &self.obsolete_indexes
     }
 
     /// Newly derived successor index rows.
@@ -938,9 +945,12 @@ impl ValidatedMigrationPlan {
             }
         }
         if self.retired_entities.contains(&entity_id) {
+            let obsolete_indexes =
+                derive_obsolete_indexes(self, &row, parent_entity, &parent_fields, true)?;
             return Ok(PreparedMigrationRow {
                 source: row,
                 post_image: None,
+                obsolete_indexes,
                 rebuilt_indexes: Vec::new(),
                 relationships: Vec::new(),
                 unique_keys: Vec::new(),
@@ -1104,6 +1114,8 @@ impl ValidatedMigrationPlan {
             None
         };
         let partition = derive_partition(self, entity_id, &effective)?;
+        let obsolete_indexes =
+            derive_obsolete_indexes(self, &row, parent_entity, &parent_fields, changed)?;
         let rebuilt_indexes = derive_indexes(
             self,
             candidate_entity,
@@ -1117,6 +1129,7 @@ impl ValidatedMigrationPlan {
         Ok(PreparedMigrationRow {
             source: row,
             post_image,
+            obsolete_indexes,
             rebuilt_indexes,
             relationships,
             unique_keys,
@@ -1266,6 +1279,7 @@ impl ValidatedMigrationPlan {
         Ok(PreparedMigrationRow {
             source: row.clone(),
             post_image: None,
+            obsolete_indexes: Vec::new(),
             rebuilt_indexes,
             relationships,
             unique_keys,
@@ -2302,6 +2316,78 @@ fn derive_partition(
         .partition_schema()
         .encode_partition(&[value])
         .map_err(|_| MigrationFinding::new(migration_finding_code::INVALID_ROW).entity(entity))
+}
+
+fn derive_obsolete_indexes(
+    plan: &ValidatedMigrationPlan,
+    row: &StoredEntityRecordV1,
+    parent_entity: &EntitySchema,
+    parent_fields: &CanonicalRecord,
+    remove_all: bool,
+) -> Result<Vec<IndexEntryKey>, MigrationFinding> {
+    let required = plan.rebuilt_indexes.get(&parent_entity.id());
+    if !remove_all && required.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut keys = BTreeSet::new();
+    let collect_entity_indexes = |entity: &EntitySchema,
+                                  record: &CanonicalRecord,
+                                  keys: &mut BTreeSet<IndexEntryKey>|
+     -> Result<(), MigrationFinding> {
+        for index in entity
+            .indexes()
+            .iter()
+            .filter(|index| remove_all || required.is_some_and(|ids| ids.contains(&index.id())))
+        {
+            let index_id = index.id();
+            let values = riffdb_contract_ir::encode_operational_index_values_v1(index, record)
+                .map_err(|_| {
+                    MigrationFinding::new(migration_finding_code::INDEX_INVALID)
+                        .entity(entity.id())
+                        .with_index(index_id)
+                })?;
+            let key = index
+                .key_schema()
+                .encode_index(&values, row.target().key().clone())
+                .map_err(|_| {
+                    MigrationFinding::new(migration_finding_code::INDEX_INVALID)
+                        .entity(entity.id())
+                        .with_index(index_id)
+                })?;
+            keys.insert(key);
+        }
+        Ok(())
+    };
+
+    collect_entity_indexes(parent_entity, parent_fields, &mut keys)?;
+    if (row.schema_binding().contract_version() != plan.parent.contract_version()
+        || row.schema_binding().bundle_hash() != plan.parent.bundle_hash())
+        && let Some(proof) = plan.parent_lineage.as_ref()
+        && let Some((_, writer)) = proof.exact_binding_member(row.schema_binding())
+        && let Some(writer_entity) = writer.bundle().schema().entity(parent_entity.id())
+    {
+        let writer_fields = writer_entity
+            .record()
+            .fields()
+            .iter()
+            .map(|field| {
+                if let Some(value) = field_value(row.fields(), field.id()) {
+                    return Ok((field.id(), value.clone()));
+                }
+                if field.value_type().is_optional() {
+                    return Ok((field.id(), CanonicalValue::Null));
+                }
+                Err(MigrationFinding::new(migration_finding_code::INVALID_ROW)
+                    .entity(writer_entity.id())
+                    .with_field(field.id()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let writer_record = CanonicalRecord::new(writer_fields).map_err(|_| {
+            MigrationFinding::new(migration_finding_code::INVALID_ROW).entity(writer_entity.id())
+        })?;
+        collect_entity_indexes(writer_entity, &writer_record, &mut keys)?;
+    }
+    Ok(keys.into_iter().collect())
 }
 
 fn derive_indexes(

@@ -798,6 +798,11 @@ impl RedbOperationalPorts {
             .source_prefix_pins()
             .application_floor_in_incarnation(prepared.incarnation)?
             .is_some_and(|floor| prepared.last > floor)
+            || self
+                .shared
+                .derived_source_pins
+                .migration_application_floor_in_incarnation(prepared.incarnation)?
+                .is_some_and(|floor| prepared.last > floor)
         {
             phases.plan_us = elapsed_us(validating, std::time::Instant::now());
             access.abort()?;
@@ -920,6 +925,11 @@ impl RedbOperationalPorts {
             .source_prefix_pins()
             .application_floor_in_incarnation(incarnation)?
             .is_some_and(|floor| plan.last > floor)
+            || self
+                .shared
+                .derived_source_pins
+                .migration_application_floor_in_incarnation(incarnation)?
+                .is_some_and(|floor| plan.last > floor)
         {
             access.abort()?;
             return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::Fenced(

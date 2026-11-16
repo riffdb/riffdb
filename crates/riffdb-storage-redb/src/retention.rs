@@ -1371,12 +1371,21 @@ fn staged_migration_frozen_frontier(
         .map_err(table_error)?;
     let mut min_frontier: Option<u64> = None;
     for entry in journal.iter().map_err(precommit_storage_error)? {
-        let (_, value) = entry.map_err(precommit_storage_error)?;
-        let item =
-            riffdb_storage_api::proto_codec::decode_contract_migration_journal_v1(value.value())
-                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        let row = item.into_parts().0;
-        if let Some(frontier) = row.frozen_application_frontier() {
+        let (key, value) = entry.map_err(precommit_storage_error)?;
+        let frontier = if crate::keys::is_contract_migration_journal_v2_key(key.value()) {
+            let row = riffdb_storage_api::StoredContractMigrationJournalV2::decode_canonical(
+                value.value(),
+            )
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+            row.frozen_application_frontier()
+        } else {
+            let item = riffdb_storage_api::proto_codec::decode_contract_migration_journal_v1(
+                value.value(),
+            )
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+            item.into_parts().0.frozen_application_frontier()
+        };
+        if let Some(frontier) = frontier {
             let seq = frontier.get();
             min_frontier = Some(match min_frontier {
                 None => seq,

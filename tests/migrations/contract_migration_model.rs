@@ -5,8 +5,8 @@
 
 use riffdb_catalog::ValidatedMigrationPlan;
 use riffdb_commit::{
-    MigrationCoordinator, MigrationProjectionBuildObservation, MigrationProjectionBuildPort,
-    MigrationProjectionError,
+    MigrationBackfillStepOutcome, MigrationCoordinator, MigrationProjectionBuildObservation,
+    MigrationProjectionBuildPort, MigrationProjectionError,
 };
 use riffdb_contract_compiler::{
     compile_contract_source, compile_contract_successor, compile_migration_source,
@@ -194,6 +194,7 @@ fn atomic_batch_rechecks_exact_source_version_hash_and_binding() {
         Some(prepared.post_image().expect("changed row").clone()),
         prepared.rebuilt_indexes().to_vec(),
     )
+    .and_then(|mutation| mutation.with_obsolete_indexes(prepared.obsolete_indexes().to_vec()))
     .expect("checked mutation");
     let checked_through = MigrationScanCursor::after(mutation.expected().source().target().clone());
     let mut stage = redb_stage(&plan, vec![row_with_id_value(&parent, 41, 42)]);
@@ -751,4 +752,52 @@ fn record_value(record: &CanonicalRecord, field: FieldId) -> CanonicalValue {
         .iter()
         .find_map(|(candidate, value)| (*candidate == field).then(|| value.clone()))
         .expect("record field")
+}
+
+// req: MIG-007, MIG-020, MIG-021
+#[test]
+fn backfill_step_and_finalize_ready_stage_execute_bounded_batches_with_schema_driven_index_removes()
+{
+    let (plan, parent) = plan();
+    let rows = (1..=300_i64)
+        .map(|seed| row_with_id_value(&parent, seed, seed * 2))
+        .collect::<Vec<_>>();
+    let mut stage = redb_stage(&plan, rows);
+
+    let first = MigrationCoordinator::backfill_step(&plan, &mut stage)
+        .expect("first 256-row backfill step");
+    assert_eq!(
+        first,
+        MigrationBackfillStepOutcome::BatchApplied {
+            checked_rows: 256,
+            changed_rows: 256,
+            batch_count: 4,
+        }
+    );
+
+    let second = MigrationCoordinator::backfill_step(&plan, &mut stage)
+        .expect("second backfill step reaches ReadyForCutover");
+    let MigrationBackfillStepOutcome::ReadyForCatchUp {
+        checked_rows,
+        changed_rows,
+        batch_count,
+        required_projections,
+        validation_digest,
+    } = second
+    else {
+        panic!("expected ReadyForCatchUp after 300 rows");
+    };
+    assert_eq!(checked_rows, 300);
+    assert_eq!(changed_rows, 300);
+    assert_eq!(batch_count, 5);
+    assert!(required_projections.is_empty());
+
+    let admin_seq = MigrationCoordinator::finalize_ready_stage(
+        &plan,
+        &mut stage,
+        required_projections,
+        validation_digest,
+    )
+    .expect("finalize_ready_stage cuts over cleanly");
+    assert_eq!(admin_seq.get(), 1);
 }

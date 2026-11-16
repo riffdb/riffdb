@@ -35802,6 +35802,24 @@ work_packages:
     scale: "Backfill batches remain bounded at 256 scan rows / 64 mutations with $O(\text{entity\_indexes})$ index maintenance and incremental witness tracking."
   human_review_triggers:
   - Online migration staging or delta catch-up consumes primary `Changelog V3` transaction sequences before final `ContractMigrationCutover` or blocks foreground `v1` reads/writes outside `CuttingOver`.
+  closure:
+    status: complete
+    completed_at: '2026-11-15'
+    requirements_satisfied:
+    - MIG-007
+    - MIG-020
+    - MIG-021
+    evidence: ./scripts/acceptance --wp WP-938
+    decision: Implemented ADR-0352 Decision 1 (`Snapshotting` and `Backfilling`) across riffdb-catalog, riffdb-commit, riffdb-storage-api, riffdb-storage-redb, and crash-recovery / coordinator tests.
+    decisions_taken:
+    - Pinned `ReplicationSourceHoldIdV1` on `Changelog V3` atomically inside `create_online_migration_snapshot_backup` under the same `checkpoint_root` used to materialize `pre-migration-<operation-id>` and paced sibling `.stage` copying in `256 KiB` chunks with `0ms` live `v1` drain, reopening backup V3 history strictly via `redb::ReadOnlyDatabase` during crash reconciliation.
+    - Introduced CRC32C-verified stage-local `StoredContractMigrationJournalV2` and `StageLocalWriteTransaction` in `riffdb-storage-redb` so `Backfilling` batches and step checkpoints never advance `NextChangelogTransaction` or emit stage `Changelog V3` frames prior to final `ContractMigrationCutover`.
+    - Replaced full-table `SECONDARY_INDEXES` scans in `migration_stage.rs` with $O(\text{entity\_indexes})$ predecessor key derivation (`PreparedMigrationRow::obsolete_indexes` / `MigrationRowMutation::obsolete_indexes`) and maintained `IncrementalMigrationWitnessV1` plus pre-built `<stage>.locator.riffsnapshot` across batches.
+    - Added `MigrationCoordinator::backfill_step` (`BatchApplied` / `ReadyForCatchUp`) and `MigrationCoordinator::finalize_ready_stage` in `riffdb-commit` plus `RedbOnlineMigrationController` (`accept_and_snapshot`, `pause`, `resume`, `fail_closed`, `reconcile_after_reopen`) verified across 5 `SIGKILL` crash/resume points in `online_migration_stage_recovery`.
+    known_limitations: null
+    follow_ups:
+    - WP-939
+    - WP-940
 - id: WP-939
   name: Changelog V3 delta catch-up applier, CutoverHoldGate, crash reconciliation, and follower parallel migration cutover
   tier: guarantee

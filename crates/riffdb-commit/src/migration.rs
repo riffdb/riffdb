@@ -93,6 +93,36 @@ impl MigrationApplyReport {
     }
 }
 
+/// Bounded progress report from one resumable online backfill step (`MIG-021`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MigrationBackfillStepOutcome {
+    /// Applied bounded 256-row scan / <= 64-mutation batch(es) for one scan page;
+    /// more stage backfill work remains.
+    BatchApplied {
+        /// Cumulative rows checked on the stage so far.
+        checked_rows: u64,
+        /// Cumulative rows mutated or retired on the stage so far.
+        changed_rows: u64,
+        /// Cumulative stage-local batches committed so far.
+        batch_count: u64,
+    },
+    /// All base snapshot rows are transformed, projections are rebuilt to
+    /// `anchor_seq`, and base stage validation reached `ReadyForCutover`
+    /// without executing final cutover (`ADR-0352`).
+    ReadyForCatchUp {
+        /// Total base snapshot rows checked.
+        checked_rows: u64,
+        /// Total base snapshot rows mutated or retired.
+        changed_rows: u64,
+        /// Total stage-local backfill batches committed.
+        batch_count: u64,
+        /// Required successor projections rebuilt on the stage.
+        required_projections: Vec<riffdb_types::ProjectionId>,
+        /// Validation digest covering base semantic + projection state.
+        validation_digest: riffdb_types::ContractMigrationValidationDigest,
+    },
+}
+
 /// Commit-owned migration authority.
 pub struct MigrationCoordinator;
 
@@ -375,6 +405,237 @@ impl MigrationCoordinator {
             administration_sequence: applied.administration_sequence(),
         })
     }
+
+    /// Executes one bounded online backfill step (`<= 256` scanned rows, `<= 64`
+    /// mutations per batch) or advances projection rebuild + base validation to
+    /// `ReadyForCutover` without executing `finalize_migration` (`MIG-021`).
+    pub fn backfill_step<S: MigrationStagePort>(
+        plan: &ValidatedMigrationPlan,
+        stage: &mut S,
+    ) -> Result<MigrationBackfillStepOutcome, MigrationFinding> {
+        Self::backfill_step_with_projection_builder(plan, stage, &mut NoProjectionBuilder)
+    }
+
+    /// Executes one bounded online backfill step with the supplied projection
+    /// builder (`MIG-021`).
+    pub fn backfill_step_with_projection_builder<S, P>(
+        plan: &ValidatedMigrationPlan,
+        stage: &mut S,
+        projection_builder: &mut P,
+    ) -> Result<MigrationBackfillStepOutcome, MigrationFinding>
+    where
+        S: MigrationStagePort,
+        P: MigrationProjectionBuildPort,
+    {
+        validate_stage_identity(plan, stage)?;
+        let resumed = stage
+            .migration_journal_state(plan.migration_bundle_hash())
+            .map_err(MigrationFinding::from_stage_error)?;
+        let current_step = stage
+            .migration_journal_step(plan.migration_bundle_hash())
+            .map_err(MigrationFinding::from_stage_error)?
+            .unwrap_or(ContractMigrationJournalStepV1::Transforming);
+        if (resumed.is_none() && current_step != ContractMigrationJournalStepV1::Transforming)
+            || current_step == ContractMigrationJournalStepV1::Complete
+        {
+            return Err(MigrationFinding::from_stage_error(
+                MigrationStageError::Integrity,
+            ));
+        }
+        let (cursor, mut checked_rows, mut changed_rows, mut batch_count) =
+            resumed.map_or((MigrationScanCursor::start(), 0, 0, 0), |journal| {
+                (
+                    journal.checked_through().clone(),
+                    journal.checked_rows(),
+                    journal.changed_rows(),
+                    journal.batch_count(),
+                )
+            });
+
+        if current_step == ContractMigrationJournalStepV1::Transforming {
+            let page = stage
+                .scan_migration_rows(&cursor)
+                .map_err(MigrationFinding::from_stage_error)?;
+            validate_page_progress(&cursor, &page)?;
+            if !page.rows().is_empty() {
+                let mut mutations = Vec::new();
+                let mut write_bytes = 0_usize;
+                let mut last_checked = None;
+                for row in page.rows() {
+                    if plan.is_candidate_bound(row) {
+                        last_checked = Some(row.target().clone());
+                        continue;
+                    }
+                    let prepared = plan.prepare_row(row.clone())?;
+                    let mutation = prepare_mutation(row, &prepared)?;
+                    let mutation_bytes = mutation
+                        .as_ref()
+                        .map_or(Ok(0), MigrationRowMutation::semantic_write_bytes)
+                        .map_err(MigrationFinding::from_stage_error)?;
+                    let exceeds_batch = mutation.is_some()
+                        && (mutations.len() == MAX_MIGRATION_BATCH_MUTATIONS
+                            || write_bytes
+                                .checked_add(mutation_bytes)
+                                .is_none_or(|bytes| bytes > MAX_MIGRATION_BATCH_WRITE_BYTES));
+                    if exceeds_batch {
+                        apply_batch(
+                            plan,
+                            stage,
+                            std::mem::take(&mut mutations),
+                            last_checked
+                                .take()
+                                .expect("a full batch checked a prior row"),
+                            checked_rows,
+                            changed_rows,
+                        )?;
+                        batch_count = checked_add(batch_count, 1)?;
+                        write_bytes = 0;
+                    }
+                    checked_rows = checked_add(checked_rows, 1)?;
+                    if prepared.post_image().is_some() || prepared.is_retired() {
+                        changed_rows = checked_add(changed_rows, 1)?;
+                    }
+                    if let Some(mutation) = mutation {
+                        write_bytes = write_bytes.checked_add(mutation_bytes).ok_or_else(|| {
+                            MigrationFinding::from_stage_error(MigrationStageError::LimitExceeded)
+                        })?;
+                        mutations.push(mutation);
+                    }
+                    last_checked = Some(row.target().clone());
+                }
+                if let Some(last_checked) = last_checked {
+                    apply_batch(
+                        plan,
+                        stage,
+                        mutations,
+                        last_checked,
+                        checked_rows,
+                        changed_rows,
+                    )?;
+                    batch_count = checked_add(batch_count, 1)?;
+                }
+                if page.next().is_some() {
+                    return Ok(MigrationBackfillStepOutcome::BatchApplied {
+                        checked_rows,
+                        changed_rows,
+                        batch_count,
+                    });
+                }
+            } else if batch_count == 0 {
+                let batch = MigrationBatch::new(
+                    plan.migration_bundle_hash(),
+                    Vec::new(),
+                    MigrationScanCursor::start(),
+                    0,
+                    0,
+                )
+                .map_err(MigrationFinding::from_stage_error)?;
+                stage
+                    .apply_migration_batch(batch)
+                    .map_err(MigrationFinding::from_stage_error)?;
+                batch_count = 1;
+            }
+        }
+
+        let catalog_projection_ids = plan
+            .rebuilt_projections()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        let projections = MigrationProjectionCandidates::from_catalog_set(
+            plan.rebuilt_projections(),
+        )
+        .map_err(|_| MigrationFinding::from_stage_error(MigrationStageError::LimitExceeded))?;
+        if current_step < ContractMigrationJournalStepV1::RebuildingProjections {
+            stage
+                .checkpoint_migration_step(
+                    ContractMigrationJournalStepV1::RebuildingProjections,
+                    &catalog_projection_ids,
+                )
+                .map_err(MigrationFinding::from_stage_error)?;
+        }
+        let frozen_frontier = stage.migration_frozen_frontier();
+        let projection_readiness = projections
+            .rebuild(frozen_frontier, projection_builder)
+            .map_err(|_| MigrationFinding::from_stage_error(MigrationStageError::Integrity))?;
+        if current_step < ContractMigrationJournalStepV1::Validating {
+            stage
+                .checkpoint_migration_step(
+                    ContractMigrationJournalStepV1::Validating,
+                    &projection_readiness.projection_ids(),
+                )
+                .map_err(MigrationFinding::from_stage_error)?;
+        }
+        stage
+            .validate_migration_stage_structure()
+            .map_err(MigrationFinding::from_stage_error)?;
+        let semantic_validation = plan.validate_successor_stage(stage, checked_rows)?;
+        let required_projections = projection_readiness.projection_ids();
+        let validation_digest = final_validation_digest(
+            semantic_validation.validation_digest(),
+            &projection_readiness,
+        );
+        if current_step < ContractMigrationJournalStepV1::ReadyForCutover {
+            stage
+                .checkpoint_migration_step(
+                    ContractMigrationJournalStepV1::ReadyForCutover,
+                    &required_projections,
+                )
+                .map_err(MigrationFinding::from_stage_error)?;
+        }
+        Ok(MigrationBackfillStepOutcome::ReadyForCatchUp {
+            checked_rows,
+            changed_rows,
+            batch_count,
+            required_projections,
+            validation_digest,
+        })
+    }
+
+    /// Executes the atomic `ContractMigrationCutover` administration commit on
+    /// an online stage that has reached `ReadyForCutover` and drained pending
+    /// admissions (`MIG-015`, `MIG-022`).
+    pub fn finalize_ready_stage<S: MigrationStagePort>(
+        plan: &ValidatedMigrationPlan,
+        stage: &mut S,
+        required_projections: Vec<riffdb_types::ProjectionId>,
+        validation_digest: riffdb_types::ContractMigrationValidationDigest,
+    ) -> Result<riffdb_types::AdministrationSequence, MigrationFinding> {
+        validate_stage_identity(plan, stage)?;
+        if !plan.preserves_serving_floor()
+            && stage
+                .has_unresolved_retiring_admissions()
+                .map_err(MigrationFinding::from_stage_error)?
+        {
+            return Err(MigrationFinding::from_stage_error(
+                MigrationStageError::PendingAdmission,
+            ));
+        }
+        stage
+            .validate_migration_stage_structure()
+            .map_err(MigrationFinding::from_stage_error)?;
+        let candidate = plan
+            .candidate()
+            .to_stored()
+            .map_err(|_| MigrationFinding::from_stage_error(MigrationStageError::Integrity))?;
+        let applied = stage
+            .finalize_migration(
+                MigrationCutover::new(
+                    plan.parent_bundle_hash(),
+                    candidate,
+                    plan.migration_bundle_hash(),
+                    required_projections,
+                    plan.parent_lineage_hashes().to_vec(),
+                    validation_digest,
+                )
+                .with_serving_floor_preservation(
+                    plan.preserves_serving_floor(),
+                    plan.canonical_migration_bundle().to_vec(),
+                ),
+            )
+            .map_err(MigrationFinding::from_stage_error)?;
+        Ok(applied.administration_sequence())
+    }
 }
 
 struct NoProjectionBuilder;
@@ -526,9 +787,10 @@ fn prepare_mutation(
     prepared: &PreparedMigrationRow,
 ) -> Result<Option<MigrationRowMutation>, MigrationFinding> {
     if prepared.is_retired() {
-        return Ok(Some(MigrationRowMutation::retire(
-            MigrationRowEvidence::from_source(row.clone()),
-        )));
+        return MigrationRowMutation::retire(MigrationRowEvidence::from_source(row.clone()))
+            .with_obsolete_indexes(prepared.obsolete_indexes().to_vec())
+            .map(Some)
+            .map_err(MigrationFinding::from_stage_error);
     }
     let post_image = prepared.post_image().cloned();
     if post_image.is_none() && prepared.rebuilt_indexes().is_empty() {
@@ -539,6 +801,7 @@ fn prepare_mutation(
         post_image,
         prepared.rebuilt_indexes().to_vec(),
     )
+    .and_then(|mutation| mutation.with_obsolete_indexes(prepared.obsolete_indexes().to_vec()))
     .map(Some)
     .map_err(MigrationFinding::from_stage_error)
 }

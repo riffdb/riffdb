@@ -86,6 +86,9 @@ fn fixture(count: usize, duplicate: bool) -> (ValidatedMigrationPlan, RedbMigrat
                     prepared.post_image().cloned(),
                     prepared.rebuilt_indexes().to_vec(),
                 )
+                .and_then(|mutation| {
+                    mutation.with_obsolete_indexes(prepared.obsolete_indexes().to_vec())
+                })
                 .unwrap()
             })
             .collect();
@@ -337,6 +340,7 @@ fn restart_revalidates_missing_index_even_after_a_successful_final_proof() {
             context,
             immutable_history_digest,
             immutable_v3_history,
+            ..
         } = fixture.stage;
         let witness = RedbContractMigrationImmutableWitness {
             database_id: context.backup_manifest.database_id(),

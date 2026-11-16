@@ -2953,6 +2953,16 @@ fn inspect_contract_migration_journal_row(
     key: &[u8],
     value: &[u8],
 ) -> Result<Option<StructuralFinding>, StorageError> {
+    if keys::is_contract_migration_journal_v2_key(key) {
+        let operation =
+            keys::decode_contract_migration_journal_v2_key(key).map_err(|_| corrupt())?;
+        let decoded = riffdb_storage_api::StoredContractMigrationJournalV2::decode_canonical(value)
+            .map_err(|_| corrupt())?;
+        if decoded.operation_id() != operation {
+            return Err(corrupt());
+        }
+        return Ok(None);
+    }
     let operation = keys::decode_contract_migration_operation_key(key).map_err(|_| corrupt())?;
     let decoded = riffdb_storage_api::proto_codec::decode_contract_migration_journal_v1(value)
         .map_err(crate::error::codec_error)?;

@@ -1,0 +1,625 @@
+//! Protected custody for online catch-up contract migration receipts, online
+//! MVCC snapshot backups, and chunk-paced sibling stages (`ADR-0352`, `MIG-007`,
+//! `MIG-021`).
+
+use super::*;
+use riffdb_storage_api::{
+    ChangelogHistoryStateV3, OnlineContractMigrationReceiptV1, OnlineMigrationPhaseV1,
+};
+
+pub(super) const ONLINE_MIGRATIONS_DIRECTORY_NAME: &str = "online_migrations";
+const ONLINE_MIGRATION_RECEIPT_FILE_NAME: &str = "online-receipt-v1";
+const ONLINE_MIGRATION_RECEIPT_TEMP_FILE_NAME: &str = ".online-receipt-v1.tmp";
+const MAX_ONLINE_MIGRATION_RECEIPT_BYTES: u64 = 16 * 1024;
+/// Default bounded I/O chunk size when materializing an online migration stage.
+pub const DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES: usize = 256 * 1024;
+
+impl RedbMaintenanceStorage {
+    /// Durably accepts an online catch-up contract migration operation and its
+    /// canonical candidate/migration bundle artifacts while enforcing `MIG-007`
+    /// (at most one active migration or maintenance operation per database).
+    pub fn accept_online_contract_migration(
+        &self,
+        receipt: &OnlineContractMigrationReceiptV1,
+        candidate_bundle: &[u8],
+        migration_bundle: &[u8],
+    ) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        if receipt.current_phase() != OnlineMigrationPhaseV1::Snapshotting
+            || !artifact_matches(receipt.operation_artifacts().candidate(), candidate_bundle)
+            || !artifact_matches(receipt.operation_artifacts().migration(), migration_bundle)
+        {
+            return Err(invariant());
+        }
+        let online_root = self.online_migrations_directory();
+        create_checked_directory(&online_root)?;
+        crate::backup::sync_parent(&online_root)?;
+        let directory = self.online_migration_operation_directory(receipt.operation_id());
+        match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (v1, v2, v3, v4, _) = self.read_complete_inventory(false)?;
+                if v1
+                    .receipts()
+                    .iter()
+                    .any(|r| !r.current_phase().is_terminal())
+                    || v2
+                        .receipts()
+                        .iter()
+                        .any(|r| !r.current_phase().is_terminal())
+                    || v3
+                        .receipts()
+                        .iter()
+                        .any(|r| !r.current_phase().is_terminal())
+                    || v4
+                        .receipts()
+                        .iter()
+                        .any(|r| !r.current_phase().is_terminal())
+                    || self
+                        .validate_migration_inventory()?
+                        .iter()
+                        .any(|r| !r.current_phase().is_terminal())
+                    || self
+                        .online_contract_migration_receipts()?
+                        .iter()
+                        .any(|r| !r.current_phase().is_terminal())
+                {
+                    return Err(invariant());
+                }
+                let encoded = receipt.encode_canonical().map_err(|_| invariant())?;
+                create_checked_directory(&directory)?;
+                write_new_synced(
+                    &directory.join(MIGRATION_CANDIDATE_FILE_NAME),
+                    candidate_bundle,
+                )?;
+                write_new_synced(
+                    &directory.join(MIGRATION_BUNDLE_FILE_NAME),
+                    migration_bundle,
+                )?;
+                write_new_synced(
+                    &directory.join(ONLINE_MIGRATION_RECEIPT_FILE_NAME),
+                    &encoded,
+                )?;
+                crate::backup::sync_directory(&directory)?;
+                crate::backup::sync_directory(&online_root)?;
+            }
+            Err(error) => return Err(io_unavailable(error)),
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                let existing = read_online_migration_receipt_file(
+                    &directory.join(ONLINE_MIGRATION_RECEIPT_FILE_NAME),
+                )?;
+                let candidate = read_bounded_file(
+                    &directory.join(MIGRATION_CANDIDATE_FILE_NAME),
+                    receipt.operation_artifacts().candidate().length(),
+                )?;
+                let migration = read_bounded_file(
+                    &directory.join(MIGRATION_BUNDLE_FILE_NAME),
+                    receipt.operation_artifacts().migration().length(),
+                )?;
+                if existing != *receipt
+                    || candidate != candidate_bundle
+                    || migration != migration_bundle
+                {
+                    return Err(corrupt());
+                }
+            }
+            Ok(_) => return Err(corrupt()),
+        }
+        self.verify_path_ownership()
+    }
+
+    /// Reads one checksum-validated online contract migration receipt when present.
+    pub fn read_online_contract_migration_receipt(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<Option<OnlineContractMigrationReceiptV1>, StorageError> {
+        let directory = self.online_migration_operation_directory(operation_id);
+        let path = directory.join(ONLINE_MIGRATION_RECEIPT_FILE_NAME);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_unavailable(error)),
+            Ok(metadata)
+                if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+            {
+                let receipt = read_online_migration_receipt_file(&path)?;
+                if receipt.operation_id() != operation_id {
+                    return Err(corrupt());
+                }
+                Ok(Some(receipt))
+            }
+            Ok(_) => Err(corrupt()),
+        }
+    }
+
+    /// Atomically replaces one online contract migration receipt after verifying
+    /// `expected` matches on-disk custody.
+    pub fn replace_online_contract_migration_receipt(
+        &self,
+        replacement: &OnlineContractMigrationReceiptV1,
+        expected: &OnlineContractMigrationReceiptV1,
+    ) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        if !online_migration_receipt_extends(replacement, expected) {
+            return Err(invariant());
+        }
+        let directory = self.online_migration_operation_directory(replacement.operation_id());
+        let destination = directory.join(ONLINE_MIGRATION_RECEIPT_FILE_NAME);
+        let current = read_online_migration_receipt_file(&destination)?;
+        if &current != expected {
+            return Err(invariant());
+        }
+        let encoded = replacement.encode_canonical().map_err(|_| invariant())?;
+        let temporary = directory.join(ONLINE_MIGRATION_RECEIPT_TEMP_FILE_NAME);
+        let mut temporary_file = TemporaryReceiptFile::create(&temporary)?;
+        temporary_file.write_all(&encoded)?;
+        self.hit(RedbMaintenanceFailpoint::BeforeReceiptFileSync, false)?;
+        temporary_file.sync_all()?;
+        self.hit(RedbMaintenanceFailpoint::AfterReceiptFileSync, false)?;
+        self.hit(RedbMaintenanceFailpoint::BeforeReceiptRename, false)?;
+        fs::rename(&temporary, &destination).map_err(io_unavailable)?;
+        temporary_file.published = true;
+        self.hit(RedbMaintenanceFailpoint::AfterReceiptRename, true)?;
+        crate::backup::sync_directory(&directory)?;
+        self.hit(RedbMaintenanceFailpoint::AfterReceiptParentSync, true)?;
+        self.verify_path_ownership()
+    }
+
+    /// Reads and verifies the canonical `(candidate_bundle, migration_bundle)`
+    /// pair for an online contract migration operation.
+    pub fn read_online_contract_migration_artifacts(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<(Vec<u8>, Vec<u8>), StorageError> {
+        let receipt = self
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(corrupt)?;
+        let directory = self.online_migration_operation_directory(operation_id);
+        let candidate = read_bounded_file(
+            &directory.join(MIGRATION_CANDIDATE_FILE_NAME),
+            receipt.operation_artifacts().candidate().length(),
+        )?;
+        let migration = read_bounded_file(
+            &directory.join(MIGRATION_BUNDLE_FILE_NAME),
+            receipt.operation_artifacts().migration().length(),
+        )?;
+        if !artifact_matches(receipt.operation_artifacts().candidate(), &candidate)
+            || !artifact_matches(receipt.operation_artifacts().migration(), &migration)
+        {
+            return Err(corrupt());
+        }
+        Ok((candidate, migration))
+    }
+
+    /// Lists every checksum-validated online contract migration receipt in
+    /// canonical operation order, removing any unpublished `.online-receipt-v1.tmp`
+    /// left by a crash before atomic rename.
+    pub fn online_contract_migration_receipts(
+        &self,
+    ) -> Result<Vec<OnlineContractMigrationReceiptV1>, StorageError> {
+        let online_root = self.online_migrations_directory();
+        match fs::symlink_metadata(&online_root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(io_unavailable(error)),
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Err(corrupt()),
+        }
+        let mut count = 0usize;
+        let mut receipts = Vec::new();
+        for entry in fs::read_dir(&online_root).map_err(io_unavailable)? {
+            let entry = entry.map_err(io_unavailable)?;
+            count = count.checked_add(1).ok_or_else(limit_exceeded)?;
+            if count > MAX_OFFLINE_MAINTENANCE_RECEIPTS_V1 {
+                return Err(limit_exceeded());
+            }
+            if !entry.file_type().map_err(io_unavailable)?.is_dir() {
+                return Err(corrupt());
+            }
+            let name = entry.file_name().into_string().map_err(|_| corrupt())?;
+            let operation = parse_contract_migration_operation_id(&name).ok_or_else(corrupt)?;
+            let temp = entry.path().join(ONLINE_MIGRATION_RECEIPT_TEMP_FILE_NAME);
+            remove_regular_file_if_present(&temp)?;
+            let receipt = read_online_migration_receipt_file(
+                &entry.path().join(ONLINE_MIGRATION_RECEIPT_FILE_NAME),
+            )?;
+            if receipt.operation_id() != operation {
+                return Err(corrupt());
+            }
+            let candidate = read_bounded_file(
+                &entry.path().join(MIGRATION_CANDIDATE_FILE_NAME),
+                receipt.operation_artifacts().candidate().length(),
+            )?;
+            let migration = read_bounded_file(
+                &entry.path().join(MIGRATION_BUNDLE_FILE_NAME),
+                receipt.operation_artifacts().migration().length(),
+            )?;
+            if !artifact_matches(receipt.operation_artifacts().candidate(), &candidate)
+                || !artifact_matches(receipt.operation_artifacts().migration(), &migration)
+            {
+                return Err(corrupt());
+            }
+            receipts.push(receipt);
+        }
+        receipts.sort_unstable_by_key(OnlineContractMigrationReceiptV1::operation_id);
+        if receipts
+            .windows(2)
+            .any(|pair| pair[0].operation_id() == pair[1].operation_id())
+            || receipts
+                .iter()
+                .filter(|r| !r.current_phase().is_terminal())
+                .count()
+                > 1
+        {
+            return Err(invariant());
+        }
+        Ok(receipts)
+    }
+
+    /// Returns the sole non-terminal online contract migration receipt on this
+    /// database when one is active (`MIG-007`).
+    pub fn active_online_contract_migration_receipt(
+        &self,
+    ) -> Result<Option<OnlineContractMigrationReceiptV1>, StorageError> {
+        Ok(self
+            .online_contract_migration_receipts()?
+            .into_iter()
+            .find(|receipt| !receipt.current_phase().is_terminal()))
+    }
+
+    /// Returns whether a non-terminal online contract migration is active on this database.
+    pub fn has_active_online_contract_migration(&self) -> Result<bool, StorageError> {
+        Ok(self.active_online_contract_migration_receipt()?.is_some())
+    }
+
+    /// Creates or crash-resumes the online MVCC `pre-migration-<operation-id>`
+    /// snapshot backup while pinning `ReplicationSourceHoldIdV1` at the exact
+    /// snapshot `anchor_seq` (`MIG-010`, `MIG-021`) with `0ms` live writer drain.
+    pub fn snapshot_online_contract_migration_backup(
+        &self,
+        shared_ports: &crate::RedbSharedPorts,
+        operation_id: ContractMigrationOperationId,
+        build: &riffdb_storage_api::BackupBuildMetadataV1,
+    ) -> Result<
+        (
+            BackupNameV1,
+            OfflineBackupManifestV1,
+            OfflineBackupManifestIdentityV1,
+            ChangelogHistoryStateV3,
+        ),
+        StorageError,
+    > {
+        self.verify_path_ownership()?;
+        let receipt = self
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(corrupt)?;
+        if receipt.current_phase() != OnlineMigrationPhaseV1::Snapshotting {
+            return Err(invariant());
+        }
+        let name =
+            BackupNameV1::new(format!("pre-migration-{operation_id}")).map_err(|_| invariant())?;
+        let directory = self.named_backup_directory(&name);
+        cleanup_unfinished_backup_staging(&directory)?;
+        let (manifest, history, published_now) = match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (manifest, history) = crate::backup::create_online_migration_snapshot_backup(
+                    shared_ports.shared_redb(),
+                    receipt.source_hold_id(),
+                    &directory,
+                    build,
+                )?;
+                (manifest, history, true)
+            }
+            Err(error) => return Err(io_unavailable(error)),
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                let (manifest, _) = validate_immutable_backup(&directory)?;
+                let history = crate::backup::read_backup_v3_history(&directory)?;
+                shared_ports
+                    .restore_online_migration_source_hold_v3(
+                        receipt.source_hold_id(),
+                        history.lineage(),
+                        history.tail(),
+                        manifest.last_commit_sequence(),
+                    )
+                    .map_err(|error| match error {
+                        riffdb_storage_api::ChangelogCursorErrorV3::Storage(inner) => inner,
+                        _ => storage_error(StorageErrorKind::HistoryPruned),
+                    })?;
+                (manifest, history, false)
+            }
+            Ok(_) => return Err(corrupt()),
+        };
+        let (validated, identity) = validate_immutable_backup(&directory)?;
+        if manifest != validated || identity.database_id() != receipt.database_id() {
+            let _ = shared_ports.release_online_migration_source_hold_v3(&receipt.source_hold_id());
+            return Err(corrupt());
+        }
+        if published_now {
+            self.hit(RedbMaintenanceFailpoint::AfterNamedBackupPublication, true)?;
+        }
+        self.verify_path_ownership()?;
+        Ok((name, manifest, identity, history))
+    }
+
+    /// Materializes or crash-resumes the protected same-filesystem sibling
+    /// `.stage` from `pre-migration-<operation-id>` using bounded `chunk_bytes`
+    /// I/O pacing and invoking `on_chunk(bytes_copied, total_bytes)` after each
+    /// written slice (`ADR-0352`, `MIG-021`).
+    pub fn materialize_online_contract_migration_stage_paced<F>(
+        &self,
+        operation_id: ContractMigrationOperationId,
+        chunk_bytes: usize,
+        mut on_chunk: F,
+    ) -> Result<(PathBuf, [u8; 32]), StorageError>
+    where
+        F: FnMut(u64, u64) -> Result<(), StorageError>,
+    {
+        self.verify_path_ownership()?;
+        let receipt = self
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(corrupt)?;
+        if !matches!(
+            receipt.current_phase(),
+            OnlineMigrationPhaseV1::Snapshotting
+                | OnlineMigrationPhaseV1::Backfilling
+                | OnlineMigrationPhaseV1::Paused
+                | OnlineMigrationPhaseV1::CatchingUp
+                | OnlineMigrationPhaseV1::CuttingOver
+        ) {
+            return Err(invariant());
+        }
+        let backup_name = receipt.backup_name().ok_or_else(corrupt)?;
+        let expected_manifest = receipt.backup_manifest().ok_or_else(corrupt)?;
+        let (manifest, identity) =
+            validate_immutable_backup(&self.named_backup_directory(backup_name))?;
+        if &identity != expected_manifest {
+            return Err(corrupt());
+        }
+        let source = self
+            .named_backup_directory(backup_name)
+            .join(crate::backup::DATABASE_ARTIFACT_FILE_NAME);
+        let source_format_marker = self
+            .named_backup_directory(backup_name)
+            .join(crate::backup::FORMAT_MARKER_ARTIFACT_FILE_NAME);
+        let stage = self.contract_migration_stage_path(operation_id)?;
+        let stage_copying = stage.with_extension("stage.copying");
+        let stage_format_marker = crate::durable_format_marker_path(&stage);
+        let bounded_chunk = chunk_bytes.clamp(4 * 1024, 4 * 1024 * 1024);
+        let materialized_now = match fs::symlink_metadata(&stage) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                remove_regular_file_if_present(&stage_copying)?;
+                crate::store::discard_replaced_derived_sidecar(&stage)?;
+                copy_paced_synced(&source, &stage_copying, bounded_chunk, &mut on_chunk)?;
+                fs::rename(&stage_copying, &stage).map_err(io_unavailable)?;
+                remove_regular_file_if_present(&stage_format_marker)?;
+                copy_new_synced(&source_format_marker, &stage_format_marker)?;
+                self.database_parent_guard.sync()?;
+                true
+            }
+            Err(error) => return Err(io_unavailable(error)),
+            Ok(metadata)
+                if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+            {
+                remove_regular_file_if_present(&stage_copying)?;
+                false
+            }
+            Ok(_) => return Err(corrupt()),
+        };
+        if !materialized_now && !stage_format_marker.try_exists().map_err(io_unavailable)? {
+            copy_new_synced(&source_format_marker, &stage_format_marker)?;
+            self.database_parent_guard.sync()?;
+        }
+        if crate::preflight_durable_format_path(&stage)
+            != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
+        {
+            return Err(corrupt());
+        }
+        {
+            let _history = crate::history_stub::HistoryResolver::register_backup(
+                manifest.database_id(),
+                &self.named_backup_directory(backup_name),
+            );
+            let database = redb::Database::open(&stage).map_err(crate::error::database_error)?;
+            crate::history_stub::hydrate_history_stubs(&database)?;
+        }
+        let stage_identity = migration_stage_identity(operation_id, expected_manifest)?;
+        if receipt
+            .stage_identity()
+            .is_some_and(|expected| expected != stage_identity)
+        {
+            return Err(corrupt());
+        }
+        if materialized_now {
+            self.hit(RedbMaintenanceFailpoint::AfterStagedMaterialization, false)?;
+        }
+        self.verify_path_ownership()?;
+        Ok((stage, stage_identity))
+    }
+
+    /// Returns the protected sibling stage `.redb` path for `operation_id`.
+    pub fn online_contract_migration_stage_path(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<PathBuf, StorageError> {
+        self.contract_migration_stage_path(operation_id)
+    }
+
+    /// Atomically publishes a closed, validated online contract migration stage
+    /// during `CuttingOver` (`ADR-0352`, `MIG-022`).
+    pub fn publish_online_contract_migration_stage(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        let receipt = self
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(corrupt)?;
+        if receipt.current_phase() != OnlineMigrationPhaseV1::CuttingOver
+            || receipt.stage_identity().is_none()
+        {
+            return Err(invariant());
+        }
+        let stage = self.contract_migration_stage_path(operation_id)?;
+        let metadata = fs::symlink_metadata(&stage).map_err(io_unavailable)?;
+        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            return Err(corrupt());
+        }
+        let stage_format_marker = crate::durable_format_marker_path(&stage);
+        if crate::preflight_durable_format_path(&stage)
+            != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
+        {
+            return Err(corrupt());
+        }
+        let target_format_marker = crate::durable_format_marker_path(&self.database_file);
+        self.hit(RedbMaintenanceFailpoint::BeforeTargetPublication, false)?;
+        remove_regular_file_if_present(&target_format_marker)?;
+        self.database_parent_guard.sync()?;
+        fs::rename(&stage, &self.database_file).map_err(io_unavailable)?;
+        fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
+        crate::store::discard_replaced_derived_sidecar(&self.database_file)?;
+        let stage_derived = crate::store::derived_store_path(&stage);
+        if stage_derived.try_exists().map_err(io_unavailable)? {
+            let target_derived = crate::store::derived_store_path(&self.database_file);
+            fs::rename(&stage_derived, &target_derived).map_err(io_unavailable)?;
+        }
+        let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
+        if stage_locator.try_exists().map_err(io_unavailable)? {
+            let target_locator =
+                crate::locator_snapshot::locator_snapshot_path(&self.database_file);
+            fs::rename(&stage_locator, &target_locator).map_err(io_unavailable)?;
+        }
+        self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
+        self.database_parent_guard.sync()?;
+        self.hit(RedbMaintenanceFailpoint::AfterTargetParentSync, true)?;
+        self.verify_path_ownership()
+    }
+
+    /// Deletes any sibling `.stage` and stage sidecars for a failed-closed or
+    /// aborted online contract migration while keeping the live `v1` database
+    /// completely untouched (`MIG-020`, `MIG-021`, `MIG-022`).
+    pub fn discard_online_contract_migration_stage(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        let stage = self.contract_migration_stage_path(operation_id)?;
+        let stage_copying = stage.with_extension("stage.copying");
+        remove_regular_file_if_present(&stage_copying)?;
+        crate::store::discard_replaced_derived_sidecar(&stage)?;
+        for owned in crate::store::owned_store_files(&stage) {
+            remove_regular_file_if_present(&owned)?;
+        }
+        self.database_parent_guard.sync()?;
+        self.verify_path_ownership()
+    }
+
+    fn online_migrations_directory(&self) -> PathBuf {
+        self.migrations_directory
+            .with_file_name(ONLINE_MIGRATIONS_DIRECTORY_NAME)
+    }
+
+    fn online_migration_operation_directory(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> PathBuf {
+        self.online_migrations_directory()
+            .join(operation_id.to_string())
+    }
+}
+
+fn read_online_migration_receipt_file(
+    path: &Path,
+) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+    let metadata = fs::symlink_metadata(path).map_err(io_unavailable)?;
+    if !metadata.file_type().is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() == 0
+        || metadata.len() > MAX_ONLINE_MIGRATION_RECEIPT_BYTES
+    {
+        return Err(corrupt());
+    }
+    let bytes = read_bounded_file(path, metadata.len())?;
+    OnlineContractMigrationReceiptV1::decode_canonical(&bytes).map_err(|_| corrupt())
+}
+
+fn online_migration_receipt_extends(
+    replacement: &OnlineContractMigrationReceiptV1,
+    expected: &OnlineContractMigrationReceiptV1,
+) -> bool {
+    !expected.current_phase().is_terminal()
+        && replacement.database_id() == expected.database_id()
+        && replacement.operation_id() == expected.operation_id()
+        && replacement.input_hash() == expected.input_hash()
+        && replacement.artifacts() == expected.artifacts()
+        && replacement.operation_artifacts() == expected.operation_artifacts()
+        && replacement.source_hold_id() == expected.source_hold_id()
+        && replacement.admission() == expected.admission()
+}
+
+fn copy_paced_synced<F>(
+    source: &Path,
+    destination: &Path,
+    chunk_bytes: usize,
+    on_chunk: &mut F,
+) -> Result<(), StorageError>
+where
+    F: FnMut(u64, u64) -> Result<(), StorageError>,
+{
+    let metadata = fs::symlink_metadata(source).map_err(io_unavailable)?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err(corrupt());
+    }
+    let total_bytes = metadata.len();
+    let mut reader = File::open(source).map_err(io_unavailable)?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(io_unavailable)?;
+    let mut buffer = vec![0_u8; chunk_bytes];
+    let mut copied = 0_u64;
+    loop {
+        let read_len = reader.read(&mut buffer).map_err(io_unavailable)?;
+        if read_len == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..read_len])
+            .map_err(io_unavailable)?;
+        copied = copied
+            .checked_add(u64::try_from(read_len).map_err(|_| limit_exceeded())?)
+            .ok_or_else(limit_exceeded)?;
+        on_chunk(copied, total_bytes)?;
+    }
+    if copied != total_bytes {
+        let _ = fs::remove_file(destination);
+        return Err(corrupt());
+    }
+    writer.sync_all().map_err(io_unavailable)
+}
+
+fn cleanup_unfinished_backup_staging(backup_directory: &Path) -> Result<(), StorageError> {
+    let Some(parent) = backup_directory.parent() else {
+        return Ok(());
+    };
+    let Some(base_name) = backup_directory.file_name().and_then(OsStr::to_str) else {
+        return Ok(());
+    };
+    let prefix = format!(".{base_name}.backup-staging-");
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_unavailable(error)),
+    };
+    let mut cleaned = false;
+    for entry in entries {
+        let entry = entry.map_err(io_unavailable)?;
+        if let Some(name) = entry.file_name().to_str()
+            && name.starts_with(&prefix)
+        {
+            fs::remove_dir_all(entry.path()).map_err(io_unavailable)?;
+            cleaned = true;
+        }
+    }
+    if cleaned {
+        crate::backup::sync_directory(parent)?;
+    }
+    Ok(())
+}

@@ -105,6 +105,7 @@ mod maintenance;
 mod media;
 mod migration_stage;
 mod native_file_custody;
+mod online_migration;
 mod primary_admission_roots;
 mod primary_fence_write;
 mod projection_replay;
@@ -390,18 +391,19 @@ pub use maintenance::validate_maintenance_receipt_fixture;
 #[doc(hidden)]
 pub use maintenance::validate_migration_receipt_fixture;
 pub use maintenance::{
-    ArchiveFrameSummaryV1, ArchivePitrResolutionError, ArchivePitrResolutionV1, RedbArchiveFrames,
-    RedbArchiveProjectionRebuild, RedbArchiveRepository, RedbArchiveRestoreStage,
-    RedbBootstrapCandidate, RedbBootstrapCatalogSession, RedbBootstrapCustodyRead,
-    RedbBootstrapMaterializationInput, RedbBootstrapMaterializer, RedbBootstrapReceiverRepository,
-    RedbBootstrapRepository, RedbBootstrapSourceBuild, RedbBootstrapStage,
-    RedbBootstrapVerification, RedbFollowerAcknowledgementPreparation, RedbFollowerColumnarBuild,
-    RedbFollowerColumnarScratch, RedbHeldBootstrapSource, RedbMaintenanceOperationEvidence,
-    RedbMaintenanceReconciliation, RedbMaintenanceStorage, RedbMigrationDiskReservation,
-    RedbPreparedArchiveRestore, RedbPrivateArchiveRestoreCandidate,
-    RedbPublishedBootstrapCandidate, RedbReplayedArchiveRestore, RedbSealedArchiveRestore,
-    RedbSealedStagedRestore, RedbStagedRestore, RedbValidatedBootstrapCandidate,
-    RedbValidatedPrivateArchiveRestore, RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
+    ArchiveFrameSummaryV1, ArchivePitrResolutionError, ArchivePitrResolutionV1,
+    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, RedbArchiveFrames, RedbArchiveProjectionRebuild,
+    RedbArchiveRepository, RedbArchiveRestoreStage, RedbBootstrapCandidate,
+    RedbBootstrapCatalogSession, RedbBootstrapCustodyRead, RedbBootstrapMaterializationInput,
+    RedbBootstrapMaterializer, RedbBootstrapReceiverRepository, RedbBootstrapRepository,
+    RedbBootstrapSourceBuild, RedbBootstrapStage, RedbBootstrapVerification,
+    RedbFollowerAcknowledgementPreparation, RedbFollowerColumnarBuild, RedbFollowerColumnarScratch,
+    RedbHeldBootstrapSource, RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation,
+    RedbMaintenanceStorage, RedbMigrationDiskReservation, RedbPreparedArchiveRestore,
+    RedbPrivateArchiveRestoreCandidate, RedbPublishedBootstrapCandidate,
+    RedbReplayedArchiveRestore, RedbSealedArchiveRestore, RedbSealedStagedRestore,
+    RedbStagedRestore, RedbValidatedBootstrapCandidate, RedbValidatedPrivateArchiveRestore,
+    RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
 };
 #[doc(hidden)]
 pub use maintenance::{
@@ -416,6 +418,7 @@ pub use migration_stage::{
     RedbContractMigrationContext, RedbContractMigrationImmutableWitness,
     RedbContractMigrationPreflight, RedbContractMigrationStage, RedbMigrationProjectionPorts,
 };
+pub use online_migration::RedbOnlineMigrationController;
 pub use outbox_ports::RedbOutboxPorts;
 pub use retention::{
     ONLINE_RETENTION_STEP_SEQUENCES, OnlineRetentionHold, OnlineRetentionPhases,

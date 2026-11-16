@@ -8931,7 +8931,7 @@ impl SharedRedb {
         Ok(())
     }
 
-    fn refresh_durable_read_frontier(&self) -> Result<(), StorageError> {
+    pub(crate) fn refresh_durable_read_frontier(&self) -> Result<(), StorageError> {
         let mut frontier = self
             .durable_read_frontier
             .write()
@@ -9922,3 +9922,6 @@ mod source_checkpoint_input;
 mod source_usage_commit;
 #[path = "source_usage_domain.rs"]
 pub(crate) mod source_usage_domain;
+#[path = "store/stage_local_write.rs"]
+mod stage_local_write;
+pub(crate) use stage_local_write::StageLocalWriteTransaction;

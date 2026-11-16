@@ -78,8 +78,8 @@ pub use staged::{
 pub(crate) use store::PromotionValidationBinding;
 mod retained_publication;
 pub use store::{
-    RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation, RedbMaintenanceStorage,
-    RedbMigrationDiskReservation,
+    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, RedbMaintenanceOperationEvidence,
+    RedbMaintenanceReconciliation, RedbMaintenanceStorage, RedbMigrationDiskReservation,
 };
 
 #[cfg(feature = "test-fixtures")]

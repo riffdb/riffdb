@@ -58,6 +58,7 @@ pub use locator_segment_admission::{
     locator_segment_decode_work_bound_v1, projection_source_command_decode_work_bound_v1,
 };
 pub mod migration;
+pub mod online_migration;
 pub mod outbox;
 mod outbox_claim_group;
 mod outbox_success_group;
@@ -126,6 +127,7 @@ pub use identity::*;
 pub use integrity::*;
 pub use local_outbox_archive::*;
 pub use migration::*;
+pub use online_migration::*;
 pub use outbox::*;
 pub use outbox_claim_group::*;
 pub use outbox_success_group::*;

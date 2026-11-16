@@ -1,0 +1,382 @@
+//! Online catch-up contract migration snapshot, stage, pause/resume, and
+//! crash-reconciliation controller (`ADR-0352`, `MIG-007`, `MIG-020`, `MIG-021`).
+
+use riffdb_storage_api::{
+    BackupBuildMetadataV1, CatalogRepository, ContractMigrationReceiptFailureV1,
+    OnlineContractMigrationReceiptV1, OnlineMigrationPhaseV1, StorageError, StorageErrorKind,
+};
+use riffdb_types::ContractMigrationOperationId;
+
+use crate::error::storage_error;
+use crate::maintenance::{DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, RedbMaintenanceStorage};
+use crate::migration_stage::RedbContractMigrationStage;
+use crate::shared_ports::RedbSharedPorts;
+use crate::store::{RedbCommitProfile, RedbStore};
+
+/// Storage-level coordinator driving online `Snapshotting`, crash-resumable
+/// `Backfilling` / `Paused` custody, and fail-closed stage cleanup (`ADR-0352`).
+pub struct RedbOnlineMigrationController;
+
+impl RedbOnlineMigrationController {
+    /// Accepts (or crash-resumes) an online contract migration in `Snapshotting`,
+    /// pins `ReplicationSourceHoldIdV1` at `anchor_seq`, creates the immutable
+    /// `pre-migration-<operation-id>` backup and sibling `.stage` with default
+    /// `256 KiB` I/O pacing and `0ms` live `v1` drain, and transitions the
+    /// durable receipt to `Backfilling` (`MIG-021`).
+    pub fn accept_and_snapshot(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+        initial_receipt: &OnlineContractMigrationReceiptV1,
+        candidate_bundle: &[u8],
+        migration_bundle: &[u8],
+        build: &BackupBuildMetadataV1,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+        Self::accept_and_snapshot_with_pacing(
+            maintenance,
+            shared_ports,
+            initial_receipt,
+            candidate_bundle,
+            migration_bundle,
+            build,
+            DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Accepts (or crash-resumes) an online contract migration with an explicit
+    /// stage-copy chunk size and deterministic per-chunk hook.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "snapshot staging binds maintenance custody, live ports, artifacts, build metadata, and deterministic pacing hooks"
+    )]
+    pub fn accept_and_snapshot_with_pacing<F>(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+        initial_receipt: &OnlineContractMigrationReceiptV1,
+        candidate_bundle: &[u8],
+        migration_bundle: &[u8],
+        build: &BackupBuildMetadataV1,
+        chunk_bytes: usize,
+        on_chunk: F,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError>
+    where
+        F: FnMut(u64, u64) -> Result<(), StorageError>,
+    {
+        if maintenance
+            .read_online_contract_migration_receipt(initial_receipt.operation_id())?
+            .is_none()
+        {
+            maintenance.accept_online_contract_migration(
+                initial_receipt,
+                candidate_bundle,
+                migration_bundle,
+            )?;
+        }
+        Self::finish_snapshotting_with_pacing(
+            maintenance,
+            shared_ports,
+            initial_receipt.operation_id(),
+            build,
+            chunk_bytes,
+            on_chunk,
+        )
+    }
+
+    /// Finishes an in-progress `Snapshotting` receipt after acceptance or after
+    /// a `SIGKILL` crash mid-snapshot (`MIG-021`).
+    pub fn finish_snapshotting_with_pacing<F>(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+        operation_id: ContractMigrationOperationId,
+        build: &BackupBuildMetadataV1,
+        chunk_bytes: usize,
+        on_chunk: F,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError>
+    where
+        F: FnMut(u64, u64) -> Result<(), StorageError>,
+    {
+        let mut receipt = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if receipt.current_phase() != OnlineMigrationPhaseV1::Snapshotting {
+            return Ok(receipt);
+        }
+        let (backup_name, _, identity, history) = maintenance
+            .snapshot_online_contract_migration_backup(shared_ports, operation_id, build)?;
+        if receipt.backup_manifest().is_none() {
+            let updated = receipt
+                .clone()
+                .with_pinned_anchor(Some(history.lineage()), Some(history.tail()))
+                .and_then(|r| r.with_backup(backup_name, identity))
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+            maintenance.replace_online_contract_migration_receipt(&updated, &receipt)?;
+            receipt = updated;
+        }
+        let (_, stage_identity) = maintenance.materialize_online_contract_migration_stage_paced(
+            operation_id,
+            chunk_bytes,
+            on_chunk,
+        )?;
+        let backfilling = receipt
+            .clone()
+            .begin_backfilling(stage_identity)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        maintenance.replace_online_contract_migration_receipt(&backfilling, &receipt)?;
+        Ok(backfilling)
+    }
+
+    /// Reconciles any active online contract migration after `v1` opens
+    /// immediately on startup (`MIG-021`), restoring the pinned V3 source hold
+    /// for `Backfilling` / `Paused` / `CatchingUp` or completing interrupted
+    /// `Snapshotting` without draining `v1`.
+    pub fn reconcile_after_reopen(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+        build: &BackupBuildMetadataV1,
+    ) -> Result<Option<OnlineContractMigrationReceiptV1>, StorageError> {
+        let Some(receipt) = maintenance.active_online_contract_migration_receipt()? else {
+            return Ok(None);
+        };
+        let operation_id = receipt.operation_id();
+        match receipt.current_phase() {
+            OnlineMigrationPhaseV1::Snapshotting => {
+                match Self::finish_snapshotting_with_pacing(
+                    maintenance,
+                    shared_ports,
+                    operation_id,
+                    build,
+                    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+                    |_, _| Ok(()),
+                ) {
+                    Ok(resumed) => Ok(Some(resumed)),
+                    Err(error) if error.kind() == StorageErrorKind::HistoryPruned => {
+                        let failed = Self::fail_closed(
+                            maintenance,
+                            shared_ports,
+                            operation_id,
+                            ContractMigrationReceiptFailureV1::StageCorrupt,
+                            Some("RDB_MIG_HISTORY_PRUNED"),
+                        )?;
+                        Ok(Some(failed))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            OnlineMigrationPhaseV1::Backfilling
+            | OnlineMigrationPhaseV1::Paused
+            | OnlineMigrationPhaseV1::CatchingUp => {
+                let Some(backup_name) = receipt.backup_name() else {
+                    let failed = Self::fail_closed(
+                        maintenance,
+                        shared_ports,
+                        operation_id,
+                        ContractMigrationReceiptFailureV1::StageCorrupt,
+                        None,
+                    )?;
+                    return Ok(Some(failed));
+                };
+                let Some(anchor_point) = receipt.anchor_v3_point() else {
+                    let failed = Self::fail_closed(
+                        maintenance,
+                        shared_ports,
+                        operation_id,
+                        ContractMigrationReceiptFailureV1::StageCorrupt,
+                        None,
+                    )?;
+                    return Ok(Some(failed));
+                };
+                let backup_dir = maintenance.named_backup_directory(backup_name);
+                let history = crate::backup::read_backup_v3_history(&backup_dir)?;
+                let app_frontier = receipt
+                    .backup_manifest()
+                    .and_then(|manifest| manifest.included_application_frontier());
+                if let Err(cursor_err) = shared_ports.restore_online_migration_source_hold_v3(
+                    receipt.source_hold_id(),
+                    history.lineage(),
+                    anchor_point,
+                    app_frontier,
+                ) {
+                    if let riffdb_storage_api::ChangelogCursorErrorV3::Storage(inner) = cursor_err
+                        && inner.kind() != StorageErrorKind::HistoryPruned
+                    {
+                        return Err(inner);
+                    }
+                    let failed = Self::fail_closed(
+                        maintenance,
+                        shared_ports,
+                        operation_id,
+                        ContractMigrationReceiptFailureV1::StageCorrupt,
+                        Some("RDB_MIG_HISTORY_PRUNED"),
+                    )?;
+                    return Ok(Some(failed));
+                }
+                let (_, _) = maintenance.materialize_online_contract_migration_stage_paced(
+                    operation_id,
+                    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+                    |_, _| Ok(()),
+                )?;
+                Ok(Some(receipt))
+            }
+            OnlineMigrationPhaseV1::CuttingOver => {
+                let active_pointer = shared_ports.read_active_catalog()?;
+                if active_pointer
+                    .is_some_and(|active| active.bundle_hash() == receipt.artifacts().candidate())
+                {
+                    let edge = shared_ports
+                        .read_contract_migration_edge(receipt.artifacts().parent())?
+                        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+                    let _ = shared_ports
+                        .release_online_migration_source_hold_v3(&receipt.source_hold_id());
+                    maintenance.discard_online_contract_migration_stage(operation_id)?;
+                    let completed = receipt
+                        .clone()
+                        .mark_complete(edge.retirement().administration_sequence())
+                        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+                    maintenance.replace_online_contract_migration_receipt(&completed, &receipt)?;
+                    Ok(Some(completed))
+                } else {
+                    let failed = Self::fail_closed(
+                        maintenance,
+                        shared_ports,
+                        operation_id,
+                        ContractMigrationReceiptFailureV1::PublicationUncertain,
+                        None,
+                    )?;
+                    Ok(Some(failed))
+                }
+            }
+            OnlineMigrationPhaseV1::Complete
+            | OnlineMigrationPhaseV1::FailedClosed
+            | OnlineMigrationPhaseV1::Aborted => Ok(Some(receipt)),
+        }
+    }
+
+    /// Opens or resumes the sibling online `RedbContractMigrationStage` for an
+    /// active `Backfilling`, `CatchingUp`, or `CuttingOver` receipt (`MIG-021`).
+    pub fn open_stage(
+        maintenance: &RedbMaintenanceStorage,
+        operation_id: ContractMigrationOperationId,
+        commit_profile: RedbCommitProfile,
+    ) -> Result<RedbContractMigrationStage, StorageError> {
+        let receipt = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if !matches!(
+            receipt.current_phase(),
+            OnlineMigrationPhaseV1::Backfilling
+                | OnlineMigrationPhaseV1::CatchingUp
+                | OnlineMigrationPhaseV1::CuttingOver
+        ) {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let stage_path = maintenance.online_contract_migration_stage_path(operation_id)?;
+        let store = RedbStore::open_with_commit_profile(&stage_path, commit_profile)?;
+        RedbContractMigrationStage::open_online(store, &receipt)
+    }
+
+    /// Transitions an online migration receipt from `Backfilling` to
+    /// `CatchingUp` or `CatchingUp` to `CuttingOver` (`ADR-0352`).
+    pub fn transition_phase(
+        maintenance: &RedbMaintenanceStorage,
+        operation_id: ContractMigrationOperationId,
+        next_phase: OnlineMigrationPhaseV1,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+        let current = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let updated = current
+            .clone()
+            .transition_phase(next_phase)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        maintenance.replace_online_contract_migration_receipt(&updated, &current)?;
+        Ok(updated)
+    }
+
+    /// Pauses an active `Backfilling` or `CatchingUp` online migration while
+    /// keeping the V3 source hold and sibling stage intact (`MIG-021`, `MIG-024`).
+    pub fn pause(
+        maintenance: &RedbMaintenanceStorage,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+        Self::transition_phase(maintenance, operation_id, OnlineMigrationPhaseV1::Paused)
+    }
+
+    /// Resumes a `Paused` online migration into `Backfilling` or `CatchingUp`
+    /// based on the stage's durable `StoredContractMigrationJournalV2` (`MIG-021`, `MIG-024`).
+    pub fn resume(
+        maintenance: &RedbMaintenanceStorage,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+        let current = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if current.current_phase() != OnlineMigrationPhaseV1::Paused {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let stage_path = maintenance.online_contract_migration_stage_path(operation_id)?;
+        let target_phase = {
+            let store =
+                RedbStore::open_with_commit_profile(&stage_path, RedbCommitProfile::Standard)?;
+            let stage = RedbContractMigrationStage::open_online(store, &current)?;
+            match stage.durable_online_journal()? {
+                Some(journal)
+                    if journal.online_phase() == OnlineMigrationPhaseV1::CatchingUp
+                        || journal.step()
+                            == riffdb_storage_api::ContractMigrationJournalStepV1::ReadyForCutover =>
+                {
+                    OnlineMigrationPhaseV1::CatchingUp
+                }
+                _ => OnlineMigrationPhaseV1::Backfilling,
+            }
+        };
+        let resumed = current
+            .clone()
+            .transition_phase(target_phase)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        maintenance.replace_online_contract_migration_receipt(&resumed, &current)?;
+        Ok(resumed)
+    }
+
+    /// Aborts an online migration at operator request, releasing the V3 hold
+    /// and deleting the sibling stage while leaving `v1` untouched (`MIG-024`).
+    pub fn abort(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+        let current = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let _ = shared_ports.release_online_migration_source_hold_v3(&current.source_hold_id());
+        maintenance.discard_online_contract_migration_stage(operation_id)?;
+        let aborted = current
+            .clone()
+            .mark_aborted()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        maintenance.replace_online_contract_migration_receipt(&aborted, &current)?;
+        Ok(aborted)
+    }
+
+    /// Transitions an online migration to `FailedClosed` on any base or delta
+    /// constraint/transform violation, releasing the V3 hold and deleting the
+    /// sibling stage with zero disruption to live `v1` (`MIG-020`, `MIG-022`).
+    pub fn fail_closed(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+        operation_id: ContractMigrationOperationId,
+        failure: ContractMigrationReceiptFailureV1,
+        finding_code: Option<&str>,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+        let current = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let _ = shared_ports.release_online_migration_source_hold_v3(&current.source_hold_id());
+        maintenance.discard_online_contract_migration_stage(operation_id)?;
+        let failed = current
+            .clone()
+            .mark_failed_closed(failure, finding_code)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        maintenance.replace_online_contract_migration_receipt(&failed, &current)?;
+        Ok(failed)
+    }
+}

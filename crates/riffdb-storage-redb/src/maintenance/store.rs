@@ -63,6 +63,10 @@ mod native_publication;
 #[path = "publication_recovery.rs"]
 mod native_recovery;
 pub(super) use native_recovery::{NativePublicationStartup, NativeStartupOwner};
+#[path = "online_migration_store.rs"]
+mod online_migration_store;
+pub use online_migration_store::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES;
+use online_migration_store::ONLINE_MIGRATIONS_DIRECTORY_NAME;
 
 const MAINTENANCE_DIRECTORY_NAME: &str = ".maintenance";
 const OWNERSHIP_LOCK_FILE_NAME: &str = "owner.lock";
@@ -552,6 +556,7 @@ impl RedbMaintenanceStorage {
                         .validate_migration_inventory()?
                         .iter()
                         .any(|r| !r.current_phase().is_terminal())
+                    || self.has_active_online_contract_migration()?
                 {
                     return Err(invariant());
                 }
@@ -920,6 +925,12 @@ impl RedbMaintenanceStorage {
         if stage_derived.try_exists().map_err(io_unavailable)? {
             let target_derived = crate::store::derived_store_path(&self.database_file);
             fs::rename(&stage_derived, &target_derived).map_err(io_unavailable)?;
+        }
+        let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
+        if stage_locator.try_exists().map_err(io_unavailable)? {
+            let target_locator =
+                crate::locator_snapshot::locator_snapshot_path(&self.database_file);
+            fs::rename(&stage_locator, &target_locator).map_err(io_unavailable)?;
         }
         self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
         self.database_parent_guard.sync()?;
@@ -1808,7 +1819,7 @@ impl RedbMaintenanceStorage {
         Ok(removed)
     }
 
-    fn named_backup_directory(&self, backup_name: &BackupNameV1) -> PathBuf {
+    pub(crate) fn named_backup_directory(&self, backup_name: &BackupNameV1) -> PathBuf {
         self.backup_root.join(backup_name.as_str())
     }
 
@@ -2243,6 +2254,7 @@ impl OfflineMaintenanceReceiptPersistencePort for RedbMaintenanceStorage {
                         .validate_migration_inventory()?
                         .iter()
                         .any(|r| !r.current_phase().is_terminal())
+                    || self.has_active_online_contract_migration()?
                 {
                     return Err(invariant());
                 }
@@ -2367,6 +2379,7 @@ impl OfflineMaintenanceReceiptPersistencePort for RedbMaintenanceStorage {
                         .validate_migration_inventory()?
                         .iter()
                         .any(|r| !r.current_phase().is_terminal())
+                    || self.has_active_online_contract_migration()?
                 {
                     return Err(invariant());
                 }
@@ -2902,6 +2915,7 @@ fn validate_reserved_inventory(maintenance_directory: &Path) -> Result<(), Stora
                     | RETIRED_DIRECTORY_NAME
                     | MIGRATIONS_DIRECTORY_NAME
                     | PROMOTIONS_DIRECTORY_NAME
+                    | ONLINE_MIGRATIONS_DIRECTORY_NAME
             )
         ) {
             file_type.is_dir()
@@ -2923,6 +2937,7 @@ fn validate_reserved_inventory(maintenance_directory: &Path) -> Result<(), Stora
     // Older stores have no promotion ledger. Create it only when the explicit
     // promotion owner first persists an attempt; ordinary opens stay unchanged.
     names.remove(OsStr::new(PROMOTIONS_DIRECTORY_NAME));
+    names.remove(OsStr::new(ONLINE_MIGRATIONS_DIRECTORY_NAME));
     names.remove(OsStr::new("promised-epoch.v1"));
     if names != expected {
         return Err(corrupt());

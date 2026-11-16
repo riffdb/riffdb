@@ -101,7 +101,7 @@ pub use initialization::{
     DatabaseInitializationExecutor, DatabaseInitializationPermit, InitializedDatabase,
 };
 pub use migration::{
-    MigrationApplyReport, MigrationCheckReport, MigrationCoordinator,
+    MigrationApplyReport, MigrationBackfillStepOutcome, MigrationCheckReport, MigrationCoordinator,
     MigrationProjectionBuildObservation, MigrationProjectionBuildPort, MigrationProjectionError,
 };
 pub use notification::{ApplicationCommitNotificationError, ApplicationCommitNotificationSink};

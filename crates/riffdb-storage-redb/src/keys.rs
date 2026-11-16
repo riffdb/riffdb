@@ -143,6 +143,46 @@ pub(crate) fn decode_contract_migration_operation_key(
     Ok(operation_id)
 }
 
+const CONTRACT_MIGRATION_JOURNAL_V2_KEY_TAG: u8 = 0x67;
+const CONTRACT_MIGRATION_JOURNAL_V2_KEY_BYTES: usize = 1 + UUID_KEY_BYTES;
+
+pub(crate) const fn encode_contract_migration_journal_v2_key(
+    operation_id: ContractMigrationOperationId,
+) -> [u8; CONTRACT_MIGRATION_JOURNAL_V2_KEY_BYTES] {
+    let uuid = operation_id.into_bytes();
+    let mut key = [0_u8; CONTRACT_MIGRATION_JOURNAL_V2_KEY_BYTES];
+    key[0] = CONTRACT_MIGRATION_JOURNAL_V2_KEY_TAG;
+    let mut index = 0;
+    while index < UUID_KEY_BYTES {
+        key[1 + index] = uuid[index];
+        index += 1;
+    }
+    key
+}
+
+pub(crate) const fn is_contract_migration_journal_v2_key(bytes: &[u8]) -> bool {
+    bytes.len() == CONTRACT_MIGRATION_JOURNAL_V2_KEY_BYTES
+        && bytes[0] == CONTRACT_MIGRATION_JOURNAL_V2_KEY_TAG
+}
+
+pub(crate) fn decode_contract_migration_journal_v2_key(
+    bytes: &[u8],
+) -> Result<ContractMigrationOperationId, PhysicalKeyError> {
+    let raw = exact_array::<CONTRACT_MIGRATION_JOURNAL_V2_KEY_BYTES>(bytes)?;
+    if raw[0] != CONTRACT_MIGRATION_JOURNAL_V2_KEY_TAG {
+        return Err(PhysicalKeyError::InvalidPrefix);
+    }
+    let mut uuid = [0_u8; UUID_KEY_BYTES];
+    uuid.copy_from_slice(&raw[1..]);
+    let operation_id = ContractMigrationOperationId::from_bytes(uuid)
+        .map_err(|_| PhysicalKeyError::InvalidComponent)?;
+    require_canonical(
+        bytes,
+        &encode_contract_migration_journal_v2_key(operation_id),
+    )?;
+    Ok(operation_id)
+}
+
 pub(crate) const fn encode_contract_write_retirement_key(
     parent: ContractBundleHash,
 ) -> [u8; MIGRATION_RETIREMENT_KEY_BYTES] {

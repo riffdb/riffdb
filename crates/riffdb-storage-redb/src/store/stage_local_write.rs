@@ -1,0 +1,103 @@
+//! Immediate stage-local write transactions for private online contract
+//! migration stages (`ADR-0352`, `MIG-021`).
+
+use super::*;
+
+impl RedbOperationalPorts {
+    /// Opens an immediate, stage-local write transaction on a private contract
+    /// migration stage without allocating a `Changelog V3` transaction sequence
+    /// or appending a `HISTORY` receipt (`ADR-0352`, `MIG-021`).
+    pub(crate) fn begin_stage_local_write(&self) -> Result<StageLocalWriteAccess, StorageError> {
+        let lease = self.shared.mutation_gate.acquire()?;
+        if !self.shared.open_mode.is_source() {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        if self.shared.write_fenced.load(Ordering::Acquire) {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        self.shared.publish_pending_journal_prefix()?;
+        let mut transaction = self
+            .shared
+            .database
+            .begin_write()
+            .map_err(transaction_error)?;
+        transaction.set_two_phase_commit(self.shared.application_commit_profile.uses_two_phase());
+        transaction
+            .set_durability(Durability::Immediate)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        Ok(StageLocalWriteAccess {
+            shared: Arc::clone(&self.shared),
+            _lease: lease,
+            transaction: Some(StageLocalWriteTransaction(transaction)),
+        })
+    }
+}
+
+/// Store-owned stage-local write transaction wrapper (`ADR-0352`, `MIG-021`).
+pub(crate) struct StageLocalWriteTransaction(WriteTransaction);
+
+impl StageLocalWriteTransaction {
+    pub(crate) fn open_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+        &self,
+        definition: TableDefinition<'_, K, V>,
+    ) -> Result<redb::Table<'_, K, V>, redb::TableError> {
+        self.0.open_table(definition)
+    }
+
+    pub(crate) fn read_checkpoint_roots(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
+        crate::changelog_v3_roots::read_checkpoint_roots_for_write(&self.0)
+    }
+}
+
+/// Exclusive stage-local redb write transaction that commits without advancing
+/// `NextChangelogTransaction` or writing `HISTORY` receipts (`ADR-0352`).
+pub(crate) struct StageLocalWriteAccess {
+    shared: Arc<SharedRedb>,
+    _lease: ExclusiveLease,
+    transaction: Option<StageLocalWriteTransaction>,
+}
+
+impl StageLocalWriteAccess {
+    pub(crate) fn transaction(&self) -> Result<&StageLocalWriteTransaction, StorageError> {
+        self.transaction
+            .as_ref()
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
+    }
+
+    pub(crate) fn commit_for(mut self, operation: RedbTestOperation) -> Result<(), StorageError> {
+        let StageLocalWriteTransaction(transaction) = self
+            .transaction
+            .take()
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let class = LocatorAllocationClass::Maintenance;
+        let source = RedbReadAccess::Durable(self.shared.capture_checkpoint_root()?);
+        let predecessor = source.locator_capability();
+        let capability = if predecessor.is_pending() {
+            crate::locator_capability::LocatorCapability::try_pending(class)?
+        } else {
+            let generation = predecessor.require_complete()?.clone();
+            if generation.validate_source(&source).is_ok() {
+                crate::locator_capability::LocatorCapability::try_complete_from_source(
+                    generation,
+                    predecessor,
+                    class,
+                )?
+            } else {
+                crate::locator_capability::LocatorCapability::try_pending(class)?
+            }
+        };
+        self.shared.before_test_commit(operation)?;
+        if let Err(error) = self.shared.commit_with_source_footprint_and_locator(
+            transaction,
+            crate::source_continuation::SourceContinuationFootprint::unknown(),
+            capability,
+        ) {
+            self.shared.fence_writes();
+            return Err(error);
+        }
+        self.shared.after_test_commit(operation)?;
+        self.shared.refresh_durable_read_frontier()
+    }
+}

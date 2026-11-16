@@ -830,6 +830,125 @@ pub(crate) fn create_online_snapshot_backup(
     Ok(manifest)
 }
 
+pub(crate) fn create_online_migration_snapshot_backup(
+    shared: &std::sync::Arc<crate::store::SharedRedb>,
+    hold_id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    backup_directory: &Path,
+    build: &BackupBuildMetadataV1,
+) -> Result<
+    (
+        OfflineBackupManifestV1,
+        riffdb_storage_api::ChangelogHistoryStateV3,
+    ),
+    StorageError,
+> {
+    require_absent(backup_directory)?;
+    let mut staging = StagingDirectory::create_sibling(backup_directory, "backup")?;
+    let artifact_path = staging.path().join(DATABASE_ARTIFACT_FILE_NAME);
+    let journal_artifact_path = staging.path().join(JOURNAL_ARTIFACT_FILE_NAME);
+    let format_marker_artifact_path = staging.path().join(FORMAT_MARKER_ARTIFACT_FILE_NAME);
+
+    let (source_database, checkpoint_root) = shared.pin_online_backup_checkpoint_root()?;
+    if crate::preflight_durable_format_path(&source_database)
+        != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
+    {
+        return Err(incompatible());
+    }
+
+    let history = crate::changelog_v3_roots::validate_retained_history(&checkpoint_root)?
+        .ok_or_else(corrupt)?;
+    let source_facts = read_database_facts_from_transaction(&checkpoint_root)?;
+    let admin_frontier = crate::store::read_administration_tail(&checkpoint_root)?;
+    shared.derived_source_pins.register_migration_hold(
+        hold_id,
+        history.lineage(),
+        history.tail(),
+        source_facts.last_commit_sequence,
+    )?;
+    let materialized = materialize_online_backup_database(
+        shared,
+        &source_database,
+        &checkpoint_root,
+        &source_facts,
+        &artifact_path,
+    );
+    drop(checkpoint_root);
+    if let Err(error) = materialized {
+        let _ = shared.derived_source_pins.release_migration_hold(&hold_id);
+        return Err(error);
+    }
+
+    let publish_result = (|| -> Result<OfflineBackupManifestV1, StorageError> {
+        let artifact_facts = read_copied_artifact_facts(&artifact_path)?;
+        if artifact_facts != source_facts {
+            return Err(corrupt());
+        }
+        crate::journal::reset_journal(
+            &journal_artifact_path,
+            &crate::journal::JournalFileHeader::with_frontiers(
+                source_facts.database_id,
+                source_facts.last_commit_sequence,
+                admin_frontier,
+                [0; 32],
+            ),
+        )
+        .map_err(backup_journal_error)?;
+        validate_backup_journal(
+            &journal_artifact_path,
+            source_facts.database_id,
+            source_facts.last_commit_sequence,
+        )?;
+        copy_and_sync(
+            &crate::durable_format_marker_path(&source_database),
+            &format_marker_artifact_path,
+        )?;
+        validate_current_format_marker_artifact(&format_marker_artifact_path)?;
+        let checksums = vec![
+            BackupArtifactChecksumV1::new(NonZeroU32::MIN, sha256_file(&artifact_path)?),
+            BackupArtifactChecksumV1::new(
+                NonZeroU32::new(2).expect("journal artifact ordinal is nonzero"),
+                sha256_file(&journal_artifact_path)?,
+            ),
+            BackupArtifactChecksumV1::new(
+                NonZeroU32::new(3).expect("format marker artifact ordinal is nonzero"),
+                sha256_file(&format_marker_artifact_path)?,
+            ),
+        ];
+        let manifest = source_facts.into_manifest(checksums, build.clone())?;
+        let manifest_bytes = encode_manifest(&manifest)?;
+        write_new_and_sync(&staging.path().join(MANIFEST_FILE_NAME), &manifest_bytes)?;
+        validate_backup_inventory(staging.path())?;
+        validate_manifest_inventory(staging.path(), &manifest)?;
+        let (validated, _) = validate_immutable_backup(staging.path())?;
+        if validated != manifest {
+            return Err(corrupt());
+        }
+        sync_directory(staging.path())?;
+        fs::rename(staging.path(), backup_directory).map_err(io_unavailable)?;
+        staging.mark_published();
+        if sync_parent(backup_directory).is_err() {
+            return Err(unknown());
+        }
+        Ok(manifest)
+    })();
+    match publish_result {
+        Ok(manifest) => Ok((manifest, history)),
+        Err(error) => {
+            let _ = shared.derived_source_pins.release_migration_hold(&hold_id);
+            Err(error)
+        }
+    }
+}
+
+pub(crate) fn read_backup_v3_history(
+    backup_directory: &Path,
+) -> Result<riffdb_storage_api::ChangelogHistoryStateV3, StorageError> {
+    let artifact_path = backup_directory.join(DATABASE_ARTIFACT_FILE_NAME);
+    let database = redb::ReadOnlyDatabase::open(&artifact_path).map_err(database_error)?;
+    let read = database.begin_read().map_err(transaction_error)?;
+    crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)
+}
+
 fn materialize_online_backup_database(
     shared: &std::sync::Arc<crate::store::SharedRedb>,
     source_path: &Path,
