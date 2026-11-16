@@ -113,7 +113,7 @@ fixture_digest="$(
 )"
 if ! jq -e --arg fixture_digest "$fixture_digest" '
     .schema == "riffdb.durable-format-manifest/v1"
-    and .alpha_epoch == 1
+    and .alpha_epoch == 2
     and .writer >= 1
     and (.minimum_supported_source_release | type == "string" and length > 0)
     and (.maximum_supported_source_release | type == "string" and length > 0)

@@ -47,18 +47,30 @@ impl RedbFollowerStore {
         crate::startup::begin_follower_bootstrap_scrub(self.0, inputs)
     }
 
-    /// Opens an already attached current-format follower. Creation and offline
-    /// staged bootstrap have separate owners; this never initializes or repairs
+    /// Opens an already attached compatible follower (`OpenCurrent` or `OnlineCompatibleAdvance`).
+    /// Creation and offline staged bootstrap have separate owners; this never initializes or repairs
     /// missing replication metadata, replays a source journal, or promotes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref();
-        if preflight_durable_format_path(path).map_err(format_preflight_storage_error)?
-            != RedbDurableFormatPreflight::OpenCurrent
-        {
+        let preflight =
+            preflight_durable_format_path(path).map_err(format_preflight_storage_error)?;
+        if !matches!(
+            preflight,
+            RedbDurableFormatPreflight::OpenCurrent
+                | RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
+        ) {
             return Err(storage_error(StorageErrorKind::IncompatibleFormat));
         }
-        let namespace = crate::maintenance::FollowerNamespace::open(path)?;
-        Self::open_with_namespace(path, namespace, engine_open::EngineRepairPolicy::Recover)
+        let (namespace, backend) =
+            crate::maintenance::FollowerNamespace::open_admitting_compatible_advance(
+                path, preflight,
+            )?;
+        Self::open_with_namespace_and_backend(
+            path,
+            namespace,
+            backend,
+            engine_open::EngineRepairPolicy::Recover,
+        )
     }
 
     /// Closed first-party archive preparation; no recovering open may precede
@@ -101,6 +113,15 @@ impl RedbFollowerStore {
         repair_policy: engine_open::EngineRepairPolicy,
     ) -> Result<Self, StorageError> {
         let backend = namespace.backend()?;
+        Self::open_with_namespace_and_backend(path, namespace, backend, repair_policy)
+    }
+
+    fn open_with_namespace_and_backend(
+        path: &Path,
+        namespace: crate::maintenance::FollowerNamespace,
+        backend: redb::backends::FileBackend,
+        repair_policy: engine_open::EngineRepairPolicy,
+    ) -> Result<Self, StorageError> {
         let store = RedbStore::open_after_format_preflight_with_repair_policy(
             OpenMode::Follower,
             path,

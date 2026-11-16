@@ -173,7 +173,14 @@ impl OwnedBackupHistory {
             return Err(corrupt());
         }
         let marker = &owner.artifacts[2];
-        let mut bytes = [0; riffdb_storage_api::DURABLE_FORMAT_MARKER_BYTES];
+        let marker_len = usize::try_from(marker.file.metadata().map_err(io_unavailable)?.len())
+            .map_err(|_| corrupt())?;
+        if marker_len != riffdb_storage_api::DURABLE_FORMAT_MARKER_BYTES
+            && marker_len != riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES
+        {
+            return Err(corrupt());
+        }
+        let mut bytes = vec![0; marker_len];
         PositionalReader {
             file: &marker.file,
             offset: 0,

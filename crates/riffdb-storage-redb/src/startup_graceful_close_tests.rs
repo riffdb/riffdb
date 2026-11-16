@@ -108,9 +108,7 @@ fn graceful_close_preserves_complete_protected_source_and_refuses_pending_resche
         ],
     );
     let source_path = directory.join("db.redb");
-    crate::RedbDurableFormatUpgrade::bind(&source_path, directory.join("backup"))
-        .run()
-        .unwrap();
+    engine_compatibility::stamp_engine42_fixture_to_epoch2(&directory.join(""));
     let expected_text = std::fs::read_to_string(directory.join("expected-outcomes.hex")).unwrap();
     assert!(expected_text.len() <= 64 * 1024);
     let lines: Vec<_> = expected_text.lines().take(3).collect();
@@ -808,9 +806,7 @@ fn genuine_close_schedule_source(
         ],
     );
     let path = directory.join("db.redb");
-    crate::RedbDurableFormatUpgrade::bind(&path, directory.join("backup"))
-        .run()
-        .unwrap();
+    engine_compatibility::stamp_engine42_fixture_to_epoch2(&directory.join(""));
     let store = match controller {
         Some(controller) => RedbStore::open_with_test_controller(&path, controller).unwrap(),
         None => RedbStore::open(&path).unwrap(),

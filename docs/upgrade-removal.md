@@ -2,13 +2,88 @@
 
 ## Upgrade
 
-RiffDB has no arbitrary in-place upgrade or downgrade guarantee. Every release
-publishes an exact durable epoch/writer manifest and closed release-edge table.
-Treat every binary change as a compatibility review; only a manifest-declared
-edge may run in place.
+Every release publishes an exact durable format manifest (`release/durable-format-manifest-v1.json`)
+and binds each database file to a SemVer-decoupled `.riffdb-format-v2` marker recording
+`(storage_epoch, physical_layout_version, min_reader_version, active_writer_version)`.
 
-1. Read `release/RELEASE_NOTES.md`, `docs/compatibility.md`, and the accepted
-   ADRs for storage, durable envelope, public protocol, contract IR, and MCP.
+- **Compatible binary releases (`compatible_restart`):** Patch, minor, and additive
+  releases within the same `(storage_epoch, physical_layout_version)` where
+  `min_reader_version <= binary_reader_version` open primaries and attached followers
+  directly in place via `OnlineCompatibleAdvance`, recovering in under one second via
+  the validated checkpoint and snapshot locator without offline backups or `2x`-disk copies.
+- **Physical epoch transitions (`online_epoch_upgrade`):** Single-node deployments stage
+  a successor store online while the predecessor serves foreground traffic via
+  `riffdb storage upgrade --online`, streaming logical `Changelog V3` bootstrap and live
+  delta catch-up into a loopback candidate follower before an RPO=0 cutover.
+- **Fail-closed safety:** Any database with an unknown `storage_epoch`, mismatched
+  `physical_layout_version`, or `min_reader_version > binary_reader_version` is refused
+  before modifying any byte on disk.
+
+### Pre-Upgrade Preflight (`riffdb server upgrade-check`)
+
+Before replacing binaries, inspect the candidate release's exact upgrade strategy against
+the configured `.redb` paths and live server health:
+
+```bash
+riffdb --config ~/.config/riffdb/client.toml server upgrade-check \
+  --candidate-cli ./target/release/riffdb \
+  --database-path /absolute/path/to/riffdb.redb
+```
+
+Use `--offline` when `riffdbd` is already stopped. `server upgrade-check` reports one of:
+
+- `already_current` or `compatible_restart`: safe for immediate binary replacement and
+  sub-second in-place restart.
+- `online_epoch_upgrade`: stage the new format epoch online with `riffdb storage upgrade --online`
+  or automatically through `cargo riffdb upgrade`.
+- `offline_in_place` or `export_reimport_only`: follow the explicit stopped-service
+  backup or export/reimport procedure below.
+
+### One-Command Source Convenience Upgrade (`cargo riffdb upgrade`)
+
+For `--user`, `--system`, or `--config-root` installations, `cargo riffdb upgrade` runs
+`server upgrade-check` with the candidate CLI, executes `storage upgrade --online` automatically
+when an online epoch transition is required, atomically installs `riffdbd`, `riffdb`, and
+`riffdb-mcp`, restarts the daemon, and verifies post-start authenticated `server health`:
+
+```bash
+verified_bin_dir="$PWD/target/release"
+
+# User scope
+cargo riffdb upgrade --user --from-binaries "$verified_bin_dir"
+
+# System scope
+cargo riffdb upgrade --system --from-binaries "$verified_bin_dir"
+```
+
+Close any client-spawned `riffdb-mcp` stdio bridges so newly spawned bridges pick up the
+upgraded binary.
+
+### Single-Node Online Epoch Upgrade (`riffdb storage upgrade --online`)
+
+When moving across a physical storage epoch on a single node without `cargo riffdb upgrade`,
+stage the successor store online against the live primary:
+
+```bash
+riffdb --config /etc/riffdb/client.toml storage upgrade --online \
+  --database-path /var/lib/riffdb/data/default.redb \
+  --candidate-binary /path/to/candidate/riffdbd \
+  --server-config /etc/riffdb/server.toml \
+  --predecessor-pid "$(pidof riffdbd)"
+```
+
+`storage upgrade --online` mints a short-lived replication capability, registers a loopback
+candidate follower, streams `Changelog V3` bootstrap and live delta catch-up into a private
+sibling directory while foreground writes continue, fences the predecessor at cutover,
+drains the final delta sequence (`RPO = 0`), promotes the successor store, stops the
+predecessor cleanly when `--predecessor-pid` is provided, retains predecessor artifacts in
+`predecessor-retained/`, and swaps the promoted store into `--database-path`.
+
+### Offline Backup-Bound Upgrade Procedure
+
+When `riffdb storage preflight` or `riffdb server upgrade-check` reports `offline_in_place`:
+
+1. Read `release/RELEASE_NOTES.md` and `docs/compatibility.md`.
 2. Run `./scripts/ci-all`, `./scripts/demo --assert`, and
    `./scripts/release-poc --verify` at the exact source revision.
 3. Quiesce application writes, close client-spawned MCP bridges, and stop the
@@ -42,7 +117,7 @@ edge may run in place.
 9. Start `riffdbd` and require the complete startup validation and authenticated
    health result before admitting application traffic.
 10. Re-run the budget smoke, inspect projection/outbox derived health, and only
-   then restart MCP bridges and application clients.
+    then restart MCP bridges and application clients.
 
 For the optional system bridge, stop activation before draining instances:
 
@@ -60,40 +135,6 @@ or idempotency record needs it.
 Downgrade is unsupported. Restoring a pre-upgrade backup is a destructive
 history rewind, not a downgrade mechanism. It invalidates the destroyed suffix
 even though `DatabaseId` is preserved.
-
-### Source Convenience Upgrade
-
-For a source convenience installation, perform the compatibility review and
-steps 1 through 6 above from a clean, reviewed checkout. In particular, close
-every Codex or other client-spawned `riffdb-mcp` process before publication; a
-running process does not change merely because its executable path is
-replaced. After `./scripts/release-poc --verify` succeeds, `target/release`
-contains the exact three binaries that the verifier compared, exercised, and
-placed in the verified bundle. With the selected service stopped and its old
-assets preserved, publish those same binaries without starting it:
-
-```bash
-verified_bin_dir="$PWD/target/release"
-
-# User scope
-cargo riffdb install --user \
-  --from-binaries "$verified_bin_dir" \
-  --no-start
-systemctl --user start riffdbd.service
-
-# System scope
-cargo riffdb install --system \
-  --from-binaries "$verified_bin_dir" \
-  --no-start
-sudo systemctl start riffdbd.service
-```
-
-Require authenticated RiffDB Health and rerun the budget smoke before
-restarting MCP clients or readmitting traffic. The convenience installer
-preserves existing configuration, keys, unit, sysusers, and tmpfiles content.
-If a reviewed revision requires any of those files to change, this is not a
-supported automatic upgrade: stage and review a package-specific migration
-instead of forcing the installer to overwrite them.
 
 ## Removal
 

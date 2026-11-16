@@ -36056,6 +36056,21 @@ work_packages:
   human_review_triggers:
   - A SemVer version bump or unactivated additive record schema forces an offline `2x`-disk `storage upgrade` instead of opening via `OnlineCompatibleAdvance`.
   - "`OnlineCompatibleAdvance` admits a database whose `storage_epoch` or `physical_layout_version` differs or whose `min_reader_version` exceeds `binary_reader_version`."
+  closure:
+    status: complete
+    completed_at: '2026-11-16'
+    requirements_satisfied:
+    - AFC-013
+    - AFC-014
+    evidence: ./scripts/acceptance --wp WP-941
+    decision: Implemented ADR-0353 Decisions 1 and 2 across riffdb-proto, riffdb-storage-api, riffdb-storage-redb, riffdb-server, riffdb-cli, xtask, release manifests/scripts, and docs/upgrade-removal.md, resetting the durable baseline to StorageFormatEpoch(2) / FormatWriter(1) with SemVer-decoupled .riffdb-format-v2 markers, sub-second in-place OnlineCompatibleAdvance on primaries and followers, and online epoch staging via riffdb storage upgrade --online and cargo riffdb upgrade.
+    decisions_taken:
+    - Reset pre-production durable format baseline to StorageFormatEpoch(2) / FormatWriter(1), hashed WRITABLE_RECORD_SCHEMAS in compute_record_registry_digest so unactivated readable-only schemas do not perturb active writer digests, replaced .riffdb-format-v1 with 56-byte SemVer-decoupled .riffdb-format-v2 while preserving read-only .riffdb-format-v1 recognition for Epoch-1 online upgrade classification and frozen backup fixtures, and updated release/version-topology-v1.json and release/durable-format-manifest-v1.json.
+    - Wired DurableFormatAction::OnlineCompatibleAdvance into both RedbStore::open and RedbFollowerStore::open (plus promotion reconciliation marker admission) and guarded configured_target_requires_recovery and discover_committed_promotion so incompatible markers refuse before opening or mutating any target byte.
+    - Added riffdb server upgrade-check, riffdb storage upgrade --online (loopback Changelog V3 bootstrap + live delta catch-up + RPO=0 fenced cutover + promoted receipt/store swap), and cargo riffdb upgrade (scripts/release-source-upgrade), documented the workflows in docs/upgrade-removal.md, and proved end-to-end semantics in crates/riffdb-cli/tests/online_format_upgrade.rs (AFC-013, AFC-014).
+    known_limitations: null
+    follow_ups:
+    - WP-942
 - id: WP-942
   name: Mixed-version V3 replication, lossless follower switchover, Helm dynamic role persistence, and zero-downtime E2E gate
   tier: guarantee

@@ -42,10 +42,18 @@ fn genuine_empty_v3_has_writer5_real_next1_and_exact_ten_insert_activation() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(marker.identity().writer().get(), 5);
-    assert_eq!(marker.registry_digest(), current_record_registry_digest());
+    assert_eq!(marker.identity().epoch().get(), 2);
+    assert_eq!(marker.identity().writer().get(), 1);
     let read = store.shared.database.begin_read().unwrap();
     let meta = read.open_table(META).unwrap();
+    let stored_registry = riffdb_storage_api::proto_codec::decode_record_registry(
+        meta.get(META_RECORD_REGISTRY).unwrap().unwrap().value(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored_registry.value().digest(),
+        current_record_registry_digest()
+    );
     let allocator = meta
         .get("projection_checkpoint_ordinal/v1")
         .unwrap()

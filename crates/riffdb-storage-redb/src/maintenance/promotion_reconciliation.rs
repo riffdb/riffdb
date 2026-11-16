@@ -164,7 +164,16 @@ impl RedbMaintenanceStorage {
             self.read_complete_inventory_mode(true, false)?;
             return Ok(None);
         }
-        let (file, marker) = self.open_promotion_files()?;
+        let preflight = crate::format_preflight::preflight_durable_format_path(&self.database_file)
+            .map_err(|_| storage_error(StorageErrorKind::IncompatibleFormat))?;
+        if !matches!(
+            preflight,
+            crate::RedbDurableFormatPreflight::OpenCurrent
+                | crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
+        ) {
+            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+        }
+        let (file, marker) = self.open_admissible_promotion_files()?;
         let found = {
             let database = redb::Database::builder()
                 .create_file(file.try_clone().map_err(io_unavailable)?)
@@ -183,7 +192,7 @@ impl RedbMaintenanceStorage {
                 None
             }
         };
-        self.verify_promotion_files(&file, &marker)?;
+        self.verify_admissible_promotion_files(&file, &marker)?;
         Ok(found)
     }
 
@@ -213,6 +222,15 @@ impl RedbMaintenanceStorage {
 
     fn open_promotion_files(&self) -> Result<(File, File), StorageError> {
         self.verify_path_custody()?;
+        if let Ok(preflight @ crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }) =
+            crate::format_preflight::preflight_durable_format_path(&self.database_file)
+        {
+            crate::format_preflight::advance_compatible_current_marker(
+                &self.database_file,
+                preflight,
+            )
+            .map_err(|_| storage_error(StorageErrorKind::IncompatibleFormat))?;
+        }
         let name = self.database_file.file_name().ok_or_else(invariant)?;
         let file = self
             .database_parent_guard
@@ -226,6 +244,24 @@ impl RedbMaintenanceStorage {
             .into_std();
         crate::maintenance::path_guard::check_current_marker(&mut marker)?;
         self.verify_promotion_files(&file, &marker)?;
+        Ok((file, marker))
+    }
+
+    fn open_admissible_promotion_files(&self) -> Result<(File, File), StorageError> {
+        self.verify_path_custody()?;
+        let name = self.database_file.file_name().ok_or_else(invariant)?;
+        let file = self
+            .database_parent_guard
+            .open_file_read_write(name)?
+            .into_std();
+        let marker_path = crate::durable_format_marker_path(&self.database_file);
+        let marker_name = marker_path.file_name().ok_or_else(invariant)?;
+        let mut marker = self
+            .database_parent_guard
+            .open_file(marker_name)?
+            .into_std();
+        crate::maintenance::path_guard::check_admissible_marker(&mut marker)?;
+        self.verify_admissible_promotion_files(&file, &marker)?;
         Ok((file, marker))
     }
 
@@ -334,6 +370,28 @@ impl RedbMaintenanceStorage {
     fn verify_promotion_files(&self, file: &File, marker: &File) -> Result<(), StorageError> {
         self.verify_path_custody()?;
         crate::maintenance::path_guard::check_current_marker(
+            &mut marker.try_clone().map_err(io_unavailable)?,
+        )?;
+        let marker_path = crate::durable_format_marker_path(&self.database_file);
+        if !self
+            .database_parent_guard
+            .regular_file_matches(self.database_file.file_name().ok_or_else(invariant)?, file)?
+            || !self
+                .database_parent_guard
+                .regular_file_matches(marker_path.file_name().ok_or_else(invariant)?, marker)?
+        {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
+    fn verify_admissible_promotion_files(
+        &self,
+        file: &File,
+        marker: &File,
+    ) -> Result<(), StorageError> {
+        self.verify_path_custody()?;
+        crate::maintenance::path_guard::check_admissible_marker(
             &mut marker.try_clone().map_err(io_unavailable)?,
         )?;
         let marker_path = crate::durable_format_marker_path(&self.database_file);

@@ -1571,6 +1571,18 @@ pub(crate) enum CapabilityCommand {
 #[derive(Debug, Subcommand)]
 pub(crate) enum ServerCommand {
     Health,
+    /// Preflights configured database paths and live server health before a binary upgrade.
+    UpgradeCheck {
+        /// One or more database `.redb` paths to preflight without opening Redb.
+        #[arg(long = "database-path", value_name = "PATH", required = true)]
+        database_paths: Vec<OsString>,
+        /// Optional candidate `riffdb` CLI binary to run preflight with.
+        #[arg(long = "candidate-cli", value_name = "PATH")]
+        candidate_cli: Option<OsString>,
+        /// Evaluate local durable-format markers without probing a live server.
+        #[arg(long)]
+        offline: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1704,12 +1716,45 @@ pub(crate) enum StorageCommand {
         #[arg(long, value_name = "PATH")]
         database_path: OsString,
     },
-    /// Runs the sole manifest-authorized offline transition from a verified backup.
+    /// Upgrades a database format offline from a verified backup or online via loopback Changelog V3 staging.
     Upgrade {
         #[arg(long, value_name = "PATH")]
         database_path: OsString,
-        #[arg(long, value_name = "BACKUP_DIRECTORY")]
-        backup: OsString,
+        #[arg(
+            long,
+            value_name = "BACKUP_DIRECTORY",
+            required_unless_present = "online",
+            conflicts_with = "online"
+        )]
+        backup: Option<OsString>,
+        /// Stage a successor store online over loopback Changelog V3 from the live primary.
+        #[arg(long)]
+        online: bool,
+        /// Candidate daemon binary spawned as the loopback stage follower during `--online`.
+        #[arg(long = "candidate-binary", value_name = "PATH", requires = "online")]
+        candidate_binary: Option<OsString>,
+        /// Live primary configuration file (`server.toml`) mirrored for the loopback stage follower.
+        #[arg(long = "server-config", value_name = "PATH", requires = "online")]
+        server_config: Option<OsString>,
+        /// Optional PID of the live predecessor daemon to stop cleanly before swapping files into place.
+        #[arg(long = "predecessor-pid", value_name = "PID", requires = "online")]
+        predecessor_pid: Option<u32>,
+        /// Current leadership epoch on the live primary.
+        #[arg(
+            long = "leadership-epoch",
+            value_name = "NONZERO_U64",
+            default_value_t = std::num::NonZeroU64::MIN,
+            requires = "online"
+        )]
+        leadership_epoch: std::num::NonZeroU64,
+        /// Maximum replication lag in sequences before entering RPO=0 cutover.
+        #[arg(
+            long = "max-cutover-lag",
+            value_name = "SEQUENCES",
+            default_value_t = 8,
+            requires = "online"
+        )]
+        max_cutover_lag: u64,
     },
     /// Compacts freed pages in a closed database file and lowers its on-disk high-water mark.
     Compact {

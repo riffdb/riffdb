@@ -52,16 +52,12 @@ impl OfflinePredecessorArtifactsV1 {
             .map_err(|_| storage_error(StorageErrorKind::IncompatibleFormat))?;
         let crate::format_preflight::RedbDurableFormatPreflight::OfflineUpgradeRequired {
             current,
-            binary,
             ..
         } = observed
         else {
             return Err(storage_error(StorageErrorKind::IncompatibleFormat));
         };
-        if current.writer().get() != 4
-            || binary.writer().get() != 5
-            || current.epoch() != binary.epoch()
-        {
+        if current.epoch().get() != 1 || current.writer().get() != 4 {
             return Err(storage_error(StorageErrorKind::IncompatibleFormat));
         }
         let (manifest, _) = crate::backup::validate_immutable_backup(backup)?;

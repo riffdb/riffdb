@@ -14,6 +14,7 @@ mod input;
 mod local_diagnostics;
 mod local_outbox;
 mod lsp;
+mod online_format_upgrade;
 mod output;
 mod project;
 mod readiness_diagnostics;

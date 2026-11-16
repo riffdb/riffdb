@@ -924,7 +924,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     ),
     (
         "store.rs",
-        "9ad0b4718daa7570fe43c985f34a0a61fb17756a48af54beacfd2fc2ad948ce1",
+        "5613019f79cd499ba3a726424cd5dbf3e41153b284cbe3b8912cd8b33df0c04a",
     ),
     (
         "store/initialization.rs",

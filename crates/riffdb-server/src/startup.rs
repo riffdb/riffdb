@@ -262,7 +262,26 @@ impl fmt::Display for StartupFormatFailure {
                 next_command.render(),
             ),
             Self::OfflineUpgradeRequired {
-                action: DurableFormatAction::OpenCurrent,
+                current,
+                binary,
+                action:
+                    DurableFormatAction::OnlineEpochUpgrade {
+                        backup_required,
+                        downtime_required,
+                        next_command,
+                    },
+            } => write!(
+                formatter,
+                "durable-format epoch transition required before database open: current=alpha-{}.{} binary=alpha-{}.{} action=online_epoch_upgrade backup_required={backup_required} downtime_required={downtime_required}; next: {}; no data was changed",
+                current.epoch().get(),
+                current.writer().get(),
+                binary.epoch().get(),
+                binary.writer().get(),
+                next_command.render(),
+            ),
+            Self::OfflineUpgradeRequired {
+                action:
+                    DurableFormatAction::OpenCurrent | DurableFormatAction::OnlineCompatibleAdvance,
                 ..
             } => formatter.write_str(
                 "durable-format preflight returned an inconsistent action; no data was changed",
@@ -499,7 +518,9 @@ fn open_redb_store(
 fn preflight_redb_startup_format(path: &Path) -> Result<(), RedbStartupError> {
     match preflight_durable_format_path(path) {
         Ok(
-            RedbDurableFormatPreflight::InitializeCurrent | RedbDurableFormatPreflight::OpenCurrent,
+            RedbDurableFormatPreflight::InitializeCurrent
+            | RedbDurableFormatPreflight::OpenCurrent
+            | RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. },
         ) => Ok(()),
         Ok(RedbDurableFormatPreflight::OfflineUpgradeRequired {
             current,
@@ -1136,7 +1157,7 @@ mod tests {
         };
         assert_eq!(current.epoch().get(), binary.epoch().get());
         assert_eq!(current.writer().get(), 0);
-        assert_eq!(binary.writer().get(), 5);
+        assert_eq!(binary.writer().get(), 1);
         assert!(matches!(
             action,
             DurableFormatAction::OfflineInPlace {
@@ -1156,7 +1177,7 @@ mod tests {
             action,
         })
         .to_string();
-        assert!(rendered.contains("current=alpha-1.0 binary=alpha-1.5"));
+        assert!(rendered.contains("current=alpha-2.0 binary=alpha-2.1"));
         assert!(rendered.contains("backup_required=true"));
         assert!(rendered.contains("next: riffdb storage upgrade"));
         assert!(rendered.ends_with("no data was changed"));

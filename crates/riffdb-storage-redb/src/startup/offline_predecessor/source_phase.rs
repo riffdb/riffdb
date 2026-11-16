@@ -60,7 +60,7 @@ impl RetainedPredecessorOuterV1 {
     pub(crate) fn verify_backup_binding(
         &self,
         backup: &crate::backup::OwnedBackupHistory,
-        marker: riffdb_storage_api::DurableFormatMarker,
+        marker: riffdb_storage_api::DurableFormatMarkerV1,
     ) -> Result<(), StorageError> {
         self.check_cancellation()?;
         self.primary.verify_path_binding(&self.source_database)?;

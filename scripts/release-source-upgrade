@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# req: AFC-014
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+usage() {
+    printf '%s\n' \
+        'usage: cargo riffdb upgrade (--user|--system|--config-root DIR) [--from-binaries DIR] [--no-restart]' >&2
+}
+
+fail() {
+    printf 'riffdb source upgrade: %s\n' "$1" >&2
+    exit 1
+}
+
+if [[ $# -lt 1 ]]; then
+    usage
+    exit 2
+fi
+
+case "$1" in
+    upgrade)
+        shift
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac
+
+scope=
+config_root=
+binary_source=
+no_restart=0
+
+while (($#)); do
+    case "$1" in
+        --user|--system)
+            [[ -z "$scope" ]] || { usage; exit 2; }
+            scope="${1#--}"
+            shift
+            ;;
+        --config-root)
+            [[ -z "$scope" && $# -ge 2 && -n "$2" ]] || { usage; exit 2; }
+            scope="config_root"
+            config_root="$2"
+            shift 2
+            ;;
+        --from-binaries)
+            [[ -z "$binary_source" && $# -ge 2 && -n "$2" ]] || { usage; exit 2; }
+            binary_source="$2"
+            shift 2
+            ;;
+        --no-restart)
+            ((no_restart == 0)) || { usage; exit 2; }
+            no_restart=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage
+            exit 2
+            ;;
+    esac
+done
+
+[[ -n "$scope" ]] || { usage; exit 2; }
+
+script_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+repo_root="$(cd -- "$script_root/.." && pwd -P)"
+
+for tool in python3 jq install mv rm kill; do
+    command -v "$tool" >/dev/null 2>&1 || fail "required tool is missing: $tool"
+done
+
+if [[ -n "$binary_source" ]]; then
+    [[ -d "$binary_source" ]] || fail "--from-binaries directory does not exist: $binary_source"
+    candidate_dir="$(cd -- "$binary_source" && pwd -P)"
+else
+    (cd -- "$repo_root" && cargo build --release --bins)
+    candidate_dir="$repo_root/target/release"
+fi
+
+for bin_name in riffdbd riffdb riffdb-mcp; do
+    [[ -x "$candidate_dir/$bin_name" ]] || fail "candidate binary missing or not executable: $candidate_dir/$bin_name"
+done
+
+case "$scope" in
+    user)
+        cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/riffdb"
+        bin_dir="$HOME/.local/bin"
+        server_toml="$cfg_dir/server.toml"
+        client_toml="$cfg_dir/client.toml"
+        pid_file=""
+        ;;
+    system)
+        command -v sudo >/dev/null 2>&1 || fail "required tool is missing: sudo"
+        cfg_dir="/etc/riffdb"
+        bin_dir="/usr/local/bin"
+        server_toml="$cfg_dir/server.toml"
+        client_toml="$cfg_dir/client.toml"
+        pid_file=""
+        ;;
+    config_root)
+        [[ -d "$config_root" ]] || fail "--config-root directory does not exist: $config_root"
+        cfg_dir="$(cd -- "$config_root" && pwd -P)"
+        bin_dir="$cfg_dir/bin"
+        server_toml="$cfg_dir/server.toml"
+        client_toml="$cfg_dir/client.toml"
+        pid_file="$cfg_dir/riffdbd.pid"
+        ;;
+esac
+
+[[ -f "$server_toml" ]] || fail "server configuration not found: $server_toml"
+
+mapfile -t db_paths < <(python3 - "$server_toml" <<'PY'
+import pathlib, sys, tomllib
+
+cfg_path = pathlib.Path(sys.argv[1]).resolve()
+base = cfg_path.parent
+with cfg_path.open("rb") as fh:
+    doc = tomllib.load(fh)
+
+paths = []
+server = doc.get("server") or {}
+if isinstance(server.get("database"), str):
+    p = pathlib.Path(server["database"])
+    paths.append(str(p if p.is_absolute() else (base / p)))
+
+dbs = doc.get("databases") or {}
+if isinstance(dbs, dict):
+    for entry in dbs.values():
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            p = pathlib.Path(entry["path"])
+            paths.append(str(p if p.is_absolute() else (base / p)))
+
+for item in paths:
+    print(item)
+PY
+)
+
+((${#db_paths[@]} >= 1)) || fail "no database paths configured in $server_toml"
+
+db_args=()
+for p in "${db_paths[@]}"; do
+    db_args+=(--database-path "$p")
+done
+
+client_args=()
+if [[ -f "$client_toml" ]]; then
+    client_args+=(--config "$client_toml")
+fi
+
+live_running=0
+running_pid=""
+if [[ "$scope" == "config_root" && -f "$pid_file" ]]; then
+    running_pid="$(tr -d '[:space:]' <"$pid_file")"
+    if [[ -n "$running_pid" ]] && kill -0 "$running_pid" 2>/dev/null; then
+        live_running=1
+    fi
+elif [[ "$scope" == "user" ]] && command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user is-active --quiet riffdbd.service; then
+        live_running=1
+    fi
+elif [[ "$scope" == "system" ]] && command -v systemctl >/dev/null 2>&1; then
+    if sudo systemctl is-active --quiet riffdbd.service; then
+        live_running=1
+    fi
+fi
+
+check_args=(--output json)
+if ((live_running == 1)) && [[ -f "$client_toml" ]]; then
+    check_args+=("${client_args[@]}" server upgrade-check "${db_args[@]}")
+else
+    check_args+=(server upgrade-check --offline "${db_args[@]}")
+fi
+
+if ! check_json="$("$candidate_dir/riffdb" "${check_args[@]}")"; then
+    printf '%s\n' "$check_json" >&2
+    fail "candidate upgrade-check failed closed; existing installation was not modified"
+fi
+
+strategy="$(jq -r '.result.strategy // empty' <<<"$check_json")"
+[[ -n "$strategy" ]] || fail "upgrade-check returned no strategy"
+
+case "$strategy" in
+    already_current|compatible_restart)
+        ;;
+    online_epoch_upgrade)
+        ((live_running == 1)) || fail "online_epoch_upgrade requires the predecessor riffdbd to be running"
+        [[ -f "$client_toml" ]] || fail "online_epoch_upgrade requires $client_toml for replication authority"
+        ((${#db_paths[@]} == 1)) || fail "online_epoch_upgrade currently requires a single-database server.toml"
+        online_args=(
+            --output json
+            "${client_args[@]}"
+            storage upgrade --online
+            --database-path "${db_paths[0]}"
+            --candidate-binary "$candidate_dir/riffdbd"
+            --server-config "$server_toml"
+        )
+        if [[ -n "$running_pid" ]]; then
+            online_args+=(--predecessor-pid "$running_pid")
+        fi
+        "$candidate_dir/riffdb" "${online_args[@]}" >/dev/null
+        live_running=0
+        ;;
+    offline_in_place|export_reimport_only)
+        fail "upgrade-check reported strategy '$strategy'; follow the explicit offline procedure"
+        ;;
+    *)
+        fail "unrecognized upgrade-check strategy: $strategy"
+        ;;
+esac
+
+install_binaries_into() {
+    local dest_dir="$1"
+    local use_sudo="$2"
+    local name tmp
+    for name in riffdbd riffdb riffdb-mcp; do
+        tmp="$dest_dir/.${name}.upgrade.$$"
+        if ((use_sudo == 1)); then
+            sudo install -m 0755 "$candidate_dir/$name" "$tmp"
+            sudo mv -f -- "$tmp" "$dest_dir/$name"
+        else
+            install -m 0755 "$candidate_dir/$name" "$tmp"
+            mv -f -- "$tmp" "$dest_dir/$name"
+        fi
+    done
+}
+
+pid_is_live() {
+    local pid="$1"
+    [[ -n "$pid" ]] || return 1
+    if [[ -r "/proc/$pid/status" ]]; then
+        if grep -Eq '^State:[[:space:]]+[ZX]' "/proc/$pid/status" 2>/dev/null; then
+            return 1
+        fi
+        return 0
+    fi
+    kill -0 "$pid" 2>/dev/null
+}
+
+stop_pid_gracefully() {
+    local pid="$1"
+    [[ -n "$pid" ]] || return 0
+    if pid_is_live "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        local i
+        for ((i = 0; i < 400; i++)); do
+            if ! pid_is_live "$pid"; then
+                return 0
+            fi
+            sleep 0.05
+        done
+        fail "timed out waiting for predecessor riffdbd ($pid) to exit cleanly"
+    fi
+}
+
+start_config_root_daemon() {
+    local stdout_log="$cfg_dir/riffdbd.stdout.log"
+    local stderr_log="$cfg_dir/riffdbd.stderr.log"
+    : >"$stdout_log"
+    : >"$stderr_log"
+    "$bin_dir/riffdbd" --config "$server_toml" </dev/null >>"$stdout_log" 2>>"$stderr_log" &
+    local new_pid=$!
+    printf '%s\n' "$new_pid" >"$pid_file"
+    local i
+    for ((i = 0; i < 400; i++)); do
+        if grep -q '^riffdbd-ready-v1	' "$stdout_log" 2>/dev/null; then
+            return 0
+        fi
+        if ! kill -0 "$new_pid" 2>/dev/null; then
+            cat "$stderr_log" >&2 || true
+            fail "restarted riffdbd ($new_pid) exited before readiness"
+        fi
+        sleep 0.05
+    done
+    fail "timed out waiting for restarted riffdbd ($new_pid) readiness"
+}
+
+if [[ "$scope" == "config_root" ]]; then
+    mkdir -p -- "$bin_dir"
+    if ((no_restart == 0 && live_running == 1)); then
+        stop_pid_gracefully "$running_pid"
+    fi
+    install_binaries_into "$bin_dir" 0
+    if ((no_restart == 0)); then
+        start_config_root_daemon
+    fi
+elif [[ "$scope" == "user" ]]; then
+    mkdir -p -- "$bin_dir"
+    install_binaries_into "$bin_dir" 0
+    if ((no_restart == 0)); then
+        systemctl --user restart riffdbd.service
+    fi
+elif [[ "$scope" == "system" ]]; then
+    install_binaries_into "$bin_dir" 1
+    if ((no_restart == 0)); then
+        sudo systemctl restart riffdbd.service
+    fi
+fi
+
+if ((no_restart == 0)) && [[ -f "$client_toml" ]]; then
+    health_ok=0
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        if health_out="$("$bin_dir/riffdb" --output json --config "$client_toml" server health 2>/dev/null)" \
+           && [[ "$(jq -r '.ok' <<<"$health_out")" == "true" ]]; then
+            health_ok=1
+            break
+        fi
+        sleep 0.05
+    done
+    ((health_ok == 1)) || fail "post-upgrade authenticated server health check failed"
+fi
+
+printf 'RiffDB upgrade complete (strategy=%s).\n' "$strategy"

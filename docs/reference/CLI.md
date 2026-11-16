@@ -839,6 +839,7 @@ Usage: riffdb server [OPTIONS] <COMMAND>
 
 Commands:
   health
+  upgrade-check  Preflights configured database paths and live server health before a binary upgrade
 
 Options:
       --config <PATH>
@@ -944,7 +945,7 @@ Commands:
   restore    Restores a full backup plus its configured archive through maintenance admission
   scrub      Requests the complete offline storage validation pass. It takes the database offline, validates it, and reopens it; observe the printed operation with `riffdb backup operation`
   preflight  Compares the retained format identity without opening the database
-  upgrade    Runs the sole manifest-authorized offline transition from a verified backup
+  upgrade    Upgrades a database format offline from a verified backup or online via loopback Changelog V3 staging
   compact    Compacts freed pages in a closed database file and lowers its on-disk high-water mark
 
 Options:
@@ -3647,6 +3648,44 @@ Options:
   -h, --help                               Print help
 ```
 
+#### `riffdb server upgrade-check`
+
+```text
+Preflights configured database paths and live server health before a binary upgrade
+
+Usage: riffdb server upgrade-check [OPTIONS] --database-path <PATH>
+
+Options:
+      --config <PATH>
+
+      --database-path <PATH>
+          One or more database `.redb` paths to preflight without opening Redb
+      --candidate-cli <PATH>
+          Optional candidate `riffdb` CLI binary to run preflight with
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --database <DATABASE>
+
+      --offline
+          Evaluate local durable-format markers without probing a live server
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+
+      --credential-file <PATH>
+
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
+```
+
 #### `riffdb backup create`
 
 ```text
@@ -4086,24 +4125,49 @@ Options:
 #### `riffdb storage upgrade`
 
 ```text
-Runs the sole manifest-authorized offline transition from a verified backup
+Upgrades a database format offline from a verified backup or online via loopback Changelog V3 staging
 
-Usage: riffdb storage upgrade [OPTIONS] --database-path <PATH> --backup <BACKUP_DIRECTORY>
+Usage: riffdb storage upgrade [OPTIONS] --database-path <PATH>
 
 Options:
       --config <PATH>
+
       --database-path <PATH>
+
       --backup <BACKUP_DIRECTORY>
+
       --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
       --database <DATABASE>
-      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+
+      --online
+          Stage a successor store online over loopback Changelog V3 from the live primary
+      --candidate-binary <PATH>
+          Candidate daemon binary spawned as the loopback stage follower during `--online`
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
       --max-attempts <1..10>
+
+      --server-config <PATH>
+          Live primary configuration file (`server.toml`) mirrored for the loopback stage follower
       --credential-file <PATH>
+
+      --predecessor-pid <PID>
+          Optional PID of the live predecessor daemon to stop cleanly before swapping files into place
+      --leadership-epoch <NONZERO_U64>
+          Current leadership epoch on the live primary [default: 1]
       --tls-trust-root <PATH>
+
+      --max-cutover-lag <SEQUENCES>
+          Maximum replication lag in sequences before entering RPO=0 cutover [default: 8]
       --tls-server-name <SERVER_NAME>
+
       --tls-client-cert <PATH>
+
       --tls-client-key <PATH>
-  -h, --help                               Print help
+
+  -h, --help
+          Print help
 ```
 
 #### `riffdb storage compact`

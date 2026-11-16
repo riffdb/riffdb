@@ -17,7 +17,7 @@ pub(crate) struct OwnedBackupReadOnlyV1 {
         crate::engine_owner::EngineOwner<redb::ReadOnlyDatabase>,
     >,
     backup: Arc<OwnedBackupHistory>,
-    marker: riffdb_storage_api::DurableFormatMarker,
+    marker: riffdb_storage_api::DurableFormatMarkerV1,
 }
 
 impl OwnedBackupReadOnlyV1 {
@@ -53,7 +53,7 @@ impl OwnedBackupReadOnlyV1 {
                 crate::locator_memory::LocatorAllocationClass::Maintenance,
             )?,
         };
-        let mut marker_bytes = [0; riffdb_storage_api::DURABLE_FORMAT_MARKER_BYTES];
+        let mut marker_bytes = [0; riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES];
         let marker = backup.artifacts.get(2).ok_or_else(corrupt)?;
         PositionalReader {
             file: &marker.file,
@@ -61,7 +61,7 @@ impl OwnedBackupReadOnlyV1 {
         }
         .read_exact(&mut marker_bytes)
         .map_err(io_unavailable)?;
-        let marker = riffdb_storage_api::decode_durable_format_marker(&marker_bytes)
+        let marker = riffdb_storage_api::decode_durable_format_marker_v1(&marker_bytes)
             .map_err(|_| corrupt())?;
         backup.verify()?;
         Ok(Self {
@@ -90,7 +90,7 @@ impl OwnedBackupReadOnlyV1 {
     pub(crate) fn invalidate(&self) {
         self.backup.invalidate();
     }
-    pub(crate) fn marker(&self) -> riffdb_storage_api::DurableFormatMarker {
+    pub(crate) fn marker(&self) -> riffdb_storage_api::DurableFormatMarkerV1 {
         self.marker
     }
     pub(crate) fn begin_read(&self) -> Result<redb::ReadTransaction, StorageError> {
@@ -212,7 +212,7 @@ impl Drop for OriginalBackupReadsV1 {
 /// final fixed kernel data owner before any such alias can be exposed.
 pub(crate) struct RetainedPredecessorSourceDescriptorsV1 {
     backup: Arc<OwnedBackupHistory>,
-    marker: riffdb_storage_api::DurableFormatMarker,
+    marker: riffdb_storage_api::DurableFormatMarkerV1,
     outer: crate::startup::RetainedPredecessorOuterV1,
 }
 impl RetainedPredecessorSourceDescriptorsV1 {

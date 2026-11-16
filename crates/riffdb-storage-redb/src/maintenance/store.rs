@@ -374,13 +374,36 @@ impl RedbMaintenanceStorage {
             Err(error) => Err(io_unavailable(error)),
             Ok(metadata) if !metadata.file_type().is_file() => Err(corrupt()),
             Ok(metadata) if metadata.len() == 0 => Ok(true),
-            Ok(_) => match lock_existing_target(&self.database_file)? {
-                Some(database) => {
-                    drop(database);
+            Ok(_) => {
+                let v2_marker = crate::durable_format_marker_path(&self.database_file);
+                let v1_marker = PathBuf::from({
+                    let mut raw = self.database_file.as_os_str().to_os_string();
+                    raw.push(".riffdb-format-v1");
+                    raw
+                });
+                let has_marker = v2_marker.try_exists().map_err(io_unavailable)?
+                    || v1_marker.try_exists().map_err(io_unavailable)?;
+                if has_marker
+                    && !matches!(
+                        crate::format_preflight::preflight_durable_format_path(&self.database_file),
+                        Ok(crate::RedbDurableFormatPreflight::OpenCurrent
+                            | crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. })
+                    )
+                {
+                    // Never open or mutate `self.database_file` via `lock_existing_target`
+                    // when a durable-format marker refuses or requires a format upgrade;
+                    // startup format preflight owns fail-closed reporting.
                     Ok(false)
+                } else {
+                    match lock_existing_target(&self.database_file)? {
+                        Some(database) => {
+                            drop(database);
+                            Ok(false)
+                        }
+                        None => Ok(true),
+                    }
                 }
-                None => Ok(true),
-            },
+            }
         }?;
         self.verify_path_ownership()?;
         Ok(requires_recovery)

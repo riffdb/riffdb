@@ -27,8 +27,8 @@ const TRANSFER_FILES: &[&str] = &["transfer.redb"];
 const CANDIDATE_FILES: &[&str] = &[
     "construction.lock",
     "follower.redb",
-    "follower.redb.riffdb-format-v1",
-    "follower.redb.riffdb-format-v1.staging",
+    "follower.redb.riffdb-format-v2",
+    "follower.redb.riffdb-format-v2.staging",
 ];
 
 /// One configured receiver's private scratch area, separate from source scratch.

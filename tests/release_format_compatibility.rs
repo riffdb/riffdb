@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use riffdb_storage_api::{
     AlphaFormatEpoch, DurableFormatAction, DurableFormatIdentity, DurableFormatMarker,
-    DurableFormatWriter, SafeFormatCommand, current_durable_format_manifest,
-    current_durable_format_marker, encode_durable_format_marker,
+    DurableFormatReaderVersion, DurableFormatWriter, SafeFormatCommand,
+    current_durable_format_manifest, current_durable_format_marker, encode_durable_format_marker,
 };
 use riffdb_storage_redb::{
     RedbDurableFormatPreflight, RedbDurableFormatPreflightError, durable_format_marker_path,
@@ -69,7 +69,7 @@ fn predecessor_is_classified_for_one_exact_offline_upgrade_without_mutation() {
     else {
         panic!("predecessor must require an offline upgrade");
     };
-    assert_eq!(current.epoch(), AlphaFormatEpoch::new(1).unwrap());
+    assert_eq!(current.epoch(), AlphaFormatEpoch::new(2).unwrap());
     assert_eq!(current.writer(), DurableFormatWriter::new(0));
     assert_eq!(binary, current_durable_format_manifest().identity());
     assert_eq!(
@@ -92,14 +92,13 @@ fn future_epoch_refuses_before_mutating_any_inventory_member() {
     let database = root.join("app.redb");
     fs::write(&database, b"future database bytes").expect("write future fixture");
     let current = current_durable_format_marker();
-    let future_identity = DurableFormatIdentity::new(
-        AlphaFormatEpoch::new(current.identity().epoch().get() + 1).unwrap(),
-        DurableFormatWriter::new(1),
-    );
+    let future_epoch = AlphaFormatEpoch::new(current.identity().epoch().get() + 1).unwrap();
+    let future_identity = DurableFormatIdentity::new(future_epoch, DurableFormatWriter::new(1));
     let marker = DurableFormatMarker::new(
-        future_identity,
-        current.registry_digest(),
-        current.compatibility_fixture_digest(),
+        future_epoch,
+        current.physical_layout_version(),
+        current.min_reader_version(),
+        DurableFormatWriter::new(1),
     );
     fs::write(
         durable_format_marker_path(&database),
@@ -116,7 +115,13 @@ fn future_epoch_refuses_before_mutating_any_inventory_member() {
 
 #[test]
 fn corrupt_and_ambiguous_markers_refuse_before_mutation() {
-    for (label, marker_bytes) in [("corrupt", vec![0xa5; 114]), ("empty", Vec::new())] {
+    for (label, marker_bytes) in [
+        (
+            "corrupt",
+            vec![0xa5; riffdb_storage_api::DURABLE_FORMAT_MARKER_BYTES],
+        ),
+        ("empty", Vec::new()),
+    ] {
         let root = case_root(label);
         let database = root.join("app.redb");
         fs::write(&database, b"database must survive refusal").expect("write database fixture");
@@ -160,18 +165,14 @@ fn pre_ledger_manifest_refuses_without_reinterpreting_an_active_v3_database() {
         b"active V3 bytes must not be opened or rewritten",
     )
     .unwrap();
-    // Frozen release identity immediately before ADR-0232. Schema decoders
-    // remaining readable do not authorize changing a live catalog or cursor.
+    // Within the same format epoch, a store requiring a newer reader version or
+    // mismatched physical layout must refuse before opening or rewriting bytes.
+    let current = current_durable_format_marker();
     let marker = DurableFormatMarker::new(
-        current_durable_format_manifest().identity(),
-        riffdb_types::SchemaHash::from_bytes([
-            235, 214, 67, 233, 169, 133, 189, 97, 37, 163, 189, 188, 26, 58, 152, 255, 78, 37, 36,
-            155, 57, 32, 61, 170, 213, 246, 44, 24, 215, 92, 142, 139,
-        ]),
-        riffdb_storage_api::CompatibilityFixtureDigest::from_bytes([
-            143, 59, 81, 199, 139, 32, 82, 33, 219, 1, 127, 234, 204, 38, 84, 178, 253, 10, 177,
-            15, 150, 76, 243, 83, 37, 117, 149, 121, 184, 98, 37, 133,
-        ]),
+        current.storage_epoch(),
+        current.physical_layout_version() + 1,
+        DurableFormatReaderVersion::new(current.min_reader_version().get() + 1).unwrap(),
+        current.active_writer_version(),
     );
     fs::write(
         durable_format_marker_path(&database),
@@ -180,7 +181,7 @@ fn pre_ledger_manifest_refuses_without_reinterpreting_an_active_v3_database() {
     .unwrap();
     let before = inventory(&root);
     let error = preflight_durable_format_path(&database)
-        .expect_err("exact predecessor manifest is not the new ledger manifest");
+        .expect_err("incompatible layout or reader version must refuse");
     assert_eq!(error.next_command(), SafeFormatCommand::UseMatchingBinary);
     assert_eq!(inventory(&root), before);
 }

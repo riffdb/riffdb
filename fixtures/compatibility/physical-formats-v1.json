@@ -11,7 +11,7 @@
   "offline_maintenance_receipt_versions": [1, 2, 3, 4],
   "contract_migration_check_receipt_versions": [2],
   "format_upgrade_receipt_versions": [1],
-  "format_marker_versions": [1],
+  "format_marker_versions": [1, 2],
   "history_incarnation_record": "riffdb.storage.v1.StoredHistoryIncarnationV1",
   "validated_prefix_record": "riffdb.storage.v1.StoredValidatedPrefixCheckpointV1",
   "retention_records": ["riffdb.storage.v1.StoredRetentionWatermarkV1", "riffdb.storage.v1.StoredHistoryTombstoneV1"],

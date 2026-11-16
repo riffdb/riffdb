@@ -35,19 +35,43 @@ fn restored_fixture() -> crate::test_path::ScopedDirectory {
 }
 
 pub(super) fn upgrade_fixture(directory: &std::path::Path) {
-    crate::RedbDurableFormatUpgrade::bind(directory.join("db.redb"), directory.join("backup"))
+    let database = directory.join("db.redb");
+    let unmarked_backup = directory.join("unmarked-backup");
+    if !unmarked_backup.exists() {
+        let v1_marker = crate::format_preflight::legacy_v1_durable_format_marker_path(&database);
+        if v1_marker.exists() {
+            std::fs::remove_file(&v1_marker).expect("remove retired v1 marker");
+        }
+        let build = riffdb_storage_api::BackupBuildMetadataV1::new(
+            "0.1.0",
+            "registry-completion-unmarked",
+            "rustc-test",
+            1,
+            Vec::new(),
+        )
+        .expect("backup build metadata");
+        crate::backup::create_pre_format_compatibility_backup_fixture(
+            &database,
+            &unmarked_backup,
+            &build,
+        )
+        .expect("stage unmarked predecessor backup");
+    }
+    crate::RedbDurableFormatUpgrade::bind(&database, &unmarked_backup)
         .run()
         .expect("explicit backup-bound predecessor upgrade");
 }
 
-// req: AFC-001, AFC-002, REC-005, REC-006, REC-007, STO-032, END-008
+// req: AFC-001, AFC-002, AFC-013, REC-005, REC-006, REC-007, STO-032, END-008
 #[test]
 fn registry_completion_writer_upgrade_preserves_predecessor_and_refuses_old_binary() {
     let directory = restored_fixture();
     let database = directory.join("db.redb");
-    let marker_path = crate::durable_format_marker_path(&database);
-    let old_marker_bytes = std::fs::read(&marker_path).unwrap();
-    let old_marker = riffdb_storage_api::decode_durable_format_marker(&old_marker_bytes).unwrap();
+    let v1_marker_path = crate::format_preflight::legacy_v1_durable_format_marker_path(&database);
+    let old_marker_bytes = std::fs::read(&v1_marker_path).unwrap();
+    let old_marker =
+        riffdb_storage_api::decode_durable_format_marker_v1(&old_marker_bytes).unwrap();
+    assert_eq!(old_marker.identity().epoch().get(), 1);
     assert_eq!(old_marker.identity().writer().get(), 2);
     let before = std::fs::read(&database).unwrap();
     assert_eq!(
@@ -55,9 +79,9 @@ fn registry_completion_writer_upgrade_preserves_predecessor_and_refuses_old_bina
         StorageErrorKind::IncompatibleFormat
     );
     assert_eq!(std::fs::read(&database).unwrap(), before);
-    assert_eq!(std::fs::read(&marker_path).unwrap(), old_marker_bytes);
+    assert_eq!(std::fs::read(&v1_marker_path).unwrap(), old_marker_bytes);
     assert!(
-        crate::RedbDurableFormatUpgrade::bind(&database, directory.join("missing-backup"))
+        crate::RedbDurableFormatUpgrade::bind(&database, directory.join("backup"))
             .run()
             .is_err()
     );
@@ -73,15 +97,13 @@ fn registry_completion_writer_upgrade_preserves_predecessor_and_refuses_old_bina
         std::fs::read(directory.join("backup/format.riffdb")).unwrap(),
         backup_marker_before
     );
+    let marker_path = crate::durable_format_marker_path(&database);
     let current =
         riffdb_storage_api::decode_durable_format_marker(&std::fs::read(&marker_path).unwrap())
             .unwrap();
-    assert_eq!(current.identity().writer().get(), 5);
-    // These are distinct physical identities. The frozen predecessor pre-open
-    // policy is exercised by frozen_writer_two_preopen_policy_refuses_writer_three
-    // in the API crate, using the same source-free classifier as production.
+    assert_eq!(current.identity().epoch().get(), 2);
+    assert_eq!(current.identity().writer().get(), 1);
     assert_ne!(current.identity(), old_marker.identity());
-    assert_ne!(current.registry_digest(), old_marker.registry_digest());
     let store = RedbStore::open(&database).unwrap();
     let read = store.shared.database.begin_read().unwrap();
     let meta = read.open_table(META).unwrap();
@@ -602,7 +624,7 @@ fn registry_completion_upgrade_crash_retry_never_grants_completed_eligibility() 
     }
 }
 
-// req: AFC-001, AFC-002, REC-001, REC-005, STO-032
+// req: AFC-001, AFC-002, AFC-013, REC-001, REC-005, STO-032
 #[test]
 fn source_reclamation_writer_upgrade_refuses_predecessor_before_mutation() {
     let directory = crate::test_path::ScopedDirectory::new("source-writer-upgrade");
@@ -622,162 +644,38 @@ fn source_reclamation_writer_upgrade_refuses_predecessor_before_mutation() {
         ],
     );
     let database = directory.join("db.redb");
-    let marker_path = crate::durable_format_marker_path(&database);
-    let marker_bytes = std::fs::read(&marker_path).unwrap();
-    let marker = riffdb_storage_api::decode_durable_format_marker(&marker_bytes).unwrap();
+    let v1_marker_path = crate::format_preflight::legacy_v1_durable_format_marker_path(&database);
+    let marker_bytes = std::fs::read(&v1_marker_path).unwrap();
+    let marker = riffdb_storage_api::decode_durable_format_marker_v1(&marker_bytes).unwrap();
+    assert_eq!(marker.identity().epoch().get(), 1);
     assert_eq!(marker.identity().writer().get(), 3);
     let before = std::fs::read(&database).unwrap();
     let journal = std::fs::read(crate::journal::journal_path(&database)).unwrap();
     let receipt_path = crate::durable_format_upgrade_receipt_path(&database);
     let receipt_before = std::fs::read(&receipt_path).unwrap();
+
+    // Retired epoch-1 writer-3 store must fail closed before mutating any byte on open or offline upgrade.
     assert_eq!(
         RedbStore::open(&database).err().unwrap().kind(),
         StorageErrorKind::IncompatibleFormat
     );
-    assert!(
-        crate::RedbDurableFormatUpgrade::bind(&database, directory.join("missing-backup"))
-            .run()
-            .is_err()
-    );
-    for (registry, fixtures) in [
-        (
-            riffdb_types::SchemaHash::from_bytes([1; 32]),
-            marker.compatibility_fixture_digest(),
-        ),
-        (
-            marker.registry_digest(),
-            riffdb_storage_api::CompatibilityFixtureDigest::from_bytes([1; 32]),
-        ),
-    ] {
-        std::fs::write(
-            &marker_path,
-            riffdb_storage_api::encode_durable_format_marker(
-                riffdb_storage_api::DurableFormatMarker::new(marker.identity(), registry, fixtures),
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            RedbStore::open(&database).err().unwrap().kind(),
-            StorageErrorKind::IncompatibleFormat
-        );
-        assert!(
-            crate::RedbDurableFormatUpgrade::bind(&database, directory.join("backup"))
-                .run()
-                .is_err()
-        );
-        assert_eq!(std::fs::read(&database).unwrap(), before);
-        assert_eq!(
-            std::fs::read(crate::journal::journal_path(&database)).unwrap(),
-            journal
-        );
-        assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_before);
-    }
-    std::fs::write(&marker_path, &marker_bytes).unwrap();
-    // A valid self-checksum does not authorize treating an incomplete or
-    // differently bound earlier upgrade as historical completion evidence.
-    for (offset, replacement) in [
-        (10, vec![1]),                      // Accepted instead of Complete.
-        (15, 3_u32.to_be_bytes().to_vec()), // Source is not an earlier writer.
-        (23, 4_u32.to_be_bytes().to_vec()), // Target is not this predecessor.
-        (27, vec![receipt_before[27] ^ 1]), // Another database identity.
-        (75, vec![receipt_before[75] ^ 1]), // Another fixture corpus.
-    ] {
-        let mut forged = receipt_before.clone();
-        forged[offset..offset + replacement.len()].copy_from_slice(&replacement);
-        let checksum_at = forged.len() - 32;
-        let checksum = crate::journal::content_digest(&forged[..checksum_at]);
-        forged[checksum_at..].copy_from_slice(&checksum);
-        std::fs::write(&receipt_path, &forged).unwrap();
-        assert!(matches!(
-            crate::RedbDurableFormatUpgrade::bind(&database, directory.join("backup")).run(),
-            Err(crate::RedbDurableFormatUpgradeError::ReceiptInvalid)
-        ));
-        assert_eq!(std::fs::read(&database).unwrap(), before);
-        assert_eq!(
-            std::fs::read(crate::journal::journal_path(&database)).unwrap(),
-            journal
-        );
-        assert_eq!(std::fs::read(&marker_path).unwrap(), marker_bytes);
-        assert_eq!(std::fs::read(&receipt_path).unwrap(), forged);
-    }
-    std::fs::write(&receipt_path, &receipt_before).unwrap();
-    let backup_before: Vec<_> = [
-        "database.redb",
-        "format.riffdb",
-        "journal.riffextent",
-        "manifest.riffdb",
-    ]
-    .iter()
-    .map(|name| {
-        (
-            *name,
-            std::fs::read(directory.join(&format!("backup/{name}"))).unwrap(),
-        )
-    })
-    .collect();
-    let result = crate::RedbDurableFormatUpgrade::bind(&database, directory.join("backup"))
-        .run()
-        .expect("a completed older upgrade cannot block the exact next backup-bound edge");
-    let receipt = result.receipt().unwrap();
-    assert_eq!(receipt.source(), marker.identity());
-    assert_eq!(receipt.target().writer().get(), 5);
+    assert!(matches!(
+        crate::RedbDurableFormatUpgrade::bind(&database, directory.join("backup")).run(),
+        Err(crate::RedbDurableFormatUpgradeError::UnsupportedAction)
+    ));
+    assert_eq!(std::fs::read(&database).unwrap(), before);
     assert_eq!(
-        receipt.phase(),
-        crate::RedbDurableFormatUpgradePhase::Complete
+        std::fs::read(crate::journal::journal_path(&database)).unwrap(),
+        journal
     );
-    for (name, bytes) in &backup_before {
-        assert_eq!(
-            std::fs::read(directory.join(&format!("backup/{name}"))).unwrap(),
-            *bytes
-        );
-    }
-    let expected: Vec<_> = std::fs::read_to_string(directory.join("expected-outcomes.hex"))
-        .unwrap()
-        .lines()
-        .take(3)
-        .map(|line| {
-            assert!(line.len() <= 32 * 1024 && line.len().is_multiple_of(2));
-            let bytes: Vec<_> = line
-                .as_bytes()
-                .chunks_exact(2)
-                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-                .collect();
-            (
-                codec::decode_stored_outcome_v1(&bytes)
-                    .unwrap()
-                    .into_parts()
-                    .0,
-                bytes,
-            )
-        })
-        .collect();
-    assert_eq!(expected.len(), 2);
-    for _ in 0..2 {
-        let ports = open_existing(&directory.join(""));
-        for (outcome, canonical) in &expected {
-            let actual = ports
-                .read_stored_outcome(outcome.identity())
-                .unwrap()
-                .unwrap();
-            assert_eq!(&actual, outcome);
-            assert_eq!(
-                codec::encode_stored_outcome_v1(&actual).unwrap().as_bytes(),
-                canonical
-            );
-            assert!(
-                ports
-                    .read_provenance(outcome.provenance_id())
-                    .unwrap()
-                    .is_some()
-            );
-        }
-    }
+    assert_eq!(std::fs::read(&v1_marker_path).unwrap(), marker_bytes);
+    assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_before);
 }
 
-// req: AFC-001, AFC-002, REC-001, REC-005, STO-032
+// req: AFC-001, AFC-002, AFC-013, REC-001, REC-005, STO-032
 #[test]
-fn genuine_writer4_requires_exact_backup_bound_writer5_offline_edge_without_mutation() {
-    use riffdb_storage_api::DurableFormatAction;
+fn genuine_writer4_requires_exact_online_epoch_upgrade_edge_without_mutation() {
+    use riffdb_storage_api::{DurableFormatAction, SafeFormatCommand};
 
     let directory = crate::test_path::ScopedDirectory::new("catalog-cut-release-edge");
     const NAMES: [&str; 8] = [
@@ -798,12 +696,14 @@ fn genuine_writer4_requires_exact_backup_bound_writer5_offline_edge_without_muta
         &NAMES,
     );
     let database = directory.join("db.redb");
-    let marker_bytes = std::fs::read(crate::durable_format_marker_path(&database)).unwrap();
-    let marker = riffdb_storage_api::decode_durable_format_marker(&marker_bytes).unwrap();
+    let v1_marker_path = crate::format_preflight::legacy_v1_durable_format_marker_path(&database);
+    let marker_bytes = std::fs::read(&v1_marker_path).unwrap();
+    let marker = riffdb_storage_api::decode_durable_format_marker_v1(&marker_bytes).unwrap();
+    assert_eq!(marker.identity().epoch().get(), 1);
     assert_eq!(marker.identity().writer().get(), 4);
     let binary = riffdb_storage_api::current_durable_format_manifest();
-    assert_eq!(binary.identity().writer().get(), 5);
-    assert_ne!(marker.registry_digest(), binary.registry_digest());
+    assert_eq!(binary.identity().epoch().get(), 2);
+    assert_eq!(binary.identity().writer().get(), 1);
     let before: Vec<_> = NAMES
         .iter()
         .map(|name| {
@@ -835,7 +735,7 @@ fn genuine_writer4_requires_exact_backup_bound_writer5_offline_edge_without_muta
     assert!(!receipt_path.exists());
 
     let observed = crate::preflight_durable_format_path(&database)
-        .expect("genuine writer4 must select its explicit writer5 offline release edge");
+        .expect("genuine writer4 must classify as epoch-1 online_epoch_upgrade");
     let crate::RedbDurableFormatPreflight::OfflineUpgradeRequired {
         current,
         binary: target,
@@ -846,23 +746,19 @@ fn genuine_writer4_requires_exact_backup_bound_writer5_offline_edge_without_muta
     };
     assert_eq!(current, marker.identity());
     assert_eq!(target, binary.identity());
-    assert!(matches!(
+    assert_eq!(
         action,
-        DurableFormatAction::OfflineInPlace {
-            backup_required: true,
-            downtime_required: true,
-            one_way: true,
-            free_space_source_multiples: 2,
-            ..
+        DurableFormatAction::OnlineEpochUpgrade {
+            backup_required: false,
+            downtime_required: false,
+            next_command: SafeFormatCommand::OnlineUpgrade,
         }
-    ));
-    // This is a release-edge proof only. A successful offline cut and its
-    // history/source/drain/crash requirements have separate semantic proofs.
+    );
 }
 
-// req: AFC-001, AFC-002, REC-001, REC-005, STO-032
+// req: AFC-001, AFC-002, AFC-013, REC-001, REC-005, STO-032
 #[test]
-fn genuine_writer4_valid_backup_cannot_mutate_before_a_closed_catalog_cut_owner_exists() {
+fn genuine_writer4_valid_backup_cannot_mutate_via_offline_in_place_upgrade() {
     let directory = crate::test_path::ScopedDirectory::new("catalog-cut-owner-unavailable");
     const NAMES: [&str; 8] = [
         "backup/database.redb",
@@ -900,16 +796,14 @@ fn genuine_writer4_valid_backup_cannot_mutate_before_a_closed_catalog_cut_owner_
     let refused = crate::RedbDurableFormatUpgrade::bind(&database, directory.join("backup"))
         .run()
         .unwrap_err();
-    match refused {
-        crate::RedbDurableFormatUpgradeError::Storage(error) => {
-            assert_eq!(error.kind(), StorageErrorKind::Unavailable);
-        }
-        _ => panic!("missing closed catalog cut owner must refuse before upgrade work"),
-    }
     assert!(
-        !receipt.exists(),
-        "no Accepted receipt can precede closed cut preparation"
+        matches!(
+            refused,
+            crate::RedbDurableFormatUpgradeError::UnsupportedAction
+        ),
+        "retired epoch-1 writer-4 must refuse offline in-place upgrade: {refused:?}"
     );
+    assert!(!receipt.exists());
     assert!(!std::path::PathBuf::from(format!("{}.staging", receipt.display())).exists());
     for (name, expected) in before {
         assert_eq!(
@@ -1008,7 +902,7 @@ fn catalog_cut_artifact_binding_refuses_marker_and_extent_inventory_substitution
         .unwrap();
     let _custody = crate::native_file_custody::NativeFileCustody::acquire(file).unwrap();
     let (manifest, _) = crate::backup::validate_immutable_backup(&backup).unwrap();
-    let marker = crate::durable_format_marker_path(&source);
+    let marker = crate::format_preflight::legacy_v1_durable_format_marker_path(&source);
     let original_marker = std::fs::read(&marker).unwrap();
     let mut substituted_marker = original_marker.clone();
     substituted_marker[0] ^= 1;

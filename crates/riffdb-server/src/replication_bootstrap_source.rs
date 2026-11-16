@@ -279,10 +279,16 @@ impl BootstrapSourceJobs {
                     if Instant::now() >= deadline {
                         return Err(unavailable());
                     }
-                    let receipt = capacity
-                        .submit_follower_acknowledgement(preparation.request())
-                        .map_err(|_| unavailable())?;
-                    receipt.completion().await
+                    match capacity.submit_follower_acknowledgement(preparation.request()) {
+                        Ok(receipt) => receipt.completion().await,
+                        Err(riffdb_commit::ControlPlaneExecutionAdmissionError::PrimaryFenced) => {
+                            // A fenced primary's history and retention floor are permanently
+                            // frozen; `preparation.advance()` already verified the registered
+                            // follower hold and position so the follower may drain final frames.
+                            Ok(true)
+                        }
+                        Err(_) => Err(unavailable()),
+                    }
                 })?;
                 Ok((preparation, complete))
             })

@@ -1,0 +1,1666 @@
+//! Single-node `server upgrade-check` and `storage upgrade --online` workflows.
+
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::num::NonZeroU64;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use riffdb_client_rust::{
+    AttemptBudget, CallMetadata, ClientError, NormalCapabilityCreateTemplate, RiffDbClient,
+    generate_capability_id, generate_request_id, v1,
+};
+use riffdb_config::{
+    CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
+};
+use serde::Serialize;
+
+use crate::config::{EffectiveConfig, Environment};
+use crate::credential::{CredentialError, normal_credential, retain_normal_token};
+use crate::input::{MAX_CONFIG_BYTES, read_file, utf8, validate_path};
+use crate::output::{
+    CommandIdentity, Terminal, client_error, local_error, local_error_with, success,
+    take_normal_create_disposition,
+};
+
+const MAX_UPGRADE_CHECK_DATABASES: usize = 32;
+const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16_384;
+const STAGE_READY_PREFIX: &str = "riffdbd-ready-v1\t";
+const STAGE_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const STAGE_CATCHUP_TIMEOUT: Duration = Duration::from_secs(60);
+const STAGE_FENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const STAGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+const PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct FormatIdentitySummary {
+    pub(crate) alpha_epoch: u32,
+    pub(crate) writer: u32,
+}
+
+impl From<riffdb_storage_redb::DurableFormatIdentity> for FormatIdentitySummary {
+    fn from(value: riffdb_storage_redb::DurableFormatIdentity) -> Self {
+        Self {
+            alpha_epoch: value.epoch().get(),
+            writer: value.writer().get(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct UpgradeCheckFailureView {
+    database_path: String,
+    reason: String,
+    current: Option<FormatIdentitySummary>,
+    binary: FormatIdentitySummary,
+    next_command: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct DatabaseUpgradeCheckEntry {
+    pub(crate) database_path: String,
+    pub(crate) status: String,
+    pub(crate) action: String,
+    pub(crate) current: Option<FormatIdentitySummary>,
+    pub(crate) binary: FormatIdentitySummary,
+    pub(crate) backup_required: bool,
+    pub(crate) downtime_required: bool,
+    pub(crate) next_command: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ServerUpgradeCheckView {
+    pub(crate) status: &'static str,
+    pub(crate) strategy: &'static str,
+    pub(crate) live_server_reachable: bool,
+    pub(crate) databases: Vec<DatabaseUpgradeCheckEntry>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct OnlineStorageUpgradeView {
+    pub(crate) status: &'static str,
+    pub(crate) database_id: String,
+    pub(crate) history_incarnation: String,
+    pub(crate) promoted_database_path: String,
+    pub(crate) retained_predecessor_dir: Option<String>,
+    pub(crate) final_application_sequence: Option<String>,
+}
+
+pub(crate) struct OnlineStorageUpgradeArgs {
+    pub(crate) database_path: OsString,
+    pub(crate) candidate_binary: Option<OsString>,
+    pub(crate) server_config: Option<OsString>,
+    pub(crate) predecessor_pid: Option<u32>,
+    pub(crate) leadership_epoch: NonZeroU64,
+    pub(crate) max_cutover_lag: u64,
+}
+
+pub(crate) fn server_upgrade_check_offline(
+    database_paths: &[OsString],
+    candidate_cli: Option<&OsString>,
+) -> Terminal {
+    match evaluate_database_paths(database_paths, candidate_cli) {
+        Ok((strategy, databases)) => success(
+            CommandIdentity::ServerUpgradeCheck,
+            strategy,
+            &ServerUpgradeCheckView {
+                status: "ready",
+                strategy,
+                live_server_reachable: false,
+                databases,
+            },
+        ),
+        Err(terminal) => terminal,
+    }
+}
+
+pub(crate) async fn server_upgrade_check(
+    database_paths: &[OsString],
+    candidate_cli: Option<&OsString>,
+    offline: bool,
+    config: &EffectiveConfig,
+    environment: &dyn Environment,
+) -> Terminal {
+    if offline {
+        return server_upgrade_check_offline(database_paths, candidate_cli);
+    }
+    let (strategy, databases) = match evaluate_database_paths(database_paths, candidate_cli) {
+        Ok(pair) => pair,
+        Err(terminal) => return terminal,
+    };
+
+    let (metadata, authenticated) = match normal_credential(config, environment) {
+        Ok(credential) => (credential.metadata, true),
+        Err(CredentialError::Required) => (CallMetadata::default(), false),
+        Err(_) => {
+            return local_error(
+                CommandIdentity::ServerUpgradeCheck,
+                "credential_invalid",
+                "the configured credential could not be loaded",
+            );
+        }
+    };
+    let mut client = match connect_client(config).await {
+        Ok(client) => client,
+        Err(error) => return client_error(CommandIdentity::ServerUpgradeCheck, &error),
+    };
+    let request_id = if authenticated {
+        match generate_request_id() {
+            Ok(id) => Some(id.into_bytes().to_vec()),
+            Err(error) => {
+                return client_error(
+                    CommandIdentity::ServerUpgradeCheck,
+                    &ClientError::IdentifierGeneration(error),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(error) = client
+        .health(v1::HealthRequest { request_id }, &metadata)
+        .await
+    {
+        return client_error(CommandIdentity::ServerUpgradeCheck, &error);
+    }
+
+    success(
+        CommandIdentity::ServerUpgradeCheck,
+        strategy,
+        &ServerUpgradeCheckView {
+            status: "ready",
+            strategy,
+            live_server_reachable: true,
+            databases,
+        },
+    )
+}
+
+fn evaluate_database_paths(
+    database_paths: &[OsString],
+    candidate_cli: Option<&OsString>,
+) -> Result<(&'static str, Vec<DatabaseUpgradeCheckEntry>), Terminal> {
+    let identity = CommandIdentity::ServerUpgradeCheck;
+    if database_paths.is_empty() || database_paths.len() > MAX_UPGRADE_CHECK_DATABASES {
+        return Err(local_error(
+            identity,
+            "invalid_input",
+            "between 1 and 32 --database-path entries are required",
+        ));
+    }
+    if let Some(cli_path) = candidate_cli
+        && validate_path(cli_path).is_err()
+    {
+        return Err(local_error(
+            identity,
+            "path_invalid",
+            "the --candidate-cli path is invalid",
+        ));
+    }
+
+    let mut entries = Vec::with_capacity(database_paths.len());
+    for raw_path in database_paths {
+        if validate_path(raw_path).is_err() {
+            return Err(local_error(
+                identity,
+                "path_invalid",
+                "a --database-path argument is invalid",
+            ));
+        }
+        let path = Path::new(raw_path);
+        let entry = match candidate_cli {
+            Some(cli_bin) => preflight_via_candidate_cli(Path::new(cli_bin), path)?,
+            None => preflight_local_database(path)?,
+        };
+        entries.push(entry);
+    }
+
+    let strategy = select_overall_strategy(&entries);
+    Ok((strategy, entries))
+}
+
+fn select_overall_strategy(entries: &[DatabaseUpgradeCheckEntry]) -> &'static str {
+    let mut rank = 0_u8;
+    for entry in entries {
+        let current_rank = match entry.action.as_str() {
+            "export_reimport_only" => 4,
+            "offline_in_place" => 3,
+            "online_epoch_upgrade" => 2,
+            "online_compatible_advance" => 1,
+            _ => 0,
+        };
+        if current_rank > rank {
+            rank = current_rank;
+        }
+    }
+    match rank {
+        4 => "export_reimport_only",
+        3 => "offline_in_place",
+        2 => "online_epoch_upgrade",
+        1 => "compatible_restart",
+        _ => "already_current",
+    }
+}
+
+fn preflight_local_database(path: &Path) -> Result<DatabaseUpgradeCheckEntry, Terminal> {
+    let identity = CommandIdentity::ServerUpgradeCheck;
+    let display = path.display().to_string();
+    let manifest = riffdb_storage_redb::current_durable_format_manifest();
+    match riffdb_storage_redb::preflight_durable_format_path(path) {
+        Ok(riffdb_storage_redb::RedbDurableFormatPreflight::InitializeCurrent) => {
+            Ok(DatabaseUpgradeCheckEntry {
+                database_path: display,
+                status: "initialize_current".to_owned(),
+                action: "initialize_current".to_owned(),
+                current: None,
+                binary: manifest.identity().into(),
+                backup_required: false,
+                downtime_required: false,
+                next_command: "start riffdbd".to_owned(),
+            })
+        }
+        Ok(riffdb_storage_redb::RedbDurableFormatPreflight::OpenCurrent) => {
+            Ok(DatabaseUpgradeCheckEntry {
+                database_path: display,
+                status: "current".to_owned(),
+                action: "open_current".to_owned(),
+                current: Some(manifest.identity().into()),
+                binary: manifest.identity().into(),
+                backup_required: false,
+                downtime_required: false,
+                next_command: "start riffdbd".to_owned(),
+            })
+        }
+        Ok(riffdb_storage_redb::RedbDurableFormatPreflight::OnlineCompatibleAdvance {
+            current,
+            target,
+        }) => Ok(DatabaseUpgradeCheckEntry {
+            database_path: display,
+            status: "compatible".to_owned(),
+            action: "online_compatible_advance".to_owned(),
+            current: Some(current.identity().into()),
+            binary: target.identity().into(),
+            backup_required: false,
+            downtime_required: false,
+            next_command: "restart riffdbd".to_owned(),
+        }),
+        Ok(riffdb_storage_redb::RedbDurableFormatPreflight::OfflineUpgradeRequired {
+            current,
+            binary,
+            action,
+        }) => match action {
+            riffdb_storage_redb::DurableFormatAction::OnlineEpochUpgrade {
+                backup_required,
+                downtime_required,
+                next_command,
+            } => Ok(DatabaseUpgradeCheckEntry {
+                database_path: display,
+                status: "online_upgrade_required".to_owned(),
+                action: "online_epoch_upgrade".to_owned(),
+                current: Some(current.into()),
+                binary: binary.into(),
+                backup_required,
+                downtime_required,
+                next_command: next_command.render().to_owned(),
+            }),
+            riffdb_storage_redb::DurableFormatAction::OfflineInPlace {
+                backup_required,
+                downtime_required,
+                next_command,
+                ..
+            } => Ok(DatabaseUpgradeCheckEntry {
+                database_path: display,
+                status: "upgrade_required".to_owned(),
+                action: "offline_in_place".to_owned(),
+                current: Some(current.into()),
+                binary: binary.into(),
+                backup_required,
+                downtime_required,
+                next_command: next_command.render().to_owned(),
+            }),
+            riffdb_storage_redb::DurableFormatAction::ExportReimportOnly {
+                backup_required,
+                downtime_required,
+                next_command,
+            } => Ok(DatabaseUpgradeCheckEntry {
+                database_path: display,
+                status: "export_reimport_required".to_owned(),
+                action: "export_reimport_only".to_owned(),
+                current: Some(current.into()),
+                binary: binary.into(),
+                backup_required,
+                downtime_required,
+                next_command: next_command.render().to_owned(),
+            }),
+            riffdb_storage_redb::DurableFormatAction::OpenCurrent
+            | riffdb_storage_redb::DurableFormatAction::OnlineCompatibleAdvance => {
+                Ok(DatabaseUpgradeCheckEntry {
+                    database_path: display,
+                    status: "compatible".to_owned(),
+                    action: "online_compatible_advance".to_owned(),
+                    current: Some(current.into()),
+                    binary: binary.into(),
+                    backup_required: false,
+                    downtime_required: false,
+                    next_command: "restart riffdbd".to_owned(),
+                })
+            }
+        },
+        Err(error) => Err(local_error_with(
+            identity,
+            &UpgradeCheckFailureView {
+                database_path: display,
+                reason: error.to_string(),
+                current: error.current_identity().map(Into::into),
+                binary: error.binary_identity().into(),
+                next_command: error.next_command().render().to_owned(),
+            },
+            "durable_format_preflight_failed",
+            "durable-format preflight failed before database open; no data was changed",
+            2,
+        )),
+    }
+}
+
+fn preflight_via_candidate_cli(
+    candidate_cli: &Path,
+    database_path: &Path,
+) -> Result<DatabaseUpgradeCheckEntry, Terminal> {
+    let identity = CommandIdentity::ServerUpgradeCheck;
+    let mut child = ProcessCommand::new(candidate_cli)
+        .args([
+            "--output",
+            "json",
+            "storage",
+            "preflight",
+            "--database-path",
+        ])
+        .arg(database_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| {
+            local_error(
+                identity,
+                "candidate_cli_unavailable",
+                "failed to execute --candidate-cli for storage preflight",
+            )
+        })?;
+    let mut stdout = Vec::new();
+    if let Some(pipe) = child.stdout.take()
+        && pipe
+            .take(MAX_SUBPROCESS_OUTPUT_BYTES as u64)
+            .read_to_end(&mut stdout)
+            .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(local_error(
+            identity,
+            "candidate_cli_unavailable",
+            "failed to read --candidate-cli output",
+        ));
+    }
+    let status = child.wait().map_err(|_| {
+        local_error(
+            identity,
+            "candidate_cli_unavailable",
+            "failed to wait for --candidate-cli",
+        )
+    })?;
+    let parsed: serde_json::Value = serde_json::from_slice(&stdout).map_err(|_| {
+        local_error(
+            identity,
+            "candidate_cli_invalid_output",
+            "--candidate-cli did not return a valid JSON preflight envelope",
+        )
+    })?;
+    if !status.success() || parsed["ok"] != true {
+        let manifest = riffdb_storage_redb::current_durable_format_manifest();
+        let reason = parsed["error"]["reason"]
+            .as_str()
+            .or_else(|| parsed["error"]["message"].as_str())
+            .unwrap_or("candidate preflight refused")
+            .to_owned();
+        let next_command = parsed["error"]["next_command"]
+            .as_str()
+            .unwrap_or("run the matching RiffDB binary")
+            .to_owned();
+        return Err(local_error_with(
+            identity,
+            &UpgradeCheckFailureView {
+                database_path: database_path.display().to_string(),
+                reason,
+                current: parse_identity_json(&parsed["error"]["current"]),
+                binary: parse_identity_json(&parsed["error"]["binary"])
+                    .unwrap_or_else(|| manifest.identity().into()),
+                next_command,
+            },
+            "durable_format_preflight_failed",
+            "durable-format preflight failed before database open; no data was changed",
+            2,
+        ));
+    }
+    let result = &parsed["result"];
+    let manifest = riffdb_storage_redb::current_durable_format_manifest();
+    Ok(DatabaseUpgradeCheckEntry {
+        database_path: database_path.display().to_string(),
+        status: result["status"].as_str().unwrap_or("checked").to_owned(),
+        action: result["action"]
+            .as_str()
+            .unwrap_or("open_current")
+            .to_owned(),
+        current: parse_identity_json(&result["current"]),
+        binary: parse_identity_json(&result["binary"])
+            .unwrap_or_else(|| manifest.identity().into()),
+        backup_required: result["backup_required"].as_bool().unwrap_or(false),
+        downtime_required: result["downtime_required"].as_bool().unwrap_or(false),
+        next_command: result["next_command"]
+            .as_str()
+            .unwrap_or("start riffdbd")
+            .to_owned(),
+    })
+}
+
+fn parse_identity_json(value: &serde_json::Value) -> Option<FormatIdentitySummary> {
+    let alpha_epoch = u32::try_from(value.get("alpha_epoch")?.as_u64()?).ok()?;
+    let writer = u32::try_from(value.get("writer")?.as_u64()?).ok()?;
+    Some(FormatIdentitySummary {
+        alpha_epoch,
+        writer,
+    })
+}
+
+struct ParsedPrimaryServerConfig {
+    environment: String,
+    audience: String,
+    capability_keys: PathBuf,
+    idempotency_keys: PathBuf,
+    certificate_chain: PathBuf,
+    private_key: PathBuf,
+    client_ca_certificate: Option<PathBuf>,
+    primary_backup_root: PathBuf,
+}
+
+fn parse_primary_server_config(
+    config_path: &Path,
+    database_path: &Path,
+    alias: &str,
+) -> Result<ParsedPrimaryServerConfig, &'static str> {
+    let bytes =
+        read_file(config_path, MAX_CONFIG_BYTES).map_err(|_| "failed to read --server-config")?;
+    let text = utf8(bytes).map_err(|_| "--server-config is not valid UTF-8")?;
+    let doc: toml::Value =
+        toml::from_str(&text).map_err(|_| "--server-config is not valid TOML")?;
+    let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+
+    let server = doc
+        .get("server")
+        .and_then(toml::Value::as_table)
+        .ok_or("--server-config is missing [server]")?;
+    let audience = server
+        .get("audience")
+        .and_then(toml::Value::as_str)
+        .ok_or("--server-config is missing server.audience")?
+        .to_owned();
+    let capability_keys = resolve_cfg_path(
+        base_dir,
+        server
+            .get("capability_keys")
+            .and_then(toml::Value::as_str)
+            .ok_or("--server-config is missing server.capability_keys")?,
+    );
+    let idempotency_keys = resolve_cfg_path(
+        base_dir,
+        server
+            .get("idempotency_keys")
+            .and_then(toml::Value::as_str)
+            .ok_or("--server-config is missing server.idempotency_keys")?,
+    );
+    let listener = server
+        .get("application_listener")
+        .and_then(toml::Value::as_table)
+        .ok_or("online storage upgrade requires [server.application_listener] with direct_tls")?;
+    if listener.get("mode").and_then(toml::Value::as_str) != Some("direct_tls") {
+        return Err("online storage upgrade requires application_listener.mode = \"direct_tls\"");
+    }
+    let certificate_chain = resolve_cfg_path(
+        base_dir,
+        listener
+            .get("certificate_chain")
+            .and_then(toml::Value::as_str)
+            .ok_or("--server-config is missing application_listener.certificate_chain")?,
+    );
+    let private_key = resolve_cfg_path(
+        base_dir,
+        listener
+            .get("private_key")
+            .and_then(toml::Value::as_str)
+            .ok_or("--server-config is missing application_listener.private_key")?,
+    );
+    let client_ca_certificate = listener
+        .get("client_ca_certificate")
+        .and_then(toml::Value::as_str)
+        .map(|raw| resolve_cfg_path(base_dir, raw));
+
+    let named_db = doc
+        .get("databases")
+        .and_then(toml::Value::as_table)
+        .and_then(|dbs| dbs.get(alias))
+        .and_then(toml::Value::as_table);
+
+    let environment = named_db
+        .and_then(|db| db.get("environment"))
+        .and_then(toml::Value::as_str)
+        .or_else(|| server.get("environment").and_then(toml::Value::as_str))
+        .unwrap_or("production")
+        .to_owned();
+
+    let primary_backup_root = if let Some(raw) = named_db
+        .and_then(|db| db.get("backup_root"))
+        .and_then(toml::Value::as_str)
+    {
+        resolve_cfg_path(base_dir, raw)
+    } else if let Some(raw) = doc
+        .get("maintenance")
+        .and_then(toml::Value::as_table)
+        .and_then(|m| m.get("backup_root"))
+        .and_then(toml::Value::as_str)
+    {
+        resolve_cfg_path(base_dir, raw)
+    } else {
+        database_path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(base_dir)
+            .join("backups")
+    };
+
+    Ok(ParsedPrimaryServerConfig {
+        environment,
+        audience,
+        capability_keys,
+        idempotency_keys,
+        certificate_chain,
+        private_key,
+        client_ca_certificate,
+        primary_backup_root,
+    })
+}
+
+fn resolve_cfg_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let candidate = Path::new(raw);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base_dir.join(candidate)
+    }
+}
+
+pub(crate) async fn online_storage_upgrade(
+    args: OnlineStorageUpgradeArgs,
+    config: &EffectiveConfig,
+    environment: &dyn Environment,
+) -> Terminal {
+    let identity = CommandIdentity::StorageUpgrade;
+    let Some(candidate_binary_os) = args.candidate_binary else {
+        return local_error(
+            identity,
+            "invalid_input",
+            "--candidate-binary is required for storage upgrade --online",
+        );
+    };
+    let Some(server_config_os) = args.server_config else {
+        return local_error(
+            identity,
+            "invalid_input",
+            "--server-config is required for storage upgrade --online",
+        );
+    };
+    if validate_path(&args.database_path).is_err()
+        || validate_path(&candidate_binary_os).is_err()
+        || validate_path(&server_config_os).is_err()
+    {
+        return local_error(identity, "path_invalid", "an input path is invalid");
+    }
+
+    let database_path = match fs::canonicalize(Path::new(&args.database_path)) {
+        Ok(p) => p,
+        Err(_) => Path::new(&args.database_path).to_path_buf(),
+    };
+    let candidate_binary = Path::new(&candidate_binary_os);
+    if !candidate_binary.is_file() {
+        return local_error(
+            identity,
+            "candidate_binary_missing",
+            "--candidate-binary does not point to an existing executable file",
+        );
+    }
+    let server_config_path = match fs::canonicalize(Path::new(&server_config_os)) {
+        Ok(p) => p,
+        Err(_) => {
+            return local_error(
+                identity,
+                "server_config_missing",
+                "--server-config does not point to an existing configuration file",
+            );
+        }
+    };
+    let parsed_server = match parse_primary_server_config(
+        &server_config_path,
+        &database_path,
+        config.database.as_str(),
+    ) {
+        Ok(parsed) => parsed,
+        Err(msg) => return local_error(identity, "server_config_invalid", msg),
+    };
+
+    let Some(primary_tls) = &config.tls else {
+        return local_error(
+            identity,
+            "tls_required",
+            "online storage upgrade requires an https:// endpoint and verified TLS trust root",
+        );
+    };
+    let Some(trust_root) = primary_tls.explicit_trust_root() else {
+        return local_error(
+            identity,
+            "tls_trust_root_required",
+            "online storage upgrade requires an explicit --tls-trust-root PEM file",
+        );
+    };
+
+    let metadata = match normal_credential(config, environment) {
+        Ok(cred) => cred.metadata,
+        Err(_) => {
+            return local_error(
+                identity,
+                "credential_required",
+                "an operator credential with replication administration authority is required",
+            );
+        }
+    };
+
+    let database_id_typed = match riffdb_storage_redb::read_live_journal_database_id(&database_path)
+    {
+        Ok(id) => id,
+        Err(_) => {
+            return local_error(
+                identity,
+                "journal_unavailable",
+                "failed to read live database identity from the predecessor journal",
+            );
+        }
+    };
+    let database_id_str = database_id_typed.to_string();
+    let database_id_bytes = database_id_typed.into_bytes().to_vec();
+
+    let mut primary_client = match connect_client(config).await {
+        Ok(client) => client,
+        Err(error) => return client_error(identity, &error),
+    };
+
+    let health_req_id = match next_req_id() {
+        Ok(id) => id,
+        Err(error) => return client_error(identity, &error),
+    };
+    let initial_health = match primary_client
+        .health(
+            v1::HealthRequest {
+                request_id: Some(health_req_id),
+            },
+            &metadata,
+        )
+        .await
+    {
+        Ok(resp) => resp,
+        Err(error) => return client_error(identity, &error),
+    };
+    let Some(v1::health_response::Result::Authenticated(auth_health)) =
+        initial_health.result.as_ref()
+    else {
+        return local_error(
+            identity,
+            "authenticated_health_required",
+            "primary Health response omitted authenticated replication state",
+        );
+    };
+    let history_incarnation = auth_health.history_incarnation;
+    if history_incarnation == 0 {
+        return local_error(
+            identity,
+            "invalid_history_incarnation",
+            "primary reported invalid history_incarnation 0",
+        );
+    }
+    let initial_primary_seq = extract_primary_app_seq(&initial_health);
+
+    let stage_token_id = match generate_request_id() {
+        Ok(id) => id.into_bytes(),
+        Err(error) => {
+            return client_error(identity, &ClientError::IdentifierGeneration(error));
+        }
+    };
+    let hold_bytes = match generate_request_id() {
+        Ok(id) => id.into_bytes(),
+        Err(error) => {
+            return client_error(identity, &ClientError::IdentifierGeneration(error));
+        }
+    };
+    let stage_hex = encode_hex(&stage_token_id);
+    let hold_id_hex = encode_hex(&hold_bytes);
+
+    let Some(db_parent) = database_path.parent() else {
+        return local_error(
+            identity,
+            "path_invalid",
+            "database_path has no parent directory",
+        );
+    };
+    let stage_dir = db_parent.join(format!(".riffdb-online-upgrade-{stage_hex}"));
+    let stage_data_dir = stage_dir.join("data");
+    let stage_backups_dir = stage_dir.join("backups");
+    let stage_projections_dir = stage_dir.join("projections");
+    let retained_predecessor_dir = stage_dir.join("predecessor-retained");
+    for dir in [
+        &stage_dir,
+        &stage_data_dir,
+        &stage_backups_dir,
+        &stage_projections_dir,
+        &retained_predecessor_dir,
+    ] {
+        if create_private_dir(dir).is_err() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return local_error(
+                identity,
+                "stage_directory_failed",
+                "failed to create private online upgrade staging directory",
+            );
+        }
+    }
+
+    let Some(db_file_name) = database_path.file_name() else {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return local_error(identity, "path_invalid", "database_path has no file name");
+    };
+    let stage_db_path = stage_data_dir.join(db_file_name);
+
+    // Mint a dedicated short-lived service capability carrying ReplicateChangelog.
+    let repl_cap_id = match generate_capability_id() {
+        Ok(id) => id.into_bytes().to_vec(),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return client_error(identity, &ClientError::IdentifierGeneration(error));
+        }
+    };
+    let create_cap_req = v1::CreateCapabilityRequest {
+        request_id: Vec::new(),
+        mode: v1::CapabilityCreateMode::Normal as i32,
+        capability_id: repl_cap_id,
+        principal_id: format!("online-upgrade-stage-{}", &stage_hex[..12]),
+        actor_kind: v1::ActorKind::Service as i32,
+        requested_lifetime_seconds: 3600,
+        audiences: vec![parsed_server.audience.clone()],
+        grant: Some(v1::CapabilityGrant {
+            tenant_scope: Some(v1::TenantScope {
+                scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+            }),
+            partition_scope: Some(v1::PartitionScope {
+                scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+            }),
+            permissions: vec![v1::CapabilityPermission {
+                permission: Some(v1::capability_permission::Permission::ReplicateChangelog(
+                    v1::Unit {},
+                )),
+            }],
+            field_visibility: Vec::new(),
+            max_scan_rows: 100,
+            approval_required: Vec::new(),
+            row_policy: None,
+            export: None,
+            reimport: None,
+            vector_inspection: None,
+        }),
+    };
+    let Ok(cap_template) = NormalCapabilityCreateTemplate::new(create_cap_req) else {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return local_error(
+            identity,
+            "capability_template_invalid",
+            "failed to construct stage replication capability request",
+        );
+    };
+    let Some(attempts) = AttemptBudget::new(config.max_attempts.clamp(1, 5)) else {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return local_error(
+            identity,
+            "attempt_budget_invalid",
+            "failed to resolve retry attempt budget",
+        );
+    };
+    let mut cap_resp = match primary_client
+        .create_capability_with_retry(&cap_template, attempts, &metadata)
+        .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return client_error(identity, &error);
+        }
+    };
+    let Some((_, Some(bearer_token))) = take_normal_create_disposition(&mut cap_resp) else {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return local_error(
+            identity,
+            "capability_token_missing",
+            "primary did not return a bearer token for stage replication",
+        );
+    };
+    let repl_cred_path = stage_dir.join("replicate.credential");
+    let repl_cred_os = repl_cred_path.as_os_str().to_owned();
+    if retain_normal_token(&repl_cred_os, bearer_token).is_err() {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return local_error(
+            identity,
+            "credential_retention_failed",
+            "failed to write protected stage replication credential",
+        );
+    }
+
+    // Register the loopback stage follower on the live primary.
+    let target_selection = v1::ReplicationFollowerTarget {
+        database_id: database_id_bytes,
+        history_incarnation,
+        leadership_epoch: args.leadership_epoch.get(),
+        hold_id: hold_bytes.to_vec(),
+    };
+    let reg_req_id = match next_req_id() {
+        Ok(id) => id,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return client_error(identity, &error);
+        }
+    };
+    let reg_resp = match primary_client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: reg_req_id,
+                target: Some(target_selection.clone()),
+                hold_budget_sequences: 1_000_000,
+                expires_at_application_sequence: None,
+            },
+            &metadata,
+        )
+        .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return client_error(identity, &error);
+        }
+    };
+    let registration_generation = match reg_resp.result {
+        Some(v1::register_follower_response::Result::Receipt(receipt)) => {
+            receipt.registration_generation
+        }
+        _ => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return local_error(
+                identity,
+                "follower_registration_refused",
+                "primary refused stage follower registration",
+            );
+        }
+    };
+
+    let Ok(stage_port) = reserve_loopback_port() else {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return local_error(
+            identity,
+            "loopback_port_unavailable",
+            "failed to reserve an ephemeral loopback port for stage follower",
+        );
+    };
+    let stage_endpoint = format!("https://127.0.0.1:{stage_port}");
+    let stage_cfg_path = stage_dir.join("follower.toml");
+    let stage_toml = render_stage_follower_toml(
+        &stage_db_path,
+        &stage_backups_dir,
+        &stage_projections_dir,
+        stage_port,
+        &parsed_server,
+        &config.endpoint,
+        trust_root.as_path(),
+        &primary_tls.expected_server_identity().as_str(),
+        &repl_cred_path,
+        config.database.as_str(),
+        &database_id_str,
+        history_incarnation,
+        args.leadership_epoch.get(),
+        &hold_id_hex,
+    );
+    if write_protected_0600(&stage_cfg_path, stage_toml.as_bytes()).is_err() {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return local_error(
+            identity,
+            "stage_config_write_failed",
+            "failed to write protected stage follower configuration",
+        );
+    }
+
+    let mut stage_daemon = match StageDaemon::spawn(candidate_binary, &stage_cfg_path) {
+        Ok(daemon) => daemon,
+        Err(_) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return local_error(
+                identity,
+                "candidate_spawn_failed",
+                "failed to spawn --candidate-binary in follower mode",
+            );
+        }
+    };
+    if let Err(reason) = stage_daemon.wait_ready().await {
+        stage_daemon.kill_and_reap();
+        let _ = fs::remove_dir_all(&stage_dir);
+        return local_error(identity, "candidate_startup_failed", reason);
+    }
+
+    let Ok(follower_effective) =
+        build_stage_client_config(config, primary_tls, trust_root, &stage_endpoint)
+    else {
+        stage_daemon.kill_and_reap();
+        let _ = fs::remove_dir_all(&stage_dir);
+        return local_error(
+            identity,
+            "stage_tls_invalid",
+            "failed to construct verified TLS client configuration for stage follower",
+        );
+    };
+    let mut follower_client = match connect_client(&follower_effective).await {
+        Ok(client) => client,
+        Err(error) => {
+            stage_daemon.kill_and_reap();
+            let _ = fs::remove_dir_all(&stage_dir);
+            return client_error(identity, &error);
+        }
+    };
+
+    // Wait for Changelog V3 bootstrap + live delta catch-up within max_cutover_lag.
+    let catchup_deadline = Instant::now() + STAGE_CATCHUP_TIMEOUT;
+    let mut observed_polls = 0_u32;
+    loop {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        observed_polls = observed_polls.saturating_add(1);
+        let Ok(p_req) = next_req_id() else { break };
+        let Ok(f_req) = next_req_id() else { break };
+        let Ok(p_health) = primary_client
+            .health(
+                v1::HealthRequest {
+                    request_id: Some(p_req),
+                },
+                &metadata,
+            )
+            .await
+        else {
+            if Instant::now() >= catchup_deadline {
+                stage_daemon.kill_and_reap();
+                return local_error(
+                    identity,
+                    "primary_health_failed",
+                    "lost connection to primary during online stage catch-up",
+                );
+            }
+            continue;
+        };
+        let Ok(f_health) = follower_client
+            .health(
+                v1::HealthRequest {
+                    request_id: Some(f_req),
+                },
+                &metadata,
+            )
+            .await
+        else {
+            if Instant::now() >= catchup_deadline {
+                stage_daemon.kill_and_reap();
+                return local_error(
+                    identity,
+                    "stage_catchup_timeout",
+                    "timed out waiting for stage follower health during catch-up",
+                );
+            }
+            continue;
+        };
+        let p_seq = extract_primary_app_seq(&p_health);
+        if let Some(f_seq) = extract_follower_applied_seq(&f_health)
+            && observed_polls >= 4
+            && f_seq >= initial_primary_seq
+            && p_seq.saturating_sub(f_seq) <= args.max_cutover_lag
+        {
+            break;
+        }
+        if Instant::now() >= catchup_deadline {
+            stage_daemon.kill_and_reap();
+            return local_error(
+                identity,
+                "stage_catchup_timeout",
+                "timed out waiting for stage follower to catch up within --max-cutover-lag",
+            );
+        }
+    }
+
+    // Coordinate RPO=0 cutover: fence primary -> drain final delta frame -> promote stage follower.
+    let fence_op_id = match generate_request_id() {
+        Ok(id) => id.into_bytes(),
+        Err(error) => {
+            stage_daemon.kill_and_reap();
+            return client_error(identity, &ClientError::IdentifierGeneration(error));
+        }
+    };
+    let promote_op_id = match generate_request_id() {
+        Ok(id) => id.into_bytes(),
+        Err(error) => {
+            stage_daemon.kill_and_reap();
+            return client_error(identity, &ClientError::IdentifierGeneration(error));
+        }
+    };
+    let fence_req_id = match next_req_id() {
+        Ok(id) => id,
+        Err(error) => {
+            stage_daemon.kill_and_reap();
+            return client_error(identity, &error);
+        }
+    };
+    let fence_resp = match primary_client
+        .fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: fence_req_id,
+                operation_id: fence_op_id.to_vec(),
+                target: Some(target_selection.clone()),
+                registration_generation,
+            },
+            &metadata,
+        )
+        .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            stage_daemon.kill_and_reap();
+            return client_error(identity, &error);
+        }
+    };
+    let Some(v1::fence_replication_primary_response::Result::Receipt(fence_receipt)) =
+        fence_resp.result
+    else {
+        stage_daemon.kill_and_reap();
+        return local_error(
+            identity,
+            "primary_fence_refused",
+            "primary refused cutover fence during online storage upgrade",
+        );
+    };
+    let final_seq = extract_frontier_seq(fence_receipt.final_application_frontier.as_ref());
+
+    // Wait for the stage follower's live stream to drain every transaction committed before
+    // `PrimaryFence` (`RPO = 0`). Once the follower applies `final_seq` and encounters the
+    // terminal `PrimaryFence` frame, its read snapshot marks `Health` as `storage_unavailable`
+    // while awaiting `promote_follower`.
+    if let Some(target_seq) = final_seq {
+        let drain_deadline = Instant::now() + STAGE_FENCE_DRAIN_TIMEOUT;
+        loop {
+            let Ok(f_req) = next_req_id() else { break };
+            match follower_client
+                .health(
+                    v1::HealthRequest {
+                        request_id: Some(f_req),
+                    },
+                    &metadata,
+                )
+                .await
+            {
+                Ok(f_health)
+                    if extract_follower_applied_seq(&f_health).is_some_and(|s| s >= target_seq) =>
+                {
+                    break;
+                }
+                Err(ClientError::Public(public))
+                    if public.code() == "storage_unavailable"
+                        || public.code() == "service_unavailable" =>
+                {
+                    break;
+                }
+                _ => {
+                    if Instant::now() >= drain_deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }
+        }
+    }
+
+    let promote_req_id = match next_req_id() {
+        Ok(id) => id,
+        Err(error) => {
+            stage_daemon.kill_and_reap();
+            return client_error(identity, &error);
+        }
+    };
+    if let Err(error) = follower_client
+        .promote_follower(
+            v1::PromoteFollowerRequest {
+                request_id: promote_req_id,
+                operation_id: promote_op_id.to_vec(),
+                fence_operation_id: fence_op_id.to_vec(),
+                target: Some(target_selection),
+                registration_generation,
+            },
+            &metadata,
+        )
+        .await
+    {
+        stage_daemon.kill_and_reap();
+        return client_error(identity, &error);
+    }
+
+    drop(follower_client);
+    drop(primary_client);
+
+    if stage_daemon.shutdown_cleanly().await.is_err() {
+        stage_daemon.kill_and_reap();
+        return local_error(
+            identity,
+            "stage_shutdown_failed",
+            "promoted stage daemon did not complete clean checkpoint shutdown",
+        );
+    }
+
+    if let Some(pid) = args.predecessor_pid {
+        if stop_predecessor_process(pid).await.is_err() {
+            return local_error(
+                identity,
+                "predecessor_stop_failed",
+                "failed to stop --predecessor-pid cleanly before database swap",
+            );
+        }
+        if swap_promoted_store_into_place(
+            &database_path,
+            &stage_db_path,
+            &retained_predecessor_dir,
+            &stage_backups_dir,
+            &parsed_server.primary_backup_root,
+        )
+        .is_err()
+        {
+            return local_error(
+                identity,
+                "online_swap_failed",
+                "failed to swap promoted successor database into configured path; predecessor artifacts remain in retained directory",
+            );
+        }
+        return success(
+            identity,
+            "upgraded_online",
+            &OnlineStorageUpgradeView {
+                status: "upgraded_online",
+                database_id: database_id_str,
+                history_incarnation: (history_incarnation + 1).to_string(),
+                promoted_database_path: database_path.display().to_string(),
+                retained_predecessor_dir: Some(retained_predecessor_dir.display().to_string()),
+                final_application_sequence: final_seq.map(|s| s.to_string()),
+            },
+        );
+    }
+
+    success(
+        identity,
+        "upgraded_online",
+        &OnlineStorageUpgradeView {
+            status: "upgraded_online",
+            database_id: database_id_str,
+            history_incarnation: (history_incarnation + 1).to_string(),
+            promoted_database_path: stage_db_path.display().to_string(),
+            retained_predecessor_dir: None,
+            final_application_sequence: final_seq.map(|s| s.to_string()),
+        },
+    )
+}
+
+async fn connect_client(config: &EffectiveConfig) -> Result<RiffDbClient, ClientError> {
+    if let Some(tls) = &config.tls {
+        return RiffDbClient::connect_verified_tls(tls).await;
+    }
+    let endpoint = config
+        .endpoint
+        .parse()
+        .map_err(|_| ClientError::ConnectionFailure)?;
+    RiffDbClient::connect(endpoint).await
+}
+
+fn build_stage_client_config(
+    base: &EffectiveConfig,
+    primary_tls: &TlsClientConfig,
+    trust_root: &ProtectedFilePath,
+    stage_endpoint: &str,
+) -> Result<EffectiveConfig, ()> {
+    let endpoint = CanonicalHttpsEndpoint::parse(stage_endpoint).map_err(|_| ())?;
+    let identity = TlsServerIdentity::parse("127.0.0.1").map_err(|_| ())?;
+    let mut tls = TlsClientConfig::new(
+        endpoint,
+        trust_root.clone(),
+        identity,
+        primary_tls.connect_timeout(),
+        primary_tls.keepalive_interval(),
+        primary_tls.max_pool_connections(),
+        primary_tls.max_streams_per_connection(),
+    )
+    .map_err(|_| ())?;
+    if let Some(client_id) = primary_tls.client_identity() {
+        tls = tls
+            .with_client_identity(client_id.clone())
+            .map_err(|_| ())?;
+    }
+    let mut cloned = base.clone();
+    cloned.endpoint = stage_endpoint.to_owned();
+    cloned.tls = Some(tls);
+    Ok(cloned)
+}
+
+fn next_req_id() -> Result<Vec<u8>, ClientError> {
+    generate_request_id()
+        .map(|id| id.into_bytes().to_vec())
+        .map_err(ClientError::IdentifierGeneration)
+}
+
+fn extract_primary_app_seq(health: &v1::HealthResponse) -> u64 {
+    let Some(v1::health_response::Result::Authenticated(auth)) = health.result.as_ref() else {
+        return 0;
+    };
+    auth.components
+        .iter()
+        .find(|c| {
+            v1::HealthComponentKind::try_from(c.component)
+                == Ok(v1::HealthComponentKind::Replication)
+        })
+        .and_then(|c| c.replication.as_ref())
+        .and_then(|r| r.applied_frontier.as_ref())
+        .and_then(|f| extract_frontier_seq(f.application.as_ref()))
+        .unwrap_or(0)
+}
+
+fn extract_follower_applied_seq(health: &v1::HealthResponse) -> Option<u64> {
+    let v1::health_response::Result::Authenticated(auth) = health.result.as_ref()? else {
+        return None;
+    };
+    let component = auth.components.iter().find(|c| {
+        v1::HealthComponentKind::try_from(c.component) == Ok(v1::HealthComponentKind::Replication)
+    })?;
+    let repl = component.replication.as_ref()?;
+    if v1::ReplicationRole::try_from(repl.role) != Ok(v1::ReplicationRole::Follower) {
+        return None;
+    }
+    Some(
+        repl.applied_frontier
+            .as_ref()
+            .and_then(|f| extract_frontier_seq(f.application.as_ref()))
+            .unwrap_or(0),
+    )
+}
+
+fn extract_frontier_seq(frontier: Option<&v1::FrontierPosition>) -> Option<u64> {
+    match frontier?.position.as_ref()? {
+        v1::frontier_position::Position::BeforeFirst(_) => Some(0),
+        v1::frontier_position::Position::AppliedThrough(seq) => Some(*seq),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stage_follower_toml(
+    stage_db_path: &Path,
+    stage_backups_dir: &Path,
+    stage_projections_dir: &Path,
+    stage_port: u16,
+    primary: &ParsedPrimaryServerConfig,
+    primary_endpoint: &str,
+    trust_root: &Path,
+    primary_server_name: &str,
+    repl_cred_path: &Path,
+    database_alias: &str,
+    database_id: &str,
+    history_incarnation: u64,
+    leadership_epoch: u64,
+    hold_id: &str,
+) -> String {
+    let mut out = format!(
+        "[server]\ndatabase = {:?}\nenvironment = {:?}\naudience = {:?}\ncapability_keys = {:?}\nidempotency_keys = {:?}\n\n[server.application_listener]\nmode = \"direct_tls\"\nlisten = \"127.0.0.1:{stage_port}\"\npublic_endpoint = \"https://127.0.0.1:{stage_port}\"\ncertificate_chain = {:?}\nprivate_key = {:?}\n",
+        stage_db_path.display().to_string(),
+        primary.environment,
+        primary.audience,
+        primary.capability_keys.display().to_string(),
+        primary.idempotency_keys.display().to_string(),
+        primary.certificate_chain.display().to_string(),
+        primary.private_key.display().to_string(),
+    );
+    if let Some(client_ca) = &primary.client_ca_certificate {
+        out.push_str(&format!(
+            "client_ca_certificate = {:?}\n",
+            client_ca.display().to_string()
+        ));
+    }
+    out.push_str(&format!(
+        "\n[maintenance]\nbackup_root = {:?}\nprojections_root = {:?}\n\n[server.replication_source]\nendpoint = {:?}\ntrust_root = {:?}\nserver_name = {:?}\ncredential_file = {:?}\ndatabase = {:?}\ndatabase_id = {:?}\nhistory_incarnation = {history_incarnation}\nleadership_epoch = {leadership_epoch}\nhold_id = {:?}\n",
+        stage_backups_dir.display().to_string(),
+        stage_projections_dir.display().to_string(),
+        primary_endpoint,
+        trust_root.display().to_string(),
+        primary_server_name,
+        repl_cred_path.display().to_string(),
+        database_alias,
+        database_id,
+        hold_id,
+    ));
+    out
+}
+
+struct StageDaemon {
+    stdin: Option<ChildStdin>,
+    child: Option<Child>,
+    ready_rx: Receiver<io::Result<String>>,
+    stdout_join: Option<JoinHandle<()>>,
+    stderr_join: Option<JoinHandle<String>>,
+}
+
+impl StageDaemon {
+    fn spawn(binary: &Path, config: &Path) -> io::Result<Self> {
+        let mut child = ProcessCommand::new(binary)
+            .arg("--config")
+            .arg(config)
+            .arg("--mode")
+            .arg("follower")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing stderr"))?;
+        let (tx, ready_rx) = mpsc::sync_channel(1);
+        let stdout_join = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let res = reader
+                .by_ref()
+                .take(4096)
+                .read_line(&mut line)
+                .map(|_| line.trim_end().to_owned());
+            let _ = tx.send(res);
+            let mut sink = [0_u8; 1024];
+            while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        let stderr_join = thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr
+                .take(MAX_SUBPROCESS_OUTPUT_BYTES as u64)
+                .read_to_string(&mut buf);
+            buf
+        });
+        Ok(Self {
+            stdin: Some(stdin),
+            child: Some(child),
+            ready_rx,
+            stdout_join: Some(stdout_join),
+            stderr_join: Some(stderr_join),
+        })
+    }
+
+    async fn wait_ready(&mut self) -> Result<(), &'static str> {
+        let deadline = Instant::now() + STAGE_READY_TIMEOUT;
+        loop {
+            match self.ready_rx.try_recv() {
+                Ok(Ok(line)) if line.starts_with(STAGE_READY_PREFIX) => return Ok(()),
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                    let detail = self
+                        .stderr_join
+                        .take()
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    return Err(if detail.trim().is_empty() {
+                        "candidate follower exited before reporting readiness"
+                    } else {
+                        "candidate follower failed startup preflight or replication bootstrap"
+                    });
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if Instant::now() >= deadline {
+                        return Err("timed out waiting for candidate follower readiness");
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+    }
+
+    async fn shutdown_cleanly(&mut self) -> Result<(), ()> {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"shutdown\n");
+            let _ = stdin.flush();
+        }
+        let Some(mut child) = self.child.take() else {
+            return Err(());
+        };
+        let deadline = Instant::now() + STAGE_SHUTDOWN_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) | Err(_) => return Err(()),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+        if let Some(h) = self.stdout_join.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.stderr_join.take() {
+            let _ = h.join();
+        }
+        Ok(())
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for StageDaemon {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+async fn stop_predecessor_process(pid: u32) -> Result<(), ()> {
+    if pid <= 1 {
+        return Err(());
+    }
+    let pid_str = pid.to_string();
+    let kill_bin = if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else {
+        "kill"
+    };
+    let status = ProcessCommand::new(kill_bin)
+        .args(["-TERM", &pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| ())?;
+    if !status.success() && process_is_alive(kill_bin, &pid_str) {
+        return Err(());
+    }
+    let deadline = Instant::now() + PREDECESSOR_EXIT_TIMEOUT;
+    while process_is_alive(kill_bin, &pid_str) {
+        if Instant::now() >= deadline {
+            return Err(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
+fn process_is_alive(kill_bin: &str, pid_str: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = kill_bin;
+        let status_path = format!("/proc/{pid_str}/status");
+        let Ok(status_text) = fs::read_to_string(&status_path) else {
+            return false;
+        };
+        if status_text
+            .lines()
+            .any(|line| line.starts_with("State:\tZ") || line.starts_with("State:\tX"))
+        {
+            return false;
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    ProcessCommand::new(kill_bin)
+        .args(["-0", pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn swap_promoted_store_into_place(
+    target_db: &Path,
+    stage_db: &Path,
+    retained_dir: &Path,
+    stage_backups: &Path,
+    primary_backups: &Path,
+) -> io::Result<()> {
+    const SIDECAR_SUFFIXES: [&str; 7] = [
+        "",
+        ".riffdb-format-v2",
+        ".riffdb-format-v1",
+        ".riffjournal",
+        ".riffjournal.checkpoint",
+        ".riffjournal.spare",
+        ".locator.riffsnapshot",
+    ];
+
+    // Copy promoted external receipt ledger so primary startup reconciles promotion cleanly.
+    let stage_promo_dir = stage_backups.join(".maintenance/replication_promotion");
+    if stage_promo_dir.is_dir() {
+        let primary_maint_dir = primary_backups.join(".maintenance");
+        let primary_promo_dir = primary_maint_dir.join("replication_promotion");
+        create_private_dir(primary_backups)?;
+        create_private_dir(&primary_maint_dir)?;
+        create_private_dir(&primary_promo_dir)?;
+        for entry in fs::read_dir(&stage_promo_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                let bytes = fs::read(entry.path())?;
+                write_protected_0600(&primary_promo_dir.join(entry.file_name()), &bytes)?;
+            }
+        }
+        sync_directory(&primary_promo_dir)?;
+    }
+
+    // Move predecessor files into retained sibling backup directory.
+    for suffix in SIDECAR_SUFFIXES {
+        let src = with_sidecar_suffix(target_db, suffix);
+        if src.exists()
+            && let Some(name) = src.file_name()
+        {
+            fs::rename(&src, retained_dir.join(name))?;
+        }
+    }
+
+    // Move promoted successor files into place.
+    for suffix in SIDECAR_SUFFIXES {
+        let staged = with_sidecar_suffix(stage_db, suffix);
+        if staged.exists() {
+            let dst = with_sidecar_suffix(target_db, suffix);
+            fs::rename(&staged, &dst)?;
+        }
+    }
+
+    sync_directory(retained_dir)?;
+    if let Some(parent) = target_db.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+fn with_sidecar_suffix(base: &Path, suffix: &str) -> PathBuf {
+    if suffix.is_empty() {
+        return base.to_path_buf();
+    }
+    let mut raw = base.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+fn write_protected_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    let dir = fs::File::open(path)?;
+    dir.sync_all()
+}
+
+fn reserve_loopback_port() -> io::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

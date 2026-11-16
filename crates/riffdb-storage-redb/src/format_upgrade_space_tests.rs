@@ -2,19 +2,20 @@
 use super::*;
 
 fn legacy() -> RedbDurableFormatPreflight {
+    let manifest = riffdb_storage_api::current_durable_format_manifest();
     crate::format_preflight::RedbDurableFormatPreflight::OfflineUpgradeRequired {
         current: riffdb_storage_api::DurableFormatIdentity::new(
-            riffdb_storage_api::AlphaFormatEpoch::new(1).unwrap(),
+            manifest.epoch(),
             riffdb_storage_api::DurableFormatWriter::new(0),
         ),
-        binary: riffdb_storage_api::current_durable_format_manifest().identity(),
-        action: riffdb_storage_api::preflight_durable_format(
-            riffdb_storage_api::DurableFormatIdentity::new(
-                riffdb_storage_api::AlphaFormatEpoch::new(1).unwrap(),
-                riffdb_storage_api::DurableFormatWriter::new(0),
-            ),
-        )
-        .unwrap(),
+        binary: manifest.identity(),
+        action: riffdb_storage_api::DurableFormatAction::OfflineInPlace {
+            backup_required: true,
+            free_space_source_multiples: 2,
+            downtime_required: true,
+            one_way: true,
+            next_command: riffdb_storage_api::SafeFormatCommand::Upgrade,
+        },
     }
 }
 
@@ -60,8 +61,8 @@ fn source_inventory_counts_complete_lifecycle_logical_lengths_and_excludes_sibli
         "app.redb.riffjournal.next.prep",
         "app.redb.riffjournal.recycled",
         "app.redb.riffjournal.sealed.00000000000000000001",
-        "app.redb.riffdb-format-v1",
-        "app.redb.riffdb-format-v1.staging",
+        "app.redb.riffdb-format-v2",
+        "app.redb.riffdb-format-v2.staging",
         "app.redb.riffdb-format-upgrade-v1",
         "app.redb.riffdb-format-upgrade-v1.staging",
     ];

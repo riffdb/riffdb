@@ -15,7 +15,10 @@
 pub(crate) const PRODUCTION_THREAD_STACK_BYTES: usize = 384 * 1024;
 
 pub use riffdb_storage_api::{
-    DurableFormatAction, DurableFormatIdentity, current_durable_format_manifest,
+    AlphaFormatEpoch, DurableFormatAction, DurableFormatIdentity, DurableFormatMarker,
+    DurableFormatReaderVersion, DurableFormatWriter, FormatWriter, REDB_LAYOUT_VERSION,
+    SafeFormatCommand, StorageFormatEpoch, current_durable_format_manifest,
+    current_durable_format_marker, decode_durable_format_marker, encode_durable_format_marker,
 };
 
 mod administration;
@@ -382,7 +385,7 @@ pub use hooks::{RedbCheckpointTestPoint, RedbCheckpointTestSchedule};
 pub use hooks::{RedbTestController, RedbTestEvent, RedbTestOperation, RedbTestPhase};
 pub use journal::{
     COMPACT_EXTENT_DATA_BYTES, COMPACT_LAZY_SPARE_THRESHOLD_BYTES, COMPACT_MAX_JOURNAL_FRAME_BYTES,
-    JournalExtentProfile,
+    JournalExtentProfile, read_live_journal_database_id,
 };
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]

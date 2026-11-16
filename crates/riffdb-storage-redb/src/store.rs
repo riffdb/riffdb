@@ -189,7 +189,8 @@ use crate::error::{
     transaction_error,
 };
 use crate::format_preflight::{
-    RedbDurableFormatPreflight, RedbDurableFormatPreflightError, preflight_durable_format_path,
+    RedbDurableFormatPreflight, RedbDurableFormatPreflightError,
+    advance_compatible_current_marker_with_media, preflight_durable_format_path,
     preflight_durable_format_path_with_media, publish_initialized_current_marker_with_media,
 };
 use crate::gate::{ExclusiveGate, ExclusiveLease};
@@ -2670,6 +2671,7 @@ fn format_preflight_storage_error(error: RedbDurableFormatPreflightError) -> Sto
         ) => StorageErrorKind::CorruptData,
         RedbDurableFormatPreflightError::Marker(
             riffdb_storage_api::DurableFormatMarkerError::UnknownVersion
+            | riffdb_storage_api::DurableFormatMarkerError::IncompatibleReaderVersion { .. }
             | riffdb_storage_api::DurableFormatMarkerError::ManifestMismatch,
         )
         | RedbDurableFormatPreflightError::Unsupported(_) => StorageErrorKind::IncompatibleFormat,

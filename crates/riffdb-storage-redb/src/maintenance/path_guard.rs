@@ -610,19 +610,43 @@ pub(super) fn verify_regular_file_path(file: &File, path: &Path) -> Result<(), S
 /// Checks the exact current marker through the retained descriptor with a fixed
 /// read ceiling. Repeated checks never depend on a shared prior file offset.
 pub(super) fn check_current_marker(file: &mut File) -> Result<(), StorageError> {
-    let expected = riffdb_storage_api::encode_durable_format_marker(
-        riffdb_storage_api::current_durable_format_marker(),
-    );
-    if file.metadata().map_err(io_unavailable)?.len() != expected.len() as u64 {
+    let marker = read_checked_marker(file)?;
+    let current = riffdb_storage_api::current_durable_format_manifest();
+    if marker.storage_epoch() != current.epoch()
+        || marker.physical_layout_version() != current.physical_layout_version()
+        || marker.active_writer_version() != current.writer()
+        || marker.min_reader_version() > current.binary_reader_version()
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+/// Checks that the retained descriptor carries either the exact current marker
+/// or a compatible predecessor marker admissible via `OnlineCompatibleAdvance`.
+pub(super) fn check_admissible_marker(file: &mut File) -> Result<(), StorageError> {
+    let marker = read_checked_marker(file)?;
+    match riffdb_storage_api::preflight_durable_format_marker(marker) {
+        Ok(
+            riffdb_storage_api::DurableFormatAction::OpenCurrent
+            | riffdb_storage_api::DurableFormatAction::OnlineCompatibleAdvance,
+        ) => Ok(()),
+        _ => Err(corrupt()),
+    }
+}
+
+fn read_checked_marker(
+    file: &mut File,
+) -> Result<riffdb_storage_api::DurableFormatMarker, StorageError> {
+    if file.metadata().map_err(io_unavailable)?.len()
+        != riffdb_storage_api::DURABLE_FORMAT_MARKER_BYTES as u64
+    {
         return Err(corrupt());
     }
     let mut actual = [0; riffdb_storage_api::DURABLE_FORMAT_MARKER_BYTES];
     file.seek(SeekFrom::Start(0)).map_err(io_unavailable)?;
     file.read_exact(&mut actual).map_err(io_unavailable)?;
-    if actual != expected {
-        return Err(corrupt());
-    }
-    Ok(())
+    riffdb_storage_api::decode_durable_format_marker(&actual).map_err(|_| corrupt())
 }
 
 fn checked_child_name(name: &OsStr) -> Result<&Path, StorageError> {

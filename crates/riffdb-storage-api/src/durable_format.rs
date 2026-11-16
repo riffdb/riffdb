@@ -1,4 +1,4 @@
-//! Closed release-level durable-format identity and compatibility decisions.
+//! Closed release-level durable-format identity and compatibility decisions (`ADR-0353`).
 
 use std::error::Error;
 use std::fmt;
@@ -44,12 +44,23 @@ pub const DURABLE_FORMAT_UPGRADE_RECEIPT_VERSION: u16 = 1;
 pub const DURABLE_RECORD_REGISTRY_VERSION: u32 = 2;
 /// Current concrete redb table/key layout generation.
 pub const REDB_LAYOUT_VERSION: u16 = 1;
-/// Exact byte length of one retained format-marker sidecar.
-pub const DURABLE_FORMAT_MARKER_BYTES: usize = 8 + 2 + 4 + 4 + 32 + 32 + 32;
-/// Current fixed format-marker encoding version.
-pub const DURABLE_FORMAT_MARKER_VERSION: u16 = 1;
 
-const DURABLE_FORMAT_MARKER_MAGIC: [u8; 8] = *b"RDBFMT01";
+/// Read-only legacy `.riffdb-format-v1` marker encoding version (`epoch-1` recognition).
+pub const DURABLE_FORMAT_MARKER_VERSION_V1: u16 = 1;
+/// Exact byte length of one legacy `.riffdb-format-v1` marker sidecar.
+pub const DURABLE_FORMAT_MARKER_V1_BYTES: usize = 8 + 2 + 4 + 4 + 32 + 32 + 32;
+/// Current fixed `.riffdb-format-v2` encoding version (`ADR-0353`).
+pub const DURABLE_FORMAT_MARKER_VERSION: u16 = 2;
+/// Exact byte length of one `.riffdb-format-v2` marker sidecar (`8 + 2 + 4 + 2 + 4 + 4 + 32 = 56`).
+pub const DURABLE_FORMAT_MARKER_BYTES: usize = 8 + 2 + 4 + 2 + 4 + 4 + 32;
+
+/// Minimum reader version required to decode records emitted by this binary.
+pub const CURRENT_MIN_READER_VERSION: u32 = 1;
+/// Maximum reader version understood by this binary.
+pub const CURRENT_BINARY_READER_VERSION: u32 = 1;
+
+const DURABLE_FORMAT_MARKER_V1_MAGIC: [u8; 8] = *b"RDBFMT01";
+const DURABLE_FORMAT_MARKER_V2_MAGIC: [u8; 8] = *b"RDBFMT02";
 
 const READABLE_STORAGE_VERSIONS: &[u32] = &[STORAGE_FORMAT_VERSION_V1, STORAGE_FORMAT_VERSION_V2];
 const WRITABLE_STORAGE_VERSIONS: &[u32] = &[StorageFormatVersion::V2.get()];
@@ -92,7 +103,10 @@ const WRITABLE_CONTRACT_MIGRATION_CHECK_RECEIPT_VERSIONS: &[u32] =
     READABLE_CONTRACT_MIGRATION_CHECK_RECEIPT_VERSIONS;
 const READABLE_FORMAT_UPGRADE_RECEIPT_VERSIONS: &[u16] = &[DURABLE_FORMAT_UPGRADE_RECEIPT_VERSION];
 const WRITABLE_FORMAT_UPGRADE_RECEIPT_VERSIONS: &[u16] = READABLE_FORMAT_UPGRADE_RECEIPT_VERSIONS;
-const READABLE_FORMAT_MARKER_VERSIONS: &[u16] = &[DURABLE_FORMAT_MARKER_VERSION];
+const READABLE_FORMAT_MARKER_VERSIONS: &[u16] = &[
+    DURABLE_FORMAT_MARKER_VERSION_V1,
+    DURABLE_FORMAT_MARKER_VERSION,
+];
 const WRITABLE_FORMAT_MARKER_VERSIONS: &[u16] = &[DURABLE_FORMAT_MARKER_VERSION];
 
 const COMPATIBILITY_FIXTURE_INVENTORY: &[u8] = include_bytes!(concat!(
@@ -100,12 +114,15 @@ const COMPATIBILITY_FIXTURE_INVENTORY: &[u8] = include_bytes!(concat!(
     "/fixtures/durable-fixture-inventory-v1.txt"
 ));
 
-/// A nonzero pre-1.0 physical-format epoch.
+/// A nonzero physical-format epoch (`StorageFormatEpoch`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct AlphaFormatEpoch(NonZeroU32);
 
+/// Canonical `ADR-0353` alias for [`AlphaFormatEpoch`].
+pub type StorageFormatEpoch = AlphaFormatEpoch;
+
 impl AlphaFormatEpoch {
-    /// Reconstructs a nonzero alpha epoch.
+    /// Reconstructs a nonzero storage format epoch.
     #[must_use]
     pub const fn new(value: u32) -> Option<Self> {
         match NonZeroU32::new(value) {
@@ -121,13 +138,15 @@ impl AlphaFormatEpoch {
     }
 }
 
-/// The monotonically assigned writer identity within one format epoch.
+/// The monotonically assigned writer identity within one format epoch (`FormatWriter`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DurableFormatWriter(u32);
 
+/// Canonical `ADR-0353` alias for [`DurableFormatWriter`].
+pub type FormatWriter = DurableFormatWriter;
+
 impl DurableFormatWriter {
-    /// Reconstructs a writer identity. Zero denotes the explicitly supported
-    /// pre-manifest predecessor, never a current alpha writer.
+    /// Reconstructs a writer identity within one storage format epoch.
     #[must_use]
     pub const fn new(value: u32) -> Self {
         Self(value)
@@ -137,6 +156,27 @@ impl DurableFormatWriter {
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0
+    }
+}
+
+/// Nonzero minimum/maximum durable reader version tracked in `.riffdb-format-v2`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DurableFormatReaderVersion(NonZeroU32);
+
+impl DurableFormatReaderVersion {
+    /// Reconstructs a nonzero reader version.
+    #[must_use]
+    pub const fn new(value: u32) -> Option<Self> {
+        match NonZeroU32::new(value) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    /// Returns the numeric reader version.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
     }
 }
 
@@ -154,7 +194,7 @@ impl DurableFormatIdentity {
         Self { epoch, writer }
     }
 
-    /// Returns the alpha epoch.
+    /// Returns the storage format epoch.
     #[must_use]
     pub const fn epoch(self) -> AlphaFormatEpoch {
         self.epoch
@@ -185,16 +225,80 @@ impl CompatibilityFixtureDigest {
     }
 }
 
-/// Immutable pre-open marker paired with one physical database.
+/// SemVer-decoupled `.riffdb-format-v2` pre-open marker paired with one physical database (`ADR-0353`).
+///
+/// Binds `(storage_epoch, physical_layout_version, min_reader_version, active_writer_version)`
+/// without coupling on-disk compatibility to SemVer release-pair strings or unactivated
+/// additive record schemas (`AFC-013`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DurableFormatMarker {
+    storage_epoch: StorageFormatEpoch,
+    physical_layout_version: u16,
+    min_reader_version: DurableFormatReaderVersion,
+    active_writer_version: FormatWriter,
+}
+
+/// Canonical `ADR-0353` alias for [`DurableFormatMarker`].
+pub type DurableFormatMarkerV2 = DurableFormatMarker;
+
+impl DurableFormatMarker {
+    /// Constructs an exact `.riffdb-format-v2` marker.
+    #[must_use]
+    pub const fn new(
+        storage_epoch: StorageFormatEpoch,
+        physical_layout_version: u16,
+        min_reader_version: DurableFormatReaderVersion,
+        active_writer_version: FormatWriter,
+    ) -> Self {
+        Self {
+            storage_epoch,
+            physical_layout_version,
+            min_reader_version,
+            active_writer_version,
+        }
+    }
+
+    /// Returns the physical storage epoch.
+    #[must_use]
+    pub const fn storage_epoch(self) -> StorageFormatEpoch {
+        self.storage_epoch
+    }
+
+    /// Returns the concrete `redb` physical table/key layout version.
+    #[must_use]
+    pub const fn physical_layout_version(self) -> u16 {
+        self.physical_layout_version
+    }
+
+    /// Returns the minimum reader version required to decode records in this store.
+    #[must_use]
+    pub const fn min_reader_version(self) -> DurableFormatReaderVersion {
+        self.min_reader_version
+    }
+
+    /// Returns the active writer version within `storage_epoch`.
+    #[must_use]
+    pub const fn active_writer_version(self) -> FormatWriter {
+        self.active_writer_version
+    }
+
+    /// Returns `(storage_epoch, active_writer_version)`.
+    #[must_use]
+    pub const fn identity(self) -> DurableFormatIdentity {
+        DurableFormatIdentity::new(self.storage_epoch, self.active_writer_version)
+    }
+}
+
+/// Read-only legacy `.riffdb-format-v1` marker retained only to classify retired `epoch-1` stores.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DurableFormatMarkerV1 {
     identity: DurableFormatIdentity,
     registry_digest: SchemaHash,
     compatibility_fixture_digest: CompatibilityFixtureDigest,
 }
 
-impl DurableFormatMarker {
-    /// Constructs an exact marker from one published manifest.
+impl DurableFormatMarkerV1 {
+    /// Constructs an exact legacy v1 marker.
     #[must_use]
     pub const fn new(
         identity: DurableFormatIdentity,
@@ -214,13 +318,13 @@ impl DurableFormatMarker {
         self.identity
     }
 
-    /// Returns the exact record-registry digest written by that release.
+    /// Returns the legacy record-registry digest.
     #[must_use]
     pub const fn registry_digest(self) -> SchemaHash {
         self.registry_digest
     }
 
-    /// Returns the compatibility corpus digest carried by that release.
+    /// Returns the legacy compatibility corpus digest.
     #[must_use]
     pub const fn compatibility_fixture_digest(self) -> CompatibilityFixtureDigest {
         self.compatibility_fixture_digest
@@ -236,31 +340,116 @@ pub enum DurableFormatMarkerError {
     UnknownVersion,
     /// The marker checksum does not cover its exact prefix.
     ChecksumMismatch,
-    /// A current identity carries a registry or fixture digest from another build.
+    /// The store's `min_reader_version` exceeds this binary's `binary_reader_version`.
+    IncompatibleReaderVersion {
+        /// Minimum reader version required by the store.
+        required: DurableFormatReaderVersion,
+        /// Maximum reader version supported by this binary.
+        binary: DurableFormatReaderVersion,
+    },
+    /// The store's `storage_epoch` (> binary), `physical_layout_version`, or writer downgrade is unsupported.
     ManifestMismatch,
 }
 
 impl fmt::Display for DurableFormatMarkerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Malformed => "durable format marker is malformed",
-            Self::UnknownVersion => "durable format marker version is unsupported",
-            Self::ChecksumMismatch => "durable format marker checksum does not match",
-            Self::ManifestMismatch => "durable format marker does not match its release manifest",
-        })
+        match *self {
+            Self::Malformed => formatter.write_str("durable format marker is malformed"),
+            Self::UnknownVersion => {
+                formatter.write_str("durable format marker version is unsupported")
+            }
+            Self::ChecksumMismatch => {
+                formatter.write_str("durable format marker checksum does not match")
+            }
+            Self::IncompatibleReaderVersion { required, binary } => write!(
+                formatter,
+                "durable format marker min_reader_version {} exceeds binary_reader_version {}",
+                required.get(),
+                binary.get()
+            ),
+            Self::ManifestMismatch => {
+                formatter.write_str("durable format marker does not match its release manifest")
+            }
+        }
     }
 }
 
 impl Error for DurableFormatMarkerError {}
 
-/// Encodes one marker in its fixed canonical v1 representation.
+/// Encodes one `.riffdb-format-v2` marker in its fixed canonical 56-byte representation.
 #[must_use]
 pub fn encode_durable_format_marker(
     marker: DurableFormatMarker,
 ) -> [u8; DURABLE_FORMAT_MARKER_BYTES] {
     let mut encoded = [0_u8; DURABLE_FORMAT_MARKER_BYTES];
-    encoded[..8].copy_from_slice(&DURABLE_FORMAT_MARKER_MAGIC);
+    encoded[..8].copy_from_slice(&DURABLE_FORMAT_MARKER_V2_MAGIC);
     encoded[8..10].copy_from_slice(&DURABLE_FORMAT_MARKER_VERSION.to_be_bytes());
+    encoded[10..14].copy_from_slice(&marker.storage_epoch().get().to_be_bytes());
+    encoded[14..16].copy_from_slice(&marker.physical_layout_version().to_be_bytes());
+    encoded[16..20].copy_from_slice(&marker.min_reader_version().get().to_be_bytes());
+    encoded[20..24].copy_from_slice(&marker.active_writer_version().get().to_be_bytes());
+    let checksum: [u8; 32] = Sha256::digest(&encoded[..24]).into();
+    encoded[24..].copy_from_slice(&checksum);
+    encoded
+}
+
+/// Decodes and checks one exact `.riffdb-format-v2` marker without opening storage.
+pub fn decode_durable_format_marker(
+    encoded: &[u8],
+) -> Result<DurableFormatMarker, DurableFormatMarkerError> {
+    if encoded.len() != DURABLE_FORMAT_MARKER_BYTES
+        || encoded[..8] != DURABLE_FORMAT_MARKER_V2_MAGIC
+    {
+        return Err(DurableFormatMarkerError::Malformed);
+    }
+    if u16::from_be_bytes([encoded[8], encoded[9]]) != DURABLE_FORMAT_MARKER_VERSION {
+        return Err(DurableFormatMarkerError::UnknownVersion);
+    }
+    let checksum: [u8; 32] = Sha256::digest(&encoded[..24]).into();
+    if encoded[24..] != checksum {
+        return Err(DurableFormatMarkerError::ChecksumMismatch);
+    }
+    let epoch = u32::from_be_bytes(
+        encoded[10..14]
+            .try_into()
+            .map_err(|_| DurableFormatMarkerError::Malformed)?,
+    );
+    let Some(storage_epoch) = StorageFormatEpoch::new(epoch) else {
+        return Err(DurableFormatMarkerError::Malformed);
+    };
+    let physical_layout_version = u16::from_be_bytes([encoded[14], encoded[15]]);
+    if physical_layout_version == 0 {
+        return Err(DurableFormatMarkerError::Malformed);
+    }
+    let min_reader = u32::from_be_bytes(
+        encoded[16..20]
+            .try_into()
+            .map_err(|_| DurableFormatMarkerError::Malformed)?,
+    );
+    let Some(min_reader_version) = DurableFormatReaderVersion::new(min_reader) else {
+        return Err(DurableFormatMarkerError::Malformed);
+    };
+    let active_writer = u32::from_be_bytes(
+        encoded[20..24]
+            .try_into()
+            .map_err(|_| DurableFormatMarkerError::Malformed)?,
+    );
+    Ok(DurableFormatMarker::new(
+        storage_epoch,
+        physical_layout_version,
+        min_reader_version,
+        FormatWriter::new(active_writer),
+    ))
+}
+
+/// Encodes one legacy `.riffdb-format-v1` marker (used in refusal tests).
+#[must_use]
+pub fn encode_durable_format_marker_v1(
+    marker: DurableFormatMarkerV1,
+) -> [u8; DURABLE_FORMAT_MARKER_V1_BYTES] {
+    let mut encoded = [0_u8; DURABLE_FORMAT_MARKER_V1_BYTES];
+    encoded[..8].copy_from_slice(&DURABLE_FORMAT_MARKER_V1_MAGIC);
+    encoded[8..10].copy_from_slice(&DURABLE_FORMAT_MARKER_VERSION_V1.to_be_bytes());
     encoded[10..14].copy_from_slice(&marker.identity().epoch().get().to_be_bytes());
     encoded[14..18].copy_from_slice(&marker.identity().writer().get().to_be_bytes());
     encoded[18..50].copy_from_slice(marker.registry_digest().as_bytes());
@@ -270,14 +459,16 @@ pub fn encode_durable_format_marker(
     encoded
 }
 
-/// Decodes and checks one exact marker without opening storage.
-pub fn decode_durable_format_marker(
+/// Decodes and checks one legacy `.riffdb-format-v1` marker without opening storage.
+pub fn decode_durable_format_marker_v1(
     encoded: &[u8],
-) -> Result<DurableFormatMarker, DurableFormatMarkerError> {
-    if encoded.len() != DURABLE_FORMAT_MARKER_BYTES || encoded[..8] != DURABLE_FORMAT_MARKER_MAGIC {
+) -> Result<DurableFormatMarkerV1, DurableFormatMarkerError> {
+    if encoded.len() != DURABLE_FORMAT_MARKER_V1_BYTES
+        || encoded[..8] != DURABLE_FORMAT_MARKER_V1_MAGIC
+    {
         return Err(DurableFormatMarkerError::Malformed);
     }
-    if u16::from_be_bytes([encoded[8], encoded[9]]) != DURABLE_FORMAT_MARKER_VERSION {
+    if u16::from_be_bytes([encoded[8], encoded[9]]) != DURABLE_FORMAT_MARKER_VERSION_V1 {
         return Err(DurableFormatMarkerError::UnknownVersion);
     }
     let checksum: [u8; 32] = Sha256::digest(&encoded[..82]).into();
@@ -307,7 +498,7 @@ pub fn decode_durable_format_marker(
             .try_into()
             .map_err(|_| DurableFormatMarkerError::Malformed)?,
     );
-    Ok(DurableFormatMarker::new(
+    Ok(DurableFormatMarkerV1::new(
         DurableFormatIdentity::new(epoch, DurableFormatWriter(writer)),
         registry_digest,
         compatibility_fixture_digest,
@@ -317,6 +508,10 @@ pub fn decode_durable_format_marker(
 /// The only operator actions a format comparison may prescribe.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum SafeFormatCommand {
+    /// Restart `riffdbd` in place; `OnlineCompatibleAdvance` completes in `<1s`.
+    Restart,
+    /// Stage an online physical epoch transition over loopback `Changelog V3`.
+    OnlineUpgrade,
     /// Run the explicit offline upgrade command.
     Upgrade,
     /// Export with the source release and reimport into a new epoch.
@@ -330,6 +525,8 @@ impl SafeFormatCommand {
     #[must_use]
     pub const fn render(self) -> &'static str {
         match self {
+            Self::Restart => "restart riffdbd",
+            Self::OnlineUpgrade => "riffdb storage upgrade --online",
             Self::Upgrade => "riffdb storage upgrade",
             Self::ExportReimport => "riffdb application export with the source release",
             Self::UseMatchingBinary => {
@@ -343,8 +540,20 @@ impl SafeFormatCommand {
 /// ignore, reset, best-effort, or caller-chosen decoder arm.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DurableFormatAction {
-    /// The database already matches this binary exactly.
+    /// The database already matches this binary's active writer and layout.
     OpenCurrent,
+    /// Matching `(storage_epoch, physical_layout_version)` and `min_reader_version <= binary_reader_version`:
+    /// opens directly in place in `<1s` and atomically advances `active_writer_version` (`ADR-0353`).
+    OnlineCompatibleAdvance,
+    /// Physical epoch transition staged online via loopback `Changelog V3` catch-up (`ADR-0353`).
+    OnlineEpochUpgrade {
+        /// Whether a separate offline backup is required before staging.
+        backup_required: bool,
+        /// Whether extended offline downtime is required.
+        downtime_required: bool,
+        /// Exact next operator command.
+        next_command: SafeFormatCommand,
+    },
     /// One declared same-epoch offline transition is required.
     OfflineInPlace {
         /// A verified backup is mandatory before mutation.
@@ -411,108 +620,49 @@ impl DurableFormatReleaseEdge {
     }
 }
 
-const CURRENT_EPOCH: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN);
-// ADR-0318: source checkpoints and explicit catalog cut/inheritance ownership.
-const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(5);
-// Exact retained writer-1/2 registry and writer-2 corpus (ADR-0276).
-const PRE_COMPLETION_REGISTRY: [u8; 32] = [
-    0xa1, 0x41, 0xb7, 0x65, 0xc2, 0xd4, 0x68, 0xa7, 0xc2, 0x70, 0x46, 0x15, 0x53, 0xaa, 0xd6, 0xa5,
-    0x6f, 0x9d, 0x2a, 0xf3, 0xa0, 0xe4, 0xf6, 0x30, 0x27, 0x15, 0x12, 0x27, 0xed, 0x4b, 0x40, 0xa3,
-];
-const PRE_COMPLETION_FIXTURE_DIGEST: [u8; 32] = [
-    0x09, 0xb3, 0x89, 0xc8, 0x27, 0xda, 0x34, 0xe5, 0x52, 0x73, 0x85, 0xff, 0x74, 0x3b, 0xde, 0x7a,
-    0x8a, 0x8b, 0xd6, 0x10, 0x1f, 0xc6, 0x20, 0x19, 0x1c, 0x9b, 0x68, 0x42, 0xb7, 0x7f, 0xad, 0xc0,
-];
-const PRE_COMPLETION_WRITER: DurableFormatWriter = DurableFormatWriter(2);
-const PRE_PRUNE_WRITER: DurableFormatWriter = DurableFormatWriter(1);
-// Frozen corpus advertised by the last logical-V3 writer (ADR-0263 Amendment 5).
-const PRE_PRUNE_FIXTURE_DIGEST: [u8; 32] = [
-    0x71, 0xf4, 0x29, 0xa8, 0x0c, 0xb6, 0x71, 0xe1, 0xd9, 0xf1, 0x7a, 0xb0, 0x96, 0x46, 0x81, 0x9d,
-    0xe0, 0x27, 0xe7, 0x0f, 0x1a, 0xd5, 0x61, 0x3d, 0xf1, 0x9b, 0x42, 0x9f, 0x88, 0x0a, 0xac, 0x36,
-];
-const PRE_MANIFEST_RELEASE: &str = "0.1.0-pre-format-manifest";
+const EPOCH_ONE: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN);
+// ADR-0353: clean pre-production baseline reset to StorageFormatEpoch(2) / FormatWriter(1).
+const CURRENT_EPOCH: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN.saturating_add(1));
+const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(1);
+const CURRENT_MIN_READER: DurableFormatReaderVersion = DurableFormatReaderVersion(NonZeroU32::MIN);
+const CURRENT_BINARY_READER: DurableFormatReaderVersion =
+    DurableFormatReaderVersion(NonZeroU32::MIN);
+
+const MINIMUM_SUPPORTED_SOURCE_RELEASE: &str = "0.2.5-epoch-2-predecessor";
 const CURRENT_RELEASE: &str = env!("CARGO_PKG_VERSION");
 const CURRENT_IDENTITY: DurableFormatIdentity =
     DurableFormatIdentity::new(CURRENT_EPOCH, CURRENT_WRITER);
-const PRE_MANIFEST_IDENTITY: DurableFormatIdentity =
-    DurableFormatIdentity::new(CURRENT_EPOCH, DurableFormatWriter(0));
-const PRE_MANIFEST_EDGE: DurableFormatReleaseEdge = DurableFormatReleaseEdge {
-    source_release: PRE_MANIFEST_RELEASE,
+
+const COMPATIBLE_PREDECESSOR_EDGE: DurableFormatReleaseEdge = DurableFormatReleaseEdge {
+    source_release: MINIMUM_SUPPORTED_SOURCE_RELEASE,
     target_release: CURRENT_RELEASE,
-    source: PRE_MANIFEST_IDENTITY,
+    source: DurableFormatIdentity::new(CURRENT_EPOCH, DurableFormatWriter(0)),
     target: CURRENT_IDENTITY,
-    action: DurableFormatAction::OfflineInPlace {
-        backup_required: true,
-        free_space_source_multiples: 2,
-        downtime_required: true,
-        one_way: true,
-        next_command: SafeFormatCommand::Upgrade,
+    action: DurableFormatAction::OnlineCompatibleAdvance,
+};
+
+const EPOCH_ONE_ONLINE_UPGRADE_EDGE: DurableFormatReleaseEdge = DurableFormatReleaseEdge {
+    source_release: "0.2.4-epoch-1",
+    target_release: CURRENT_RELEASE,
+    source: DurableFormatIdentity::new(EPOCH_ONE, DurableFormatWriter(5)),
+    target: CURRENT_IDENTITY,
+    action: DurableFormatAction::OnlineEpochUpgrade {
+        backup_required: false,
+        downtime_required: false,
+        next_command: SafeFormatCommand::OnlineUpgrade,
     },
 };
-const PRE_PRUNE_EDGE: DurableFormatReleaseEdge = DurableFormatReleaseEdge {
-    source_release: "0.1.0-journal-frame-v3",
-    target_release: CURRENT_RELEASE,
-    source: DurableFormatIdentity::new(CURRENT_EPOCH, PRE_PRUNE_WRITER),
-    target: CURRENT_IDENTITY,
-    action: DurableFormatAction::OfflineInPlace {
-        backup_required: true,
-        free_space_source_multiples: 2,
-        downtime_required: true,
-        one_way: true,
-        next_command: SafeFormatCommand::Upgrade,
-    },
-};
-const PRE_COMPLETION_EDGE: DurableFormatReleaseEdge = DurableFormatReleaseEdge {
-    source_release: "0.1.0-retention-journal-v4",
-    target_release: CURRENT_RELEASE,
-    source: DurableFormatIdentity::new(CURRENT_EPOCH, PRE_COMPLETION_WRITER),
-    target: CURRENT_IDENTITY,
-    action: PRE_PRUNE_EDGE.action,
-};
-// Exact frozen writer-3 predecessor (ADR-0278).
-const PRE_SOURCE_CUT_REGISTRY: [u8; 32] = [
-    0x2b, 0xca, 0x7f, 0x16, 0x9f, 0xdc, 0xe9, 0x7a, 0xf9, 0xf3, 0x2f, 0x62, 0xb3, 0x21, 0x25, 0x9e,
-    0xdf, 0x40, 0x74, 0x36, 0x36, 0xe3, 0xd1, 0xbf, 0xbd, 0x60, 0xd8, 0x84, 0x99, 0xe6, 0xfa, 0x6c,
-];
-const PRE_SOURCE_CUT_FIXTURE_DIGEST: [u8; 32] = [
-    0x70, 0xa0, 0x1a, 0x3e, 0xd4, 0xf6, 0x19, 0xd7, 0x59, 0xa0, 0x27, 0x18, 0x9a, 0x65, 0xec, 0xba,
-    0x3c, 0xdd, 0x58, 0x04, 0x02, 0x2c, 0x03, 0x5f, 0x2d, 0xf9, 0x46, 0xed, 0xec, 0x6b, 0xf3, 0xdd,
-];
-const PRE_SOURCE_CUT_EDGE: DurableFormatReleaseEdge = DurableFormatReleaseEdge {
-    source_release: "0.1.0-registry-completion-v3",
-    target_release: CURRENT_RELEASE,
-    source: DurableFormatIdentity::new(CURRENT_EPOCH, DurableFormatWriter(3)),
-    target: CURRENT_IDENTITY,
-    action: PRE_PRUNE_EDGE.action,
-};
-// Exact frozen writer-4 marker, produced by redb4.4 before ADR-0316/0318.
-const PRE_SOURCE_CHECKPOINT_REGISTRY: [u8; 32] = [
-    0x2b, 0xca, 0x7f, 0x16, 0x9f, 0xdc, 0xe9, 0x7a, 0xf9, 0xf3, 0x2f, 0x62, 0xb3, 0x21, 0x25, 0x9e,
-    0xdf, 0x40, 0x74, 0x36, 0x36, 0xe3, 0xd1, 0xbf, 0xbd, 0x60, 0xd8, 0x84, 0x99, 0xe6, 0xfa, 0x6c,
-];
-const PRE_SOURCE_CHECKPOINT_FIXTURE_DIGEST: [u8; 32] = [
-    0xba, 0xf2, 0xb4, 0xb6, 0x37, 0x28, 0xb1, 0xb4, 0x26, 0x65, 0xcf, 0xc3, 0xf5, 0x8c, 0x92, 0x1d,
-    0x08, 0x2d, 0xc7, 0x05, 0x3c, 0x9a, 0x60, 0xfd, 0x56, 0xfd, 0xf5, 0x7f, 0xda, 0x09, 0x99, 0x8c,
-];
-const PRE_SOURCE_CHECKPOINT_EDGE: DurableFormatReleaseEdge = DurableFormatReleaseEdge {
-    source_release: "0.1.0-source-reclamation-writer4",
-    target_release: CURRENT_RELEASE,
-    source: DurableFormatIdentity::new(CURRENT_EPOCH, DurableFormatWriter(4)),
-    target: CURRENT_IDENTITY,
-    action: PRE_PRUNE_EDGE.action,
-};
-const RELEASE_EDGES: &[DurableFormatReleaseEdge] = &[
-    PRE_MANIFEST_EDGE,
-    PRE_PRUNE_EDGE,
-    PRE_COMPLETION_EDGE,
-    PRE_SOURCE_CUT_EDGE,
-    PRE_SOURCE_CHECKPOINT_EDGE,
-];
+
+const RELEASE_EDGES: &[DurableFormatReleaseEdge] =
+    &[COMPATIBLE_PREDECESSOR_EDGE, EPOCH_ONE_ONLINE_UPGRADE_EDGE];
 
 /// Exact generated durable-format statement carried by one release artifact.
 #[derive(Clone, Copy, Debug)]
 pub struct DurableFormatManifest {
     identity: DurableFormatIdentity,
+    physical_layout_version: u16,
+    min_reader_version: DurableFormatReaderVersion,
+    binary_reader_version: DurableFormatReaderVersion,
     release: &'static str,
     release_edges: &'static [DurableFormatReleaseEdge],
     registry_digest: SchemaHash,
@@ -526,7 +676,7 @@ impl DurableFormatManifest {
         self.identity
     }
 
-    /// Returns the alpha epoch.
+    /// Returns the storage format epoch.
     #[must_use]
     pub const fn epoch(self) -> AlphaFormatEpoch {
         self.identity.epoch()
@@ -536,6 +686,24 @@ impl DurableFormatManifest {
     #[must_use]
     pub const fn writer(self) -> DurableFormatWriter {
         self.identity.writer()
+    }
+
+    /// Returns the concrete `redb` physical layout version.
+    #[must_use]
+    pub const fn physical_layout_version(self) -> u16 {
+        self.physical_layout_version
+    }
+
+    /// Returns the minimum reader version required for records written by this binary.
+    #[must_use]
+    pub const fn min_reader_version(self) -> DurableFormatReaderVersion {
+        self.min_reader_version
+    }
+
+    /// Returns the maximum reader version understood by this binary.
+    #[must_use]
+    pub const fn binary_reader_version(self) -> DurableFormatReaderVersion {
+        self.binary_reader_version
     }
 
     /// Returns the release version that owns the manifest.
@@ -688,7 +856,7 @@ impl DurableFormatManifest {
         &riffdb_proto::durable::WRITABLE_RECORD_SCHEMAS
     }
 
-    /// Returns the exact current record-registry digest.
+    /// Returns the exact current emitted record-registry digest.
     #[must_use]
     pub const fn registry_digest(self) -> SchemaHash {
         self.registry_digest
@@ -703,7 +871,7 @@ impl DurableFormatManifest {
     /// Returns the oldest retained source-release label accepted by this binary.
     #[must_use]
     pub const fn minimum_supported_source_release(self) -> &'static str {
-        PRE_MANIFEST_RELEASE
+        MINIMUM_SUPPORTED_SOURCE_RELEASE
     }
 
     /// Returns the newest source-release label accepted by this binary.
@@ -718,15 +886,14 @@ impl DurableFormatManifest {
         self.compatibility_fixture_digest
     }
 
-    /// Downgrade is never part of the alpha compatibility promise.
+    /// Physical writer downgrade remains unsupported.
     #[must_use]
     pub const fn downgrade_supported(self) -> bool {
         false
     }
 }
 
-/// Returns this binary's exact generated durable-format manifest, including
-/// every append-only authoritative side-record schema in the fixture corpus.
+/// Returns this binary's exact generated durable-format manifest.
 #[must_use]
 pub fn current_durable_format_manifest() -> DurableFormatManifest {
     let compatibility_fixture_digest = CompatibilityFixtureDigest::from_bytes(
@@ -734,6 +901,9 @@ pub fn current_durable_format_manifest() -> DurableFormatManifest {
     );
     DurableFormatManifest {
         identity: CURRENT_IDENTITY,
+        physical_layout_version: REDB_LAYOUT_VERSION,
+        min_reader_version: CURRENT_MIN_READER,
+        binary_reader_version: CURRENT_BINARY_READER,
         release: CURRENT_RELEASE,
         release_edges: RELEASE_EDGES,
         registry_digest: riffdb_proto::durable::record_registry_digest(),
@@ -741,63 +911,85 @@ pub fn current_durable_format_manifest() -> DurableFormatManifest {
     }
 }
 
-/// Returns the marker an initialized database written by this binary retains.
+/// Returns the `.riffdb-format-v2` marker an initialized database written by this binary retains.
 #[must_use]
 pub fn current_durable_format_marker() -> DurableFormatMarker {
     let manifest = current_durable_format_manifest();
     DurableFormatMarker::new(
-        manifest.identity(),
-        manifest.registry_digest(),
-        manifest.compatibility_fixture_digest(),
+        manifest.epoch(),
+        manifest.physical_layout_version(),
+        manifest.min_reader_version(),
+        manifest.writer(),
     )
 }
 
-/// Verifies a retained marker against the release graph and exact current
-/// registry/fixture identity before a database is opened for mutation.
+/// Verifies a `.riffdb-format-v2` marker against this binary's `(epoch, layout, reader, writer)`
+/// capabilities (`ADR-0353` Decision 1).
 pub fn preflight_durable_format_marker(
     marker: DurableFormatMarker,
 ) -> Result<DurableFormatAction, DurableFormatMarkerError> {
     preflight_marker_for_manifest(marker, current_durable_format_manifest())
 }
 
-fn preflight_marker_for_manifest(
+/// Evaluates `.riffdb-format-v2` compatibility against an explicit manifest.
+pub fn preflight_marker_for_manifest(
     marker: DurableFormatMarker,
     manifest: DurableFormatManifest,
 ) -> Result<DurableFormatAction, DurableFormatMarkerError> {
-    let action = preflight_for_manifest(marker.identity(), manifest)
-        .map_err(|_| DurableFormatMarkerError::ManifestMismatch)?;
-    if marker.identity() == PRE_PRUNE_EDGE.source
-        && (marker.registry_digest().as_bytes() != &PRE_COMPLETION_REGISTRY
-            || marker.compatibility_fixture_digest().as_bytes() != &PRE_PRUNE_FIXTURE_DIGEST)
+    if marker.storage_epoch() < manifest.epoch() {
+        if marker.physical_layout_version() != manifest.physical_layout_version() {
+            return Err(DurableFormatMarkerError::ManifestMismatch);
+        }
+        return Ok(DurableFormatAction::OnlineEpochUpgrade {
+            backup_required: false,
+            downtime_required: false,
+            next_command: SafeFormatCommand::OnlineUpgrade,
+        });
+    }
+    if marker.storage_epoch() > manifest.epoch()
+        || marker.physical_layout_version() != manifest.physical_layout_version()
     {
         return Err(DurableFormatMarkerError::ManifestMismatch);
     }
-    if marker.identity() == PRE_COMPLETION_EDGE.source
-        && (marker.registry_digest().as_bytes() != &PRE_COMPLETION_REGISTRY
-            || marker.compatibility_fixture_digest().as_bytes() != &PRE_COMPLETION_FIXTURE_DIGEST)
-    {
+    if marker.min_reader_version() > manifest.binary_reader_version() {
+        return Err(DurableFormatMarkerError::IncompatibleReaderVersion {
+            required: marker.min_reader_version(),
+            binary: manifest.binary_reader_version(),
+        });
+    }
+    if marker.active_writer_version() > manifest.writer() {
         return Err(DurableFormatMarkerError::ManifestMismatch);
     }
-    if marker.identity() == PRE_SOURCE_CUT_EDGE.source
-        && (marker.registry_digest().as_bytes() != &PRE_SOURCE_CUT_REGISTRY
-            || marker.compatibility_fixture_digest().as_bytes() != &PRE_SOURCE_CUT_FIXTURE_DIGEST)
+    if marker.active_writer_version() == manifest.writer()
+        && marker.min_reader_version() == manifest.min_reader_version()
     {
-        return Err(DurableFormatMarkerError::ManifestMismatch);
+        return Ok(DurableFormatAction::OpenCurrent);
     }
-    if marker.identity() == PRE_SOURCE_CHECKPOINT_EDGE.source
-        && (marker.registry_digest().as_bytes() != &PRE_SOURCE_CHECKPOINT_REGISTRY
-            || marker.compatibility_fixture_digest().as_bytes()
-                != &PRE_SOURCE_CHECKPOINT_FIXTURE_DIGEST)
-    {
-        return Err(DurableFormatMarkerError::ManifestMismatch);
-    }
-    if action == DurableFormatAction::OpenCurrent
-        && (marker.registry_digest() != manifest.registry_digest()
-            || marker.compatibility_fixture_digest() != manifest.compatibility_fixture_digest())
-    {
-        return Err(DurableFormatMarkerError::ManifestMismatch);
-    }
-    Ok(action)
+    Ok(DurableFormatAction::OnlineCompatibleAdvance)
+}
+
+/// Computes the advanced `.riffdb-format-v2` marker written atomically during `OnlineCompatibleAdvance`.
+#[must_use]
+pub fn advanced_marker_for_manifest(
+    marker: DurableFormatMarker,
+    manifest: DurableFormatManifest,
+) -> DurableFormatMarker {
+    let min_reader = if marker.min_reader_version() > manifest.min_reader_version() {
+        marker.min_reader_version()
+    } else {
+        manifest.min_reader_version()
+    };
+    let active_writer = if marker.active_writer_version() > manifest.writer() {
+        marker.active_writer_version()
+    } else {
+        manifest.writer()
+    };
+    DurableFormatMarker::new(
+        manifest.epoch(),
+        manifest.physical_layout_version(),
+        min_reader,
+        active_writer,
+    )
 }
 
 /// Typed, redacted incompatibility returned before any database mutation.
@@ -866,303 +1058,158 @@ fn preflight_for_manifest(
     {
         return Ok(edge.action);
     }
+    if current.epoch() == binary.epoch() && current.writer() < binary.writer() {
+        return Ok(DurableFormatAction::OnlineCompatibleAdvance);
+    }
+    if current.epoch() < binary.epoch() {
+        return Ok(DurableFormatAction::OnlineEpochUpgrade {
+            backup_required: false,
+            downtime_required: false,
+            next_command: SafeFormatCommand::OnlineUpgrade,
+        });
+    }
 
-    let next_command = if current.epoch() < binary.epoch() {
-        SafeFormatCommand::ExportReimport
-    } else {
-        SafeFormatCommand::UseMatchingBinary
-    };
     Err(DurableFormatPreflightError {
         current,
         binary,
-        next_command,
+        next_command: SafeFormatCommand::UseMatchingBinary,
     })
 }
 
 #[cfg(test)]
-mod predecessor_tests {
+mod format_v2_tests {
     use super::*;
 
-    // Exact predecessor release policy, frozen before the writer-3 edge.
-    const OLD_IDENTITY: DurableFormatIdentity =
-        DurableFormatIdentity::new(CURRENT_EPOCH, PRE_COMPLETION_WRITER);
-    const OLD_EDGES: &[DurableFormatReleaseEdge] = &[
-        DurableFormatReleaseEdge {
-            target: OLD_IDENTITY,
-            ..PRE_MANIFEST_EDGE
-        },
-        DurableFormatReleaseEdge {
-            target: OLD_IDENTITY,
-            ..PRE_PRUNE_EDGE
-        },
-    ];
-
-    // req: AFC-001, AFC-002, REC-005, REC-006, REC-007
+    // req: AFC-001, AFC-002, AFC-013, REC-005, REC-006, REC-007, STO-030, STO-032
     #[test]
-    fn frozen_writer_two_preopen_policy_refuses_writer_three() {
-        let predecessor = DurableFormatManifest {
-            identity: OLD_IDENTITY,
-            release: CURRENT_RELEASE,
-            release_edges: OLD_EDGES,
-            registry_digest: SchemaHash::from_bytes(PRE_COMPLETION_REGISTRY),
-            compatibility_fixture_digest: CompatibilityFixtureDigest::from_bytes(
-                PRE_COMPLETION_FIXTURE_DIGEST,
-            ),
-        };
-        let old_marker = DurableFormatMarker::new(
-            OLD_IDENTITY,
-            predecessor.registry_digest(),
-            predecessor.compatibility_fixture_digest(),
-        );
-        assert_eq!(
-            preflight_marker_for_manifest(old_marker, predecessor),
-            Ok(DurableFormatAction::OpenCurrent)
-        );
-        let successor = DurableFormatMarker::new(
-            DurableFormatIdentity::new(CURRENT_EPOCH, DurableFormatWriter(3)),
-            SchemaHash::from_bytes(PRE_SOURCE_CUT_REGISTRY),
-            CompatibilityFixtureDigest::from_bytes(PRE_SOURCE_CUT_FIXTURE_DIGEST),
-        );
-        assert_eq!(
-            preflight_marker_for_manifest(successor, predecessor),
-            Err(DurableFormatMarkerError::ManifestMismatch)
-        );
-        assert_eq!(
-            preflight_for_manifest(successor.identity(), predecessor)
-                .unwrap_err()
-                .next_command(),
-            SafeFormatCommand::UseMatchingBinary
-        );
-        // The predecessor also refuses a substituted successor registry under
-        // its own writer identity, independent of decoder readability.
-        assert_eq!(
-            preflight_marker_for_manifest(
-                DurableFormatMarker::new(
-                    OLD_IDENTITY,
-                    successor.registry_digest(),
-                    predecessor.compatibility_fixture_digest()
-                ),
-                predecessor
-            ),
-            Err(DurableFormatMarkerError::ManifestMismatch)
-        );
-    }
-    // req: AFC-001, AFC-002, STO-030, STO-032, REC-001
-    #[test]
-    fn frozen_writer_three_preopen_policy_refuses_writer_four_without_source_access() {
-        const IDENTITY: DurableFormatIdentity =
-            DurableFormatIdentity::new(CURRENT_EPOCH, DurableFormatWriter(3));
-        const EDGES: &[DurableFormatReleaseEdge] = &[
-            DurableFormatReleaseEdge {
-                target: IDENTITY,
-                ..PRE_MANIFEST_EDGE
-            },
-            DurableFormatReleaseEdge {
-                target: IDENTITY,
-                ..PRE_PRUNE_EDGE
-            },
-            DurableFormatReleaseEdge {
-                target: IDENTITY,
-                ..PRE_COMPLETION_EDGE
-            },
-        ];
-        let predecessor = DurableFormatManifest {
-            identity: IDENTITY,
-            release: CURRENT_RELEASE,
-            release_edges: EDGES,
-            registry_digest: SchemaHash::from_bytes(PRE_SOURCE_CUT_REGISTRY),
-            compatibility_fixture_digest: CompatibilityFixtureDigest::from_bytes(
-                PRE_SOURCE_CUT_FIXTURE_DIGEST,
-            ),
-        };
-        let marker = DurableFormatMarker::new(
-            IDENTITY,
-            predecessor.registry_digest(),
-            predecessor.compatibility_fixture_digest(),
-        );
-        assert_eq!(
-            preflight_marker_for_manifest(marker, predecessor),
-            Ok(DurableFormatAction::OpenCurrent)
-        );
-        assert!(matches!(
-            preflight_durable_format_marker(marker),
-            Ok(DurableFormatAction::OfflineInPlace { .. })
-        ));
-        assert_eq!(
-            preflight_marker_for_manifest(current_durable_format_marker(), predecessor),
-            Err(DurableFormatMarkerError::ManifestMismatch)
-        );
-        assert_eq!(
-            preflight_for_manifest(CURRENT_IDENTITY, predecessor)
-                .unwrap_err()
-                .next_command(),
-            SafeFormatCommand::UseMatchingBinary
-        );
-        for (registry, fixtures) in [
-            (
-                SchemaHash::from_bytes([1; 32]),
-                marker.compatibility_fixture_digest(),
-            ),
-            (
-                marker.registry_digest(),
-                CompatibilityFixtureDigest::from_bytes([1; 32]),
-            ),
-        ] {
-            assert_eq!(
-                preflight_durable_format_marker(DurableFormatMarker::new(
-                    IDENTITY, registry, fixtures
-                )),
-                Err(DurableFormatMarkerError::ManifestMismatch)
-            );
-        }
-    }
-}
+    fn marker_v2_is_semver_decoupled_and_selects_online_compatible_advance_only_when_safe() {
+        let manifest = current_durable_format_manifest();
+        assert_eq!(manifest.epoch(), StorageFormatEpoch::new(2).unwrap());
+        assert_eq!(manifest.writer(), FormatWriter::new(1));
 
-#[cfg(test)]
-mod native_catalog_cut_preflight_tests {
-    use super::*;
-
-    fn predecessor_marker() -> DurableFormatMarker {
-        DurableFormatMarker::new(
-            PRE_SOURCE_CHECKPOINT_EDGE.source,
-            SchemaHash::from_bytes(PRE_SOURCE_CHECKPOINT_REGISTRY),
-            CompatibilityFixtureDigest::from_bytes(PRE_SOURCE_CHECKPOINT_FIXTURE_DIGEST),
-        )
-    }
-
-    // req: AFC-001, AFC-002, STO-032
-    #[test]
-    fn native_catalog_cut_preflight_requires_exact_writer4_registry_and_corpus() {
-        let original = predecessor_marker();
-        assert_eq!(original.identity().writer().get(), 4);
-        assert!(matches!(
-            preflight_durable_format_marker(original),
-            Ok(DurableFormatAction::OfflineInPlace {
-                backup_required: true,
-                downtime_required: true,
-                one_way: true,
-                next_command: SafeFormatCommand::Upgrade,
-                ..
-            })
-        ));
-        for substituted in [
-            DurableFormatMarker::new(
-                original.identity(),
-                SchemaHash::from_bytes([0x65; 32]),
-                original.compatibility_fixture_digest(),
-            ),
-            DurableFormatMarker::new(
-                original.identity(),
-                original.registry_digest(),
-                CompatibilityFixtureDigest::from_bytes([0x66; 32]),
-            ),
-        ] {
-            let encoded = encode_durable_format_marker(substituted);
-            let decoded = decode_durable_format_marker(&encoded).unwrap();
-            assert_eq!(
-                preflight_durable_format_marker(decoded),
-                Err(DurableFormatMarkerError::ManifestMismatch)
-            );
-        }
-    }
-
-    // req: AFC-001, AFC-002, STO-032
-    #[test]
-    fn native_catalog_cut_preflight_refuses_malformed_foreign_and_future_markers() {
-        let original = predecessor_marker();
-        let encoded = encode_durable_format_marker(original);
-        assert_eq!(
-            decode_durable_format_marker(&encoded[..encoded.len() - 1]),
-            Err(DurableFormatMarkerError::Malformed)
-        );
-        let mut checksum = encoded;
-        checksum[DURABLE_FORMAT_MARKER_BYTES - 1] ^= 1;
-        assert_eq!(
-            decode_durable_format_marker(&checksum),
-            Err(DurableFormatMarkerError::ChecksumMismatch)
-        );
-        let mut version = encoded;
-        version[8..10].copy_from_slice(&2_u16.to_be_bytes());
-        assert_eq!(
-            decode_durable_format_marker(&version),
-            Err(DurableFormatMarkerError::UnknownVersion)
-        );
-        for identity in [
-            DurableFormatIdentity::new(AlphaFormatEpoch::new(2).unwrap(), DurableFormatWriter(4)),
-            DurableFormatIdentity::new(CURRENT_EPOCH, DurableFormatWriter(6)),
-        ] {
-            assert_eq!(
-                preflight_durable_format_marker(DurableFormatMarker::new(
-                    identity,
-                    original.registry_digest(),
-                    original.compatibility_fixture_digest(),
-                )),
-                Err(DurableFormatMarkerError::ManifestMismatch)
-            );
-        }
-    }
-
-    // req: AFC-001, AFC-002, STO-032
-    #[test]
-    fn native_catalog_cut_preflight_keeps_current_writer5_exact_and_old_edges_closed() {
         let current = current_durable_format_marker();
-        assert_eq!(current.identity().writer().get(), 5);
+        let encoded = encode_durable_format_marker(current);
+        assert_eq!(encoded.len(), DURABLE_FORMAT_MARKER_BYTES);
+        assert_eq!(decode_durable_format_marker(&encoded), Ok(current));
         assert_eq!(
             preflight_durable_format_marker(current),
             Ok(DurableFormatAction::OpenCurrent)
         );
-        for substituted in [
-            DurableFormatMarker::new(
-                current.identity(),
-                predecessor_marker().registry_digest(),
-                current.compatibility_fixture_digest(),
+
+        // Compatible predecessor writer (writer 0 -> 1 in epoch 2, min_reader=1 <= binary_reader=1)
+        // opens directly in place via OnlineCompatibleAdvance!
+        let predecessor = DurableFormatMarker::new(
+            StorageFormatEpoch::new(2).unwrap(),
+            REDB_LAYOUT_VERSION,
+            DurableFormatReaderVersion::new(1).unwrap(),
+            FormatWriter::new(0),
+        );
+        assert_eq!(
+            preflight_durable_format_marker(predecessor),
+            Ok(DurableFormatAction::OnlineCompatibleAdvance)
+        );
+        assert_eq!(advanced_marker_for_manifest(predecessor, manifest), current);
+
+        // Simulated newer release (writer 3, binary_reader=2, min_reader=1) opening current store!
+        let simulated_next = DurableFormatManifest {
+            identity: DurableFormatIdentity::new(
+                StorageFormatEpoch::new(2).unwrap(),
+                FormatWriter::new(3),
             ),
-            DurableFormatMarker::new(
-                current.identity(),
-                current.registry_digest(),
-                CompatibilityFixtureDigest::from_bytes([0x67; 32]),
-            ),
-        ] {
-            assert_eq!(
-                preflight_durable_format_marker(substituted),
-                Err(DurableFormatMarkerError::ManifestMismatch)
-            );
-        }
-        for (identity, registry, corpus) in [
-            (
-                PRE_PRUNE_EDGE.source,
-                PRE_COMPLETION_REGISTRY,
-                PRE_PRUNE_FIXTURE_DIGEST,
-            ),
-            (
-                PRE_COMPLETION_EDGE.source,
-                PRE_COMPLETION_REGISTRY,
-                PRE_COMPLETION_FIXTURE_DIGEST,
-            ),
-            (
-                PRE_SOURCE_CUT_EDGE.source,
-                PRE_SOURCE_CUT_REGISTRY,
-                PRE_SOURCE_CUT_FIXTURE_DIGEST,
-            ),
-        ] {
-            let marker = DurableFormatMarker::new(
-                identity,
-                SchemaHash::from_bytes(registry),
-                CompatibilityFixtureDigest::from_bytes(corpus),
-            );
-            assert!(matches!(
-                preflight_durable_format_marker(marker),
-                Ok(DurableFormatAction::OfflineInPlace {
-                    backup_required: true,
-                    downtime_required: true,
-                    one_way: true,
-                    ..
-                })
-            ));
-            assert_ne!(
-                preflight_durable_format_marker(marker),
-                Ok(DurableFormatAction::OpenCurrent)
-            );
-        }
+            binary_reader_version: DurableFormatReaderVersion::new(2).unwrap(),
+            ..manifest
+        };
+        assert_eq!(
+            preflight_marker_for_manifest(current, simulated_next),
+            Ok(DurableFormatAction::OnlineCompatibleAdvance)
+        );
+
+        // Store requiring min_reader_version = 2 MUST fail closed on binary_reader_version = 1!
+        let future_reader_store = DurableFormatMarker::new(
+            StorageFormatEpoch::new(2).unwrap(),
+            REDB_LAYOUT_VERSION,
+            DurableFormatReaderVersion::new(2).unwrap(),
+            FormatWriter::new(1),
+        );
+        assert_eq!(
+            preflight_durable_format_marker(future_reader_store),
+            Err(DurableFormatMarkerError::IncompatibleReaderVersion {
+                required: DurableFormatReaderVersion::new(2).unwrap(),
+                binary: DurableFormatReaderVersion::new(1).unwrap(),
+            })
+        );
+
+        // Mismatched physical layout or future epoch MUST fail closed!
+        let bad_layout = DurableFormatMarker::new(
+            StorageFormatEpoch::new(2).unwrap(),
+            REDB_LAYOUT_VERSION + 1,
+            DurableFormatReaderVersion::new(1).unwrap(),
+            FormatWriter::new(1),
+        );
+        assert_eq!(
+            preflight_durable_format_marker(bad_layout),
+            Err(DurableFormatMarkerError::ManifestMismatch)
+        );
+        let future_epoch = DurableFormatMarker::new(
+            StorageFormatEpoch::new(3).unwrap(),
+            REDB_LAYOUT_VERSION,
+            DurableFormatReaderVersion::new(1).unwrap(),
+            FormatWriter::new(1),
+        );
+        assert_eq!(
+            preflight_durable_format_marker(future_epoch),
+            Err(DurableFormatMarkerError::ManifestMismatch)
+        );
+
+        // Legacy epoch-1 store prescribes OnlineEpochUpgrade (`riffdb storage upgrade --online`).
+        let epoch_one = DurableFormatMarker::new(
+            StorageFormatEpoch::new(1).unwrap(),
+            REDB_LAYOUT_VERSION,
+            DurableFormatReaderVersion::new(1).unwrap(),
+            FormatWriter::new(5),
+        );
+        assert_eq!(
+            preflight_durable_format_marker(epoch_one),
+            Ok(DurableFormatAction::OnlineEpochUpgrade {
+                backup_required: false,
+                downtime_required: false,
+                next_command: SafeFormatCommand::OnlineUpgrade,
+            })
+        );
+    }
+
+    // req: AFC-001, AFC-002, AFC-013
+    #[test]
+    fn marker_v2_and_legacy_v1_reject_corruption_and_truncation() {
+        let current = current_durable_format_marker();
+        let encoded = encode_durable_format_marker(current);
+        assert_eq!(
+            decode_durable_format_marker(&encoded[..encoded.len() - 1]),
+            Err(DurableFormatMarkerError::Malformed)
+        );
+        let mut flipped = encoded;
+        flipped[DURABLE_FORMAT_MARKER_BYTES - 1] ^= 1;
+        assert_eq!(
+            decode_durable_format_marker(&flipped),
+            Err(DurableFormatMarkerError::ChecksumMismatch)
+        );
+        let mut bad_ver = encoded;
+        bad_ver[8..10].copy_from_slice(&99_u16.to_be_bytes());
+        assert_eq!(
+            decode_durable_format_marker(&bad_ver),
+            Err(DurableFormatMarkerError::UnknownVersion)
+        );
+
+        let v1 = DurableFormatMarkerV1::new(
+            DurableFormatIdentity::new(StorageFormatEpoch::new(1).unwrap(), FormatWriter::new(4)),
+            SchemaHash::from_bytes([0x11; 32]),
+            CompatibilityFixtureDigest::from_bytes([0x22; 32]),
+        );
+        let v1_bytes = encode_durable_format_marker_v1(v1);
+        assert_eq!(decode_durable_format_marker_v1(&v1_bytes), Ok(v1));
+        assert_eq!(
+            decode_durable_format_marker(&v1_bytes),
+            Err(DurableFormatMarkerError::Malformed)
+        );
     }
 }

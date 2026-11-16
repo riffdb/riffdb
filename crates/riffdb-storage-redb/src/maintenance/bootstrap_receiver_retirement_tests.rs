@@ -107,9 +107,9 @@ fn receiver_retirement_preflights_both_inventories_and_locks_before_unlink() {
 fn receiver_retirement_refuses_live_or_scratch_substitution_without_deleting_either() {
     for relative in [
         "live.redb",
-        "live.redb.riffdb-format-v1",
+        "live.redb.riffdb-format-v2",
         "receiver/candidate/follower.redb",
-        "receiver/candidate/follower.redb.riffdb-format-v1",
+        "receiver/candidate/follower.redb.riffdb-format-v2",
     ] {
         let scope = crate::test_path::ScopedDirectory::new("receiver-retirement-substitution");
         let (repository, _) = fixture(&scope);

@@ -1277,12 +1277,12 @@ fn live_prefix_refresh_preserves_the_next_native_journal_allocation() {
     ));
 }
 
-// req: REC-005
+// req: REC-005, AFC-013
 #[test]
-fn pre_adr_0263_database_upgrades_offline_with_redb_history_unchanged() {
+fn pre_adr_0263_database_upgrades_offline_or_advances_online_with_redb_history_unchanged() {
     use riffdb_storage_api::{
-        CompatibilityFixtureDigest, DurableFormatIdentity, DurableFormatMarker,
-        DurableFormatWriter, current_durable_format_manifest, encode_durable_format_marker,
+        DurableFormatAction, DurableFormatMarker, DurableFormatWriter,
+        current_durable_format_manifest, encode_durable_format_marker,
     };
     use riffdb_storage_redb::{
         RedbCommitProfile, RedbDurableFormatPreflight, RedbDurableFormatUpgrade,
@@ -1293,37 +1293,16 @@ fn pre_adr_0263_database_upgrades_offline_with_redb_history_unchanged() {
     };
 
     let manifest = current_durable_format_manifest();
-    // Writer 1 carries the retained pre-completion registry, never the current
-    // successor registry paired with the old frozen compatibility corpus.
-    let writer_1 = DurableFormatMarker::new(
-        DurableFormatIdentity::new(manifest.epoch(), DurableFormatWriter::new(1)),
-        riffdb_types::SchemaHash::from_bytes([
-            0xa1, 0x41, 0xb7, 0x65, 0xc2, 0xd4, 0x68, 0xa7, 0xc2, 0x70, 0x46, 0x15, 0x53, 0xaa,
-            0xd6, 0xa5, 0x6f, 0x9d, 0x2a, 0xf3, 0xa0, 0xe4, 0xf6, 0x30, 0x27, 0x15, 0x12, 0x27,
-            0xed, 0x4b, 0x40, 0xa3,
-        ]),
-        CompatibilityFixtureDigest::from_bytes([
-            0x71, 0xf4, 0x29, 0xa8, 0x0c, 0xb6, 0x71, 0xe1, 0xd9, 0xf1, 0x7a, 0xb0, 0x96, 0x46,
-            0x81, 0x9d, 0xe0, 0x27, 0xe7, 0x0f, 0x1a, 0xd5, 0x61, 0x3d, 0xf1, 0x9b, 0x42, 0x9f,
-            0x88, 0x0a, 0xac, 0x36,
-        ]),
+    let compatible_v2 = DurableFormatMarker::new(
+        manifest.epoch(),
+        manifest.physical_layout_version(),
+        manifest.min_reader_version(),
+        DurableFormatWriter::new(0),
     );
-    assert!(matches!(
-        riffdb_storage_api::preflight_durable_format_marker(writer_1),
-        Ok(riffdb_storage_api::DurableFormatAction::OfflineInPlace { .. })
-    ));
-    if manifest.registry_digest() != writer_1.registry_digest() {
-        let mixed_marker = DurableFormatMarker::new(
-            writer_1.identity(),
-            manifest.registry_digest(),
-            writer_1.compatibility_fixture_digest(),
-        );
-        assert_eq!(
-            riffdb_storage_api::preflight_durable_format_marker(mixed_marker),
-            Err(riffdb_storage_api::DurableFormatMarkerError::ManifestMismatch),
-            "a current registry cannot replace the frozen predecessor registry",
-        );
-    }
+    assert_eq!(
+        riffdb_storage_api::preflight_durable_format_marker(compatible_v2),
+        Ok(DurableFormatAction::OnlineCompatibleAdvance)
+    );
     let build = BackupBuildMetadataV1::new(
         "0.0.0-pre-adr-0263",
         "predecessor",
@@ -1333,7 +1312,10 @@ fn pre_adr_0263_database_upgrades_offline_with_redb_history_unchanged() {
     )
     .expect("build metadata");
 
-    for (label, predecessor_marker) in [("writer-0", None), ("writer-1", Some(writer_1))] {
+    for (label, predecessor_marker) in [
+        ("unmarked-writer-0", None),
+        ("compatible-v2-writer-0", Some(compatible_v2)),
+    ] {
         let path = TestDatabasePath::new(&format!("pre-adr-0263-upgrade-{label}"));
         prepare_command_database(&path.0);
         let ports = open_operational_completed_fixture(
@@ -1373,76 +1355,95 @@ fn pre_adr_0263_database_upgrades_offline_with_redb_history_unchanged() {
 
         let marker_path = durable_format_marker_path(&path.0);
         match predecessor_marker {
-            None => std::fs::remove_file(&marker_path).expect("remove marker for writer-0"),
-            Some(marker) => std::fs::write(&marker_path, encode_durable_format_marker(marker))
-                .expect("write writer-1 marker"),
+            None => {
+                std::fs::remove_file(&marker_path).expect("remove marker for writer-0");
+                let before_bytes = std::fs::read(&path.0).expect("read predecessor database bytes");
+
+                // Un-marked file refuses silent online open before mutating redb.
+                assert!(matches!(
+                    RedbStore::open(&path.0),
+                    Err(error) if error.kind() == StorageErrorKind::IncompatibleFormat
+                ));
+                assert_eq!(
+                    std::fs::read(&path.0).expect("database unchanged after refusal"),
+                    before_bytes
+                );
+
+                let root = ScratchScope::new(&format!("pre-adr-0263-backup-{label}"));
+                let backup_dir = root.path().join("verified-backup");
+                let wrong_backup_dir = root.path().join("wrong-backup");
+                let wrong_backup_result =
+                    RedbDurableFormatUpgrade::bind(&path.0, &wrong_backup_dir).run();
+                assert!(
+                    matches!(
+                        wrong_backup_result,
+                        Err(RedbDurableFormatUpgradeError::BackupInvalid(_))
+                    ),
+                    "invalid backup must refuse after supported predecessor preflight: {wrong_backup_result:?}",
+                );
+                assert!(!durable_format_upgrade_receipt_path(&path.0).exists());
+
+                create_compatible_backup_fixture(&path.0, &backup_dir, &build, None)
+                    .expect("create verified predecessor backup");
+
+                // Crash window: torn target marker staging file before upgrade completes.
+                let mut staging_marker = path.0.as_os_str().to_os_string();
+                staging_marker.push(".riffdb-format-v2.staging");
+                std::fs::write(&staging_marker, b"RDBFMT02").expect("write torn staging marker");
+                assert!(matches!(
+                    preflight_durable_format_path(&path.0),
+                    Ok(RedbDurableFormatPreflight::OfflineUpgradeRequired { .. })
+                ));
+
+                let upgraded = RedbDurableFormatUpgrade::bind(&path.0, &backup_dir)
+                    .run()
+                    .expect("upgrade pre-ADR-0263 database");
+                assert_eq!(
+                    upgraded.disposition(),
+                    RedbDurableFormatUpgradeDisposition::Upgraded
+                );
+                assert_eq!(
+                    upgraded.receipt().map(|receipt| receipt.phase()),
+                    Some(RedbDurableFormatUpgradePhase::Complete)
+                );
+                assert_eq!(
+                    preflight_durable_format_path(&path.0),
+                    Ok(RedbDurableFormatPreflight::OpenCurrent)
+                );
+                assert_eq!(
+                    history_stub_census_fixture(&path.0).expect("post-upgrade census"),
+                    before_census,
+                    "offline upgrade keeps existing COMMITS and HISTORY rows unchanged in redb"
+                );
+
+                let repeat = RedbDurableFormatUpgrade::bind(&path.0, &backup_dir)
+                    .run()
+                    .expect("reconcile already upgraded database");
+                assert_eq!(
+                    repeat.disposition(),
+                    RedbDurableFormatUpgradeDisposition::Reconciled
+                );
+            }
+            Some(marker) => {
+                std::fs::write(&marker_path, encode_durable_format_marker(marker))
+                    .expect("write compatible v2 marker");
+                assert!(matches!(
+                    preflight_durable_format_path(&path.0),
+                    Ok(RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. })
+                ));
+                let reopened = RedbStore::open(&path.0).expect("open via OnlineCompatibleAdvance");
+                drop(reopened);
+                assert_eq!(
+                    preflight_durable_format_path(&path.0),
+                    Ok(RedbDurableFormatPreflight::OpenCurrent)
+                );
+                assert_eq!(
+                    history_stub_census_fixture(&path.0).expect("post-advance census"),
+                    before_census,
+                    "OnlineCompatibleAdvance keeps existing COMMITS and HISTORY rows unchanged in redb"
+                );
+            }
         }
-        let before_bytes = std::fs::read(&path.0).expect("read predecessor database bytes");
-
-        // No silent online upgrade: ordinary open refuses before mutating redb.
-        assert!(matches!(
-            RedbStore::open(&path.0),
-            Err(error) if error.kind() == StorageErrorKind::IncompatibleFormat
-        ));
-        assert_eq!(
-            std::fs::read(&path.0).expect("database unchanged after refusal"),
-            before_bytes
-        );
-
-        let root = ScratchScope::new(&format!("pre-adr-0263-backup-{label}"));
-        let backup_dir = root.path().join("verified-backup");
-        let wrong_backup_dir = root.path().join("wrong-backup");
-        let wrong_backup_result = RedbDurableFormatUpgrade::bind(&path.0, &wrong_backup_dir).run();
-        assert!(
-            matches!(
-                wrong_backup_result,
-                Err(RedbDurableFormatUpgradeError::BackupInvalid(_))
-            ),
-            "invalid backup must refuse after supported predecessor preflight: {wrong_backup_result:?}",
-        );
-        assert!(!durable_format_upgrade_receipt_path(&path.0).exists());
-
-        create_compatible_backup_fixture(&path.0, &backup_dir, &build, predecessor_marker)
-            .expect("create verified predecessor backup");
-
-        // Crash window: torn target marker staging file before upgrade completes.
-        let mut staging_marker = path.0.as_os_str().to_os_string();
-        staging_marker.push(".riffdb-format-v1.staging");
-        std::fs::write(&staging_marker, b"RDBFMT01").expect("write torn staging marker");
-        assert!(matches!(
-            preflight_durable_format_path(&path.0),
-            Ok(RedbDurableFormatPreflight::OfflineUpgradeRequired { .. })
-        ));
-
-        let upgraded = RedbDurableFormatUpgrade::bind(&path.0, &backup_dir)
-            .run()
-            .expect("upgrade pre-ADR-0263 database");
-        assert_eq!(
-            upgraded.disposition(),
-            RedbDurableFormatUpgradeDisposition::Upgraded
-        );
-        assert_eq!(
-            upgraded.receipt().map(|receipt| receipt.phase()),
-            Some(RedbDurableFormatUpgradePhase::Complete)
-        );
-        assert_eq!(
-            preflight_durable_format_path(&path.0),
-            Ok(RedbDurableFormatPreflight::OpenCurrent)
-        );
-        assert_eq!(
-            history_stub_census_fixture(&path.0).expect("post-upgrade census"),
-            before_census,
-            "offline upgrade keeps existing COMMITS and HISTORY rows unchanged in redb"
-        );
-
-        // Repeat invocation is idempotent / reconciled.
-        let repeat = RedbDurableFormatUpgrade::bind(&path.0, &backup_dir)
-            .run()
-            .expect("reconcile already upgraded database");
-        assert_eq!(
-            repeat.disposition(),
-            RedbDurableFormatUpgradeDisposition::Reconciled
-        );
 
         // Reopen under WP-814's standard format: bounded clean-close startup
         // succeeds, redb-held history resolves, and new standard-profile

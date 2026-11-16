@@ -7006,6 +7006,40 @@ pub(crate) fn extent_uses_configured_capacity_with_media(
     Ok(read_selected_extent_header(&mut file, false)?.data_bytes == EXTENT_DATA_BYTES)
 }
 
+/// Reads the checksummed `DatabaseId` from a live database's `.riffjournal` header
+/// without opening `redb` or acquiring any database file lock (`ADR-0353`).
+pub fn read_live_journal_database_id(
+    database_path: impl AsRef<Path>,
+) -> Result<DatabaseId, riffdb_storage_api::StorageError> {
+    let journal = journal_path(database_path.as_ref());
+    let mut file = RealJournalMedia.open_read(&journal).map_err(|_| {
+        crate::error::storage_error(riffdb_storage_api::StorageErrorKind::Unavailable)
+    })?;
+    let mut magic = [0; 8];
+    file.read_exact_at(&mut magic, 0).map_err(|_| {
+        crate::error::storage_error(riffdb_storage_api::StorageErrorKind::CorruptData)
+    })?;
+    if magic == EXTENT_MAGIC {
+        let header = read_selected_extent_header(&mut file, false).map_err(|_| {
+            crate::error::storage_error(riffdb_storage_api::StorageErrorKind::CorruptData)
+        })?;
+        return Ok(header.logical.database_id());
+    }
+    if magic == FILE_MAGIC {
+        let mut buf = [0_u8; FILE_HEADER_BYTES];
+        file.read_exact_at(&mut buf, 0).map_err(|_| {
+            crate::error::storage_error(riffdb_storage_api::StorageErrorKind::CorruptData)
+        })?;
+        let header = JournalFileHeader::decode(&buf).map_err(|_| {
+            crate::error::storage_error(riffdb_storage_api::StorageErrorKind::CorruptData)
+        })?;
+        return Ok(header.database_id());
+    }
+    Err(crate::error::storage_error(
+        riffdb_storage_api::StorageErrorKind::CorruptData,
+    ))
+}
+
 #[cfg(test)]
 pub(crate) fn prepare_foreign_capacity_restore_fixture(
     database: &Path,

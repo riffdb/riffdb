@@ -43,7 +43,7 @@ impl Fixture {
         .unwrap();
         std::fs::copy(
             original.join("source/db.redb.riffdb-format-v1"),
-            crate::durable_format_marker_path(&source),
+            crate::format_preflight::legacy_v1_durable_format_marker_path(&source),
         )
         .unwrap();
         let mut count = 0;
@@ -56,7 +56,7 @@ impl Fixture {
         let mut paths = vec![
             source.clone(),
             crate::journal::journal_path(&source),
-            crate::durable_format_marker_path(&source),
+            crate::format_preflight::legacy_v1_durable_format_marker_path(&source),
         ];
         paths.extend(
             std::fs::read_dir(&backup)

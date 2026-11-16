@@ -265,7 +265,7 @@ fn receiver_repository_interrupted_initial_cleanup_retries_only_its_known_files(
                 for name in [
                     "construction.lock",
                     "follower.redb",
-                    "follower.redb.riffdb-format-v1.staging",
+                    "follower.redb.riffdb-format-v2.staging",
                 ] {
                     std::fs::write(pending.join(name), []).unwrap();
                 }

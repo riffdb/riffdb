@@ -3529,12 +3529,14 @@ fn validate_current_format_marker_artifact(path: &Path) -> Result<(), StorageErr
             riffdb_storage_api::DurableFormatMarkerError::Malformed
             | riffdb_storage_api::DurableFormatMarkerError::ChecksumMismatch => corrupt(),
             riffdb_storage_api::DurableFormatMarkerError::UnknownVersion
+            | riffdb_storage_api::DurableFormatMarkerError::IncompatibleReaderVersion { .. }
             | riffdb_storage_api::DurableFormatMarkerError::ManifestMismatch => incompatible(),
         })?;
     let current = riffdb_storage_api::current_durable_format_manifest();
-    if marker.identity() != current.identity()
-        || marker.registry_digest() != current.registry_digest()
-        || marker.compatibility_fixture_digest() != current.compatibility_fixture_digest()
+    if marker.storage_epoch() != current.epoch()
+        || marker.physical_layout_version() != current.physical_layout_version()
+        || marker.active_writer_version() != current.writer()
+        || marker.min_reader_version() > current.binary_reader_version()
     {
         return Err(incompatible());
     }
@@ -3545,7 +3547,7 @@ fn validate_manifest_format_marker(
     path: &Path,
     manifest: &OfflineBackupManifestV1,
 ) -> Result<(), StorageError> {
-    let bytes = read_bounded_file(path, riffdb_storage_api::DURABLE_FORMAT_MARKER_BYTES)?;
+    let bytes = read_bounded_file(path, riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES)?;
     validate_manifest_format_marker_bytes(&bytes, manifest)
 }
 
@@ -3553,14 +3555,23 @@ fn validate_manifest_format_marker_bytes(
     bytes: &[u8],
     manifest: &OfflineBackupManifestV1,
 ) -> Result<(), StorageError> {
+    let range = manifest.format_compatibility().ok_or_else(incompatible)?;
+    if bytes.len() == riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES {
+        let v1 =
+            riffdb_storage_api::decode_durable_format_marker_v1(bytes).map_err(|_| corrupt())?;
+        if !range.contains(v1.identity())
+            || v1.compatibility_fixture_digest() != range.compatibility_fixture_digest()
+        {
+            return Err(incompatible());
+        }
+        riffdb_storage_api::preflight_durable_format(v1.identity()).map_err(|_| incompatible())?;
+        return Ok(());
+    }
     if bytes.len() != riffdb_storage_api::DURABLE_FORMAT_MARKER_BYTES {
         return Err(corrupt());
     }
     let marker = riffdb_storage_api::decode_durable_format_marker(bytes).map_err(|_| corrupt())?;
-    let range = manifest.format_compatibility().ok_or_else(incompatible)?;
-    if !range.contains(marker.identity())
-        || marker.compatibility_fixture_digest() != range.compatibility_fixture_digest()
-    {
+    if !range.contains(marker.identity()) {
         return Err(incompatible());
     }
     riffdb_storage_api::preflight_durable_format_marker(marker).map_err(|_| incompatible())?;
@@ -3713,7 +3724,7 @@ pub(crate) fn create_compatible_backup_fixture(
         let range = BackupFormatCompatibilityV1::new(
             marker.identity(),
             marker.identity(),
-            marker.compatibility_fixture_digest(),
+            riffdb_storage_api::current_durable_format_manifest().compatibility_fixture_digest(),
         )
         .map_err(value_error)?;
         let manifest =

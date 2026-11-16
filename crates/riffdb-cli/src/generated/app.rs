@@ -529,6 +529,25 @@ pub async fn run() -> ExitCode {
             &mut io::stderr().lock(),
         );
     }
+    if let TopLevel::Server {
+        command:
+            ServerCommand::UpgradeCheck {
+                database_paths,
+                candidate_cli,
+                offline: true,
+            },
+    } = &cli.command
+    {
+        return crate::online_format_upgrade::server_upgrade_check_offline(
+            database_paths,
+            candidate_cli.as_ref(),
+        )
+        .emit(
+            cli.output.unwrap_or(OutputMode::Human),
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        );
+    }
     if matches!(cli.command, TopLevel::Lsp) {
         return crate::lsp::run_stdio();
     }
@@ -2250,6 +2269,33 @@ async fn dispatch(
         TopLevel::Storage {
             command: StorageCommand::Scrub,
         } => storage_scrub_command(config, environment).await,
+        TopLevel::Storage {
+            command:
+                StorageCommand::Upgrade {
+                    database_path,
+                    online: true,
+                    candidate_binary,
+                    server_config,
+                    predecessor_pid,
+                    leadership_epoch,
+                    max_cutover_lag,
+                    ..
+                },
+        } => {
+            crate::online_format_upgrade::online_storage_upgrade(
+                crate::online_format_upgrade::OnlineStorageUpgradeArgs {
+                    database_path,
+                    candidate_binary,
+                    server_config,
+                    predecessor_pid,
+                    leadership_epoch,
+                    max_cutover_lag,
+                },
+                config,
+                environment,
+            )
+            .await
+        }
         TopLevel::Storage { command } => storage_command(command),
         TopLevel::Retention { command } => retention_command(command),
         TopLevel::Demo { command } => demo_command(command, config, environment),
@@ -14826,7 +14872,23 @@ async fn server_command(
     config: &EffectiveConfig,
     environment: &dyn Environment,
 ) -> Terminal {
-    let ServerCommand::Health = command;
+    match command {
+        ServerCommand::Health => {}
+        ServerCommand::UpgradeCheck {
+            database_paths,
+            candidate_cli,
+            offline,
+        } => {
+            return crate::online_format_upgrade::server_upgrade_check(
+                &database_paths,
+                candidate_cli.as_ref(),
+                offline,
+                config,
+                environment,
+            )
+            .await;
+        }
+    }
     let (metadata, authenticated) = match normal_credential(config, environment) {
         Ok(credential) => (credential.metadata, true),
         Err(CredentialError::Required) => (CallMetadata::default(), false),
@@ -16124,7 +16186,12 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
         TopLevel::Follower {
             command: FollowerCommand::Failover { .. },
         } => CommandIdentity::FollowerFailover,
-        TopLevel::Server { .. } => CommandIdentity::ServerHealth,
+        TopLevel::Server {
+            command: ServerCommand::Health,
+        } => CommandIdentity::ServerHealth,
+        TopLevel::Server {
+            command: ServerCommand::UpgradeCheck { .. },
+        } => CommandIdentity::ServerUpgradeCheck,
         TopLevel::Backup {
             command: BackupCommand::Create { .. },
         } => CommandIdentity::BackupCreate,
@@ -16322,8 +16389,16 @@ fn storage_command(command: StorageCommand) -> Terminal {
         StorageCommand::Upgrade {
             database_path,
             backup,
+            online,
+            ..
         } => {
             let identity = CommandIdentity::StorageUpgrade;
+            if online {
+                return invalid_input(identity);
+            }
+            let Some(backup) = backup else {
+                return invalid_input(identity);
+            };
             if validate_path(&database_path).is_err() || validate_path(&backup).is_err() {
                 return local_error(identity, "path_invalid", "an input path is invalid");
             }
@@ -16470,11 +16545,40 @@ impl StorageFormatPreflightView {
                 one_way: false,
                 next_command: "start riffdbd",
             },
+            riffdb_storage_redb::RedbDurableFormatPreflight::OnlineCompatibleAdvance {
+                current,
+                target,
+            } => Self {
+                status: "compatible",
+                current: Some(current.identity().into()),
+                binary: target.identity().into(),
+                action: "online_compatible_advance",
+                backup_required: false,
+                free_space_source_multiples: 0,
+                downtime_required: false,
+                one_way: true,
+                next_command: "restart riffdbd",
+            },
             riffdb_storage_redb::RedbDurableFormatPreflight::OfflineUpgradeRequired {
                 current,
                 binary,
                 action,
             } => match action {
+                riffdb_storage_redb::DurableFormatAction::OnlineEpochUpgrade {
+                    backup_required,
+                    downtime_required,
+                    next_command,
+                } => Self {
+                    status: "online_upgrade_required",
+                    current: Some(current.into()),
+                    binary: binary.into(),
+                    action: "online_epoch_upgrade",
+                    backup_required,
+                    free_space_source_multiples: 1,
+                    downtime_required,
+                    one_way: true,
+                    next_command: next_command.render(),
+                },
                 riffdb_storage_redb::DurableFormatAction::OfflineInPlace {
                     backup_required,
                     free_space_source_multiples,
@@ -16507,7 +16611,8 @@ impl StorageFormatPreflightView {
                     one_way: true,
                     next_command: next_command.render(),
                 },
-                riffdb_storage_redb::DurableFormatAction::OpenCurrent => Self {
+                riffdb_storage_redb::DurableFormatAction::OpenCurrent
+                | riffdb_storage_redb::DurableFormatAction::OnlineCompatibleAdvance => Self {
                     status: "invalid",
                     current: Some(current.into()),
                     binary: binary.into(),
@@ -17841,8 +17946,8 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&stdout).expect("CLI JSON");
         assert_eq!(value["command"], "storage.preflight");
         assert_eq!(value["result"]["status"], "initialize_current");
-        assert_eq!(value["result"]["binary"]["alpha_epoch"], 1);
-        assert_eq!(value["result"]["binary"]["writer"], 5);
+        assert_eq!(value["result"]["binary"]["alpha_epoch"], 2);
+        assert_eq!(value["result"]["binary"]["writer"], 1);
         assert_eq!(value["result"]["action"], "initialize_current");
         assert_eq!(value["result"]["next_command"], "start riffdbd");
         assert!(!path.exists());
@@ -17873,8 +17978,8 @@ mod tests {
         assert_eq!(value["command"], "storage.preflight");
         assert_eq!(value["ok"], false);
         assert_eq!(value["error"]["current"], serde_json::Value::Null);
-        assert_eq!(value["error"]["binary"]["alpha_epoch"], 1);
-        assert_eq!(value["error"]["binary"]["writer"], 5);
+        assert_eq!(value["error"]["binary"]["alpha_epoch"], 2);
+        assert_eq!(value["error"]["binary"]["writer"], 1);
         assert_eq!(
             value["error"]["next_command"],
             "run the RiffDB binary matching the database format manifest"

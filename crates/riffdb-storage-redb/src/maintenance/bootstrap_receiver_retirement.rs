@@ -108,7 +108,7 @@ impl Scratch {
         // The construction lock is removed last and remains held through rmdir.
         const CANDIDATE_ORDER: &[&str] = &[
             "follower.redb",
-            "follower.redb.riffdb-format-v1",
+            "follower.redb.riffdb-format-v2",
             "construction.lock",
         ];
         let allowed = if candidate {
@@ -173,7 +173,7 @@ impl Scratch {
             self.directory.remove_file_if_present(OsStr::new(name))?;
             crash_edge(match *name {
                 "follower.redb" => "retiring-candidate-file",
-                "follower.redb.riffdb-format-v1" => "retiring-candidate-marker",
+                "follower.redb.riffdb-format-v2" => "retiring-candidate-marker",
                 "construction.lock" => "retiring-candidate-lock",
                 _ => "retiring-transfer-file",
             });
@@ -182,7 +182,7 @@ impl Scratch {
             self.directory.sync()?;
             crash_edge(match *name {
                 "follower.redb" => "retired-candidate-file",
-                "follower.redb.riffdb-format-v1" => "retired-candidate-marker",
+                "follower.redb.riffdb-format-v2" => "retired-candidate-marker",
                 "construction.lock" => "retired-candidate-lock",
                 _ => "retired-transfer-file",
             });

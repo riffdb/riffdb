@@ -23,7 +23,7 @@ pub(crate) fn validate_catalog_cut_source_artifacts(
     }
     validate_exact_source_matches_backup(source_database, manifest)?;
 
-    let marker = crate::durable_format_marker_path(source_database);
+    let marker = crate::format_preflight::legacy_v1_durable_format_marker_path(source_database);
     let expected_marker = manifest_format_marker_checksum(manifest)?.ok_or_else(corrupt)?;
     if sha256_file(&marker)? != expected_marker {
         return Err(corrupt());

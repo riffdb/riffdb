@@ -37,6 +37,11 @@ fn main() -> ExitCode {
             repository.join("scripts/release-source-bootstrap"),
             arguments.collect(),
         )
+    } else if command == "upgrade" {
+        (
+            repository.join("scripts/release-source-upgrade"),
+            std::iter::once(command).chain(arguments).collect(),
+        )
     } else {
         eprintln!(
             "unknown cargo riffdb command: {}",
@@ -61,11 +66,13 @@ RiffDB source installation
 
 Usage:
   cargo riffdb install (--user|--system) [--database ALIAS]... [--from-binaries DIR] [--no-start]
+  cargo riffdb upgrade (--user|--system|--config-root DIR) [--from-binaries DIR] [--no-restart]
   cargo riffdb uninstall (--user|--system) [--no-stop]
   cargo riffdb bootstrap (--user|--system) [--database ALIAS] [--register-codex] [--renew]
 
 Commands:
   install    Build and install the three binaries, configuration, and systemd unit
+  upgrade    Preflight durable formats, stage online upgrades if needed, install binaries, and verify health
   uninstall  Remove installed binaries and systemd unit while preserving data and keys
   bootstrap  Create or renew generic operator authority and an MCP developer capability
 "

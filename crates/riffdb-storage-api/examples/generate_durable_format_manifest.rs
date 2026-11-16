@@ -157,7 +157,31 @@ fn render_release_pairs(manifest: DurableFormatManifest) -> String {
     if !manifest.release_edges().is_empty() {
         output.push('\n');
     }
-    output.push_str("  ],\n  \"breaking_epochs\": []\n}\n");
+    output.push_str("  ],\n  \"breaking_epochs\": [");
+    let mut first_breaking = true;
+    for edge in manifest.release_edges() {
+        if edge.source().epoch() < edge.target().epoch() {
+            if first_breaking {
+                output.push('\n');
+                first_breaking = false;
+            } else {
+                output.push_str(",\n");
+            }
+            write!(
+                output,
+                "    {{\"source_epoch\":{},\"target_epoch\":{},\"action\":\"online_epoch_upgrade\",\"decision\":\"ADR-0353\"}}",
+                edge.source().epoch().get(),
+                edge.target().epoch().get(),
+            )
+            .expect("write String");
+        }
+    }
+    if !first_breaking {
+        output.push('\n');
+        output.push_str("  ]\n}\n");
+    } else {
+        output.push_str("]\n}\n");
+    }
     output
 }
 
@@ -175,6 +199,21 @@ fn render_edge(output: &mut String, edge: DurableFormatReleaseEdge) {
     .expect("write String");
     match edge.action() {
         DurableFormatAction::OpenCurrent => output.push_str("\"action\":\"open_current\"}"),
+        DurableFormatAction::OnlineCompatibleAdvance => {
+            output.push_str("\"action\":\"online_compatible_advance\",\"backup_required\":false,\"downtime_required\":false}")
+        }
+        DurableFormatAction::OnlineEpochUpgrade {
+            backup_required,
+            downtime_required,
+            next_command,
+        } => {
+            write!(
+                output,
+                "\"action\":\"online_epoch_upgrade\",\"backup_required\":{backup_required},\"downtime_required\":{downtime_required},\"next_command\":\"{}\"}}",
+                next_command.render()
+            )
+            .expect("write String");
+        }
         DurableFormatAction::OfflineInPlace {
             backup_required,
             free_space_source_multiples,

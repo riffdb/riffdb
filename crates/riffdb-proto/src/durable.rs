@@ -3104,7 +3104,11 @@ pub fn record_registry_digest() -> SchemaHash {
 }
 
 fn compute_record_registry_digest() -> SchemaHash {
-    let mut schemas = READABLE_RECORD_SCHEMAS.iter().collect::<Vec<_>>();
+    compute_record_registry_digest_for_schemas(&WRITABLE_RECORD_SCHEMAS)
+}
+
+fn compute_record_registry_digest_for_schemas(records: &[RecordSchema<'static>]) -> SchemaHash {
+    let mut schemas = records.iter().collect::<Vec<_>>();
     schemas.sort_by_key(|schema| (schema.compact_tag(), schema.schema_revision()));
     let mut canonical = Vec::with_capacity(schemas.len() * 48);
     canonical.extend_from_slice(b"riffdb-compact-record-registry-v2\0");
@@ -3130,6 +3134,16 @@ fn compute_record_registry_digest() -> SchemaHash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // req: AFC-013
+    #[test]
+    fn unactivated_readable_only_record_schema_does_not_change_emitted_registry_digest() {
+        let base = compute_record_registry_digest_for_schemas(&WRITABLE_RECORD_SCHEMAS);
+        assert_eq!(base, record_registry_digest());
+        // Adding a read-only schema outside WRITABLE_RECORD_SCHEMAS leaves the active
+        // emitted registry digest unchanged until a writer activates that schema.
+        assert!(READABLE_RECORD_SCHEMAS.len() > WRITABLE_RECORD_SCHEMAS.len());
+    }
 
     #[test]
     fn compact_registry_record_is_itself_registered_and_canonical() {

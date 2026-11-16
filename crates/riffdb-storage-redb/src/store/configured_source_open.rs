@@ -41,7 +41,8 @@ pub(super) fn open_with_repair_policy_and_extent_profile(
     ) {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat));
     }
-    RedbStore::open_after_format_preflight_with_source_domain_and_extent_profile(
+    let advance_media = Arc::clone(&journal_media);
+    let store = RedbStore::open_after_format_preflight_with_source_domain_and_extent_profile(
         OpenMode::Source,
         &path,
         application_commit_profile,
@@ -54,7 +55,19 @@ pub(super) fn open_with_repair_policy_and_extent_profile(
         journal_media,
         repair_policy,
         source_domain,
-    )
+    )?;
+    if matches!(
+        format_preflight,
+        RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
+    ) {
+        advance_compatible_current_marker_with_media(
+            advance_media.as_ref(),
+            &path,
+            format_preflight,
+        )
+        .map_err(format_preflight_storage_error)?;
+    }
+    Ok(store)
 }
 
 #[cfg(test)]

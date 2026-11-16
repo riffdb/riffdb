@@ -3,7 +3,7 @@
   "release": "0.2.5",
   "policy_adr": "ADR-0124",
   "supported_release_window": {
-    "minimum": "0.1.0-pre-format-manifest",
+    "minimum": "0.2.5-epoch-2-predecessor",
     "maximum": "0.2.5"
   },
   "domains": [
@@ -450,45 +450,100 @@
         {
           "kind": "literal",
           "path": "crates/riffdb-storage-api/src/durable_format.rs",
-          "literal": "const CURRENT_EPOCH: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN);"
+          "literal": "const CURRENT_EPOCH: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN.saturating_add(1));"
         },
         {
           "kind": "literal",
           "path": "crates/riffdb-storage-api/src/durable_format.rs",
-          "literal": "const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(5);"
+          "literal": "const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(1);"
         }
       ],
       "readable_identities": [
-        "epoch-1/writer-0",
-        "epoch-1/writer-1",
-        "epoch-1/writer-2",
-        "epoch-1/writer-3",
-        "epoch-1/writer-4",
-        "epoch-1/writer-5"
+        "epoch-2/writer-0",
+        "epoch-2/writer-1"
       ],
       "writable_identities": [
-        "epoch-1/writer-5"
+        "epoch-2/writer-1"
       ],
       "current_identities": [
-        "epoch-1/writer-5"
+        "epoch-2/writer-1"
       ],
       "writer_policy": "single_current",
-      "compatibility_rule": "Only manifest-declared release edges authorize an offline transition; decoder success alone does not.",
-      "breaking_when": "The epoch changes, or a writer transition lacks the exact receipted upgrade and refusal ceremony.",
-      "supported_release_posture": "Writers 0, 1, 2, 3 and 4 require declared backup-bound offline upgrades; writer 5 is current in alpha epoch 1.",
+      "compatibility_rule": "Stores with matching (storage_epoch, physical_layout_version) and min_reader_version <= binary_reader_version open in place via OnlineCompatibleAdvance; physical epoch transitions require online Changelog V3 staging or export/reimport.",
+      "breaking_when": "The storage_epoch or physical_layout_version changes incompatibly, or min_reader_version exceeds binary_reader_version.",
+      "supported_release_posture": "Clean pre-production baseline reset to StorageFormatEpoch(2) / FormatWriter(1) under ADR-0353; epoch-2/writer-0 opens via sub-second OnlineCompatibleAdvance and pre-release epoch-1 writers are retired.",
       "lifecycle": {
         "active": [
-          "epoch-1/writer-5"
+          "epoch-2/writer-1"
         ],
         "read_only": [
+          "epoch-2/writer-0"
+        ],
+        "retirement_candidate": [],
+        "retired": [
           "epoch-1/writer-0",
           "epoch-1/writer-1",
           "epoch-1/writer-2",
           "epoch-1/writer-3",
-          "epoch-1/writer-4"
-        ],
-        "retirement_candidate": [],
-        "retired": []
+          "epoch-1/writer-4",
+          "epoch-1/writer-5"
+        ]
+      },
+      "retirement_evidence": {
+        "epoch-1/writer-0": {
+          "no_supported_writer": "ADR-0353 resets the pre-production baseline to StorageFormatEpoch(2) / FormatWriter(1); no supported release emits epoch-1.",
+          "prior_release_notice": "ADR-0181 pre-external window and ADR-0353 Decision 1 explicitly retire pre-release epoch-1 writer shims.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and format_preflight classify epoch-1 before open without mutating bytes.",
+          "frozen_and_refusal_fixtures": "fixtures/compatibility/release-pairs-v1.json and crates/riffdb-storage-api/tests/durable_format_manifest.rs.",
+          "release_notes": "Documented in ADR-0353 and docs/upgrade-removal.md.",
+          "identifiers_reserved": "StorageFormatEpoch(1) and writer 0..=5 remain permanently reserved and never reused.",
+          "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
+        },
+        "epoch-1/writer-1": {
+          "no_supported_writer": "ADR-0353 resets the pre-production baseline to StorageFormatEpoch(2) / FormatWriter(1); no supported release emits epoch-1.",
+          "prior_release_notice": "ADR-0181 pre-external window and ADR-0353 Decision 1 explicitly retire pre-release epoch-1 writer shims.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and format_preflight classify epoch-1 before open without mutating bytes.",
+          "frozen_and_refusal_fixtures": "fixtures/compatibility/release-pairs-v1.json and crates/riffdb-storage-api/tests/durable_format_manifest.rs.",
+          "release_notes": "Documented in ADR-0353 and docs/upgrade-removal.md.",
+          "identifiers_reserved": "StorageFormatEpoch(1) and writer 0..=5 remain permanently reserved and never reused.",
+          "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
+        },
+        "epoch-1/writer-2": {
+          "no_supported_writer": "ADR-0353 resets the pre-production baseline to StorageFormatEpoch(2) / FormatWriter(1); no supported release emits epoch-1.",
+          "prior_release_notice": "ADR-0181 pre-external window and ADR-0353 Decision 1 explicitly retire pre-release epoch-1 writer shims.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and format_preflight classify epoch-1 before open without mutating bytes.",
+          "frozen_and_refusal_fixtures": "fixtures/compatibility/release-pairs-v1.json and crates/riffdb-storage-api/tests/durable_format_manifest.rs.",
+          "release_notes": "Documented in ADR-0353 and docs/upgrade-removal.md.",
+          "identifiers_reserved": "StorageFormatEpoch(1) and writer 0..=5 remain permanently reserved and never reused.",
+          "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
+        },
+        "epoch-1/writer-3": {
+          "no_supported_writer": "ADR-0353 resets the pre-production baseline to StorageFormatEpoch(2) / FormatWriter(1); no supported release emits epoch-1.",
+          "prior_release_notice": "ADR-0181 pre-external window and ADR-0353 Decision 1 explicitly retire pre-release epoch-1 writer shims.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and format_preflight classify epoch-1 before open without mutating bytes.",
+          "frozen_and_refusal_fixtures": "fixtures/storage/writer-3-native-commands-and-backup.sparsehex and crates/riffdb-storage-api/tests/durable_format_manifest.rs.",
+          "release_notes": "Documented in ADR-0353 and docs/upgrade-removal.md.",
+          "identifiers_reserved": "StorageFormatEpoch(1) and writer 0..=5 remain permanently reserved and never reused.",
+          "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
+        },
+        "epoch-1/writer-4": {
+          "no_supported_writer": "ADR-0353 resets the pre-production baseline to StorageFormatEpoch(2) / FormatWriter(1); no supported release emits epoch-1.",
+          "prior_release_notice": "ADR-0181 pre-external window and ADR-0353 Decision 1 explicitly retire pre-release epoch-1 writer shims.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and format_preflight classify epoch-1 before open without mutating bytes.",
+          "frozen_and_refusal_fixtures": "fixtures/compatibility/release-pairs-v1.json and crates/riffdb-storage-api/tests/durable_format_manifest.rs.",
+          "release_notes": "Documented in ADR-0353 and docs/upgrade-removal.md.",
+          "identifiers_reserved": "StorageFormatEpoch(1) and writer 0..=5 remain permanently reserved and never reused.",
+          "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
+        },
+        "epoch-1/writer-5": {
+          "no_supported_writer": "ADR-0353 resets the pre-production baseline to StorageFormatEpoch(2) / FormatWriter(1); no supported release emits epoch-1.",
+          "prior_release_notice": "ADR-0181 pre-external window and ADR-0353 Decision 1 explicitly retire pre-release epoch-1 writer shims.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and riffdb storage upgrade --online stage epoch-1 -> epoch-2 online.",
+          "frozen_and_refusal_fixtures": "fixtures/compatibility/release-pairs-v1.json and crates/riffdb-storage-api/tests/durable_format_manifest.rs.",
+          "release_notes": "Documented in ADR-0353 and docs/upgrade-removal.md.",
+          "identifiers_reserved": "StorageFormatEpoch(1) and writer 0..=5 remain permanently reserved and never reused.",
+          "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
+        }
       },
       "reserved_identity_policy": "Epoch/writer pairs are monotonic identities and are never reused.",
       "evidence": [
@@ -499,13 +554,13 @@
         "./scripts/check-durable-format-manifest"
       ],
       "last_change": {
-        "classification": "writer_transition",
-        "decision": "ADR-0315/WP-825 declares the exact native-catalog and projection-source writer edge"
+        "classification": "breaking_epoch",
+        "decision": "ADR-0353 clean baseline reset to StorageFormatEpoch(2) / FormatWriter(1) and OnlineCompatibleAdvance"
       },
       "manifest_scalar_assertions": {
-        "alpha_epoch": 1,
-        "writer": 5,
-        "minimum_supported_source_release": "0.1.0-pre-format-manifest",
+        "alpha_epoch": 2,
+        "writer": 1,
+        "minimum_supported_source_release": "0.2.5-epoch-2-predecessor",
         "maximum_supported_source_release": "0.2.5"
       }
     },
@@ -1168,27 +1223,30 @@
         {
           "kind": "literal",
           "path": "crates/riffdb-storage-api/src/durable_format.rs",
-          "literal": "pub const DURABLE_FORMAT_MARKER_VERSION: u16 = 1;"
+          "literal": "pub const DURABLE_FORMAT_MARKER_VERSION: u16 = 2;"
         }
       ],
       "readable_identities": [
-        "1"
+        "1",
+        "2"
       ],
       "writable_identities": [
-        "1"
+        "2"
       ],
       "current_identities": [
-        "1"
+        "2"
       ],
       "writer_policy": "single_current",
-      "compatibility_rule": "The fixed checksummed sidecar is validated before redb opens.",
+      "compatibility_rule": "The fixed checksummed sidecar (.riffdb-format-v2) binds (storage_epoch, physical_layout_version, min_reader_version, active_writer_version) decoupled from SemVer release strings and is validated before redb opens.",
       "breaking_when": "Marker validation, checksum coverage, or pre-open ordering changes incompatibly.",
-      "supported_release_posture": "Marker V1 is current.",
+      "supported_release_posture": "Marker V2 (.riffdb-format-v2) is current; V1 remains read-only to classify retired epoch-1 stores before open.",
       "lifecycle": {
         "active": [
+          "2"
+        ],
+        "read_only": [
           "1"
         ],
-        "read_only": [],
         "retirement_candidate": [],
         "retired": []
       },
@@ -1200,8 +1258,8 @@
         "./scripts/check-durable-format-manifest"
       ],
       "last_change": {
-        "classification": "no_format_change",
-        "decision": "ADR-0124 baseline"
+        "classification": "writer_transition",
+        "decision": "ADR-0353 SemVer-decoupled .riffdb-format-v2 marker"
       },
       "durable_manifest": {
         "readable_key": "readable_format_marker_versions",

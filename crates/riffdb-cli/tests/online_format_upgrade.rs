@@ -1,0 +1,1153 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![forbid(unsafe_code)]
+
+//! End-to-end public-boundary proof for `ADR-0353` Decisions 1 & 2 (`WP-941`):
+//! - `.riffdb-format-v2` SemVer decoupling and `<1s` in-place `OnlineCompatibleAdvance`
+//!   on both primaries and attached followers without offline backup or `2x`-disk copies (`AFC-013`).
+//! - Fail-closed refusal before mutating any byte when `min_reader_version > binary_reader_version`
+//!   or `(storage_epoch, physical_layout_version)` mismatches (`AFC-013`).
+//! - `riffdb server upgrade-check`, `cargo riffdb upgrade`, and `riffdb storage upgrade --online`
+//!   loopback `Changelog V3` staging + RPO=0 handoff under live foreground load (`AFC-014`).
+
+// req: AFC-013, AFC-014
+
+use std::error::Error;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use riffdb_storage_redb::{
+    DurableFormatMarker, DurableFormatReaderVersion, FormatWriter, REDB_LAYOUT_VERSION,
+    StorageFormatEpoch, current_durable_format_marker, decode_durable_format_marker,
+    durable_format_marker_path, encode_durable_format_marker, read_live_journal_database_id,
+};
+use serde_json::{Value, json};
+
+const READY_PREFIX: &str = "riffdbd-ready-v1\t";
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+const SERVER_AUDIENCE: &str = "riffdb-online-format-upgrade";
+const ORG_ID: &str = "018f0000-0000-7000-8000-000000000100";
+
+const CAPABILITY_KEYS: &[u8] = b"riffdb-capability-digest-keys-v1\n1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
+const IDEMPOTENCY_KEYS: &[u8] = b"riffdb-idempotency-digest-keys-v1\n1:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n";
+
+type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+const CONTRACT_SOURCE: &str = r#"
+contract UpgradeEvolutionSuite version 1 {
+  entity Account {
+    key (org_id: uuid, account_id: uuid)
+    field label: string<128>
+    field balance: i64
+    invariant non_negative_balance: balance >= 0
+  }
+
+  aggregate Accounts {
+    root Account
+    partition_by org_id
+    conflict_key (org_id, account_id)
+  }
+
+  command UpsertAccount {
+    input req_key: string<128>
+    input org_id: uuid
+    input account_id: uuid
+    input label: string<128>
+    input balance: i64
+    idempotency_key req_key
+    create Account(org_id, account_id) as account
+      else AlreadyExists {}
+    set account.label = label
+    set account.balance = balance
+    return Created { balance: account.balance }
+  }
+}
+"#;
+
+#[test]
+fn compatible_advance_refusal_upgrade_check_and_online_epoch_staging_end_to_end() -> TestResult<()>
+{
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-online-format-upgrade-")
+        .tempdir()?;
+    let work = temp.path();
+    let bins = Binaries::resolve(work)?;
+    let certs = TlsMaterial::copy_from_fixtures(work)?;
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Initialize primary on StorageFormatEpoch(2) / FormatWriter(1),
+    // deploy contract, write rows, attach a follower, and verify replication.
+    // -------------------------------------------------------------------------
+    let primary_port = reserve_loopback_port()?;
+    let primary_endpoint = format!("https://127.0.0.1:{primary_port}");
+    let primary_dir = work.join("primary");
+    fs::create_dir_all(&primary_dir)?;
+    fs::set_permissions(&primary_dir, fs::Permissions::from_mode(0o700))?;
+    let primary_cfg = write_primary_config(&primary_dir, primary_port, &certs)?;
+    let primary_db = primary_dir.join("data/default.redb");
+
+    let mut primary = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+    primary.wait_ready()?;
+
+    let admin_cred = work.join("admin.credential");
+    bootstrap_admin(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+    )?;
+
+    let contract_file = work.join("contract.riff");
+    fs::write(&contract_file, CONTRACT_SOURCE)?;
+    let deploy = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &["contract", "deploy", path_str(&contract_file)?],
+    )?;
+    assert_eq!(deploy["ok"], true);
+
+    for idx in 1..=25_u64 {
+        execute_upsert(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            idx,
+        )?;
+    }
+
+    // Attach a follower so we can prove `<1s` OnlineCompatibleAdvance on BOTH primary and follower!
+    let health = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &["follower", "status"],
+    )?;
+    assert_eq!(health["ok"], true);
+    let database_id = read_live_journal_database_id(&primary_db)?.to_string();
+    let history_incarnation: u64 = health["result"]["history_incarnation"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let leadership_epoch = 1_u64;
+    let follower_hold_id = "11111111111111111111111111111111";
+
+    let repl_cred = work.join("follower-repl.credential");
+    create_service_capability(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        "follower-node",
+        &[json!({"type": "replicate_changelog"})],
+        &repl_cred,
+    )?;
+
+    let fence_cred = work.join("fence-admin.credential");
+    create_service_capability(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        "fence-operator",
+        &[
+            json!({"type": "read_health"}),
+            json!({"type": "read_statistics"}),
+            json!({"type": "create_capability"}),
+            json!({"type": "administer_capabilities"}),
+            json!({"type": "fence_replication_primary"}),
+        ],
+        &fence_cred,
+    )?;
+
+    let reg = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &fence_cred,
+        &[
+            "follower",
+            "register",
+            "--database-id",
+            &database_id,
+            "--history-incarnation",
+            &history_incarnation.to_string(),
+            "--leadership-epoch",
+            &leadership_epoch.to_string(),
+            "--hold-id",
+            follower_hold_id,
+            "--hold-budget-sequences",
+            "100000",
+        ],
+    )?;
+    assert_eq!(reg["ok"], true);
+
+    let follower_port = reserve_loopback_port()?;
+    let follower_endpoint = format!("https://127.0.0.1:{follower_port}");
+    let follower_dir = work.join("follower");
+    fs::create_dir_all(&follower_dir)?;
+    fs::set_permissions(&follower_dir, fs::Permissions::from_mode(0o700))?;
+    let follower_cfg = write_follower_config(
+        &follower_dir,
+        follower_port,
+        &certs,
+        &primary_endpoint,
+        &repl_cred,
+        &database_id,
+        history_incarnation,
+        leadership_epoch,
+        follower_hold_id,
+    )?;
+    let follower_db = follower_dir.join("data/default.redb");
+
+    let mut follower = DaemonProcess::spawn(&bins.riffdbd, &follower_cfg, Some("follower"))?;
+    follower.wait_ready()?;
+    wait_until_follower_caught_up(
+        &bins.riffdb,
+        work,
+        &follower_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        25,
+    )?;
+
+    // Cleanly stop follower and primary so `locator.riffsnapshot` + `clean_close` are written.
+    follower.stop()?;
+    primary.stop()?;
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Fail-closed incompatible reader / layout / epoch refusal BEFORE
+    // mutating any byte (`AFC-013`).
+    // -------------------------------------------------------------------------
+    let primary_marker_path = durable_format_marker_path(&primary_db);
+    let saved_marker_bytes = fs::read(&primary_marker_path)?;
+    let saved_db_bytes = fs::read(&primary_db)?;
+
+    let incompatible_reader = DurableFormatMarker::new(
+        StorageFormatEpoch::new(2).unwrap(),
+        REDB_LAYOUT_VERSION,
+        DurableFormatReaderVersion::new(9).unwrap(),
+        FormatWriter::new(1),
+    );
+    let incompatible_bytes = encode_durable_format_marker(incompatible_reader);
+    fs::write(&primary_marker_path, incompatible_bytes)?;
+
+    // `server upgrade-check --offline` MUST refuse with exit code 2 without mutating a byte!
+    let refused_check = run_cli(
+        &bins.riffdb,
+        work,
+        &[
+            "--output",
+            "json",
+            "server",
+            "upgrade-check",
+            "--offline",
+            "--database-path",
+            path_str(&primary_db)?,
+        ],
+    )?;
+    assert_eq!(
+        refused_check.status.code(),
+        Some(2),
+        "incompatible reader must fail upgrade-check: {}",
+        String::from_utf8_lossy(&refused_check.stdout)
+    );
+    assert!(
+        fs::read(&primary_db)? == saved_db_bytes,
+        "upgrade-check must not mutate database bytes"
+    );
+    assert_eq!(fs::read(&primary_marker_path)?, incompatible_bytes);
+
+    // `riffdbd` startup MUST also fail closed without mutating a single byte!
+    let mut refused_daemon = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+    assert!(refused_daemon.wait_ready().is_err());
+    assert!(
+        fs::read(&primary_db)? == saved_db_bytes,
+        "riffdbd refused startup must not mutate database bytes"
+    );
+    assert_eq!(fs::read(&primary_marker_path)?, incompatible_bytes);
+
+    // -------------------------------------------------------------------------
+    // Phase 3: `<1s` in-place `OnlineCompatibleAdvance` on BOTH primary and
+    // attached follower without backup or `2x`-disk copy (`AFC-013`).
+    // -------------------------------------------------------------------------
+    let compatible_predecessor = DurableFormatMarker::new(
+        StorageFormatEpoch::new(2).unwrap(),
+        REDB_LAYOUT_VERSION,
+        DurableFormatReaderVersion::new(1).unwrap(),
+        FormatWriter::new(0),
+    );
+    fs::write(
+        &primary_marker_path,
+        encode_durable_format_marker(compatible_predecessor),
+    )?;
+    let follower_marker_path = durable_format_marker_path(&follower_db);
+    fs::write(
+        &follower_marker_path,
+        encode_durable_format_marker(compatible_predecessor),
+    )?;
+
+    // `server upgrade-check --offline` prescribes `compatible_restart`!
+    let compat_check = run_cli_json(
+        &bins.riffdb,
+        work,
+        &[
+            "--output",
+            "json",
+            "server",
+            "upgrade-check",
+            "--offline",
+            "--database-path",
+            path_str(&primary_db)?,
+            "--database-path",
+            path_str(&follower_db)?,
+        ],
+    )?;
+    assert_eq!(compat_check["ok"], true);
+    assert_eq!(compat_check["result"]["strategy"], "compatible_restart");
+
+    let primary_start = Instant::now();
+    let mut primary = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+    primary.wait_ready()?;
+    let primary_open_elapsed = primary_start.elapsed();
+    assert!(
+        primary_open_elapsed < Duration::from_millis(1000),
+        "primary OnlineCompatibleAdvance must complete in <1s, took {primary_open_elapsed:?}"
+    );
+    assert_eq!(
+        decode_durable_format_marker(&fs::read(&primary_marker_path)?)?,
+        current_durable_format_marker()
+    );
+
+    let follower_start = Instant::now();
+    let mut follower = DaemonProcess::spawn(&bins.riffdbd, &follower_cfg, Some("follower"))?;
+    follower.wait_ready()?;
+    let follower_open_elapsed = follower_start.elapsed();
+    assert!(
+        follower_open_elapsed < Duration::from_millis(1000),
+        "follower OnlineCompatibleAdvance must complete in <1s, took {follower_open_elapsed:?}"
+    );
+    assert_eq!(
+        decode_durable_format_marker(&fs::read(&follower_marker_path)?)?,
+        current_durable_format_marker()
+    );
+
+    // Live `server upgrade-check` against running primary reports `already_current` + live health!
+    let live_check = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &[
+            "server",
+            "upgrade-check",
+            "--database-path",
+            path_str(&primary_db)?,
+        ],
+    )?;
+    assert_eq!(live_check["ok"], true);
+    assert_eq!(live_check["result"]["strategy"], "already_current");
+    assert_eq!(live_check["result"]["live_server_reachable"], true);
+
+    follower.stop()?;
+
+    // -------------------------------------------------------------------------
+    // Phase 4: `cargo riffdb upgrade` (`scripts/release-source-upgrade --config-root`)
+    // automates candidate preflight, compatible restart, and post-start health check (`AFC-014`).
+    // -------------------------------------------------------------------------
+    let managed_root = work.join("managed-install");
+    setup_managed_config_root(
+        &managed_root,
+        &bins,
+        &primary_cfg,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        primary.pid().expect("primary pid"),
+    )?;
+    // Disarm DaemonProcess ownership of the old PID since `release-source-upgrade` restarts it!
+    primary.disarm();
+
+    let candidate_bins_dir = work.join("candidate-bins");
+    fs::create_dir_all(&candidate_bins_dir)?;
+    for name in ["riffdbd", "riffdb", "riffdb-mcp"] {
+        let src = if name == "riffdbd" {
+            &bins.riffdbd
+        } else if name == "riffdb" {
+            &bins.riffdb
+        } else {
+            &bins.riffdb_mcp
+        };
+        let dst = candidate_bins_dir.join(name);
+        fs::copy(src, &dst)?;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
+    }
+    let upgrade_script = workspace_root().join("scripts/release-source-upgrade");
+    let script_out = Command::new(&upgrade_script)
+        .current_dir(workspace_root())
+        .args([
+            "upgrade",
+            "--config-root",
+            path_str(&managed_root)?,
+            "--from-binaries",
+            path_str(&candidate_bins_dir)?,
+        ])
+        .output()?;
+    assert!(
+        script_out.status.success(),
+        "release-source-upgrade failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&script_out.stdout),
+        String::from_utf8_lossy(&script_out.stderr)
+    );
+    let restarted_pid: u32 = fs::read_to_string(managed_root.join("riffdbd.pid"))?
+        .trim()
+        .parse()?;
+    struct PidGuard(Option<u32>);
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                let _ = Command::new("/bin/kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+    let mut restarted_guard = PidGuard(Some(restarted_pid));
+
+    // -------------------------------------------------------------------------
+    // Phase 5: `riffdb storage upgrade --online` stages a sibling successor store
+    // over loopback `Changelog V3` bootstrap + live delta catch-up under live foreground
+    // load, completes RPO=0 handoff + swap, and reopens with zero lost writes (`AFC-014`).
+    // -------------------------------------------------------------------------
+    let stop_writers = Arc::new(AtomicBool::new(false));
+    let committed_max = Arc::new(AtomicU64::new(25));
+    let writer_stop = Arc::clone(&stop_writers);
+    let writer_max = Arc::clone(&committed_max);
+    let writer_cli = bins.riffdb.clone();
+    let writer_cwd = work.to_path_buf();
+    let writer_ep = primary_endpoint.clone();
+    let writer_ca = certs.ca_pem.clone();
+    let writer_cred = admin_cred.clone();
+    let writer_handle = thread::spawn(move || {
+        let mut next = 26_u64;
+        while !writer_stop.load(Ordering::Acquire) && next <= 120 {
+            if execute_upsert(
+                &writer_cli,
+                &writer_cwd,
+                &writer_ep,
+                &writer_ca,
+                &writer_cred,
+                next,
+            )
+            .is_ok()
+            {
+                writer_max.store(next, Ordering::Release);
+                next += 1;
+            } else {
+                // Once primary fences for cutover, foreground writes stop cleanly.
+                break;
+            }
+        }
+    });
+    let writer_warmup = Instant::now() + Duration::from_secs(10);
+    while committed_max.load(Ordering::Acquire) < 28 && Instant::now() < writer_warmup {
+        thread::yield_now();
+    }
+
+    let online_upgrade = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &fence_cred,
+        &[
+            "storage",
+            "upgrade",
+            "--online",
+            "--database-path",
+            path_str(&primary_db)?,
+            "--candidate-binary",
+            path_str(&bins.riffdbd)?,
+            "--server-config",
+            path_str(&primary_cfg)?,
+            "--predecessor-pid",
+            &restarted_pid.to_string(),
+        ],
+    )?;
+    stop_writers.store(true, Ordering::Release);
+    let _ = writer_handle.join();
+
+    assert_eq!(online_upgrade["ok"], true, "{online_upgrade}");
+    assert_eq!(online_upgrade["result"]["status"], "upgraded_online");
+    restarted_guard.0 = None;
+
+    // Start upgraded `riffdbd` on the swapped `primary_db` and verify EVERY committed row!
+    let mut upgraded_primary = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+    upgraded_primary.wait_ready()?;
+
+    let final_committed = committed_max.load(Ordering::Acquire);
+    assert!(
+        final_committed >= 26,
+        "foreground writer must have committed live delta rows during online staging"
+    );
+    for idx in 1..=final_committed {
+        let entity = get_account(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            idx,
+        )?;
+        assert_eq!(
+            entity["result"]["status"], "found",
+            "account {idx} missing after online upgrade: {entity}"
+        );
+    }
+
+    // Write one more row on the newly promoted Epoch-2 primary to prove full write readiness!
+    execute_upsert(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        final_committed + 1,
+    )?;
+
+    upgraded_primary.stop()?;
+    let _ = saved_marker_bytes;
+    Ok(())
+}
+
+fn execute_upsert(
+    cli: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    ca_pem: &Path,
+    cred: &Path,
+    idx: u64,
+) -> TestResult<()> {
+    let account_id = format!("018f0000-0000-7000-8000-{idx:012x}");
+    let payload = json!({
+        "req_key": format!("upsert-{idx}"),
+        "org_id": ORG_ID,
+        "account_id": account_id,
+        "label": format!("acct-{idx}"),
+        "balance": (idx as i64) * 100
+    });
+    let payload_str = serde_json::to_string(&payload)?;
+    let value = run_admin_cli_json(
+        cli,
+        cwd,
+        endpoint,
+        ca_pem,
+        cred,
+        &[
+            "command",
+            "run",
+            "UpsertAccount",
+            "--input-json",
+            &payload_str,
+        ],
+    )?;
+    if value["ok"] != true {
+        return Err(err(format!("UpsertAccount failed: {value}")));
+    }
+    Ok(())
+}
+
+fn get_account(
+    cli: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    ca_pem: &Path,
+    cred: &Path,
+    idx: u64,
+) -> TestResult<Value> {
+    let account_id = format!("018f0000-0000-7000-8000-{idx:012x}");
+    let key_json = serde_json::to_string(&json!({
+        "org_id": ORG_ID,
+        "account_id": account_id
+    }))?;
+    let contract_file = cwd.join("contract.riff");
+    run_admin_cli_json(
+        cli,
+        cwd,
+        endpoint,
+        ca_pem,
+        cred,
+        &[
+            "entity",
+            "get",
+            "Account",
+            "--contract-lineage",
+            "UpgradeEvolutionSuite",
+            "--contract-version",
+            "1",
+            "--contract-source",
+            path_str(&contract_file)?,
+            "--key-json",
+            &key_json,
+        ],
+    )
+}
+
+fn wait_until_follower_caught_up(
+    cli: &Path,
+    cwd: &Path,
+    follower_endpoint: &str,
+    ca_pem: &Path,
+    cred: &Path,
+    min_seq: u64,
+) -> TestResult<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(status) = run_admin_cli_json(
+            cli,
+            cwd,
+            follower_endpoint,
+            ca_pem,
+            cred,
+            &["follower", "status"],
+        ) && status["ok"] == true
+        {
+            let applied = status["result"]["applied_frontier"]["application"]["sequence"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| {
+                    status["result"]["applied_frontier"]["application"]["sequence"].as_u64()
+                })
+                .unwrap_or(0);
+            if applied >= min_seq {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(err("timed out waiting for follower catch-up"));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn setup_managed_config_root(
+    managed_root: &Path,
+    bins: &Binaries,
+    server_cfg: &Path,
+    endpoint: &str,
+    ca_pem: &Path,
+    cred: &Path,
+    running_pid: u32,
+) -> TestResult<()> {
+    let bin_dir = managed_root.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    fs::set_permissions(managed_root, fs::Permissions::from_mode(0o700))?;
+    for (name, path) in [
+        ("riffdbd", &bins.riffdbd),
+        ("riffdb", &bins.riffdb),
+        ("riffdb-mcp", &bins.riffdb_mcp),
+    ] {
+        let dst = bin_dir.join(name);
+        fs::copy(path, &dst)?;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
+    }
+    fs::copy(server_cfg, managed_root.join("server.toml"))?;
+    let client_toml = format!(
+        "[client]\nendpoint = {endpoint:?}\ndatabase = \"default\"\ncredential_file = {cred:?}\ntls_trust_root = {ca:?}\ntls_server_name = \"127.0.0.1\"\n",
+        cred = path_str(cred)?,
+        ca = path_str(ca_pem)?,
+    );
+    write_mode_0600(&managed_root.join("client.toml"), client_toml.as_bytes())?;
+    fs::write(managed_root.join("riffdbd.pid"), format!("{running_pid}\n"))?;
+    Ok(())
+}
+
+fn bootstrap_admin(
+    cli: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    ca_pem: &Path,
+    cred_out: &Path,
+) -> TestResult<()> {
+    let req_path = cwd.join("bootstrap-req.json");
+    let mat_path = cwd.join("bootstrap.material");
+    let req = json!({
+        "principal_id": "upgrade-admin",
+        "actor_kind": "human",
+        "requested_lifetime_seconds": 3600,
+        "audiences": [SERVER_AUDIENCE],
+        "grant": {
+            "tenant_scope": {"type": "global"},
+            "partition_scope": {"type": "all"},
+            "permissions": [
+                {"type": "validate_contract"},
+                {"type": "read_contract"},
+                {"type": "deploy_contract"},
+                {"type": "invoke_command", "contract_lineage": "UpgradeEvolutionSuite", "stable_id": 1},
+                {"type": "read_entity", "contract_lineage": "UpgradeEvolutionSuite", "stable_id": 1},
+                {"type": "read_health"},
+                {"type": "read_statistics"},
+                {"type": "create_capability"},
+                {"type": "revoke_capability"},
+                {"type": "administer_capabilities"}
+            ],
+            "field_visibility": [],
+            "max_scan_rows": 5000,
+            "approval_required": []
+        }
+    });
+    write_mode_0600(&req_path, &serde_json::to_vec(&req)?)?;
+    let res = run_cli_json(
+        cli,
+        cwd,
+        &[
+            "--output",
+            "json",
+            "--endpoint",
+            endpoint,
+            "--tls-trust-root",
+            path_str(ca_pem)?,
+            "--tls-server-name",
+            "127.0.0.1",
+            "--database",
+            "default",
+            "capability",
+            "bootstrap",
+            "--request",
+            path_str(&req_path)?,
+            "--generate",
+            path_str(&mat_path)?,
+            "--bearer-output",
+            path_str(cred_out)?,
+        ],
+    )?;
+    if res["ok"] != true {
+        return Err(err(format!("bootstrap failed: {res}")));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_service_capability(
+    cli: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    ca_pem: &Path,
+    op_cred: &Path,
+    principal: &str,
+    permissions: &[Value],
+    cred_out: &Path,
+) -> TestResult<()> {
+    let req_path = cwd.join(format!("cap-{principal}.json"));
+    let req = json!({
+        "principal_id": principal,
+        "actor_kind": "service",
+        "requested_lifetime_seconds": 3600,
+        "audiences": [SERVER_AUDIENCE],
+        "grant": {
+            "tenant_scope": {"type": "global"},
+            "partition_scope": {"type": "all"},
+            "permissions": permissions,
+            "field_visibility": [],
+            "max_scan_rows": 1000,
+            "approval_required": []
+        }
+    });
+    write_mode_0600(&req_path, &serde_json::to_vec(&req)?)?;
+    let res = run_admin_cli_json(
+        cli,
+        cwd,
+        endpoint,
+        ca_pem,
+        op_cred,
+        &[
+            "capability",
+            "create",
+            "--request",
+            path_str(&req_path)?,
+            "--credential-output",
+            path_str(cred_out)?,
+        ],
+    )?;
+    if res["ok"] != true {
+        return Err(err(format!("capability create failed: {res}")));
+    }
+    Ok(())
+}
+
+struct Binaries {
+    riffdb: PathBuf,
+    riffdbd: PathBuf,
+    riffdb_mcp: PathBuf,
+}
+
+impl Binaries {
+    fn resolve(work: &Path) -> TestResult<Self> {
+        let riffdb = PathBuf::from(env!("CARGO_BIN_EXE_riffdb"));
+        let profile_dir = riffdb
+            .parent()
+            .ok_or_else(|| err("riffdb binary parent missing"))?;
+        let candidate_daemon = profile_dir.join("riffdbd");
+        let candidate_mcp = profile_dir.join("riffdb-mcp");
+        let riffdbd = if candidate_daemon.is_file() {
+            candidate_daemon
+        } else {
+            let isolated = work.join("isolated-target");
+            let status = Command::new("cargo")
+                .current_dir(workspace_root())
+                .args([
+                    "build",
+                    "-p",
+                    "riffdb-server",
+                    "--bin",
+                    "riffdbd",
+                    "--target-dir",
+                ])
+                .arg(&isolated)
+                .status()?;
+            if !status.success() {
+                return Err(err("failed to build riffdbd"));
+            }
+            isolated.join("debug/riffdbd")
+        };
+        let riffdb_mcp = if candidate_mcp.is_file() {
+            candidate_mcp
+        } else {
+            // In isolated CLI test runs without riffdb-mcp built, copy `riffdb` as a regular executable placeholder.
+            let stub = work.join("riffdb-mcp-stub");
+            fs::copy(&riffdb, &stub)?;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+            stub
+        };
+        Ok(Self {
+            riffdb,
+            riffdbd,
+            riffdb_mcp,
+        })
+    }
+}
+
+struct TlsMaterial {
+    server_pem: PathBuf,
+    server_key: PathBuf,
+    ca_pem: PathBuf,
+}
+
+impl TlsMaterial {
+    fn copy_from_fixtures(work: &Path) -> TestResult<Self> {
+        let fixtures = workspace_root().join("crates/riffdb-server/tests/fixtures");
+        let server_pem = work.join("server.pem");
+        let server_key = work.join("server.key");
+        let ca_pem = work.join("ca.pem");
+        fs::copy(fixtures.join("localhost-cert.pem"), &server_pem)?;
+        fs::copy(fixtures.join("localhost-key.pem"), &server_key)?;
+        fs::copy(fixtures.join("test-ca.pem"), &ca_pem)?;
+        fs::set_permissions(&server_pem, fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&ca_pem, fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&server_key, fs::Permissions::from_mode(0o600))?;
+        Ok(Self {
+            server_pem,
+            server_key,
+            ca_pem,
+        })
+    }
+}
+
+fn write_primary_config(work: &Path, port: u16, certs: &TlsMaterial) -> TestResult<PathBuf> {
+    let cap_keys = work.join("capability.keys");
+    let idem_keys = work.join("idempotency.keys");
+    write_mode_0600(&cap_keys, CAPABILITY_KEYS)?;
+    write_mode_0600(&idem_keys, IDEMPOTENCY_KEYS)?;
+    let data_dir = work.join("data");
+    let backups = work.join("backups");
+    let projections = work.join("projections");
+    for dir in [&data_dir, &backups, &projections] {
+        fs::create_dir_all(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let cfg = work.join("server.toml");
+    let body = format!(
+        r#"[server]
+database = {db:?}
+environment = "development"
+audience = {SERVER_AUDIENCE:?}
+capability_keys = {cap:?}
+idempotency_keys = {idem:?}
+
+[server.application_listener]
+mode = "direct_tls"
+listen = "127.0.0.1:{port}"
+public_endpoint = "https://127.0.0.1:{port}"
+certificate_chain = {cert:?}
+private_key = {key:?}
+
+[maintenance]
+backup_root = {backups:?}
+projections_root = {projections:?}
+"#,
+        db = path_str(&data_dir.join("default.redb"))?,
+        cap = path_str(&cap_keys)?,
+        idem = path_str(&idem_keys)?,
+        cert = path_str(&certs.server_pem)?,
+        key = path_str(&certs.server_key)?,
+        backups = path_str(&backups)?,
+        projections = path_str(&projections)?,
+    );
+    write_mode_0600(&cfg, body.as_bytes())?;
+    Ok(cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_follower_config(
+    work: &Path,
+    port: u16,
+    certs: &TlsMaterial,
+    primary_endpoint: &str,
+    repl_cred: &Path,
+    database_id: &str,
+    history_incarnation: u64,
+    leadership_epoch: u64,
+    hold_id: &str,
+) -> TestResult<PathBuf> {
+    let base = write_primary_config(work, port, certs)?;
+    let mut body = fs::read_to_string(&base)?;
+    body.push_str(&format!(
+        r#"
+[server.replication_source]
+endpoint = {primary_endpoint:?}
+trust_root = {ca:?}
+server_name = "127.0.0.1"
+credential_file = {cred:?}
+database = "default"
+database_id = {database_id:?}
+history_incarnation = {history_incarnation}
+leadership_epoch = {leadership_epoch}
+hold_id = {hold_id:?}
+"#,
+        ca = path_str(&certs.ca_pem)?,
+        cred = path_str(repl_cred)?,
+    ));
+    write_mode_0600(&base, body.as_bytes())?;
+    Ok(base)
+}
+
+struct DaemonProcess {
+    stdin: Option<ChildStdin>,
+    child: Option<Child>,
+    ready: Receiver<io::Result<String>>,
+    stdout: Option<JoinHandle<io::Result<()>>>,
+    stderr: Option<JoinHandle<io::Result<String>>>,
+}
+
+impl DaemonProcess {
+    fn spawn(binary: &Path, config: &Path, mode: Option<&str>) -> io::Result<Self> {
+        let mut cmd = Command::new(binary);
+        cmd.arg("--config").arg(config);
+        if let Some(m) = mode {
+            cmd.arg("--mode").arg(m);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("stderr"))?;
+        let (tx, ready) = mpsc::sync_channel(1);
+        let stdout_handle = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut first = String::new();
+            let res = reader.read_line(&mut first);
+            let _ = tx.send(res.map(|_| first.trim_end().to_owned()));
+            let mut sink = [0_u8; 1024];
+            while reader.read(&mut sink)? > 0 {}
+            Ok(())
+        });
+        let stderr_handle = thread::spawn(move || {
+            let mut text = String::new();
+            BufReader::new(stderr).read_to_string(&mut text)?;
+            Ok(text)
+        });
+        Ok(Self {
+            stdin: Some(stdin),
+            child: Some(child),
+            ready,
+            stdout: Some(stdout_handle),
+            stderr: Some(stderr_handle),
+        })
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    fn disarm(&mut self) {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
+    fn wait_ready(&mut self) -> TestResult<SocketAddr> {
+        let line = match self.ready.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(line)) if !line.is_empty() => line,
+            other => {
+                let stderr = self
+                    .stderr
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                return Err(err(format!(
+                    "riffdbd failed to report readiness ({other:?}): {stderr}"
+                )));
+            }
+        };
+        let addr_str = line
+            .strip_prefix(READY_PREFIX)
+            .ok_or_else(|| err(format!("unexpected readiness line: {line}")))?;
+        Ok(addr_str.parse()?)
+    }
+
+    fn stop(&mut self) -> TestResult<()> {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"shutdown\n");
+            let _ = stdin.flush();
+        }
+        if let Some(mut child) = self.child.take() {
+            let status = child.wait()?;
+            if !status.success() {
+                return Err(err(format!("riffdbd exited with {status}")));
+            }
+        }
+        if let Some(h) = self.stdout.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.stderr.take() {
+            let _ = h.join();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_cli(binary: &Path, cwd: &Path, args: &[&str]) -> io::Result<Output> {
+    Command::new(binary)
+        .current_dir(cwd)
+        .args(args)
+        .env_remove("RIFFDB_ENDPOINT")
+        .env_remove("RIFFDB_CONFIG")
+        .env_remove("RIFFDB_CREDENTIAL_FILE")
+        .env_remove("RIFFDB_DATABASE")
+        .output()
+}
+
+fn run_cli_json(binary: &Path, cwd: &Path, args: &[&str]) -> TestResult<Value> {
+    let out = run_cli(binary, cwd, args)?;
+    let value: Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+        err(format!(
+            "invalid JSON stdout ({e}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    })?;
+    Ok(value)
+}
+
+fn run_admin_cli_json(
+    binary: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    ca_pem: &Path,
+    cred: &Path,
+    sub_args: &[&str],
+) -> TestResult<Value> {
+    let mut args = vec![
+        "--output",
+        "json",
+        "--endpoint",
+        endpoint,
+        "--tls-trust-root",
+        path_str(ca_pem)?,
+        "--tls-server-name",
+        "127.0.0.1",
+        "--database",
+        "default",
+        "--credential-file",
+        path_str(cred)?,
+    ];
+    args.extend_from_slice(sub_args);
+    run_cli_json(binary, cwd, &args)
+}
+
+fn reserve_loopback_port() -> io::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn write_mode_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn path_str(path: &Path) -> TestResult<&str> {
+    path.to_str().ok_or_else(|| err("non-UTF8 path"))
+}
+
+fn err(msg: impl Into<String>) -> Box<dyn Error + Send + Sync> {
+    msg.into().into()
+}

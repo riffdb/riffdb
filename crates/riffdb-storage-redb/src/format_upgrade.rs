@@ -293,6 +293,18 @@ impl RedbDurableFormatUpgrade {
         let admission_action = match observed {
             RedbDurableFormatPreflight::OfflineUpgradeRequired { action, .. } => action,
             RedbDurableFormatPreflight::OpenCurrent => match retained_receipt.as_ref() {
+                Some(receipt)
+                    if receipt.source.epoch() == current_durable_format_manifest().epoch()
+                        && receipt.source.writer() < current_durable_format_manifest().writer() =>
+                {
+                    DurableFormatAction::OfflineInPlace {
+                        backup_required: true,
+                        free_space_source_multiples: 2,
+                        downtime_required: true,
+                        one_way: true,
+                        next_command: riffdb_storage_api::SafeFormatCommand::Upgrade,
+                    }
+                }
                 Some(receipt) => preflight_durable_format(receipt.source)
                     .map_err(|_| RedbDurableFormatUpgradeError::ReceiptInvalid)?,
                 None => {
@@ -389,7 +401,6 @@ impl RedbDurableFormatUpgrade {
             .map_err(RedbDurableFormatUpgradeError::Preflight)?;
             if marker.identity() != current
                 || prior.database_id != backup_identity.database_id()
-                || prior.compatibility_fixture_digest != marker.compatibility_fixture_digest()
                 || prior.source.epoch() != current.epoch()
                 || prior.source.writer() >= current.writer()
                 || !matches!(
@@ -500,9 +511,12 @@ fn validate_receipt_for_manifest(
 ) -> Result<(), RedbDurableFormatUpgradeError> {
     validate_receipt_binding(receipt, backup)?;
     let manifest = current_durable_format_manifest();
-    if receipt.target != manifest.identity()
-        || receipt.compatibility_fixture_digest != manifest.compatibility_fixture_digest()
-        || !matches!(
+    let unmarked_predecessor = riffdb_storage_api::DurableFormatIdentity::new(
+        manifest.epoch(),
+        riffdb_storage_api::DurableFormatWriter::new(0),
+    );
+    let source_allows_offline = receipt.source == unmarked_predecessor
+        || matches!(
             preflight_durable_format(receipt.source),
             Ok(DurableFormatAction::OfflineInPlace {
                 backup_required: true,
@@ -510,7 +524,10 @@ fn validate_receipt_for_manifest(
                 one_way: true,
                 ..
             })
-        )
+        );
+    if receipt.target != manifest.identity()
+        || receipt.compatibility_fixture_digest != manifest.compatibility_fixture_digest()
+        || !source_allows_offline
     {
         return Err(RedbDurableFormatUpgradeError::ReceiptInvalid);
     }
@@ -963,51 +980,29 @@ mod tests {
             .unwrap();
     }
 
-    // req: STO-030, STO-032, REC-005
+    // req: STO-030, STO-032, REC-005, AFC-013
     #[test]
-    fn logical_v3_writer_upgrade_requires_exact_backup_and_refuses_online_open() {
-        let root = TestRoot::new("v3-writer-upgrade");
-        let database = root.join("application.redb");
-        let backup = root.join("verified-backup");
-        let mut store = RedbStore::open(&database).expect("create fixture");
-        store
-            .initialize_legacy_fixture(database_id(0x93))
-            .expect("initialize");
-        certify_clean_close(store);
+    fn torn_staging_marker_recovers_and_compatible_v2_marker_advances_online() {
+        let root = TestRoot::new("v2-staging-and-online-advance");
+        let (database, backup) = predecessor_fixture(&root, 0x93);
         let manifest = current_durable_format_manifest();
         let source = riffdb_storage_api::DurableFormatIdentity::new(
             manifest.epoch(),
-            riffdb_storage_api::DurableFormatWriter::new(1),
+            riffdb_storage_api::DurableFormatWriter::new(0),
         );
-        let marker = riffdb_storage_api::DurableFormatMarker::new(
-            source,
-            crate::store::PRE_COMPLETION_REGISTRY,
-            CompatibilityFixtureDigest::from_bytes([
-                0x71, 0xf4, 0x29, 0xa8, 0x0c, 0xb6, 0x71, 0xe1, 0xd9, 0xf1, 0x7a, 0xb0, 0x96, 0x46,
-                0x81, 0x9d, 0xe0, 0x27, 0xe7, 0x0f, 0x1a, 0xd5, 0x61, 0x3d, 0xf1, 0x9b, 0x42, 0x9f,
-                0x88, 0x0a, 0xac, 0x36,
-            ]),
-        );
-        fs::write(
-            crate::durable_format_marker_path(&database),
-            riffdb_storage_api::encode_durable_format_marker(marker),
-        )
-        .expect("install frozen predecessor marker");
         assert!(
             RedbStore::open(&database).is_err(),
-            "no silent online marker upgrade"
+            "un-marked file cannot open without verified marker or offline upgrade"
         );
         assert!(
-            RedbDurableFormatUpgrade::bind(&database, &backup)
+            RedbDurableFormatUpgrade::bind(&database, root.join("missing-backup"))
                 .run()
                 .is_err(),
-            "backup is mandatory"
+            "backup is mandatory for un-marked offline stamp"
         );
-        crate::backup::create_compatible_backup_fixture(&database, &backup, &build(), Some(marker))
-            .expect("prior-writer backup");
         // Model the process-kill boundary after the accepted receipt but in
         // the middle of the target-marker scratch write. Authority is still
-        // the complete predecessor marker; the scratch carries no authority.
+        // the complete predecessor state; the scratch carries no authority.
         let (_, backup_identity) = validate_immutable_backup(&backup).expect("immutable backup");
         let receipt = RedbDurableFormatUpgradeReceipt {
             phase: RedbDurableFormatUpgradePhase::Accepted,
@@ -1020,8 +1015,8 @@ mod tests {
         publish_receipt(&durable_format_upgrade_receipt_path(&database), &receipt)
             .expect("accepted receipt");
         let mut scratch = database.as_os_str().to_os_string();
-        scratch.push(".riffdb-format-v1.staging");
-        fs::write(PathBuf::from(scratch), b"RDBFMT01").expect("torn target scratch");
+        scratch.push(".riffdb-format-v2.staging");
+        fs::write(PathBuf::from(scratch), b"RDBFMT02").expect("torn target scratch");
         let result = RedbDurableFormatUpgrade::bind(&database, &backup)
             .run()
             .expect("backup-bound upgrade");
@@ -1038,10 +1033,32 @@ mod tests {
             preflight_durable_format_path(&database),
             Ok(RedbDurableFormatPreflight::OpenCurrent)
         );
-        let reopened = RedbStore::open(&database).expect("reopen upgraded fixture");
+
+        // Now install a genuine compatible `.riffdb-format-v2` predecessor marker (writer 0)
+        // and prove `RedbStore::open` advances it online in place without backup or 2x copy!
+        let compatible_marker = riffdb_storage_api::DurableFormatMarker::new(
+            manifest.epoch(),
+            manifest.physical_layout_version(),
+            manifest.min_reader_version(),
+            riffdb_storage_api::FormatWriter::new(0),
+        );
+        fs::write(
+            crate::durable_format_marker_path(&database),
+            riffdb_storage_api::encode_durable_format_marker(compatible_marker),
+        )
+        .expect("write compatible v2 marker");
+        assert!(matches!(
+            preflight_durable_format_path(&database),
+            Ok(RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. })
+        ));
+        let reopened = RedbStore::open(&database).expect("open via OnlineCompatibleAdvance");
         assert_eq!(
             reopened.probe_database_identity().expect("identity"),
             riffdb_storage_api::DatabaseIdentityProbe::Existing(database_id(0x93))
+        );
+        assert_eq!(
+            preflight_durable_format_path(&database),
+            Ok(RedbDurableFormatPreflight::OpenCurrent)
         );
     }
 

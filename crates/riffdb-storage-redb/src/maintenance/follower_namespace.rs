@@ -48,6 +48,51 @@ impl FollowerNamespace {
         Ok(namespace)
     }
 
+    pub(crate) fn open_admitting_compatible_advance(
+        path: &Path,
+        preflight: crate::RedbDurableFormatPreflight,
+    ) -> Result<(Self, redb::backends::FileBackend), StorageError> {
+        let parent = PinnedDirectory::open(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+        let name = path.file_name().ok_or_else(corrupt)?.to_os_string();
+        if parent
+            .regular_file_length(&name)?
+            .is_none_or(|length| length == 0)
+        {
+            return Err(corrupt());
+        }
+        let marker_name = crate::durable_format_marker_path(path)
+            .file_name()
+            .ok_or_else(corrupt)?
+            .to_os_string();
+        let file = parent.open_file_read_write(&name)?.into_std();
+        // Acquire exclusive redb file lock BEFORE advancing `.riffdb-format-v2`.
+        let backend = redb::backends::FileBackend::new(file.try_clone().map_err(unavailable)?)
+            .map_err(unavailable)?;
+        if matches!(
+            preflight,
+            crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
+        ) {
+            crate::format_preflight::advance_compatible_current_marker(path, preflight)
+                .map_err(unavailable)?;
+        }
+        let marker = parent.open_file(&marker_name)?.into_std();
+        let mut namespace = Self {
+            parent,
+            name,
+            file,
+            marker_name,
+            marker,
+            #[cfg(test)]
+            fail_directory_sync: false,
+        };
+        namespace.verify()?;
+        Ok((namespace, backend))
+    }
+
     pub(crate) fn backend(&self) -> Result<redb::backends::FileBackend, StorageError> {
         // The normal builder keeps its existing configuration and repair
         // callback; only the backing descriptor is pinned before engine open.
@@ -102,7 +147,7 @@ impl FollowerNamespace {
         for (name, file) in [
             (std::ffi::OsStr::new("follower.redb"), &self.file),
             (
-                std::ffi::OsStr::new("follower.redb.riffdb-format-v1"),
+                std::ffi::OsStr::new("follower.redb.riffdb-format-v2"),
                 &self.marker,
             ),
         ] {

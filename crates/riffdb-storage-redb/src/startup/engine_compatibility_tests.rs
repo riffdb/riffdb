@@ -148,6 +148,21 @@ fn refuse_predecessor_restore(backup: &Path, target: &Path) {
     assert_eq!(std::fs::read(backup.join("database.redb")).unwrap(), before);
 }
 
+pub(crate) fn stamp_engine42_fixture_to_epoch2(directory: &Path) {
+    let database = directory.join("db.redb");
+    let v1_marker = crate::format_preflight::legacy_v1_durable_format_marker_path(&database);
+    if v1_marker.exists() {
+        std::fs::remove_file(&v1_marker).expect("remove retired v1 marker");
+    }
+    let observed = crate::preflight_durable_format_path(&database).expect("preflight un-marked");
+    drop(
+        RedbStore::open_for_durable_format_upgrade(&database, observed, None)
+            .expect("upgrade genuine redb 4.2.0 metadata to epoch-2 registry"),
+    );
+    crate::format_preflight::publish_upgraded_current_marker(&database, observed)
+        .expect("publish epoch-2 .riffdb-format-v2 marker");
+}
+
 // req: REC-001, REC-002, REC-005, REC-006
 #[test]
 fn genuine_engine_42_source_and_backup_reopen_with_the_complete_native_validator() {
@@ -156,9 +171,7 @@ fn genuine_engine_42_source_and_backup_reopen_with_the_complete_native_validator
     };
     let directory = crate::test_path::ScopedDirectory::new("engine42-native-compatibility");
     restore_frozen_fixture(&directory.join(""));
-    crate::RedbDurableFormatUpgrade::bind(directory.join("db.redb"), directory.join("backup"))
-        .run()
-        .unwrap();
+    stamp_engine42_fixture_to_epoch2(&directory.join(""));
     let source = directory.join("db.redb");
     RedbOfflineIntegrityScrub::from_inputs(&source, inputs())
         .run()
@@ -210,9 +223,7 @@ fn genuine_engine_42_commands_preserve_exact_outcomes_through_current_open_scrub
             "expected-outcomes.hex",
         ],
     );
-    crate::RedbDurableFormatUpgrade::bind(directory.join("db.redb"), directory.join("backup"))
-        .run()
-        .unwrap();
+    stamp_engine42_fixture_to_epoch2(&directory.join(""));
     let source = directory.join("db.redb");
     assert!(
         !crate::journal::journal_path(&source).exists(),

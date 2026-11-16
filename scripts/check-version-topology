@@ -520,13 +520,17 @@ def run_negative_self_tests(
         failures.append("negative self-test did not reject writer_transition without prior reader")
 
     bad_breaking = copy.deepcopy(topology)
-    durable_breaking = next(
-        domain for domain in bad_breaking["domains"] if domain["classification"] == "durable"
-    )
-    durable_breaking["last_change"]["classification"] = "breaking_epoch"
+    bad_pairs = copy.deepcopy(release_pairs)
+    if bad_pairs.get("breaking_epochs"):
+        bad_pairs["breaking_epochs"] = []
+    else:
+        durable_breaking = next(
+            domain for domain in bad_breaking["domains"] if domain["classification"] == "durable"
+        )
+        durable_breaking["last_change"]["classification"] = "breaking_epoch"
     if not any(
         "breaking_epoch transition is inconsistent with release-pairs" in error
-        for error in validate(bad_breaking, durable, release_pairs=release_pairs, check_sources=False)
+        for error in validate(bad_breaking, durable, release_pairs=bad_pairs, check_sources=False)
     ):
         failures.append("negative self-test did not reject inconsistent breaking_epoch transition")
 

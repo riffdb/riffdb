@@ -161,7 +161,7 @@ fn source_name(database: &Path, name: &OsStr) -> Result<Option<SourceName>, Erro
     // spare/recycled and interrupted publication staging files. Their logical
     // lengths consume the same filesystem and must not understate the floor.
     const FIXED: [&[u8]; 10] = [
-        b".riffdb-format-v1",
+        b".riffdb-format-v2",
         b".riffdb-format-upgrade-v1",
         b".riffjournal",
         b".riffjournal.checkpoint",
@@ -169,7 +169,7 @@ fn source_name(database: &Path, name: &OsStr) -> Result<Option<SourceName>, Erro
         b".riffjournal.next",
         b".riffjournal.next.prep",
         b".riffjournal.recycled",
-        b".riffdb-format-v1.staging",
+        b".riffdb-format-v2.staging",
         b".riffdb-format-upgrade-v1.staging",
     ];
     if let Some(index) = FIXED.iter().position(|s| *s == suffix) {
