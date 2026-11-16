@@ -1378,6 +1378,18 @@ fn staged_migration_frozen_frontier(
             )
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
             row.frozen_application_frontier()
+        } else if crate::keys::is_online_migration_sync_key(key.value()) {
+            let sync = riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(
+                value.value(),
+            )
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+            match sync {
+                riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(prepare) => {
+                    prepare.anchor_v3_point().frontier().application()
+                }
+                riffdb_storage_api::OnlineMigrationReplicationEventV1::Cutover(_)
+                | riffdb_storage_api::OnlineMigrationReplicationEventV1::Abort(_) => None,
+            }
         } else {
             let item = riffdb_storage_api::proto_codec::decode_contract_migration_journal_v1(
                 value.value(),

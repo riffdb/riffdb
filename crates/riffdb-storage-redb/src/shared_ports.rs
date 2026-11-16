@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 use riffdb_columnar::{PreparedColumnarGenerationRepository, PreparedColumnarGenerationV1};
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, ActiveQueryModulePointerV1, AdmissionLookupResultV1,
@@ -268,6 +268,145 @@ impl RedbSharedPorts {
             .derived_source_pins
             .migration_hold(hold_id)?
             .map(|entry| (entry.lineage, entry.point, entry.application_frontier)))
+    }
+
+    /// Reads up to `MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH` (`64`) committed V3
+    /// delta transactions after `stage_point` over the composite read view (`MIG-022`).
+    pub fn read_online_migration_delta_slice(
+        &self,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        stage_point: riffdb_storage_api::ChangelogHistoryPointV3,
+    ) -> Result<riffdb_storage_api::OnlineMigrationDeltaSliceV1, StorageError> {
+        crate::migration_stage::delta_stage::read_delta_slice_from_shared(
+            &self.operational(),
+            lineage,
+            stage_point,
+        )
+    }
+
+    /// Returns whether any `IDEMPOTENCY_PENDING` admission rows currently exist
+    /// across the checkpoint + journal suffix (`MIG-022`).
+    pub fn has_pending_idempotency_admissions(&self) -> Result<bool, StorageError> {
+        let access = self.operational().begin_composite_read()?;
+        Ok(!access
+            .read_range_to(
+                crate::journal::JournalTable::IdempotencyPending,
+                &[],
+                None,
+                1,
+            )?
+            .is_empty())
+    }
+
+    /// Checkpoints any `Group`-durability journal suffix on the live database
+    /// inside `CuttingOver` after in-flight `v1` commits drain (`MIG-022`).
+    pub fn flush_journal_checkpoint_for_online_cutover(&self) -> Result<(), StorageError> {
+        self.operational().checkpoint_journal_suffix_for_migration()
+    }
+
+    /// Emits `OnlineMigrationPrepareV1` on `Changelog V3` (`MIG-023`) if not
+    /// already present for `operation_id`, binding `candidate_bundle`,
+    /// `migration_bundle`, and the pre-prepare V3 point for follower staging.
+    pub fn emit_online_migration_prepare_v3(
+        &self,
+        database_id: riffdb_types::DatabaseId,
+        operation_id: riffdb_types::ContractMigrationOperationId,
+        input_hash: riffdb_types::ContractMigrationInputHash,
+        artifacts: riffdb_storage_api::ContractMigrationArtifactsV1,
+        candidate_bundle: &[u8],
+        migration_bundle: &[u8],
+    ) -> Result<(), StorageError> {
+        let sync_key = crate::keys::encode_online_migration_sync_key(operation_id);
+        let access = self.operational().begin_attributed_write(
+            riffdb_storage_api::ChangelogAttributionV3::ContractMigrationBatch,
+        )?;
+        let transaction = access.transaction()?;
+        {
+            let table = transaction
+                .open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL)
+                .map_err(crate::error::table_error)?;
+            if table
+                .get(sync_key.as_slice())
+                .map_err(crate::error::precommit_storage_error)?
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+        let history = {
+            let read = self
+                .0
+                .database
+                .begin_read()
+                .map_err(crate::error::transaction_error)?;
+            crate::changelog_v3_roots::read_checkpoint_roots(&read)?
+                .ok_or_else(|| StorageError::new(StorageErrorKind::CorruptData, None))?
+        };
+        let prepare = riffdb_storage_api::OnlineMigrationPrepareV1::new(
+            database_id,
+            operation_id,
+            input_hash,
+            artifacts,
+            history.tail(),
+            candidate_bundle.to_vec(),
+            migration_bundle.to_vec(),
+        )
+        .map_err(|_| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+        let encoded = riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(prepare)
+            .encode_canonical()
+            .map_err(|_| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+        transaction
+            .open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL)
+            .map_err(crate::error::table_error)?
+            .insert(sync_key.as_slice(), encoded.as_slice())
+            .map_err(crate::error::precommit_storage_error)?;
+        access.commit()
+    }
+
+    /// Emits `OnlineMigrationAbortV1` on `Changelog V3` (`MIG-023`) when an
+    /// active `Prepare` sync record exists for `operation_id`.
+    pub fn emit_online_migration_abort_v3(
+        &self,
+        database_id: riffdb_types::DatabaseId,
+        operation_id: riffdb_types::ContractMigrationOperationId,
+        failure: Option<riffdb_storage_api::ContractMigrationReceiptFailureV1>,
+    ) -> Result<(), StorageError> {
+        let sync_key = crate::keys::encode_online_migration_sync_key(operation_id);
+        let access = self.operational().begin_attributed_write(
+            riffdb_storage_api::ChangelogAttributionV3::ContractMigrationBatch,
+        )?;
+        let transaction = access.transaction()?;
+        let should_emit = {
+            let table = transaction
+                .open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL)
+                .map_err(crate::error::table_error)?;
+            let existing = table
+                .get(sync_key.as_slice())
+                .map_err(crate::error::precommit_storage_error)?;
+            match existing {
+                Some(guard) => matches!(
+                    riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(
+                        guard.value()
+                    ),
+                    Ok(riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(_))
+                ),
+                None => false,
+            }
+        };
+        if !should_emit {
+            return Ok(());
+        }
+        let encoded = riffdb_storage_api::OnlineMigrationReplicationEventV1::Abort(
+            riffdb_storage_api::OnlineMigrationAbortV1::new(database_id, operation_id, failure),
+        )
+        .encode_canonical()
+        .map_err(|_| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+        transaction
+            .open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL)
+            .map_err(crate::error::table_error)?
+            .insert(sync_key.as_slice(), encoded.as_slice())
+            .map_err(crate::error::precommit_storage_error)?;
+        access.commit()
     }
 
     pub(crate) fn shared_redb(&self) -> &Arc<SharedRedb> {

@@ -628,6 +628,8 @@ pub enum MigrationStageError {
         /// Backing successor index identity.
         index: IndexId,
     },
+    /// Two rows claim the same complete successor entity target (`RDB-M113`).
+    TargetCollision(EntityTypeId),
     /// The final administration sequence cannot be assigned.
     SequenceExhausted,
     /// An unresolved predecessor admission would be stranded by cutover.

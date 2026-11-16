@@ -1,0 +1,488 @@
+//! Daemon integration for non-blocking online catch-up contract migrations and
+//! `<500ms` in-place generation swaps behind `CutoverHoldGate` (`ADR-0352`).
+
+use super::*;
+use crate::cutover_hold_gate::CutoverHoldRoute;
+use crate::online_migration_driver::{
+    OnlineCutoverStageOutcome, OnlineMigrationBackgroundOutcome, PreparedOnlineMigrationCutover,
+    RunningOnlineMigrationWorker, finalize_online_stage_under_cutover_hold,
+    publish_and_complete_online_cutover,
+};
+
+/// Reconciles any persisted `OnlineContractMigrationReceiptV1` after `v1` opens
+/// on startup (`MIG-021`), re-pinning the V3 hold and spawning the background
+/// catch-up worker if the receipt is in `Backfilling` or `CatchingUp`.
+pub(crate) fn reconcile_and_spawn_online_migration_if_active(
+    config: &ServerConfig,
+    graph: &RunningProductionGraph,
+    maintenance: &MaintenanceController,
+) -> Result<Option<RunningOnlineMigrationWorker>, DaemonError> {
+    let build =
+        contract_migration_backup_build_metadata().map_err(|_| DaemonError::MaintenanceDriver)?;
+    let shared_ports = graph.shared_read_ports();
+    let storage = maintenance.storage();
+    let reconciled = {
+        let slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+        let maint = slot
+            .ordinary_ref()
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        riffdb_storage_redb::RedbOnlineMigrationController::reconcile_after_reopen(
+            maint,
+            &shared_ports,
+            &build,
+        )
+        .map_err(DaemonError::MaintenanceStorage)?
+    };
+    let Some(receipt) = reconciled else {
+        return Ok(None);
+    };
+    match receipt.current_phase() {
+        riffdb_storage_api::OnlineMigrationPhaseV1::Snapshotting
+        | riffdb_storage_api::OnlineMigrationPhaseV1::Backfilling
+        | riffdb_storage_api::OnlineMigrationPhaseV1::CatchingUp => {
+            let _ = maintenance
+                .claim_resumed_online_migration(receipt.database_id(), receipt.operation_id());
+            Ok(Some(RunningOnlineMigrationWorker::spawn(
+                storage,
+                shared_ports,
+                receipt.operation_id(),
+                config.redb_commit_profile(),
+                build,
+            )))
+        }
+        riffdb_storage_api::OnlineMigrationPhaseV1::Paused => {
+            let _ = maintenance
+                .claim_resumed_online_migration(receipt.database_id(), receipt.operation_id());
+            Ok(None)
+        }
+        riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
+        | riffdb_storage_api::OnlineMigrationPhaseV1::Complete
+        | riffdb_storage_api::OnlineMigrationPhaseV1::FailedClosed
+        | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted => Ok(None),
+    }
+}
+
+/// Spawns a background `RunningOnlineMigrationWorker` for a newly accepted
+/// `OnlineContractMigrationApply` trigger.
+pub(crate) fn spawn_online_migration_for_trigger(
+    config: &ServerConfig,
+    graph: &RunningProductionGraph,
+    maintenance: &MaintenanceController,
+    operation_id: riffdb_types::ContractMigrationOperationId,
+) -> Result<RunningOnlineMigrationWorker, DaemonError> {
+    let build =
+        contract_migration_backup_build_metadata().map_err(|_| DaemonError::MaintenanceDriver)?;
+    Ok(RunningOnlineMigrationWorker::spawn(
+        maintenance.storage(),
+        graph.shared_read_ports(),
+        operation_id,
+        config.redb_commit_profile(),
+        build,
+    ))
+}
+
+/// Executes `<500ms` single-DB online cutover behind `CutoverHoldGate` without
+/// closing `HostedGrpc`, `HostedMcp`, or `HostedHttp` (`ADR-0352` Decision 1.4).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "in-place cutover coordinates active graph, routing, hold gate, maintenance, and server config"
+)]
+pub(crate) async fn execute_single_db_online_cutover(
+    config: &ServerConfig,
+    started_at: riffdb_types::Timestamp,
+    graph: RunningProductionGraph,
+    routing: RuntimeRoutingState,
+    cutover_route: &Arc<CutoverHoldRoute>,
+    maintenance_lifecycle: &Arc<MaintenanceLifecycle>,
+    maintenance: &MaintenanceController,
+    recovery: &MaintenanceRecoveryController,
+    prepared: PreparedOnlineMigrationCutover,
+) -> Result<(RunningProductionGraph, RuntimeRoutingState), DaemonError> {
+    let operation_id = prepared.operation_id;
+    let commit_profile = config.redb_commit_profile();
+
+    // 1. Park incoming callers in FIFO order and drain in-flight v1 operations.
+    cutover_route.gate().begin_hold();
+    cutover_route.gate().wait_for_in_flight_drain().await;
+
+    let v1_shared_ports = graph.shared_read_ports();
+    let storage = maintenance.storage();
+
+    // 2. Replay final <= 32 delta commits and commit `ContractMigrationCutover` on stage BEFORE closing v1.
+    let stage_outcome = tokio::task::spawn_blocking(move || {
+        finalize_online_stage_under_cutover_hold(
+            &storage,
+            &v1_shared_ports,
+            prepared,
+            commit_profile,
+        )
+    })
+    .await
+    .map_err(|_| DaemonError::MaintenanceDriver)?
+    .map_err(|()| DaemonError::MaintenanceDriver)?;
+
+    let admin_seq = match stage_outcome {
+        OnlineCutoverStageOutcome::FailedClosedKeepV1 => {
+            let _ = maintenance.finish_migration(operation_id);
+            cutover_route.gate().release_hold();
+            return Ok((graph, routing));
+        }
+        OnlineCutoverStageOutcome::StageFinalized {
+            administration_sequence,
+        } => administration_sequence,
+    };
+
+    // 3. Release v1 route ref and close v1 graph so redb file lock is released.
+    let _ = cutover_route.clear_active_for_swap();
+    let _ = graph.begin_transport_shutdown();
+    if let Err(err) = graph.shutdown_for_maintenance(recovery).await {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        return Err(DaemonError::GraphShutdown(err));
+    }
+
+    // 4. Atomically swap `.redb` files and open `v2` startup.
+    let gen_inputs = match GenerationInputs::load(config) {
+        Ok(inputs) => inputs,
+        Err(err) => {
+            cutover_route
+                .gate()
+                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            return Err(err);
+        }
+    };
+    let db_config = config.databases()[0].clone();
+    let storage_for_pub = maintenance.storage();
+    let startup_inputs = gen_inputs.startup_inputs.clone();
+    let db_ids = gen_inputs.identifiers.database_ids();
+    let open_res = tokio::task::spawn_blocking(move || {
+        publish_and_complete_online_cutover(&storage_for_pub, operation_id, admin_seq)
+            .map_err(|()| DaemonError::MaintenanceDriver)?;
+        open_redb_startup_with_extent_profile(
+            db_config.database_path(),
+            startup_inputs,
+            &db_ids,
+            commit_profile,
+            db_config.limits().extent_profile(),
+        )
+        .map_err(DaemonError::Startup)
+    })
+    .await
+    .map_err(|_| DaemonError::MaintenanceDriver)?;
+
+    let startup = match open_res {
+        Ok(startup) => startup,
+        Err(err) => {
+            cutover_route
+                .gate()
+                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            return Err(err);
+        }
+    };
+
+    let build = build_info(&startup)?;
+    let (initializing, activator, issuer) = RiffDbService::begin_initialization();
+    let next_routing = RuntimeRoutingState::new();
+    let next_lifecycle = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
+        initializing,
+        issuer,
+        next_routing.clone(),
+        Arc::clone(maintenance_lifecycle),
+    ));
+    let next_graph = match ProductionGraphBuilder::new(
+        startup,
+        activator,
+        gen_inputs.digest_keys,
+        config,
+        &config.databases()[0],
+        started_at,
+        build,
+        gen_inputs.identifiers,
+        gen_inputs.clocks,
+        next_lifecycle,
+        maintenance.clone(),
+    )
+    .build()
+    {
+        Ok(g) => g,
+        Err(err) => {
+            cutover_route
+                .gate()
+                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            return Err(DaemonError::GraphBuild(err));
+        }
+    };
+
+    let _ = maintenance.finish_migration(operation_id);
+
+    // 5. Install v2 routes and unpark all FIFO-held requests into v2!
+    cutover_route.install_and_release(next_graph.active_generation_routes());
+    Ok((next_graph, next_routing))
+}
+
+/// Drives an online contract migration on one database in multi-DB mode while
+/// both the target database (until `<500ms` cutover) and all sibling databases
+/// continue serving traffic (`ADR-0352`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "multi-database online migration coordinates alias routes, MCP/HTTP slots, and generation state"
+)]
+pub(crate) async fn run_multi_db_online_migration(
+    config: &ServerConfig,
+    database: &DatabaseConfig,
+    started_at: riffdb_types::Timestamp,
+    generation: &mut MultiDatabaseGraph,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    recovery: &MaintenanceRecoveryController,
+    operation_id: riffdb_types::ContractMigrationOperationId,
+) -> Result<(), DaemonError> {
+    let maintenance = generation
+        .maintenance
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .clone();
+    let v1_graph = generation
+        .graph
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    let worker = spawn_online_migration_for_trigger(config, v1_graph, &maintenance, operation_id)?;
+    let outcome = worker
+        .join
+        .await
+        .map_err(|_| DaemonError::MaintenanceDriver)?
+        .map_err(|()| DaemonError::MaintenanceDriver)?;
+
+    let prepared = match outcome {
+        OnlineMigrationBackgroundOutcome::Paused => return Ok(()),
+        OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id } => {
+            let _ = maintenance.finish_migration(operation_id);
+            return Ok(());
+        }
+        OnlineMigrationBackgroundOutcome::ReadyForCutover(prepared) => *prepared,
+    };
+
+    // Install or reuse CutoverHoldRoute on this alias so incoming callers park cleanly.
+    let active_routes = generation
+        .graph
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .active_generation_routes();
+    let cutover_route = CutoverHoldRoute::new(active_routes);
+    let dyn_route: Arc<dyn GrpcLifecycleRoute> = cutover_route.clone();
+    routes
+        .replace(&generation.alias, dyn_route)
+        .map_err(|_| DaemonError::GrpcConfiguration)?;
+    if let Some(mcp) = hosted_mcp.as_ref() {
+        let deps = generation
+            .graph
+            .as_ref()
+            .and_then(RunningProductionGraph::hosted_mcp_dependencies)
+            .ok_or(DaemonError::McpDependencies)?;
+        mcp.replace(
+            &generation.alias,
+            cutover_route.wrap_hosted_mcp_dependencies(deps),
+        )
+        .map_err(DaemonError::McpStart)?;
+    }
+    if let Some(http) = hosted_http.as_ref() {
+        let deps = generation
+            .graph
+            .as_ref()
+            .ok_or(DaemonError::MaintenanceDriver)?
+            .hosted_http_dependencies();
+        http.replace(
+            &generation.alias,
+            cutover_route.wrap_hosted_http_dependencies(deps),
+        )
+        .map_err(DaemonError::HttpStart)?;
+    }
+
+    cutover_route.gate().begin_hold();
+    cutover_route.gate().wait_for_in_flight_drain().await;
+
+    let v1_shared_ports = generation
+        .graph
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .shared_read_ports();
+    let storage = maintenance.storage();
+    let commit_profile = config.redb_commit_profile();
+    let stage_outcome = tokio::task::spawn_blocking(move || {
+        finalize_online_stage_under_cutover_hold(
+            &storage,
+            &v1_shared_ports,
+            prepared,
+            commit_profile,
+        )
+    })
+    .await
+    .map_err(|_| DaemonError::MaintenanceDriver)?
+    .map_err(|()| DaemonError::MaintenanceDriver)?;
+
+    let admin_seq = match stage_outcome {
+        OnlineCutoverStageOutcome::FailedClosedKeepV1 => {
+            let _ = maintenance.finish_migration(operation_id);
+            cutover_route.gate().release_hold();
+            restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
+            return Ok(());
+        }
+        OnlineCutoverStageOutcome::StageFinalized {
+            administration_sequence,
+        } => administration_sequence,
+    };
+
+    crate::hibernation::prepare_for_offline_or_shutdown(generation);
+    generation.generation = generation
+        .generation
+        .checked_add(1)
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    let _ = cutover_route.clear_active_for_swap();
+    generation.lifecycle.stop();
+    let (initializing, activator, issuer) = RiffDbService::begin_initialization();
+    let next_routing = RuntimeRoutingState::new();
+    let next_lifecycle = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
+        initializing,
+        issuer,
+        next_routing.clone(),
+        Arc::clone(&generation.maintenance_lifecycle),
+    ));
+    // Drop `generation.lifecycle` before shutting down `old_graph` and building `next_graph`
+    // so the predecessor generation's `ReplicationService` releases `inventory.lock`.
+    generation.lifecycle = Arc::clone(&next_lifecycle);
+    generation.routing = next_routing;
+    let old_graph = generation
+        .graph
+        .take()
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    let _ = old_graph.begin_transport_shutdown();
+    if let Err(err) = old_graph.shutdown_for_maintenance(recovery).await {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        return Err(DaemonError::GraphShutdown(err));
+    }
+
+    let gen_inputs = match GenerationInputs::load(config) {
+        Ok(inputs) => inputs,
+        Err(err) => {
+            cutover_route
+                .gate()
+                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            return Err(err);
+        }
+    };
+    let db_config = database.clone();
+    let storage_for_pub = maintenance.storage();
+    let startup_inputs = gen_inputs.startup_inputs.clone();
+    let db_ids = gen_inputs.identifiers.database_ids();
+    let open_res = tokio::task::spawn_blocking(move || {
+        publish_and_complete_online_cutover(&storage_for_pub, operation_id, admin_seq)
+            .map_err(|()| DaemonError::MaintenanceDriver)?;
+        open_redb_startup_with_extent_profile(
+            db_config.database_path(),
+            startup_inputs,
+            &db_ids,
+            commit_profile,
+            db_config.limits().extent_profile(),
+        )
+        .map_err(DaemonError::Startup)
+    })
+    .await
+    .map_err(|_| DaemonError::MaintenanceDriver)?;
+    let startup = match open_res {
+        Ok(startup) => startup,
+        Err(err) => {
+            cutover_route
+                .gate()
+                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            return Err(err);
+        }
+    };
+
+    let build = match build_info(&startup) {
+        Ok(build) => build,
+        Err(err) => {
+            cutover_route
+                .gate()
+                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            return Err(err);
+        }
+    };
+    let next_graph = match ProductionGraphBuilder::new(
+        startup,
+        activator,
+        gen_inputs.digest_keys,
+        config,
+        database,
+        started_at,
+        build,
+        gen_inputs.identifiers,
+        gen_inputs.clocks,
+        next_lifecycle,
+        maintenance.clone(),
+    )
+    .build()
+    {
+        Ok(graph) => graph,
+        Err(err) => {
+            cutover_route
+                .gate()
+                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            return Err(DaemonError::GraphBuild(err));
+        }
+    };
+
+    let next_active = next_graph.active_generation_routes();
+    if let Some(hibernatable) = generation.hibernatable.as_ref() {
+        hibernatable.install_active(next_active.clone());
+    }
+    let _ = maintenance.finish_migration(operation_id);
+    cutover_route.install_and_release(next_active);
+
+    generation.graph = Some(next_graph);
+    restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
+    Ok(())
+}
+
+fn restore_multi_db_routes(
+    generation: &MultiDatabaseGraph,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+) -> Result<(), DaemonError> {
+    let Some(graph) = generation.graph.as_ref() else {
+        return Ok(());
+    };
+    if let Some(hosted_mcp) = hosted_mcp.as_ref() {
+        let dependencies = graph
+            .hosted_mcp_dependencies()
+            .ok_or(DaemonError::McpDependencies)?;
+        let dependencies = match generation.hibernatable.as_ref() {
+            Some(hibernatable) => hibernatable.wrap_hosted_mcp_dependencies(dependencies),
+            None => dependencies,
+        };
+        hosted_mcp
+            .replace(&generation.alias, dependencies)
+            .map_err(DaemonError::McpStart)?;
+    }
+    if let Some(hosted_http) = hosted_http.as_ref() {
+        let dependencies = graph.hosted_http_dependencies();
+        let dependencies = match generation.hibernatable.as_ref() {
+            Some(hibernatable) => hibernatable.wrap_hosted_http_dependencies(dependencies),
+            None => dependencies,
+        };
+        hosted_http
+            .replace(&generation.alias, dependencies)
+            .map_err(DaemonError::HttpStart)?;
+    }
+    let route: Arc<dyn GrpcLifecycleRoute> = match generation.hibernatable.as_ref() {
+        Some(hibernatable) => hibernatable.clone(),
+        None => generation.lifecycle.clone(),
+    };
+    routes
+        .replace(&generation.alias, route)
+        .map_err(|_| DaemonError::GrpcConfiguration)
+}

@@ -18,6 +18,12 @@ use riffdb_storage_api::{
     MigrationScanCursor, MigrationStageError, MigrationStagePort,
 };
 
+#[path = "migration_delta.rs"]
+mod delta;
+pub use delta::{
+    MigrationDeltaCatchUpApplier, MigrationDeltaCatchUpTracker, MigrationDeltaStepOutcome,
+};
+
 /// Complete read-only migration preflight counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MigrationCheckReport {
@@ -638,7 +644,7 @@ impl MigrationCoordinator {
     }
 }
 
-struct NoProjectionBuilder;
+pub(super) struct NoProjectionBuilder;
 
 impl MigrationProjectionBuildPort for NoProjectionBuilder {
     fn rebuild_projection(
@@ -653,7 +659,7 @@ impl MigrationProjectionBuildPort for NoProjectionBuilder {
     }
 }
 
-fn final_validation_digest(
+pub(super) fn final_validation_digest(
     semantic: riffdb_types::ContractMigrationValidationDigest,
     projections: &riffdb_projection::MigrationProjectionReadiness,
 ) -> riffdb_types::ContractMigrationValidationDigest {
@@ -673,7 +679,7 @@ fn final_validation_digest(
     riffdb_types::hash_contract_migration_validation(&bytes)
 }
 
-fn validate_stage_identity<S: MigrationStagePort>(
+pub(super) fn validate_stage_identity<S: MigrationStagePort>(
     plan: &ValidatedMigrationPlan,
     stage: &S,
 ) -> Result<(), MigrationFinding> {

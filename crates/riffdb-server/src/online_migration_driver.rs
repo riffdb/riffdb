@@ -1,0 +1,643 @@
+//! Online catch-up contract migration background driver and `<500ms` cutover
+//! coordinator (`ADR-0352`, `MIG-015`, `MIG-021`, `MIG-022`, `MIG-023`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use riffdb_catalog::{
+    MigrationFinding, ValidatedContractBundle, ValidatedMigrationPlan, migration_finding_code,
+};
+use riffdb_commit::{
+    MigrationBackfillStepOutcome, MigrationCoordinator, MigrationDeltaCatchUpApplier,
+    MigrationDeltaCatchUpTracker, MigrationDeltaStepOutcome,
+};
+use riffdb_contract_ir::MigrationBundleV1;
+use riffdb_storage_api::{
+    BackupBuildMetadataV1, ChangelogHistoryPointV3, ContractMigrationReceiptFailureV1,
+    OnlineMigrationDeltaStagePort, OnlineMigrationPhaseV1,
+};
+use riffdb_storage_redb::{RedbCommitProfile, RedbOnlineMigrationController, RedbSharedPorts};
+use riffdb_types::{
+    AdministrationSequence, ContractMigrationOperationId, ContractMigrationValidationDigest,
+    ProjectionId,
+};
+
+use crate::maintenance_adapter::SharedMaintenanceStorage;
+use crate::projection_worker::MigrationProjectionBuilder;
+
+/// Converged online stage state ready for `<500ms` final delta replay and swap
+/// behind `CutoverHoldGate` (`ADR-0352` Decision 1.4).
+pub(crate) struct PreparedOnlineMigrationCutover {
+    pub(crate) operation_id: ContractMigrationOperationId,
+    pub(crate) plan: ValidatedMigrationPlan,
+    pub(crate) required_projections: Vec<ProjectionId>,
+    pub(crate) validation_digest: ContractMigrationValidationDigest,
+}
+
+/// Outcome of the non-blocking background `Snapshotting -> Backfilling -> CatchingUp` worker.
+pub(crate) enum OnlineMigrationBackgroundOutcome {
+    /// Stage converged (`lag <= 32`) and is ready for `CuttingOver`.
+    ReadyForCutover(Box<PreparedOnlineMigrationCutover>),
+    /// Operator paused the migration; V3 hold and sibling stage remain intact.
+    Paused,
+    /// Migration aborted or failed closed cleanly without disrupting `v1`.
+    TerminalWithoutCutover {
+        operation_id: ContractMigrationOperationId,
+    },
+}
+
+/// Outcome of the pre-swap final delta replay + `ContractMigrationCutover` commit
+/// inside `CuttingOver` while `v1` is held quiescent behind `CutoverHoldGate`.
+pub(crate) enum OnlineCutoverStageOutcome {
+    /// Final delta frames replayed and `ContractMigrationCutover` committed on stage;
+    /// caller may now close `v1`, swap `.redb` files, and open `v2`.
+    StageFinalized {
+        administration_sequence: AdministrationSequence,
+    },
+    /// A final-delta transform/constraint/pending-admission check failed closed;
+    /// stage and V3 hold were cleaned up and `v1` remains live and untouched.
+    FailedClosedKeepV1,
+}
+
+/// Drives `Snapshotting -> Backfilling -> CatchingUp` synchronously on a blocking
+/// worker thread without draining or blocking live `v1` reads or writes (`MIG-021`, `MIG-022`).
+pub(crate) fn drive_online_migration_to_convergence(
+    maintenance_storage: &SharedMaintenanceStorage,
+    shared_ports: &RedbSharedPorts,
+    operation_id: ContractMigrationOperationId,
+    commit_profile: RedbCommitProfile,
+    build: &BackupBuildMetadataV1,
+    cancel: &AtomicBool,
+) -> Result<OnlineMigrationBackgroundOutcome, ()> {
+    let (mut receipt, candidate_bytes, migration_bytes) = {
+        let slot = maintenance_storage.lock().map_err(|_| ())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        let Some(receipt) = maintenance
+            .read_online_contract_migration_receipt(operation_id)
+            .map_err(|_| ())?
+        else {
+            return Err(());
+        };
+        if receipt.current_phase().is_terminal() {
+            return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id });
+        }
+        if receipt.current_phase() == OnlineMigrationPhaseV1::Paused {
+            return Ok(OnlineMigrationBackgroundOutcome::Paused);
+        }
+        let (cand, mig) = maintenance
+            .read_online_contract_migration_artifacts(operation_id)
+            .map_err(|_| ())?;
+        (receipt, cand, mig)
+    };
+
+    let plan = match reconstruct_online_plan(shared_ports, &candidate_bytes, &migration_bytes) {
+        Ok(plan)
+            if plan.parent_bundle_hash() == receipt.artifacts().parent()
+                && plan.candidate_bundle_hash() == receipt.artifacts().candidate()
+                && plan.migration_bundle_hash() == receipt.artifacts().migration() =>
+        {
+            plan
+        }
+        _ => {
+            fail_closed_locked(
+                maintenance_storage,
+                shared_ports,
+                operation_id,
+                ContractMigrationReceiptFailureV1::ArtifactMismatch,
+                None,
+            )?;
+            return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id });
+        }
+    };
+
+    if receipt.current_phase() == OnlineMigrationPhaseV1::Snapshotting {
+        if cancel.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let snapshot_res = {
+            let slot = maintenance_storage.lock().map_err(|_| ())?;
+            let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+            RedbOnlineMigrationController::finish_snapshotting_with_pacing(
+                maintenance,
+                shared_ports,
+                operation_id,
+                build,
+                riffdb_storage_redb::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+                |_, _| {
+                    if cancel.load(Ordering::Acquire) {
+                        Err(riffdb_storage_api::StorageError::new(
+                            riffdb_storage_api::StorageErrorKind::Unavailable,
+                            None,
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        };
+        match snapshot_res {
+            Ok(updated) => receipt = updated,
+            Err(_) if cancel.load(Ordering::Acquire) => return Err(()),
+            Err(err) => {
+                let failure = match err.kind() {
+                    riffdb_storage_api::StorageErrorKind::LimitExceeded
+                    | riffdb_storage_api::StorageErrorKind::SequenceExhausted
+                    | riffdb_storage_api::StorageErrorKind::HistoryPruned => {
+                        ContractMigrationReceiptFailureV1::CapacityExhausted
+                    }
+                    _ => ContractMigrationReceiptFailureV1::DiskUnavailable,
+                };
+                fail_closed_locked(
+                    maintenance_storage,
+                    shared_ports,
+                    operation_id,
+                    failure,
+                    None,
+                )?;
+                return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover {
+                    operation_id,
+                });
+            }
+        }
+    }
+
+    if receipt.current_phase() == OnlineMigrationPhaseV1::Backfilling {
+        let mut stage = {
+            let slot = maintenance_storage.lock().map_err(|_| ())?;
+            let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+            RedbOnlineMigrationController::open_stage(maintenance, operation_id, commit_profile)
+                .map_err(|_| ())?
+        };
+        let projection_ports = stage.projection_ports();
+        let mut projections = MigrationProjectionBuilder::new(&plan, projection_ports);
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(());
+            }
+            match inspect_phase_locked(maintenance_storage, operation_id)? {
+                OnlineMigrationPhaseV1::Paused => {
+                    return Ok(OnlineMigrationBackgroundOutcome::Paused);
+                }
+                phase if phase.is_terminal() => {
+                    return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover {
+                        operation_id,
+                    });
+                }
+                OnlineMigrationPhaseV1::Backfilling => {}
+                OnlineMigrationPhaseV1::CatchingUp => break,
+                _ => return Err(()),
+            }
+            match MigrationCoordinator::backfill_step_with_projection_builder(
+                &plan,
+                &mut stage,
+                &mut projections,
+            ) {
+                Ok(MigrationBackfillStepOutcome::BatchApplied { .. }) => {}
+                Ok(MigrationBackfillStepOutcome::ReadyForCatchUp { .. }) => {
+                    let slot = maintenance_storage.lock().map_err(|_| ())?;
+                    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+                    receipt = RedbOnlineMigrationController::transition_phase(
+                        maintenance,
+                        operation_id,
+                        OnlineMigrationPhaseV1::CatchingUp,
+                    )
+                    .map_err(|_| ())?;
+                    break;
+                }
+                Err(finding) => {
+                    drop(projections);
+                    drop(stage);
+                    fail_closed_locked(
+                        maintenance_storage,
+                        shared_ports,
+                        operation_id,
+                        classify_online_migration_finding(&finding),
+                        Some(finding.code()),
+                    )?;
+                    return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover {
+                        operation_id,
+                    });
+                }
+            }
+        }
+    }
+
+    if receipt.current_phase() == OnlineMigrationPhaseV1::CatchingUp {
+        let mut stage = {
+            let slot = maintenance_storage.lock().map_err(|_| ())?;
+            let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+            RedbOnlineMigrationController::open_stage(maintenance, operation_id, commit_profile)
+                .map_err(|_| ())?
+        };
+        let lineage = stage
+            .stage_v3_history()
+            .map_err(|_| ())?
+            .ok_or(())?
+            .lineage();
+        let projection_ports = stage.projection_ports();
+        let mut projections = MigrationProjectionBuilder::new(&plan, projection_ports);
+        let mut tracker = MigrationDeltaCatchUpTracker::new();
+
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(());
+            }
+            match inspect_phase_locked(maintenance_storage, operation_id)? {
+                OnlineMigrationPhaseV1::Paused => {
+                    return Ok(OnlineMigrationBackgroundOutcome::Paused);
+                }
+                phase if phase.is_terminal() => {
+                    return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover {
+                        operation_id,
+                    });
+                }
+                OnlineMigrationPhaseV1::CatchingUp => {}
+                _ => return Err(()),
+            }
+
+            let stage_point = stage.stage_delta_v3_point().map_err(|_| ())?;
+            let slice = match shared_ports.read_online_migration_delta_slice(lineage, stage_point) {
+                Ok(slice) => slice,
+                Err(err) if err.kind() == riffdb_storage_api::StorageErrorKind::HistoryPruned => {
+                    drop(projections);
+                    drop(stage);
+                    fail_closed_locked(
+                        maintenance_storage,
+                        shared_ports,
+                        operation_id,
+                        ContractMigrationReceiptFailureV1::StageCorrupt,
+                        Some("RDB_MIG_HISTORY_PRUNED"),
+                    )?;
+                    return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover {
+                        operation_id,
+                    });
+                }
+                Err(_) => return Err(()),
+            };
+
+            match MigrationDeltaCatchUpApplier::apply_slice_with_projection_builder(
+                &plan,
+                &mut stage,
+                slice,
+                &mut tracker,
+                &mut projections,
+            ) {
+                Ok(MigrationDeltaStepOutcome::CatchingUp {
+                    delta_commits_applied,
+                    lag_commits,
+                    catch_up_lagging,
+                    ..
+                }) => {
+                    update_catch_up_progress_locked(
+                        maintenance_storage,
+                        operation_id,
+                        delta_commits_applied,
+                        lag_commits,
+                        catch_up_lagging,
+                    )?;
+                }
+                Ok(MigrationDeltaStepOutcome::Converged {
+                    delta_commits_applied,
+                    lag_commits,
+                    required_projections,
+                    validation_digest,
+                    ..
+                }) => {
+                    update_catch_up_progress_locked(
+                        maintenance_storage,
+                        operation_id,
+                        delta_commits_applied,
+                        lag_commits,
+                        false,
+                    )?;
+                    drop(projections);
+                    drop(stage);
+                    return Ok(OnlineMigrationBackgroundOutcome::ReadyForCutover(Box::new(
+                        PreparedOnlineMigrationCutover {
+                            operation_id,
+                            plan,
+                            required_projections,
+                            validation_digest,
+                        },
+                    )));
+                }
+                Err(finding) => {
+                    drop(projections);
+                    drop(stage);
+                    fail_closed_locked(
+                        maintenance_storage,
+                        shared_ports,
+                        operation_id,
+                        classify_online_migration_finding(&finding),
+                        Some(finding.code()),
+                    )?;
+                    return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover {
+                        operation_id,
+                    });
+                }
+            }
+        }
+    }
+
+    Err(())
+}
+
+/// Replays the final `<= 32` delta frames `(stage_seq .. final_seq]` and commits
+/// `ContractMigrationCutover` on the sibling stage while `v1` is held quiescent
+/// behind `CutoverHoldGate` (`ADR-0352` Decision 1.4, `MIG-022`).
+///
+/// If any final delta row or pending-admission check fails, the sibling stage
+/// fails closed before `v1` is closed, preserving `v1` availability with zero errors.
+pub(crate) fn finalize_online_stage_under_cutover_hold(
+    maintenance_storage: &SharedMaintenanceStorage,
+    v1_shared_ports: &RedbSharedPorts,
+    prepared: PreparedOnlineMigrationCutover,
+    commit_profile: RedbCommitProfile,
+) -> Result<OnlineCutoverStageOutcome, ()> {
+    let operation_id = prepared.operation_id;
+    let plan = prepared.plan;
+
+    // Materialize any Group-durability journal suffix on quiescent v1 first.
+    v1_shared_ports
+        .flush_journal_checkpoint_for_online_cutover()
+        .map_err(|_| ())?;
+
+    if v1_shared_ports
+        .has_pending_idempotency_admissions()
+        .map_err(|_| ())?
+    {
+        fail_closed_locked(
+            maintenance_storage,
+            v1_shared_ports,
+            operation_id,
+            ContractMigrationReceiptFailureV1::PendingAdmission,
+            Some(migration_finding_code::PENDING_ADMISSION),
+        )?;
+        return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1);
+    }
+
+    let mut stage = {
+        let slot = maintenance_storage.lock().map_err(|_| ())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        match maintenance
+            .read_online_contract_migration_receipt(operation_id)
+            .map_err(|_| ())?
+        {
+            Some(r) if r.current_phase() == OnlineMigrationPhaseV1::CatchingUp => {}
+            Some(r) if r.current_phase().is_terminal() => {
+                return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1);
+            }
+            _ => return Err(()),
+        }
+        RedbOnlineMigrationController::open_stage(maintenance, operation_id, commit_profile)
+            .map_err(|_| ())?
+    };
+
+    let lineage = stage
+        .stage_v3_history()
+        .map_err(|_| ())?
+        .ok_or(())?
+        .lineage();
+    let projection_ports = stage.projection_ports();
+    let mut projections = MigrationProjectionBuilder::new(&plan, projection_ports);
+    let mut tracker = MigrationDeltaCatchUpTracker::new();
+
+    let mut required_projections = prepared.required_projections;
+    let mut validation_digest = prepared.validation_digest;
+    let final_point: ChangelogHistoryPointV3;
+
+    loop {
+        let stage_point = stage.stage_delta_v3_point().map_err(|_| ())?;
+        let slice = v1_shared_ports
+            .read_online_migration_delta_slice(lineage, stage_point)
+            .map_err(|_| ())?;
+        let live_point = slice.live_point();
+        if slice.transactions().is_empty() && stage_point == live_point {
+            final_point = live_point;
+            break;
+        }
+        match MigrationDeltaCatchUpApplier::apply_slice_with_projection_builder(
+            &plan,
+            &mut stage,
+            slice,
+            &mut tracker,
+            &mut projections,
+        ) {
+            Ok(MigrationDeltaStepOutcome::CatchingUp { .. }) => {}
+            Ok(MigrationDeltaStepOutcome::Converged {
+                stage_point: sp,
+                live_point: lp,
+                delta_commits_applied,
+                lag_commits,
+                required_projections: req_proj,
+                validation_digest: digest,
+            }) => {
+                update_catch_up_progress_locked(
+                    maintenance_storage,
+                    operation_id,
+                    delta_commits_applied,
+                    lag_commits,
+                    false,
+                )?;
+                required_projections = req_proj;
+                validation_digest = digest;
+                if sp == lp {
+                    final_point = lp;
+                    break;
+                }
+            }
+            Err(finding) => {
+                drop(projections);
+                drop(stage);
+                fail_closed_locked(
+                    maintenance_storage,
+                    v1_shared_ports,
+                    operation_id,
+                    classify_online_migration_finding(&finding),
+                    Some(finding.code()),
+                )?;
+                return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1);
+            }
+        }
+    }
+
+    drop(projections);
+    let admin_seq = match MigrationDeltaCatchUpApplier::finalize_converged_cutover(
+        &plan,
+        &mut stage,
+        final_point,
+        required_projections,
+        validation_digest,
+    ) {
+        Ok(seq) => seq,
+        Err(finding) => {
+            drop(stage);
+            fail_closed_locked(
+                maintenance_storage,
+                v1_shared_ports,
+                operation_id,
+                classify_online_migration_finding(&finding),
+                Some(finding.code()),
+            )?;
+            return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1);
+        }
+    };
+
+    let _ = stage.persist_locator_snapshot();
+    drop(stage.into_ports());
+
+    {
+        let slot = maintenance_storage.lock().map_err(|_| ())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        RedbOnlineMigrationController::transition_phase(
+            maintenance,
+            operation_id,
+            OnlineMigrationPhaseV1::CuttingOver,
+        )
+        .map_err(|_| ())?;
+    }
+
+    Ok(OnlineCutoverStageOutcome::StageFinalized {
+        administration_sequence: admin_seq,
+    })
+}
+
+/// Publishes the finalized stage `.redb` after `v1` has closed, releases the
+/// source hold, and marks the durable `OnlineContractMigrationReceiptV1` `Complete`.
+pub(crate) fn publish_and_complete_online_cutover(
+    maintenance_storage: &SharedMaintenanceStorage,
+    operation_id: ContractMigrationOperationId,
+    administration_sequence: AdministrationSequence,
+) -> Result<(), ()> {
+    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+    let receipt = maintenance
+        .read_online_contract_migration_receipt(operation_id)
+        .map_err(|_| ())?
+        .ok_or(())?;
+    if receipt.current_phase() == OnlineMigrationPhaseV1::CuttingOver {
+        maintenance
+            .publish_online_contract_migration_stage(operation_id)
+            .map_err(|_| ())?;
+        let completed = receipt
+            .clone()
+            .mark_complete(administration_sequence)
+            .map_err(|_| ())?;
+        maintenance
+            .replace_online_contract_migration_receipt(&completed, &receipt)
+            .map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reconstruct_online_plan(
+    shared_ports: &RedbSharedPorts,
+    candidate_bytes: &[u8],
+    migration_bytes: &[u8],
+) -> Result<ValidatedMigrationPlan, ()> {
+    let candidate = ValidatedContractBundle::decode(candidate_bytes).map_err(|_| ())?;
+    let migration = MigrationBundleV1::decode(migration_bytes).map_err(|_| ())?;
+    ValidatedMigrationPlan::from_current_catalog_artifacts(shared_ports, candidate, migration)
+        .map_err(|_| ())
+}
+
+pub(crate) fn classify_online_migration_finding(
+    finding: &MigrationFinding,
+) -> ContractMigrationReceiptFailureV1 {
+    crate::maintenance_migration::classify_preflight_finding(*finding)
+}
+
+fn inspect_phase_locked(
+    maintenance_storage: &SharedMaintenanceStorage,
+    operation_id: ContractMigrationOperationId,
+) -> Result<OnlineMigrationPhaseV1, ()> {
+    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+    let receipt = maintenance
+        .read_online_contract_migration_receipt(operation_id)
+        .map_err(|_| ())?
+        .ok_or(())?;
+    Ok(receipt.current_phase())
+}
+
+fn update_catch_up_progress_locked(
+    maintenance_storage: &SharedMaintenanceStorage,
+    operation_id: ContractMigrationOperationId,
+    delta_commits_applied: u64,
+    lag_commits: u64,
+    catch_up_lagging: bool,
+) -> Result<(), ()> {
+    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+    let Some(current) = maintenance
+        .read_online_contract_migration_receipt(operation_id)
+        .map_err(|_| ())?
+    else {
+        return Err(());
+    };
+    if current.current_phase() != OnlineMigrationPhaseV1::CatchingUp {
+        return Ok(());
+    }
+    let updated = current
+        .clone()
+        .with_catch_up_progress(delta_commits_applied, lag_commits, catch_up_lagging)
+        .map_err(|_| ())?;
+    maintenance
+        .replace_online_contract_migration_receipt(&updated, &current)
+        .map_err(|_| ())
+}
+
+fn fail_closed_locked(
+    maintenance_storage: &SharedMaintenanceStorage,
+    shared_ports: &RedbSharedPorts,
+    operation_id: ContractMigrationOperationId,
+    failure: ContractMigrationReceiptFailureV1,
+    finding_code: Option<&str>,
+) -> Result<(), ()> {
+    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+    RedbOnlineMigrationController::fail_closed(
+        maintenance,
+        shared_ports,
+        operation_id,
+        failure,
+        finding_code,
+    )
+    .map(|_| ())
+    .map_err(|_| ())
+}
+
+/// Handle to a running background online migration worker task.
+pub(crate) struct RunningOnlineMigrationWorker {
+    cancel: Arc<AtomicBool>,
+    pub(crate) join: tokio::task::JoinHandle<Result<OnlineMigrationBackgroundOutcome, ()>>,
+}
+
+impl RunningOnlineMigrationWorker {
+    pub(crate) fn spawn(
+        maintenance_storage: SharedMaintenanceStorage,
+        shared_ports: RedbSharedPorts,
+        operation_id: ContractMigrationOperationId,
+        commit_profile: RedbCommitProfile,
+        build: BackupBuildMetadataV1,
+    ) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let join = tokio::task::spawn_blocking(move || {
+            drive_online_migration_to_convergence(
+                &maintenance_storage,
+                &shared_ports,
+                operation_id,
+                commit_profile,
+                &build,
+                &worker_cancel,
+            )
+        });
+        Self { cancel, join }
+    }
+
+    pub(crate) async fn cancel_and_join(self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.join.await;
+    }
+}

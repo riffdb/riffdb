@@ -2963,6 +2963,16 @@ fn inspect_contract_migration_journal_row(
         }
         return Ok(None);
     }
+    if keys::is_online_migration_sync_key(key) {
+        let operation = keys::decode_online_migration_sync_key(key).map_err(|_| corrupt())?;
+        let decoded =
+            riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(value)
+                .map_err(|_| corrupt())?;
+        if decoded.operation_id() != operation {
+            return Err(corrupt());
+        }
+        return Ok(None);
+    }
     let operation = keys::decode_contract_migration_operation_key(key).map_err(|_| corrupt())?;
     let decoded = riffdb_storage_api::proto_codec::decode_contract_migration_journal_v1(value)
         .map_err(crate::error::codec_error)?;

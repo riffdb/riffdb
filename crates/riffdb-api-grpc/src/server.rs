@@ -219,6 +219,70 @@ pub trait GrpcLifecycleRoute: Send + Sync {
     fn read_stage_telemetry(&self) -> Option<Arc<dyn ServiceTelemetry>> {
         None
     }
+
+    /// Acquires a bounded cutover-hold permit (`ADR-0352` Decision 1.4, `MIG-022`),
+    /// returning `Immediate` in steady state or `Parked` (`<= 4,096` FIFO waiters,
+    /// `<= 3s` ceiling) while the target database is inside `CuttingOver`.
+    fn try_acquire_cutover_permit(&self) -> Option<CutoverPermitAttempt> {
+        None
+    }
+}
+
+/// RAII guard tracking an in-flight request across a `CutoverHoldGate` (`MIG-022`).
+pub struct CutoverInFlightGuard {
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl CutoverInFlightGuard {
+    /// Creates an in-flight guard invoking `on_drop` exactly once on drop.
+    #[must_use]
+    pub fn new(on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self {
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+}
+
+impl fmt::Debug for CutoverInFlightGuard {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CutoverInFlightGuard([ACTIVE])")
+    }
+}
+
+impl Drop for CutoverInFlightGuard {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+/// Fast-path vs parked outcome of `GrpcLifecycleRoute::try_acquire_cutover_permit`.
+pub enum CutoverPermitAttempt {
+    /// Gate is open; caller proceeds immediately on the fast path.
+    Immediate(CutoverInFlightGuard),
+    /// Gate is holding during `CuttingOver`; caller parks in FIFO order.
+    Parked(
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<CutoverInFlightGuard, PublicError>>
+                    + Send
+                    + 'static,
+            >,
+        >,
+    ),
+    /// Gate waiter queue (`4,096`) is full; caller receives retryable `StorageUnavailable`.
+    Rejected(PublicError),
+}
+
+impl fmt::Debug for CutoverPermitAttempt {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Immediate(_) => formatter.write_str("CutoverPermitAttempt::Immediate"),
+            Self::Parked(_) => formatter.write_str("CutoverPermitAttempt::Parked"),
+            Self::Rejected(_) => formatter.write_str("CutoverPermitAttempt::Rejected"),
+        }
+    }
 }
 
 /// Bounded selector registry for independently owned database lifecycle routes.
@@ -1508,12 +1572,67 @@ where
             return Box::pin(async move { Ok(status.into_http()) });
         };
 
+        let is_long_lived_stream = matches!(
+            req.uri().path(),
+            "/riffdb.v1.ApplicationSessionService/Open"
+                | "/riffdb.v1.QueryService/WatchNamedQuery"
+                | "/riffdb.v1.CommitService/SubscribeCommits"
+                | "/riffdb.v1.EventService/StreamEventConsumer"
+                | "/riffdb.v1.ReplicationService/StreamChangelog"
+        );
+        let immediate_cutover_guard = if is_long_lived_stream {
+            None
+        } else {
+            let metadata = MetadataMap::from_headers(req.headers().clone());
+            let attempt = self
+                .application
+                .select_lifecycle(&metadata)
+                .ok()
+                .and_then(|lifecycle| lifecycle.try_acquire_cutover_permit());
+            match attempt {
+                None => None,
+                Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
+                Some(CutoverPermitAttempt::Rejected(err)) => {
+                    drop(permit);
+                    let status = cutover_rejection_status(req.uri().path(), &err);
+                    return Box::pin(async move { Ok(status.into_http()) });
+                }
+                Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                    let app = self.application.clone();
+                    let mut inner = self.inner.clone();
+                    return Box::pin(async move {
+                        let _permit = permit;
+                        let guard = match parked_fut.await {
+                            Ok(guard) => guard,
+                            Err(err) => {
+                                let status = cutover_rejection_status(req.uri().path(), &err);
+                                return Ok(status.into_http());
+                            }
+                        };
+                        let pre_admitted =
+                            match app.pre_admit_http_request(req.uri().path(), req.headers()) {
+                                Ok(state) => state,
+                                Err(status) => return Ok(status.into_http()),
+                            };
+                        let inner_future = inner.call(req);
+                        PRE_ADMITTED_STATE
+                            .scope(std::sync::Mutex::new(pre_admitted), async move {
+                                let _guard = guard;
+                                inner_future.await
+                            })
+                            .await
+                    });
+                }
+            }
+        };
+
         let pre_admitted = match self
             .application
             .pre_admit_http_request(req.uri().path(), req.headers())
         {
             Ok(state) => state,
             Err(status) => {
+                drop(immediate_cutover_guard);
                 drop(permit);
                 return Box::pin(async move { Ok(status.into_http()) });
             }
@@ -1523,9 +1642,23 @@ where
         Box::pin(
             PRE_ADMITTED_STATE.scope(std::sync::Mutex::new(pre_admitted), async move {
                 let _permit = permit;
+                let _guard = immediate_cutover_guard;
                 inner_future.await
             }),
         )
+    }
+}
+
+fn cutover_rejection_status(path: &str, err: &PublicError) -> Status {
+    if let Some((_, app_operation)) = application_query_method(path) {
+        status_from_application_error(&ApplicationError::new(
+            ApplicationErrorCode::StorageUnavailable,
+            app_operation,
+            ApplicationErrorContext::empty(),
+            None,
+        ))
+    } else {
+        status_from_public_error(err)
     }
 }
 

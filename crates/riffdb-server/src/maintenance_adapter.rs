@@ -84,11 +84,12 @@ impl InstallationMigrationReceiptReader {
         &self,
         operation_id: ContractMigrationOperationId,
     ) -> Result<Option<ContractMigrationReceiptV1>, StorageError> {
-        self.storage
+        let slot = self
+            .storage
             .lock()
-            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?
-            .ordinary_ref()?
-            .read_contract_migration_receipt(operation_id)
+            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+        let maintenance = slot.ordinary_ref()?;
+        read_any_contract_migration_receipt(maintenance, operation_id)
     }
 }
 
@@ -230,6 +231,10 @@ pub(crate) enum MaintenanceTrigger {
         operation_id: riffdb_types::ContractMigrationOperationId,
         start_ready: oneshot::Receiver<()>,
     },
+    OnlineContractMigrationApply {
+        operation_id: riffdb_types::ContractMigrationOperationId,
+        start_ready: oneshot::Receiver<()>,
+    },
 }
 
 impl MaintenanceTrigger {
@@ -242,16 +247,26 @@ impl MaintenanceTrigger {
             Self::RetireBackup { request, .. } => Some(request.operation_id()),
             Self::StorageScrub { request, .. } => Some(request.operation_id()),
             Self::RecoveryRestore { restore, .. } => Some(restore.request().operation_id()),
-            Self::ContractMigrationApply { .. } => None,
+            Self::ContractMigrationApply { .. } | Self::OnlineContractMigrationApply { .. } => None,
         }
     }
 
-    /// Returns the migration operation identity only for an apply trigger.
+    /// Returns the migration operation identity only for an offline apply trigger.
     pub(crate) const fn migration_operation_id(
         &self,
     ) -> Option<riffdb_types::ContractMigrationOperationId> {
         match self {
             Self::ContractMigrationApply { operation_id, .. } => Some(*operation_id),
+            _ => None,
+        }
+    }
+
+    /// Returns the migration operation identity for an online apply trigger (`ADR-0352`).
+    pub(crate) const fn online_migration_operation_id(
+        &self,
+    ) -> Option<riffdb_types::ContractMigrationOperationId> {
+        match self {
+            Self::OnlineContractMigrationApply { operation_id, .. } => Some(*operation_id),
             _ => None,
         }
     }
@@ -265,7 +280,10 @@ impl MaintenanceTrigger {
             | Self::RestoreArchivedBackup { start_ready, .. }
             | Self::RetireBackup { start_ready, .. }
             | Self::StorageScrub { start_ready, .. } => start_ready.await.map_err(|_| ()),
-            Self::ContractMigrationApply { start_ready, .. } => start_ready.await.map_err(|_| ()),
+            Self::ContractMigrationApply { start_ready, .. }
+            | Self::OnlineContractMigrationApply { start_ready, .. } => {
+                start_ready.await.map_err(|_| ())
+            }
             Self::RecoveryRestore { .. } => Ok(()),
         }
     }
@@ -284,6 +302,9 @@ impl fmt::Debug for MaintenanceTrigger {
             Self::RecoveryRestore { .. } => "MaintenanceTrigger::RecoveryRestore([REDACTED])",
             Self::ContractMigrationApply { .. } => {
                 "MaintenanceTrigger::ContractMigrationApply([REDACTED])"
+            }
+            Self::OnlineContractMigrationApply { .. } => {
+                "MaintenanceTrigger::OnlineContractMigrationApply([REDACTED])"
             }
         })
     }
@@ -451,8 +472,7 @@ impl MaintenanceController {
     ) -> Result<(), ()> {
         let maintenance_slot = self.storage.lock().map_err(|_| ())?;
         let maintenance = maintenance_slot.ordinary_ref().map_err(|_| ())?;
-        let receipt = maintenance
-            .read_contract_migration_receipt(operation_id)
+        let receipt = read_any_contract_migration_receipt(maintenance, operation_id)
             .map_err(|_| ())?
             .ok_or(())?;
         if !receipt.current_phase().is_terminal() {
@@ -464,6 +484,21 @@ impl MaintenanceController {
                 operation_id,
             })
             .map_err(|_| ())
+    }
+
+    /// Re-claims process migration exclusion on startup when resuming an
+    /// active online contract migration (`ADR-0352`, `MIG-021`).
+    pub(crate) fn claim_resumed_online_migration(
+        &self,
+        database_id: DatabaseId,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<(), ()> {
+        let lease = self
+            .migration_exclusion
+            .claim(database_id, operation_id)
+            .map_err(|_| ())?;
+        lease.retain();
+        Ok(())
     }
 }
 
@@ -736,8 +771,7 @@ fn admit_contract_migration_start(
     let maintenance = maintenance_slot
         .ordinary_ref()
         .map_err(|_| ContractMigrationStartPortError::Unavailable)?;
-    if let Some(existing) = maintenance
-        .read_contract_migration_receipt(operation_id)
+    if let Some(existing) = read_any_contract_migration_receipt(maintenance, operation_id)
         .map_err(|_| ContractMigrationStartPortError::Unavailable)?
     {
         return resolve_existing_contract_migration(
@@ -800,6 +834,46 @@ fn admit_contract_migration_start(
         current_timestamp().ok_or(ContractMigrationStartPortError::Unavailable)?,
         ingress,
     );
+    if kind == ContractMigrationOperationKind::Apply
+        && controller.lifecycle.online_execution_enabled()
+    {
+        let online_receipt = riffdb_storage_api::OnlineContractMigrationReceiptV1::accept(
+            authorization.database_id(),
+            operation_id,
+            input_hash,
+            durable_artifacts,
+            operation_artifacts,
+            admission,
+        );
+        maintenance
+            .accept_online_contract_migration(
+                &online_receipt,
+                artifacts.candidate_bundle(),
+                artifacts.migration_bundle(),
+            )
+            .map_err(|_| ContractMigrationStartPortError::Unavailable)?;
+        let compat = online_receipt_to_compat_v1(&online_receipt)
+            .map_err(|_| ContractMigrationStartPortError::Integrity)?;
+        let (start_ready, ready) = oneshot::channel();
+        let trigger = MaintenanceTrigger::OnlineContractMigrationApply {
+            operation_id,
+            start_ready: ready,
+        };
+        if let Err(error) = controller.triggers.try_send(trigger) {
+            drop(error.into_inner());
+            return Err(ContractMigrationStartPortError::OutcomeUnknown);
+        }
+        let result = contract_migration_start_result(
+            ContractMigrationStartDisposition::Accepted,
+            maintenance,
+            &compat,
+        );
+        drop(maintenance_slot);
+        let _ = start_ready.send(());
+        migration_lease.retain();
+        return result;
+    }
+
     let receipt = ContractMigrationReceiptV1::from_canonical_parts_for_operation(
         match kind {
             ContractMigrationOperationKind::Check => ContractMigrationOperationKindV1::Check,
@@ -884,14 +958,21 @@ fn resolve_already_applied_contract_migration(
     {
         return Err(ContractMigrationStartPortError::AlreadyAppliedMismatch);
     }
-    let receipt = maintenance
-        .read_contract_migration_receipt(record.operation_id())
+    let receipt = read_any_contract_migration_receipt(maintenance, record.operation_id())
         .map_err(|_| ContractMigrationStartPortError::Unavailable)?
         .ok_or(ContractMigrationStartPortError::Integrity)?;
+    let is_online_receipt = maintenance
+        .read_online_contract_migration_receipt(record.operation_id())
+        .map_err(|_| ContractMigrationStartPortError::Unavailable)?
+        .is_some();
     let backup_manifest_matches = receipt.backup_manifest().is_some_and(|manifest| {
         manifest.manifest_checksum() == record.source_backup_manifest()
             && manifest.database_id() == record.database_id()
-            && manifest.included_application_frontier() == record.predecessor_frontier()
+            && if is_online_receipt {
+                manifest.included_application_frontier() <= record.predecessor_frontier()
+            } else {
+                manifest.included_application_frontier() == record.predecessor_frontier()
+            }
     });
     if receipt.database_id() != database_id
         || receipt.operation_kind() != ContractMigrationOperationKindV1::Apply
@@ -991,9 +1072,9 @@ fn resolve_existing_contract_migration(
     {
         return Err(ContractMigrationStartPortError::InputMismatch);
     }
-    let (candidate, migration) = maintenance
-        .read_contract_migration_artifacts(receipt.operation_id())
-        .map_err(|_| ContractMigrationStartPortError::Unavailable)?;
+    let (candidate, migration) =
+        read_any_contract_migration_artifacts(maintenance, receipt.operation_id())
+            .map_err(|_| ContractMigrationStartPortError::Unavailable)?;
     if candidate != artifacts.candidate_bundle() || migration != artifacts.migration_bundle() {
         return Err(ContractMigrationStartPortError::InputMismatch);
     }
@@ -1016,8 +1097,7 @@ fn resolve_contract_migration_lineage(
     let maintenance = maintenance_slot
         .ordinary_ref()
         .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
-    let Some(receipt) = maintenance
-        .read_contract_migration_receipt(operation_id)
+    let Some(receipt) = read_any_contract_migration_receipt(maintenance, operation_id)
         .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
     else {
         return Ok(None);
@@ -1037,8 +1117,7 @@ fn observe_contract_migration(
     let maintenance = maintenance_slot
         .ordinary_ref()
         .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
-    let Some(receipt) = maintenance
-        .read_contract_migration_receipt(request.operation_id())
+    let Some(receipt) = read_any_contract_migration_receipt(maintenance, request.operation_id())
         .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
     else {
         return Ok(None);
@@ -1056,8 +1135,7 @@ fn receipt_lineage(
     maintenance: &RedbMaintenanceStorage,
     receipt: &ContractMigrationReceiptV1,
 ) -> Result<riffdb_types::ContractLineage, ContractMigrationObservationPortError> {
-    let (_, migration) = maintenance
-        .read_contract_migration_artifacts(receipt.operation_id())
+    let (_, migration) = read_any_contract_migration_artifacts(maintenance, receipt.operation_id())
         .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
     let migration = MigrationBundleV1::decode(&migration)
         .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
@@ -1068,6 +1146,132 @@ fn receipt_lineage(
         return Err(ContractMigrationObservationPortError::Integrity);
     }
     Ok(migration.lineage().clone())
+}
+
+fn read_any_contract_migration_receipt(
+    maintenance: &RedbMaintenanceStorage,
+    operation_id: ContractMigrationOperationId,
+) -> Result<Option<ContractMigrationReceiptV1>, StorageError> {
+    if let Some(offline) = maintenance.read_contract_migration_receipt(operation_id)? {
+        return Ok(Some(offline));
+    }
+    let Some(online) = maintenance.read_online_contract_migration_receipt(operation_id)? else {
+        return Ok(None);
+    };
+    online_receipt_to_compat_v1(&online)
+        .map(Some)
+        .map_err(|_| StorageError::new(StorageErrorKind::CorruptData, None))
+}
+
+fn read_any_contract_migration_artifacts(
+    maintenance: &RedbMaintenanceStorage,
+    operation_id: ContractMigrationOperationId,
+) -> Result<(Vec<u8>, Vec<u8>), StorageError> {
+    if maintenance
+        .read_online_contract_migration_receipt(operation_id)?
+        .is_some()
+    {
+        return maintenance.read_online_contract_migration_artifacts(operation_id);
+    }
+    maintenance.read_contract_migration_artifacts(operation_id)
+}
+
+pub(crate) fn online_receipt_to_compat_v1(
+    online: &riffdb_storage_api::OnlineContractMigrationReceiptV1,
+) -> Result<ContractMigrationReceiptV1, riffdb_storage_api::StorageValueError> {
+    use riffdb_storage_api::ContractMigrationReceiptPhaseV1 as P;
+    use riffdb_storage_api::ContractMigrationReceiptTransitionV1 as T;
+    use riffdb_storage_api::OnlineMigrationPhaseV1 as O;
+
+    let transitions = match online.current_phase() {
+        O::Snapshotting => {
+            if online.backup_name().is_some() {
+                vec![
+                    T::phase(P::Accepted),
+                    T::phase(P::Draining),
+                    T::phase(P::Preflight),
+                    T::phase(P::BackupPublished),
+                    T::phase(P::Staging),
+                ]
+            } else {
+                vec![T::phase(P::Accepted)]
+            }
+        }
+        O::Backfilling | O::Paused => vec![
+            T::phase(P::Accepted),
+            T::phase(P::Draining),
+            T::phase(P::Preflight),
+            T::phase(P::BackupPublished),
+            T::phase(P::Staging),
+            T::phase(P::Transforming),
+        ],
+        O::CatchingUp => vec![
+            T::phase(P::Accepted),
+            T::phase(P::Draining),
+            T::phase(P::Preflight),
+            T::phase(P::BackupPublished),
+            T::phase(P::Staging),
+            T::phase(P::Transforming),
+            T::phase(P::RebuildingProjections),
+            T::phase(P::ValidatingStage),
+        ],
+        O::CuttingOver => vec![
+            T::phase(P::Accepted),
+            T::phase(P::Draining),
+            T::phase(P::Preflight),
+            T::phase(P::BackupPublished),
+            T::phase(P::Staging),
+            T::phase(P::Transforming),
+            T::phase(P::RebuildingProjections),
+            T::phase(P::ValidatingStage),
+            T::phase(P::Publishing),
+        ],
+        O::Complete => vec![
+            T::phase(P::Accepted),
+            T::phase(P::Draining),
+            T::phase(P::Preflight),
+            T::phase(P::BackupPublished),
+            T::phase(P::Staging),
+            T::phase(P::Transforming),
+            T::phase(P::RebuildingProjections),
+            T::phase(P::ValidatingStage),
+            T::phase(P::Publishing),
+            T::phase(P::ValidatingPublished),
+            T::phase(P::Succeeded),
+        ],
+        O::FailedClosed | O::Aborted => {
+            let failure = online
+                .failure()
+                .unwrap_or(ContractMigrationReceiptFailureV1::InvalidPredecessor);
+            vec![T::phase(P::Accepted), T::failed(P::FailedClosed, failure)]
+        }
+    };
+    let include_backup = !matches!(online.current_phase(), O::FailedClosed | O::Aborted);
+    ContractMigrationReceiptV1::from_canonical_parts_for_operation(
+        ContractMigrationOperationKindV1::Apply,
+        online.database_id(),
+        online.operation_id(),
+        online.input_hash(),
+        online.artifacts(),
+        online.operation_artifacts(),
+        online.admission().clone(),
+        if include_backup {
+            online.backup_name().cloned()
+        } else {
+            None
+        },
+        if include_backup {
+            online.backup_manifest().cloned()
+        } else {
+            None
+        },
+        if include_backup {
+            online.stage_identity()
+        } else {
+            None
+        },
+        transitions,
+    )
 }
 
 fn contract_migration_start_result(

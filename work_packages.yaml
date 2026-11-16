@@ -35881,7 +35881,7 @@ work_packages:
   - Emit `OnlineMigrationPrepareV1`, `ContractMigrationCutoverV1`, and `OnlineMigrationAbortV1` on `Changelog V3` so attached followers stage in parallel and swap atomically at `final_seq`
   - Add `tests/storage_recovery/online_migration_cutover_matrix.rs` exercising continuous `Group`-durability `v1` writes, `CutoverHoldGate` zero-error cutover, delta violation `FailedClosed` rollback, crash recovery, and follower synchronization
   acceptance_commands:
-  - cargo test --locked -p riffdb-storage-redb --test storage_recovery online_migration_cutover_matrix --all-features
+  - cargo test --locked -p riffdb-server --test online_migration_cutover_matrix --all-features
   - ./scripts/acceptance --wp WP-939
   exit_gate: "`online_migration_cutover_matrix` proves zero failed foreground requests across Gate A/B/C online catch-up and cutover under `CoordinatorDurability::Group`, clean `FailedClosed` abort on live delta constraint violations, crash safety, and synchronized follower cutover."
   standing_design_tests:
@@ -35890,6 +35890,23 @@ work_packages:
   human_review_triggers:
   - A base-snapshot or live-delta transform, unique, relationship, or invariant violation publishes the stage or disrupts live `v1` serving instead of aborting to `FailedClosed`.
   - "`CutoverHoldGate` queues unbounded requests or parks callers beyond its bounded timeout ceiling without returning retryable `StorageUnavailable`."
+  closure:
+    status: complete
+    completed_at: '2026-11-16'
+    requirements_satisfied:
+    - MIG-015
+    - MIG-022
+    - MIG-023
+    evidence: ./scripts/acceptance --wp WP-939
+    decision: Implemented ADR-0352 Decision 1 (`CatchingUp` and `CuttingOver`) and Decision 2 across riffdb-storage-api, riffdb-catalog, riffdb-commit, riffdb-storage-redb, riffdb-api-grpc, riffdb-server, and real-daemon recovery/replication tests.
+    decisions_taken:
+    - Implemented `MigrationDeltaCatchUpApplier` and `MigrationDeltaCatchUpTracker` in `riffdb-commit` plus `RedbContractMigrationStage` delta catch-up (`apply_resolved_delta_slice`) in `riffdb-storage-redb`, replaying bounded `<= 64`-commit `Changelog V3` slices across Gate A/B/C transforms, `rekey` moves/collision checks, `retire` archives, $O(1)$ unique/relationship checks, projections, and `<stage>.locator.riffsnapshot` refresh until `lag <= 32`.
+    - Implemented `CutoverHoldGate` and `CutoverHoldRoute` (`<= 4,096` FIFO waiters, `<= 3s` ceiling, `<500ms` target) across gRPC, Hosted MCP, and Hosted HTTP in `riffdb-api-grpc` and `riffdb-server`, finalizing the stage before closing `v1` so any final-delta or pending-admission failure leaves `v1` serving with zero caller errors.
+    - Emitted `OnlineMigrationPrepareV1`, `ContractMigrationCutoverV1`, and `OnlineMigrationAbortV1` on `Changelog V3` (`0x68` sync key) and implemented `FollowerOnlineMigrationTracker` so attached followers stage in parallel, discard invalid candidate stages without interrupting `v1`, and swap atomically at `ContractMigrationCutoverV1` without restart.
+    - Added 6 real-daemon boundary tests in `tests/storage_recovery/online_migration_cutover_matrix.rs` covering `CutoverHoldGate` FIFO/cap/timeout bounds, `<= 64`-commit delta batching and `rekey` collision abort, continuous `Group`-durability `v1` writes + attached follower parallel cutover, Gate B/C `rekey` + `retire` fencing and outcome preservation, live delta invariant `FailedClosed` abort, and `CatchingUp` daemon-restart recovery.
+    known_limitations: null
+    follow_ups:
+    - WP-940
 - id: WP-940
   name: Online-by-default migration CLI, operator controls, unified push --migrate, and handbook documentation
   tier: guarantee

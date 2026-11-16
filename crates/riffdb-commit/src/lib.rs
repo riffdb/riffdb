@@ -102,6 +102,7 @@ pub use initialization::{
 };
 pub use migration::{
     MigrationApplyReport, MigrationBackfillStepOutcome, MigrationCheckReport, MigrationCoordinator,
+    MigrationDeltaCatchUpApplier, MigrationDeltaCatchUpTracker, MigrationDeltaStepOutcome,
     MigrationProjectionBuildObservation, MigrationProjectionBuildPort, MigrationProjectionError,
 };
 pub use notification::{ApplicationCommitNotificationError, ApplicationCommitNotificationSink};

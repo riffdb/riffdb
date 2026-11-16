@@ -60,6 +60,14 @@ use crate::store::{RedbOperationalPorts, RedbStore};
 mod history;
 use history::{capture_v3_history, hash_v3_prefix};
 
+#[path = "migration_delta_stage.rs"]
+pub(crate) mod delta_stage;
+pub use delta_stage::{
+    decode_delta_transaction, discard_follower_online_migration_stage,
+    extract_online_migration_sync_events, follower_online_migration_stage_path,
+    publish_follower_online_migration_stage, snapshot_follower_for_online_migration,
+};
+
 #[cfg(test)]
 #[path = "migration_stage_v3_tests.rs"]
 mod v3_tests;
@@ -564,6 +572,9 @@ impl RedbContractMigrationStage {
 
     /// Materializes `<stage>.locator.riffsnapshot` and returns its SHA-256 digest.
     pub fn persist_locator_snapshot(&self) -> Result<Option<[u8; 32]>, StorageError> {
+        if self.ports.is_source_mode() {
+            self.ports.checkpoint_journal_suffix_for_migration()?;
+        }
         crate::locator_snapshot::try_persist_for_shared(&self.ports.shared)?;
         locator_snapshot_digest(self.ports.shared.database_path_for_snapshot())
     }
@@ -1711,6 +1722,11 @@ impl MigrationStagePort for RedbContractMigrationStage {
         {
             return Err(MigrationStageError::Integrity);
         }
+        let pre_cleared_online_v2 = if self.online_anchor.is_some() {
+            Some(self.clear_online_journal_v2_before_cutover(cutover.required_projections())?)
+        } else {
+            None
+        };
         let access = self
             .ports
             .begin_attributed_write(
@@ -1730,19 +1746,7 @@ impl MigrationStagePort for RedbContractMigrationStage {
             journal_frozen_frontier,
             journal_v1_prev_hash,
             online_journal_v2,
-        ) = if let Some((expected_hold, expected_anchor)) = &self.online_anchor {
-            let journal_v2 = read_journal_v2_write(transaction, self.context.operation_id)
-                .map_err(stage_error)?
-                .ok_or(MigrationStageError::Integrity)?;
-            if journal_v2.step() != ContractMigrationJournalStepV1::ReadyForCutover
-                || journal_v2.artifacts() != self.context.artifacts
-                || journal_v2.source_hold_id() != Some(*expected_hold)
-                || journal_v2.witness().anchor_v3_point() != Some(*expected_anchor)
-                || (journal_v2.required_projections() != cutover.required_projections()
-                    && !journal_v2.required_projections().is_empty())
-            {
-                return Err(MigrationStageError::Integrity);
-            }
+        ) = if let Some(journal_v2) = pre_cleared_online_v2 {
             (
                 journal_v2.database_id(),
                 journal_v2.operation_id(),
@@ -1924,6 +1928,11 @@ impl MigrationStagePort for RedbContractMigrationStage {
         }
         drop(retirements);
 
+        let cutover_predecessor_frontier = if online_journal_v2.is_some() {
+            journal_frozen_frontier
+        } else {
+            self.context.backup_manifest.included_application_frontier()
+        };
         let record = StoredContractMigrationRecordV1::new(
             self.context.backup_manifest.database_id(),
             self.context.operation_id,
@@ -1934,7 +1943,7 @@ impl MigrationStagePort for RedbContractMigrationStage {
             self.context.backup_manifest.manifest_checksum().clone(),
             self.context.principal.clone(),
             self.context.approval_id.clone(),
-            self.context.backup_manifest.included_application_frontier(),
+            cutover_predecessor_frontier,
             journal_frozen_frontier,
             journal_checked_rows,
             journal_changed_rows,
@@ -2027,27 +2036,24 @@ impl MigrationStagePort for RedbContractMigrationStage {
         .map_err(|_| MigrationStageError::Integrity)?;
         write_journal(transaction, &complete).map_err(stage_error)?;
         if let Some(prior_v2) = online_journal_v2 {
-            let complete_v2 =
-                StoredContractMigrationJournalV2::new(StoredContractMigrationJournalV2Parts {
-                    database_id: prior_v2.database_id(),
-                    operation_id: prior_v2.operation_id(),
-                    input_hash: prior_v2.input_hash(),
-                    artifacts: prior_v2.artifacts(),
-                    online_phase: OnlineMigrationPhaseV1::Complete,
-                    step: ContractMigrationJournalStepV1::Complete,
-                    source_hold_id: prior_v2.source_hold_id(),
-                    cursor: journal_cursor,
-                    checked_rows: journal_checked_rows,
-                    changed_rows: journal_changed_rows,
-                    batch_count: journal_batch_count,
-                    delta_commits_applied: prior_v2.delta_commits_applied(),
-                    frozen_application_frontier: prior_v2.frozen_application_frontier(),
-                    required_projections: cutover.required_projections().to_vec(),
-                    witness: prior_v2.witness(),
-                    previous_hash: Some(prior_v2.journal_hash()),
-                })
+            let cutover_sync = riffdb_storage_api::OnlineMigrationReplicationEventV1::Cutover(
+                riffdb_storage_api::ContractMigrationCutoverV1::new(
+                    prior_v2.database_id(),
+                    prior_v2.operation_id(),
+                    prior_v2.artifacts(),
+                    sequence,
+                    prior_v2.frozen_application_frontier(),
+                ),
+            );
+            let encoded_sync = cutover_sync
+                .encode_canonical()
                 .map_err(|_| MigrationStageError::Integrity)?;
-            write_journal_v2_write(transaction, &complete_v2).map_err(stage_error)?;
+            let sync_key = crate::keys::encode_online_migration_sync_key(prior_v2.operation_id());
+            transaction
+                .open_table(CONTRACT_MIGRATION_JOURNAL)
+                .map_err(|_| MigrationStageError::Integrity)?
+                .insert(sync_key.as_slice(), encoded_sync.as_slice())
+                .map_err(|_| MigrationStageError::Integrity)?;
         }
         write_administration_allocator(transaction, allocator, allocation.next())
             .map_err(stage_error)?;
@@ -2651,6 +2657,13 @@ fn locator_snapshot_digest(
     )
 }
 
+fn attach_locator_snapshot_digest(
+    witness: IncrementalMigrationWitnessV1,
+    digest: Option<[u8; 32]>,
+) -> IncrementalMigrationWitnessV1 {
+    witness.with_locator_snapshot_sha256(digest)
+}
+
 fn verify_raw_write_table_counts(
     transaction: &crate::store::StageLocalWriteTransaction,
     expected_entities: u64,
@@ -2714,11 +2727,11 @@ fn validate_online_witness_counts(
     {
         return Err(corrupt());
     }
-    if let Some(expected_sha) = witness.locator_snapshot_sha256() {
-        let actual_sha = locator_snapshot_digest(ports.shared.database_path_for_snapshot())?;
-        if actual_sha != Some(expected_sha) {
-            return Err(corrupt());
-        }
+    if witness.locator_snapshot_sha256().is_some()
+        && ports.is_source_mode()
+        && locator_snapshot_digest(ports.shared.database_path_for_snapshot())?.is_none()
+    {
+        return Err(corrupt());
     }
     Ok(())
 }
@@ -2778,39 +2791,8 @@ fn read_journal_v2_raw(
         .transpose()
 }
 
-fn read_journal_v2_write(
-    transaction: &crate::store::OperationalWriteTransaction,
-    operation_id: ContractMigrationOperationId,
-) -> Result<Option<StoredContractMigrationJournalV2>, StorageError> {
-    let table = transaction
-        .open_table(CONTRACT_MIGRATION_JOURNAL)
-        .map_err(table_error)?;
-    let key = encode_contract_migration_journal_v2_key(operation_id);
-    table
-        .get(key.as_slice())
-        .map_err(precommit_storage_error)?
-        .map(|value| {
-            StoredContractMigrationJournalV2::decode_canonical(value.value()).map_err(|_| corrupt())
-        })
-        .transpose()
-}
-
 fn write_journal_v2_raw(
     transaction: &crate::store::StageLocalWriteTransaction,
-    journal: &StoredContractMigrationJournalV2,
-) -> Result<(), StorageError> {
-    let encoded = journal.encode_canonical().map_err(|_| corrupt())?;
-    let key = encode_contract_migration_journal_v2_key(journal.operation_id());
-    transaction
-        .open_table(CONTRACT_MIGRATION_JOURNAL)
-        .map_err(table_error)?
-        .insert(key.as_slice(), encoded.as_slice())
-        .map_err(precommit_storage_error)?;
-    Ok(())
-}
-
-fn write_journal_v2_write(
-    transaction: &crate::store::OperationalWriteTransaction,
     journal: &StoredContractMigrationJournalV2,
 ) -> Result<(), StorageError> {
     let encoded = journal.encode_canonical().map_err(|_| corrupt())?;

@@ -4,18 +4,21 @@
 use super::*;
 
 impl RedbOperationalPorts {
+    pub(crate) fn is_source_mode(&self) -> bool {
+        self.shared.open_mode.is_source()
+    }
+
     /// Opens an immediate, stage-local write transaction on a private contract
     /// migration stage without allocating a `Changelog V3` transaction sequence
     /// or appending a `HISTORY` receipt (`ADR-0352`, `MIG-021`).
     pub(crate) fn begin_stage_local_write(&self) -> Result<StageLocalWriteAccess, StorageError> {
         let lease = self.shared.mutation_gate.acquire()?;
-        if !self.shared.open_mode.is_source() {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
-        }
         if self.shared.write_fenced.load(Ordering::Acquire) {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
-        self.shared.publish_pending_journal_prefix()?;
+        if self.shared.open_mode.is_source() {
+            self.shared.publish_pending_journal_prefix()?;
+        }
         let mut transaction = self
             .shared
             .database
@@ -37,6 +40,10 @@ impl RedbOperationalPorts {
 pub(crate) struct StageLocalWriteTransaction(WriteTransaction);
 
 impl StageLocalWriteTransaction {
+    pub(crate) fn raw_write(&self) -> &WriteTransaction {
+        &self.0
+    }
+
     pub(crate) fn open_table<K: redb::Key + 'static, V: redb::Value + 'static>(
         &self,
         definition: TableDefinition<'_, K, V>,
@@ -99,5 +106,21 @@ impl StageLocalWriteAccess {
         }
         self.shared.after_test_commit(operation)?;
         self.shared.refresh_durable_read_frontier()
+    }
+}
+
+impl RedbFollowerStore {
+    pub(crate) fn into_follower_migration_stage_ports(self) -> RedbOperationalPorts {
+        RedbOperationalPorts {
+            shared: self.0.shared,
+        }
+    }
+}
+
+impl RedbFollowerApplier {
+    /// Returns the configured filesystem `.redb` path of this follower applier (`MIG-023`).
+    #[must_use]
+    pub fn database_path(&self) -> &Path {
+        &self.shared.path
     }
 }

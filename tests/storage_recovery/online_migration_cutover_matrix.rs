@@ -1,0 +1,2296 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![forbid(unsafe_code)]
+// req: MIG-015, MIG-022, MIG-023
+
+//! Public-boundary integration matrix for `ADR-0352` (`WP-939`):
+//! - Bounded FIFO `CutoverHoldGate` (`<= 4,096` waiters, `<= 3s` ceiling, zero sleeps).
+//! - Iterative `Changelog V3` `MigrationDeltaCatchUpApplier` (`<= 64` commits/batch,
+//!   `CatchUpLagging` saturation signal, live delta `rekey` collision `FailedClosed`,
+//!   and `OnlineMigrationAbortV1` emission on `Changelog V3`).
+//! - Real `riffdbd` (`CoordinatorDurability::Group`) Gate A online catch-up and
+//!   `<500ms` `CutoverHoldGate` generation swap under continuous `v1` writes with
+//!   zero failed foreground requests, `v1` forward-shim continuity (`MIG-015`), and
+//!   synchronized parallel cutover on an attached `riffdbd --mode follower` (`MIG-023`).
+//! - Real `riffdbd` Gate B/C `rekey` + `retire` online migration installing the
+//!   durable retired-predecessor write fence (`v_floor == 2`) while preserving
+//!   `GetOutcome` resolution (`MIG-015`).
+//! - Real `riffdbd` + Follower live-delta constraint violation aborting cleanly to
+//!   `FailedClosed` (`OnlineMigrationAbortV1`) without disrupting `v1` serving.
+//! - Daemon restart reconciliation resuming an interrupted `CatchingUp` migration
+//!   through `CuttingOver` to `v2` without offline drain.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::TcpListener;
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use riffdb_api_grpc::CutoverPermitAttempt;
+use riffdb_auth::{CapabilityDigestKeyProvider, SystemEntropy, issue_capability_token};
+use riffdb_catalog::{
+    CatalogHistoryOutcome, ValidatedContractBundle, ValidatedMigrationPlan, migration_finding_code,
+    validate_catalog_history,
+};
+use riffdb_client_rust::{BearerCredential, CallMetadata, RiffDbClient, v1};
+use riffdb_commit::{
+    MigrationBackfillStepOutcome, MigrationCoordinator, MigrationDeltaCatchUpApplier,
+    MigrationDeltaCatchUpTracker, MigrationDeltaStepOutcome,
+};
+use riffdb_config::{
+    CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
+};
+use riffdb_contract_compiler::{
+    compile_contract_source, compile_contract_successor, compile_migration_source,
+};
+use riffdb_errors::PublicErrorKind;
+use riffdb_server::cutover_hold_gate::CutoverHoldGate;
+use riffdb_storage_api::{
+    AuditPrincipalV1, BackupBuildMetadataV1, BootstrapDigestCandidatesV1,
+    BootstrapServiceAuditStartV1, CUTOVER_HOLD_MAX_DURATION_MS, CUTOVER_HOLD_MAX_WAITERS,
+    CapabilityBootstrapAdministrationRepository, CapabilityBootstrapIntentV1,
+    CapabilityBootstrapResult, CapabilityGrantV1, CapabilityPermissionKindV1,
+    CapabilityPermissionV1, CapabilityPermissionsV1, CapabilityRequestedRecordV1,
+    ChangelogLineageV3, ContractMigrationAdmissionV1, ContractMigrationArtifactsV1,
+    ContractMigrationReceiptFailureV1, EvidencePageLimit, OnlineContractMigrationReceiptV1,
+    OnlineMigrationDeltaStagePort, OnlineMigrationPhaseV1, OnlineMigrationReplicationEventV1,
+    PartitionScopeV1, ReadableCapabilityDigestInventory, ReadableDigestKey,
+    ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
+    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
+    StructuralOpenOutcome,
+};
+use riffdb_storage_redb::{
+    RedbCommitProfile, RedbMaintenanceStorage, RedbOnlineMigrationController, RedbOperationalPorts,
+    RedbStore, extract_online_migration_sync_events,
+};
+use riffdb_testkit::scratch::ScratchDir;
+use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
+use riffdb_types::{
+    ActorId, ActorKind, ApprovalId, Audience, CapabilityId, ContractMigrationOperationId,
+    DatabaseId, DigestKeyId, EntityKeyBuilder, EntityTypeId, Environment, RequestId,
+    ServiceAuditTargetV1, ServiceAuditTargetsV1, ServiceIngressKindV1, TenantScope, Timestamp,
+    hash_contract_migration_input,
+};
+
+const CAPABILITY_KEYS: &[u8] = b"riffdb-capability-digest-keys-v1\n1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
+const IDEMPOTENCY_KEYS: &[u8] = b"riffdb-idempotency-digest-keys-v1\n1:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n";
+const AUDIENCE: &str = "online-cutover-matrix-test";
+const ENVIRONMENT: &str = "online-cutover-matrix";
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+const GATE_A_LINEAGE: &str = "OnlineCutoverEvolution";
+
+const GATE_A_V1: &str = r#"
+contract OnlineCutoverEvolution version 1 {
+  entity Row {
+    key (id: u64)
+    field value: i64
+    index ByValue(value)
+    delete_policy no_inbound
+  }
+
+  aggregate Rows {
+    root Row
+    partition_by id
+    conflict_key (id)
+  }
+
+  command SaveRow {
+    input idempotency_key: string<128>
+    input id: u64
+    input value: i64
+
+    idempotency_key idempotency_key
+    create Row(id) as row
+      else RowAlreadyExists { id: id }
+
+    set row.value = value
+    return RowSavedOutcome { id: id }
+  }
+
+  command UpdateRow {
+    input idempotency_key: string<128>
+    input id: u64
+    input value: i64
+
+    idempotency_key idempotency_key
+    mutate Row(id) as row
+      else RowMissing { id: id }
+
+    overwrite row.value = value
+    return RowUpdatedOutcome { id: id }
+  }
+
+  command DeleteRow {
+    input idempotency_key: string<128>
+    input id: u64
+
+    idempotency_key idempotency_key
+    delete Row(id) as row
+      else DeleteRowMissing { id: id }
+
+    return RowDeletedOutcome { id: id }
+  }
+}
+"#;
+
+const GATE_A_V2: &str = r#"
+contract OnlineCutoverEvolution version 2 {
+  entity Row {
+    key (id: u64)
+    field value: i64
+    field doubled: i64
+    invariant bounded_value: value < 1000
+    index ByValue(value)
+    index ByDoubled(doubled)
+    delete_policy no_inbound
+  }
+
+  aggregate Rows {
+    root Row
+    partition_by id
+    conflict_key (id)
+  }
+
+  command SaveRow {
+    input idempotency_key: string<128>
+    input id: u64
+    input value: i64
+
+    idempotency_key idempotency_key
+    create Row(id) as row
+      else RowAlreadyExists { id: id }
+
+    set row.value = value
+    set row.doubled = value + value
+    return RowSavedOutcome { id: id }
+  }
+
+  command UpdateRow {
+    input idempotency_key: string<128>
+    input id: u64
+    input value: i64
+
+    idempotency_key idempotency_key
+    mutate Row(id) as row
+      else RowMissing { id: id }
+
+    overwrite row.value = value
+    overwrite row.doubled = value + value
+    return RowUpdatedOutcome { id: id }
+  }
+
+  command DeleteRow {
+    input idempotency_key: string<128>
+    input id: u64
+
+    idempotency_key idempotency_key
+    delete Row(id) as row
+      else DeleteRowMissing { id: id }
+
+    return RowDeletedOutcome { id: id }
+  }
+}
+"#;
+
+const GATE_A_MIGRATION: &str = r#"
+migration OnlineCutoverEvolution from 1 to 2 {
+  transform Row {
+    set doubled = old.value + old.value
+  }
+}
+"#;
+
+const GATE_BC_LINEAGE: &str = "DestructiveOnlineCutover";
+
+const GATE_BC_V1: &str = r#"
+contract DestructiveOnlineCutover version 1 {
+  entity Item {
+    key (id: u64)
+    field next_id: u64
+    field label: string<64>
+  }
+
+  entity LegacyNote {
+    key (note_id: u64)
+    field body: string<64>
+  }
+
+  aggregate Items {
+    root Item
+    partition_by id
+    conflict_key (id)
+  }
+
+  aggregate LegacyNotes {
+    root LegacyNote
+    partition_by note_id
+    conflict_key (note_id)
+  }
+
+  command SaveItem {
+    input idempotency_key: string<128>
+    input id: u64
+    input next_id: u64
+    input label: string<64>
+
+    idempotency_key idempotency_key
+    create Item(id) as item
+      else ItemExists { id: id }
+
+    set item.next_id = next_id
+    set item.label = label
+    return ItemSaved { id: id }
+  }
+
+  command SaveLegacyNote {
+    input idempotency_key: string<128>
+    input note_id: u64
+    input body: string<64>
+
+    idempotency_key idempotency_key
+    create LegacyNote(note_id) as note
+      else NoteExists { note_id: note_id }
+
+    set note.body = body
+    return NoteSaved { note_id: note_id }
+  }
+}
+"#;
+
+const GATE_BC_V2: &str = r#"
+contract DestructiveOnlineCutover version 2 {
+  entity Item {
+    key (next_id: u64)
+    field id: u64
+    field label: string<64>
+  }
+
+  aggregate Items {
+    root Item
+    partition_by next_id
+    conflict_key (next_id)
+  }
+
+  command SaveItem {
+    input idempotency_key: string<128>
+    input id: u64
+    input next_id: u64
+    input label: string<64>
+
+    idempotency_key idempotency_key
+    create Item(next_id) as item
+      else ItemExists { id: next_id }
+
+    set item.id = id
+    set item.label = label
+    return ItemSaved { id: next_id }
+  }
+}
+"#;
+
+const GATE_BC_MIGRATION: &str = r#"
+migration DestructiveOnlineCutover from 1 to 2 {
+  transform Item {
+    rekey (old.next_id)
+  }
+  retire entity LegacyNote
+  retire command SaveLegacyNote
+  acknowledge repartition Items
+  acknowledge conflict Items
+}
+"#;
+
+static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(100);
+
+fn next_request_id() -> Vec<u8> {
+    let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rand = [0x42_u8; 10];
+    rand[..8].copy_from_slice(&seq.to_be_bytes());
+    RequestId::from_unix_milliseconds_and_random(1_785_000_000_000 + seq, rand)
+        .expect("request id")
+        .as_bytes()
+        .to_vec()
+}
+
+fn capability_id(seed: u8) -> CapabilityId {
+    CapabilityId::from_unix_milliseconds_and_random(1_785_000_000_000, [seed; 10])
+        .expect("capability id")
+}
+
+fn operation_id(seed: u8) -> ContractMigrationOperationId {
+    ContractMigrationOperationId::from_unix_milliseconds_and_random(1_785_000_000_000, [seed; 10])
+        .expect("migration operation id")
+}
+
+fn now_ts() -> Timestamp {
+    Timestamp::new(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_secs() as i64,
+        0,
+    )
+    .expect("timestamp")
+}
+
+fn startup_inputs() -> StartupValidationInputs {
+    let key = DigestKeyId::new(1).expect("digest key");
+    StartupValidationInputs::new(
+        now_ts(),
+        ReadableCapabilityDigestInventory::new(vec![ReadableDigestKey::v1(key)])
+            .expect("capability inventory"),
+        ReadableIdempotencyDigestInventory::new(vec![ReadableDigestKey::v1(key)])
+            .expect("idempotency inventory"),
+    )
+}
+
+fn build_metadata() -> BackupBuildMetadataV1 {
+    BackupBuildMetadataV1::new("0.2.5", "abc1234", "1.88.0", 1, vec![]).expect("build metadata")
+}
+
+fn operator_principal() -> AuditPrincipalV1 {
+    AuditPrincipalV1::new(
+        ActorId::new("online-cutover-operator").expect("actor"),
+        ActorKind::Human,
+        capability_id(0x99),
+        NonZeroU64::MIN,
+    )
+}
+
+fn u64_entity_key_bytes(entity_type_id: u32, id: u64) -> Vec<u8> {
+    let mut builder = EntityKeyBuilder::new(EntityTypeId::new(entity_type_id).expect("etype"));
+    builder.push_u64(id).expect("push u64 key");
+    builder.finish().expect("entity key").as_bytes().to_vec()
+}
+
+fn build_online_receipt(
+    db_id: DatabaseId,
+    op_id: ContractMigrationOperationId,
+    plan: &ValidatedMigrationPlan,
+    cand_bytes: &[u8],
+    mig_bytes: &[u8],
+) -> OnlineContractMigrationReceiptV1 {
+    let op_artifacts =
+        RedbMaintenanceStorage::contract_migration_operation_artifacts(cand_bytes, mig_bytes)
+            .expect("op artifacts");
+    let mut input_material = Vec::with_capacity(112);
+    input_material.extend_from_slice(db_id.as_bytes());
+    input_material.extend_from_slice(plan.parent_bundle_hash().as_bytes());
+    input_material.extend_from_slice(plan.candidate_bundle_hash().as_bytes());
+    input_material.extend_from_slice(plan.migration_bundle_hash().as_bytes());
+    let input_hash = hash_contract_migration_input(&input_material);
+    OnlineContractMigrationReceiptV1::accept(
+        db_id,
+        op_id,
+        input_hash,
+        ContractMigrationArtifactsV1::new(
+            plan.parent_bundle_hash(),
+            plan.candidate_bundle_hash(),
+            plan.migration_bundle_hash(),
+        ),
+        op_artifacts,
+        ContractMigrationAdmissionV1::new(
+            operator_principal(),
+            Some(ApprovalId::new("online-cutover-approval").expect("approval")),
+            RequestId::from_bytes(next_request_id().try_into().expect("16")).expect("req id"),
+            now_ts(),
+            ServiceIngressKindV1::Grpc,
+        ),
+    )
+}
+
+// req: MIG-022
+#[tokio::test(start_paused = true)]
+async fn cutover_hold_gate_enforces_fifo_order_waiter_cap_and_timeout_ceiling() {
+    assert_eq!(CUTOVER_HOLD_MAX_WAITERS, 4_096);
+    assert_eq!(CUTOVER_HOLD_MAX_DURATION_MS, 3_000);
+
+    let gate = Arc::new(CutoverHoldGate::with_bounds(
+        3,
+        Duration::from_millis(CUTOVER_HOLD_MAX_DURATION_MS),
+    ));
+
+    // 1. Open fast-path permit + non-sleeping `wait_for_in_flight_drain()` wakeup.
+    let CutoverPermitAttempt::Immediate(in_flight_guard) = gate.try_acquire() else {
+        panic!("open gate must grant Immediate permit");
+    };
+    assert_eq!(gate.in_flight_count(), 1);
+
+    gate.begin_hold();
+    assert!(gate.is_holding());
+
+    let drain_gate = Arc::clone(&gate);
+    let (drained_tx, mut drained_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        drain_gate.wait_for_in_flight_drain().await;
+        let _ = drained_tx.send(());
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        drained_rx.try_recv().is_err(),
+        "drain must wait while pre-hold request is still in flight"
+    );
+    drop(in_flight_guard);
+    drained_rx
+        .await
+        .expect("drain notified immediately on drop");
+    assert_eq!(gate.in_flight_count(), 0);
+
+    // 2. Park 3 callers up to `max_waiters = 3` and verify caller #4 is rejected immediately.
+    let wake_order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut handles = Vec::new();
+    for idx in 1_u32..=3 {
+        let CutoverPermitAttempt::Parked(fut) = gate.try_acquire() else {
+            panic!("holding gate must park waiter {idx}");
+        };
+        let order = Arc::clone(&wake_order);
+        handles.push(tokio::spawn(async move {
+            let guard = fut.await.expect("released waiter must succeed");
+            order.lock().expect("order lock").push(idx);
+            guard
+        }));
+    }
+    assert_eq!(gate.parked_waiter_count(), 3);
+
+    match gate.try_acquire() {
+        CutoverPermitAttempt::Rejected(err) => {
+            assert_eq!(err.kind(), PublicErrorKind::StorageUnavailable);
+            assert_eq!(
+                err.kind().recovery_action(),
+                riffdb_errors::RecoveryAction::Retry
+            );
+        }
+        _ => panic!("waiter beyond max_waiters must be rejected with StorageUnavailable"),
+    }
+
+    // Release hold and assert exact FIFO order `[1, 2, 3]`.
+    gate.release_hold();
+    let mut guards = Vec::new();
+    for h in handles {
+        guards.push(h.await.expect("join waiter"));
+    }
+    assert_eq!(*wake_order.lock().expect("order lock"), vec![1, 2, 3]);
+    assert_eq!(gate.in_flight_count(), 3);
+    drop(guards);
+    assert_eq!(gate.in_flight_count(), 0);
+
+    // 3. Verify `max_hold_duration` (`3,000ms`) ceiling fails parked callers with retryable StorageUnavailable.
+    gate.begin_hold();
+    let CutoverPermitAttempt::Parked(timeout_fut) = gate.try_acquire() else {
+        panic!("holding gate must park waiter");
+    };
+    let waiter_task = tokio::spawn(timeout_fut);
+    tokio::task::yield_now().await;
+    assert_eq!(gate.parked_waiter_count(), 1);
+
+    tokio::time::advance(Duration::from_millis(CUTOVER_HOLD_MAX_DURATION_MS + 1)).await;
+    let err = waiter_task
+        .await
+        .expect("join timed-out waiter")
+        .expect_err("waiter exceeding hold ceiling must fail");
+    assert_eq!(err.kind(), PublicErrorKind::StorageUnavailable);
+    assert_eq!(
+        err.kind().recovery_action(),
+        riffdb_errors::RecoveryAction::Retry
+    );
+    assert_eq!(
+        gate.parked_waiter_count(),
+        0,
+        "timed-out waiter must remove itself from the queue"
+    );
+}
+
+// req: MIG-022, MIG-023
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delta_catch_up_coalesces_batches_tracks_lagging_warning_and_aborts_rekey_collision() {
+    // Part A0: Verify `MigrationDeltaCatchUpTracker` surfaces `CatchUpLagging` after 4 non-converging
+    // 64-commit batches and clears immediately once lag drops `<= 32`!
+    {
+        let mut sat_tracker = MigrationDeltaCatchUpTracker::new();
+        assert!(!sat_tracker.observe_batch(64, 100));
+        assert!(!sat_tracker.observe_batch(64, 105));
+        assert!(!sat_tracker.observe_batch(64, 110));
+        assert!(!sat_tracker.observe_batch(64, 115));
+        assert!(
+            sat_tracker.observe_batch(64, 120),
+            "4th consecutive non-converging 64-commit slice must surface CatchUpLagging"
+        );
+        assert!(
+            !sat_tracker.observe_batch(40, 20),
+            "CatchUpLagging must clear once lag drops <= 32"
+        );
+    }
+
+    // Part A: > 260 real Group-durability v1 commits across 5+ 64-commit slices with same-key coalescing!
+    {
+        let fixture = ClusterFixture::new("delta-lagging-matrix");
+        let mut init_proc = fixture.start("primary", None);
+        fixture.stop(&mut init_proc);
+        let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
+        let mut primary = fixture.start("primary", None);
+        let mut client = fixture.client("primary").await;
+        deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
+
+        let parent_raw = compile_contract_source(GATE_A_V1).expect("v1");
+        let cand_raw = compile_contract_successor(GATE_A_V2, &parent_raw).expect("v2");
+        let mig_raw =
+            compile_migration_source(GATE_A_MIGRATION, &parent_raw, &cand_raw).expect("mig");
+        let cand_bytes = cand_raw.canonical_bytes().to_vec();
+        let plan = ValidatedMigrationPlan::from_artifacts(
+            ValidatedContractBundle::from_compiler_bundle(parent_raw).expect("val v1"),
+            ValidatedContractBundle::from_compiler_bundle(cand_raw.clone()).expect("val v2"),
+            mig_raw,
+        )
+        .expect("plan");
+        let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+        let app_meta = create_app_and_migration_capability(
+            &mut client,
+            &admin_meta,
+            GATE_A_LINEAGE,
+            &cand_raw,
+            0x31,
+        )
+        .await;
+        for id in 1_u64..=10 {
+            exec_save_row(&mut client, &app_meta, Some(1), id, (id as i64) * 3).await;
+        }
+        fixture.stop(&mut primary);
+
+        // Pin online snapshot at anchor_seq = 10 and complete backfill!
+        let op_id = operation_id(0x32);
+        {
+            let ports = open_primary_ports(&fixture.database("primary"));
+            let shared_ports = ports.shared_ports();
+            let (maintenance, _) = RedbMaintenanceStorage::open(
+                fixture.database("primary"),
+                fixture.backups("primary"),
+            )
+            .expect("open maintenance");
+            let init_receipt =
+                build_online_receipt(lineage.database_id(), op_id, &plan, &cand_bytes, &mig_bytes);
+            RedbOnlineMigrationController::accept_and_snapshot(
+                &maintenance,
+                &shared_ports,
+                &init_receipt,
+                &cand_bytes,
+                &mig_bytes,
+                &build_metadata(),
+            )
+            .expect("accept_and_snapshot");
+            let mut stage = RedbOnlineMigrationController::open_stage(
+                &maintenance,
+                op_id,
+                RedbCommitProfile::Standard,
+            )
+            .expect("open stage");
+            while let MigrationBackfillStepOutcome::BatchApplied { .. } =
+                MigrationCoordinator::backfill_step(&plan, &mut stage).expect("backfill")
+            {
+            }
+        }
+
+        // Keep receipt in `Paused` while generating 300 real v1 commits so auto-worker doesn't race our step-by-step assertion!
+        {
+            let (maintenance, _) = RedbMaintenanceStorage::open(
+                fixture.database("primary"),
+                fixture.backups("primary"),
+            )
+            .expect("open maintenance");
+            RedbOnlineMigrationController::transition_phase(
+                &maintenance,
+                op_id,
+                OnlineMigrationPhaseV1::Paused,
+            )
+            .expect("pause for controlled step-by-step delta test");
+        }
+
+        let mut primary = fixture.start("primary", None);
+        let mut client = fixture.client("primary").await;
+        for id in 11_u64..=60 {
+            exec_save_row(&mut client, &app_meta, Some(1), id, (id as i64) * 2).await;
+        }
+        for step in 0_u64..260 {
+            let target_id = (step % 60) + 1;
+            exec_update_row(
+                &mut client,
+                &app_meta,
+                Some(1),
+                target_id,
+                ((step % 300) + 1) as i64,
+            )
+            .await;
+        }
+        fixture.stop(&mut primary);
+
+        // Step `MigrationDeltaCatchUpApplier` across the 300 real V3 delta commits!
+        {
+            let ports = open_primary_ports(&fixture.database("primary"));
+            let shared_ports = ports.shared_ports();
+            let (maintenance, _) = RedbMaintenanceStorage::open(
+                fixture.database("primary"),
+                fixture.backups("primary"),
+            )
+            .expect("open maintenance");
+            RedbOnlineMigrationController::transition_phase(
+                &maintenance,
+                op_id,
+                OnlineMigrationPhaseV1::CatchingUp,
+            )
+            .expect("resume CatchingUp");
+            let mut stage = RedbOnlineMigrationController::open_stage(
+                &maintenance,
+                op_id,
+                RedbCommitProfile::Standard,
+            )
+            .expect("open stage");
+            let mut tracker = MigrationDeltaCatchUpTracker::new();
+            let mut slices_applied = 0_u32;
+            let mut converged = false;
+            for _ in 1..=12 {
+                let point = stage.stage_delta_v3_point().expect("delta point");
+                let slice = shared_ports
+                    .read_online_migration_delta_slice(lineage, point)
+                    .expect("read delta slice");
+                slices_applied += 1;
+                match MigrationDeltaCatchUpApplier::apply_slice(
+                    &plan,
+                    &mut stage,
+                    slice,
+                    &mut tracker,
+                )
+                .expect("apply delta slice")
+                {
+                    MigrationDeltaStepOutcome::CatchingUp { .. } => {}
+                    MigrationDeltaStepOutcome::Converged { lag_commits, .. } => {
+                        assert!(lag_commits <= 32);
+                        converged = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                slices_applied >= 5,
+                "300 commits must be processed in >= 5 bounded <= 64-commit slices"
+            );
+            assert!(converged, "must converge once backlog drops <= 32");
+        }
+    }
+
+    // Part B: Live delta `rekey` target collision aborts with `TARGET_COLLISION` (`RDB-M211`) and emits `OnlineMigrationAbortV1`!
+    {
+        let fixture = ClusterFixture::new("delta-rekey-collision");
+        let mut init_proc = fixture.start("primary", None);
+        fixture.stop(&mut init_proc);
+        let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
+        let mut primary = fixture.start("primary", None);
+        let mut client = fixture.client("primary").await;
+        deploy_contract_source(&mut client, &admin_meta, GATE_BC_V1).await;
+
+        let parent_raw = compile_contract_source(GATE_BC_V1).expect("bc v1");
+        let cand_raw = compile_contract_successor(GATE_BC_V2, &parent_raw).expect("bc v2");
+        let mig_raw =
+            compile_migration_source(GATE_BC_MIGRATION, &parent_raw, &cand_raw).expect("bc mig");
+        let cand_bytes = cand_raw.canonical_bytes().to_vec();
+        let plan = ValidatedMigrationPlan::from_artifacts(
+            ValidatedContractBundle::from_compiler_bundle(parent_raw.clone()).expect("val bc v1"),
+            ValidatedContractBundle::from_compiler_bundle(cand_raw.clone()).expect("val bc v2"),
+            mig_raw,
+        )
+        .expect("bc plan");
+        let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+        let app_meta = create_union_capability(
+            &mut client,
+            &admin_meta,
+            GATE_BC_LINEAGE,
+            &parent_raw,
+            &cand_raw,
+            0x35,
+        )
+        .await;
+        // Base row: Item(id=1, next_id=100)
+        exec_save_bc_item(&mut client, &app_meta, Some(1), "col-1", 1, 100, "first").await;
+        fixture.stop(&mut primary);
+
+        let op_id = operation_id(0x36);
+        let pre_abort_point = {
+            let ports = open_primary_ports(&fixture.database("primary"));
+            let shared_ports = ports.shared_ports();
+            let (maintenance, _) = RedbMaintenanceStorage::open(
+                fixture.database("primary"),
+                fixture.backups("primary"),
+            )
+            .expect("open maintenance");
+            let init_receipt =
+                build_online_receipt(lineage.database_id(), op_id, &plan, &cand_bytes, &mig_bytes);
+            let snapped = RedbOnlineMigrationController::accept_and_snapshot(
+                &maintenance,
+                &shared_ports,
+                &init_receipt,
+                &cand_bytes,
+                &mig_bytes,
+                &build_metadata(),
+            )
+            .expect("accept_and_snapshot bc");
+            let mut stage = RedbOnlineMigrationController::open_stage(
+                &maintenance,
+                op_id,
+                RedbCommitProfile::Standard,
+            )
+            .expect("open bc stage");
+            while let MigrationBackfillStepOutcome::BatchApplied { .. } =
+                MigrationCoordinator::backfill_step(&plan, &mut stage).expect("bc backfill")
+            {
+            }
+            drop(stage);
+            RedbOnlineMigrationController::transition_phase(
+                &maintenance,
+                op_id,
+                OnlineMigrationPhaseV1::Paused,
+            )
+            .expect("pause bc");
+            snapped.anchor_v3_point().expect("anchor point")
+        };
+
+        // Write live v1 colliding delta: Item(id=2, next_id=100) -> collides with Item(next_id=100)!
+        let mut primary = fixture.start("primary", None);
+        let mut client = fixture.client("primary").await;
+        exec_save_bc_item(&mut client, &app_meta, Some(1), "col-2", 2, 100, "collide").await;
+        fixture.stop(&mut primary);
+
+        {
+            let ports = open_primary_ports(&fixture.database("primary"));
+            let shared_ports = ports.shared_ports();
+            let (maintenance, _) = RedbMaintenanceStorage::open(
+                fixture.database("primary"),
+                fixture.backups("primary"),
+            )
+            .expect("open maintenance");
+            RedbOnlineMigrationController::transition_phase(
+                &maintenance,
+                op_id,
+                OnlineMigrationPhaseV1::CatchingUp,
+            )
+            .expect("resume CatchingUp bc");
+            let mut stage = RedbOnlineMigrationController::open_stage(
+                &maintenance,
+                op_id,
+                RedbCommitProfile::Standard,
+            )
+            .expect("open bc stage");
+            let point = stage.stage_delta_v3_point().expect("delta point");
+            let slice = shared_ports
+                .read_online_migration_delta_slice(lineage, point)
+                .expect("read collision slice");
+            let mut tracker = MigrationDeltaCatchUpTracker::new();
+            let finding =
+                MigrationDeltaCatchUpApplier::apply_slice(&plan, &mut stage, slice, &mut tracker)
+                    .expect_err("rekey target collision in live delta must fail closed");
+            assert_eq!(finding.code(), migration_finding_code::TARGET_COLLISION);
+            drop(stage);
+
+            let failed = RedbOnlineMigrationController::fail_closed(
+                &maintenance,
+                &shared_ports,
+                op_id,
+                ContractMigrationReceiptFailureV1::InvalidPredecessor,
+                Some(finding.code()),
+            )
+            .expect("fail_closed bc");
+            assert_eq!(failed.current_phase(), OnlineMigrationPhaseV1::FailedClosed);
+            assert!(
+                !fixture
+                    .root
+                    .path()
+                    .join(format!(".primary.redb.migration-{op_id}.stage"))
+                    .exists()
+            );
+
+            // Confirm `OnlineMigrationAbortV1` was emitted onto primary `Changelog V3`!
+            let post_slice = shared_ports
+                .read_online_migration_delta_slice(lineage, pre_abort_point)
+                .expect("read post-abort v3 slice");
+            let mut saw_abort_event = false;
+            for tx in post_slice.transactions() {
+                for ev in
+                    extract_online_migration_sync_events(tx.receipt()).expect("extract sync events")
+                {
+                    if let OnlineMigrationReplicationEventV1::Abort(abort) = ev
+                        && abort.operation_id() == op_id
+                    {
+                        saw_abort_event = true;
+                    }
+                }
+            }
+            assert!(
+                saw_abort_event,
+                "fail_closed must emit OnlineMigrationAbortV1 on Changelog V3 for followers"
+            );
+        }
+    }
+}
+
+// req: MIG-015, MIG-022, MIG-023
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_under_continuous_group_writes_with_zero_errors()
+ {
+    let fixture = ClusterFixture::new("gate-a-zero-error");
+    let mut init_proc = fixture.start("primary", None);
+    fixture.stop(&mut init_proc);
+
+    let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
+    let mut primary = fixture.start("primary", None);
+    let mut admin_client = fixture.client("primary").await;
+
+    deploy_contract_source(&mut admin_client, &admin_meta, GATE_A_V1).await;
+    let repl_token = fixture
+        .create_replication_capability(&mut admin_client, &admin_meta)
+        .await;
+    fixture.configure_follower(lineage, &repl_token);
+
+    let parent_raw = compile_contract_source(GATE_A_V1).expect("compile v1");
+    let cand_raw = compile_contract_successor(GATE_A_V2, &parent_raw).expect("compile v2");
+    let mig_raw =
+        compile_migration_source(GATE_A_MIGRATION, &parent_raw, &cand_raw).expect("compile mig");
+    let cand_bytes = cand_raw.canonical_bytes().to_vec();
+    let parent_val = ValidatedContractBundle::from_compiler_bundle(parent_raw.clone()).expect("v1");
+    let cand_val = ValidatedContractBundle::from_compiler_bundle(cand_raw.clone()).expect("v2");
+    let plan = ValidatedMigrationPlan::from_artifacts(parent_val, cand_val, mig_raw).expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let app_meta = create_app_and_migration_capability(
+        &mut admin_client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &cand_raw,
+        0x41,
+    )
+    .await;
+
+    // Seed 85 base rows (> 64 mutations per backfill batch).
+    let mut app_client = fixture.client("primary").await;
+    for id in 1_u64..=85 {
+        exec_save_row(&mut app_client, &app_meta, Some(1), id, (id as i64) * 2).await;
+    }
+
+    // Boot attached follower and wait via RPC reads until follower replicates row 85 under v1.
+    let mut follower = fixture.start("follower", Some("follower"));
+    let mut follower_client = fixture.client("follower").await;
+    wait_until_entity_present(&mut follower_client, &app_meta, 1, 85, &[2]).await;
+    assert_eq!(
+        active_contract_version(&mut follower_client, &app_meta).await,
+        1
+    );
+
+    // Launch continuous Group-durability foreground v1 writer + reader across the entire online migration!
+    let stop_writer = Arc::new(AtomicBool::new(false));
+    let writer_stop_clone = Arc::clone(&stop_writer);
+    let writer_meta = app_meta.clone();
+    let (first_delta_tx, first_delta_rx) = tokio::sync::oneshot::channel();
+    let mut writer_client = fixture.client("primary").await;
+    let writer_handle = tokio::spawn(async move {
+        let mut next_id = 1_000_u64;
+        let mut updated_base_id = 1_u64;
+        let mut deleted_81 = false;
+        let mut first_signaled = Some(first_delta_tx);
+        let mut total_ops = 0_u64;
+        while !writer_stop_clone.load(Ordering::Acquire) || total_ops < 40 {
+            exec_save_row(
+                &mut writer_client,
+                &writer_meta,
+                Some(1),
+                next_id,
+                (next_id % 300) as i64,
+            )
+            .await;
+            exec_update_row(
+                &mut writer_client,
+                &writer_meta,
+                Some(1),
+                updated_base_id,
+                ((updated_base_id * 5) % 400) as i64,
+            )
+            .await;
+            if !deleted_81 {
+                exec_delete_row(&mut writer_client, &writer_meta, Some(1), 81).await;
+                deleted_81 = true;
+            }
+            let _ = read_row_i64_fields(&mut writer_client, &writer_meta, 1, &[2])
+                .await
+                .expect("foreground read must never fail across online migration");
+
+            next_id += 1;
+            updated_base_id = (updated_base_id % 80) + 1;
+            total_ops += 1;
+            if total_ops >= 8
+                && let Some(tx) = first_signaled.take()
+            {
+                let _ = tx.send(());
+            }
+            tokio::task::yield_now().await;
+        }
+        (next_id - 1, total_ops)
+    });
+
+    first_delta_rx.await.expect("foreground v1 writer active");
+
+    // Trigger online `ApplyContractMigration` while foreground v1 writes & reads are actively running!
+    let mig_op_id = operation_id(0x51);
+    let apply_resp = admin_client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: mig_op_id.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes.clone(),
+                migration_bundle: mig_bytes.clone(),
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+            },
+            &app_meta,
+        )
+        .await
+        .expect("ApplyContractMigration accepted online");
+    assert_eq!(
+        apply_resp.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+
+    // Poll `GetContractMigrationOperation` until `Succeeded` while the writer keeps hammering Primary!
+    let final_op = wait_for_migration_terminal(&mut admin_client, &app_meta, mig_op_id).await;
+    assert_eq!(
+        final_op.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "online migration must cut over to Succeeded; got {final_op:?}"
+    );
+
+    stop_writer.store(true, Ordering::Release);
+    let (max_written_id, total_ops) = writer_handle.await.expect(
+        "continuous v1 writer/reader must complete with zero errors across CutoverHoldGate",
+    );
+    assert!(total_ops >= 40);
+
+    // Primary is now at v2, and BOTH v1 (forward-shimmed, MIG-015) and v2 commands succeed!
+    assert_eq!(active_contract_version(&mut app_client, &app_meta).await, 2);
+    exec_save_row(&mut app_client, &app_meta, Some(1), 9_001, 123).await;
+    exec_save_row(&mut app_client, &app_meta, Some(2), 9_002, 234).await;
+
+    // Field 2 = `value`, Field 3 = `doubled`!
+    assert!(
+        read_row_i64_fields(&mut app_client, &app_meta, 81, &[2, 3])
+            .await
+            .is_none()
+    );
+    for check_id in [1_u64, 50, 85, 1_000, max_written_id, 9_001, 9_002] {
+        let fields = read_row_i64_fields(&mut app_client, &app_meta, check_id, &[2, 3])
+            .await
+            .unwrap_or_else(|| panic!("row {check_id} must exist on v2 primary"));
+        assert_eq!(
+            fields[1],
+            fields[0] * 2,
+            "row {check_id} must have doubled == value * 2"
+        );
+    }
+
+    // Prove MIG-023: attached follower staged in parallel and cut over atomically to v2 without restart!
+    wait_until_entity_present(&mut follower_client, &app_meta, 1, 9_002, &[2]).await;
+    assert_eq!(
+        active_contract_version(&mut follower_client, &app_meta).await,
+        2,
+        "attached follower must cut over atomically to contract v2"
+    );
+    assert!(
+        read_row_i64_fields(&mut follower_client, &app_meta, 81, &[2, 3])
+            .await
+            .is_none()
+    );
+    for check_id in [1_u64, 50, 85, 1_000, max_written_id, 9_001, 9_002] {
+        let f_fields = read_row_i64_fields(&mut follower_client, &app_meta, check_id, &[2, 3])
+            .await
+            .unwrap_or_else(|| panic!("row {check_id} must exist on v2 follower"));
+        assert_eq!(f_fields[1], f_fields[0] * 2);
+    }
+
+    // Cleanly stop follower and primary, then cold-restart primary to prove `locator.riffsnapshot` + startup validation!
+    fixture.stop(&mut follower);
+    fixture.stop(&mut primary);
+    let mut restarted_primary = fixture.start("primary", None);
+    let mut restarted_client = fixture.client("primary").await;
+    assert_eq!(
+        active_contract_version(&mut restarted_client, &app_meta).await,
+        2
+    );
+    let fields_9002 = read_row_i64_fields(&mut restarted_client, &app_meta, 9_002, &[2, 3])
+        .await
+        .expect("row 9002 survives cold restart");
+    assert_eq!(fields_9002, vec![234, 468]);
+    fixture.stop(&mut restarted_primary);
+}
+
+// req: MIG-015, MIG-022
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_daemon_gate_b_c_rekey_and_retire_fences_retired_predecessor_writes_while_preserving_outcomes()
+ {
+    let fixture = ClusterFixture::new("gate-bc-fence");
+    let mut init_proc = fixture.start("primary", None);
+    fixture.stop(&mut init_proc);
+
+    let (_, admin_meta) = fixture.seed_primary_bootstrap();
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+
+    deploy_contract_source(&mut client, &admin_meta, GATE_BC_V1).await;
+    let parent_raw = compile_contract_source(GATE_BC_V1).expect("bc v1");
+    let cand_raw = compile_contract_successor(GATE_BC_V2, &parent_raw).expect("bc v2");
+    let mig_raw =
+        compile_migration_source(GATE_BC_MIGRATION, &parent_raw, &cand_raw).expect("bc mig");
+    let cand_bytes = cand_raw.canonical_bytes().to_vec();
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(parent_raw.clone()).expect("val v1"),
+        ValidatedContractBundle::from_compiler_bundle(cand_raw.clone()).expect("val v2"),
+        mig_raw,
+    )
+    .expect("bc plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let app_meta = create_union_capability(
+        &mut client,
+        &admin_meta,
+        GATE_BC_LINEAGE,
+        &parent_raw,
+        &cand_raw,
+        0x61,
+    )
+    .await;
+
+    exec_save_bc_item(
+        &mut client,
+        &app_meta,
+        Some(1),
+        "idem-item-10",
+        10,
+        510,
+        "ten",
+    )
+    .await;
+    exec_save_legacy_note(&mut client, &app_meta, "idem-note-77", 77, "retire-me").await;
+
+    let mig_op_id = operation_id(0x62);
+    let apply_resp = client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: mig_op_id.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+            },
+            &app_meta,
+        )
+        .await
+        .expect("ApplyContractMigration Gate B/C");
+    assert_eq!(
+        apply_resp.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+
+    let final_op = wait_for_migration_terminal(&mut client, &app_meta, mig_op_id).await;
+    assert_eq!(final_op.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    assert_eq!(active_contract_version(&mut client, &app_meta).await, 2);
+
+    // MIG-015: Destructive Gate B/C advanced `v_floor = 2`, so new v1 writes MUST be rejected!
+    let fenced_err = client
+        .execute(
+            v1::ExecuteCommandRequest {
+                request_id: next_request_id(),
+                command_name: "SaveItem".into(),
+                expected_contract_version: Some(1),
+                input: Some(record_val(vec![
+                    ("idempotency_key", str_val("idem-fenced-v1")),
+                    ("id", u64_val(20)),
+                    ("next_id", u64_val(520)),
+                    ("label", str_val("blocked")),
+                ])),
+            },
+            &app_meta,
+        )
+        .await
+        .expect_err("retired v1 predecessor below v_floor must reject new writes");
+    assert!(
+        fenced_err.application_error().is_some() || fenced_err.public_error().is_some(),
+        "retired predecessor write must return typed error: {fenced_err:?}"
+    );
+
+    // MIG-015: Historical outcome resolution for pre-cutover v1 commands MUST remain available!
+    let resolved = client
+        .get_outcome(
+            v1::GetOutcomeRequest {
+                request_id: next_request_id(),
+                contract_lineage: GATE_BC_LINEAGE.into(),
+                command_name: "SaveItem".into(),
+                idempotency_key: "idem-item-10".into(),
+                outcome_uri: None,
+            },
+            &app_meta,
+        )
+        .await
+        .expect("GetOutcome for pre-cutover v1 command must succeed after destructive cutover");
+    assert!(matches!(
+        resolved.result,
+        Some(v1::get_outcome_response::Result::Found(_))
+    ));
+
+    // Rekeyed Item(510) exists at new key `510` and old key `10` is absent; v2 writes succeed!
+    let item_schema = &cand_raw.schema().entities()[0];
+    let entity_type_id = item_schema.id().get();
+    let non_pk_fields: Vec<u32> = item_schema
+        .record()
+        .fields()
+        .iter()
+        .map(|f| f.id())
+        .filter(|fid| item_schema.primary_key_fields().binary_search(fid).is_err())
+        .map(|fid| fid.get())
+        .collect();
+    assert!(
+        get_entity_raw(&mut client, &app_meta, entity_type_id, 10, &non_pk_fields)
+            .await
+            .is_none(),
+        "old key 10 must be removed after rekey"
+    );
+    assert!(
+        get_entity_raw(&mut client, &app_meta, entity_type_id, 510, &non_pk_fields)
+            .await
+            .is_some(),
+        "new rekeyed key 510 must exist on v2"
+    );
+    exec_save_bc_item(
+        &mut client,
+        &app_meta,
+        Some(2),
+        "idem-item-22",
+        22,
+        522,
+        "v2-ok",
+    )
+    .await;
+
+    fixture.stop(&mut primary);
+}
+
+// req: MIG-022, MIG-023
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_daemon_live_delta_violation_aborts_to_failed_closed_and_follower_discards_stage_without_disrupting_v1()
+ {
+    let fixture = ClusterFixture::new("delta-violation-abort");
+    let mut init_proc = fixture.start("primary", None);
+    fixture.stop(&mut init_proc);
+
+    let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+
+    deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
+    let repl_token = fixture
+        .create_replication_capability(&mut client, &admin_meta)
+        .await;
+    fixture.configure_follower(lineage, &repl_token);
+
+    let parent_raw = compile_contract_source(GATE_A_V1).expect("v1");
+    let cand_raw = compile_contract_successor(GATE_A_V2, &parent_raw).expect("v2");
+    let mig_raw = compile_migration_source(GATE_A_MIGRATION, &parent_raw, &cand_raw).expect("mig");
+    let cand_bytes = cand_raw.canonical_bytes().to_vec();
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(parent_raw).expect("val v1"),
+        ValidatedContractBundle::from_compiler_bundle(cand_raw.clone()).expect("val v2"),
+        mig_raw,
+    )
+    .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let app_meta = create_app_and_migration_capability(
+        &mut client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &cand_raw,
+        0x71,
+    )
+    .await;
+
+    for id in 1_u64..=10 {
+        exec_save_row(&mut client, &app_meta, Some(1), id, 10).await;
+    }
+    let mut follower = fixture.start("follower", Some("follower"));
+    let mut follower_client = fixture.client("follower").await;
+    wait_until_entity_present(&mut follower_client, &app_meta, 1, 10, &[2]).await;
+
+    // Row 99 violates v2 `invariant bounded_value: value < 1000`.
+    exec_save_row(&mut client, &app_meta, Some(1), 99, 5_000).await;
+
+    let mig_op_id = operation_id(0x72);
+    client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: mig_op_id.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+            },
+            &app_meta,
+        )
+        .await
+        .expect("accept doomed migration");
+
+    let terminal = wait_for_migration_terminal(&mut client, &app_meta, mig_op_id).await;
+    assert_eq!(
+        terminal.phase,
+        v1::ContractMigrationPhase::FailedClosed as i32,
+        "invariant violation must abort cleanly to FailedClosed"
+    );
+
+    // Primary AND Follower remain live on v1 and replicate subsequent v1 writes seamlessly!
+    assert_eq!(active_contract_version(&mut client, &app_meta).await, 1);
+    exec_save_row(&mut client, &app_meta, Some(1), 101, 42).await;
+    wait_until_entity_present(&mut follower_client, &app_meta, 1, 101, &[2]).await;
+    assert_eq!(
+        active_contract_version(&mut follower_client, &app_meta).await,
+        1
+    );
+
+    fixture.stop(&mut follower);
+    fixture.stop(&mut primary);
+}
+
+// req: MIG-022
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daemon_restart() {
+    let fixture = ClusterFixture::new("catching-up-restart");
+    let mut init_proc = fixture.start("primary", None);
+    fixture.stop(&mut init_proc);
+
+    let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+
+    deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
+    let parent_raw = compile_contract_source(GATE_A_V1).expect("v1");
+    let cand_raw = compile_contract_successor(GATE_A_V2, &parent_raw).expect("v2");
+    let mig_raw = compile_migration_source(GATE_A_MIGRATION, &parent_raw, &cand_raw).expect("mig");
+    let cand_bytes = cand_raw.canonical_bytes().to_vec();
+    let parent_val = ValidatedContractBundle::from_compiler_bundle(parent_raw).expect("val v1");
+    let cand_val = ValidatedContractBundle::from_compiler_bundle(cand_raw.clone()).expect("val v2");
+    let plan = ValidatedMigrationPlan::from_artifacts(parent_val, cand_val, mig_raw).expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let app_meta = create_app_and_migration_capability(
+        &mut client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &cand_raw,
+        0x81,
+    )
+    .await;
+
+    for id in 1_u64..=20 {
+        exec_save_row(&mut client, &app_meta, Some(1), id, (id as i64) * 4).await;
+    }
+    fixture.stop(&mut primary);
+
+    // Stage online migration at anchor_seq = 20, backfill, pause while writing real delta commits!
+    let mig_op_id = operation_id(0x82);
+    {
+        let ports = open_primary_ports(&fixture.database("primary"));
+        let shared_ports = ports.shared_ports();
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(fixture.database("primary"), fixture.backups("primary"))
+                .expect("open maintenance");
+        let init_receipt = build_online_receipt(
+            lineage.database_id(),
+            mig_op_id,
+            &plan,
+            &cand_bytes,
+            &mig_bytes,
+        );
+        RedbOnlineMigrationController::accept_and_snapshot(
+            &maintenance,
+            &shared_ports,
+            &init_receipt,
+            &cand_bytes,
+            &mig_bytes,
+            &build_metadata(),
+        )
+        .expect("accept_and_snapshot");
+        let mut stage = RedbOnlineMigrationController::open_stage(
+            &maintenance,
+            mig_op_id,
+            RedbCommitProfile::Standard,
+        )
+        .expect("open stage");
+        while let MigrationBackfillStepOutcome::BatchApplied { .. } =
+            MigrationCoordinator::backfill_step(&plan, &mut stage).expect("backfill")
+        {}
+        drop(stage);
+        RedbOnlineMigrationController::transition_phase(
+            &maintenance,
+            mig_op_id,
+            OnlineMigrationPhaseV1::Paused,
+        )
+        .expect("Paused");
+    }
+
+    // Boot primary to write post-anchor v1 delta commits (201, 202), then stop and mark receipt `CatchingUp`!
+    let mut mid_primary = fixture.start("primary", None);
+    let mut mid_client = fixture.client("primary").await;
+    exec_save_row(&mut mid_client, &app_meta, Some(1), 201, 55).await;
+    exec_save_row(&mut mid_client, &app_meta, Some(1), 202, 66).await;
+    fixture.stop(&mut mid_primary);
+
+    {
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(fixture.database("primary"), fixture.backups("primary"))
+                .expect("open maintenance");
+        RedbOnlineMigrationController::transition_phase(
+            &maintenance,
+            mig_op_id,
+            OnlineMigrationPhaseV1::CatchingUp,
+        )
+        .expect("CatchingUp");
+    }
+
+    // Boot real `riffdbd`: `reconcile_and_spawn_online_migration_if_active` must resume CatchingUp -> CuttingOver -> Succeeded!
+    let mut resumed_primary = fixture.start("primary", None);
+    let mut resumed_client = fixture.client("primary").await;
+    let final_op = wait_for_migration_terminal(&mut resumed_client, &app_meta, mig_op_id).await;
+    assert_eq!(
+        final_op.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "resumed CatchingUp migration failed: {final_op:?}"
+    );
+    assert_eq!(
+        active_contract_version(&mut resumed_client, &app_meta).await,
+        2
+    );
+
+    assert_eq!(
+        read_row_i64_fields(&mut resumed_client, &app_meta, 201, &[2, 3]).await,
+        Some(vec![55, 110])
+    );
+    assert_eq!(
+        read_row_i64_fields(&mut resumed_client, &app_meta, 202, &[2, 3]).await,
+        Some(vec![66, 132])
+    );
+    fixture.stop(&mut resumed_primary);
+}
+
+// ============================================================================
+// Cluster & Storage Fixture Helpers
+// ============================================================================
+
+struct ReservedPort {
+    port: u16,
+    reservation: PathBuf,
+}
+
+impl Drop for ReservedPort {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.reservation);
+    }
+}
+
+struct ClusterFixture {
+    root: ScratchDir,
+    primary: ReservedPort,
+    follower: ReservedPort,
+}
+
+impl ClusterFixture {
+    fn new(label: &str) -> Self {
+        let root = ScratchDir::new(label).expect("scratch dir");
+        let reservation_root = root
+            .path()
+            .parent()
+            .expect("scratch parent")
+            .join("online-cutover-port-reservations-v1");
+        let (p_listener, primary) = reserve_non_ephemeral_listener(&reservation_root, None);
+        let (f_listener, follower) =
+            reserve_non_ephemeral_listener(&reservation_root, Some(primary.port));
+        drop(p_listener);
+        drop(f_listener);
+        let fixture = Self {
+            root,
+            primary,
+            follower,
+        };
+        for (name, bytes) in [
+            ("capability.keys", CAPABILITY_KEYS),
+            ("idempotency.keys", IDEMPOTENCY_KEYS),
+            (
+                "tls.key",
+                include_bytes!("../../crates/riffdb-server/tests/fixtures/localhost-key.pem")
+                    .as_slice(),
+            ),
+            (
+                "tls.crt",
+                include_bytes!("../../crates/riffdb-server/tests/fixtures/localhost-cert.pem")
+                    .as_slice(),
+            ),
+            (
+                "ca.crt",
+                include_bytes!("../../crates/riffdb-server/tests/fixtures/test-ca.pem").as_slice(),
+            ),
+        ] {
+            write_protected(&fixture.root.path().join(name), bytes);
+        }
+        for role in ["primary", "follower"] {
+            fs::create_dir_all(fixture.backups(role)).expect("backups dir");
+            fs::create_dir_all(fixture.projections(role)).expect("projections dir");
+            fs::write(fixture.config(role), fixture.render_config(role)).expect("write config");
+        }
+        fixture
+    }
+
+    fn database(&self, role: &str) -> PathBuf {
+        self.root.path().join(format!("{role}.redb"))
+    }
+
+    fn backups(&self, role: &str) -> PathBuf {
+        self.root.path().join(format!("{role}-backups"))
+    }
+
+    fn projections(&self, role: &str) -> PathBuf {
+        self.root.path().join(format!("{role}-projections"))
+    }
+
+    fn config(&self, role: &str) -> PathBuf {
+        self.root.path().join(format!("{role}.toml"))
+    }
+
+    fn endpoint(&self, role: &str) -> String {
+        let port = if role == "primary" {
+            self.primary.port
+        } else {
+            self.follower.port
+        };
+        format!("https://127.0.0.1:{port}")
+    }
+
+    fn render_config(&self, role: &str) -> String {
+        let root = self.root.path();
+        let port = if role == "primary" {
+            self.primary.port
+        } else {
+            self.follower.port
+        };
+        // Uses production default `CoordinatorDurability::Group` (`RedbCommitProfile::Standard`).
+        format!(
+            r#"[server]
+database = {database:?}
+environment = {ENVIRONMENT:?}
+audience = {AUDIENCE:?}
+capability_keys = {capability:?}
+idempotency_keys = {idempotency:?}
+[server.application_listener]
+mode = "direct_tls"
+listen = "127.0.0.1:{port}"
+public_endpoint = {endpoint:?}
+certificate_chain = {certificate:?}
+private_key = {key:?}
+[maintenance]
+backup_root = {backups:?}
+projections_root = {projections:?}
+"#,
+            database = self.database(role),
+            capability = root.join("capability.keys"),
+            idempotency = root.join("idempotency.keys"),
+            endpoint = self.endpoint(role),
+            certificate = root.join("tls.crt"),
+            key = root.join("tls.key"),
+            backups = self.backups(role),
+            projections = self.projections(role),
+        )
+    }
+
+    fn configure_follower(&self, lineage: ChangelogLineageV3, token: &str) {
+        let root = self.root.path();
+        write_protected(&root.join("replication.token"), token.as_bytes());
+        let source = format!(
+            r#"
+[server.replication_source]
+endpoint = {endpoint:?}
+trust_root = {trust:?}
+server_name = "127.0.0.1"
+credential_file = {credential:?}
+database = "default"
+database_id = "{database}"
+history_incarnation = {incarnation}
+leadership_epoch = {epoch}
+hold_id = "01010101010101010101010101010101"
+"#,
+            endpoint = self.endpoint("primary"),
+            trust = root.join("ca.crt"),
+            credential = root.join("replication.token"),
+            database = lineage.database_id(),
+            incarnation = lineage.history_incarnation(),
+            epoch = lineage.leadership_epoch().get(),
+        );
+        fs::write(
+            self.config("follower"),
+            self.render_config("follower") + &source,
+        )
+        .expect("write follower config");
+    }
+
+    fn start(&self, role: &str, mode: Option<&str>) -> ChildProcessController {
+        let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
+            .expect("riffdbd bin")
+            .clear_environment()
+            .arg("--config")
+            .expect("arg")
+            .arg(self.config(role))
+            .expect("config arg");
+        if let Some(mode) = mode {
+            spec = spec
+                .arg("--mode")
+                .expect("mode")
+                .arg(mode)
+                .expect("mode val");
+        }
+        spec = spec
+            .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
+            .expect("failure evidence env");
+        let proc = ChildProcessController::spawn(&spec).expect("spawn riffdbd");
+        let ready = proc
+            .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+            .expect("riffdbd ready");
+        assert!(ready.starts_with("riffdbd-ready-v1\t"));
+        proc
+    }
+
+    fn stop(&self, proc: &mut ChildProcessController) {
+        let exit = proc
+            .shutdown_cleanly(b"shutdown\n", RPC_TIMEOUT)
+            .expect("clean daemon shutdown");
+        assert!(exit.status.success());
+    }
+
+    async fn client(&self, role: &str) -> RiffDbClient {
+        let tls = TlsClientConfig::new(
+            CanonicalHttpsEndpoint::parse(&self.endpoint(role)).expect("endpoint"),
+            ProtectedFilePath::new(self.root.path().join("ca.crt")).expect("ca"),
+            TlsServerIdentity::parse("127.0.0.1").expect("identity"),
+            Duration::from_secs(5),
+            RPC_TIMEOUT,
+            NonZeroU32::MIN,
+            NonZeroU32::MIN,
+        )
+        .expect("tls config");
+        RiffDbClient::connect_verified_tls(&tls)
+            .await
+            .expect("connect riffdb client")
+    }
+
+    fn seed_primary_bootstrap(&self) -> (ChangelogLineageV3, CallMetadata) {
+        let mut ports = open_primary_ports(&self.database("primary"));
+        let lineage = ports
+            .published_changelog_snapshot_v3()
+            .expect("v3")
+            .authoritative_state_v3()
+            .expect("state")
+            .history()
+            .lineage();
+        let keys = CapabilityDigestKeyProvider::parse_document(CAPABILITY_KEYS).expect("keys");
+        let issued = issue_capability_token(&SystemEntropy, &keys).expect("issue token");
+        let token = std::str::from_utf8(issued.text().expose_secret())
+            .expect("utf8")
+            .to_owned();
+        let cap_id = capability_id(1);
+        let grant = CapabilityGrantV1::new(
+            TenantScope::Global,
+            PartitionScopeV1::All,
+            CapabilityPermissionsV1::new(
+                [
+                    CapabilityPermissionKindV1::AdministerCapabilities,
+                    CapabilityPermissionKindV1::DeployContract,
+                    CapabilityPermissionKindV1::ReadContract,
+                    CapabilityPermissionKindV1::ReadHealth,
+                    CapabilityPermissionKindV1::ReadStatistics,
+                ]
+                .into_iter()
+                .map(|k| CapabilityPermissionV1::unparameterized(k).expect("perm"))
+                .collect(),
+            )
+            .expect("perms"),
+            vec![],
+            NonZeroU16::new(500).expect("scan rows"),
+            vec![],
+        )
+        .expect("grant");
+        let created = now_ts();
+        let intent = CapabilityBootstrapIntentV1::new(
+            cap_id,
+            CapabilityRequestedRecordV1::new(
+                lineage.database_id(),
+                Environment::new(ENVIRONMENT).expect("env"),
+                ActorId::new("cutover-matrix-admin").expect("actor"),
+                ActorKind::Human,
+                NonZeroU32::new(3600).expect("ttl"),
+                vec![Audience::new(AUDIENCE).expect("aud")],
+                grant,
+            )
+            .expect("req record"),
+            BootstrapDigestCandidatesV1::new(vec![issued.digest()], issued.digest())
+                .expect("digests"),
+            created,
+            Timestamp::new(created.seconds() + 3600, 0).expect("exp"),
+            BootstrapServiceAuditStartV1::new(
+                RequestId::from_bytes(next_request_id().try_into().expect("16")).expect("req id"),
+                created,
+                ServiceIngressKindV1::Grpc,
+                ServiceAuditTargetsV1::new([ServiceAuditTargetV1::Capability(cap_id)])
+                    .expect("targets"),
+                None,
+            )
+            .expect("audit"),
+        )
+        .expect("bootstrap intent");
+        assert!(matches!(
+            ports.bootstrap_capability(&intent).expect("bootstrap"),
+            CapabilityBootstrapResult::BootstrapCreated { .. }
+        ));
+        (
+            lineage,
+            CallMetadata::authenticated(BearerCredential::new(&token).expect("bearer")),
+        )
+    }
+
+    async fn create_replication_capability(
+        &self,
+        client: &mut RiffDbClient,
+        admin: &CallMetadata,
+    ) -> String {
+        let resp = client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: next_request_id(),
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: capability_id(2).as_bytes().to_vec(),
+                    principal_id: "cutover-matrix-follower".into(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec![AUDIENCE.into()],
+                    grant: Some(v1::CapabilityGrant {
+                        tenant_scope: Some(v1::TenantScope {
+                            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                        }),
+                        partition_scope: Some(v1::PartitionScope {
+                            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                        }),
+                        permissions: vec![v1::CapabilityPermission {
+                            permission: Some(
+                                v1::capability_permission::Permission::ReplicateChangelog(
+                                    v1::Unit {},
+                                ),
+                            ),
+                        }],
+                        max_scan_rows: 100,
+                        ..Default::default()
+                    }),
+                },
+                admin,
+            )
+            .await
+            .expect("create replication capability");
+        let Some(v1::create_capability_response::Result::Normal(normal)) = resp.result else {
+            panic!("expected normal capability");
+        };
+        let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result
+        else {
+            panic!("expected created capability");
+        };
+        created.token
+    }
+}
+
+fn open_primary_ports(path: &Path) -> RedbOperationalPorts {
+    let store = RedbStore::open(path).expect("open store");
+    let mut session = store
+        .begin_structural_evidence(startup_inputs())
+        .expect("begin structural");
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    let end = loop {
+        match session
+            .read_structural_evidence(cursor, EvidencePageLimit::new(64).expect("limit"))
+            .expect("page")
+        {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                assert!(findings.is_empty(), "findings: {findings:?}");
+                cursor = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (history, history_end) = validate_catalog_history(&mut session)
+        .expect("catalog history")
+        .into_parts();
+    assert!(matches!(history, CatalogHistoryOutcome::Ready(_)));
+    let StructuralOpenOutcome::Clean(opened) = session.finish(end, history_end).expect("finish")
+    else {
+        panic!("expected clean structural open");
+    };
+    opened
+        .into_parts()
+        .3
+        .into_operational_after_catalog_validation()
+        .expect("operational ports")
+}
+
+async fn deploy_contract_source(client: &mut RiffDbClient, admin: &CallMetadata, source: &str) {
+    let _ = compile_contract_source(source).expect("test contract must compile cleanly");
+    let resp = client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: next_request_id(),
+                source: source.into(),
+                expected_active_version: None,
+                expected_active_bundle_hash: vec![],
+                expected_candidate_bundle_hash: vec![],
+                retire_serving_versions_before: None,
+            },
+            admin,
+        )
+        .await
+        .expect("deploy contract");
+    assert!(matches!(
+        resp.result,
+        Some(v1::deploy_contract_response::Result::Activated(_))
+    ));
+}
+
+async fn create_app_and_migration_capability(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    lineage: &str,
+    candidate_bundle: &riffdb_contract_ir::ContractBundle,
+    seed: u8,
+) -> CallMetadata {
+    create_union_capability(
+        client,
+        admin,
+        lineage,
+        candidate_bundle,
+        candidate_bundle,
+        seed,
+    )
+    .await
+}
+
+async fn create_union_capability(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    lineage: &str,
+    parent_bundle: &riffdb_contract_ir::ContractBundle,
+    candidate_bundle: &riffdb_contract_ir::ContractBundle,
+    seed: u8,
+) -> CallMetadata {
+    let mut cmd_ids = std::collections::BTreeSet::new();
+    for b in [parent_bundle, candidate_bundle] {
+        for c in b.commands() {
+            cmd_ids.insert(c.command_id().get());
+        }
+    }
+    let mut ent_fields: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
+        std::collections::BTreeMap::new();
+    for b in [parent_bundle, candidate_bundle] {
+        for e in b.schema().entities() {
+            let set = ent_fields.entry(e.id().get()).or_default();
+            for f in e.record().fields() {
+                set.insert(f.id().get());
+            }
+        }
+    }
+
+    // Canonical ascending tag order required by public_validation:
+    // 2 (ReadContract) < 5 (InvokeCommand) < 6 (ReadEntity) < 10 (ReadCommit) < 13 (ReadProvenance) < 26 (MigrateContract).
+    let mut permissions = vec![v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ReadContract(
+            v1::Unit {},
+        )),
+    }];
+    for cid in cmd_ids {
+        permissions.push(v1::CapabilityPermission {
+            permission: Some(v1::capability_permission::Permission::InvokeCommand(
+                v1::LineageScopedStableId {
+                    contract_lineage: lineage.into(),
+                    stable_id: cid,
+                },
+            )),
+        });
+    }
+    for eid in ent_fields.keys() {
+        permissions.push(v1::CapabilityPermission {
+            permission: Some(v1::capability_permission::Permission::ReadEntity(
+                v1::LineageScopedStableId {
+                    contract_lineage: lineage.into(),
+                    stable_id: *eid,
+                },
+            )),
+        });
+    }
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ReadCommit(
+            v1::Unit {},
+        )),
+    });
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ReadProvenance(
+            v1::Unit {},
+        )),
+    });
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::MigrateContract(
+            lineage.into(),
+        )),
+    });
+    let field_visibility = ent_fields
+        .into_iter()
+        .map(|(eid, fids)| v1::EntityFieldVisibility {
+            contract_lineage: lineage.into(),
+            entity_type_id: eid,
+            field_ids: fids.into_iter().collect(),
+            secret_field_ids: vec![],
+        })
+        .collect();
+
+    let resp = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: next_request_id(),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id(seed).as_bytes().to_vec(),
+                principal_id: "cutover-matrix-operator-app".into(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.into()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions,
+                    field_visibility,
+                    max_scan_rows: 500,
+                    ..Default::default()
+                }),
+            },
+            admin,
+        )
+        .await
+        .expect("create app+migration capability");
+    let Some(v1::create_capability_response::Result::Normal(normal)) = resp.result else {
+        panic!("expected normal capability");
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result else {
+        panic!("expected created capability");
+    };
+    CallMetadata::authenticated(BearerCredential::new(&created.token).expect("bearer"))
+}
+
+fn u64_val(v: u64) -> v1::Value {
+    v1::Value {
+        kind: Some(v1::value::Kind::U64Value(v)),
+    }
+}
+
+fn i64_val(v: i64) -> v1::Value {
+    v1::Value {
+        kind: Some(v1::value::Kind::I64Value(v)),
+    }
+}
+
+fn str_val(v: &str) -> v1::Value {
+    v1::Value {
+        kind: Some(v1::value::Kind::StringValue(v.into())),
+    }
+}
+
+fn record_val(mut fields: Vec<(&str, v1::Value)>) -> v1::Value {
+    fields.sort_by(|a, b| a.0.cmp(b.0));
+    v1::Value {
+        kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord {
+            fields: fields
+                .into_iter()
+                .map(|(name, value)| v1::ValueField {
+                    field_id: None,
+                    name: name.into(),
+                    value: Some(value),
+                })
+                .collect(),
+        })),
+    }
+}
+
+async fn exec_save_row(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    expected_version: Option<u64>,
+    id: u64,
+    value: i64,
+) {
+    let idem = format!("save-row-{id}-{value}");
+    let resp = client
+        .execute(
+            v1::ExecuteCommandRequest {
+                request_id: next_request_id(),
+                command_name: "SaveRow".into(),
+                expected_contract_version: expected_version,
+                input: Some(record_val(vec![
+                    ("idempotency_key", str_val(&idem)),
+                    ("id", u64_val(id)),
+                    ("value", i64_val(value)),
+                ])),
+            },
+            meta,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("SaveRow({id}) failed during online migration: {e:?}"));
+    assert!(resp.commit_sequence > 0);
+}
+
+async fn exec_update_row(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    expected_version: Option<u64>,
+    id: u64,
+    value: i64,
+) {
+    let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let idem = format!("upd-row-{id}-{seq}");
+    let resp = client
+        .execute(
+            v1::ExecuteCommandRequest {
+                request_id: next_request_id(),
+                command_name: "UpdateRow".into(),
+                expected_contract_version: expected_version,
+                input: Some(record_val(vec![
+                    ("idempotency_key", str_val(&idem)),
+                    ("id", u64_val(id)),
+                    ("value", i64_val(value)),
+                ])),
+            },
+            meta,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("UpdateRow({id}) failed during online migration: {e:?}"));
+    assert!(resp.commit_sequence > 0);
+}
+
+async fn exec_delete_row(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    expected_version: Option<u64>,
+    id: u64,
+) {
+    let idem = format!("del-row-{id}");
+    let resp = client
+        .execute(
+            v1::ExecuteCommandRequest {
+                request_id: next_request_id(),
+                command_name: "DeleteRow".into(),
+                expected_contract_version: expected_version,
+                input: Some(record_val(vec![
+                    ("idempotency_key", str_val(&idem)),
+                    ("id", u64_val(id)),
+                ])),
+            },
+            meta,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("DeleteRow({id}) failed during online migration: {e:?}"));
+    assert!(resp.commit_sequence > 0);
+}
+
+async fn exec_save_bc_item(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    expected_version: Option<u64>,
+    idem: &str,
+    id: u64,
+    next_id: u64,
+    label: &str,
+) {
+    let resp = client
+        .execute(
+            v1::ExecuteCommandRequest {
+                request_id: next_request_id(),
+                command_name: "SaveItem".into(),
+                expected_contract_version: expected_version,
+                input: Some(record_val(vec![
+                    ("idempotency_key", str_val(idem)),
+                    ("id", u64_val(id)),
+                    ("next_id", u64_val(next_id)),
+                    ("label", str_val(label)),
+                ])),
+            },
+            meta,
+        )
+        .await
+        .expect("SaveItem");
+    assert!(resp.commit_sequence > 0);
+}
+
+async fn exec_save_legacy_note(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    idem: &str,
+    note_id: u64,
+    body: &str,
+) {
+    let resp = client
+        .execute(
+            v1::ExecuteCommandRequest {
+                request_id: next_request_id(),
+                command_name: "SaveLegacyNote".into(),
+                expected_contract_version: Some(1),
+                input: Some(record_val(vec![
+                    ("idempotency_key", str_val(idem)),
+                    ("note_id", u64_val(note_id)),
+                    ("body", str_val(body)),
+                ])),
+            },
+            meta,
+        )
+        .await
+        .expect("SaveLegacyNote");
+    assert!(resp.commit_sequence > 0);
+}
+
+async fn read_row_i64_fields(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    id: u64,
+    field_ids: &[u32],
+) -> Option<Vec<i64>> {
+    let ent = get_entity_raw(client, meta, 1, id, field_ids).await?;
+    let mut out = Vec::with_capacity(field_ids.len());
+    let rec = ent.fields.expect("entity fields");
+    for fid in field_ids {
+        let vf = rec
+            .fields
+            .iter()
+            .find(|f| f.field_id == Some(*fid))
+            .unwrap_or_else(|| panic!("missing field_id {fid} on entity {id}: {rec:?}"));
+        let Some(v1::value::Kind::I64Value(val)) = vf.value.as_ref().and_then(|v| v.kind.as_ref())
+        else {
+            panic!("expected i64 field {fid} on entity {id}: {vf:?}");
+        };
+        out.push(*val);
+    }
+    Some(out)
+}
+
+async fn get_entity_raw(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    entity_type_id: u32,
+    id: u64,
+    field_ids: &[u32],
+) -> Option<v1::Entity> {
+    let resp = client
+        .get_entity(
+            v1::GetEntityRequest {
+                request_id: next_request_id(),
+                contract: Some(v1::ContractSelection {
+                    selection: Some(v1::contract_selection::Selection::Active(v1::Unit {})),
+                }),
+                entity_type_id,
+                entity_key: u64_entity_key_bytes(entity_type_id, id),
+                fields: Some(v1::FieldSelection {
+                    field_ids: field_ids.to_vec(),
+                }),
+            },
+            meta,
+        )
+        .await
+        .expect("GetEntity RPC must not fail");
+    match resp.result {
+        Some(v1::get_entity_response::Result::Found(ent)) => Some(ent),
+        _ => None,
+    }
+}
+
+async fn active_contract_version(client: &mut RiffDbClient, meta: &CallMetadata) -> u64 {
+    let resp = client
+        .get_active_contract(
+            v1::GetActiveContractRequest {
+                request_id: next_request_id(),
+            },
+            meta,
+        )
+        .await
+        .expect("GetActiveContract");
+    let Some(v1::get_active_contract_response::Result::Present(desc)) = resp.result else {
+        panic!("expected active contract");
+    };
+    desc.contract_version
+}
+
+async fn wait_until_entity_present(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    entity_type_id: u32,
+    id: u64,
+    field_ids: &[u32],
+) {
+    let deadline = std::time::Instant::now() + RPC_TIMEOUT;
+    loop {
+        match client
+            .get_entity(
+                v1::GetEntityRequest {
+                    request_id: next_request_id(),
+                    contract: Some(v1::ContractSelection {
+                        selection: Some(v1::contract_selection::Selection::Active(v1::Unit {})),
+                    }),
+                    entity_type_id,
+                    entity_key: u64_entity_key_bytes(entity_type_id, id),
+                    fields: Some(v1::FieldSelection {
+                        field_ids: field_ids.to_vec(),
+                    }),
+                },
+                meta,
+            )
+            .await
+        {
+            Ok(resp) => {
+                if matches!(resp.result, Some(v1::get_entity_response::Result::Found(_))) {
+                    return;
+                }
+            }
+            Err(err)
+                if err.public_error().map(|e| e.kind())
+                    == Some(PublicErrorKind::StorageUnavailable) =>
+            {
+                // Cold follower emits `riffdbd-ready-v1` while initial bootstrap download is attaching.
+            }
+            Err(err) => panic!("unexpected follower GetEntity error: {err:?}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for entity {id} to replicate"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn wait_for_migration_terminal(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    op_id: ContractMigrationOperationId,
+) -> v1::ContractMigrationOperation {
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        let resp = client
+            .get_contract_migration_operation(
+                v1::GetContractMigrationOperationRequest {
+                    request_id: next_request_id(),
+                    operation_id: op_id.as_bytes().to_vec(),
+                },
+                meta,
+            )
+            .await
+            .expect("GetContractMigrationOperation must succeed across online migration");
+        if let Some(v1::get_contract_migration_operation_response::Result::Found(op)) = resp.result
+            && matches!(
+                v1::ContractMigrationPhase::try_from(op.phase),
+                Ok(v1::ContractMigrationPhase::Succeeded
+                    | v1::ContractMigrationPhase::FailedClosed
+                    | v1::ContractMigrationPhase::FailedRolledBack)
+            )
+        {
+            return op;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for online migration {op_id} to reach terminal phase"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+fn write_protected(path: &Path, bytes: &[u8]) {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .expect("open protected file");
+    f.write_all(bytes).expect("write protected file");
+    f.sync_all().expect("sync protected file");
+}
+
+fn reserve_non_ephemeral_listener(
+    reservation_root: &Path,
+    exclude: Option<u16>,
+) -> (TcpListener, ReservedPort) {
+    const BASE_PORT: u32 = 10_000;
+    const PORT_SPAN: u32 = 22_000;
+    fs::create_dir_all(reservation_root).expect("create reservation root");
+    let pid_text = std::process::id().to_string();
+    let random = riffdb_client_rust::generate_request_id()
+        .expect("gen req id")
+        .into_bytes();
+    let seed = [random[12], random[13], random[14], random[15]];
+    let start = u32::from_le_bytes(seed) % PORT_SPAN;
+    for offset in 0..PORT_SPAN {
+        let candidate = u16::try_from(BASE_PORT + ((start + offset) % PORT_SPAN)).expect("port");
+        if Some(candidate) == exclude {
+            continue;
+        }
+        let reservation = reservation_root.join(format!("port-{candidate}.pid"));
+        let Ok(mut claim) = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&reservation)
+        else {
+            continue;
+        };
+        if claim.write_all(pid_text.as_bytes()).is_err() {
+            let _ = fs::remove_file(&reservation);
+            continue;
+        }
+        drop(claim);
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", candidate)) {
+            return (
+                listener,
+                ReservedPort {
+                    port: candidate,
+                    reservation,
+                },
+            );
+        }
+        let _ = fs::remove_file(&reservation);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port = listener.local_addr().expect("addr").port();
+    (
+        listener,
+        ReservedPort {
+            port,
+            reservation: reservation_root.join(format!("ephemeral-{port}-{}", std::process::id())),
+        },
+    )
+}

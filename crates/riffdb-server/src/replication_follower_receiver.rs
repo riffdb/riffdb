@@ -24,9 +24,11 @@ impl BootstrapReceiverBuildJob {
     /// publication into continuous tail custody. The first request attaches only
     /// after persisting a local acknowledgement at the manifest fence.
     pub async fn publish_and_follow(self, path: PathBuf) -> Result<FollowerReceiver, StorageError> {
+        let startup_inputs = self.inputs.clone();
         let (owner, manifest) = self.publish_owner(path).await?.separate();
         Ok(FollowerReceiver::new(
             owner,
+            startup_inputs,
             manifest.fence().history().lineage(),
             manifest.fence().hold_id(),
             Some(manifest),
@@ -57,6 +59,7 @@ impl BootstrapReceiverJobs {
             deadline: Instant::now() + LIFETIME,
         };
         let repository = owner.repository.clone();
+        let receiver_inputs = inputs.clone();
         let owner = run_step(owner, move |(), cancellation| {
             if bootstrap.is_some_and(|manifest| {
                 manifest.fence().history().lineage() != lineage
@@ -106,7 +109,13 @@ impl BootstrapReceiverJobs {
         })
         .await?;
         let (owner, attachment) = owner.separate();
-        Ok(FollowerReceiver::new(owner, lineage, hold_id, attachment))
+        Ok(FollowerReceiver::new(
+            owner,
+            receiver_inputs,
+            lineage,
+            hold_id,
+            attachment,
+        ))
     }
 }
 
@@ -118,6 +127,8 @@ impl BootstrapReceiverJobs {
 /// Neither durable progress nor this owner grants application serving readiness.
 pub struct FollowerReceiver {
     owner: Option<Custody<RedbFollowerApplier>>,
+    startup_inputs: StartupValidationInputs,
+    online_migration: Option<crate::follower_online_migration::FollowerOnlineMigrationTracker>,
     stream: Option<TailStream>,
     lineage: ChangelogLineageV3,
     hold_id: HoldId,
@@ -170,6 +181,7 @@ impl FollowerReceiver {
 
     fn new(
         owner: Custody<crate::startup::CheckedRedbFollowerStartup>,
+        startup_inputs: StartupValidationInputs,
         lineage: ChangelogLineageV3,
         hold_id: HoldId,
         attachment: Option<Manifest>,
@@ -192,6 +204,10 @@ impl FollowerReceiver {
         };
         Self {
             owner: Some(owner),
+            startup_inputs,
+            online_migration: Some(
+                crate::follower_online_migration::FollowerOnlineMigrationTracker::default(),
+            ),
             startup: Some(startup),
             source_head: None,
             #[cfg(test)]
@@ -522,9 +538,11 @@ impl FollowerReceiver {
         // storage step, without extending that connection's network lifetime.
         owner.deadline = Instant::now() + LIFETIME;
         let mut projection = self.projection.take().ok_or_else(busy)?;
+        let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
+        let startup_inputs = self.startup_inputs.clone();
         let source_head = bytes.source_head();
         let previous_head = self.source_head;
-        let returned = run_step(owner, move |mut applier, cancellation| {
+        let returned = run_step(owner, move |applier, cancellation| {
             let frame = ChangelogFrameV3::decode(&bytes).map_err(|_| corrupt())?;
             let covered = Point::from_receipt(frame.receipts().last().ok_or_else(corrupt)?)
                 .map_err(|_| corrupt())?;
@@ -536,22 +554,49 @@ impl FollowerReceiver {
                 receipt.attribution() != ChangelogAttributionV3::ReplicationSourceHold
             });
             let changes = projection.plan(&frame)?;
+            check_cancel(cancellation)?;
+            let (mut applier, applied, swapped_generation) = online_migration
+                .apply_frame_with_parallel_migration(
+                    applier,
+                    &bytes,
+                    &frame,
+                    &startup_inputs,
+                    cancellation,
+                )?;
             drop(frame);
             check_cancel(cancellation)?;
-            let applied = applier.apply_frame(&bytes)?;
-            check_cancel(cancellation)?;
-            let changed = projection.replay(&mut applier, changes, cancellation)?;
+            let changed = if swapped_generation {
+                projection = FollowerProjectionTail::default();
+                Vec::new()
+            } else {
+                projection.replay(&mut applier, changes, cancellation)?
+            };
             if applied != covered || applier.acknowledge_durable_position()? != applied {
                 return Err(corrupt());
             }
             let mut view = projection.capture_read_view(&applier)?;
             view.source_head = source_head;
-            Ok((applier, (applied, meaningful, projection, view, changed)))
+            Ok((
+                applier,
+                (
+                    applied,
+                    meaningful,
+                    swapped_generation,
+                    projection,
+                    online_migration,
+                    view,
+                    changed,
+                ),
+            ))
         })
         .await
         .map_err(storage)?;
-        let (mut owner, (applied, meaningful, projection, view, changed)) = returned.separate();
+        let (
+            mut owner,
+            (applied, meaningful, swapped_generation, projection, online_migration, view, changed),
+        ) = returned.separate();
         self.projection = Some(projection);
+        self.online_migration = Some(online_migration);
         if stream.claim_pending {
             owner = retire_scratch(owner).await.map_err(storage)?;
             self.attachment = None;
@@ -560,7 +605,7 @@ impl FollowerReceiver {
         }
         self.report_pending |= meaningful;
         stream.frames = stream.frames.saturating_add(1).min(REPORT_FRAMES);
-        if !self.report_pending || stream.frames < REPORT_FRAMES {
+        if !swapped_generation && (!self.report_pending || stream.frames < REPORT_FRAMES) {
             self.stream = Some(stream);
         }
         self.reads.publish(view, &changed).map_err(storage)?;

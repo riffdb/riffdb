@@ -23,6 +23,10 @@ use crate::{
     OfflineBackupManifestIdentityV1, StorageValueError,
 };
 
+#[path = "online_migration_delta.rs"]
+mod delta;
+pub use delta::*;
+
 const JOURNAL_V2_MAGIC: [u8; 8] = *b"RDBMGJV2";
 const JOURNAL_V2_FORMAT_VERSION: u16 = 1;
 const MAX_JOURNAL_V2_BYTES: usize = 512 * 1_024;
@@ -639,6 +643,9 @@ pub struct OnlineContractMigrationReceiptV1 {
     backup_manifest: Option<OfflineBackupManifestIdentityV1>,
     stage_identity: Option<[u8; 32]>,
     phase: OnlineMigrationPhaseV1,
+    delta_commits_applied: u64,
+    lag_commits: u64,
+    catch_up_lagging: bool,
     failure: Option<ContractMigrationReceiptFailureV1>,
     failure_finding_code: Option<String>,
     cutover_administration_sequence: Option<AdministrationSequence>,
@@ -691,6 +698,9 @@ impl OnlineContractMigrationReceiptV1 {
             backup_manifest: None,
             stage_identity: None,
             phase: OnlineMigrationPhaseV1::Snapshotting,
+            delta_commits_applied: 0,
+            lag_commits: 0,
+            catch_up_lagging: false,
             failure: None,
             failure_finding_code: None,
             cutover_administration_sequence: None,
@@ -773,6 +783,23 @@ impl OnlineContractMigrationReceiptV1 {
         Ok(self)
     }
 
+    /// Updates live `CatchingUp` delta progress and the structured `CatchUpLagging`
+    /// warning flag (`ADR-0352` Decision 1.3, `MIG-022`).
+    pub fn with_catch_up_progress(
+        mut self,
+        delta_commits_applied: u64,
+        lag_commits: u64,
+        catch_up_lagging: bool,
+    ) -> Result<Self, StorageValueError> {
+        if self.phase.is_terminal() || delta_commits_applied < self.delta_commits_applied {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.delta_commits_applied = delta_commits_applied;
+        self.lag_commits = lag_commits;
+        self.catch_up_lagging = catch_up_lagging;
+        Ok(self)
+    }
+
     /// Marks the migration terminal `Complete` with its assigned `AdministrationSequence`.
     pub fn mark_complete(
         mut self,
@@ -782,6 +809,8 @@ impl OnlineContractMigrationReceiptV1 {
             return Err(StorageValueError::InvalidShape);
         }
         self.phase = OnlineMigrationPhaseV1::Complete;
+        self.lag_commits = 0;
+        self.catch_up_lagging = false;
         self.cutover_administration_sequence = Some(sequence);
         Ok(self)
     }
@@ -925,6 +954,9 @@ impl OnlineContractMigrationReceiptV1 {
                 out.extend_from_slice(&seq.get().to_be_bytes());
             }
         }
+        out.extend_from_slice(&self.delta_commits_applied.to_be_bytes());
+        out.extend_from_slice(&self.lag_commits.to_be_bytes());
+        out.push(u8::from(self.catch_up_lagging));
         if out.len() + 4 > MAX_ONLINE_RECEIPT_V1_BYTES {
             return Err(StorageValueError::LimitExceeded);
         }
@@ -1086,6 +1118,13 @@ impl OnlineContractMigrationReceiptV1 {
             ),
             _ => return Err(StorageValueError::InvalidShape),
         };
+        let delta_commits_applied = reader.read_u64()?;
+        let lag_commits = reader.read_u64()?;
+        let catch_up_lagging = match reader.read_u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(StorageValueError::InvalidShape),
+        };
         reader.finish()?;
         Ok(Self {
             database_id,
@@ -1101,6 +1140,9 @@ impl OnlineContractMigrationReceiptV1 {
             backup_manifest,
             stage_identity,
             phase,
+            delta_commits_applied,
+            lag_commits,
+            catch_up_lagging,
             failure,
             failure_finding_code,
             cutover_administration_sequence,
@@ -1171,6 +1213,21 @@ impl OnlineContractMigrationReceiptV1 {
     #[must_use]
     pub const fn current_phase(&self) -> OnlineMigrationPhaseV1 {
         self.phase
+    }
+    /// Returns the cumulative number of delta commits replayed onto the stage.
+    #[must_use]
+    pub const fn delta_commits_applied(&self) -> u64 {
+        self.delta_commits_applied
+    }
+    /// Returns the latest observed commit lag (`live_seq - stage_seq`) during catch-up.
+    #[must_use]
+    pub const fn lag_commits(&self) -> u64 {
+        self.lag_commits
+    }
+    /// Returns whether live write saturation has prevented catch-up lag from converging (`ADR-0352`).
+    #[must_use]
+    pub const fn catch_up_lagging(&self) -> bool {
+        self.catch_up_lagging
     }
     /// Returns the redacted failure classification, if `FailedClosed`.
     #[must_use]

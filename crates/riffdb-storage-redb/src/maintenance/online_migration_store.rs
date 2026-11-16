@@ -470,6 +470,11 @@ impl RedbMaintenanceStorage {
         let target_format_marker = crate::durable_format_marker_path(&self.database_file);
         self.hit(RedbMaintenanceFailpoint::BeforeTargetPublication, false)?;
         remove_regular_file_if_present(&target_format_marker)?;
+        remove_regular_file_if_present(&crate::journal::journal_path(&self.database_file))?;
+        remove_regular_file_if_present(&crate::journal::checkpoint_journal_path(
+            &self.database_file,
+        ))?;
+        remove_regular_file_if_present(&crate::journal::spare_journal_path(&self.database_file))?;
         self.database_parent_guard.sync()?;
         fs::rename(&stage, &self.database_file).map_err(io_unavailable)?;
         fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
@@ -479,10 +484,10 @@ impl RedbMaintenanceStorage {
             let target_derived = crate::store::derived_store_path(&self.database_file);
             fs::rename(&stage_derived, &target_derived).map_err(io_unavailable)?;
         }
+        let target_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
+        remove_regular_file_if_present(&target_locator)?;
         let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
         if stage_locator.try_exists().map_err(io_unavailable)? {
-            let target_locator =
-                crate::locator_snapshot::locator_snapshot_path(&self.database_file);
             fs::rename(&stage_locator, &target_locator).map_err(io_unavailable)?;
         }
         self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
@@ -503,6 +508,7 @@ impl RedbMaintenanceStorage {
         let stage_copying = stage.with_extension("stage.copying");
         remove_regular_file_if_present(&stage_copying)?;
         crate::store::discard_replaced_derived_sidecar(&stage)?;
+        crate::locator_snapshot::discard_locator_snapshot_files(&stage);
         for owned in crate::store::owned_store_files(&stage) {
             remove_regular_file_if_present(&owned)?;
         }

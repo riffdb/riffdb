@@ -142,6 +142,10 @@ path = "../../tests/writer_fail_fast.rs"
 name = "replication_follower"
 path = "../../tests/replication_follower.rs"
 
+[[test]]
+name = "online_migration_cutover_matrix"
+path = "../../tests/storage_recovery/online_migration_cutover_matrix.rs"
+
 [[bin]]
 name = "riffdbd"
 path = "src/main.rs"

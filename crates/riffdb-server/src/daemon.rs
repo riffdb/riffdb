@@ -173,6 +173,7 @@ enum RecoveryAttempt {
 struct ReadyGeneration {
     graph: RunningProductionGraph,
     routing: RuntimeRoutingState,
+    cutover_route: Arc<crate::cutover_hold_gate::CutoverHoldRoute>,
     transport: HostedGrpc,
     hosted_mcp: Option<HostedMcp>,
     hosted_http: Option<HostedHttp>,
@@ -194,6 +195,9 @@ struct ReconciledMaintenanceOperation {
 #[path = "daemon_archive.rs"]
 mod archive;
 pub(crate) use archive::ResumableMaintenanceReceipt;
+
+#[path = "daemon_online_migration.rs"]
+mod online_migration;
 
 pub(crate) enum InitialDatabaseAction {
     OpenCurrent,
@@ -768,7 +772,9 @@ async fn run_server(
         routing.clone(),
         Arc::clone(&maintenance_lifecycle),
     ));
-    let lifecycle_for_grpc: Arc<dyn GrpcLifecycleRoute> = lifecycle.clone();
+    let cutover_route =
+        crate::cutover_hold_gate::CutoverHoldRoute::new_initializing(lifecycle.clone());
+    let lifecycle_for_grpc: Arc<dyn GrpcLifecycleRoute> = cutover_route.clone();
     let limits = GrpcRequestLimits::new(REQUEST_DURATION_LIMIT)
         .map_err(|_| DaemonError::GrpcConfiguration)?;
     let application =
@@ -1003,6 +1009,7 @@ async fn run_server(
                     })
                     .map_err(DaemonError::Startup)?;
                 if receipt.source_database_id() != Some(startup.database_id()) {
+                    cutover_route.stop();
                     lifecycle.stop();
                     transport.drain_after_signal().await?;
                     return Err(DaemonError::MaintenanceDriver);
@@ -1011,6 +1018,7 @@ async fn run_server(
                     .await_restore_retry(receipt.operation_id(), receipt.input_hash())
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
                 drop(activator);
+                drop(cutover_route);
                 return run_restore_retry_until_ready(
                     &config,
                     started_at,
@@ -1033,6 +1041,7 @@ async fn run_server(
                 maintenance_lifecycle
                     .await_recovery_retry(receipt.operation_id(), receipt.input_hash())
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
+                drop(cutover_route);
                 return run_recovery_until_ready(
                     &config,
                     started_at,
@@ -1051,6 +1060,7 @@ async fn run_server(
                 maintenance_lifecycle
                     .enter_recovery_mode()
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
+                drop(cutover_route);
                 return run_recovery_until_ready(
                     &config,
                     started_at,
@@ -1066,6 +1076,7 @@ async fn run_server(
                 .await;
             }
             InitialDatabaseAction::FailClosed => {
+                cutover_route.stop();
                 lifecycle.stop();
                 transport.drain_after_signal().await?;
                 return Err(DaemonError::MaintenanceDriver);
@@ -1075,6 +1086,7 @@ async fn run_server(
     let build = match build_info(&startup) {
         Ok(build) => build,
         Err(source) => {
+            cutover_route.stop();
             lifecycle.stop();
             transport.drain_after_signal().await?;
             return Err(source);
@@ -1097,17 +1109,20 @@ async fn run_server(
     {
         Ok(graph) => graph,
         Err(source) => {
+            cutover_route.stop();
             lifecycle.stop();
             transport.drain_after_signal().await?;
             return Err(DaemonError::GraphBuild(source));
         }
     };
+    cutover_route.install_active(graph.active_generation_routes());
     let mut hosted_mcp = if maintenance_lifecycle.credential_retry_restore_available() {
         None
     } else {
         match config.mcp_listener() {
             Some(mcp_listener) => {
                 let Some(dependencies) = graph.hosted_mcp_dependencies() else {
+                    cutover_route.stop();
                     let mut no_hosted_mcp = None;
                     let mut no_hosted_http = None;
                     shutdown_before_ready(
@@ -1119,11 +1134,13 @@ async fn run_server(
                     .await?;
                     return Err(DaemonError::McpDependencies);
                 };
+                let dependencies = cutover_route.wrap_hosted_mcp_dependencies(dependencies);
                 match HostedMcp::bind_listener(mcp_listener, config.mcp_origins(), dependencies)
                     .await
                 {
                     Ok(hosted) => Some(hosted),
                     Err(source) => {
+                        cutover_route.stop();
                         let mut no_hosted_mcp = None;
                         let mut no_hosted_http = None;
                         shutdown_before_ready(
@@ -1145,10 +1162,12 @@ async fn run_server(
     } else {
         match config.http_listener() {
             Some(http_listener) => {
-                let dependencies = graph.hosted_http_dependencies();
+                let dependencies =
+                    cutover_route.wrap_hosted_http_dependencies(graph.hosted_http_dependencies());
                 match HostedHttp::bind_listener(http_listener, dependencies).await {
                     Ok(hosted) => Some(hosted),
                     Err(source) => {
+                        cutover_route.stop();
                         let mut no_hosted_http = None;
                         shutdown_before_ready(
                             graph,
@@ -1194,6 +1213,7 @@ async fn run_server(
             Some(hosted_http) => hosted_http.drain_after_signal().await,
             None => Ok(()),
         };
+        cutover_route.stop();
         let graph_result = graph.shutdown().await;
         if notification_stop_failed {
             return Err(DaemonError::NotificationShutdown);
@@ -1227,6 +1247,7 @@ async fn run_server(
         ReadyGeneration {
             graph,
             routing,
+            cutover_route,
             transport,
             hosted_mcp,
             hosted_http,
@@ -2096,6 +2117,62 @@ async fn run_multi_database_server(
     let mut shutdown_input = Some(shutdown_input);
     let (event_sender, mut event_receiver) =
         tokio::sync::mpsc::channel(riffdb_types::MAX_DATABASES_PER_PROCESS.saturating_mul(2));
+    for (database_index, graph_entry) in graphs.iter().enumerate() {
+        if graph_entry.maintenance_lifecycle.online_execution_enabled()
+            && let (Some(graph), Some(maintenance)) =
+                (graph_entry.graph.as_ref(), graph_entry.maintenance.as_ref())
+        {
+            let build = contract_migration_backup_build_metadata()
+                .map_err(|_| DaemonError::MaintenanceDriver)?;
+            let shared_ports = graph.shared_read_ports();
+            let storage = maintenance.storage();
+            let reconciled = {
+                let slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                let maint = slot
+                    .ordinary_ref()
+                    .map_err(|_| DaemonError::MaintenanceDriver)?;
+                riffdb_storage_redb::RedbOnlineMigrationController::reconcile_after_reopen(
+                    maint,
+                    &shared_ports,
+                    &build,
+                )
+                .map_err(DaemonError::MaintenanceStorage)?
+            };
+            if let Some(receipt) = reconciled {
+                match receipt.current_phase() {
+                    riffdb_storage_api::OnlineMigrationPhaseV1::Snapshotting
+                    | riffdb_storage_api::OnlineMigrationPhaseV1::Backfilling
+                    | riffdb_storage_api::OnlineMigrationPhaseV1::CatchingUp => {
+                        let _ = maintenance.claim_resumed_online_migration(
+                            receipt.database_id(),
+                            receipt.operation_id(),
+                        );
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let _ = tx.send(());
+                        let _ = event_sender
+                            .send(MultiDatabaseEvent::Maintenance {
+                                database_index,
+                                trigger: MaintenanceTrigger::OnlineContractMigrationApply {
+                                    operation_id: receipt.operation_id(),
+                                    start_ready: rx,
+                                },
+                            })
+                            .await;
+                    }
+                    riffdb_storage_api::OnlineMigrationPhaseV1::Paused => {
+                        let _ = maintenance.claim_resumed_online_migration(
+                            receipt.database_id(),
+                            receipt.operation_id(),
+                        );
+                    }
+                    riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
+                    | riffdb_storage_api::OnlineMigrationPhaseV1::Complete
+                    | riffdb_storage_api::OnlineMigrationPhaseV1::FailedClosed
+                    | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted => {}
+                }
+            }
+        }
+    }
     let mut monitors = Vec::with_capacity(graphs.len().saturating_mul(2));
     for (database_index, graph) in graphs.iter_mut().enumerate() {
         if let Some(mut receiver) = graph.promotion_receiver.take() {
@@ -2871,6 +2948,22 @@ async fn replace_multi_database_generation(
         }
         return Ok(());
     }
+    if generation.maintenance_lifecycle.online_execution_enabled()
+        && let MaintenanceTrigger::OnlineContractMigrationApply { operation_id, .. } = &trigger
+    {
+        return online_migration::run_multi_db_online_migration(
+            config,
+            database,
+            started_at,
+            generation,
+            routes,
+            hosted_mcp,
+            hosted_http,
+            recovery,
+            *operation_id,
+        )
+        .await;
+    }
     let offline_operation_id = trigger.offline_operation_id();
     let migration_operation_id = trigger.migration_operation_id();
     if offline_operation_id.is_some() == migration_operation_id.is_some() {
@@ -3201,6 +3294,7 @@ async fn run_ready_generations(
         .await
         .map_err(DaemonError::ShutdownSignal)?
     {
+        generation.cutover_route.stop();
         shutdown_before_ready(
             generation.graph,
             &mut generation.transport,
@@ -3211,6 +3305,7 @@ async fn run_ready_generations(
         return Ok(());
     }
     if publish_initial && let Err(source) = publish_readiness(generation.transport.endpoint()) {
+        generation.cutover_route.stop();
         shutdown_before_ready(
             generation.graph,
             &mut generation.transport,
@@ -3243,8 +3338,10 @@ async fn run_ready_generations(
         let retained_metrics = Some(generation.graph.metrics());
         let completion = match supervise_ready_process(
             config,
+            started_at,
             generation.graph,
             generation.routing,
+            &generation.cutover_route,
             generation.transport,
             &mut retained_hosted_mcp,
             generation.hosted_http,
@@ -3401,6 +3498,7 @@ async fn run_ready_generations(
             .await
             .map_err(DaemonError::ShutdownSignal)?
         {
+            generation.cutover_route.stop();
             shutdown_before_ready(
                 generation.graph,
                 &mut generation.transport,
@@ -3424,6 +3522,7 @@ async fn run_ready_generations(
                 .map_err(|_| DaemonError::MaintenanceDriver)?;
         }
         if let Err(source) = publish_readiness(generation.transport.endpoint()) {
+            generation.cutover_route.stop();
             shutdown_before_ready(
                 generation.graph,
                 &mut generation.transport,
@@ -3466,7 +3565,10 @@ fn normal_driver_request(
             MaintenanceDriverRequest::storage_scrub(request.operation_id()),
         ),
         MaintenanceTrigger::RecoveryRestore { .. }
-        | MaintenanceTrigger::ContractMigrationApply { .. } => Err(DaemonError::MaintenanceDriver),
+        | MaintenanceTrigger::ContractMigrationApply { .. }
+        | MaintenanceTrigger::OnlineContractMigrationApply { .. } => {
+            Err(DaemonError::MaintenanceDriver)
+        }
     }
 }
 
@@ -3680,6 +3782,7 @@ async fn run_restore_retry_until_ready(
         .await
         .map_err(DaemonError::ShutdownSignal)?
     {
+        generation.cutover_route.stop();
         shutdown_before_ready(
             generation.graph,
             &mut generation.transport,
@@ -4068,10 +4171,13 @@ async fn start_generation_with_hosted_mcp(
         routing.clone(),
         maintenance_lifecycle,
     ));
-    let lifecycle_for_grpc: Arc<dyn GrpcLifecycleRoute> = lifecycle.clone();
+    let cutover_route =
+        crate::cutover_hold_gate::CutoverHoldRoute::new_initializing(lifecycle.clone());
+    let lifecycle_for_grpc: Arc<dyn GrpcLifecycleRoute> = cutover_route.clone();
     let limits = match GrpcRequestLimits::new(REQUEST_DURATION_LIMIT) {
         Ok(limits) => limits,
         Err(_) => {
+            cutover_route.stop();
             if let Some(mut hosted) = existing_hosted_mcp.take() {
                 let _ = hosted.drain_after_signal().await;
             }
@@ -4083,6 +4189,7 @@ async fn start_generation_with_hosted_mcp(
     let mut transport = match HostedGrpc::bind(listener_config, &application) {
         Ok(transport) => transport,
         Err(source) => {
+            cutover_route.stop();
             if let Some(mut hosted) = existing_hosted_mcp.take() {
                 let _ = hosted.drain_after_signal().await;
             }
@@ -4106,6 +4213,7 @@ async fn start_generation_with_hosted_mcp(
     {
         Ok(graph) => graph,
         Err(source) => {
+            cutover_route.stop();
             lifecycle.stop();
             transport.drain_after_signal().await?;
             if let Some(mut hosted) = existing_hosted_mcp.take() {
@@ -4114,9 +4222,11 @@ async fn start_generation_with_hosted_mcp(
             return Err(DaemonError::GraphBuild(source));
         }
     };
+    cutover_route.install_active(graph.active_generation_routes());
     let mut hosted_mcp = match config.mcp_listener() {
         Some(mcp_listener) => {
             let Some(dependencies) = graph.hosted_mcp_dependencies() else {
+                cutover_route.stop();
                 let mut no_hosted_http = None;
                 shutdown_before_ready(
                     graph,
@@ -4127,10 +4237,12 @@ async fn start_generation_with_hosted_mcp(
                 .await?;
                 return Err(DaemonError::McpDependencies);
             };
+            let dependencies = cutover_route.wrap_hosted_mcp_dependencies(dependencies);
             if let Some(existing) = existing_hosted_mcp.take() {
                 match existing.replace(&DatabaseAlias::default_alias(), dependencies) {
                     Ok(()) => Some(existing),
                     Err(source) => {
+                        cutover_route.stop();
                         let mut failed_mcp = Some(existing);
                         let mut no_hosted_http = None;
                         shutdown_before_ready(
@@ -4149,6 +4261,7 @@ async fn start_generation_with_hosted_mcp(
                 {
                     Ok(hosted) => Some(hosted),
                     Err(source) => {
+                        cutover_route.stop();
                         let mut no_hosted_mcp = None;
                         let mut no_hosted_http = None;
                         shutdown_before_ready(
@@ -4172,9 +4285,12 @@ async fn start_generation_with_hosted_mcp(
     };
     let mut hosted_http = match config.http_listener() {
         Some(http_listener) => {
-            match HostedHttp::bind_listener(http_listener, graph.hosted_http_dependencies()).await {
+            let dependencies =
+                cutover_route.wrap_hosted_http_dependencies(graph.hosted_http_dependencies());
+            match HostedHttp::bind_listener(http_listener, dependencies).await {
                 Ok(hosted) => Some(hosted),
                 Err(source) => {
+                    cutover_route.stop();
                     let mut no_hosted_http = None;
                     shutdown_before_ready(
                         graph,
@@ -4218,6 +4334,7 @@ async fn start_generation_with_hosted_mcp(
             Some(hosted_http) => hosted_http.drain_after_signal().await,
             None => Ok(()),
         };
+        cutover_route.stop();
         let graph_result = graph.shutdown().await;
         if notification_stop_failed {
             return Err(DaemonError::NotificationShutdown);
@@ -4234,9 +4351,11 @@ async fn start_generation_with_hosted_mcp(
             DaemonError::HttpTransportEnded
         });
     }
+    drop(lifecycle);
     Ok(ReadyGeneration {
         graph,
         routing,
+        cutover_route,
         transport,
         hosted_mcp,
         hosted_http,
@@ -4336,8 +4455,10 @@ fn build_info_for_format(format_version: u32) -> Result<BuildInfo, DaemonError> 
 #[allow(clippy::too_many_arguments)]
 async fn supervise_ready_process(
     config: &ServerConfig,
-    graph: RunningProductionGraph,
-    routing: RuntimeRoutingState,
+    started_at: riffdb_types::Timestamp,
+    mut graph: RunningProductionGraph,
+    mut routing: RuntimeRoutingState,
+    cutover_route: &Arc<crate::cutover_hold_gate::CutoverHoldRoute>,
     mut transport: HostedGrpc,
     hosted_mcp: &mut Option<HostedMcp>,
     mut hosted_http: Option<HostedHttp>,
@@ -4349,6 +4470,15 @@ async fn supervise_ready_process(
     maintenance_receiver: &mut tokio::sync::mpsc::Receiver<MaintenanceTrigger>,
     recovery: &MaintenanceRecoveryController,
 ) -> Result<ReadyProcessCompletion, DaemonError> {
+    let mut online_migration_worker = if maintenance_lifecycle.online_execution_enabled() {
+        online_migration::reconcile_and_spawn_online_migration_if_active(
+            config,
+            &graph,
+            maintenance,
+        )?
+    } else {
+        None
+    };
     // Live diagnostic copies survive a later harness/daemon failure. They do
     // not run on the writer, change checkpoint selection, or replace the final
     // shutdown census. Preserve the same observer settings in compared arms.
@@ -4372,8 +4502,63 @@ async fn supervise_ready_process(
             completion = wait_for_hosted_http(&mut hosted_http) => {
                 Some(ReadyProcessTrigger::HttpTransport(completion))
             },
+            worker_outcome = wait_for_online_migration_worker(&mut online_migration_worker) => {
+                online_migration_worker = None;
+                let outcome = worker_outcome
+                    .map_err(|_| DaemonError::MaintenanceDriver)?
+                    .map_err(|()| DaemonError::MaintenanceDriver)?;
+                match outcome {
+                    crate::online_migration_driver::OnlineMigrationBackgroundOutcome::Paused => None,
+                    crate::online_migration_driver::OnlineMigrationBackgroundOutcome::TerminalWithoutCutover {
+                        operation_id,
+                    } => {
+                        let _ = maintenance.finish_migration(operation_id);
+                        None
+                    }
+                    crate::online_migration_driver::OnlineMigrationBackgroundOutcome::ReadyForCutover(
+                        prepared,
+                    ) => {
+                        (graph, routing) = online_migration::execute_single_db_online_cutover(
+                            config,
+                            started_at,
+                            graph,
+                            routing,
+                            cutover_route,
+                            maintenance_lifecycle,
+                            maintenance,
+                            recovery,
+                            *prepared,
+                        )
+                        .await?;
+                        None
+                    }
+                }
+            },
             trigger = maintenance_receiver.recv() => {
                 match trigger {
+                    Some(mut trigger @ MaintenanceTrigger::OnlineContractMigrationApply { .. })
+                        if maintenance_lifecycle.online_execution_enabled() =>
+                    {
+                        trigger
+                            .wait_for_start_ready()
+                            .await
+                            .map_err(|()| DaemonError::MaintenanceDriver)?;
+                        let operation_id = trigger
+                            .online_migration_operation_id()
+                            .ok_or(DaemonError::MaintenanceDriver)?;
+                        if let Some(previous) = online_migration_worker.take() {
+                            previous.cancel_and_join().await;
+                        }
+                        online_migration_worker = Some(
+                            online_migration::spawn_online_migration_for_trigger(
+                                config,
+                                &graph,
+                                maintenance,
+                                operation_id,
+                            )?,
+                        );
+                        None
+                    }
                     Some(mut trigger @ MaintenanceTrigger::CreateBackup { .. })
                         if maintenance_lifecycle.online_execution_enabled() =>
                     {
@@ -4527,6 +4712,9 @@ async fn supervise_ready_process(
             break trigger;
         }
     };
+    if let Some(worker) = online_migration_worker.take() {
+        worker.cancel_and_join().await;
+    }
     if let ReadyProcessTrigger::Maintenance(ref mut trigger) = trigger {
         trigger
             .wait_for_start_ready()
@@ -4622,6 +4810,7 @@ async fn supervise_ready_process(
             http_result.expect_err("a nonterminal HTTP result is an error"),
         ));
     }
+    cutover_route.stop();
     let graph_result = if maintenance_shutdown {
         tokio::time::sleep(Duration::from_millis(25)).await;
         graph
@@ -4877,6 +5066,16 @@ async fn wait_for_hosted_http(
 ) -> Result<(), HostedHttpStopError> {
     match hosted_http.as_mut() {
         Some(hosted_http) => hosted_http.completed().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_for_online_migration_worker(
+    worker: &mut Option<crate::online_migration_driver::RunningOnlineMigrationWorker>,
+) -> Result<Result<crate::online_migration_driver::OnlineMigrationBackgroundOutcome, ()>, JoinError>
+{
+    match worker.as_mut() {
+        Some(running) => (&mut running.join).await,
         None => std::future::pending().await,
     }
 }

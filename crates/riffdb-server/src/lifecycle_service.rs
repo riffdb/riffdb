@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use riffdb_api_grpc::{
-    GrpcDeploymentCompletion, GrpcLifecycleRoute, GrpcOfflineMaintenanceOperation,
-    classify_grpc_deployment_completion,
+    CutoverPermitAttempt, GrpcDeploymentCompletion, GrpcLifecycleRoute,
+    GrpcOfflineMaintenanceOperation, classify_grpc_deployment_completion,
 };
 use riffdb_catalog::ValidatedContractBundle;
 use riffdb_contract_ir::{CommandPlan, ExecutionClass};
@@ -105,10 +105,42 @@ macro_rules! delegate_operation {
                     $context: $context_type,
                     $request: $request_type,
                 ) -> ServiceFuture<'_, $result_type> {
-                    let Some(service) = self.admit(ServiceOperationV1::$operation) else {
-                        return unavailable();
-                    };
-                    Box::pin(async move { service.$method($context, $request).await })
+                    match self.route.try_acquire_cutover_permit() {
+                        None => {
+                            let Some(service) = self.admit(ServiceOperationV1::$operation) else {
+                                return unavailable();
+                            };
+                            Box::pin(async move { service.$method($context, $request).await })
+                        }
+                        Some(CutoverPermitAttempt::Immediate(guard)) => {
+                            let Some(service) = self.admit(ServiceOperationV1::$operation) else {
+                                drop(guard);
+                                return unavailable();
+                            };
+                            Box::pin(async move {
+                                let _guard = guard;
+                                service.$method($context, $request).await
+                            })
+                        }
+                        Some(CutoverPermitAttempt::Rejected(err)) => {
+                            Box::pin(async move { Err(err.into()) })
+                        }
+                        Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                            let route = Arc::clone(&self.route);
+                            Box::pin(async move {
+                                let _guard = match parked_fut.await {
+                                    Ok(guard) => guard,
+                                    Err(err) => return Err(err.into()),
+                                };
+                                let Some(service) =
+                                    route.admit_authenticated(ServiceOperationV1::$operation)
+                                else {
+                                    return Err(PublicError::storage_unavailable().into());
+                                };
+                                service.$method($context, $request).await
+                            })
+                        }
+                    }
                 }
             )*
         }
@@ -160,10 +192,37 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: GetActiveContractRequest,
     ) -> ServiceFuture<'_, GetActiveContractResult> {
-        let Some(service) = self.admit(ServiceOperationV1::GetActiveContract) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.get_active_contract(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::GetActiveContract) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.get_active_contract(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::GetActiveContract) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.get_active_contract(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::GetActiveContract)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.get_active_contract(context, request).await
+                })
+            }
+        }
     }
 
     fn get_contract_version(
@@ -571,10 +630,37 @@ impl DiscoveryApplication for LifecycleApplicationService {
         context: RequestContext,
         request: DiscoverCommandToolsRequest,
     ) -> ServiceFuture<'_, DiscoverCommandToolsResult> {
-        let Some(service) = self.admit(ServiceOperationV1::DiscoverCommandTools) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.discover_command_tools(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::DiscoverCommandTools) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.discover_command_tools(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::DiscoverCommandTools) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.discover_command_tools(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::DiscoverCommandTools)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.discover_command_tools(context, request).await
+                })
+            }
+        }
     }
 
     fn discover_resources(

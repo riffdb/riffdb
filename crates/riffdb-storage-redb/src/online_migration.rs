@@ -101,6 +101,16 @@ impl RedbOnlineMigrationController {
         if receipt.current_phase() != OnlineMigrationPhaseV1::Snapshotting {
             return Ok(receipt);
         }
+        let (candidate_bundle, migration_bundle) =
+            maintenance.read_online_contract_migration_artifacts(operation_id)?;
+        shared_ports.emit_online_migration_prepare_v3(
+            receipt.database_id(),
+            operation_id,
+            receipt.input_hash(),
+            receipt.artifacts(),
+            &candidate_bundle,
+            &migration_bundle,
+        )?;
         let (backup_name, _, identity, history) = maintenance
             .snapshot_online_contract_migration_backup(shared_ports, operation_id, build)?;
         if receipt.backup_manifest().is_none() {
@@ -347,6 +357,8 @@ impl RedbOnlineMigrationController {
         let current = maintenance
             .read_online_contract_migration_receipt(operation_id)?
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let _ =
+            shared_ports.emit_online_migration_abort_v3(current.database_id(), operation_id, None);
         let _ = shared_ports.release_online_migration_source_hold_v3(&current.source_hold_id());
         maintenance.discard_online_contract_migration_stage(operation_id)?;
         let aborted = current
@@ -370,6 +382,11 @@ impl RedbOnlineMigrationController {
         let current = maintenance
             .read_online_contract_migration_receipt(operation_id)?
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let _ = shared_ports.emit_online_migration_abort_v3(
+            current.database_id(),
+            operation_id,
+            Some(failure),
+        );
         let _ = shared_ports.release_online_migration_source_hold_v3(&current.source_hold_id());
         maintenance.discard_online_contract_migration_stage(operation_id)?;
         let failed = current

@@ -141,6 +141,9 @@ impl MigrationFinding {
                     .entity(entity)
                     .with_index(index)
             }
+            riffdb_storage_api::MigrationStageError::TargetCollision(entity) => {
+                Self::target_collision(entity)
+            }
             riffdb_storage_api::MigrationStageError::PendingAdmission => {
                 Self::new(migration_finding_code::PENDING_ADMISSION)
             }
@@ -921,6 +924,25 @@ impl ValidatedMigrationPlan {
         &self,
         row: StoredEntityRecordV1,
     ) -> Result<PreparedMigrationRow, MigrationFinding> {
+        self.prepare_row_inner(row, false)
+    }
+
+    /// Purely validates and prepares one live `Changelog V3` delta row during
+    /// online catch-up (`ADR-0352`, `MIG-022`), deriving the complete set of
+    /// predecessor and successor secondary index entries in $O(\text{entity\_indexes})$
+    /// even when the row's canonical fields are unchanged in `v2`.
+    pub fn prepare_delta_row(
+        &self,
+        row: StoredEntityRecordV1,
+    ) -> Result<PreparedMigrationRow, MigrationFinding> {
+        self.prepare_row_inner(row, true)
+    }
+
+    fn prepare_row_inner(
+        &self,
+        row: StoredEntityRecordV1,
+        force_all_indexes: bool,
+    ) -> Result<PreparedMigrationRow, MigrationFinding> {
         let entity_id = row.target().entity_type_id();
         let parent_entity = self
             .parent
@@ -1114,18 +1136,31 @@ impl ValidatedMigrationPlan {
             None
         };
         let partition = derive_partition(self, entity_id, &effective)?;
-        let obsolete_indexes =
-            derive_obsolete_indexes(self, &row, parent_entity, &parent_fields, changed)?;
+        let rebuild_all_indexes = changed || force_all_indexes;
+        let obsolete_indexes = derive_obsolete_indexes(
+            self,
+            &row,
+            parent_entity,
+            &parent_fields,
+            rebuild_all_indexes,
+        )?;
         let rebuilt_indexes = derive_indexes(
             self,
             candidate_entity,
             &target,
             &effective,
             &partition,
-            changed,
+            rebuild_all_indexes,
         )?;
-        let relationships = derive_relationships(self, entity_id, &target, &effective)?;
-        let unique_keys = derive_unique(self, candidate_entity, row.target(), &effective)?;
+        let relationships =
+            derive_relationships(self, entity_id, &target, &effective, force_all_indexes)?;
+        let unique_keys = derive_unique(
+            self,
+            candidate_entity,
+            row.target(),
+            &effective,
+            force_all_indexes,
+        )?;
         Ok(PreparedMigrationRow {
             source: row,
             post_image,
@@ -1236,6 +1271,155 @@ impl ValidatedMigrationPlan {
         })
     }
 
+    /// Validates outbound relationships and unique constraints in $O(1)$ per
+    /// delta-prepared row after a `MigrationDeltaCatchUpApplier` slice has been
+    /// written to the online stage (`ADR-0352`, `MIG-022`).
+    pub fn validate_delta_prepared_rows_post_apply<S: MigrationStagePort>(
+        &self,
+        stage: &S,
+        prepared_rows: &[PreparedMigrationRow],
+    ) -> Result<(), MigrationFinding> {
+        if prepared_rows.is_empty() {
+            return Ok(());
+        }
+        let unique_validation = stage
+            .migration_unique_validation(riffdb_storage_api::ContractMigrationArtifactsV1::new(
+                self.parent_bundle_hash(),
+                self.candidate_bundle_hash(),
+                self.migration_bundle_hash(),
+            ))
+            .map_err(MigrationFinding::from_stage_error)?;
+        for prepared in prepared_rows {
+            if prepared.is_retired() {
+                continue;
+            }
+            // Verify row still exists on stage (if a later transaction in the same
+            // slice deleted this target, its constraints no longer apply).
+            if !stage
+                .migration_target_exists(prepared.effective_target())
+                .map_err(MigrationFinding::from_stage_error)?
+            {
+                continue;
+            }
+            for relationship in prepared.relationships() {
+                if !stage
+                    .migration_target_exists(relationship.target())
+                    .map_err(MigrationFinding::from_stage_error)?
+                {
+                    return Err(MigrationFinding::from_stage_error(
+                        MigrationStageError::RelationshipMissing(
+                            relationship.source().entity_type_id(),
+                        ),
+                    ));
+                }
+            }
+            for unique in prepared.unique_keys() {
+                if let Some(reader) = unique_validation.as_ref() {
+                    let expected = prepared
+                        .rebuilt_indexes()
+                        .iter()
+                        .find(|entry| entry.key().index_id() == unique.index())
+                        .ok_or_else(artifact_mismatch)?;
+                    let prefix = riffdb_storage_api::StructurallyDecodedIndexRangePrefixV1::new(
+                        unique.index(),
+                        unique.prefix().to_vec(),
+                    )
+                    .map_err(|_| artifact_mismatch())?;
+                    reader
+                        .validate_unique_owner(unique.entity_type(), &prefix, expected)
+                        .map_err(MigrationFinding::from_stage_error)?;
+                } else {
+                    self.validate_successor_unique(stage, unique)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Derives reverse-index prefixes (`(source_entity, prefix)`) for all successor
+    /// relationships targeting `deleted_target`, allowing $O(1)$ inbound-reference
+    /// verification when a `v1` delta transaction deletes a row (`MIG-022`).
+    pub fn inbound_relationship_prefixes_for_deleted_target(
+        &self,
+        deleted_target: &EntityTarget,
+    ) -> Result<
+        Vec<(
+            EntityTypeId,
+            riffdb_storage_api::StructurallyDecodedIndexRangePrefixV1,
+        )>,
+        MigrationFinding,
+    > {
+        let entity_id = deleted_target.entity_type_id();
+        if self.retired_entities.contains(&entity_id) {
+            return Ok(Vec::new());
+        }
+        let schema = self.candidate.bundle().schema();
+        let Some(target_entity) = schema.entity(entity_id) else {
+            return Ok(Vec::new());
+        };
+        let mut inbound = schema
+            .relationships()
+            .iter()
+            .filter(|rel| rel.target_entity() == entity_id)
+            .peekable();
+        if inbound.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let target_key_values = target_entity
+            .primary_key()
+            .decode_entity(deleted_target.key())
+            .map_err(|_| {
+                MigrationFinding::new(migration_finding_code::INVALID_ROW).entity(entity_id)
+            })?;
+        let mut prefixes = Vec::new();
+        for relationship in inbound {
+            let source_entity = schema
+                .entity(relationship.source_entity())
+                .ok_or_else(artifact_mismatch)?;
+            let reverse_index = source_entity
+                .indexes()
+                .iter()
+                .find(|index| {
+                    index.fields().starts_with(relationship.source_fields())
+                        && index
+                            .encodings()
+                            .get(..relationship.source_fields().len())
+                            .is_some_and(|encodings| {
+                                encodings.iter().all(|encoding| {
+                                    *encoding == riffdb_contract_ir::IndexFieldEncodingV1::Canonical
+                                })
+                            })
+                })
+                .ok_or_else(artifact_mismatch)?;
+            let prefix_bytes = reverse_index
+                .key_schema()
+                .encode_index_prefix(&target_key_values)
+                .map_err(|_| artifact_mismatch())?;
+            let decoded_prefix = riffdb_storage_api::StructurallyDecodedIndexRangePrefixV1::new(
+                reverse_index.id(),
+                prefix_bytes.as_bytes().to_vec(),
+            )
+            .map_err(|_| artifact_mismatch())?;
+            prefixes.push((relationship.source_entity(), decoded_prefix));
+        }
+        Ok(prefixes)
+    }
+
+    /// Computes the $O(1)$ successor semantic validation digest from the stage's
+    /// incrementally witnessed live entity count (`ADR-0352`, `MIG-022`).
+    #[must_use]
+    pub fn delta_semantic_validation_digest(
+        &self,
+        live_entity_count: u64,
+    ) -> riffdb_types::ContractMigrationValidationDigest {
+        let mut bytes = Vec::with_capacity(32 * 3 + 8);
+        bytes.extend_from_slice(self.parent_bundle_hash().as_bytes());
+        bytes.extend_from_slice(self.candidate_bundle_hash().as_bytes());
+        bytes.extend_from_slice(self.migration_bundle_hash().as_bytes());
+        bytes.extend_from_slice(&live_entity_count.to_be_bytes());
+        hash_contract_migration_validation(&bytes)
+    }
+
     fn successor_stage_facts(
         &self,
         row: &StoredEntityRecordV1,
@@ -1268,8 +1452,9 @@ impl ValidatedMigrationPlan {
             })?;
         validate_record(self.candidate.bundle().schema(), entity, row)?;
         validate_all_invariants(entity, row.fields())?;
-        let relationships = derive_relationships(self, entity_id, row.target(), row.fields())?;
-        let unique_keys = derive_unique(self, entity, row.target(), row.fields())?;
+        let relationships =
+            derive_relationships(self, entity_id, row.target(), row.fields(), false)?;
+        let unique_keys = derive_unique(self, entity, row.target(), row.fields(), false)?;
         let rebuilt_indexes = if unique_keys.is_empty() {
             Vec::new()
         } else {
@@ -2461,6 +2646,7 @@ fn derive_relationships(
     entity: EntityTypeId,
     source: &EntityTarget,
     record: &CanonicalRecord,
+    include_all: bool,
 ) -> Result<Vec<MigrationRelationshipFact>, MigrationFinding> {
     plan.candidate
         .bundle()
@@ -2469,9 +2655,10 @@ fn derive_relationships(
         .iter()
         .filter(|relationship| {
             relationship.source_entity() == entity
-                && plan
-                    .added_relationships
-                    .contains(&(entity, relationship.name().to_owned()))
+                && (include_all
+                    || plan
+                        .added_relationships
+                        .contains(&(entity, relationship.name().to_owned())))
         })
         .map(|relationship| {
             let target_schema = plan
@@ -2514,6 +2701,7 @@ fn derive_unique(
     entity: &EntitySchema,
     source: &EntityTarget,
     record: &CanonicalRecord,
+    include_all: bool,
 ) -> Result<Vec<MigrationUniqueFact>, MigrationFinding> {
     plan.candidate
         .bundle()
@@ -2522,9 +2710,10 @@ fn derive_unique(
         .iter()
         .filter(|unique| {
             unique.source_entity() == entity.id()
-                && plan
-                    .added_unique
-                    .contains(&(entity.id(), unique.index_id()))
+                && (include_all
+                    || plan
+                        .added_unique
+                        .contains(&(entity.id(), unique.index_id())))
         })
         .map(|unique| {
             let index = entity
