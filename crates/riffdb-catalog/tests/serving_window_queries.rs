@@ -1008,3 +1008,40 @@ reactive ticket_watchers version 1 {
             .is_none()
     );
 }
+
+#[test]
+fn expanding_index_cover_preserves_serving_floor_and_shrinking_index_cover_closes_it() {
+    let chain = build_four_version_coexistence_chain();
+    let v4 = &chain[3];
+
+    let v5_expanded_src = V4_GATE_B_RENAME_CONTRACT
+        .replace("version 4", "version 5")
+        .replace(
+            "index by_org_priority (org_id, priority, ticket_id) cover (headline, state)",
+            "index by_org_priority (org_id, priority, ticket_id) cover (headline, state, severity)",
+        );
+    let v5_expanded = ValidatedContractBundle::from_compiler_bundle(
+        compile_contract_successor(&v5_expanded_src, v4.bundle())
+            .expect("compile cover-expanded v5"),
+    )
+    .expect("validate v5 expanded");
+    assert!(
+        transition_preserves_serving_floor(v4, &v5_expanded),
+        "expanding index cover(...) with identical key layout must preserve serving floor"
+    );
+
+    let v5_shrunk_src = V4_GATE_B_RENAME_CONTRACT
+        .replace("version 4", "version 5")
+        .replace(
+            "index by_org_priority (org_id, priority, ticket_id) cover (headline, state)",
+            "index by_org_priority (org_id, priority, ticket_id) cover (headline)",
+        );
+    let v5_shrunk = ValidatedContractBundle::from_compiler_bundle(
+        compile_contract_successor(&v5_shrunk_src, v4.bundle()).expect("compile cover-shrunk v5"),
+    )
+    .expect("validate v5 shrunk");
+    assert!(
+        !transition_preserves_serving_floor(v4, &v5_shrunk),
+        "shrinking index cover(...) must close predecessor serving floor"
+    );
+}

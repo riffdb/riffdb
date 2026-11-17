@@ -4231,14 +4231,16 @@ Options:
 
       --predecessor-pid <PID>
           Optional PID of the live predecessor daemon to stop cleanly before swapping files into place
+      --predecessor-systemd <user|system>
+          Optional systemd scope (`user` or `system`) managing `riffdbd.service` to stop cleanly before swapping files into place [possible values: user, system]
+      --tls-trust-root <PATH>
+
       --leadership-epoch <NONZERO_U64>
           Current leadership epoch on the live primary [default: 1]
-      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
 
       --max-cutover-lag <SEQUENCES>
           Maximum replication lag in sequences before entering RPO=0 cutover [default: 8]
-      --tls-server-name <SERVER_NAME>
-
       --tls-client-cert <PATH>
 
       --tls-client-key <PATH>

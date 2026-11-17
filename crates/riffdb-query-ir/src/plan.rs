@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use riffdb_contract_ir::{KeyPurpose, KeySchema};
 use riffdb_riffql_syntax::Cardinality;
 use riffdb_types::{
@@ -1484,9 +1486,61 @@ impl QueryWriterMaterializationV1 {
 /// Catalog-proved lineage materialization rules for one entity in a bound query program.
 #[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryIndexLineageRuleV1 {
+    index_id: riffdb_types::IndexId,
+    key_compatible_epochs: Vec<NonZeroU64>,
+    cover_compatible_epochs: Vec<NonZeroU64>,
+}
+
+impl QueryIndexLineageRuleV1 {
+    /// Constructs one checked per-index physical layout compatibility rule.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(
+        index_id: riffdb_types::IndexId,
+        mut key_compatible_epochs: Vec<NonZeroU64>,
+        mut cover_compatible_epochs: Vec<NonZeroU64>,
+    ) -> Self {
+        key_compatible_epochs.sort_unstable();
+        key_compatible_epochs.dedup();
+        cover_compatible_epochs.sort_unstable();
+        cover_compatible_epochs.dedup();
+        Self {
+            index_id,
+            key_compatible_epochs,
+            cover_compatible_epochs,
+        }
+    }
+
+    /// Stable index ID.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn index_id(&self) -> riffdb_types::IndexId {
+        self.index_id
+    }
+
+    /// Returns whether `epoch` has a catalog-proved compatible index key layout.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn allows_key_epoch(&self, epoch: NonZeroU64) -> bool {
+        self.key_compatible_epochs.binary_search(&epoch).is_ok()
+    }
+
+    /// Returns whether `epoch` has both a compatible index key layout and a
+    /// type-compatible superset of the executing query's covered fields.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn allows_cover_epoch(&self, epoch: NonZeroU64) -> bool {
+        self.cover_compatible_epochs.binary_search(&epoch).is_ok()
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryEntityLineageRuleV1 {
     entity_id: EntityTypeId,
     admitted_writers: Vec<QueryWriterMaterializationV1>,
+    index_rules: Vec<QueryIndexLineageRuleV1>,
 }
 
 impl QueryEntityLineageRuleV1 {
@@ -1502,7 +1556,18 @@ impl QueryEntityLineageRuleV1 {
         Self {
             entity_id,
             admitted_writers,
+            index_rules: Vec::new(),
         }
+    }
+
+    /// Attaches catalog-proved physical index layout compatibility rules.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_index_rules(mut self, mut index_rules: Vec<QueryIndexLineageRuleV1>) -> Self {
+        index_rules.sort_by_key(QueryIndexLineageRuleV1::index_id);
+        index_rules.dedup_by_key(|rule| rule.index_id);
+        self.index_rules = index_rules;
+        self
     }
 
     /// Stable entity type ID.
@@ -1510,6 +1575,16 @@ impl QueryEntityLineageRuleV1 {
     #[must_use]
     pub const fn entity_id(&self) -> EntityTypeId {
         self.entity_id
+    }
+
+    /// Looks up the physical index compatibility rule for `index_id`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn index_rule(&self, index_id: riffdb_types::IndexId) -> Option<&QueryIndexLineageRuleV1> {
+        self.index_rules
+            .binary_search_by_key(&index_id, QueryIndexLineageRuleV1::index_id)
+            .ok()
+            .map(|pos| &self.index_rules[pos])
     }
 
     /// Resolves the admitted null-fill field slice for `(writer_version, writer_bundle_hash)`.
@@ -2786,8 +2861,13 @@ riffdb_types::inspect_owned_capacity_struct_v1!(QueryWriterMaterializationV1 {
     inline: [writer_version, writer_bundle_hash]
 });
 
+riffdb_types::inspect_owned_capacity_struct_v1!(QueryIndexLineageRuleV1 {
+    owned: [key_compatible_epochs, cover_compatible_epochs],
+    inline: [index_id]
+});
+
 riffdb_types::inspect_owned_capacity_struct_v1!(QueryEntityLineageRuleV1 {
-    owned: [admitted_writers],
+    owned: [admitted_writers, index_rules],
     inline: [entity_id]
 });
 

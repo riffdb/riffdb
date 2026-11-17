@@ -92,11 +92,12 @@ priority = 100
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.ci.overrides]]
-# The remaining follower campaigns also restart durable daemons and temporarily
-# release their TCP ports. Concurrent storage campaigns exhausted their existing
-# readiness/120s limits; isolated reruns preserve those limits and every assertion.
-# The specific longer campaigns above retain their original bounded watchdogs.
-filter = 'binary_id(=riffdb-server::replication_follower) | binary_id(=riffdb-server::online_migration_cutover_matrix)'
+# The remaining follower and CLI online-lifecycle campaigns also restart durable
+# daemons and temporarily release their TCP ports. Concurrent storage campaigns
+# exhausted their existing readiness/120s limits; isolated reruns preserve those
+# limits and every assertion. The specific longer campaigns above retain their
+# original bounded watchdogs.
+filter = 'binary_id(=riffdb-server::replication_follower) | binary_id(=riffdb-server::online_migration_cutover_matrix) | binary_id(=riffdb-cli::online_migration_workflow) | binary_id(=riffdb-cli::online_format_upgrade)'
 threads-required = "num-test-threads"
 priority = 90
 

@@ -1292,6 +1292,7 @@ impl ProductionGraphBuilder {
             projection_worker: Some(projection_worker),
             coordinator: Some(coordinator),
             blocking: Some(blocking),
+            quiesced_for_cutover: None,
         })
     }
 }
@@ -1380,6 +1381,16 @@ pub(crate) struct RunningProductionGraph {
     projection_worker: Option<RunningProjectionWorker>,
     coordinator: Option<RunningCommandCoordinator>,
     blocking: Option<BlockingPortDriver>,
+    quiesced_for_cutover: Option<QuiescedCutoverState>,
+}
+
+struct QuiescedCutoverState {
+    exact: Option<ExactTextWorkerShutdownError>,
+    columnar: Option<ColumnarWorkerShutdownError>,
+    columnar_shutdown: ColumnarWorkerShutdownObservation,
+    projection: Option<ProjectionWorkerShutdownError>,
+    notification_failed: bool,
+    coordinator: Option<CoordinatorShutdownError>,
 }
 
 impl RunningProductionGraph {
@@ -1706,6 +1717,99 @@ impl RunningProductionGraph {
         Ok(evidence)
     }
 
+    /// Stops route admission and drains and joins every background and authoritative
+    /// writer (`outbox`, `retention`, `scrub`, `registration`, `saga`, supervised jobs,
+    /// `archive`, derived workers, `notifications`, and `CommitCoordinator`) while
+    /// keeping `self.storage` open so online cutover captures the exact final frontier
+    /// with zero concurrent writers.
+    pub(crate) async fn quiesce_authoritative_writers_for_cutover(
+        &mut self,
+    ) -> Result<(), ProductionGraphShutdownError> {
+        if self.quiesced_for_cutover.is_some() {
+            return Ok(());
+        }
+        self.lifecycle.stop();
+        self.notify_replication_unavailable();
+        if let Some(monitor) = self.lease_monitor.take() {
+            monitor.abort();
+        }
+        if let Some(worker) = &mut self.outbox_worker {
+            worker.shutdown_for_maintenance();
+        }
+        let _retention_stop = self.retention_lane.shutdown_for_maintenance();
+        let _scrub_stop = self.scrub_worker.shutdown();
+        drop(self.raw_service.take());
+        self.registration_worker.shutdown();
+        self.saga_worker.shutdown();
+        self.spawner.wait_for_idle().await;
+        self.archive_workers.shutdown();
+
+        let exact = self
+            .exact_worker
+            .take()
+            .and_then(|worker| worker.shutdown().err());
+        let (columnar_shutdown, columnar) = match self.columnar_worker.take() {
+            Some(worker) => {
+                let obs = worker.shutdown();
+                let shutdown_obs = obs
+                    .as_ref()
+                    .copied()
+                    .unwrap_or(ColumnarWorkerShutdownObservation::Failed);
+                (shutdown_obs, obs.err())
+            }
+            None => (ColumnarWorkerShutdownObservation::BetweenPasses, None),
+        };
+        let projection = self
+            .projection_worker
+            .take()
+            .and_then(|worker| worker.shutdown().err());
+        let notification_failed = self.notifications.shutdown().is_err();
+        let coordinator = self
+            .coordinator
+            .take()
+            .and_then(|worker| worker.shutdown().err());
+
+        let failed = !shutdown_stages_succeeded(
+            &exact,
+            &columnar,
+            &projection,
+            notification_failed,
+            &coordinator,
+            &None,
+        );
+        self.quiesced_for_cutover = Some(QuiescedCutoverState {
+            exact,
+            columnar,
+            columnar_shutdown,
+            projection,
+            notification_failed,
+            coordinator,
+        });
+        if failed {
+            let state = self
+                .quiesced_for_cutover
+                .take()
+                .unwrap_or(QuiescedCutoverState {
+                    exact: None,
+                    columnar: None,
+                    columnar_shutdown,
+                    projection: None,
+                    notification_failed: true,
+                    coordinator: None,
+                });
+            return shutdown_result(
+                state.exact,
+                state.columnar,
+                state.projection,
+                state.notification_failed,
+                state.coordinator,
+                None,
+            )
+            .map_err(|err| err.with_columnar_shutdown_observation(state.columnar_shutdown));
+        }
+        Ok(())
+    }
+
     /// Maintenance-only shutdown with a closed boundary between fully drained
     /// workers and closing the final blocking storage ports.
     pub(crate) async fn shutdown_for_maintenance(
@@ -1745,44 +1849,66 @@ impl RunningProductionGraph {
         self.archive_workers.shutdown();
         elapsed_us[0] = elapsed_microseconds(started);
 
-        let started = Instant::now();
-        let exact = self
-            .exact_worker
-            .take()
-            .expect("a running graph retains one exact text worker")
-            .shutdown()
-            .err();
-        elapsed_us[1] = elapsed_microseconds(started);
-        let started = Instant::now();
-        let columnar = self
-            .columnar_worker
-            .take()
-            .expect("a running graph retains one columnar worker")
-            .shutdown();
-        let columnar_shutdown = columnar
-            .as_ref()
-            .copied()
-            .unwrap_or(ColumnarWorkerShutdownObservation::Failed);
-        let columnar = columnar.err();
-        elapsed_us[2] = elapsed_microseconds(started);
-        let started = Instant::now();
-        let projection = self
-            .projection_worker
-            .take()
-            .expect("a running graph retains one projection worker")
-            .shutdown()
-            .err();
-        elapsed_us[3] = elapsed_microseconds(started);
-        let started = Instant::now();
-        let notification_failed = self.notifications.shutdown().is_err();
-        elapsed_us[4] = elapsed_microseconds(started);
-        let started = Instant::now();
-        let coordinator = self
-            .coordinator
-            .take()
-            .expect("a running graph retains one coordinator")
-            .shutdown()
-            .err();
+        let quiesced = self.quiesced_for_cutover.take();
+        let (exact, columnar, columnar_shutdown, projection, notification_failed, coordinator) =
+            if let Some(state) = quiesced {
+                (
+                    state.exact,
+                    state.columnar,
+                    state.columnar_shutdown,
+                    state.projection,
+                    state.notification_failed,
+                    state.coordinator,
+                )
+            } else {
+                let started = Instant::now();
+                let exact = self
+                    .exact_worker
+                    .take()
+                    .expect("a running graph retains one exact text worker")
+                    .shutdown()
+                    .err();
+                elapsed_us[1] = elapsed_microseconds(started);
+                let started = Instant::now();
+                let columnar = self
+                    .columnar_worker
+                    .take()
+                    .expect("a running graph retains one columnar worker")
+                    .shutdown();
+                let columnar_shutdown = columnar
+                    .as_ref()
+                    .copied()
+                    .unwrap_or(ColumnarWorkerShutdownObservation::Failed);
+                let columnar = columnar.err();
+                elapsed_us[2] = elapsed_microseconds(started);
+                let started = Instant::now();
+                let projection = self
+                    .projection_worker
+                    .take()
+                    .expect("a running graph retains one projection worker")
+                    .shutdown()
+                    .err();
+                elapsed_us[3] = elapsed_microseconds(started);
+                let started = Instant::now();
+                let notification_failed = self.notifications.shutdown().is_err();
+                elapsed_us[4] = elapsed_microseconds(started);
+                let started = Instant::now();
+                let coordinator = self
+                    .coordinator
+                    .take()
+                    .expect("a running graph retains one coordinator")
+                    .shutdown()
+                    .err();
+                elapsed_us[5] = elapsed_microseconds(started);
+                (
+                    exact,
+                    columnar,
+                    columnar_shutdown,
+                    projection,
+                    notification_failed,
+                    coordinator,
+                )
+            };
         #[cfg(feature = "test-fixtures")]
         recovery.verify_background_drain([
             self.outbox_worker
@@ -1794,7 +1920,6 @@ impl RunningProductionGraph {
         recovery.reached(
             crate::maintenance_recovery_controller::MaintenanceRecoveryBoundary::DrainComplete,
         );
-        elapsed_us[5] = elapsed_microseconds(started);
         let started = Instant::now();
         let blocking = self
             .blocking

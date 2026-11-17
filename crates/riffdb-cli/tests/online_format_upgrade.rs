@@ -509,6 +509,18 @@ fn compatible_advance_refusal_upgrade_check_and_online_epoch_staging_end_to_end(
         final_committed >= 26,
         "foreground writer must have committed live delta rows during online staging"
     );
+    let reported_final_seq: u64 = online_upgrade["result"]["final_application_sequence"]
+        .as_str()
+        .ok_or_else(|| {
+            err(format!(
+                "missing final_application_sequence: {online_upgrade}"
+            ))
+        })?
+        .parse()?;
+    assert!(
+        reported_final_seq >= final_committed,
+        "online upgrade final_application_sequence ({reported_final_seq}) must cover committed_max ({final_committed})"
+    );
     for idx in 1..=final_committed {
         let entity = get_account(
             &bins.riffdb,
@@ -865,6 +877,367 @@ fn online_upgrade_stage_sigkill_aborts_fast_cleans_up_and_retries_cleanly() -> T
         );
     }
     upgraded.stop()?;
+    Ok(())
+}
+
+// req: AFC-014
+#[test]
+fn systemd_user_and_system_online_epoch_upgrades_stop_unit_and_install_promoted_store()
+-> TestResult<()> {
+    for scope in ["user", "system"] {
+        verify_systemd_online_epoch_upgrade_scope(scope)?;
+    }
+    Ok(())
+}
+
+fn verify_systemd_online_epoch_upgrade_scope(scope: &str) -> TestResult<()> {
+    let temp = tempfile::Builder::new()
+        .prefix(&format!("riffdb-systemd-upgrade-{scope}-"))
+        .tempdir()?;
+    let work = temp.path();
+    let bins = Binaries::resolve(work)?;
+    let certs = TlsMaterial::copy_from_fixtures(work)?;
+
+    let primary_port = reserve_loopback_port()?;
+    let primary_endpoint = format!("https://127.0.0.1:{primary_port}");
+
+    let (home_dir, xdg_cfg_dir, cfg_dir, bin_dir) = if scope == "user" {
+        let home = work.join("home");
+        let xdg = home.join(".config");
+        let cfg = xdg.join("riffdb");
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&bin)?;
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o700))?;
+        (home, xdg, cfg, bin)
+    } else {
+        let home = work.join("home");
+        let xdg = home.join(".config");
+        let cfg = work.join("etc-riffdb");
+        let bin = work.join("usr-local-bin");
+        fs::create_dir_all(&home)?;
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&bin)?;
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o700))?;
+        (home, xdg, cfg, bin)
+    };
+
+    let primary_dir = work.join("primary-state");
+    fs::create_dir_all(&primary_dir)?;
+    fs::set_permissions(&primary_dir, fs::Permissions::from_mode(0o700))?;
+    let base_server_cfg = write_primary_config(&primary_dir, primary_port, &certs)?;
+    let server_toml = cfg_dir.join("server.toml");
+    fs::copy(&base_server_cfg, &server_toml)?;
+    fs::set_permissions(&server_toml, fs::Permissions::from_mode(0o600))?;
+    let primary_db = primary_dir.join("data/default.redb");
+
+    // Pre-populate installed binary dir with initial binaries.
+    for (name, src) in [
+        ("riffdbd", &bins.riffdbd),
+        ("riffdb", &bins.riffdb),
+        ("riffdb-mcp", &bins.riffdb_mcp),
+    ] {
+        let dst = bin_dir.join(name);
+        fs::copy(src, &dst)?;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let mut primary = DaemonProcess::spawn(&bins.riffdbd, &server_toml, None)?;
+    primary.wait_ready()?;
+    let initial_pid = primary.pid().ok_or_else(|| err("missing primary pid"))?;
+
+    let admin_cred = work.join("admin.credential");
+    bootstrap_admin(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+    )?;
+
+    let contract_file = work.join("contract.riff");
+    fs::write(&contract_file, CONTRACT_SOURCE)?;
+    let deploy = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &["contract", "deploy", path_str(&contract_file)?],
+    )?;
+    assert_eq!(deploy["ok"], true);
+
+    for idx in 1..=12_u64 {
+        execute_upsert(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            idx,
+        )?;
+    }
+
+    // Issue replication + fence operator credential configured in `client.toml`.
+    let upgrade_cred = cfg_dir.join("upgrade-operator.credential");
+    create_service_capability(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        "systemd-upgrade-operator",
+        &[
+            json!({"type": "read_health"}),
+            json!({"type": "read_statistics"}),
+            json!({"type": "create_capability"}),
+            json!({"type": "administer_capabilities"}),
+            json!({"type": "replicate_changelog"}),
+            json!({"type": "fence_replication_primary"}),
+        ],
+        &upgrade_cred,
+    )?;
+    let client_toml_body = format!(
+        "[client]\nendpoint = {endpoint:?}\ndatabase = \"default\"\ncredential_file = {cred:?}\ntls_trust_root = {ca:?}\ntls_server_name = \"127.0.0.1\"\n",
+        endpoint = primary_endpoint,
+        cred = path_str(&upgrade_cred)?,
+        ca = path_str(&certs.ca_pem)?,
+    );
+    write_mode_0600(&cfg_dir.join("client.toml"), client_toml_body.as_bytes())?;
+
+    // Stamp `.riffdb-format-v2` as Epoch 1 while `riffdbd` is live so `server upgrade-check`
+    // prescribes `online_epoch_upgrade`!
+    let epoch_1_marker = DurableFormatMarker::new(
+        StorageFormatEpoch::new(1).unwrap(),
+        REDB_LAYOUT_VERSION,
+        DurableFormatReaderVersion::new(1).unwrap(),
+        FormatWriter::new(1),
+    );
+    let marker_path = durable_format_marker_path(&primary_db);
+    fs::write(&marker_path, encode_durable_format_marker(epoch_1_marker))?;
+
+    let candidate_bins_dir = work.join("candidate-bins");
+    fs::create_dir_all(&candidate_bins_dir)?;
+    for (name, src) in [
+        ("riffdbd", &bins.riffdbd),
+        ("riffdb", &bins.riffdb),
+        ("riffdb-mcp", &bins.riffdb_mcp),
+    ] {
+        let dst = candidate_bins_dir.join(name);
+        fs::copy(src, &dst)?;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
+    }
+
+    // Build mock `systemctl` + `sudo` shims managing `riffdbd.service` backed by real `riffdbd`!
+    let mock_systemd_dir = work.join("mock-systemd");
+    let mock_shim_bin = work.join("mock-shim-bin");
+    fs::create_dir_all(&mock_systemd_dir)?;
+    fs::create_dir_all(&mock_shim_bin)?;
+    fs::write(
+        mock_systemd_dir.join("service.pid"),
+        format!("{initial_pid}\n"),
+    )?;
+    primary.disarm();
+
+    struct SystemdPidCleanup(PathBuf);
+    impl Drop for SystemdPidCleanup {
+        fn drop(&mut self) {
+            if let Ok(text) = fs::read_to_string(&self.0)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                let _ = Command::new("/bin/kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+    let _pid_cleanup = SystemdPidCleanup(mock_systemd_dir.join("service.pid"));
+
+    let systemctl_shim = mock_shim_bin.join("systemctl");
+    let systemctl_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+state_dir={state_dir:?}
+bin_dir={bin_dir:?}
+server_toml={server_toml:?}
+pid_file="$state_dir/service.pid"
+log_file="$state_dir/systemctl.log"
+printf '%s\n' "$*" >>"$log_file"
+
+is_user=0
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --user) is_user=1 ;;
+        --quiet) ;;
+        *) args+=("$arg") ;;
+    esac
+done
+_=$is_user
+
+pid_alive() {{
+    local p="$1"
+    [[ -n "$p" && "$p" != "0" ]] || return 1
+    if [[ -r "/proc/$p/status" ]]; then
+        grep -Eq '^State:[[:space:]]+[ZX]' "/proc/$p/status" && return 1
+        return 0
+    fi
+    kill -0 "$p" 2>/dev/null
+}}
+
+current_pid() {{
+    if [[ -f "$pid_file" ]]; then
+        tr -d '[:space:]' <"$pid_file"
+    fi
+}}
+
+stop_unit() {{
+    local p
+    p="$(current_pid)"
+    if pid_alive "$p"; then
+        kill -TERM "$p" 2>/dev/null || true
+        for ((i = 0; i < 400; i++)); do
+            pid_alive "$p" || break
+            sleep 0.05
+        done
+    fi
+    rm -f "$pid_file"
+}}
+
+start_unit() {{
+    local out="$state_dir/riffdbd.stdout.log"
+    local err="$state_dir/riffdbd.stderr.log"
+    : >"$out"
+    : >"$err"
+    "$bin_dir/riffdbd" --config "$server_toml" </dev/null >>"$out" 2>>"$err" &
+    local np=$!
+    printf '%s\n' "$np" >"$pid_file"
+    for ((i = 0; i < 400; i++)); do
+        if grep -q '^riffdbd-ready-v1	' "$out" 2>/dev/null; then
+            return 0
+        fi
+        if ! pid_alive "$np"; then
+            cat "$err" >&2 || true
+            exit 1
+        fi
+        sleep 0.05
+    done
+    exit 1
+}}
+
+cmd="${{args[0]:-}}"
+case "$cmd" in
+    is-active)
+        p="$(current_pid)"
+        pid_alive "$p"
+        ;;
+    show)
+        p="$(current_pid)"
+        if pid_alive "$p"; then
+            printf '%s\n' "$p"
+        else
+            printf '0\n'
+        fi
+        ;;
+    stop)
+        stop_unit
+        ;;
+    start)
+        start_unit
+        ;;
+    restart)
+        stop_unit
+        start_unit
+        ;;
+    *)
+        echo "unexpected mock systemctl args: $*" >&2
+        exit 2
+        ;;
+esac
+"#,
+        state_dir = mock_systemd_dir,
+        bin_dir = bin_dir,
+        server_toml = server_toml,
+    );
+    fs::write(&systemctl_shim, systemctl_script.as_bytes())?;
+    fs::set_permissions(&systemctl_shim, fs::Permissions::from_mode(0o755))?;
+
+    let sudo_shim = mock_shim_bin.join("sudo");
+    let sudo_script = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" >>{:?}\nexec \"$@\"\n",
+        mock_systemd_dir.join("sudo.log"),
+    );
+    fs::write(&sudo_shim, sudo_script.as_bytes())?;
+    fs::set_permissions(&sudo_shim, fs::Permissions::from_mode(0o755))?;
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let combined_path = format!("{}:{orig_path}", path_str(&mock_shim_bin)?);
+    let upgrade_script = workspace_root().join("scripts/release-source-upgrade");
+    let scope_flag = format!("--{scope}");
+    let out = Command::new(&upgrade_script)
+        .current_dir(workspace_root())
+        .env("PATH", &combined_path)
+        .env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", &xdg_cfg_dir)
+        .env("RIFFDB_UPGRADE_SYSTEM_CFG_DIR", &cfg_dir)
+        .env("RIFFDB_UPGRADE_SYSTEM_BIN_DIR", &bin_dir)
+        .args([
+            "upgrade",
+            &scope_flag,
+            "--from-binaries",
+            path_str(&candidate_bins_dir)?,
+        ])
+        .output()?;
+
+    assert!(
+        out.status.success(),
+        "cargo riffdb upgrade {scope_flag} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // Promoted Epoch-2 store must be swapped into `primary_db`!
+    assert_eq!(
+        decode_durable_format_marker(&fs::read(&marker_path)?)?,
+        current_durable_format_marker(),
+        "{scope_flag} online epoch upgrade must swap promoted Epoch-2 store into place"
+    );
+
+    // Verify every pre-upgrade row AND a new post-upgrade write succeed on the restarted unit!
+    for idx in 1..=12_u64 {
+        let entity = get_account(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            idx,
+        )?;
+        assert_eq!(
+            entity["result"]["status"], "found",
+            "account {idx} missing after {scope_flag} online epoch upgrade: {entity}"
+        );
+    }
+    execute_upsert(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        13,
+    )?;
+    if scope == "system" {
+        let sudo_log = fs::read_to_string(mock_systemd_dir.join("sudo.log"))?;
+        assert!(
+            sudo_log.contains("--predecessor-systemd system"),
+            "--system online epoch upgrade must invoke storage upgrade via sudo with --predecessor-systemd system, got:\n{sudo_log}"
+        );
+    }
+
+    // Stop the restarted daemon cleanly.
+    let _ = Command::new(&systemctl_shim)
+        .args(["stop", "riffdbd.service"])
+        .status();
     Ok(())
 }
 

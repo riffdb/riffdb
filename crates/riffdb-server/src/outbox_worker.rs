@@ -621,6 +621,9 @@ impl RunningLocalOutbox {
     }
 
     pub(crate) fn shutdown_for_maintenance(&mut self) {
+        if self.task.is_none() {
+            return;
+        }
         let retained = self.join_worker().and_then(|(directory, archive)| {
             archive
                 .validated()

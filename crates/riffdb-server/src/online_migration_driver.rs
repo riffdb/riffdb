@@ -26,6 +26,14 @@ use riffdb_types::{
 use crate::maintenance_adapter::SharedMaintenanceStorage;
 use crate::projection_worker::MigrationProjectionBuilder;
 
+/// Default pre-finalization drain-and-convergence budget during `CuttingOver`
+/// before deferring back to `CatchingUp` with zero failed requests (`MIG-022`).
+pub(crate) const CUTOVER_CONVERGENCE_BUDGET: Duration = Duration::from_millis(250);
+
+/// Maximum number of `250ms` cutover deferrals before allowing the full
+/// `CutoverHoldGate` safety ceiling (`3,000ms`) so sustained load converges.
+pub(crate) const MAX_DEFERRED_CUTOVER_ATTEMPTS: u8 = 3;
+
 /// Converged online stage state ready for `<500ms` final delta replay and swap
 /// behind `CutoverHoldGate` (`ADR-0352` Decision 1.4).
 pub(crate) struct PreparedOnlineMigrationCutover {
@@ -33,6 +41,7 @@ pub(crate) struct PreparedOnlineMigrationCutover {
     pub(crate) plan: ValidatedMigrationPlan,
     pub(crate) required_projections: Vec<ProjectionId>,
     pub(crate) validation_digest: ContractMigrationValidationDigest,
+    pub(crate) deferred_attempts: u8,
 }
 
 /// Outcome of the non-blocking background `Snapshotting -> Backfilling -> CatchingUp` worker.
@@ -55,6 +64,9 @@ pub(crate) enum OnlineCutoverStageOutcome {
     StageFinalized {
         administration_sequence: AdministrationSequence,
     },
+    /// Multi-slice delta catch-up exceeded the `250ms` pre-finalization budget;
+    /// reopen `v1` and resume `CatchingUp` with zero failed requests.
+    DeferredBudgetExceededKeepV1,
     /// Operator paused the online migration before `CuttingOver` began; keep `v1`
     /// running and keep migration exclusion held.
     PausedKeepV1,
@@ -65,6 +77,10 @@ pub(crate) enum OnlineCutoverStageOutcome {
 
 /// Drives `Snapshotting -> Backfilling -> CatchingUp` synchronously on a blocking
 /// worker thread without draining or blocking live `v1` reads or writes (`MIG-021`, `MIG-022`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "online catch-up worker binds maintenance storage, shared ports, operation identity, commit profile, build metadata, cancellation, sync handle, and deferral count"
+)]
 pub(crate) fn drive_online_migration_to_convergence(
     maintenance_storage: &SharedMaintenanceStorage,
     shared_ports: &RedbSharedPorts,
@@ -73,6 +89,7 @@ pub(crate) fn drive_online_migration_to_convergence(
     build: &BackupBuildMetadataV1,
     cancel: &AtomicBool,
     sync_handle: &OnlineWorkerSyncHandle,
+    deferred_attempts: u8,
 ) -> Result<OnlineMigrationBackgroundOutcome, ()> {
     let (mut receipt, candidate_bytes, migration_bytes) = {
         let slot = maintenance_storage.lock().map_err(|_| ())?;
@@ -389,6 +406,7 @@ pub(crate) fn drive_online_migration_to_convergence(
                             plan,
                             required_projections,
                             validation_digest,
+                            deferred_attempts,
                         },
                     )));
                 }
@@ -424,6 +442,7 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
     v1_shared_ports: &RedbSharedPorts,
     prepared: PreparedOnlineMigrationCutover,
     commit_profile: RedbCommitProfile,
+    convergence_deadline: Option<Instant>,
 ) -> Result<OnlineCutoverStageOutcome, ()> {
     let operation_id = prepared.operation_id;
     let plan = prepared.plan;
@@ -497,7 +516,25 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
             &mut tracker,
             &mut projections,
         ) {
-            Ok(MigrationDeltaStepOutcome::CatchingUp { .. }) => {}
+            Ok(MigrationDeltaStepOutcome::CatchingUp {
+                delta_commits_applied,
+                lag_commits,
+                catch_up_lagging,
+                ..
+            }) => {
+                update_catch_up_progress_locked(
+                    maintenance_storage,
+                    operation_id,
+                    delta_commits_applied,
+                    lag_commits,
+                    catch_up_lagging,
+                )?;
+                if convergence_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    drop(projections);
+                    drop(stage);
+                    return Ok(OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1);
+                }
+            }
             Ok(MigrationDeltaStepOutcome::Converged {
                 stage_point: sp,
                 live_point: lp,
@@ -519,6 +556,11 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
                     final_point = lp;
                     break;
                 }
+                if convergence_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    drop(projections);
+                    drop(stage);
+                    return Ok(OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1);
+                }
             }
             Err(finding) => {
                 drop(projections);
@@ -536,6 +578,11 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
     }
 
     drop(projections);
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::AfterFinalTailCapture,
+        None,
+    );
     let admin_seq = match MigrationDeltaCatchUpApplier::finalize_converged_cutover(
         &plan,
         &mut stage,
@@ -817,6 +864,24 @@ impl RunningOnlineMigrationWorker {
         commit_profile: RedbCommitProfile,
         build: BackupBuildMetadataV1,
     ) -> Self {
+        Self::spawn_with_deferred_attempts(
+            maintenance_storage,
+            shared_ports,
+            operation_id,
+            commit_profile,
+            build,
+            0,
+        )
+    }
+
+    pub(crate) fn spawn_with_deferred_attempts(
+        maintenance_storage: SharedMaintenanceStorage,
+        shared_ports: RedbSharedPorts,
+        operation_id: ContractMigrationOperationId,
+        commit_profile: RedbCommitProfile,
+        build: BackupBuildMetadataV1,
+        deferred_attempts: u8,
+    ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let sync_handle = OnlineWorkerSyncHandle::new(operation_id);
@@ -833,6 +898,7 @@ impl RunningOnlineMigrationWorker {
                 &build,
                 &worker_cancel,
                 &worker_sync,
+                deferred_attempts,
             )
         });
         Self {

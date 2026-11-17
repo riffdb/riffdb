@@ -2277,6 +2277,7 @@ async fn dispatch(
                     candidate_binary,
                     server_config,
                     predecessor_pid,
+                    predecessor_systemd,
                     leadership_epoch,
                     max_cutover_lag,
                     ..
@@ -2288,6 +2289,7 @@ async fn dispatch(
                     candidate_binary,
                     server_config,
                     predecessor_pid,
+                    predecessor_systemd,
                     leadership_epoch,
                     max_cutover_lag,
                 },

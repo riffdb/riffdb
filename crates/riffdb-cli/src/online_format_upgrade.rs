@@ -34,7 +34,7 @@ const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16_384;
 const STAGE_READY_PREFIX: &str = "riffdbd-ready-v1\t";
 const STAGE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const STAGE_CATCHUP_TIMEOUT: Duration = Duration::from_secs(60);
-const STAGE_FENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const STAGE_FENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const STAGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 const PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(20);
 const STAGE_DIR_PREFIX: &str = ".riffdb-online-upgrade-";
@@ -112,6 +112,7 @@ pub(crate) struct OnlineStorageUpgradeArgs {
     pub(crate) candidate_binary: Option<OsString>,
     pub(crate) server_config: Option<OsString>,
     pub(crate) predecessor_pid: Option<u32>,
+    pub(crate) predecessor_systemd: Option<crate::cli::PredecessorSystemdScope>,
     pub(crate) leadership_epoch: NonZeroU64,
     pub(crate) max_cutover_lag: u64,
 }
@@ -1300,38 +1301,45 @@ pub(crate) async fn online_storage_upgrade(
     // Wait for the stage follower's live stream to drain every transaction committed before
     // `PrimaryFence` (`RPO = 0`). Once the follower applies `final_seq` and encounters the
     // terminal `PrimaryFence` frame, its read snapshot marks `Health` as `storage_unavailable`
-    // while awaiting `promote_follower`.
+    // while awaiting `promote_follower`. Never break early on transient overload or timeout.
     if let Some(target_seq) = final_seq {
         let drain_deadline = Instant::now() + STAGE_FENCE_DRAIN_TIMEOUT;
         loop {
-            let Ok(f_req) = next_req_id() else { break };
-            match follower_client
+            if stage_daemon.has_exited() {
+                stage_daemon.kill_and_reap();
+                return local_error(
+                    identity,
+                    "stage_daemon_exited",
+                    "stage candidate follower exited before draining final fenced commits; predecessor database remains untouched",
+                );
+            }
+            let f_req = match next_req_id() {
+                Ok(id) => id,
+                Err(error) => {
+                    stage_daemon.kill_and_reap();
+                    return client_error(identity, &error);
+                }
+            };
+            let health_outcome = follower_client
                 .health(
                     v1::HealthRequest {
                         request_id: Some(f_req),
                     },
                     &metadata,
                 )
-                .await
-            {
-                Ok(f_health)
-                    if extract_follower_applied_seq(&f_health).is_some_and(|s| s >= target_seq) =>
-                {
-                    break;
-                }
-                Err(ClientError::Public(public))
-                    if public.code() == "storage_unavailable"
-                        || public.code() == "service_unavailable" =>
-                {
-                    break;
-                }
-                _ => {
-                    if Instant::now() >= drain_deadline {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                }
+                .await;
+            if is_fenced_stage_drain_satisfied(target_seq, &health_outcome) {
+                break;
             }
+            if Instant::now() >= drain_deadline {
+                stage_daemon.kill_and_reap();
+                return local_error(
+                    identity,
+                    "stage_fence_drain_timeout",
+                    "timed out waiting for stage follower to drain final fenced commits; predecessor database remains untouched",
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
 
@@ -1342,7 +1350,7 @@ pub(crate) async fn online_storage_upgrade(
             return client_error(identity, &error);
         }
     };
-    if let Err(error) = follower_client
+    let promote_resp = match follower_client
         .promote_follower(
             v1::PromoteFollowerRequest {
                 request_id: promote_req_id,
@@ -1356,8 +1364,17 @@ pub(crate) async fn online_storage_upgrade(
         )
         .await
     {
+        Ok(resp) => resp,
+        Err(error) => {
+            stage_daemon.kill_and_reap();
+            return client_error(identity, &error);
+        }
+    };
+    if let Err((code, message)) =
+        validate_online_upgrade_promotion_receipt(&promote_resp, final_seq)
+    {
         stage_daemon.kill_and_reap();
-        return client_error(identity, &error);
+        return local_error(identity, code, message);
     }
 
     drop(follower_client);
@@ -1372,7 +1389,7 @@ pub(crate) async fn online_storage_upgrade(
         );
     }
 
-    if let Some(pid) = args.predecessor_pid {
+    let swap_requested = if let Some(pid) = args.predecessor_pid {
         if stop_predecessor_process(pid).await.is_err() {
             return local_error(
                 identity,
@@ -1380,6 +1397,21 @@ pub(crate) async fn online_storage_upgrade(
                 "failed to stop --predecessor-pid cleanly before database swap",
             );
         }
+        true
+    } else if let Some(systemd_scope) = args.predecessor_systemd {
+        if stop_predecessor_systemd_unit(systemd_scope).await.is_err() {
+            return local_error(
+                identity,
+                "predecessor_stop_failed",
+                "failed to stop systemd riffdbd.service cleanly before database swap",
+            );
+        }
+        true
+    } else {
+        false
+    };
+
+    if swap_requested {
         if swap_promoted_store_into_place(
             &database_path,
             &stage_db_path,
@@ -1953,6 +1985,80 @@ fn process_is_alive(kill_bin: &str, pid_str: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+async fn stop_predecessor_systemd_unit(
+    scope: crate::cli::PredecessorSystemdScope,
+) -> Result<(), ()> {
+    let is_user = matches!(scope, crate::cli::PredecessorSystemdScope::User);
+    let main_pid = query_systemd_main_pid(is_user);
+
+    let mut stop_cmd = ProcessCommand::new("systemctl");
+    if is_user {
+        stop_cmd.arg("--user");
+    }
+    let stop_status = stop_cmd
+        .args(["stop", "riffdbd.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| ())?;
+    if !stop_status.success() {
+        return Err(());
+    }
+
+    let kill_bin = if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else {
+        "kill"
+    };
+    let pid_str = main_pid.map(|p| p.to_string());
+    let deadline = Instant::now() + PREDECESSOR_EXIT_TIMEOUT;
+    loop {
+        let mut active_cmd = ProcessCommand::new("systemctl");
+        if is_user {
+            active_cmd.arg("--user");
+        }
+        let still_active = active_cmd
+            .args(["is-active", "--quiet", "riffdbd.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let pid_alive = pid_str
+            .as_deref()
+            .is_some_and(|p| process_is_alive(kill_bin, p));
+        if !still_active && !pid_alive {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn query_systemd_main_pid(is_user: bool) -> Option<u32> {
+    let mut cmd = ProcessCommand::new("systemctl");
+    if is_user {
+        cmd.arg("--user");
+    }
+    let out = cmd
+        .args(["show", "--property=MainPID", "--value", "riffdbd.service"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pid = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    (pid > 1).then_some(pid)
+}
+
 fn swap_promoted_store_into_place(
     target_db: &Path,
     stage_db: &Path,
@@ -1970,6 +2076,14 @@ fn swap_promoted_store_into_place(
         ".locator.riffsnapshot",
     ];
 
+    #[cfg(unix)]
+    let original_owner = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(target_db)
+            .ok()
+            .map(|meta| (meta.uid(), meta.gid()))
+    };
+
     // Copy promoted external receipt ledger so primary startup reconciles promotion cleanly.
     let stage_promo_dir = stage_backups.join(".maintenance/replication_promotion");
     if stage_promo_dir.is_dir() {
@@ -1978,17 +2092,35 @@ fn swap_promoted_store_into_place(
         create_private_dir(primary_backups)?;
         create_private_dir(&primary_maint_dir)?;
         create_private_dir(&primary_promo_dir)?;
+        #[cfg(unix)]
+        if let Some((uid, gid)) = original_owner {
+            let _ = std::os::unix::fs::chown(primary_backups, Some(uid), Some(gid));
+            let _ = std::os::unix::fs::chown(&primary_maint_dir, Some(uid), Some(gid));
+            let _ = std::os::unix::fs::chown(&primary_promo_dir, Some(uid), Some(gid));
+        }
         for entry in fs::read_dir(&stage_promo_dir)? {
             let entry = entry?;
             if entry.file_type()?.is_file() {
                 let bytes = fs::read(entry.path())?;
-                write_protected_0600(&primary_promo_dir.join(entry.file_name()), &bytes)?;
+                let dst_receipt = primary_promo_dir.join(entry.file_name());
+                write_protected_0600(&dst_receipt, &bytes)?;
+                #[cfg(unix)]
+                if let Some((uid, gid)) = original_owner {
+                    let _ = std::os::unix::fs::chown(&dst_receipt, Some(uid), Some(gid));
+                }
             }
         }
         sync_directory(&primary_promo_dir)?;
     }
 
     // Move predecessor files into retained sibling backup directory.
+    #[cfg(unix)]
+    if let Some((uid, gid)) = original_owner {
+        if let Some(stage_root) = retained_dir.parent() {
+            let _ = std::os::unix::fs::chown(stage_root, Some(uid), Some(gid));
+        }
+        let _ = std::os::unix::fs::chown(retained_dir, Some(uid), Some(gid));
+    }
     for suffix in SIDECAR_SUFFIXES {
         let src = with_sidecar_suffix(target_db, suffix);
         if src.exists()
@@ -2004,6 +2136,10 @@ fn swap_promoted_store_into_place(
         if staged.exists() {
             let dst = with_sidecar_suffix(target_db, suffix);
             fs::rename(&staged, &dst)?;
+            #[cfg(unix)]
+            if let Some((uid, gid)) = original_owner {
+                let _ = std::os::unix::fs::chown(&dst, Some(uid), Some(gid));
+            }
         }
     }
 
@@ -2057,4 +2193,173 @@ fn encode_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+fn is_fenced_stage_drain_satisfied(
+    target_seq: u64,
+    health_outcome: &Result<v1::HealthResponse, ClientError>,
+) -> bool {
+    match health_outcome {
+        Ok(f_health) => {
+            target_seq > 0
+                && extract_follower_applied_seq(f_health).is_some_and(|s| s >= target_seq)
+        }
+        Err(ClientError::Public(public)) => {
+            public.kind() == riffdb_client_rust::PublicErrorKind::StorageUnavailable
+        }
+        Err(_) => false,
+    }
+}
+
+fn validate_online_upgrade_promotion_receipt(
+    promote_resp: &v1::PromoteFollowerResponse,
+    final_seq: Option<u64>,
+) -> Result<(), (&'static str, &'static str)> {
+    let Some(receipt) = promote_resp.receipt.as_ref() else {
+        return Err((
+            "stage_promotion_missing_receipt",
+            "stage follower promotion returned no promotion receipt; predecessor database remains untouched",
+        ));
+    };
+    let promoted_seq = extract_frontier_seq(receipt.applied_application_frontier.as_ref());
+    if receipt.application_rpo != 0
+        || final_seq.is_some_and(|expected| promoted_seq != Some(expected))
+    {
+        return Err((
+            "stage_promotion_rpo_nonzero",
+            "stage follower promotion did not reach the primary's final fenced frontier; predecessor database remains untouched",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    // req: AFC-014
+    use super::*;
+    use riffdb_client_rust::PublicError;
+
+    fn follower_health_at(seq: u64) -> v1::HealthResponse {
+        let app_pos = if seq == 0 {
+            v1::frontier_position::Position::BeforeFirst(v1::Unit {})
+        } else {
+            v1::frontier_position::Position::AppliedThrough(seq)
+        };
+        v1::HealthResponse {
+            database_alias: "default".to_owned(),
+            authentication_audience: "test".to_owned(),
+            result: Some(v1::health_response::Result::Authenticated(
+                v1::AuthenticatedHealth {
+                    status: v1::HealthStatus::Ready as i32,
+                    active_contract_version: Some(1),
+                    last_commit_sequence: (seq > 0).then_some(seq),
+                    components: vec![v1::HealthComponent {
+                        component: v1::HealthComponentKind::Replication as i32,
+                        status: v1::HealthComponentStatus::Healthy as i32,
+                        replication: Some(v1::ReplicationStatistics {
+                            role: v1::ReplicationRole::Follower as i32,
+                            source_frontier: None,
+                            applied_frontier: Some(v1::ReplicationFrontier {
+                                application: Some(v1::FrontierPosition {
+                                    position: Some(app_pos),
+                                }),
+                                administration: None,
+                            }),
+                            acknowledged_frontier: None,
+                            registered_followers: None,
+                            application_lag_sequences: None,
+                            administration_lag_sequences: None,
+                        }),
+                    }],
+                    started_at: None,
+                    build: None,
+                    history_incarnation: 1,
+                    storage_scrub: None,
+                },
+            )),
+        }
+    }
+
+    #[test]
+    fn fenced_stage_drain_waits_past_lagging_and_transient_errors_until_target_or_fence_withdrawal()
+    {
+        assert!(!is_fenced_stage_drain_satisfied(
+            95,
+            &Ok(follower_health_at(94))
+        ));
+        assert!(!is_fenced_stage_drain_satisfied(
+            95,
+            &Err(ClientError::Public(PublicError::overloaded()))
+        ));
+        assert!(!is_fenced_stage_drain_satisfied(
+            95,
+            &Err(ClientError::ConnectionFailure)
+        ));
+        assert!(is_fenced_stage_drain_satisfied(
+            95,
+            &Ok(follower_health_at(95))
+        ));
+        assert!(is_fenced_stage_drain_satisfied(
+            95,
+            &Err(ClientError::Public(PublicError::storage_unavailable()))
+        ));
+        // Empty application frontier (`0`) waits for terminal `PrimaryFence` withdrawal so
+        // pre-fence administration frames are also guaranteed drained.
+        assert!(!is_fenced_stage_drain_satisfied(
+            0,
+            &Ok(follower_health_at(0))
+        ));
+        assert!(is_fenced_stage_drain_satisfied(
+            0,
+            &Err(ClientError::Public(PublicError::storage_unavailable()))
+        ));
+    }
+
+    #[test]
+    fn online_upgrade_promotion_receipt_refuses_missing_receipt_or_nonzero_rpo() {
+        assert_eq!(
+            validate_online_upgrade_promotion_receipt(
+                &v1::PromoteFollowerResponse { receipt: None },
+                Some(95),
+            )
+            .map_err(|(code, _)| code),
+            Err("stage_promotion_missing_receipt")
+        );
+
+        let lagging_receipt = v1::PromoteFollowerResponse {
+            receipt: Some(v1::FollowerPromotionReceipt {
+                operation_id: vec![1; 16],
+                target: None,
+                registration_generation: 2,
+                administration_sequence: 4,
+                applied_application_frontier: Some(v1::FrontierPosition {
+                    position: Some(v1::frontier_position::Position::AppliedThrough(94)),
+                }),
+                history_incarnation: 2,
+                leadership_epoch: 1,
+                application_rpo: 1,
+                replayed: false,
+                handoff_promotion_receipt: Vec::new(),
+            }),
+        };
+        assert_eq!(
+            validate_online_upgrade_promotion_receipt(&lagging_receipt, Some(95))
+                .map_err(|(code, _)| code),
+            Err("stage_promotion_rpo_nonzero")
+        );
+
+        let exact_receipt = v1::PromoteFollowerResponse {
+            receipt: Some(v1::FollowerPromotionReceipt {
+                applied_application_frontier: Some(v1::FrontierPosition {
+                    position: Some(v1::frontier_position::Position::AppliedThrough(95)),
+                }),
+                application_rpo: 0,
+                ..lagging_receipt.receipt.unwrap()
+            }),
+        };
+        assert_eq!(
+            validate_online_upgrade_promotion_receipt(&exact_receipt, Some(95)),
+            Ok(())
+        );
+    }
 }

@@ -3,7 +3,9 @@
 use std::fmt;
 
 use riffdb_contract_ir::contract_transition_preserves_serving_floor;
-pub(crate) use riffdb_contract_ir::entity_key_layout_compatible;
+pub(crate) use riffdb_contract_ir::{
+    entity_key_layout_compatible, index_cover_superset_compatible, index_key_layout_compatible,
+};
 use riffdb_storage_api::{QueryModuleRepository, ReactiveModuleRepository};
 use riffdb_types::{
     ContractBundleHash, ContractLineage, ContractVersion, QueryModuleHash, ReactiveModuleHash,

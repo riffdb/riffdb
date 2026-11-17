@@ -97,6 +97,75 @@ contract EvolutionSuite version 2 {
 }
 "#;
 
+const V3_CONTRACT: &str = r#"
+contract EvolutionSuite version 3 {
+  entity Account {
+    key (org_id: uuid, account_id: uuid)
+    field credit_limit: i64
+    field posted_total: i64
+    field title: string<128>
+    field note: optional<string<256>>
+    field tier_code: string<32>
+    index by_org_credit (org_id, credit_limit, account_id) cover (title, posted_total, tier_code)
+  }
+
+  aggregate Accounts {
+    root Account
+    partition_by org_id
+    conflict_key (org_id, account_id)
+  }
+
+  command OpenAccount {
+    input req_key: string<128>
+    input org_id: uuid
+    input account_id: uuid
+    input credit_limit: i64
+    input title: string<128>
+    input note: optional<string<256>>
+    idempotency_key req_key
+    create Account(org_id, account_id) as account
+      else AlreadyOpen {}
+    set account.credit_limit = credit_limit
+    set account.posted_total = 0
+    set account.title = title
+    set account.note = note
+    set account.tier_code = "standard"
+    return Opened { posted_total: account.posted_total, credit_limit: account.credit_limit }
+  }
+}
+"#;
+
+const V2_TO_V3_MIGRATION: &str = r#"
+migration EvolutionSuite from 2 to 3 {
+  transform Account {
+    set tier_code = "standard"
+  }
+}
+"#;
+
+const QUERY_COVERED_SCAN_V3: &str = r#"
+query ScanAccountsCovered(
+    $org_id: Account.org_id,
+) {
+    many accounts from Account
+        where org_id == $org_id
+        order by credit_limit asc, account_id asc
+        take 20
+
+    return Found {
+        accounts: accounts {
+            account_id
+            credit_limit
+            title
+            posted_total
+            tier_code
+        }
+    }
+
+    outcomes Found
+}
+"#;
+
 const QUERY_COVERED_SCAN: &str = r#"
 query ScanAccountsCovered(
     $org_id: Account.org_id,
@@ -305,10 +374,29 @@ fn deploy_evolution_version(ws: &TestWorkspace, version: u64) -> TestResult<Vers
     let contract_src = match version {
         1 => V1_CONTRACT,
         2 => V2_CONTRACT,
+        3 => V3_CONTRACT,
         other => return Err(format!("unexpected contract version {other}").into()),
     };
+    if version == 3 {
+        let parents_dir = ws.app_dir.join("riffdb/parents");
+        fs::create_dir_all(&parents_dir)?;
+        fs::copy(
+            ws.app_dir.join("generated/riffdb.contract.bundle"),
+            parents_dir.join("v2.contract.bundle"),
+        )?;
+        let mig_dir = ws.app_dir.join("riffdb/migrations");
+        fs::create_dir_all(&mig_dir)?;
+        fs::write(mig_dir.join("0003_expand_cover.riffm"), V2_TO_V3_MIGRATION)?;
+    }
     fs::write(ws.app_dir.join("riffdb/contract.riff"), contract_src)?;
-    fs::write(queries_dir.join("scan_covered.riffq"), QUERY_COVERED_SCAN)?;
+    if version == 3 {
+        fs::write(
+            queries_dir.join("scan_covered.riffq"),
+            QUERY_COVERED_SCAN_V3,
+        )?;
+    } else {
+        fs::write(queries_dir.join("scan_covered.riffq"), QUERY_COVERED_SCAN)?;
+    }
     if version == 1 {
         fs::write(queries_dir.join("get_account.riffq"), QUERY_GET_ACCOUNT_V1)?;
     } else {
@@ -347,7 +435,16 @@ fn deploy_evolution_version(ws: &TestWorkspace, version: u64) -> TestResult<Vers
             "python": "generated/python/client.py",
             "mcp": "generated/mcp/tools.json"
         },
-        "migrations": [],
+        "migrations": if version == 3 {
+            serde_json::json!([
+                {
+                    "source": "riffdb/migrations/0003_expand_cover.riffm",
+                    "parent_bundle": "riffdb/parents/v2.contract.bundle"
+                }
+            ])
+        } else {
+            serde_json::json!([])
+        },
         "query_modules": [
             {
                 "name": "evolution_queries",
@@ -402,21 +499,95 @@ fn deploy_evolution_version(ws: &TestWorkspace, version: u64) -> TestResult<Vers
         )?,
         "application generate --locked",
     )?;
-    require_cli_success(
-        run_cli(
-            [
-                "--config".into(),
-                ws.operator_config_path.clone().into_os_string(),
-                "application".into(),
-                "deploy".into(),
-                "riffdb.application.json".into(),
-                "--lock".into(),
-                "riffdb.application.lock.json".into(),
-            ],
-            Some(&ws.app_dir),
-        )?,
-        "application deploy",
-    )?;
+    if version == 3 {
+        let mut sorted_auds = vec![GRPC_AUDIENCE.to_owned(), ws.mcp_audience()];
+        sorted_auds.sort_unstable();
+        let mig_req_path = ws.root().join("mig-operator-req.json");
+        let mig_cred_path = ws.root().join("mig-operator.credential");
+        let mig_req = serde_json::json!({
+            "principal_id": "pg-mig-operator",
+            "actor_kind": "human",
+            "requested_lifetime_seconds": 86400,
+            "audiences": sorted_auds,
+            "grant": {
+                "tenant_scope": {"type": "global"},
+                "partition_scope": {"type": "all"},
+                "permissions": [
+                    {"type": "validate_contract"},
+                    {"type": "read_contract"},
+                    {"type": "deploy_contract"},
+                    {"type": "read_health"},
+                    {"type": "create_capability"},
+                    {"type": "revoke_capability"},
+                    {"type": "administer_capabilities"},
+                    {"type": "migrate_contract", "contract_lineage": EVO_LINEAGE}
+                ],
+                "field_visibility": [],
+                "max_scan_rows": 5000,
+                "approval_required": []
+            }
+        });
+        fs::write(&mig_req_path, serde_json::to_vec(&mig_req)?)?;
+        require_cli_success(
+            run_cli(
+                [
+                    "--config".into(),
+                    ws.operator_config_path.clone().into_os_string(),
+                    "capability".into(),
+                    "create".into(),
+                    "--request".into(),
+                    mig_req_path.into_os_string(),
+                    "--credential-output".into(),
+                    mig_cred_path.clone().into_os_string(),
+                ],
+                None,
+            )?,
+            "create migrate_contract operator capability",
+        )?;
+        let mig_client_toml = ws.root().join("mig-operator-client.toml");
+        ws.write_client_config(&mig_client_toml, Some(&mig_cred_path))?;
+        let operator_toml = fs::read_to_string(&mig_client_toml)?;
+        let project_toml_path = ws.app_dir.join("riffdb.toml");
+        fs::write(
+            &project_toml_path,
+            format!(
+                "{operator_toml}\n[project]\nschema = \"riffdb.application.json\"\ngenerators = [\"go\", \"mcp\", \"python\", \"rust\", \"typescript\"]\n"
+            ),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&project_toml_path, fs::Permissions::from_mode(0o600))?;
+        }
+        require_cli_success(
+            run_cli(
+                [
+                    "--config".into(),
+                    project_toml_path.into_os_string(),
+                    "push".into(),
+                    "--migrate".into(),
+                ],
+                Some(&ws.app_dir),
+            )?,
+            "push --migrate v2->v3",
+        )?;
+    } else {
+        require_cli_success(
+            run_cli(
+                [
+                    "--config".into(),
+                    ws.operator_config_path.clone().into_os_string(),
+                    "application".into(),
+                    "deploy".into(),
+                    "riffdb.application.json".into(),
+                    "--lock".into(),
+                    "riffdb.application.lock.json".into(),
+                ],
+                Some(&ws.app_dir),
+            )?,
+            "application deploy",
+        )?;
+    }
 
     let credential_path = ws.root().join(format!("evo-role-v{version}.credential"));
     let mut sorted_audiences = [GRPC_AUDIENCE.to_owned(), ws.mcp_audience()];
@@ -719,6 +890,83 @@ async fn verify_serving_window_evolution_for_profile(profile: CommitProfile) -> 
         execute_grpc_query(&mut grpc_v1_after, &meta_v1_after, v1_covered_after).await?;
     assert_eq!(v1_after_res.outcome, "Found");
 
+    // 6. Migrate online to v3 expanding `by_org_credit` from `cover(title, posted_total)`
+    //    to `cover(title, posted_total, tier_code)` (`rebuild index Account.by_org_credit`),
+    //    and prove admitted v1 and v2 covered AND uncovered queries succeed while preserving
+    //    exact v1/v2 projection shape and capability field-visibility authorization!
+    let v3_app = deploy_evolution_version(&ws, 3)?;
+    let (mut grpc_v3, meta_v3) = ws.connect_app_client(&v3_app.credential_path).await?;
+
+    let v1_covered_on_v3 = v1_app.build_grpc_query(
+        "ScanAccountsCovered",
+        BTreeMap::from([("org_id".to_owned(), app_uuid(org_idx))]),
+        Some(fence),
+    )?;
+    let v1_on_v3_res =
+        execute_grpc_query(&mut grpc_v1_after, &meta_v1_after, v1_covered_on_v3).await?;
+    assert_eq!(
+        v1_on_v3_res.outcome, "Found",
+        "v1 covered query must succeed after index cover expansion to v3"
+    );
+    let v1_on_v3_rows = &v1_on_v3_res
+        .fields
+        .get("accounts")
+        .ok_or("missing v1 covered accounts on v3")?
+        .records;
+    assert_eq!(v1_on_v3_rows.len(), 4);
+    for row in v1_on_v3_rows {
+        assert!(
+            !row.fields.contains_key("tier_code") && !row.fields.contains_key("note"),
+            "v1 covered query must strictly preserve v1 projection without leaking v3 cover fields: {:?}",
+            row.fields
+        );
+    }
+
+    let v2_uncovered_on_v3 = v2_app.build_grpc_query(
+        "ScanAccountsWithNote",
+        BTreeMap::from([("org_id".to_owned(), app_uuid(org_idx))]),
+        Some(fence),
+    )?;
+    let v2_uncovered_res =
+        execute_grpc_query(&mut grpc_v2_after, &meta_v2_after, v2_uncovered_on_v3).await?;
+    assert_eq!(
+        v2_uncovered_res.outcome, "Found",
+        "v2 uncovered index-guided query must succeed after index cover expansion to v3"
+    );
+    let v2_uncovered_rows = &v2_uncovered_res
+        .fields
+        .get("accounts")
+        .ok_or("missing v2 uncovered accounts on v3")?
+        .records;
+    assert_eq!(v2_uncovered_rows.len(), 4);
+    for row in v2_uncovered_rows {
+        assert!(
+            !row.fields.contains_key("tier_code"),
+            "v2 query must not expose v3 tier_code"
+        );
+    }
+
+    let v3_covered_q = v3_app.build_grpc_query(
+        "ScanAccountsCovered",
+        BTreeMap::from([("org_id".to_owned(), app_uuid(org_idx))]),
+        Some(fence),
+    )?;
+    let v3_covered_res = execute_grpc_query(&mut grpc_v3, &meta_v3, v3_covered_q).await?;
+    assert_eq!(v3_covered_res.outcome, "Found");
+    let v3_covered_rows = &v3_covered_res
+        .fields
+        .get("accounts")
+        .ok_or("missing v3 covered accounts")?
+        .records;
+    assert_eq!(v3_covered_rows.len(), 4);
+    for row in v3_covered_rows {
+        assert_eq!(
+            row.fields.get("tier_code"),
+            Some(&ApplicationValue::String("standard".to_owned()))
+        );
+    }
+
+    drop(grpc_v3);
     drop(grpc_v1_after);
     drop(grpc_v2_after);
     restarted.shutdown()?;

@@ -36239,4 +36239,95 @@ work_packages:
     - Added immediate stage-daemon exit detection (`StageDaemon::has_exited`), orphaned `hold_id` retirement, and unswapped `.riffdb-online-upgrade-*` staging directory sweeps on abort and startup retry in `riffdb storage upgrade --online` (`AFC-014`, `REC-001`).
     - Added bounded standby switchover backoff passes (`MAX_STANDBY_SWITCHOVER_PASSES = 32`), idle standby reconnect retry in `verify_standby_contract`, and causal `FreshnessUnsatisfied` query standby failover in `StableApplicationClient`, proven by live concurrent Go, TypeScript (`node`), Python (`python3`), and Rust SDK workers alongside Hosted MCP across online Gate A/B migration and 3-node HA switchover with zero failed requests (`DRV-019`, `REP-011`).
     known_limitations: null
+    follow_ups:
+    - WP-944
+- id: WP-944
+  name: Online cutover writer quiescence, cancellation-safe hold permits, serving-window index cover compatibility, systemd store swap, and bounded cutover deferral
+  tier: guarantee
+  depends_on:
+  - WP-936
+  - WP-939
+  - WP-941
+  - WP-943
+  objective: Resolve post-implementation review defects across ADR-0351, ADR-0352,
+    and ADR-0353 by quiescing every authoritative writer and gating all mutating
+    transport surfaces before capturing the final online migration frontier,
+    transferring owned in-flight guards through `CutoverHoldGate` waiter channels
+    so cancelled waiters never leak permits, admitting compatible cover-expanded
+    index layout bindings across `[v_floor ..= v_active]` while preserving caller
+    projection and field-visibility authorization, stopping and swapping promoted
+    stores on `--user` and `--system` systemd online epoch upgrades, and
+    implementing bounded `250ms` cutover convergence deferral back to `CatchingUp`
+    with zero failed requests.
+  requirements:
+  - EVL-008
+  - EVL-009
+  - MIG-015
+  - MIG-022
+  - MIG-024
+  - AFC-014
+  - REC-001
+  required_adrs:
+  - ADR-0351
+  - ADR-0352
+  - ADR-0353
+  - ADR-0350
+  allowed_paths:
+  - work_packages.yaml
+  - .config/nextest.toml
+  - docs/**
+  - fixtures/**
+  - scripts/**
+  - tests/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-contract-ir/**
+  - crates/riffdb-query-ir/**
+  - crates/riffdb-query-executor/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-server/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-testkit-server/**
+  deliverables:
+  - Gate `LifecycleApplicationService` (`ContextualSubscriptionApplication`, `AdministrationApplication`, `ContractApplication`) and `ApplicationSessionService` per-message operations through `CutoverHoldGate` and quiesce all authoritative background writers and `CommitCoordinator` before capturing the final online migration frontier
+  - Transfer owned `CutoverInFlightGuard` permits through `CutoverHoldGate` waiter channels and remove cancelled parked waiters immediately so request cancellation never leaks `in_flight` counts
+  - Admit catalog-proved compatible `index_layout_epoch` bindings across `[v_floor ..= v_active]` when an index expands `cover(...)` without altering key layout, projecting covered fields by `FieldId` while preserving caller projection and authorization
+  - Coordinate systemd (`--user` and `--system`) predecessor unit stop and promoted store installation in `riffdb storage upgrade --online` and `scripts/release-source-upgrade`
+  - Implement bounded `250ms` cutover hold convergence deferral returning automatically to `CatchingUp` with zero failed requests and align `docs/contracts/MIGRATIONS.md` with both the `250ms` deferral budget and the `3s` outer `CutoverHoldGate` safety ceiling
+  acceptance_commands:
+  - cargo test --locked -p riffdb-server --all-features
+  - cargo test --locked -p riffdb-catalog --test serving_window_queries --all-features
+  - cargo test --locked -p riffdb-server --test online_migration_cutover_matrix --all-features
+  - cargo test --locked -p riffdb-testkit-server --test public_guarantees serving_window_evolution --all-features
+  - cargo test --locked -p riffdb-cli --test online_format_upgrade --all-features
+  - ./scripts/acceptance --wp WP-944
+  - ./scripts/ci-all
+  exit_gate: "All 5 RED-then-GREEN regressions, `acceptance --wp WP-944`, `check-generated`, `handbook check`, and `ci-all` pass with zero leaked permits, zero lost tail commits, compatible predecessor index reads, installed systemd stores, and zero-error `250ms` cutover deferral."
+  standing_design_tests:
+    interface_safety: "Compatible index-cover projection strictly limits returned fields to the caller's bound contract version and authorized visibility mask; every mutating public surface honors `CutoverHoldGate`."
+    scale: "Cutover deferral returns to `CatchingUp` within the `250ms` hold budget when in-flight drain or final delta catch-up exceeds budget, preventing multi-second foreground latency spikes."
+  human_review_triggers:
+  - Any authoritative commit path can execute on the predecessor store after final online migration tail capture.
+  - Predecessor index queries expose newly added `v2` covered fields not declared in the caller's selected `v1` schema or visibility grant.
+  closure:
+    status: complete
+    completed_at: '2026-11-17'
+    requirements_satisfied:
+    - EVL-008
+    - EVL-009
+    - MIG-015
+    - MIG-022
+    - MIG-024
+    - AFC-014
+    - REC-001
+    evidence: ./scripts/acceptance --wp WP-944 && ./scripts/ci-all
+    decision: Resolved all 5 post-implementation review findings (4 P1, 1 P2) across ADR-0351, ADR-0352, and ADR-0353 with RED-then-GREEN public-boundary and deterministic schedule regressions.
+    decisions_taken:
+    - Gated `LifecycleApplicationService` (`ContextualSubscriptionApplication`, `AdministrationApplication`, `ContractApplication`, `DiscoveryApplication`), `ApplicationSessionService` per-message `Command`/`Query` operations, and subsequent `StreamEventConsumer` unfold iterations through `CutoverHoldGate`, and added `RunningProductionGraph::quiesce_authoritative_writers_for_cutover` (with idempotent `RunningLocalOutbox` and `RunningRetentionLane` maintenance shutdown) so every authoritative and background writer and `CommitCoordinator` are joined before `finalize_online_stage_under_cutover_hold` captures the final frontier (`MIG-015`, `MIG-022`, `REC-001`).
+    - Transferred owned `CutoverInFlightGuard` permits through `CutoverHoldGate` waiter `oneshot` channels and evicted cancelled queued waiters via `ParkedWaiterCleanupGuard` so cancelling a parked or just-notified request never leaks `in_flight` permits or waiter slots (`MIG-022`, `REC-001`).
+    - Added `index_key_layout_compatible` and `index_cover_superset_compatible` (`riffdb-contract-ir`), `QueryIndexLineageRuleV1` (`riffdb-query-ir`), catalog-proved compatible `index_layout_epoch` binding in `ActiveCatalogSnapshot` (`riffdb-catalog`), and `FieldId`-addressed covered-field extraction in `StorageQueryExecutor`, `riffdb-storage-redb`, and `ScanIndex` (`riffdb-service`) while closing the serving floor if an index shrinks `cover(...)` (`EVL-008`, `EVL-009`, `MIG-024`).
+    - Added `--predecessor-systemd <user|system>` to `riffdb storage upgrade --online`, preserved target database `(uid, gid)` ownership across `swap_promoted_store_into_place`, updated `scripts/release-source-upgrade` (`--user` and `sudo` `--system`) so systemd-managed online epoch upgrades stop `riffdbd.service` and install the promoted successor store before unit restart, and hardened post-fence stage draining (`60s` fail-closed timeout, ignoring transient overload errors) plus `FollowerPromotionReceipt` `application_rpo == 0` verification before stopping any predecessor or swapping stores (`AFC-014`, `REC-001`).
+    - Implemented bounded `250ms` pre-finalization drain-and-convergence deferral (`CUTOVER_CONVERGENCE_BUDGET = 250ms`, up to `3` deferral passes before the `3s` outer ceiling) returning automatically to `CatchingUp` with zero failed requests, and aligned `docs/contracts/MIGRATIONS.md` (`MIG-022`).
+    known_limitations: null
     follow_ups: []

@@ -2536,13 +2536,26 @@ async fn run_multi_database_server(
                             )
                             .await
                         };
-                        if cutover.is_ok() {
+                        if let Ok(deferred) = cutover {
                             monitors.push(spawn_multi_runtime_monitor(
                                 database_index,
                                 graphs[database_index].generation,
                                 graphs[database_index].routing.clone(),
                                 event_sender.clone(),
                             ));
+                            if let Some((op_id, next_attempts)) = deferred
+                                && let Ok(task) =
+                                    online_migration::spawn_multi_db_online_migration_with_attempts(
+                                        &config,
+                                        database_index,
+                                        &mut graphs[database_index],
+                                        event_sender.clone(),
+                                        op_id,
+                                        next_attempts,
+                                    )
+                            {
+                                monitors.push(task);
+                            }
                         } else {
                             quarantine_multi_database_generation(
                                 database_index,
@@ -4793,19 +4806,20 @@ async fn supervise_ready_process(
                     crate::online_migration_driver::OnlineMigrationBackgroundOutcome::ReadyForCutover(
                         prepared,
                     ) => {
-                        (graph, routing) = online_migration::execute_single_db_online_cutover(
-                            config,
-                            started_at,
-                            graph,
-                            routing,
-                            cutover_route,
-                            maintenance_lifecycle,
-                            maintenance,
-                            demotion_controller.clone(),
-                            recovery,
-                            *prepared,
-                        )
-                        .await?;
+                        (graph, routing, online_migration_worker) =
+                            online_migration::execute_single_db_online_cutover(
+                                config,
+                                started_at,
+                                graph,
+                                routing,
+                                cutover_route,
+                                maintenance_lifecycle,
+                                maintenance,
+                                demotion_controller.clone(),
+                                recovery,
+                                *prepared,
+                            )
+                            .await?;
                         None
                     }
                 }

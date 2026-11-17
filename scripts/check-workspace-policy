@@ -132,6 +132,10 @@ EXPECTED_FIXTURE_BINS = {
   "riffdbd-maintenance-fixture" => {
     "package" => "riffdb-server",
     "required_features" => ["test-fixtures"]
+  },
+  "riffdbd-online-cutover-fixture" => {
+    "package" => "riffdb-server",
+    "required_features" => ["test-fixtures"]
   }
 }.freeze
 

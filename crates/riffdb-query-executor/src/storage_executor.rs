@@ -10,8 +10,8 @@ use riffdb_policy::{
 };
 use riffdb_query_ir::{
     AccessDirection, CoveredResultSourceV1, OperationalAggregateV1, QueryAccessKind,
-    QueryAccessProgramV1, QueryAccessStep, QueryEntityLineageRuleV1, QueryLineageMaterializationV1,
-    QueryPlanIdentity, QueryPredicateOperator,
+    QueryAccessProgramV1, QueryAccessStep, QueryEntityLineageRuleV1, QueryIndexLineageRuleV1,
+    QueryLineageMaterializationV1, QueryPlanIdentity, QueryPredicateOperator,
 };
 use riffdb_storage_api::{
     AuthoritativePointReader, CapabilityLifecycleV1, CapabilityReader, DurableIndexSchemaBindingV1,
@@ -652,6 +652,8 @@ where
         let index_id = step.internal_index_id().ok_or_else(invariant)?;
         let expected_index_binding =
             expected_index_schema_binding_v1(self.program, step, index_id)?;
+        let index_lineage_rule =
+            lookup_index_lineage_rule_v1(self.program, step.internal_entity_id(), index_id);
         let (target, epoch) = if let Some((cached_idx, cached_val, cached_target, cached_epoch)) =
             &self.last_index_epoch
             && *cached_idx == index_id
@@ -795,12 +797,14 @@ where
                         continue;
                     }
                     eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
-                    validate_index_entry_binding_v1(
+                    let _ = validate_index_entry_binding_v1(
                         entry,
                         self.program.contract().lineage(),
                         step.internal_entity_id(),
                         index_id,
                         expected_index_binding.as_ref(),
+                        index_lineage_rule,
+                        false,
                     )?;
                     let entity_key = schema
                         .decode_index_entity_key(entry.key())
@@ -958,6 +962,8 @@ where
         let index_id = step.internal_index_id().ok_or_else(invariant)?;
         let expected_index_binding =
             expected_index_schema_binding_v1(self.program, step, index_id)?;
+        let index_lineage_rule =
+            lookup_index_lineage_rule_v1(self.program, step.internal_entity_id(), index_id);
         let target = PartitionIndexTarget::new(partition, index_id);
         let epoch = self.snapshot.index_epoch(&target)?;
         let page_limit = usize::try_from(limit).map_err(|_| limit_exceeded())?;
@@ -1015,22 +1021,17 @@ where
                         continue;
                     }
                     eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
-                    validate_index_entry_binding_v1(
+                    let exact_cover = validate_index_entry_binding_v1(
                         entry,
                         self.program.contract().lineage(),
                         step.internal_entity_id(),
                         index_id,
                         expected_index_binding.as_ref(),
+                        index_lineage_rule,
+                        true,
                     )?;
                     let covered = entry.covered_values().fields();
-                    if covered.len() != expected_cover_ids.len()
-                        || covered
-                            .iter()
-                            .zip(expected_cover_ids.iter())
-                            .any(|((actual, _), expected)| actual != expected)
-                    {
-                        return Err(corrupt());
-                    }
+                    validate_covered_fields_v1(covered, expected_cover_ids, exact_cover)?;
                     let decoded = schema.decode_index(entry.key()).map_err(|_| corrupt())?;
                     let entity_values = if needs_entity_key {
                         step.internal_entity_key_schema()
@@ -1056,10 +1057,12 @@ where
                                 .get(usize::from(index))
                                 .cloned()
                                 .ok_or_else(corrupt),
-                            CoveredResultSourceV1::Cover => covered
-                                .get(*position)
-                                .map(|(_, value)| value.clone())
-                                .ok_or_else(corrupt),
+                            CoveredResultSourceV1::Cover => extract_covered_field_v1(
+                                covered,
+                                *position,
+                                field.internal_field_id(),
+                                exact_cover,
+                            ),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let matches = covered_row_matches_predicates_at_positions_v1(
@@ -1236,6 +1239,8 @@ where
         let index_id = step.internal_index_id().ok_or_else(invariant)?;
         let expected_index_binding =
             expected_index_schema_binding_v1(self.program, step, index_id)?;
+        let index_lineage_rule =
+            lookup_index_lineage_rule_v1(self.program, step.internal_entity_id(), index_id);
         let (target, epoch) = if let Some((cached_idx, cached_val, cached_target, cached_epoch)) =
             &self.last_index_epoch
             && *cached_idx == index_id
@@ -1381,22 +1386,17 @@ where
                     }
                     eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
                     let values_arc = {
-                        validate_index_entry_binding_v1(
+                        let exact_cover = validate_index_entry_binding_v1(
                             entry,
                             self.program.contract().lineage(),
                             step.internal_entity_id(),
                             index_id,
                             expected_index_binding.as_ref(),
+                            index_lineage_rule,
+                            true,
                         )?;
                         let covered = entry.covered_values().fields();
-                        if covered.len() != expected_cover_ids.len()
-                            || covered
-                                .iter()
-                                .zip(expected_cover_ids.iter())
-                                .any(|((actual, _), expected)| actual != expected)
-                        {
-                            return Err(corrupt());
-                        }
+                        validate_covered_fields_v1(covered, expected_cover_ids, exact_cover)?;
                         let decoded = schema.decode_index(entry.key()).map_err(|_| corrupt())?;
                         let entity_values = if needs_entity_key {
                             step.internal_entity_key_schema()
@@ -1438,13 +1438,13 @@ where
                                         }
                                     }
                                     CoveredResultSourceV1::Cover => {
-                                        let (_, val) =
-                                            covered.get(*position).ok_or_else(corrupt)?;
-                                        Ok(if needed {
-                                            val.clone()
-                                        } else {
-                                            CanonicalValue::Null
-                                        })
+                                        let val = extract_covered_field_v1(
+                                            covered,
+                                            *position,
+                                            field.internal_field_id(),
+                                            exact_cover,
+                                        )?;
+                                        Ok(if needed { val } else { CanonicalValue::Null })
                                     }
                                 }
                             })
@@ -2557,31 +2557,109 @@ fn expected_index_schema_binding_v1(
     }))
 }
 
+fn lookup_index_lineage_rule_v1(
+    program: &QueryAccessProgramV1,
+    entity_id: EntityTypeId,
+    index_id: riffdb_types::IndexId,
+) -> Option<&QueryIndexLineageRuleV1> {
+    program
+        .internal_lineage_materialization()
+        .and_then(|mat| mat.entity_rule(entity_id))
+        .and_then(|rule| rule.index_rule(index_id))
+}
+
 fn validate_index_entry_binding_v1(
     entry: &riffdb_storage_api::StoredIndexEntryV2,
     expected_lineage: &ContractLineage,
     expected_entity: EntityTypeId,
     expected_index: riffdb_types::IndexId,
     expected_exact: Option<&DurableIndexSchemaBindingV1>,
-) -> Result<(), StorageError> {
+    lineage_rule: Option<&QueryIndexLineageRuleV1>,
+    require_cover: bool,
+) -> Result<bool, StorageError> {
     if let Some(legacy) = entry.legacy_key_binding() {
         if legacy.lineage() != expected_lineage || entry.key().index_id() != expected_index {
             return Err(corrupt());
         }
-        return Ok(());
+        return Ok(true);
     }
     let actual = entry.schema_binding();
     if let Some(expected) = expected_exact {
-        if actual != expected {
-            return Err(corrupt());
+        if actual == expected {
+            return Ok(true);
         }
-    } else if actual.lineage() != expected_lineage
+        if actual.lineage() == expected_lineage
+            && actual.entity_type_id() == expected_entity
+            && actual.index_id() == expected_index
+            && lineage_rule.is_some_and(|rule| {
+                let epoch = actual.index_layout_epoch().as_non_zero();
+                if require_cover {
+                    rule.allows_cover_epoch(epoch)
+                } else {
+                    rule.allows_key_epoch(epoch)
+                }
+            })
+        {
+            return Ok(false);
+        }
+        return Err(corrupt());
+    }
+    if actual.lineage() != expected_lineage
         || actual.entity_type_id() != expected_entity
         || actual.index_id() != expected_index
     {
         return Err(corrupt());
     }
+    Ok(true)
+}
+
+fn validate_covered_fields_v1(
+    covered: &[(FieldId, CanonicalValue)],
+    expected_cover_ids: &[FieldId],
+    exact_cover: bool,
+) -> Result<(), StorageError> {
+    if exact_cover {
+        if covered.len() != expected_cover_ids.len()
+            || covered
+                .iter()
+                .zip(expected_cover_ids.iter())
+                .any(|((actual, _), expected)| actual != expected)
+        {
+            return Err(corrupt());
+        }
+        return Ok(());
+    }
+    if covered.len() < expected_cover_ids.len()
+        || expected_cover_ids.iter().any(|expected| {
+            covered
+                .binary_search_by_key(expected, |(id, _)| *id)
+                .is_err()
+        })
+    {
+        return Err(corrupt());
+    }
     Ok(())
+}
+
+fn extract_covered_field_v1(
+    covered: &[(FieldId, CanonicalValue)],
+    exact_position: usize,
+    field_id: FieldId,
+    exact_cover: bool,
+) -> Result<CanonicalValue, StorageError> {
+    if exact_cover {
+        covered
+            .get(exact_position)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(corrupt)
+    } else {
+        covered
+            .binary_search_by_key(&field_id, |(id, _)| *id)
+            .ok()
+            .and_then(|pos| covered.get(pos))
+            .map(|(_, value)| value.clone())
+            .ok_or_else(corrupt)
+    }
 }
 
 fn normalized_policy_record<'a>(

@@ -103,8 +103,8 @@ case "$scope" in
         ;;
     system)
         command -v sudo >/dev/null 2>&1 || fail "required tool is missing: sudo"
-        cfg_dir="/etc/riffdb"
-        bin_dir="/usr/local/bin"
+        cfg_dir="${RIFFDB_UPGRADE_SYSTEM_CFG_DIR:-/etc/riffdb}"
+        bin_dir="${RIFFDB_UPGRADE_SYSTEM_BIN_DIR:-/usr/local/bin}"
         server_toml="$cfg_dir/server.toml"
         client_toml="$cfg_dir/client.toml"
         pid_file=""
@@ -183,7 +183,11 @@ else
     check_args+=(server upgrade-check --offline "${db_args[@]}")
 fi
 
-if ! check_json="$("$candidate_dir/riffdb" "${check_args[@]}")"; then
+check_cmd=("$candidate_dir/riffdb")
+if [[ "$scope" == "system" ]]; then
+    check_cmd=(sudo "$candidate_dir/riffdb")
+fi
+if ! check_json="$("${check_cmd[@]}" "${check_args[@]}")"; then
     printf '%s\n' "$check_json" >&2
     fail "candidate upgrade-check failed closed; existing installation was not modified"
 fi
@@ -206,10 +210,21 @@ case "$strategy" in
             --candidate-binary "$candidate_dir/riffdbd"
             --server-config "$server_toml"
         )
-        if [[ -n "$running_pid" ]]; then
-            online_args+=(--predecessor-pid "$running_pid")
-        fi
-        "$candidate_dir/riffdb" "${online_args[@]}" >/dev/null
+        case "$scope" in
+            config_root)
+                [[ -n "$running_pid" ]] || fail "online_epoch_upgrade requires a live predecessor PID in $pid_file"
+                online_args+=(--predecessor-pid "$running_pid")
+                "$candidate_dir/riffdb" "${online_args[@]}" >/dev/null
+                ;;
+            user)
+                online_args+=(--predecessor-systemd user)
+                "$candidate_dir/riffdb" "${online_args[@]}" >/dev/null
+                ;;
+            system)
+                online_args+=(--predecessor-systemd system)
+                sudo "$candidate_dir/riffdb" "${online_args[@]}" >/dev/null
+                ;;
+        esac
         live_running=0
         ;;
     offline_in_place|export_reimport_only)
@@ -309,9 +324,13 @@ elif [[ "$scope" == "system" ]]; then
 fi
 
 if ((no_restart == 0)) && [[ -f "$client_toml" ]]; then
+    health_cmd=("$bin_dir/riffdb")
+    if [[ "$scope" == "system" ]]; then
+        health_cmd=(sudo "$bin_dir/riffdb")
+    fi
     health_ok=0
     for ((attempt = 0; attempt < 100; attempt++)); do
-        if health_out="$("$bin_dir/riffdb" --output json --config "$client_toml" server health 2>/dev/null)" \
+        if health_out="$("${health_cmd[@]}" --output json --config "$client_toml" server health 2>/dev/null)" \
            && [[ "$(jq -r '.ok' <<<"$health_out")" == "true" ]]; then
             health_ok=1
             break

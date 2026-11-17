@@ -1,0 +1,88 @@
+#![forbid(unsafe_code)]
+//! Real daemon with deterministic barrier hooks at online migration cutover points.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use riffdb_api_grpc::CutoverPermitAttempt;
+use riffdb_server::test_fixtures::{OnlineCutoverTestPoint as Point, install_online_cutover_probe};
+
+fn write_marker(dir: &Path, name: &str) {
+    let pending = dir.join(format!("{name}.pending"));
+    let target = dir.join(name);
+    fs::write(&pending, b"1").expect("write pending marker");
+    fs::rename(pending, target).expect("publish marker");
+}
+
+fn wait_for_marker(dir: &Path, name: &str, timeout: Duration) {
+    let target = dir.join(name);
+    let deadline = Instant::now() + timeout;
+    while !target.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for barrier marker {}",
+            target.display()
+        );
+        thread::yield_now();
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let barrier_dir = std::env::var_os("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR").map(PathBuf::from);
+    let pause_after_tail = std::env::var_os("RIFFDB_CUTOVER_PAUSE_AFTER_TAIL").is_some();
+    let hold_slow_permit_once = std::env::var_os("RIFFDB_CUTOVER_HOLD_SLOW_PERMIT").is_some();
+
+    if let Some(dir) = barrier_dir {
+        let slow_permit_taken = Arc::new(AtomicBool::new(false));
+        let tail_paused_once = Arc::new(AtomicBool::new(false));
+        let held_guard = Arc::new(Mutex::new(None));
+
+        assert!(install_online_cutover_probe(move |point, gate| {
+            match point {
+                Point::BeforeHoldBegin => {
+                    if hold_slow_permit_once
+                        && !slow_permit_taken.swap(true, Ordering::AcqRel)
+                        && let Some(gate) = gate
+                        && let CutoverPermitAttempt::Immediate(guard) = gate.try_acquire()
+                    {
+                        *held_guard.lock().expect("held guard lock") = Some(guard);
+                        write_marker(&dir, "reached.SlowPermitAcquired");
+                        let dir_for_release = dir.clone();
+                        let slot = Arc::clone(&held_guard);
+                        thread::spawn(move || {
+                            wait_for_marker(
+                                &dir_for_release,
+                                "release.SlowPermit",
+                                Duration::from_secs(30),
+                            );
+                            let _ = slot.lock().expect("held guard release").take();
+                            write_marker(&dir_for_release, "reached.SlowPermitReleased");
+                        });
+                    }
+                }
+                Point::HoldBegunBeforeDrain => {
+                    write_marker(&dir, "reached.HoldBegunBeforeDrain");
+                }
+                Point::AfterFinalTailCapture => {
+                    write_marker(&dir, "reached.AfterFinalTailCapture");
+                    if pause_after_tail && !tail_paused_once.swap(true, Ordering::AcqRel) {
+                        wait_for_marker(
+                            &dir,
+                            "release.AfterFinalTailCapture",
+                            Duration::from_secs(30),
+                        );
+                    }
+                }
+                Point::DeferredBackToCatchingUp => {
+                    write_marker(&dir, "reached.DeferredBackToCatchingUp");
+                }
+            }
+        }));
+    }
+
+    riffdb_server::riffdbd_main()
+}

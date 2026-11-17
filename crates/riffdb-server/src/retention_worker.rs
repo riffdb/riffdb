@@ -635,6 +635,9 @@ impl RunningRetentionLane {
     }
 
     pub(crate) fn shutdown_for_maintenance(&mut self) -> RetentionLaneState {
+        if self.thread.is_none() {
+            return self.status.state();
+        }
         self.control.stop_for_maintenance();
         self.finish_shutdown()
     }

@@ -92,8 +92,7 @@ macro_rules! delegate_operation {
         $trait_name:ident {
             $(
                 $method:ident(
-                    $context:ident: $context_type:ty,
-                    $request:ident: $request_type:ty
+                    $( $arg:ident: $arg_type:ty ),* $(,)?
                 ) -> $result_type:ty => $operation:ident;
             )*
         }
@@ -102,15 +101,14 @@ macro_rules! delegate_operation {
             $(
                 fn $method(
                     &self,
-                    $context: $context_type,
-                    $request: $request_type,
+                    $( $arg: $arg_type, )*
                 ) -> ServiceFuture<'_, $result_type> {
                     match self.route.try_acquire_cutover_permit() {
                         None => {
                             let Some(service) = self.admit(ServiceOperationV1::$operation) else {
                                 return unavailable();
                             };
-                            Box::pin(async move { service.$method($context, $request).await })
+                            Box::pin(async move { service.$method($( $arg ),*).await })
                         }
                         Some(CutoverPermitAttempt::Immediate(guard)) => {
                             let Some(service) = self.admit(ServiceOperationV1::$operation) else {
@@ -119,7 +117,7 @@ macro_rules! delegate_operation {
                             };
                             Box::pin(async move {
                                 let _guard = guard;
-                                service.$method($context, $request).await
+                                service.$method($( $arg ),*).await
                             })
                         }
                         Some(CutoverPermitAttempt::Rejected(err)) => {
@@ -137,7 +135,7 @@ macro_rules! delegate_operation {
                                 else {
                                     return Err(PublicError::storage_unavailable().into());
                                 };
-                                service.$method($context, $request).await
+                                service.$method($( $arg ),*).await
                             })
                         }
                     }
@@ -153,10 +151,37 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: ValidateContractRequest,
     ) -> ServiceFuture<'_, ContractValidationResult> {
-        let Some(service) = self.admit(ServiceOperationV1::ValidateContract) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.validate_contract(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::ValidateContract) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.validate_contract(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::ValidateContract) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.validate_contract(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::ValidateContract)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.validate_contract(context, request).await
+                })
+            }
+        }
     }
 
     fn explain_command(
@@ -164,10 +189,37 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: ExplainCommandRequest,
     ) -> ServiceFuture<'_, ExplainCommandResult> {
-        let Some(service) = self.admit(ServiceOperationV1::ExplainCommand) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.explain_command(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::ExplainCommand) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.explain_command(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::ExplainCommand) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.explain_command(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::ExplainCommand)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.explain_command(context, request).await
+                })
+            }
+        }
     }
 
     fn deploy_contract(
@@ -175,16 +227,50 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: DeployContractRequest,
     ) -> ServiceFuture<'_, DeployContractResult> {
-        let Some(service) = self.admit(ServiceOperationV1::DeployContract) else {
-            return unavailable();
-        };
-        let route = Arc::clone(&self.route);
-        Box::pin(async move {
-            let lifecycle = OwnedDeploymentLifecycleGuard::new(route);
-            let result = service.deploy_contract(context, request).await;
-            lifecycle.complete(classify_grpc_deployment_completion(&result));
-            result
-        })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::DeployContract) else {
+                    return unavailable();
+                };
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let lifecycle = OwnedDeploymentLifecycleGuard::new(route);
+                    let result = service.deploy_contract(context, request).await;
+                    lifecycle.complete(classify_grpc_deployment_completion(&result));
+                    result
+                })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::DeployContract) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = guard;
+                    let lifecycle = OwnedDeploymentLifecycleGuard::new(route);
+                    let result = service.deploy_contract(context, request).await;
+                    lifecycle.complete(classify_grpc_deployment_completion(&result));
+                    result
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::DeployContract)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    let lifecycle = OwnedDeploymentLifecycleGuard::new(route);
+                    let result = service.deploy_contract(context, request).await;
+                    lifecycle.complete(classify_grpc_deployment_completion(&result));
+                    result
+                })
+            }
+        }
     }
 
     fn get_active_contract(
@@ -230,10 +316,37 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: GetContractVersionRequest,
     ) -> ServiceFuture<'_, GetContractVersionResult> {
-        let Some(service) = self.admit(ServiceOperationV1::GetContractVersion) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.get_contract_version(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::GetContractVersion) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.get_contract_version(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::GetContractVersion) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.get_contract_version(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::GetContractVersion)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.get_contract_version(context, request).await
+                })
+            }
+        }
     }
 }
 
@@ -355,80 +468,29 @@ delegate_operation! {
     }
 }
 
-impl ContextualSubscriptionApplication for LifecycleApplicationService {
-    fn consume_contextual_subscription(
-        &self,
-        context: RequestContext,
-        request: ConsumeContextualSubscriptionRequest,
-    ) -> ServiceFuture<'_, ConsumeContextualSubscriptionResult> {
-        let Some(service) = self.admit(ServiceOperationV1::ConsumeContextualSubscription) else {
-            return unavailable();
-        };
-        Box::pin(async move {
-            service
-                .consume_contextual_subscription(context, request)
-                .await
-        })
-    }
-
-    fn acknowledge_contextual_subscription(
-        &self,
-        context: RequestContext,
-        lease: EventConsumerLeaseSelection,
-    ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        let Some(service) = self.admit(ServiceOperationV1::AcknowledgeContextualSubscription)
-        else {
-            return unavailable();
-        };
-        Box::pin(async move {
-            service
-                .acknowledge_contextual_subscription(context, lease)
-                .await
-        })
-    }
-
-    fn negative_acknowledge_contextual_subscription(
-        &self,
-        context: RequestContext,
-        lease: EventConsumerLeaseSelection,
-        retry_delay: Duration,
-    ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        let Some(service) =
-            self.admit(ServiceOperationV1::NegativeAcknowledgeContextualSubscription)
-        else {
-            return unavailable();
-        };
-        Box::pin(async move {
-            service
-                .negative_acknowledge_contextual_subscription(context, lease, retry_delay)
-                .await
-        })
-    }
-
-    fn get_contextual_subscription_status(
-        &self,
-        context: RequestContext,
-        selection: EventConsumerSelection,
-    ) -> ServiceFuture<'_, Option<EventConsumerPublicStatus>> {
-        let Some(service) = self.admit(ServiceOperationV1::GetContextualSubscriptionStatus) else {
-            return unavailable();
-        };
-        Box::pin(async move {
-            service
-                .get_contextual_subscription_status(context, selection)
-                .await
-        })
-    }
-
-    fn execute_contextual_reaction(
-        &self,
-        context: RequestContext,
-        request: ExecuteContextualReactionRequest,
-    ) -> ServiceFuture<'_, ExecuteCommandResult> {
-        let Some(service) = self.admit(ServiceOperationV1::ExecuteContextualReaction) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.execute_contextual_reaction(context, request).await })
+delegate_operation! {
+    ContextualSubscriptionApplication {
+        consume_contextual_subscription(
+            context: RequestContext,
+            request: ConsumeContextualSubscriptionRequest
+        ) -> ConsumeContextualSubscriptionResult => ConsumeContextualSubscription;
+        acknowledge_contextual_subscription(
+            context: RequestContext,
+            lease: EventConsumerLeaseSelection
+        ) -> EventConsumerMutationResult => AcknowledgeContextualSubscription;
+        negative_acknowledge_contextual_subscription(
+            context: RequestContext,
+            lease: EventConsumerLeaseSelection,
+            retry_delay: Duration
+        ) -> EventConsumerMutationResult => NegativeAcknowledgeContextualSubscription;
+        get_contextual_subscription_status(
+            context: RequestContext,
+            selection: EventConsumerSelection
+        ) -> Option<EventConsumerPublicStatus> => GetContextualSubscriptionStatus;
+        execute_contextual_reaction(
+            context: RequestContext,
+            request: ExecuteContextualReactionRequest
+        ) -> ExecuteCommandResult => ExecuteContextualReaction;
     }
 }
 
@@ -449,10 +511,37 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: StatisticsRequest,
     ) -> ServiceFuture<'_, StatisticsResult> {
-        let Some(service) = self.admit(ServiceOperationV1::GetStatistics) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.statistics(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::GetStatistics) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.statistics(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::GetStatistics) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.statistics(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::GetStatistics)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.statistics(context, request).await
+                })
+            }
+        }
     }
 
     fn create_capability(
@@ -462,10 +551,37 @@ impl AdministrationApplication for LifecycleApplicationService {
         if matches!(&invocation, CreateCapabilityInvocation::Bootstrap { .. }) {
             return unavailable();
         }
-        let Some(service) = self.admit(ServiceOperationV1::CreateCapability) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.create_capability(invocation).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::CreateCapability) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.create_capability(invocation).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::CreateCapability) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.create_capability(invocation).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::CreateCapability)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.create_capability(invocation).await
+                })
+            }
+        }
     }
 
     fn fence_replication_primary(
@@ -473,10 +589,37 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: riffdb_service::FenceReplicationPrimaryRequest,
     ) -> ServiceFuture<'_, riffdb_service::FenceReplicationPrimaryResult> {
-        let Some(service) = self.admit(ServiceOperationV1::FenceReplicationPrimary) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.fence_replication_primary(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::FenceReplicationPrimary) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.fence_replication_primary(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::FenceReplicationPrimary) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.fence_replication_primary(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::FenceReplicationPrimary)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.fence_replication_primary(context, request).await
+                })
+            }
+        }
     }
 
     fn register_follower(
@@ -484,10 +627,37 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: riffdb_service::RegisterFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RegisterFollowerResult> {
-        let Some(service) = self.admit(ServiceOperationV1::RegisterFollower) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.register_follower(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::RegisterFollower) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.register_follower(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::RegisterFollower) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.register_follower(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::RegisterFollower)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.register_follower(context, request).await
+                })
+            }
+        }
     }
 
     fn retire_follower(
@@ -495,10 +665,37 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: riffdb_service::RetireFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RetireFollowerResult> {
-        let Some(service) = self.admit(ServiceOperationV1::RetireFollower) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.retire_follower(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::RetireFollower) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.retire_follower(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::RetireFollower) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.retire_follower(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::RetireFollower)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.retire_follower(context, request).await
+                })
+            }
+        }
     }
 
     fn revoke_capability(
@@ -506,10 +703,37 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: RevokeCapabilityRequest,
     ) -> ServiceFuture<'_, RevokeCapabilityResult> {
-        let Some(service) = self.admit(ServiceOperationV1::RevokeCapability) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.revoke_capability(context, request).await })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::RevokeCapability) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.revoke_capability(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::RevokeCapability) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.revoke_capability(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::RevokeCapability)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.revoke_capability(context, request).await
+                })
+            }
+        }
     }
 
     fn list_pending_outbox_deliveries(
@@ -517,14 +741,47 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: ListPendingOutboxDeliveriesRequest,
     ) -> ServiceFuture<'_, ListPendingOutboxDeliveriesResult> {
-        let Some(service) = self.admit(ServiceOperationV1::ListPendingOutboxDeliveries) else {
-            return unavailable();
-        };
-        Box::pin(async move {
-            service
-                .list_pending_outbox_deliveries(context, request)
-                .await
-        })
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::ListPendingOutboxDeliveries)
+                else {
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    service
+                        .list_pending_outbox_deliveries(context, request)
+                        .await
+                })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::ListPendingOutboxDeliveries)
+                else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service
+                        .list_pending_outbox_deliveries(context, request)
+                        .await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) =
+                        route.admit_authenticated(ServiceOperationV1::ListPendingOutboxDeliveries)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service
+                        .list_pending_outbox_deliveries(context, request)
+                        .await
+                })
+            }
+        }
     }
 }
 
@@ -624,64 +881,19 @@ impl OfflineMaintenanceApplication for LifecycleApplicationService {
     }
 }
 
-impl DiscoveryApplication for LifecycleApplicationService {
-    fn discover_command_tools(
-        &self,
-        context: RequestContext,
-        request: DiscoverCommandToolsRequest,
-    ) -> ServiceFuture<'_, DiscoverCommandToolsResult> {
-        match self.route.try_acquire_cutover_permit() {
-            None => {
-                let Some(service) = self.admit(ServiceOperationV1::DiscoverCommandTools) else {
-                    return unavailable();
-                };
-                Box::pin(async move { service.discover_command_tools(context, request).await })
-            }
-            Some(CutoverPermitAttempt::Immediate(guard)) => {
-                let Some(service) = self.admit(ServiceOperationV1::DiscoverCommandTools) else {
-                    drop(guard);
-                    return unavailable();
-                };
-                Box::pin(async move {
-                    let _guard = guard;
-                    service.discover_command_tools(context, request).await
-                })
-            }
-            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
-            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
-                let route = Arc::clone(&self.route);
-                Box::pin(async move {
-                    let _guard = parked_fut.await?;
-                    let Some(service) =
-                        route.admit_authenticated(ServiceOperationV1::DiscoverCommandTools)
-                    else {
-                        return Err(PublicError::storage_unavailable().into());
-                    };
-                    service.discover_command_tools(context, request).await
-                })
-            }
-        }
-    }
-
-    fn discover_resources(
-        &self,
-        context: RequestContext,
-        request: DiscoverResourcesRequest,
-    ) -> ServiceFuture<'_, DiscoverResourcesResult> {
-        let Some(service) = self.admit(ServiceOperationV1::DiscoverResources) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.discover_resources(context, request).await })
-    }
-
-    fn get_reactive_wakeup(
-        &self,
-        context: RequestContext,
-    ) -> ServiceFuture<'_, GetReactiveWakeupResult> {
-        let Some(service) = self.admit(ServiceOperationV1::GetReactiveWakeup) else {
-            return unavailable();
-        };
-        Box::pin(async move { service.get_reactive_wakeup(context).await })
+delegate_operation! {
+    DiscoveryApplication {
+        discover_command_tools(
+            context: RequestContext,
+            request: DiscoverCommandToolsRequest
+        ) -> DiscoverCommandToolsResult => DiscoverCommandTools;
+        discover_resources(
+            context: RequestContext,
+            request: DiscoverResourcesRequest
+        ) -> DiscoverResourcesResult => DiscoverResources;
+        get_reactive_wakeup(
+            context: RequestContext
+        ) -> GetReactiveWakeupResult => GetReactiveWakeup;
     }
 }
 
@@ -1830,9 +2042,16 @@ mod tests {
     #[derive(Default)]
     struct RecordingRoute {
         deployments: Mutex<Vec<GrpcDeploymentCompletion>>,
+        gate: Option<Arc<crate::cutover_hold_gate::CutoverHoldGate>>,
     }
 
     impl GrpcLifecycleRoute for RecordingRoute {
+        fn try_acquire_cutover_permit(&self) -> Option<CutoverPermitAttempt> {
+            self.gate
+                .as_ref()
+                .map(crate::cutover_hold_gate::CutoverHoldGate::try_acquire)
+        }
+
         fn admit_authenticated(
             &self,
             _operation: ServiceOperationV1,
@@ -2370,5 +2589,128 @@ mod tests {
             .wait_for_commit_quorum(commit_1)
             .await
             .expect("voter ack satisfies quorum");
+    }
+
+    // req: MIG-022
+    #[tokio::test]
+    async fn contextual_reaction_and_mutating_admin_contract_operations_honor_cutover_hold_gate() {
+        use riffdb_service::{
+            ContextualCausationToken, ContractSource, EventConsumerSelection, QueryParameters,
+            RequestControl, SourceName,
+        };
+        use riffdb_storage_api::{
+            CapabilityGrantV1, CapabilityPermissionKindV1, CapabilityPermissionV1,
+            CapabilityPermissionsV1, PartitionScopeV1,
+        };
+        use riffdb_testkit::authorization::{
+            AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes,
+        };
+        use riffdb_types::{
+            ActorId, ActorKind, Audience, EventConsumerName, ReactiveModuleHash,
+            ReactiveOperationName, RequestId, Timestamp,
+        };
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU16;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Instant;
+
+        let gate = Arc::new(crate::cutover_hold_gate::CutoverHoldGate::with_bounds(
+            8,
+            Duration::from_secs(3),
+        ));
+        gate.begin_hold();
+        let route = Arc::new(RecordingRoute {
+            deployments: Mutex::new(Vec::new()),
+            gate: Some(Arc::clone(&gate)),
+        });
+        let proxy = LifecycleApplicationService::new(route);
+
+        let grant = CapabilityGrantV1::new(
+            TenantScope::Global,
+            PartitionScopeV1::All,
+            CapabilityPermissionsV1::new(vec![
+                CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::ReadHealth)
+                    .expect("perm"),
+            ])
+            .expect("perms"),
+            Vec::new(),
+            NonZeroU16::MIN,
+            Vec::new(),
+        )
+        .expect("grant");
+        let auth_fixture = AuthorizationFixture::new(AuthorizationFixtureConfig::new(
+            DatabaseId::from_bytes([0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1])
+                .expect("db id"),
+            Environment::new("production").expect("env"),
+            ActorId::new("cutover-test-actor").expect("actor id"),
+            ActorKind::Service,
+            Audience::new("riffdb-cutover-test").expect("audience"),
+            AuthorizationFixtureTimes::new(
+                Timestamp::new(10, 0).expect("t1"),
+                Timestamp::new(20, 0).expect("t2"),
+                Timestamp::new(14, 0).expect("t3"),
+            ),
+            grant,
+        ))
+        .expect("auth fixture");
+        let dummy_ctx = |seed: u8| {
+            RequestContext::from_authenticated_mcp_http(
+                RequestId::from_unix_milliseconds_and_random(10, [seed; 10]).expect("req id"),
+                auth_fixture.authenticated_principal().clone(),
+                RequestControl::new(Instant::now() + Duration::from_secs(30)).0,
+                None,
+            )
+        };
+
+        let selection = EventConsumerSelection::new(
+            ReactiveModuleHash::from_bytes([9; 32]),
+            ReactiveOperationName::new("OnRowSaved").expect("op name"),
+            QueryParameters::checked(BTreeMap::new()).expect("empty params"),
+            EventConsumerName::new("worker-1").expect("consumer name"),
+        );
+        let command = ExecuteCommandRequest::new(
+            SourceName::new("SaveRow").expect("cmd"),
+            None,
+            SubmittedRecord::new_command_input(vec![riffdb_service::SubmittedField::new(
+                SubmittedFieldIdentity::Name(SourceName::new("id").expect("field")),
+                SubmittedValue::U64(1),
+            )])
+            .expect("input"),
+        )
+        .expect("cmd req");
+        let reaction_req = ExecuteContextualReactionRequest::new(
+            selection,
+            ContextualCausationToken::checked(vec![1; 48]).expect("causation token"),
+            "ReactRow".to_owned(),
+            command,
+        )
+        .expect("reaction req");
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut reaction_fut = proxy.execute_contextual_reaction(dummy_ctx(1), reaction_req);
+        assert!(
+            matches!(reaction_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "Hosted MCP execute_contextual_reaction must park on CutoverHoldGate while holding"
+        );
+        assert_eq!(gate.parked_waiter_count(), 1);
+
+        let deploy_req = DeployContractRequest::new(
+            ContractSource::new("contract T version 1 {}").expect("source"),
+            None,
+        )
+        .expect("deploy req");
+        let mut deploy_fut = proxy.deploy_contract(dummy_ctx(2), deploy_req);
+        assert!(
+            matches!(deploy_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "deploy_contract must park on CutoverHoldGate while holding"
+        );
+        assert_eq!(gate.parked_waiter_count(), 2);
+
+        drop(reaction_fut);
+        drop(deploy_fut);
+        assert_eq!(gate.parked_waiter_count(), 0);
+        gate.release_hold();
     }
 }

@@ -51,7 +51,36 @@ struct GateState {
     holding: bool,
     in_flight: usize,
     next_waiter_id: u64,
-    waiters: VecDeque<(u64, oneshot::Sender<Result<(), PublicError>>)>,
+    waiters: VecDeque<(
+        u64,
+        oneshot::Sender<Result<CutoverInFlightGuard, PublicError>>,
+    )>,
+}
+
+struct ParkedWaiterCleanupGuard {
+    gate: Option<Arc<CutoverHoldGate>>,
+    waiter_id: u64,
+}
+
+impl ParkedWaiterCleanupGuard {
+    fn new(gate: Arc<CutoverHoldGate>, waiter_id: u64) -> Self {
+        Self {
+            gate: Some(gate),
+            waiter_id,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.gate = None;
+    }
+}
+
+impl Drop for ParkedWaiterCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            gate.remove_waiter(self.waiter_id);
+        }
+    }
 }
 
 /// Bounded FIFO hold gate that parks incoming requests during `CuttingOver`
@@ -160,13 +189,15 @@ impl CutoverHoldGate {
             if tx.is_closed() {
                 continue;
             }
-            {
+            let guard = {
                 let mut state = self.lock_state();
                 state.in_flight = state.in_flight.saturating_add(1);
-            }
-            if tx.send(Ok(())).is_err() {
-                self.decrement_in_flight();
-            }
+                let drop_gate = Arc::clone(self);
+                CutoverInFlightGuard::new(move || {
+                    drop_gate.decrement_in_flight();
+                })
+            };
+            let _ = tx.send(Ok(guard));
         }
     }
 
@@ -204,22 +235,19 @@ impl CutoverHoldGate {
             (waiter_id, rx)
         };
 
-        let gate = Arc::clone(self);
+        let mut waiter_cleanup = ParkedWaiterCleanupGuard::new(Arc::clone(self), waiter_id);
         let timeout = self.max_hold_duration;
         CutoverPermitAttempt::Parked(Box::pin(async move {
             match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(Ok(()))) => {
-                    let drop_gate = Arc::clone(&gate);
-                    Ok(CutoverInFlightGuard::new(move || {
-                        drop_gate.decrement_in_flight();
-                    }))
+                Ok(Ok(result)) => {
+                    waiter_cleanup.disarm();
+                    result
                 }
-                Ok(Ok(Err(err))) => Err(err),
-                Ok(Err(_closed)) => Err(PublicError::storage_unavailable()),
-                Err(_elapsed) => {
-                    gate.remove_timed_out_waiter(waiter_id);
+                Ok(Err(_closed)) => {
+                    waiter_cleanup.disarm();
                     Err(PublicError::storage_unavailable())
                 }
+                Err(_elapsed) => Err(PublicError::storage_unavailable()),
             }
         }))
     }
@@ -232,7 +260,7 @@ impl CutoverHoldGate {
         }
     }
 
-    fn remove_timed_out_waiter(&self, waiter_id: u64) {
+    fn remove_waiter(&self, waiter_id: u64) {
         let mut state = self.lock_state();
         if let Some(pos) = state.waiters.iter().position(|(id, _)| *id == waiter_id) {
             state.waiters.remove(pos);

@@ -54,6 +54,8 @@ mod maintenance_lifecycle;
 mod maintenance_migration;
 mod maintenance_recovery_controller;
 mod notifications;
+#[cfg(feature = "test-fixtures")]
+mod online_cutover_probe;
 mod online_migration_driver;
 mod operational_logging;
 mod operational_status;
@@ -109,6 +111,7 @@ pub mod test_fixtures {
     pub use crate::archive_worker::install_archive_progress_probe;
     pub use crate::exact_text_probe::{ExactProviderTestPoint, install_exact_provider_probe};
     pub use crate::maintenance_recovery_controller::MaintenanceRecoveryTestPoint;
+    pub use crate::online_cutover_probe::{OnlineCutoverTestPoint, install_online_cutover_probe};
 
     use std::process::ExitCode;
 

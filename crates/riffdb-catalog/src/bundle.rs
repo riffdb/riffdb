@@ -37,8 +37,8 @@ use riffdb_contract_ir::{
     MCP_COMMAND_NAME_REGISTRY_VERSION_V2, McpCommandToolNameV2,
 };
 use riffdb_query_ir::{
-    QueryAccessProgramV1, QueryEntityLineageRuleV1, QueryLineageMaterializationV1,
-    QueryWriterMaterializationV1,
+    QueryAccessProgramV1, QueryEntityLineageRuleV1, QueryIndexLineageRuleV1,
+    QueryLineageMaterializationV1, QueryWriterMaterializationV1,
 };
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, CatalogRepository, DurableKeySchemaBindingV1, ExecutablePlanRef,
@@ -833,7 +833,74 @@ impl ActiveCatalogSnapshot {
                     ));
                 }
             }
-            entity_rules.push(QueryEntityLineageRuleV1::new(entity_id, allowed_writers));
+            let executing_schema = executing_bundle.bundle().schema();
+            let mut index_rules = Vec::with_capacity(executing_entity.indexes().len());
+            for executing_index in executing_entity.indexes() {
+                let mut key_epochs = Vec::new();
+                let mut cover_epochs = Vec::new();
+                for (writer_index_ord, writer_bundle) in
+                    self.published.lineage_proof.bundles().iter().enumerate()
+                {
+                    let writer_schema = writer_bundle.bundle().schema();
+                    let Some(writer_entity) = writer_schema.entity(entity_id) else {
+                        continue;
+                    };
+                    let Some(writer_index) = writer_entity
+                        .indexes()
+                        .iter()
+                        .find(|candidate| candidate.id() == executing_index.id())
+                    else {
+                        continue;
+                    };
+                    let key_compat = if writer_index_ord <= usize::from(executing_ordinal) {
+                        crate::serving_window::index_key_layout_compatible(
+                            writer_schema,
+                            writer_entity,
+                            writer_index,
+                            executing_schema,
+                            executing_entity,
+                            executing_index,
+                        )
+                    } else {
+                        crate::serving_window::index_key_layout_compatible(
+                            executing_schema,
+                            executing_entity,
+                            executing_index,
+                            writer_schema,
+                            writer_entity,
+                            writer_index,
+                        )
+                    };
+                    if !key_compat {
+                        continue;
+                    }
+                    let Ok(epoch) = riffdb_contract_ir::compute_index_layout_epoch_v1(
+                        writer_schema,
+                        writer_entity,
+                        writer_index,
+                    ) else {
+                        continue;
+                    };
+                    key_epochs.push(epoch);
+                    if crate::serving_window::index_cover_superset_compatible(
+                        executing_entity,
+                        executing_index,
+                        writer_entity,
+                        writer_index,
+                    ) {
+                        cover_epochs.push(epoch);
+                    }
+                }
+                index_rules.push(QueryIndexLineageRuleV1::new(
+                    executing_index.id(),
+                    key_epochs,
+                    cover_epochs,
+                ));
+            }
+            entity_rules.push(
+                QueryEntityLineageRuleV1::new(entity_id, allowed_writers)
+                    .with_index_rules(index_rules),
+            );
         }
 
         let materialization =
@@ -841,6 +908,88 @@ impl ActiveCatalogSnapshot {
         Ok(program
             .clone()
             .with_lineage_materialization(materialization))
+    }
+
+    /// Returns whether `actual_epoch` is a catalog-proved compatible physical
+    /// `index_layout_epoch` (key-compatible and cover-superset) for `selected_bundle`
+    /// within `[v_floor ..= v_active]`.
+    #[must_use]
+    pub fn allows_scan_index_layout_epoch(
+        &self,
+        selected_bundle: &ValidatedContractBundle,
+        entity_id: riffdb_types::EntityTypeId,
+        selected_index: &riffdb_contract_ir::IndexSchema,
+        actual_epoch: std::num::NonZeroU64,
+    ) -> bool {
+        if selected_bundle.lineage() != self.pointer().lineage() {
+            return false;
+        }
+        let Some((selected_ordinal, _)) = self.published.lineage_proof.exact_member(
+            selected_bundle.contract_version(),
+            selected_bundle.bundle_hash(),
+        ) else {
+            return false;
+        };
+        if selected_ordinal < self.published.serving_floor_ordinal {
+            return false;
+        }
+        let selected_schema = selected_bundle.bundle().schema();
+        let Some(selected_entity) = selected_schema.entity(entity_id) else {
+            return false;
+        };
+        for (writer_ord, writer_bundle) in self.published.lineage_proof.bundles().iter().enumerate()
+        {
+            let writer_schema = writer_bundle.bundle().schema();
+            let Some(writer_entity) = writer_schema.entity(entity_id) else {
+                continue;
+            };
+            let Some(writer_index) = writer_entity
+                .indexes()
+                .iter()
+                .find(|candidate| candidate.id() == selected_index.id())
+            else {
+                continue;
+            };
+            let key_compat = if writer_ord <= usize::from(selected_ordinal) {
+                crate::serving_window::index_key_layout_compatible(
+                    writer_schema,
+                    writer_entity,
+                    writer_index,
+                    selected_schema,
+                    selected_entity,
+                    selected_index,
+                )
+            } else {
+                crate::serving_window::index_key_layout_compatible(
+                    selected_schema,
+                    selected_entity,
+                    selected_index,
+                    writer_schema,
+                    writer_entity,
+                    writer_index,
+                )
+            };
+            if !key_compat
+                || !crate::serving_window::index_cover_superset_compatible(
+                    selected_entity,
+                    selected_index,
+                    writer_entity,
+                    writer_index,
+                )
+            {
+                continue;
+            }
+            if riffdb_contract_ir::compute_index_layout_epoch_v1(
+                writer_schema,
+                writer_entity,
+                writer_index,
+            )
+            .is_ok_and(|epoch| epoch == actual_epoch)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 

@@ -1395,6 +1395,275 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
     fixture.stop(&mut resumed_primary);
 }
 
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn online_cutover_quiesces_all_writers_and_gates_sessions_before_tail_capture() {
+    let fixture = ClusterFixture::new("online-cutover-writer-quiesce");
+    let barrier_dir = fixture.root.path().join("cutover-barriers");
+    fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (_lineage, admin_meta) = fixture.seed_primary_bootstrap();
+
+    let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
+    let v1_validated =
+        ValidatedContractBundle::from_compiler_bundle(v1_bundle.clone()).expect("validate v1");
+    let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
+    let v2_validated =
+        ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("validate v2");
+    let migration =
+        compile_migration_source(GATE_A_MIGRATION, &v1_bundle, &v2_bundle).expect("compile mig");
+    let cand_bytes = v2_bundle.canonical_bytes().to_vec();
+    let plan =
+        ValidatedMigrationPlan::from_artifacts(v1_validated.clone(), v2_validated, migration)
+            .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let mut primary =
+        fixture.start_cutover_fixture(&barrier_dir, &[("RIFFDB_CUTOVER_PAUSE_AFTER_TAIL", "1")]);
+    let mut admin_client = fixture.client("primary").await;
+    deploy_contract_source(&mut admin_client, &admin_meta, GATE_A_V1).await;
+    let app_meta = create_union_capability(
+        &mut admin_client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &v1_bundle,
+        &v2_bundle,
+        31,
+    )
+    .await;
+
+    for id in 1..=10_u64 {
+        exec_save_row(&mut admin_client, &app_meta, Some(1), id, (id * 3) as i64).await;
+    }
+
+    // Open a persistent multiplexed `ApplicationSession` bound to `v1` BEFORE cutover begins.
+    let mut session_client = fixture.stable_client("primary").await;
+    let session_identity = riffdb_client_rust::ApplicationSessionIdentity::new(
+        GATE_A_LINEAGE.to_owned(),
+        1,
+        *v1_validated.bundle_hash().as_bytes(),
+        Vec::new(),
+        [0x44; 32],
+        8,
+    )
+    .expect("session identity");
+    session_client
+        .open_bounded_session(session_identity, &app_meta)
+        .await
+        .expect("open bounded session");
+    assert!(session_client.bounded_session_enabled());
+
+    let mig_op_id = operation_id(0x91);
+    let apply_resp = admin_client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: mig_op_id.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            &app_meta,
+        )
+        .await
+        .expect("ApplyContractMigration accepted online");
+    assert_eq!(
+        apply_resp.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+
+    // Deterministically pause `riffdbd` right after `finalize_online_stage_under_cutover_hold`
+    // captures `final_point` (before stage swap).
+    wait_for_barrier_file(&barrier_dir, "reached.AfterFinalTailCapture").await;
+
+    // Submit a command over the already-open `ApplicationSession` while paused at `AfterFinalTailCapture`.
+    let session_meta = app_meta.clone();
+    let mut session_write = tokio::spawn(async move {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(
+            "idempotency_key".to_owned(),
+            riffdb_client_rust::ApplicationValue::String("session-post-tail-9001".to_owned()),
+        );
+        fields.insert(
+            "id".to_owned(),
+            riffdb_client_rust::ApplicationValue::U64(9_001),
+        );
+        fields.insert(
+            "value".to_owned(),
+            riffdb_client_rust::ApplicationValue::I64(41),
+        );
+        let cmd =
+            riffdb_client_rust::ApplicationCommand::new("SaveRow", Some(1), fields).expect("cmd");
+        session_client
+            .execute_command(
+                cmd,
+                riffdb_client_rust::AttemptBudget::new(3).expect("attempts"),
+                &session_meta,
+            )
+            .await
+    });
+
+    // Give the session write a deterministic check window before releasing `AfterFinalTailCapture`:
+    // it MUST stay parked on `CutoverHoldGate` (never execute on `v1` after tail capture!).
+    let bypassed_gate = tokio::time::timeout(Duration::from_millis(80), &mut session_write)
+        .await
+        .is_ok();
+
+    release_barrier_file(&barrier_dir, "release.AfterFinalTailCapture");
+
+    if !bypassed_gate {
+        let res = session_write
+            .await
+            .expect("session task join")
+            .expect("session SaveRow(9001) must succeed across cutover");
+        assert!(res.commit_sequence > Some(0));
+    }
+
+    let final_op = wait_for_migration_terminal(&mut admin_client, &app_meta, mig_op_id).await;
+    assert_eq!(final_op.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    assert_eq!(
+        active_contract_version(&mut admin_client, &app_meta).await,
+        2
+    );
+
+    let post_cutover_row = read_row_i64_fields(&mut admin_client, &app_meta, 9_001, &[2, 3]).await;
+    fixture.stop(&mut primary);
+
+    assert_eq!(
+        post_cutover_row,
+        Some(vec![41, 82]),
+        "acknowledged SaveRow(9001) committed during cutover must never be omitted on v2 (bypassed_gate={bypassed_gate})"
+    );
+    assert!(
+        !bypassed_gate,
+        "ApplicationSession command bypassed CutoverHoldGate while AfterFinalTailCapture was held"
+    );
+}
+
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn online_cutover_defers_to_catching_up_when_drain_exceeds_250ms_budget_with_zero_errors() {
+    let fixture = ClusterFixture::new("online-cutover-250ms-deferral");
+    let barrier_dir = fixture.root.path().join("deferral-barriers");
+    fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (_lineage, admin_meta) = fixture.seed_primary_bootstrap();
+
+    let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
+    let v1_validated =
+        ValidatedContractBundle::from_compiler_bundle(v1_bundle.clone()).expect("validate v1");
+    let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
+    let v2_validated =
+        ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("validate v2");
+    let migration =
+        compile_migration_source(GATE_A_MIGRATION, &v1_bundle, &v2_bundle).expect("compile mig");
+    let cand_bytes = v2_bundle.canonical_bytes().to_vec();
+    let plan = ValidatedMigrationPlan::from_artifacts(v1_validated, v2_validated, migration)
+        .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let mut primary =
+        fixture.start_cutover_fixture(&barrier_dir, &[("RIFFDB_CUTOVER_HOLD_SLOW_PERMIT", "1")]);
+    let mut admin_client = fixture.client("primary").await;
+    deploy_contract_source(&mut admin_client, &admin_meta, GATE_A_V1).await;
+    let app_meta = create_union_capability(
+        &mut admin_client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &v1_bundle,
+        &v2_bundle,
+        32,
+    )
+    .await;
+
+    for id in 1..=10_u64 {
+        exec_save_row(&mut admin_client, &app_meta, Some(1), id, (id * 5) as i64).await;
+    }
+
+    let mig_op_id = operation_id(0x92);
+    let apply_resp = admin_client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: mig_op_id.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            &app_meta,
+        )
+        .await
+        .expect("ApplyContractMigration accepted online");
+    assert_eq!(
+        apply_resp.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+
+    // Wait until the first cutover attempt holds a slow in-flight permit and activates `CutoverHoldGate`.
+    wait_for_barrier_file(&barrier_dir, "reached.SlowPermitAcquired").await;
+    wait_for_barrier_file(&barrier_dir, "reached.HoldBegunBeforeDrain").await;
+
+    // Submit a foreground `SaveRow(9101)` while the slow permit blocks in-flight drain.
+    let mut fg_client = fixture.client("primary").await;
+    let fg_meta = app_meta.clone();
+    let parked_fg = tokio::spawn(async move {
+        exec_save_row(&mut fg_client, &fg_meta, Some(1), 9_101, 77).await;
+    });
+
+    // Without releasing `SlowPermit`, `CuttingOver` MUST defer back to `CatchingUp`
+    // after its 250ms budget and release `CutoverHoldGate` with zero failed requests!
+    let deferred = tokio::time::timeout(
+        Duration::from_millis(900),
+        wait_for_barrier_file(&barrier_dir, "reached.DeferredBackToCatchingUp"),
+    )
+    .await
+    .is_ok();
+
+    if !deferred {
+        // Unblock fixture cleanup before failing RED assertion.
+        release_barrier_file(&barrier_dir, "release.SlowPermit");
+        let _ = parked_fg.await;
+        fixture.stop(&mut primary);
+        panic!(
+            "CuttingOver did not defer back to CatchingUp after exceeding the 250ms hold budget"
+        );
+    }
+
+    // Because `CutoverHoldGate` released back onto `v1`, `SaveRow(9101)` completes on `v1`
+    // with zero errors even BEFORE `SlowPermit` finishes!
+    tokio::time::timeout(Duration::from_secs(2), parked_fg)
+        .await
+        .expect("parked foreground SaveRow(9101) must unpark onto v1 after 250ms deferral")
+        .expect("SaveRow(9101) task must succeed with zero errors");
+
+    // Now release the slow in-flight permit so the next CatchingUp -> CuttingOver pass converges!
+    release_barrier_file(&barrier_dir, "release.SlowPermit");
+
+    let final_op = wait_for_migration_terminal(&mut admin_client, &app_meta, mig_op_id).await;
+    assert_eq!(final_op.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    assert_eq!(
+        active_contract_version(&mut admin_client, &app_meta).await,
+        2
+    );
+    assert_eq!(
+        read_row_i64_fields(&mut admin_client, &app_meta, 9_101, &[2, 3]).await,
+        Some(vec![77, 154]),
+        "row written after 250ms deferral must be caught up and migrated into v2"
+    );
+
+    fixture.stop(&mut primary);
+}
+
 // ============================================================================
 // Cluster & Storage Fixture Helpers
 // ============================================================================
@@ -1600,6 +1869,51 @@ hold_id = "01010101010101010101010101010101"
         RiffDbClient::connect_verified_tls(&tls)
             .await
             .expect("connect riffdb client")
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    fn start_cutover_fixture(
+        &self,
+        barrier_dir: &Path,
+        extra_envs: &[(&str, &str)],
+    ) -> ChildProcessController {
+        let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-online-cutover-fixture"))
+            .expect("cutover fixture bin")
+            .clear_environment()
+            .arg("--config")
+            .expect("arg")
+            .arg(self.config("primary"))
+            .expect("config arg")
+            .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
+            .expect("failure evidence env")
+            .env("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR", barrier_dir)
+            .expect("barrier dir env");
+        for (k, v) in extra_envs {
+            spec = spec.env(k, v).expect("extra env");
+        }
+        let proc = ChildProcessController::spawn(&spec).expect("spawn cutover fixture");
+        let ready = proc
+            .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+            .expect("cutover fixture ready");
+        assert!(ready.starts_with("riffdbd-ready-v1\t"));
+        proc
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    async fn stable_client(&self, role: &str) -> riffdb_client_rust::StableApplicationClient {
+        let tls = TlsClientConfig::new(
+            CanonicalHttpsEndpoint::parse(&self.endpoint(role)).expect("endpoint"),
+            ProtectedFilePath::new(self.root.path().join("ca.crt")).expect("ca"),
+            TlsServerIdentity::parse("127.0.0.1").expect("identity"),
+            Duration::from_secs(5),
+            RPC_TIMEOUT,
+            NonZeroU32::MIN,
+            NonZeroU32::MIN,
+        )
+        .expect("tls config");
+        riffdb_client_rust::StableApplicationClient::connect_verified_tls(&tls)
+            .await
+            .expect("connect stable application client")
     }
 
     fn seed_primary_bootstrap(&self) -> (ChangelogLineageV3, CallMetadata) {
@@ -2242,6 +2556,28 @@ fn write_protected(path: &Path, bytes: &[u8]) {
         .expect("open protected file");
     f.write_all(bytes).expect("write protected file");
     f.sync_all().expect("sync protected file");
+}
+
+#[cfg(feature = "test-fixtures")]
+async fn wait_for_barrier_file(dir: &Path, name: &str) {
+    let target = dir.join(name);
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while !target.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for barrier file {}",
+            target.display()
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+fn release_barrier_file(dir: &Path, name: &str) {
+    let pending = dir.join(format!("{name}.pending"));
+    let target = dir.join(name);
+    fs::write(&pending, b"1").expect("write pending release marker");
+    fs::rename(pending, target).expect("publish release marker");
 }
 
 fn reserve_non_ephemeral_listener(

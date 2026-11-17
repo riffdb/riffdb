@@ -791,9 +791,14 @@ async fn scan_index(
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ScanIndex;
     let bundle =
         prepare_selected_contract(&service, &context, request.contract(), OPERATION).await?;
-    if matches!(request.contract(), ContractSelection::Exact { .. }) {
-        ensure_contract_within_serving_window(&service, &context, &bundle)?;
-    }
+    let active_for_scan = if matches!(request.contract(), ContractSelection::Exact { .. }) {
+        ensure_contract_within_serving_window(&service, &context, &bundle)?
+    } else {
+        service
+            .providers
+            .catalog
+            .try_cached_active_catalog(context.control())
+    };
     let contract = bundle.bundle();
     let lineage = contract.lineage().clone();
     let version = contract.contract_version();
@@ -1012,6 +1017,7 @@ async fn scan_index(
     }
     let derived_partitions = validate_authoritative_index_rows(
         &bundle,
+        active_for_scan.as_ref(),
         &lineage,
         entity.id(),
         index.id(),
@@ -1045,6 +1051,7 @@ async fn scan_index(
         secret_reveal_authorities(&return_authorization, &lineage, &entity, &secret_fields);
     let mut rows = match index_views(
         &entity,
+        index.cover_fields(),
         &lineage,
         return_policy.partition_constraint(),
         return_policy.visible_fields().as_slice(),
@@ -3103,6 +3110,7 @@ enum IndexRowValidationError {
 
 fn validate_authoritative_index_rows(
     selected_bundle: &ValidatedContractBundle,
+    active_snapshot: Option<&riffdb_catalog::ActiveCatalogSnapshot>,
     target_lineage: &ContractLineage,
     expected_entity: riffdb_types::EntityTypeId,
     index_id: riffdb_types::IndexId,
@@ -3128,10 +3136,19 @@ fn validate_authoritative_index_rows(
 
     for row in page.rows() {
         let binding = row.schema_binding();
+        let epoch_ok = binding.index_layout_epoch() == expected_epoch
+            || active_snapshot.is_some_and(|active| {
+                active.allows_scan_index_layout_epoch(
+                    selected_bundle,
+                    expected_entity,
+                    &index,
+                    binding.index_layout_epoch(),
+                )
+            });
         if binding.lineage() != target_lineage
             || binding.entity_type_id() != expected_entity
             || binding.index_id() != index_id
-            || binding.index_layout_epoch() != expected_epoch
+            || !epoch_ok
         {
             return Err(IndexRowValidationError::Integrity);
         }
@@ -3778,8 +3795,13 @@ fn entity_view(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "index_views enforces partition scope, selected cover projection, visibility mask, explicit field selection, and secret redaction"
+)]
 fn index_views(
     entity: &EntitySchema,
+    declared_cover_fields: &[FieldId],
     lineage: &ContractLineage,
     constraint: &PartitionConstraint,
     visible_fields: &[FieldId],
@@ -3792,14 +3814,33 @@ fn index_views(
     if page.rows().len() != derived_partitions.len() {
         return Err(());
     }
+    let mut sorted_cover = declared_cover_fields.to_vec();
+    sorted_cover.sort_unstable();
     let mut views = Vec::with_capacity(page.rows().len());
     for (row, partition) in page.rows().iter().zip(derived_partitions) {
         if !partition_allowed(constraint, lineage, partition) {
             continue;
         }
+        let projected_cover = if row
+            .values()
+            .fields()
+            .iter()
+            .all(|(fid, _)| sorted_cover.binary_search(fid).is_ok())
+        {
+            std::borrow::Cow::Borrowed(row.values())
+        } else {
+            let narrowed = row
+                .values()
+                .fields()
+                .iter()
+                .filter(|(fid, _)| sorted_cover.binary_search(fid).is_ok())
+                .cloned()
+                .collect();
+            std::borrow::Cow::Owned(CanonicalRecord::new(narrowed).map_err(|_| ())?)
+        };
         let (values, redacted) = filter_record(
             entity.record(),
-            row.values(),
+            &projected_cover,
             visible_fields,
             requested_fields,
             secret_fields,

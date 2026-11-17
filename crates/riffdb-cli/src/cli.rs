@@ -1821,6 +1821,15 @@ pub(crate) enum StorageCommand {
         /// Optional PID of the live predecessor daemon to stop cleanly before swapping files into place.
         #[arg(long = "predecessor-pid", value_name = "PID", requires = "online")]
         predecessor_pid: Option<u32>,
+        /// Optional systemd scope (`user` or `system`) managing `riffdbd.service` to stop cleanly before swapping files into place.
+        #[arg(
+            long = "predecessor-systemd",
+            value_enum,
+            value_name = "user|system",
+            requires = "online",
+            conflicts_with = "predecessor_pid"
+        )]
+        predecessor_systemd: Option<PredecessorSystemdScope>,
         /// Current leadership epoch on the live primary.
         #[arg(
             long = "leadership-epoch",
@@ -1843,6 +1852,12 @@ pub(crate) enum StorageCommand {
         #[arg(long, value_name = "PATH")]
         database_path: OsString,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum PredecessorSystemdScope {
+    User,
+    System,
 }
 
 #[derive(Debug, Subcommand)]

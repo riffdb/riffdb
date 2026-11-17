@@ -87,14 +87,20 @@ while ordinary read and write admission on the target database remains `Ready`:
    added uniqueness), the stage aborts fail-closed into `FailedClosed` while the
    live predecessor database continues serving uninterrupted.
 4. **`CuttingOver`** — Once `lag_commits` converges within the cutover threshold,
-   acquires the bounded `CutoverHoldGate` (`<= 250ms` default budget), folds the
-   tiny final tail `(S_caught_up, S_freeze]`, verifies required projection
-   generation parity, atomically swaps the stage into place, activates the
-   candidate contract and multi-version serving window `[v_floor ..= v_active]`,
-   and releases parked writers onto the successor schema without surfacing
-   transient errors. If tail convergence or validation exceeds the cutover hold
-   budget, the gate releases cleanly and the worker returns to `CatchingUp`
-   with zero failed live requests.
+   acquires the bounded `CutoverHoldGate` (`<= 4,096` queued waiters and a `3s`
+   outer waiter safety ceiling before retryable `StorageUnavailable`), drains
+   in-flight `v1` requests and quiesces every authoritative and background writer
+   on the target database, folds the tiny final tail `(S_caught_up, S_freeze]`,
+   verifies required projection generation parity, atomically swaps the stage
+   into place, activates the candidate contract and multi-version serving window
+   `[v_floor ..= v_active]`, and releases parked requests onto the successor
+   schema without surfacing transient errors. Pre-finalization drain and
+   multi-slice tail convergence enforce a `250ms` default hold budget: if
+   in-flight drain or delta catch-up exceeds `250ms` (for up to `3` bounded
+   deferral passes), `CuttingOver` releases `CutoverHoldGate` back onto live `v1`
+   and returns automatically to `CatchingUp` with zero failed live requests; on a
+   subsequent pass under sustained saturation, `CuttingOver` uses the full `3s`
+   hold ceiling so convergence remains guaranteed.
 
 When a successor contract retains forward command shims for predecessor client
 versions, deployed `v1` and `v2` application instances serve concurrently across

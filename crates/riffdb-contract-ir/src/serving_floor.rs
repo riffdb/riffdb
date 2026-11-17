@@ -2,7 +2,7 @@
 
 use crate::{
     AggregateKeyPlan, AggregateSchema, ContractBundle, EntitySchema, EventPartitionSchema,
-    KeySchema, MigrationBundleV1, MigrationStepKindV1,
+    IndexSchema, KeySchema, MigrationBundleV1, MigrationStepKindV1, SchemaIr,
 };
 
 /// Returns `true` when `migration` contains only Gate A additive / validation
@@ -108,6 +108,26 @@ pub fn contract_transition_preserves_serving_floor(
             if old_field.value_type() != next_field.value_type()
                 || parent_schema.is_secret_field(old_entity.id(), old_field.id())
                     != candidate_schema.is_secret_field(old_entity.id(), old_field.id())
+            {
+                return false;
+            }
+        }
+        for old_index in old_entity.indexes() {
+            let Some(next_index) = next_entity
+                .indexes()
+                .iter()
+                .find(|candidate_index| candidate_index.id() == old_index.id())
+            else {
+                return false;
+            };
+            if !index_key_layout_compatible(
+                parent_schema,
+                old_entity,
+                old_index,
+                candidate_schema,
+                next_entity,
+                next_index,
+            ) || !index_cover_superset_compatible(old_entity, old_index, next_entity, next_index)
             {
                 return false;
             }
@@ -239,6 +259,68 @@ pub fn contract_transition_preserves_serving_floor(
 pub fn entity_key_layout_compatible(old: &EntitySchema, next: &EntitySchema) -> bool {
     old.primary_key_fields() == next.primary_key_fields()
         && key_schema_layout_compatible(old.primary_key(), next.primary_key())
+}
+
+/// Returns `true` when `old_index` and `next_index` have byte-compatible physical
+/// index key layouts, entity primary-key layouts, and partition derivations.
+#[must_use]
+pub fn index_key_layout_compatible(
+    old_schema: &SchemaIr,
+    old_entity: &EntitySchema,
+    old_index: &IndexSchema,
+    next_schema: &SchemaIr,
+    next_entity: &EntitySchema,
+    next_index: &IndexSchema,
+) -> bool {
+    if old_entity.id() != next_entity.id()
+        || old_index.id() != next_index.id()
+        || !entity_key_layout_compatible(old_entity, next_entity)
+        || old_index.fields() != next_index.fields()
+        || old_index.encodings() != next_index.encodings()
+        || !key_schema_layout_compatible(old_index.key_schema(), next_index.key_schema())
+    {
+        return false;
+    }
+    match (
+        old_schema.aggregate_for_entity(old_entity.id()),
+        next_schema.aggregate_for_entity(next_entity.id()),
+    ) {
+        (None, None) => true,
+        (Some(old_agg), Some(next_agg)) => {
+            old_agg.id() == next_agg.id()
+                && old_agg.root() == next_agg.root()
+                && aggregate_keys_compatible(old_agg.keys(), next_agg.keys())
+                && old_schema.partition_route_fields(old_entity.id()).ok()
+                    == next_schema.partition_route_fields(next_entity.id()).ok()
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `next_index` covers a type-compatible superset of
+/// `old_index.cover_fields()`.
+#[must_use]
+pub fn index_cover_superset_compatible(
+    old_entity: &EntitySchema,
+    old_index: &IndexSchema,
+    next_entity: &EntitySchema,
+    next_index: &IndexSchema,
+) -> bool {
+    for field_id in old_index.cover_fields() {
+        if !next_index.cover_fields().contains(field_id) {
+            return false;
+        }
+        let Some(old_field) = old_entity.record().field(*field_id) else {
+            return false;
+        };
+        let Some(next_field) = next_entity.record().field(*field_id) else {
+            return false;
+        };
+        if old_field.value_type() != next_field.value_type() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns `true` when `old` and `next` produce byte-compatible durable keys.

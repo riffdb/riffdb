@@ -30,7 +30,7 @@ use riffdb_query_executor::{
 };
 use riffdb_query_ir::{
     AccessDirection, CoveredResultSourceV1, QueryAccessKind, QueryAccessProgramV1, QueryAccessStep,
-    QueryEntityLineageRuleV1, QueryPredicateOperator,
+    QueryEntityLineageRuleV1, QueryIndexLineageRuleV1, QueryPredicateOperator,
 };
 use riffdb_storage_api::{
     DurableIndexSchemaBindingV1, EntityTarget, IndexLayoutEpoch, PartitionIndexTarget,
@@ -1108,6 +1108,8 @@ impl RedbQueryView<'_> {
         let index_id = step.internal_index_id().ok_or_else(invariant)?;
         let expected_index_binding =
             expected_index_schema_binding_v1(self.program, step, index_id)?;
+        let index_lineage_rule =
+            lookup_index_lineage_rule_v1(self.program, step.internal_entity_id(), index_id);
         let generation_target = PartitionIndexTarget::new(partition, index_id);
         if let (Some(profile), Some(started)) = (self.profile.as_mut(), setup_started) {
             profile.stage_ns[SCAN_SETUP] =
@@ -1187,12 +1189,14 @@ impl RedbQueryView<'_> {
                     partition_candidates = partition_candidates
                         .checked_add(1)
                         .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
-                    validate_index_entry_binding_v1(
+                    let _ = validate_index_entry_binding_v1(
                         &decoded.1,
                         self.program.contract().lineage(),
                         step.internal_entity_id(),
                         index_id,
                         expected_index_binding.as_ref(),
+                        index_lineage_rule,
+                        false,
                     )?;
                     // This scan reads the owning entity row, so the index key's
                     // leading component values are never looked at. Validating the
@@ -1316,6 +1320,8 @@ impl RedbQueryView<'_> {
         let index_id = step.internal_index_id().ok_or_else(invariant)?;
         let expected_index_binding =
             expected_index_schema_binding_v1(self.program, step, index_id)?;
+        let index_lineage_rule =
+            lookup_index_lineage_rule_v1(self.program, step.internal_entity_id(), index_id);
         let generation_target = PartitionIndexTarget::new(partition, index_id);
         if let (Some(profile), Some(started)) = (self.profile.as_mut(), setup_started) {
             profile.stage_ns[SCAN_SETUP] =
@@ -1396,22 +1402,17 @@ impl RedbQueryView<'_> {
                     partition_candidates = partition_candidates
                         .checked_add(1)
                         .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
-                    validate_index_entry_binding_v1(
+                    let exact_cover = validate_index_entry_binding_v1(
                         &stored,
                         self.program.contract().lineage(),
                         step.internal_entity_id(),
                         index_id,
                         expected_index_binding.as_ref(),
+                        index_lineage_rule,
+                        true,
                     )?;
                     let covered_fields = stored.covered_values().fields();
-                    if covered_fields.len() != expected_cover_ids.len()
-                        || covered_fields
-                            .iter()
-                            .zip(&expected_cover_ids)
-                            .any(|((actual, _), expected)| actual != expected)
-                    {
-                        return Err(corrupt());
-                    }
+                    validate_covered_fields_v1(covered_fields, &expected_cover_ids, exact_cover)?;
                     let decoded_key = schema.decode_index(&entry_key).map_err(|_| corrupt())?;
                     let entity_values = step
                         .internal_entity_key_schema()
@@ -1431,10 +1432,12 @@ impl RedbQueryView<'_> {
                                 .get(usize::from(position))
                                 .cloned()
                                 .ok_or_else(corrupt),
-                            CoveredResultSourceV1::Cover => covered_fields
-                                .get(*cover_position)
-                                .map(|(_, value)| value.clone())
-                                .ok_or_else(corrupt),
+                            CoveredResultSourceV1::Cover => extract_covered_field_v1(
+                                covered_fields,
+                                *cover_position,
+                                field.internal_field_id(),
+                                exact_cover,
+                            ),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     if !covered_row_matches_predicates_v1(layout, &values, predicates)
@@ -1797,31 +1800,109 @@ fn expected_index_schema_binding_v1(
     }))
 }
 
+fn lookup_index_lineage_rule_v1(
+    program: &QueryAccessProgramV1,
+    entity_id: EntityTypeId,
+    index_id: IndexId,
+) -> Option<&QueryIndexLineageRuleV1> {
+    program
+        .internal_lineage_materialization()
+        .and_then(|mat| mat.entity_rule(entity_id))
+        .and_then(|rule| rule.index_rule(index_id))
+}
+
 fn validate_index_entry_binding_v1(
     entry: &riffdb_storage_api::StoredIndexEntryV2,
     expected_lineage: &ContractLineage,
     expected_entity: EntityTypeId,
     expected_index: IndexId,
     expected_exact: Option<&DurableIndexSchemaBindingV1>,
-) -> Result<(), StorageError> {
+    lineage_rule: Option<&QueryIndexLineageRuleV1>,
+    require_cover: bool,
+) -> Result<bool, StorageError> {
     if let Some(legacy) = entry.legacy_key_binding() {
         if legacy.lineage() != expected_lineage || entry.key().index_id() != expected_index {
             return Err(corrupt());
         }
-        return Ok(());
+        return Ok(true);
     }
     let actual = entry.schema_binding();
     if let Some(expected) = expected_exact {
-        if actual != expected {
-            return Err(corrupt());
+        if actual == expected {
+            return Ok(true);
         }
-    } else if actual.lineage() != expected_lineage
+        if actual.lineage() == expected_lineage
+            && actual.entity_type_id() == expected_entity
+            && actual.index_id() == expected_index
+            && lineage_rule.is_some_and(|rule| {
+                let epoch = actual.index_layout_epoch().as_non_zero();
+                if require_cover {
+                    rule.allows_cover_epoch(epoch)
+                } else {
+                    rule.allows_key_epoch(epoch)
+                }
+            })
+        {
+            return Ok(false);
+        }
+        return Err(corrupt());
+    }
+    if actual.lineage() != expected_lineage
         || actual.entity_type_id() != expected_entity
         || actual.index_id() != expected_index
     {
         return Err(corrupt());
     }
+    Ok(true)
+}
+
+fn validate_covered_fields_v1(
+    covered: &[(FieldId, CanonicalValue)],
+    expected_cover_ids: &[FieldId],
+    exact_cover: bool,
+) -> Result<(), StorageError> {
+    if exact_cover {
+        if covered.len() != expected_cover_ids.len()
+            || covered
+                .iter()
+                .zip(expected_cover_ids.iter())
+                .any(|((actual, _), expected)| actual != expected)
+        {
+            return Err(corrupt());
+        }
+        return Ok(());
+    }
+    if covered.len() < expected_cover_ids.len()
+        || expected_cover_ids.iter().any(|expected| {
+            covered
+                .binary_search_by_key(expected, |(id, _)| *id)
+                .is_err()
+        })
+    {
+        return Err(corrupt());
+    }
     Ok(())
+}
+
+fn extract_covered_field_v1(
+    covered: &[(FieldId, CanonicalValue)],
+    exact_position: usize,
+    field_id: FieldId,
+    exact_cover: bool,
+) -> Result<CanonicalValue, StorageError> {
+    if exact_cover {
+        covered
+            .get(exact_position)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(corrupt)
+    } else {
+        covered
+            .binary_search_by_key(&field_id, |(id, _)| *id)
+            .ok()
+            .and_then(|pos| covered.get(pos))
+            .map(|(_, value)| value.clone())
+            .ok_or_else(corrupt)
+    }
 }
 
 fn normalized_policy_record<'a>(

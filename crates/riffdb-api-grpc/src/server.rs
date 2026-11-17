@@ -2382,10 +2382,28 @@ fn application_session_operation(
 ) -> (ApplicationSessionOperation, AbortHandle) {
     let (abort, registration) = AbortHandle::new_pair();
     let operation = async move {
+        let op_metadata = metadata.copy_for_operation();
+        let cutover_guard = match application
+            .select_lifecycle(&op_metadata)
+            .ok()
+            .and_then(|lifecycle| lifecycle.try_acquire_cutover_permit())
+        {
+            None => Ok(None),
+            Some(CutoverPermitAttempt::Immediate(guard)) => Ok(Some(guard)),
+            Some(CutoverPermitAttempt::Rejected(err)) => Err(status_from_public_error(&err)),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => match parked_fut.await {
+                Ok(guard) => Ok(Some(guard)),
+                Err(err) => Err(status_from_public_error(&err)),
+            },
+        };
+        let _cutover_guard = match cutover_guard {
+            Ok(guard) => guard,
+            Err(status) => return application_session_failure(correlation_id, kind, status),
+        };
         let result = match request {
             v1::application_session_request::Request::Command(command) => {
                 let mut request = Request::new(command);
-                *request.metadata_mut() = metadata.copy_for_operation();
+                *request.metadata_mut() = op_metadata;
                 CommandService::execute(&application, request)
                     .await
                     .map(|response| v1::ApplicationSessionResponse {
@@ -2397,7 +2415,7 @@ fn application_session_operation(
             }
             v1::application_session_request::Request::Query(query) => {
                 let mut request = Request::new(query);
-                *request.metadata_mut() = metadata.copy_for_operation();
+                *request.metadata_mut() = op_metadata;
                 request.extensions_mut().insert(DisableWireFrameShortcut);
                 ApplicationQueryService::execute_query(&application, request)
                     .await
@@ -4196,6 +4214,23 @@ impl EventService for GrpcApplication {
         let stream = futures_util::stream::unfold(state, |mut state| async move {
             if state.stopped {
                 return None;
+            }
+            if state.next_invocation.is_none()
+                && let Ok(lifecycle) = state.application.select_lifecycle(&state.metadata)
+            {
+                match lifecycle.try_acquire_cutover_permit() {
+                    None | Some(CutoverPermitAttempt::Immediate(_)) => {}
+                    Some(CutoverPermitAttempt::Rejected(err)) => {
+                        state.stopped = true;
+                        return Some((Err(status_from_public_error(&err)), state));
+                    }
+                    Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                        if let Err(err) = parked_fut.await {
+                            state.stopped = true;
+                            return Some((Err(status_from_public_error(&err)), state));
+                        }
+                    }
+                }
             }
             let invocation = match state.next_invocation.take() {
                 Some(invocation) => Ok(invocation),
