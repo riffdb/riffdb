@@ -4190,50 +4190,89 @@ impl EventService for GrpcApplication {
         request: Request<v1::ConsumeEventStreamRequest>,
     ) -> Result<Response<Self::StreamEventConsumerStream>, Status> {
         let (metadata, _peer, message) = split_request(request);
-        let lifecycle = self.select_lifecycle(&metadata)?;
-        let (service, principal, deadline) = self.normal_batch_invocation_with(
-            lifecycle.as_ref(),
-            ServiceOperationV1::ConsumeEventStream,
-            &metadata,
-        )?;
         let (request_id, request) = consume_event_stream_request_from_proto(message)?;
         if request.maximum_wait().is_zero() {
             return Err(invalid_request());
         }
-        let (context, cancellation) =
-            Self::finish_normal_invocation(request_id, principal, deadline);
-        let first = (service, context, cancellation);
+        let first_auth = if let Some(pre_admitted) =
+            take_pre_admitted_invocation(ServiceOperationV1::ConsumeEventStream)
+        {
+            let lifecycle = self.select_lifecycle(&metadata)?;
+            if let Some(telemetry) = Self::read_stage_telemetry_for_operation(
+                lifecycle.as_ref(),
+                ServiceOperationV1::ConsumeEventStream,
+            ) {
+                telemetry.record(ServiceTelemetryEvent::ReadPipelineStageCompleted {
+                    stage: ReadPipelineStage::Authn,
+                    elapsed: pre_admitted.authn_elapsed,
+                });
+                telemetry.record(ServiceTelemetryEvent::ReadPipelineStageCompleted {
+                    stage: ReadPipelineStage::AdmissionContext,
+                    elapsed: pre_admitted.admission_elapsed,
+                });
+            }
+            // HTTP pre-admission skips the cutover gate for long-lived streams; discard
+            // the pre-admitted service handle so pull #1 captures the active generation
+            // only after acquiring `CutoverInFlightGuard`.
+            drop(pre_admitted.service);
+            Some((pre_admitted.principal, pre_admitted.deadline))
+        } else {
+            let lifecycle = self.select_lifecycle(&metadata)?;
+            let (service, principal, deadline) = self.normal_batch_invocation_with(
+                lifecycle.as_ref(),
+                ServiceOperationV1::ConsumeEventStream,
+                &metadata,
+            )?;
+            drop(service);
+            Some((principal, deadline))
+        };
         let state = EventConsumerStreamState {
             application: self.clone(),
             metadata,
             request_id,
             request,
-            next_invocation: Some(first),
+            first_auth,
             stopped: false,
         };
         let stream = futures_util::stream::unfold(state, |mut state| async move {
             if state.stopped {
                 return None;
             }
-            if state.next_invocation.is_none()
-                && let Ok(lifecycle) = state.application.select_lifecycle(&state.metadata)
-            {
-                match lifecycle.try_acquire_cutover_permit() {
-                    None | Some(CutoverPermitAttempt::Immediate(_)) => {}
+            let cutover_guard = match state.application.select_lifecycle(&state.metadata) {
+                Ok(lifecycle) => match lifecycle.try_acquire_cutover_permit() {
+                    None => None,
+                    Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
                     Some(CutoverPermitAttempt::Rejected(err)) => {
                         state.stopped = true;
                         return Some((Err(status_from_public_error(&err)), state));
                     }
-                    Some(CutoverPermitAttempt::Parked(parked_fut)) => {
-                        if let Err(err) = parked_fut.await {
+                    Some(CutoverPermitAttempt::Parked(parked_fut)) => match parked_fut.await {
+                        Ok(guard) => Some(guard),
+                        Err(err) => {
                             state.stopped = true;
                             return Some((Err(status_from_public_error(&err)), state));
                         }
-                    }
+                    },
+                },
+                Err(status) => {
+                    state.stopped = true;
+                    return Some((Err(status), state));
                 }
-            }
-            let invocation = match state.next_invocation.take() {
-                Some(invocation) => Ok(invocation),
+            };
+            let _cutover_guard = cutover_guard;
+            let invocation = match state.first_auth.take() {
+                Some((principal, deadline)) => state
+                    .application
+                    .select_lifecycle(&state.metadata)
+                    .and_then(|lifecycle| {
+                        let (service, _security) = state.application.normal_admission(
+                            lifecycle.as_ref(),
+                            ServiceOperationV1::ConsumeEventStream,
+                        )?;
+                        let (context, cancellation) =
+                            Self::finish_normal_invocation(state.request_id, principal, deadline);
+                        Ok((service, context, cancellation))
+                    }),
                 None => state.application.normal_invocation(
                     ServiceOperationV1::ConsumeEventStream,
                     &state.metadata,
@@ -4508,11 +4547,7 @@ struct EventConsumerStreamState {
     metadata: MetadataMap,
     request_id: RequestId,
     request: riffdb_service::ConsumeEventStreamRequest,
-    next_invocation: Option<(
-        Arc<dyn ApplicationService>,
-        RequestContext,
-        CancellationGuard,
-    )>,
+    first_auth: Option<(AuthenticatedPrincipal, Instant)>,
     stopped: bool,
 }
 

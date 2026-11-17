@@ -1495,6 +1495,11 @@ fn map_event_selection(error: riffdb_catalog::EventReplayError) -> ServiceFailur
             | EventMaterializationErrorKind::NotStreamable
             | EventMaterializationErrorKind::HardLimit,
         ) => invalid_selection(),
+        EventReplayErrorKind::Materialization(
+            EventMaterializationErrorKind::ContractMismatch {
+                active_contract_version,
+            },
+        ) => PublicError::contract_mismatch(active_contract_version).into(),
         EventReplayErrorKind::Materialization(EventMaterializationErrorKind::Integrity)
         | EventReplayErrorKind::Integrity => PublicError::storage_unavailable().into(),
         EventReplayErrorKind::Storage(_) => PublicError::storage_unavailable().into(),
@@ -1671,6 +1676,9 @@ fn map_authoritative(
         AuthoritativeReadError::Cancelled => ServiceFailure::Cancelled,
         AuthoritativeReadError::DeadlineExceeded => ServiceFailure::DeadlineExceeded,
         AuthoritativeReadError::HistoryPruned => PublicError::history_pruned().into(),
+        AuthoritativeReadError::ContractMismatch {
+            active_contract_version,
+        } => PublicError::contract_mismatch(active_contract_version).into(),
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             service
                 .providers

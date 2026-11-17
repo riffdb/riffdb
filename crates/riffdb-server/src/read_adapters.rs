@@ -1849,6 +1849,13 @@ fn map_event_replay_error(kind: riffdb_catalog::EventReplayErrorKind) -> Authori
         riffdb_catalog::EventReplayErrorKind::Storage(StorageErrorKind::HistoryPruned) => {
             AuthoritativeReadError::HistoryPruned
         }
+        riffdb_catalog::EventReplayErrorKind::Materialization(
+            riffdb_catalog::EventMaterializationErrorKind::ContractMismatch {
+                active_contract_version,
+            },
+        ) => AuthoritativeReadError::ContractMismatch {
+            active_contract_version,
+        },
         riffdb_catalog::EventReplayErrorKind::Storage(_)
         | riffdb_catalog::EventReplayErrorKind::Materialization(_)
         | riffdb_catalog::EventReplayErrorKind::Integrity => AuthoritativeReadError::Integrity,

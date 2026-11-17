@@ -33,6 +33,7 @@ mod contract_operations;
 mod cursor;
 mod demotion_operations;
 mod dto;
+mod enum_coexistence;
 mod event_operations;
 mod export;
 mod export_operations;

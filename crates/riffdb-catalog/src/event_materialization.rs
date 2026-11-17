@@ -85,6 +85,12 @@ pub enum EventMaterializationErrorKind {
     Integrity,
     /// The requested selection exceeded a fixed semantic limit.
     HardLimit,
+    /// A descendant writer committed a valid schema value (such as an added enum
+    /// variant) that is unrepresentable in the consumer's older contract (`v_old`).
+    ContractMismatch {
+        /// Currently active contract version for the lineage.
+        active_contract_version: ContractVersion,
+    },
 }
 
 impl EventMaterializationErrorKind {
@@ -96,6 +102,9 @@ impl EventMaterializationErrorKind {
             Self::NotStreamable => "event is not application streamable",
             Self::Integrity => "event materialization integrity failure",
             Self::HardLimit => "event materialization exceeds the hard limit",
+            Self::ContractMismatch { .. } => {
+                "event materialization requires refreshing the contract"
+            }
         }
     }
 }
@@ -117,6 +126,12 @@ impl EventMaterializationError {
 
     const fn integrity() -> Self {
         Self::new(EventMaterializationErrorKind::Integrity)
+    }
+
+    const fn contract_mismatch(active_contract_version: ContractVersion) -> Self {
+        Self::new(EventMaterializationErrorKind::ContractMismatch {
+            active_contract_version,
+        })
     }
 
     const fn not_streamable() -> Self {
@@ -386,7 +401,15 @@ impl ResolvedEventMaterializer {
                         field.value_type(),
                         value,
                     )
-                    .map_err(|_| EventMaterializationError::integrity())?;
+                    .map_err(|_| {
+                        if relation == WriterRelation::Descendant {
+                            EventMaterializationError::contract_mismatch(
+                                self.lineage_proof.terminal().contract_version(),
+                            )
+                        } else {
+                            EventMaterializationError::integrity()
+                        }
+                    })?;
                     Ok(value.clone())
                 }
                 None if relation == WriterRelation::Ancestor

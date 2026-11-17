@@ -14,7 +14,10 @@ impl From<crate::CommandExecutionErrorKind> for CommitExecutionFailureKind {
             crate::CommandExecutionErrorKind::Cancelled => Self::Cancelled,
             crate::CommandExecutionErrorKind::DeadlineExceeded => Self::DeadlineExceeded,
             crate::CommandExecutionErrorKind::RetryBudgetExhausted
-            | crate::CommandExecutionErrorKind::CommitCheckRejected => Self::RetryBudgetExhausted,
+            | crate::CommandExecutionErrorKind::CommitCheckRejected
+            | crate::CommandExecutionErrorKind::ContractMismatch { .. } => {
+                Self::RetryBudgetExhausted
+            }
             crate::CommandExecutionErrorKind::StorageUnavailable => Self::StorageUnavailable,
             crate::CommandExecutionErrorKind::OutcomeUnknown => Self::OutcomeUnknown,
             crate::CommandExecutionErrorKind::InternalDefect => Self::InternalDefect,

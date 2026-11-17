@@ -25,7 +25,7 @@ use riffdb_storage_api::{
     ExecutionFailureTransitionPort, NonEmptyCommandBatch, ReadSnapshot, SnapshotReader,
     StorageError, StorageErrorKind, TransactionLocalCommandBatch,
 };
-use riffdb_types::ExecutionFailureCode;
+use riffdb_types::{ContractVersion, ExecutionFailureCode};
 
 use crate::{
     AdmissionClock, AdmissionClockError, CommandExecutionPreparation, CommandPipelineStage,
@@ -899,6 +899,12 @@ pub enum CommandExecutionErrorKind {
     RetryBudgetExhausted,
     /// Three complete evaluation attempt slots ended in a commit-check rejection.
     CommitCheckRejected,
+    /// A descendant writer committed a schema value valid in `active_contract_version`
+    /// that is unrepresentable in the executing predecessor plan.
+    ContractMismatch {
+        /// Currently active contract version for the lineage.
+        active_contract_version: ContractVersion,
+    },
     /// A retryable process or storage dependency was unavailable.
     StorageUnavailable,
     /// An authoritative write cannot yet be distinguished from rollback.
@@ -919,6 +925,7 @@ impl CommandExecutionErrorKind {
             Self::DeadlineExceeded => "command execution deadline elapsed",
             Self::RetryBudgetExhausted => "command reevaluation budget was exhausted",
             Self::CommitCheckRejected => "command commit check was rejected",
+            Self::ContractMismatch { .. } => "command execution requires refreshing the contract",
             Self::StorageUnavailable => "command storage is unavailable",
             Self::OutcomeUnknown => "command outcome is not yet known",
             Self::InternalDefect => "command execution encountered an internal defect",
@@ -977,6 +984,11 @@ impl CommandExecutionError {
             ReadOnlyExecutionCoreErrorKind::DeadlineExceeded => {
                 CommandExecutionErrorKind::DeadlineExceeded
             }
+            ReadOnlyExecutionCoreErrorKind::ContractMismatch {
+                active_contract_version,
+            } => CommandExecutionErrorKind::ContractMismatch {
+                active_contract_version,
+            },
             ReadOnlyExecutionCoreErrorKind::StorageUnavailable => {
                 CommandExecutionErrorKind::StorageUnavailable
             }
@@ -4785,6 +4797,7 @@ fn group_peer_terminal_error(error: &CommandExecutionError) -> Option<CommandExe
         | CommandExecutionErrorKind::DeadlineExceeded
         | CommandExecutionErrorKind::RetryBudgetExhausted
         | CommandExecutionErrorKind::CommitCheckRejected
+        | CommandExecutionErrorKind::ContractMismatch { .. }
         | CommandExecutionErrorKind::StorageUnavailable => None,
     }
 }
@@ -6048,6 +6061,11 @@ pub(super) fn command_attempt_failure(
         CommandAttemptError::CommitCheckRejected => {
             CommandExecutionError::without_detail(CommandExecutionErrorKind::CommitCheckRejected)
         }
+        CommandAttemptError::ContractMismatch {
+            active_contract_version,
+        } => CommandExecutionError::without_detail(CommandExecutionErrorKind::ContractMismatch {
+            active_contract_version,
+        }),
         CommandAttemptError::EvaluationPanicked => {
             CommandExecutionError::without_detail(CommandExecutionErrorKind::InternalDefect)
         }

@@ -4142,6 +4142,9 @@ fn authoritative_read_failure(
         // Retired history is a correct-request client outcome (RDB-HISTORY-0102),
         // never a lower-integrity failure.
         AuthoritativeReadError::HistoryPruned => PublicError::history_pruned().into(),
+        AuthoritativeReadError::ContractMismatch {
+            active_contract_version,
+        } => PublicError::contract_mismatch(active_contract_version).into(),
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             lower_integrity_failure(service, operation)
         }

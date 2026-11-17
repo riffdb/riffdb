@@ -736,7 +736,23 @@ pub(crate) fn read_locator_snapshot_bytes(
     }
 }
 
-fn record_snapshot_fallback(_reason: &'static str) {}
+#[cfg(test)]
+std::thread_local! {
+    static LAST_SNAPSHOT_FALLBACK_REASON: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_snapshot_fallback_reason_for_test() -> Option<&'static str> {
+    LAST_SNAPSHOT_FALLBACK_REASON.with(|cell| cell.take())
+}
+
+fn record_snapshot_fallback(reason: &'static str) {
+    #[cfg(test)]
+    LAST_SNAPSHOT_FALLBACK_REASON.with(|cell| cell.set(Some(reason)));
+    #[cfg(not(test))]
+    let _ = reason;
+}
 
 /// Attempts to populate `LocatorCapability::Complete` and `TransientIndexes`
 /// synchronously at startup by loading `<db>.locator.riffsnapshot` up to `C`
@@ -749,6 +765,8 @@ pub(crate) fn try_complete_startup_from_snapshot(
     shared: &Arc<SharedRedb>,
     access: &RedbReadAccess,
 ) -> Result<bool, StorageError> {
+    #[cfg(test)]
+    LAST_SNAPSHOT_FALLBACK_REASON.with(|cell| cell.set(None));
     if !shared.is_native_file_backend_for_snapshot() {
         return Ok(false);
     }

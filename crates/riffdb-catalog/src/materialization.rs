@@ -20,8 +20,8 @@ use riffdb_storage_api::{
     StorageValueError, StoredEntityRecordV1, TransactionCurrentState,
 };
 use riffdb_types::{
-    CanonicalRecord, CanonicalValue, EntityKey, MAX_CANONICAL_DOCUMENT_BYTES, MAX_RECORD_FIELDS,
-    encode_canonical_record,
+    CanonicalRecord, CanonicalValue, ContractVersion, EntityKey, MAX_CANONICAL_DOCUMENT_BYTES,
+    MAX_RECORD_FIELDS, encode_canonical_record,
 };
 
 use crate::ResolvedExecutablePlan;
@@ -39,6 +39,13 @@ const _: () = assert!(MAX_MATERIALIZATION_MASK_BYTES_V1 == 2_097_152);
 pub enum CommandSnapshotMaterializationErrorKind {
     /// Snapshot structure, lineage authority, or retained proof state was invalid.
     Integrity,
+    /// A descendant writer committed a schema value (such as an added enum
+    /// variant) that is valid in `active_contract_version` (`v_active`) but
+    /// unrepresentable in the executing predecessor plan (`v_old`).
+    ContractMismatch {
+        /// Currently active contract version for the lineage.
+        active_contract_version: ContractVersion,
+    },
 }
 
 impl CommandSnapshotMaterializationErrorKind {
@@ -47,6 +54,9 @@ impl CommandSnapshotMaterializationErrorKind {
     pub const fn safe_message(self) -> &'static str {
         match self {
             Self::Integrity => "command snapshot materialization integrity failure",
+            Self::ContractMismatch { .. } => {
+                "command snapshot materialization requires refreshing the contract"
+            }
         }
     }
 }
@@ -61,6 +71,14 @@ impl CommandSnapshotMaterializationError {
     const fn integrity() -> Self {
         Self {
             kind: CommandSnapshotMaterializationErrorKind::Integrity,
+        }
+    }
+
+    const fn contract_mismatch(active_contract_version: ContractVersion) -> Self {
+        Self {
+            kind: CommandSnapshotMaterializationErrorKind::ContractMismatch {
+                active_contract_version,
+            },
         }
     }
 
@@ -849,6 +867,20 @@ fn analyze_record_fields_at(
         return Err(CommandSnapshotMaterializationError::integrity());
     }
 
+    let descendant_writer = if relation == WriterRelation::Descendant {
+        let (_, writer_bundle) = lineage
+            .exact_binding_member(record.schema_binding())
+            .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
+        let writer_entity = writer_bundle
+            .bundle()
+            .schema()
+            .entity(record.target().entity_type_id())
+            .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
+        Some((writer_bundle, writer_entity))
+    } else {
+        None
+    };
+
     let mut missing = Vec::new();
     for (position, field) in schema.fields().iter().enumerate() {
         let value = record
@@ -864,7 +896,25 @@ fn analyze_record_fields_at(
             return Err(CommandSnapshotMaterializationError::integrity());
         }
         if let Some(value) = value {
-            validate_static_value(bundle.bundle().schema(), field.value_type(), value)?;
+            if let Some((writer_bundle, writer_entity)) = descendant_writer {
+                let writer_field = writer_entity
+                    .record()
+                    .field(field.id())
+                    .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
+                validate_static_value(
+                    writer_bundle.bundle().schema(),
+                    writer_field.value_type(),
+                    value,
+                )?;
+                validate_static_value(bundle.bundle().schema(), field.value_type(), value)
+                    .map_err(|_| {
+                        CommandSnapshotMaterializationError::contract_mismatch(
+                            lineage.terminal().contract_version(),
+                        )
+                    })?;
+            } else {
+                validate_static_value(bundle.bundle().schema(), field.value_type(), value)?;
+            }
         } else {
             if relation != WriterRelation::Ancestor
                 || !eligible

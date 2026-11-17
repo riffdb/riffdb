@@ -38,6 +38,8 @@ const STAGE_FENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const STAGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 const PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(20);
 const STAGE_DIR_PREFIX: &str = ".riffdb-online-upgrade-";
+const STAGE_LOCK_PREFIX: &str = ".riffdb-upgrade-lock-";
+const STAGE_OWNER_LOCK_FILE: &str = "upgrade-owner.lock";
 const STAGE_META_FILE: &str = "stage-meta.json";
 const MAX_STAGE_SWEEP_DIRS: usize = 64;
 const MAX_STAGE_META_BYTES: u64 = 4_096;
@@ -46,11 +48,15 @@ const MAX_STAGE_META_BYTES: u64 = 4_096;
 #[serde(deny_unknown_fields)]
 struct OnlineUpgradeStageMetaV1 {
     database_id: String,
+    #[serde(default)]
+    database_file_name: Option<String>,
     history_incarnation: u64,
     leadership_epoch: u64,
     hold_id: String,
     registration_generation: u64,
     stage_pid: Option<u32>,
+    #[serde(default)]
+    promoted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -704,6 +710,42 @@ pub(crate) async fn online_storage_upgrade(
         }
     };
 
+    let Some(db_parent) = database_path.parent() else {
+        return local_error(
+            identity,
+            "path_invalid",
+            "database_path has no parent directory",
+        );
+    };
+    let Some(db_file_name) = database_path.file_name() else {
+        return local_error(identity, "path_invalid", "database_path has no file name");
+    };
+    let Some(db_file_name_str) = db_file_name.to_str() else {
+        return local_error(
+            identity,
+            "path_invalid",
+            "database_path file name is not valid UTF-8",
+        );
+    };
+    let db_lock_path = db_parent.join(format!("{STAGE_LOCK_PREFIX}{db_file_name_str}"));
+    let _db_upgrade_lock = match try_acquire_exclusive_lock_0600(&db_lock_path) {
+        ExclusiveLockAttempt::Acquired(file) => file,
+        ExclusiveLockAttempt::Contended => {
+            return local_error(
+                identity,
+                "online_upgrade_in_progress",
+                "another online storage upgrade is already running for this database",
+            );
+        }
+        ExclusiveLockAttempt::IoError => {
+            return local_error(
+                identity,
+                "stage_lock_failed",
+                "failed to acquire exclusive per-database online upgrade lock",
+            );
+        }
+    };
+
     let database_id_typed = match riffdb_storage_redb::read_live_journal_database_id(&database_path)
     {
         Ok(id) => id,
@@ -773,16 +815,16 @@ pub(crate) async fn online_storage_upgrade(
     let stage_hex = encode_hex(&stage_token_id);
     let hold_id_hex = encode_hex(&hold_bytes);
 
-    let Some(db_parent) = database_path.parent() else {
-        return local_error(
-            identity,
-            "path_invalid",
-            "database_path has no parent directory",
-        );
-    };
-    sweep_orphaned_online_upgrade_stages(db_parent, &mut primary_client, &metadata).await;
+    sweep_orphaned_online_upgrade_stages(
+        db_parent,
+        db_file_name_str,
+        &database_id_str,
+        &mut primary_client,
+        &metadata,
+    )
+    .await;
 
-    let stage_dir = db_parent.join(format!("{STAGE_DIR_PREFIX}{stage_hex}"));
+    let stage_dir = db_parent.join(format!("{STAGE_DIR_PREFIX}{db_file_name_str}-{stage_hex}"));
     let stage_data_dir = stage_dir.join("data");
     let stage_backups_dir = stage_dir.join("backups");
     let stage_projections_dir = stage_dir.join("projections");
@@ -804,10 +846,19 @@ pub(crate) async fn online_storage_upgrade(
         }
     }
 
-    let Some(db_file_name) = database_path.file_name() else {
-        let _ = fs::remove_dir_all(&stage_dir);
-        return local_error(identity, "path_invalid", "database_path has no file name");
-    };
+    let _stage_owner_lock =
+        match try_acquire_exclusive_lock_0600(&stage_dir.join(STAGE_OWNER_LOCK_FILE)) {
+            ExclusiveLockAttempt::Acquired(file) => file,
+            ExclusiveLockAttempt::Contended | ExclusiveLockAttempt::IoError => {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return local_error(
+                    identity,
+                    "stage_lock_failed",
+                    "failed to acquire stage ownership lock",
+                );
+            }
+        };
+
     let stage_db_path = stage_data_dir.join(db_file_name);
 
     // Mint a dedicated short-lived service capability carrying ReplicateChangelog.
@@ -942,11 +993,13 @@ pub(crate) async fn online_storage_upgrade(
         &stage_meta_path,
         &OnlineUpgradeStageMetaV1 {
             database_id: database_id_str.clone(),
+            database_file_name: Some(db_file_name_str.to_owned()),
             history_incarnation,
             leadership_epoch: args.leadership_epoch.get(),
             hold_id: hold_id_hex.clone(),
             registration_generation,
             stage_pid: None,
+            promoted: false,
         },
     );
 
@@ -1024,11 +1077,13 @@ pub(crate) async fn online_storage_upgrade(
         &stage_meta_path,
         &OnlineUpgradeStageMetaV1 {
             database_id: database_id_str.clone(),
+            database_file_name: Some(db_file_name_str.to_owned()),
             history_incarnation,
             leadership_epoch: args.leadership_epoch.get(),
             hold_id: hold_id_hex.clone(),
             registration_generation,
             stage_pid: stage_daemon.pid(),
+            promoted: false,
         },
     );
     if let Err(reason) = stage_daemon.wait_ready().await {
@@ -1388,6 +1443,19 @@ pub(crate) async fn online_storage_upgrade(
             "promoted stage daemon did not complete clean checkpoint shutdown",
         );
     }
+    let _ = write_stage_meta(
+        &stage_meta_path,
+        &OnlineUpgradeStageMetaV1 {
+            database_id: database_id_str.clone(),
+            database_file_name: Some(db_file_name_str.to_owned()),
+            history_incarnation,
+            leadership_epoch: args.leadership_epoch.get(),
+            hold_id: hold_id_hex.clone(),
+            registration_generation,
+            stage_pid: None,
+            promoted: true,
+        },
+    );
 
     let swap_requested = if let Some(pid) = args.predecessor_pid {
         if stop_predecessor_process(pid).await.is_err() {
@@ -1775,8 +1843,78 @@ async fn retire_stage_follower_best_effort(
         .await;
 }
 
+enum ExclusiveLockAttempt {
+    Acquired(fs::File),
+    Contended,
+    IoError,
+}
+
+fn try_acquire_exclusive_lock_0600(path: &Path) -> ExclusiveLockAttempt {
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+    else {
+        return ExclusiveLockAttempt::IoError;
+    };
+    match file.try_lock() {
+        Ok(()) => ExclusiveLockAttempt::Acquired(file),
+        Err(fs::TryLockError::WouldBlock) => ExclusiveLockAttempt::Contended,
+        Err(fs::TryLockError::Error(_)) => ExclusiveLockAttempt::IoError,
+    }
+}
+
+enum StageDirDatabaseMatch {
+    CurrentDatabaseScoped,
+    LegacyUnscoped,
+    DifferentOrUnrecognized,
+}
+
+fn classify_stage_dir_for_database(dir_name: &str, db_file_name: &str) -> StageDirDatabaseMatch {
+    let Some(rest) = dir_name.strip_prefix(STAGE_DIR_PREFIX) else {
+        return StageDirDatabaseMatch::DifferentOrUnrecognized;
+    };
+    if decode_hex_16(rest).is_some() {
+        return StageDirDatabaseMatch::LegacyUnscoped;
+    }
+    if rest.len() > 33 && rest.as_bytes()[rest.len() - 33] == b'-' {
+        let hex_suffix = &rest[rest.len() - 32..];
+        let db_prefix = &rest[..rest.len() - 33];
+        if decode_hex_16(hex_suffix).is_some() && db_prefix == db_file_name {
+            return StageDirDatabaseMatch::CurrentDatabaseScoped;
+        }
+    }
+    StageDirDatabaseMatch::DifferentOrUnrecognized
+}
+
+enum StageOwnerLockProbe {
+    Unlocked(Option<fs::File>),
+    HeldOrUnverifiable,
+}
+
+fn try_lock_stage_owner_if_present(stage_dir: &Path) -> StageOwnerLockProbe {
+    let lock_path = stage_dir.join(STAGE_OWNER_LOCK_FILE);
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        if lock_path.exists() {
+            return StageOwnerLockProbe::HeldOrUnverifiable;
+        }
+        return StageOwnerLockProbe::Unlocked(None);
+    };
+    match file.try_lock() {
+        Ok(()) => StageOwnerLockProbe::Unlocked(Some(file)),
+        Err(fs::TryLockError::WouldBlock | fs::TryLockError::Error(_)) => {
+            StageOwnerLockProbe::HeldOrUnverifiable
+        }
+    }
+}
+
 async fn sweep_orphaned_online_upgrade_stages(
     db_parent: &Path,
+    db_file_name: &str,
+    expected_database_id: &str,
     primary_client: &mut RiffDbClient,
     metadata: &CallMetadata,
 ) {
@@ -1794,7 +1932,8 @@ async fn sweep_orphaned_online_upgrade_stages(
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(STAGE_DIR_PREFIX) {
+        let dir_match = classify_stage_dir_for_database(name_str, db_file_name);
+        if matches!(dir_match, StageDirDatabaseMatch::DifferentOrUnrecognized) {
             continue;
         }
         let dir = entry.path();
@@ -1805,16 +1944,39 @@ async fn sweep_orphaned_online_upgrade_stages(
             // Never remove a stage directory that already retained predecessor files!
             continue;
         }
+        // Never sweep an active stage whose owning upgrade process still holds its lock!
+        let _owner_lock = match try_lock_stage_owner_if_present(&dir) {
+            StageOwnerLockProbe::Unlocked(guard) => guard,
+            StageOwnerLockProbe::HeldOrUnverifiable => continue,
+        };
         let meta_path = dir.join(STAGE_META_FILE);
-        if let Ok(mut meta_file) = fs::File::open(&meta_path) {
+        let parsed_meta = fs::File::open(&meta_path).ok().and_then(|mut meta_file| {
             let mut raw = Vec::new();
-            if std::io::Read::by_ref(&mut meta_file)
+            std::io::Read::by_ref(&mut meta_file)
                 .take(MAX_STAGE_META_BYTES + 1)
                 .read_to_end(&mut raw)
-                .is_ok()
-                && (raw.len() as u64) <= MAX_STAGE_META_BYTES
-                && let Ok(meta) = serde_json::from_slice::<OnlineUpgradeStageMetaV1>(&raw)
-            {
+                .ok()?;
+            if (raw.len() as u64) > MAX_STAGE_META_BYTES {
+                return None;
+            }
+            serde_json::from_slice::<OnlineUpgradeStageMetaV1>(&raw).ok()
+        });
+        match parsed_meta {
+            Some(meta) => {
+                if meta.promoted {
+                    // Never delete an already-promoted successor database directory!
+                    continue;
+                }
+                if meta.database_id != expected_database_id {
+                    continue;
+                }
+                if meta
+                    .database_file_name
+                    .as_deref()
+                    .is_some_and(|recorded_name| recorded_name != db_file_name)
+                {
+                    continue;
+                }
                 if let Some(pid) = meta.stage_pid {
                     kill_orphaned_stage_pid_if_matching(pid, &dir);
                 }
@@ -1835,6 +1997,13 @@ async fn sweep_orphaned_online_upgrade_stages(
                         meta.registration_generation,
                     )
                     .await;
+                }
+            }
+            None => {
+                if matches!(dir_match, StageDirDatabaseMatch::LegacyUnscoped) {
+                    // Legacy unscoped directory without readable `stage-meta.json` cannot be
+                    // proven to belong to this database; leave it untouched.
+                    continue;
                 }
             }
         }

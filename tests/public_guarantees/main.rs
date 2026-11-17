@@ -122,6 +122,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         executed += 1;
     }
 
+    if should_run(filter, "enum_expansion_serving_window") {
+        let started = Instant::now();
+        serving_window_evolution::run_enum_expansion().await?;
+        eprintln!(
+            "[public_guarantees] enum_expansion_serving_window passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
     if should_run(filter, "rolling_client_rollout") {
         let started = Instant::now();
         rolling_client_rollout::run().await?;

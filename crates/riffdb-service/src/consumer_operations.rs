@@ -418,6 +418,25 @@ impl ConsumeEventStreamResult {
             disposition,
         }
     }
+
+    /// Test-only empty `WaitTimedOut` pull result for transport cutover conformance.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn empty_wait_timed_out_for_test(history_incarnation: u64) -> Self {
+        Self {
+            events: Vec::new(),
+            status: EventConsumerPublicStatus::Exact(EventConsumerStatus::new(
+                EventConsumerRevision::first(),
+                EventConsumerCheckpoint::BeforeFirst,
+                history_incarnation,
+                0,
+                0,
+                0,
+            )),
+            disposition: EventConsumerPullDisposition::WaitTimedOut,
+        }
+    }
     /// Leased events in selected stream order.
     #[must_use]
     pub fn events(&self) -> &[ConsumedEvent] {
@@ -1420,6 +1439,9 @@ async fn read_window(
         Ok(Err(crate::AuthoritativeReadError::HistoryPruned)) => {
             Err(PublicError::history_pruned().into())
         }
+        Ok(Err(crate::AuthoritativeReadError::ContractMismatch {
+            active_contract_version,
+        })) => Err(PublicError::contract_mismatch(active_contract_version).into()),
         Ok(Err(_)) => Err(service.internal_failure(
             begun.initial_authorization().operation(),
             InternalDefect::ProofMismatch,
@@ -2471,17 +2493,51 @@ async fn hydrate_contextual_delivery(
                     )
                 },
             )?;
+        let pinned_enum_names = prepared.pinned_bundle.enum_variant_names();
+        let active_enum_names = prepared.catalog.bundle().enum_variant_names();
+        let needs_enum_check = !std::ptr::eq(&**pinned_enum_names, &**active_enum_names)
+            && pinned_enum_names.len() < active_enum_names.len();
         let hydrated = compiled_hydrations
             .iter()
             .zip(snapshots)
             .map(|((dependency, _), snapshot)| {
-                ContextualHydration::new(
+                let outcome = snapshot.outcome().to_owned();
+                let fields = snapshot.into_fields();
+                if needs_enum_check
+                    && !fields.values().all(|val| {
+                        let check_row = |row: &riffdb_query_executor::QueryRow| {
+                            row.fields().all(|(_, v)| {
+                                crate::enum_coexistence::canonical_value_enums_representable(
+                                    v,
+                                    pinned_enum_names,
+                                )
+                            })
+                        };
+                        match val {
+                            riffdb_query_executor::QueryResultValue::One(row) => check_row(row),
+                            riffdb_query_executor::QueryResultValue::Maybe(row) => {
+                                row.as_ref().is_none_or(check_row)
+                            }
+                            riffdb_query_executor::QueryResultValue::Many(rows) => {
+                                rows.iter().all(check_row)
+                            }
+                            riffdb_query_executor::QueryResultValue::AggregateOne(_)
+                            | riffdb_query_executor::QueryResultValue::AggregateMany(_) => true,
+                        }
+                    })
+                {
+                    return Err(PublicError::contract_mismatch(
+                        prepared.catalog.pointer().contract_version(),
+                    )
+                    .into());
+                }
+                Ok(ContextualHydration::new(
                     dependency.name().to_owned(),
-                    snapshot.outcome().to_owned(),
-                    snapshot.into_fields(),
-                )
+                    outcome,
+                    fields,
+                ))
             })
-            .collect();
+            .collect::<ServiceResult<Vec<_>>>()?;
         let available_reactions =
             filter_contextual_reactions(service, context, prepared, &delivery, reactions)?;
         items.push(ContextualWorkItem::new(

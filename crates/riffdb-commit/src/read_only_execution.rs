@@ -7,7 +7,9 @@ use std::{
     time::Instant,
 };
 
-use riffdb_catalog::{CommandSnapshotMaterialization, ResolvedExecutablePlan};
+use riffdb_catalog::{
+    CommandSnapshotMaterialization, CommandSnapshotMaterializationErrorKind, ResolvedExecutablePlan,
+};
 use riffdb_conflict::CancellationToken;
 use riffdb_invariant::InputDerivedCommandFacts;
 use riffdb_runtime::{ExecutionFault, ExecutionResult, TransactionContext, execute_command};
@@ -15,7 +17,7 @@ use riffdb_storage_api::{
     DeclaredOutcome, EntityTarget, EvaluationBudget, ExecutablePlanRef, ReadSnapshot,
     SnapshotReader, SnapshotRequest, StorageError, StorageErrorKind,
 };
-use riffdb_types::{ExecutionFailureCode, LogicalTime};
+use riffdb_types::{ContractVersion, ExecutionFailureCode, LogicalTime};
 
 use crate::{
     clock::{AdmissionClock, AdmissionClockError},
@@ -78,6 +80,9 @@ impl fmt::Debug for ReadOnlyExecutionResult {
 pub(crate) enum ReadOnlyExecutionCoreErrorKind {
     Cancelled,
     DeadlineExceeded,
+    ContractMismatch {
+        active_contract_version: ContractVersion,
+    },
     StorageUnavailable,
     InternalDefect,
 }
@@ -87,6 +92,7 @@ impl ReadOnlyExecutionCoreErrorKind {
         match self {
             Self::Cancelled => "read-only execution was cancelled",
             Self::DeadlineExceeded => "read-only execution deadline elapsed",
+            Self::ContractMismatch { .. } => "read-only execution requires refreshing the contract",
             Self::StorageUnavailable => "read-only storage is unavailable",
             Self::InternalDefect => "read-only execution encountered an internal defect",
         }
@@ -237,7 +243,18 @@ where
     );
     let materialized = resolved_plan
         .materialize_command_snapshot(raw_snapshot)
-        .map_err(|_| ReadOnlyExecutionCoreError::integrity())?;
+        .map_err(|error| match error.kind() {
+            CommandSnapshotMaterializationErrorKind::ContractMismatch {
+                active_contract_version,
+            } => ReadOnlyExecutionCoreError::without_detail(
+                ReadOnlyExecutionCoreErrorKind::ContractMismatch {
+                    active_contract_version,
+                },
+            ),
+            CommandSnapshotMaterializationErrorKind::Integrity => {
+                ReadOnlyExecutionCoreError::integrity()
+            }
+        })?;
     check_request_control(deadline, &cancellation)?;
     let snapshot = match materialized {
         CommandSnapshotMaterialization::Ready(snapshot) => snapshot,

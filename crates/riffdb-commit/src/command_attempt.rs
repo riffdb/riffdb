@@ -9,9 +9,9 @@ use std::{
 };
 
 use riffdb_catalog::{
-    CommandSnapshotMaterialization, CommandSnapshotResourceLimitEvidence, ForwardShimError,
-    MaterializedCommandSnapshot, ResolvedExecutablePlan, ResourceLimitRecheck,
-    TransactionCurrentMaterialization,
+    CommandSnapshotMaterialization, CommandSnapshotMaterializationErrorKind,
+    CommandSnapshotResourceLimitEvidence, ForwardShimError, MaterializedCommandSnapshot,
+    ResolvedExecutablePlan, ResourceLimitRecheck, TransactionCurrentMaterialization,
 };
 use riffdb_conflict::{CancellationToken, ConflictError, ConflictManager, MutationLease};
 use riffdb_contract_ir::BindingMode;
@@ -27,7 +27,9 @@ use riffdb_storage_api::{
     ReadSnapshot, SnapshotReader, SnapshotRequest, StorageError, StoredAdmissionStateV1,
     StoredExecutionFailedV1, StoredOutcomeV1, TransactionCurrentState,
 };
-use riffdb_types::{CanonicalRecord, ConflictKey, ExecutionFailureCode, ProvenanceId, RequestId};
+use riffdb_types::{
+    CanonicalRecord, ConflictKey, ContractVersion, ExecutionFailureCode, ProvenanceId, RequestId,
+};
 
 use crate::command_admission::{CommandExecutionCandidate, CommandExecutionCandidateParts};
 use crate::command_preparation::{
@@ -1121,6 +1123,11 @@ pub(crate) enum CommandAttemptError {
     RetryBudgetExhausted,
     /// Three snapshot-materialization attempt slots ended in a commit-check rejection.
     CommitCheckRejected,
+    /// A descendant writer committed a schema value valid in `active_contract_version`
+    /// that is unrepresentable in the executing predecessor plan.
+    ContractMismatch {
+        active_contract_version: ContractVersion,
+    },
     /// A containable panic escaped deterministic runtime evaluation.
     EvaluationPanicked,
     /// Independently checked semantic state was inconsistent.
@@ -1148,6 +1155,7 @@ impl Error for CommandAttemptError {
             | Self::DeadlineExceeded
             | Self::RetryBudgetExhausted
             | Self::CommitCheckRejected
+            | Self::ContractMismatch { .. }
             | Self::EvaluationPanicked
             | Self::Integrity => None,
         }
@@ -1481,7 +1489,14 @@ fn finish_acquired_evaluation(
         .resolved_plan
         .clone()
         .materialize_command_snapshot_for_input(&state.normalized_input, raw_snapshot)
-        .map_err(|_| CommandAttemptError::Integrity)?;
+        .map_err(|error| match error.kind() {
+            CommandSnapshotMaterializationErrorKind::ContractMismatch {
+                active_contract_version,
+            } => CommandAttemptError::ContractMismatch {
+                active_contract_version,
+            },
+            CommandSnapshotMaterializationErrorKind::Integrity => CommandAttemptError::Integrity,
+        })?;
     let snapshot = match materialization {
         CommandSnapshotMaterialization::Ready(snapshot) => snapshot,
         CommandSnapshotMaterialization::ResourceLimit(evidence) => {

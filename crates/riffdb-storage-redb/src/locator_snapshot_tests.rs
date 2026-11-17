@@ -3,7 +3,10 @@
 //! corrupt or lineage-mismatched sidecar files.
 
 use super::*;
-use crate::locator_snapshot::{RiffLocatorSnapshotV1, crc32c, locator_snapshot_path};
+use crate::locator_snapshot::{
+    RiffLocatorSnapshotV1, crc32c, locator_snapshot_path,
+    take_last_snapshot_fallback_reason_for_test,
+};
 use riffdb_storage_api::AuthoritativePointReader;
 
 fn open_bounded_dirty(path: &std::path::Path) -> crate::RedbOperationalPorts {
@@ -184,11 +187,14 @@ fn corrupt_or_mismatched_locator_snapshot_falls_back_to_segment_rebuild() {
     std::fs::write(&snapshot_path, &valid_bytes[..20]).unwrap();
     {
         let ports = open_bounded_dirty(&db_path);
-        let waiter = ports
-            .initial_native_dependency()
-            .unwrap()
-            .expect("truncated snapshot must fall back to background locator builder");
-        waiter.wait().unwrap();
+        assert_eq!(
+            take_last_snapshot_fallback_reason_for_test(),
+            Some("snapshot_length_invalid"),
+            "truncated snapshot must reject sidecar and fall back to background locator builder"
+        );
+        if let Some(waiter) = ports.initial_native_dependency().unwrap() {
+            waiter.wait().unwrap();
+        }
         assert!(
             ports
                 .read_commit(CommitSequence::new(1).unwrap())
@@ -210,11 +216,14 @@ fn corrupt_or_mismatched_locator_snapshot_falls_back_to_segment_rebuild() {
     std::fs::write(&snapshot_path, &crc_corrupt).unwrap();
     {
         let ports = open_bounded_dirty(&db_path);
-        let waiter = ports
-            .initial_native_dependency()
-            .unwrap()
-            .expect("CRC32C-corrupted snapshot must fall back to background locator builder");
-        waiter.wait().unwrap();
+        assert_eq!(
+            take_last_snapshot_fallback_reason_for_test(),
+            Some("crc32c_mismatch"),
+            "CRC32C-corrupted snapshot must reject sidecar and fall back to background locator builder"
+        );
+        if let Some(waiter) = ports.initial_native_dependency().unwrap() {
+            waiter.wait().unwrap();
+        }
         assert!(
             ports
                 .read_commit(CommitSequence::new(1).unwrap())
@@ -240,11 +249,14 @@ fn corrupt_or_mismatched_locator_snapshot_falls_back_to_segment_rebuild() {
     std::fs::write(&snapshot_path, &mismatched).unwrap();
     {
         let ports = open_bounded_dirty(&db_path);
-        let waiter = ports
-            .initial_native_dependency()
-            .unwrap()
-            .expect("lineage-mismatched snapshot must fall back to background locator builder");
-        waiter.wait().unwrap();
+        assert_eq!(
+            take_last_snapshot_fallback_reason_for_test(),
+            Some("lineage_or_frontier_mismatch"),
+            "lineage-mismatched snapshot must reject sidecar and fall back to background locator builder"
+        );
+        if let Some(waiter) = ports.initial_native_dependency().unwrap() {
+            waiter.wait().unwrap();
+        }
         assert!(
             ports
                 .read_commit(CommitSequence::new(1).unwrap())

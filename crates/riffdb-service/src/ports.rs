@@ -817,6 +817,13 @@ pub enum AuthoritativeReadError {
     /// (ADR-0085 A2) — a correct-request client outcome, never an integrity
     /// failure.
     HistoryPruned,
+    /// A descendant writer committed a schema value (such as an added enum
+    /// variant) that is valid in `active_contract_version` (`v_active`) but
+    /// unrepresentable in the caller's older contract (`v_old`).
+    ContractMismatch {
+        /// Currently active contract version for the lineage.
+        active_contract_version: ContractVersion,
+    },
     /// A lower continuation or frozen fence no longer denotes a valid page.
     InvalidContinuation,
     /// Cancellation was observed while waiting for read-path admission.

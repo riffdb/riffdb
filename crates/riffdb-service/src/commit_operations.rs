@@ -1181,6 +1181,9 @@ fn authoritative_read_failure(
         // Retired history is a correct-request client outcome (RDB-HISTORY-0102),
         // never a lower-integrity failure.
         AuthoritativeReadError::HistoryPruned => PublicError::history_pruned().into(),
+        AuthoritativeReadError::ContractMismatch {
+            active_contract_version,
+        } => PublicError::contract_mismatch(active_contract_version).into(),
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             lower_integrity_failure(service, operation)
         }
@@ -1251,6 +1254,7 @@ impl CommitSubscription for ServiceCommitSubscription {
                             // commit can never be pruned under this handle.
                             AuthoritativeReadError::Integrity
                             | AuthoritativeReadError::InvalidContinuation
+                            | AuthoritativeReadError::ContractMismatch { .. }
                             | AuthoritativeReadError::HistoryPruned => self.end_integrity(),
                         };
                         ensure_response_budget(&terminal)?;
@@ -1330,7 +1334,10 @@ impl ServiceCommitSubscription {
                 )) => {
                     return self.end(CommitSubscriptionEndReason::Unavailable);
                 }
-                Ok(Err(AuthoritativeReadError::Integrity)) => {
+                Ok(Err(
+                    AuthoritativeReadError::Integrity
+                    | AuthoritativeReadError::ContractMismatch { .. },
+                )) => {
                     return self.end_integrity();
                 }
                 Err(error) => return self.end_wait(error),
@@ -1405,6 +1412,7 @@ impl ServiceCommitSubscription {
             | Ok(Ok(Err(
                 AuthoritativeReadError::Integrity
                 | AuthoritativeReadError::InvalidContinuation
+                | AuthoritativeReadError::ContractMismatch { .. }
                 | AuthoritativeReadError::HistoryPruned,
             )))
             | Ok(Err(PortDriverStopped)) => return self.end_integrity(),

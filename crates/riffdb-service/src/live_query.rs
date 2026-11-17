@@ -632,12 +632,16 @@ impl ServiceLiveQuerySubscription {
         if !self.authorized_now() {
             return Err(LiveQueryTerminalReason::AuthorizationChanged);
         }
-        Ok(ExecuteSymbolicQueryResult::from_named_snapshot(
+        let result = ExecuteSymbolicQueryResult::from_named_snapshot(
             &self.prepared.program,
             self.prepared.query_module.identity(),
             snapshot,
             (self.prepared.pinned_bundle.enum_variant_names()).clone(),
-        ))
+        );
+        if !result.all_enum_variants_present() {
+            return Err(LiveQueryTerminalReason::DefinitionChanged);
+        }
+        Ok(result)
     }
 
     async fn current_definition_matches(&mut self) -> Result<bool, LiveQueryTerminalReason> {
@@ -803,6 +807,19 @@ async fn establish_live_query(
         snapshot,
         (prepared.pinned_bundle.enum_variant_names()).clone(),
     );
+    if !initial_result.all_enum_variants_present() {
+        let _ = begun
+            .finish(
+                &service,
+                &context,
+                ServiceAuditPhaseV1::Failed,
+                ServiceAuditLinkV1::None,
+            )
+            .await;
+        return Err(
+            PublicError::contract_mismatch(prepared.catalog.pointer().contract_version()).into(),
+        );
+    }
     let initial_frontier = LiveQueryFrontier::new(
         service.identity.history_incarnation(),
         initial_result.application_head(),
@@ -1143,6 +1160,9 @@ fn map_live_admission(error: PortAdmissionError) -> LiveQueryTerminalReason {
 
 fn map_live_read(error: AuthoritativeReadError) -> LiveQueryTerminalReason {
     match error {
+        AuthoritativeReadError::ContractMismatch { .. } => {
+            LiveQueryTerminalReason::DefinitionChanged
+        }
         AuthoritativeReadError::Integrity
         | AuthoritativeReadError::InvalidContinuation
         | AuthoritativeReadError::HistoryPruned => LiveQueryTerminalReason::IntegrityFailure,

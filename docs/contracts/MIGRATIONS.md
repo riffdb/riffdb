@@ -104,7 +104,15 @@ while ordinary read and write admission on the target database remains `Ready`:
 
 When a successor contract retains forward command shims for predecessor client
 versions, deployed `v1` and `v2` application instances serve concurrently across
-cutover. If a migration intentionally retires a command or narrows the supported
+cutover. Adding an enum variant (`AddedEnumVariant`, `RequiresExplicitVersion`)
+preserves `[v_floor ..= v_active]` without a migration: older clients continue
+reading and mutating shared variants as well as queries that do not project the
+expanded enum field, while any `v_old` query, initial watch, event consumer,
+outcome lookup, or shimmed command that encounters a newly added variant absent
+from `v_old`'s closed enum schema fails closed with typed `ContractMismatch`
+(`RDB-CONTRACT-0101`, `RefreshContract`)—and an already-streaming `v_old` live
+query terminates cleanly with `DEFINITION_CHANGED`—without fencing authoritative
+readiness. If a migration intentionally retires a command or narrows the supported
 client floor below `v_parent`, `riffdb.toml` must acknowledge that boundary
 under `[breaking_client_cutover]`:
 

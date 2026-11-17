@@ -972,3 +972,904 @@ async fn verify_serving_window_evolution_for_profile(profile: CommitProfile) -> 
     restarted.shutdown()?;
     Ok(())
 }
+
+const ENUM_EVO_LINEAGE: &str = "EnumEvolutionSuite";
+const ENUM_EVO_ROLE: &str = "EnumEvolutionRole";
+
+const ENUM_V1_CONTRACT: &str = r#"
+contract EnumEvolutionSuite version 1 {
+  enum LifecycleState {
+    Open,
+    Closed,
+  }
+
+  entity Account {
+    key (org_id: uuid, account_id: uuid)
+    field state: LifecycleState
+    field title: string<128>
+    index by_org_account (org_id, account_id) cover (state, title)
+  }
+
+  event AccountStateRecorded {
+    partition_by (org_id)
+    org_id: uuid
+    account_id: uuid
+    state: LifecycleState
+  }
+
+  aggregate Accounts {
+    root Account
+    partition_by org_id
+    conflict_key (org_id, account_id)
+  }
+
+  command OpenAccount {
+    input req_key: string<128>
+    input org_id: uuid
+    input account_id: uuid
+    input state: LifecycleState
+    input title: string<128>
+    idempotency_key req_key
+    create Account(org_id, account_id) as account
+      else AlreadyOpen {}
+    set account.state = state
+    set account.title = title
+    emit AccountStateRecorded {
+      org_id: org_id,
+      account_id: account_id,
+      state: state
+    }
+    return Opened { state: account.state }
+  }
+
+  command RetitleAccount {
+    input req_key: string<128>
+    input org_id: uuid
+    input account_id: uuid
+    input title: string<128>
+    idempotency_key req_key
+    mutate Account(org_id, account_id) as account
+      else Missing {}
+    overwrite account.title = title
+    return Retitled { title: account.title }
+  }
+}
+"#;
+
+const ENUM_V2_CONTRACT: &str = r#"
+contract EnumEvolutionSuite version 2 {
+  enum LifecycleState {
+    Open,
+    Closed,
+    Archived,
+  }
+
+  entity Account {
+    key (org_id: uuid, account_id: uuid)
+    field state: LifecycleState
+    field title: string<128>
+    index by_org_account (org_id, account_id) cover (state, title)
+  }
+
+  event AccountStateRecorded {
+    partition_by (org_id)
+    org_id: uuid
+    account_id: uuid
+    state: LifecycleState
+  }
+
+  aggregate Accounts {
+    root Account
+    partition_by org_id
+    conflict_key (org_id, account_id)
+  }
+
+  command OpenAccount {
+    input req_key: string<128>
+    input org_id: uuid
+    input account_id: uuid
+    input state: LifecycleState
+    input title: string<128>
+    idempotency_key req_key
+    create Account(org_id, account_id) as account
+      else AlreadyOpen {}
+    set account.state = state
+    set account.title = title
+    emit AccountStateRecorded {
+      org_id: org_id,
+      account_id: account_id,
+      state: state
+    }
+    return Opened { state: account.state }
+  }
+
+  command RetitleAccount {
+    input req_key: string<128>
+    input org_id: uuid
+    input account_id: uuid
+    input title: string<128>
+    idempotency_key req_key
+    mutate Account(org_id, account_id) as account
+      else Missing {}
+    overwrite account.title = title
+    return Retitled { title: account.title }
+  }
+}
+"#;
+
+const ENUM_QUERY_GET_STATE: &str = r#"
+query GetAccountState(
+    $org_id: Account.org_id,
+    $account_id: Account.account_id,
+) {
+    one account from Account
+        where org_id == $org_id && account_id == $account_id
+        else NotFound
+
+    return Found {
+        account: account {
+            account_id
+            state
+            title
+        }
+    }
+
+    outcomes Found | NotFound
+}
+"#;
+
+const ENUM_QUERY_GET_TITLE_ONLY: &str = r#"
+query GetAccountTitleOnly(
+    $org_id: Account.org_id,
+    $account_id: Account.account_id,
+) {
+    one account from Account
+        where org_id == $org_id && account_id == $account_id
+        else NotFound
+
+    return Found {
+        account: account {
+            account_id
+            title
+        }
+    }
+
+    outcomes Found | NotFound
+}
+"#;
+
+const ENUM_QUERY_SCAN_COVERED: &str = r#"
+query ScanAccountStatesCovered(
+    $org_id: Account.org_id,
+) {
+    many accounts from Account
+        where org_id == $org_id
+        order by account_id asc
+        take 20
+
+    return Found {
+        accounts: accounts {
+            org_id
+            account_id
+            state
+            title
+        }
+    }
+
+    outcomes Found
+}
+"#;
+
+const ENUM_REACTIVE_MODULE: &str = r#"
+reactive EnumActivity version 1 {
+  stream AccountEvents($org_id: Account.org_id) {
+    partition (org_id = $org_id);
+    event AccountStateRecorded select (org_id, account_id, state);
+  }
+
+  watch WatchAccountStates(
+    $org_id: Account.org_id
+  ) query ScanAccountStatesCovered updates patch;
+}
+"#;
+
+struct EnumVersionDeployment {
+    inner: VersionDeployment,
+    reactive_module_hash: [u8; 32],
+}
+
+fn deploy_enum_evolution_version(
+    ws: &TestWorkspace,
+    version: u64,
+) -> TestResult<EnumVersionDeployment> {
+    let queries_dir = ws.app_dir.join("riffdb/queries");
+    let reactive_dir = ws.app_dir.join("riffdb/reactive");
+    fs::create_dir_all(&queries_dir)?;
+    fs::create_dir_all(&reactive_dir)?;
+    let contract_src = match version {
+        1 => ENUM_V1_CONTRACT,
+        2 => ENUM_V2_CONTRACT,
+        other => return Err(format!("unexpected enum contract version {other}").into()),
+    };
+    fs::write(ws.app_dir.join("riffdb/contract.riff"), contract_src)?;
+    fs::write(
+        queries_dir.join("get_account_state.riffq"),
+        ENUM_QUERY_GET_STATE,
+    )?;
+    fs::write(
+        queries_dir.join("get_account_title_only.riffq"),
+        ENUM_QUERY_GET_TITLE_ONLY,
+    )?;
+    fs::write(
+        queries_dir.join("scan_account_states.riffq"),
+        ENUM_QUERY_SCAN_COVERED,
+    )?;
+    fs::write(
+        reactive_dir.join("enum_activity.riffr"),
+        ENUM_REACTIVE_MODULE,
+    )?;
+
+    let manifest = serde_json::json!({
+        "schema": "riffdb.application-source/v6",
+        "application": "enum-evolution-suite",
+        "contract": {
+            "source": "riffdb/contract.riff",
+            "lineage": ENUM_EVO_LINEAGE,
+            "version": version
+        },
+        "generation": {
+            "go": "generated/go/client.go",
+            "rust": "generated/rust/client.rs",
+            "typescript": "generated/typescript/client.ts",
+            "python": "generated/python/client.py",
+            "mcp": "generated/mcp/tools.json"
+        },
+        "migrations": [],
+        "query_modules": [
+            {
+                "name": "enum_queries",
+                "version": version,
+                "queries": [
+                    { "name": "GetAccountState", "source": "riffdb/queries/get_account_state.riffq" },
+                    { "name": "GetAccountTitleOnly", "source": "riffdb/queries/get_account_title_only.riffq" },
+                    { "name": "ScanAccountStatesCovered", "source": "riffdb/queries/scan_account_states.riffq" }
+                ]
+            }
+        ],
+        "reactive_modules": [
+            {
+                "name": "EnumActivity",
+                "version": 1,
+                "source": "riffdb/reactive/enum_activity.riffr"
+            }
+        ],
+        "roles": [
+            {
+                "name": ENUM_EVO_ROLE,
+                "environment": "development",
+                "tenant_scope": "global",
+                "queries": ["GetAccountState", "GetAccountTitleOnly", "ScanAccountStatesCovered"],
+                "commands": ["OpenAccount", "RetitleAccount"],
+                "event_streams": ["AccountEvents"],
+                "watch_queries": ["WatchAccountStates"],
+                "agent_subscriptions": [],
+                "row_policies": []
+            }
+        ],
+        "seed_inputs": []
+    });
+    fs::write(
+        ws.app_dir.join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+
+    require_cli_success(
+        run_cli(
+            [
+                "--config".into(),
+                ws.operator_config_path.clone().into_os_string(),
+                "application".into(),
+                "lock".into(),
+                "riffdb.application.json".into(),
+                "--write".into(),
+            ],
+            Some(&ws.app_dir),
+        )?,
+        "enum application lock --write",
+    )?;
+    require_cli_success(
+        run_cli(
+            [
+                "application".into(),
+                "generate".into(),
+                "riffdb.application.json".into(),
+                "--locked".into(),
+            ],
+            Some(&ws.app_dir),
+        )?,
+        "enum application generate --locked",
+    )?;
+    require_cli_success(
+        run_cli(
+            [
+                "--config".into(),
+                ws.operator_config_path.clone().into_os_string(),
+                "application".into(),
+                "deploy".into(),
+                "riffdb.application.json".into(),
+                "--lock".into(),
+                "riffdb.application.lock.json".into(),
+            ],
+            Some(&ws.app_dir),
+        )?,
+        "enum application deploy",
+    )?;
+
+    let credential_path = ws.root().join(format!("enum-role-v{version}.credential"));
+    let mut sorted_audiences = [GRPC_AUDIENCE.to_owned(), ws.mcp_audience()];
+    sorted_audiences.sort_unstable();
+    require_cli_success(
+        run_cli(
+            [
+                "--config".into(),
+                ws.operator_config_path.clone().into_os_string(),
+                "role".into(),
+                "bind".into(),
+                "riffdb.application.json".into(),
+                "--role".into(),
+                ENUM_EVO_ROLE.into(),
+                "--principal".into(),
+                format!("enum-agent-v{version}").into(),
+                "--actor-kind".into(),
+                "agent".into(),
+                "--lifetime-seconds".into(),
+                "3600".into(),
+                "--audience".into(),
+                sorted_audiences[0].clone().into(),
+                "--audience".into(),
+                sorted_audiences[1].clone().into(),
+                "--credential-output".into(),
+                credential_path.clone().into_os_string(),
+            ],
+            Some(&ws.app_dir),
+        )?,
+        "role bind enum evolution role",
+    )?;
+
+    let lock_bytes = fs::read(ws.app_dir.join("riffdb.application.lock.json"))?;
+    let manifest_bytes = fs::read(ws.app_dir.join("generated/riffdb.application.exact.json"))?;
+    let tools_bytes = fs::read(ws.app_dir.join("generated/mcp/tools.json"))?;
+    let catalog = ApplicationCatalog::from_exact_artifacts(
+        &lock_bytes,
+        &manifest_bytes,
+        &tools_bytes,
+        "default",
+        ENUM_EVO_ROLE,
+    )?;
+    let lock_json: Value = serde_json::from_slice(&lock_bytes)?;
+    let tools_json: Value = serde_json::from_slice(&tools_bytes)?;
+    let contract_bundle_hex = lock_json["contract"]["bundle_hash"]
+        .as_str()
+        .ok_or("missing contract.bundle_hash")?
+        .to_owned();
+    let contract_bundle_hash = decode_hex_32(&contract_bundle_hex)?;
+    let query_module_hex = lock_json["modules"][0]["module_hash"]
+        .as_str()
+        .ok_or("missing modules[0].module_hash")?
+        .to_owned();
+    let query_module_hash = decode_hex_32(&query_module_hex)?;
+    let reactive_module_hex = lock_json["reactive_modules"][0]["module_hash"]
+        .as_str()
+        .ok_or("missing reactive_modules[0].module_hash")?
+        .to_owned();
+    let reactive_module_hash = decode_hex_32(&reactive_module_hex)?;
+
+    Ok(EnumVersionDeployment {
+        inner: VersionDeployment {
+            version,
+            credential_path,
+            catalog,
+            tools_json,
+            contract_bundle_hex,
+            contract_bundle_hash,
+            query_module_hash,
+        },
+        reactive_module_hash,
+    })
+}
+
+fn build_enum_grpc_query(
+    app: &EnumVersionDeployment,
+    query_symbol: &str,
+    parameters: BTreeMap<String, ApplicationValue>,
+    read_after_commit: Option<u64>,
+) -> TestResult<NamedQuery> {
+    let public_name = app.inner.tool_name(query_symbol)?;
+    let spec = app
+        .inner
+        .catalog
+        .operation(&public_name)
+        .ok_or_else(|| format!("missing catalog entry for {public_name}"))?;
+    let plan_hash = spec
+        .plan_hash()
+        .ok_or_else(|| format!("missing plan_hash for {public_name}"))?;
+    let mut options = QueryOptions::new();
+    if let Some(seq) = read_after_commit {
+        options = options.read_after_commit(seq);
+    }
+    Ok(NamedQuery::new(
+        ApplicationContract::Exact {
+            lineage: ENUM_EVO_LINEAGE.to_owned(),
+            version: app.inner.version,
+            bundle_hash: Some(app.inner.contract_bundle_hash),
+        },
+        query_symbol.to_owned(),
+        Some(app.inner.query_module_hash),
+        parameters,
+        None,
+    )?
+    .expect_plan_hash(plan_hash)
+    .with_options(options)?)
+}
+
+pub(crate) async fn run_enum_expansion() -> TestResult<()> {
+    verify_enum_expansion_for_profile(CommitProfile::StandardGroup).await?;
+    verify_enum_expansion_for_profile(CommitProfile::HardenedSync).await?;
+    Ok(())
+}
+
+async fn verify_enum_expansion_for_profile(profile: CommitProfile) -> TestResult<()> {
+    use riffdb_client_rust::{
+        ApplicationClientError, ApplicationEventConsumer, ApplicationLiveQueryUpdate,
+        ApplicationReactiveOperation, ClientError, EventConsumerOptions, v1,
+    };
+    use riffdb_errors::{ApplicationErrorCode, ApplicationRecoveryAction, PublicErrorKind};
+
+    let label = match profile {
+        CommitProfile::StandardGroup => "pg-enum-evo-group",
+        CommitProfile::HardenedSync => "pg-enum-evo-sync",
+    };
+    let ws = TestWorkspace::new(label)?;
+    let server_opts = ServerOptions {
+        commit_profile: profile,
+        environment: "development",
+        authorization_diagnostics: None,
+    };
+    let mut server = ws.spawn_server(&server_opts)?;
+    ws.bootstrap_operator()?;
+
+    // 1. Deploy v1 (`enum LifecycleState { Open, Closed }`), start a live `v1` `riffdb-driverd` host,
+    //    and establish a v1 live-query watch.
+    let v1_app = deploy_enum_evolution_version(&ws, 1)?;
+    let (mut grpc_v1, meta_v1) = ws.connect_app_client(&v1_app.inner.credential_path).await?;
+    let mut driver_v1 = ws
+        .spawn_driver_host(
+            &v1_app.inner.credential_path,
+            ENUM_EVO_ROLE,
+            "driver-enum-v1.sock",
+        )
+        .await?;
+    let org_idx = 11_000_u32;
+
+    let watch_op_v1 = ApplicationReactiveOperation::new(
+        v1_app.reactive_module_hash,
+        "WatchAccountStates",
+        BTreeMap::from([("org_id".to_owned(), app_uuid(org_idx))]),
+    )?;
+    let mut live_v1 = grpc_v1
+        .watch_named_query(&watch_op_v1, None, &meta_v1)
+        .await?;
+    let first_live = live_v1
+        .message()
+        .await?
+        .ok_or("missing initial v1 live snapshot")?;
+    assert!(
+        matches!(first_live, ApplicationLiveQueryUpdate::Snapshot { .. }),
+        "expected initial Snapshot on v1 watch, got: {first_live:?}"
+    );
+
+    // 2. Deploy v2 (`enum LifecycleState { Open, Closed, Archived }`) WITHOUT migration (`EVL-003` + `EVL-007`
+    //    preserve `v_floor = 1`, `[v1 ..= v2]`).
+    let v2_app = deploy_enum_evolution_version(&ws, 2)?;
+    let (mut grpc_v2, meta_v2) = ws.connect_app_client(&v2_app.inner.credential_path).await?;
+
+    // 3. v2 writes Account #1 with shared variant `Open`: v1 query, v1 live watch, v1 event consumer,
+    //    and v1 shimmed `RetitleAccount` MUST ALL succeed cleanly!
+    let open_v2_shared = ApplicationCommand::new(
+        "OpenAccount".to_owned(),
+        Some(2),
+        BTreeMap::from([
+            (
+                "req_key".to_owned(),
+                ApplicationValue::String("v2-open-shared".to_owned()),
+            ),
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 1)),
+            (
+                "state".to_owned(),
+                ApplicationValue::Enum("Open".to_owned()),
+            ),
+            (
+                "title".to_owned(),
+                ApplicationValue::String("Shared-Open".to_owned()),
+            ),
+        ]),
+    )?;
+    let open_shared_res = execute_grpc_command(&mut grpc_v2, &meta_v2, open_v2_shared, 3).await?;
+    let mut fence = open_shared_res
+        .commit_sequence
+        .ok_or("missing commit_sequence")?;
+
+    let v1_get_open = build_enum_grpc_query(
+        &v1_app,
+        "GetAccountState",
+        BTreeMap::from([
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 1)),
+        ]),
+        Some(fence),
+    )?;
+    let v1_open_res = execute_grpc_query(&mut grpc_v1, &meta_v1, v1_get_open).await?;
+    assert_eq!(v1_open_res.outcome, "Found");
+    assert_eq!(
+        v1_open_res.fields["account"].records[0].fields.get("state"),
+        Some(&ApplicationValue::Enum("Open".to_owned())),
+        "v2-written shared enum variant Open must remain readable by v1"
+    );
+
+    let retitle_v1_open = ApplicationCommand::new(
+        "RetitleAccount".to_owned(),
+        Some(1),
+        BTreeMap::from([
+            (
+                "req_key".to_owned(),
+                ApplicationValue::String("v1-retitle-open".to_owned()),
+            ),
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 1)),
+            (
+                "title".to_owned(),
+                ApplicationValue::String("Shared-Open-Retitled".to_owned()),
+            ),
+        ]),
+    )?;
+    let retitle_open_res = execute_grpc_command(&mut grpc_v1, &meta_v1, retitle_v1_open, 3).await?;
+    assert_eq!(retitle_open_res.outcome.as_deref(), Some("Retitled"));
+    if let Some(seq) = retitle_open_res.commit_sequence {
+        fence = fence.max(seq);
+    }
+
+    let event_op_v1 = ApplicationReactiveOperation::new(
+        v1_app.reactive_module_hash,
+        "AccountEvents",
+        BTreeMap::from([("org_id".to_owned(), app_uuid(org_idx))]),
+    )?;
+    let consumer_v1 = ApplicationEventConsumer::new(event_op_v1.clone(), "worker_v1")?;
+    let pull_open = grpc_v1
+        .consume_event_stream(
+            &consumer_v1,
+            EventConsumerOptions {
+                batch_limit: 1,
+                in_flight_limit: 4,
+                lease_seconds: 30,
+                maximum_wait_nanos: 0,
+            },
+            &meta_v1,
+        )
+        .await?;
+    assert_eq!(pull_open.events.len(), 1);
+    grpc_v1
+        .acknowledge_event(&consumer_v1, &pull_open.events[0], &meta_v1)
+        .await?;
+
+    // Drain live updates on `live_v1` up through `Open` + `Retitle` (non-terminal!).
+    for _ in 0..2 {
+        let upd = live_v1
+            .message()
+            .await?
+            .ok_or("expected non-terminal v1 live update for Open row")?;
+        assert!(
+            !matches!(upd, ApplicationLiveQueryUpdate::Terminal(_)),
+            "shared Open variant must not terminate v1 live query: {upd:?}"
+        );
+    }
+
+    // 4. v2 writes Account #2 with new variant `Archived`:
+    let open_v2_archived = ApplicationCommand::new(
+        "OpenAccount".to_owned(),
+        Some(2),
+        BTreeMap::from([
+            (
+                "req_key".to_owned(),
+                ApplicationValue::String("v2-open-archived".to_owned()),
+            ),
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 2)),
+            (
+                "state".to_owned(),
+                ApplicationValue::Enum("Archived".to_owned()),
+            ),
+            (
+                "title".to_owned(),
+                ApplicationValue::String("New-Archived".to_owned()),
+            ),
+        ]),
+    )?;
+    let open_archived_res =
+        execute_grpc_command(&mut grpc_v2, &meta_v2, open_v2_archived, 3).await?;
+    fence = fence.max(
+        open_archived_res
+            .commit_sequence
+            .ok_or("missing archived commit_sequence")?,
+    );
+
+    // v2 reads `Archived` cleanly.
+    let v2_get_archived = build_enum_grpc_query(
+        &v2_app,
+        "GetAccountState",
+        BTreeMap::from([
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 2)),
+        ]),
+        Some(fence),
+    )?;
+    let v2_archived_res = execute_grpc_query(&mut grpc_v2, &meta_v2, v2_get_archived).await?;
+    assert_eq!(
+        v2_archived_res.fields["account"].records[0]
+            .fields
+            .get("state"),
+        Some(&ApplicationValue::Enum("Archived".to_owned()))
+    );
+
+    // v1 non-enum-projecting query on `Archived` row succeeds cleanly!
+    let v1_title_only = build_enum_grpc_query(
+        &v1_app,
+        "GetAccountTitleOnly",
+        BTreeMap::from([
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 2)),
+        ]),
+        Some(fence),
+    )?;
+    let v1_title_res = execute_grpc_query(&mut grpc_v1, &meta_v1, v1_title_only).await?;
+    assert_eq!(
+        v1_title_res.fields["account"].records[0]
+            .fields
+            .get("title"),
+        Some(&ApplicationValue::String("New-Archived".to_owned())),
+        "v1 query not projecting expanded enum field must succeed on Archived row"
+    );
+
+    // v1 uncovered query projecting `Archived` -> typed `ContractMismatch` (`RefreshContract`), never details-free INTERNAL!
+    let v1_get_archived = build_enum_grpc_query(
+        &v1_app,
+        "GetAccountState",
+        BTreeMap::from([
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 2)),
+        ]),
+        Some(fence),
+    )?;
+    let v1_get_err = execute_grpc_query(&mut grpc_v1, &meta_v1, v1_get_archived)
+        .await
+        .expect_err("v1 GetAccountState projecting v2 Archived variant must fail closed");
+    let sem_err = v1_get_err.semantic_error().unwrap_or_else(|| {
+        panic!("expected typed ApplicationError::ContractMismatch on v1 uncovered query, got: {v1_get_err:?}")
+    });
+    assert_eq!(sem_err.code(), ApplicationErrorCode::ContractMismatch);
+    assert_eq!(
+        sem_err.recovery_action(),
+        ApplicationRecoveryAction::RefreshContract
+    );
+
+    // v1 covered/compact/packed query projecting `Archived` -> typed `ContractMismatch`!
+    let v1_scan_covered = build_enum_grpc_query(
+        &v1_app,
+        "ScanAccountStatesCovered",
+        BTreeMap::from([("org_id".to_owned(), app_uuid(org_idx))]),
+        Some(fence),
+    )?;
+    let v1_scan_err = execute_grpc_query(&mut grpc_v1, &meta_v1, v1_scan_covered)
+        .await
+        .expect_err("v1 ScanAccountStatesCovered projecting v2 Archived variant must fail closed");
+    let scan_sem = v1_scan_err.semantic_error().unwrap_or_else(|| {
+        panic!("expected typed ApplicationError::ContractMismatch on v1 covered query, got: {v1_scan_err:?}")
+    });
+    assert_eq!(scan_sem.code(), ApplicationErrorCode::ContractMismatch);
+
+    // `riffdb-driverd` Unix socket on v1 `GetAccountState(Account #2)` -> `RDB-CONTRACT-0101`!
+    let mut driver_sock = driver_v1.connect(ENUM_EVO_ROLE).await?;
+    let driver_req = v1_app.inner.build_driver_query(
+        "GetAccountState",
+        BTreeMap::from([
+            ("org_id".to_owned(), DriverValue::String(uuid_str(org_idx))),
+            (
+                "account_id".to_owned(),
+                DriverValue::String(uuid_str(org_idx + 2)),
+            ),
+        ]),
+        Some(fence),
+    )?;
+    let driver_err = driver_sock
+        .invoke(
+            ENUM_EVO_LINEAGE,
+            1,
+            Some(&v1_app.inner.contract_bundle_hex),
+            driver_req,
+            false,
+        )
+        .await
+        .expect_err("driver invoke on v1 GetAccountState(Archived) must fail closed");
+    assert_eq!(driver_err.kind, "application");
+    let driver_details_text = serde_json::to_string(&driver_err.details)?;
+    assert!(
+        driver_details_text.contains("RDB-CONTRACT-0101")
+            || driver_details_text.contains("contract_mismatch"),
+        "expected ContractMismatch details from riffdb-driverd, got: {driver_details_text}"
+    );
+    driver_v1.shutdown().await?;
+
+    // Hosted MCP on v2 `GetAccountState(Account #2)` reads `Archived` cleanly!
+    let mcp_v2 = McpSession::connect(ws.mcp_address(), &v2_app.inner.credential_path)?;
+    let mcp_v2_get_name = v2_app.inner.mcp_tool_name("GetAccountState")?;
+    let mcp_v2_resp = mcp_v2.call_tool(
+        &mcp_v2_get_name,
+        serde_json::json!({
+            "org_id": uuid_str(org_idx),
+            "account_id": uuid_str(org_idx + 2),
+        }),
+    )?;
+    assert_eq!(
+        mcp_v2_resp["result"]["isError"],
+        Value::Bool(false),
+        "Hosted MCP v2 GetAccountState must succeed on Archived: {mcp_v2_resp}"
+    );
+    assert_eq!(
+        mcp_v2_resp["result"]["structuredContent"]["account"]["state"],
+        Value::String("Archived".to_owned()),
+        "Hosted MCP v2 GetAccountState must return Archived: {mcp_v2_resp}"
+    );
+
+    // Active `live_v1` terminates cleanly with `DefinitionChanged` when `Archived` enters its watched range!
+    let term_upd = live_v1
+        .message()
+        .await?
+        .ok_or("expected Terminal update on v1 live watch after Archived commit")?;
+    match term_upd {
+        ApplicationLiveQueryUpdate::Terminal(term) => {
+            assert_eq!(
+                term.reason,
+                v1::LiveQueryTerminalReason::DefinitionChanged.as_str_name()
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected Terminal(DefinitionChanged) on v1 live watch, got: {other:?}"
+            )
+            .into());
+        }
+    }
+
+    // Opening a new `v1` live watch when initial snapshot already contains `Archived` -> `ContractMismatch`!
+    let live_reopen_err = match grpc_v1
+        .watch_named_query(&watch_op_v1, None, &meta_v1)
+        .await
+    {
+        Err(err) => err,
+        Ok(mut stream) => stream
+            .message()
+            .await
+            .err()
+            .ok_or("expected initial v1 watch on Archived range to fail closed")?,
+    };
+    match &live_reopen_err {
+        ApplicationClientError::Client(ClientError::Public(pub_err)) => {
+            assert_eq!(pub_err.kind(), PublicErrorKind::ContractMismatch);
+        }
+        other => {
+            return Err(format!(
+                "expected PublicErrorKind::ContractMismatch on v1 watch open, got: {other:?}"
+            )
+            .into());
+        }
+    }
+
+    // `v1` event stream pull of `Archived` event -> `ContractMismatch` (without fencing readiness!)
+    let event_pull_err = grpc_v1
+        .consume_event_stream(
+            &consumer_v1,
+            EventConsumerOptions {
+                batch_limit: 1,
+                in_flight_limit: 4,
+                lease_seconds: 30,
+                maximum_wait_nanos: 0,
+            },
+            &meta_v1,
+        )
+        .await
+        .expect_err("v1 event stream pull of Archived event must fail closed");
+    match &event_pull_err {
+        ApplicationClientError::Client(ClientError::Public(pub_err)) => {
+            assert_eq!(pub_err.kind(), PublicErrorKind::ContractMismatch);
+        }
+        other => {
+            return Err(format!(
+                "expected PublicErrorKind::ContractMismatch on v1 event pull, got: {other:?}"
+            )
+            .into());
+        }
+    }
+
+    // `v1` shimmed command loading `Archived` row -> `ContractMismatch` (NEVER `CoordinatorFenced`!)
+    let retitle_v1_archived = ApplicationCommand::new(
+        "RetitleAccount".to_owned(),
+        Some(1),
+        BTreeMap::from([
+            (
+                "req_key".to_owned(),
+                ApplicationValue::String("v1-retitle-archived".to_owned()),
+            ),
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 2)),
+            (
+                "title".to_owned(),
+                ApplicationValue::String("Should-Refuse".to_owned()),
+            ),
+        ]),
+    )?;
+    let retitle_arch_err = execute_grpc_command(&mut grpc_v1, &meta_v1, retitle_v1_archived, 1)
+        .await
+        .expect_err("v1 RetitleAccount loading Archived row must fail closed");
+    let retitle_sem = retitle_arch_err.semantic_error().unwrap_or_else(|| {
+        panic!("expected ApplicationError::ContractMismatch on v1 RetitleAccount(Archived), got: {retitle_arch_err:?}")
+    });
+    assert_eq!(retitle_sem.code(), ApplicationErrorCode::ContractMismatch);
+    assert_eq!(
+        retitle_sem.recovery_action(),
+        ApplicationRecoveryAction::RefreshContract
+    );
+
+    // Prove coordinator & readiness were NOT fenced: subsequent v2 command on `Archived` and v1 command on `Open` succeed!
+    let retitle_v2_archived = ApplicationCommand::new(
+        "RetitleAccount".to_owned(),
+        Some(2),
+        BTreeMap::from([
+            (
+                "req_key".to_owned(),
+                ApplicationValue::String("v2-retitle-archived-after".to_owned()),
+            ),
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 2)),
+            (
+                "title".to_owned(),
+                ApplicationValue::String("New-Archived-Retitled".to_owned()),
+            ),
+        ]),
+    )?;
+    let after_v2 = execute_grpc_command(&mut grpc_v2, &meta_v2, retitle_v2_archived, 3).await?;
+    assert_eq!(after_v2.outcome.as_deref(), Some("Retitled"));
+
+    let retitle_v1_open_again = ApplicationCommand::new(
+        "RetitleAccount".to_owned(),
+        Some(1),
+        BTreeMap::from([
+            (
+                "req_key".to_owned(),
+                ApplicationValue::String("v1-retitle-open-after".to_owned()),
+            ),
+            ("org_id".to_owned(), app_uuid(org_idx)),
+            ("account_id".to_owned(), app_uuid(org_idx + 1)),
+            (
+                "title".to_owned(),
+                ApplicationValue::String("Shared-Open-Retitled-2".to_owned()),
+            ),
+        ]),
+    )?;
+    let after_v1 = execute_grpc_command(&mut grpc_v1, &meta_v1, retitle_v1_open_again, 3).await?;
+    assert_eq!(after_v1.outcome.as_deref(), Some("Retitled"));
+
+    drop(grpc_v2);
+    drop(grpc_v1);
+    server.shutdown()?;
+    Ok(())
+}

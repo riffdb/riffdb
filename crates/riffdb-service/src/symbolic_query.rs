@@ -163,6 +163,11 @@ async fn resolve_admission_head_floor(
         Ok(Ok(Err(AuthoritativeReadError::Unavailable))) => {
             return Err(PublicError::storage_unavailable().into());
         }
+        Ok(Ok(Err(AuthoritativeReadError::ContractMismatch {
+            active_contract_version,
+        }))) => {
+            return Err(PublicError::contract_mismatch(active_contract_version).into());
+        }
         Ok(Ok(Err(
             AuthoritativeReadError::HistoryPruned
             | AuthoritativeReadError::Integrity
@@ -3922,6 +3927,9 @@ async fn execute_projected_vector_named_query(
         entity,
     )
     .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    if let Err(failure) = result.ensure_enum_variants_representable(&service, &context, &bundle) {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
     record_read_stage(
         &service,
         ReadPipelineStage::ResponseBuild,
@@ -4308,6 +4316,9 @@ async fn execute_projected_table_named_query(
     );
     result.identity.module_hash = Some(module_hash);
     result.identity.plan_hash = response_plan_hash;
+    if let Err(failure) = result.ensure_enum_variants_representable(&service, &context, &bundle) {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
     record_read_stage(
         &service,
         ReadPipelineStage::ResponseBuild,
@@ -5200,6 +5211,9 @@ async fn execute_exact_predicate_named_query(
         (bundle.enum_variant_names()).clone(),
     )
     .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    if let Err(failure) = result.ensure_enum_variants_representable(&service, &context, &bundle) {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
     record_read_stage(
         &service,
         ReadPipelineStage::ResponseBuild,
@@ -5789,6 +5803,9 @@ async fn execute_tokenized_named_query(
         (bundle.enum_variant_names()).clone(),
     )
     .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    if let Err(failure) = result.ensure_enum_variants_representable(&service, &context, &bundle) {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
     record_read_stage(
         &service,
         ReadPipelineStage::ResponseBuild,
@@ -6090,6 +6107,9 @@ async fn execute_exact_named_query(
         (bundle.enum_variant_names()).clone(),
     )
     .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    if let Err(failure) = result.ensure_enum_variants_representable(&service, &context, &bundle) {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
     record_read_stage(
         &service,
         ReadPipelineStage::ResponseBuild,
@@ -7655,6 +7675,9 @@ async fn execute_compiled_query(
         result.identity.module_hash = Some(module_hash);
         result.identity.plan_hash =
             named_response_plan_hash.unwrap_or_else(|| program.identity().hash());
+    }
+    if let Err(failure) = result.ensure_enum_variants_representable(&service, &context, &bundle) {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
     }
     service
         .providers

@@ -880,6 +880,441 @@ fn online_upgrade_stage_sigkill_aborts_fast_cleans_up_and_retries_cleanly() -> T
     Ok(())
 }
 
+// req: AFC-014, REC-001
+#[test]
+fn active_and_sibling_database_online_upgrade_stages_are_not_destroyed_by_cleanup() -> TestResult<()>
+{
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-online-upgrade-stage-lock-")
+        .tempdir()?;
+    let work = temp.path();
+    let bins = Binaries::resolve(work)?;
+    let certs = TlsMaterial::copy_from_fixtures(work)?;
+
+    let shared_data_dir = work.join("shared-data");
+    fs::create_dir_all(&shared_data_dir)?;
+    fs::set_permissions(&shared_data_dir, fs::Permissions::from_mode(0o700))?;
+
+    let setup_shared_primary = |name: &str,
+                                db_file: &str|
+     -> TestResult<(
+        DaemonProcess,
+        u32,
+        String,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+    )> {
+        let port = reserve_loopback_port()?;
+        let endpoint = format!("https://127.0.0.1:{port}");
+        let node_dir = work.join(name);
+        fs::create_dir_all(&node_dir)?;
+        fs::set_permissions(&node_dir, fs::Permissions::from_mode(0o700))?;
+        let cap_keys = node_dir.join("capability.keys");
+        let idem_keys = node_dir.join("idempotency.keys");
+        write_mode_0600(&cap_keys, CAPABILITY_KEYS)?;
+        write_mode_0600(&idem_keys, IDEMPOTENCY_KEYS)?;
+        let backups = node_dir.join("backups");
+        let projections = node_dir.join("projections");
+        for dir in [&backups, &projections] {
+            fs::create_dir_all(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let db_path = shared_data_dir.join(db_file);
+        let cfg = node_dir.join("server.toml");
+        let body = format!(
+            r#"[server]
+database = {db:?}
+environment = "development"
+audience = {SERVER_AUDIENCE:?}
+capability_keys = {cap:?}
+idempotency_keys = {idem:?}
+
+[server.application_listener]
+mode = "direct_tls"
+listen = "127.0.0.1:{port}"
+public_endpoint = "https://127.0.0.1:{port}"
+certificate_chain = {cert:?}
+private_key = {key:?}
+
+[maintenance]
+backup_root = {backups:?}
+projections_root = {projections:?}
+"#,
+            db = path_str(&db_path)?,
+            cap = path_str(&cap_keys)?,
+            idem = path_str(&idem_keys)?,
+            cert = path_str(&certs.server_pem)?,
+            key = path_str(&certs.server_key)?,
+            backups = path_str(&backups)?,
+            projections = path_str(&projections)?,
+        );
+        write_mode_0600(&cfg, body.as_bytes())?;
+
+        let mut daemon = DaemonProcess::spawn(&bins.riffdbd, &cfg, None)?;
+        daemon.wait_ready()?;
+        let pid = daemon.pid().ok_or_else(|| err("missing primary pid"))?;
+
+        let admin_cred = node_dir.join("admin.credential");
+        bootstrap_admin(
+            &bins.riffdb,
+            &node_dir,
+            &endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+        )?;
+
+        let contract_file = node_dir.join("contract.riff");
+        fs::write(&contract_file, CONTRACT_SOURCE)?;
+        let deploy = run_admin_cli_json(
+            &bins.riffdb,
+            &node_dir,
+            &endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            &["contract", "deploy", path_str(&contract_file)?],
+        )?;
+        assert_eq!(deploy["ok"], true);
+        for idx in 1..=5_u64 {
+            execute_upsert(
+                &bins.riffdb,
+                &node_dir,
+                &endpoint,
+                &certs.ca_pem,
+                &admin_cred,
+                idx,
+            )?;
+        }
+
+        let fence_cred = node_dir.join("fence.credential");
+        create_service_capability(
+            &bins.riffdb,
+            &node_dir,
+            &endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            &format!("fence-{name}"),
+            &[
+                json!({"type": "read_health"}),
+                json!({"type": "read_statistics"}),
+                json!({"type": "create_capability"}),
+                json!({"type": "administer_capabilities"}),
+                json!({"type": "fence_replication_primary"}),
+            ],
+            &fence_cred,
+        )?;
+        Ok((daemon, pid, endpoint, cfg, db_path, admin_cred, fence_cred))
+    };
+
+    let (
+        mut alpha_daemon,
+        alpha_pid,
+        alpha_endpoint,
+        alpha_cfg,
+        alpha_db,
+        alpha_admin_cred,
+        alpha_fence_cred,
+    ) = setup_shared_primary("alpha", "alpha.redb")?;
+    let (
+        mut beta_daemon,
+        beta_pid,
+        beta_endpoint,
+        beta_cfg,
+        beta_db,
+        beta_admin_cred,
+        beta_fence_cred,
+    ) = setup_shared_primary("beta", "beta.redb")?;
+
+    // Candidate wrapper for `alpha.redb` that pauses before emitting readiness until `release_flag`
+    // appears, then `exec`s real `riffdbd` so its PID stays identical and `/proc/<pid>/cmdline`
+    // continuously carries `<stage_dir>/follower.toml`.
+    let release_flag = work.join("release-alpha-stage.flag");
+    let pausing_candidate = work.join("pausing-riffdbd.sh");
+    let script = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "while [ ! -f {release_flag:?} ]; do sleep 0.02; done\n",
+            "exec {riffdbd:?} \"$@\"\n",
+        ),
+        release_flag = release_flag,
+        riffdbd = bins.riffdbd,
+    );
+    fs::write(&pausing_candidate, script.as_bytes())?;
+    fs::set_permissions(&pausing_candidate, fs::Permissions::from_mode(0o700))?;
+
+    struct ChildKillGuard(Option<Child>);
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    // Launch active online upgrade #1 on `alpha.redb`.
+    let active_alpha_cli = Command::new(&bins.riffdb)
+        .current_dir(work)
+        .env_remove("RIFFDB_CONFIG")
+        .env_remove("RIFFDB_ENDPOINT")
+        .env_remove("RIFFDB_CREDENTIAL_FILE")
+        .env_remove("RIFFDB_DATABASE")
+        .args([
+            "--output",
+            "json",
+            "--endpoint",
+            &alpha_endpoint,
+            "--tls-trust-root",
+            path_str(&certs.ca_pem)?,
+            "--tls-server-name",
+            "127.0.0.1",
+            "--database",
+            "default",
+            "--credential-file",
+            path_str(&alpha_fence_cred)?,
+            "storage",
+            "upgrade",
+            "--online",
+            "--database-path",
+            path_str(&alpha_db)?,
+            "--candidate-binary",
+            path_str(&pausing_candidate)?,
+            "--server-config",
+            path_str(&alpha_cfg)?,
+            "--predecessor-pid",
+            &alpha_pid.to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut active_alpha_cli = ChildKillGuard(Some(active_alpha_cli));
+
+    // Wait until `alpha`'s active `.riffdb-online-upgrade-*` stage has written `stage-meta.json` with a live `stage_pid`.
+    let stage_ready_deadline = Instant::now() + Duration::from_secs(10);
+    let (active_alpha_stage_dir, active_alpha_stage_pid) = loop {
+        if let Some(status) = active_alpha_cli.0.as_mut().unwrap().try_wait()? {
+            let out = active_alpha_cli.0.take().unwrap().wait_with_output()?;
+            return Err(err(format!(
+                "alpha active upgrade exited prematurely ({status}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let mut found = None;
+        for entry in fs::read_dir(&shared_data_dir)?.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with(".riffdb-online-upgrade-") || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let meta_path = entry.path().join("stage-meta.json");
+            if let Ok(raw) = fs::read(&meta_path)
+                && let Ok(meta) = serde_json::from_slice::<Value>(&raw)
+                && let Some(pid) = meta["stage_pid"].as_u64()
+            {
+                found = Some((entry.path(), pid as u32));
+                break;
+            }
+        }
+        if let Some(pair) = found {
+            break pair;
+        }
+        if Instant::now() >= stage_ready_deadline {
+            return Err(err(
+                "timed out waiting for alpha stage-meta.json with stage_pid",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let pid_is_alive = |pid: u32| -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+                // Exclude zombie ('Z') processes so SIGKILL of a child is detected immediately!
+                return !stat.contains(") Z ");
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
+    assert!(
+        pid_is_alive(active_alpha_stage_pid),
+        "active alpha stage_pid {active_alpha_stage_pid} must be alive before concurrent probes"
+    );
+
+    // 1. Concurrent upgrade against the SAME database (`alpha.redb`) MUST fail closed without
+    // killing `active_alpha_stage_pid` or deleting `active_alpha_stage_dir`!
+    let concurrent_same_db = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &alpha_endpoint,
+        &certs.ca_pem,
+        &alpha_fence_cred,
+        &[
+            "storage",
+            "upgrade",
+            "--online",
+            "--database-path",
+            path_str(&alpha_db)?,
+            "--candidate-binary",
+            path_str(&bins.riffdbd)?,
+            "--server-config",
+            path_str(&alpha_cfg)?,
+        ],
+    )?;
+    assert_eq!(
+        concurrent_same_db["ok"], false,
+        "concurrent same-database online upgrade must fail closed: {concurrent_same_db}"
+    );
+    assert!(
+        active_alpha_stage_dir.is_dir(),
+        "concurrent same-database online upgrade destroyed active stage directory {}",
+        active_alpha_stage_dir.display()
+    );
+    assert!(
+        pid_is_alive(active_alpha_stage_pid),
+        "concurrent same-database online upgrade killed active stage_pid {active_alpha_stage_pid}"
+    );
+
+    // Seed two unowned dead orphan stage directories in `shared-data/`: one belonging to `alpha.redb`
+    // and one belonging to `beta.redb`. Upgrading `beta.redb` must sweep ONLY `beta`'s orphan and
+    // leave BOTH `alpha`'s active stage AND `alpha`'s dead orphan untouched!
+    let alpha_db_id = read_live_journal_database_id(&alpha_db)?.to_string();
+    let beta_db_id = read_live_journal_database_id(&beta_db)?.to_string();
+    let alpha_orphan_dir =
+        shared_data_dir.join(".riffdb-online-upgrade-aaaa000000000000aaaa000000000000");
+    let beta_orphan_dir =
+        shared_data_dir.join(".riffdb-online-upgrade-bbbb000000000000bbbb000000000000");
+    for (dir, db_id, hold) in [
+        (
+            &alpha_orphan_dir,
+            &alpha_db_id,
+            "aaaa000000000000aaaa000000000000",
+        ),
+        (
+            &beta_orphan_dir,
+            &beta_db_id,
+            "bbbb000000000000bbbb000000000000",
+        ),
+    ] {
+        fs::create_dir_all(dir.join("predecessor-retained"))?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let meta = json!({
+            "database_id": db_id,
+            "history_incarnation": 1_u64,
+            "leadership_epoch": 1_u64,
+            "hold_id": hold,
+            "registration_generation": 0_u64,
+            "stage_pid": null,
+        });
+        write_mode_0600(
+            &dir.join("stage-meta.json"),
+            serde_json::to_vec(&meta)?.as_slice(),
+        )?;
+    }
+
+    // 2. Concurrent upgrade of SIBLING database `beta.redb` sharing `shared_data_dir` MUST succeed,
+    // sweep `beta_orphan_dir`, and NEVER touch `active_alpha_stage_dir`, `active_alpha_stage_pid`,
+    // or `alpha_orphan_dir`!
+    let beta_upgrade = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &beta_endpoint,
+        &certs.ca_pem,
+        &beta_fence_cred,
+        &[
+            "storage",
+            "upgrade",
+            "--online",
+            "--database-path",
+            path_str(&beta_db)?,
+            "--candidate-binary",
+            path_str(&bins.riffdbd)?,
+            "--server-config",
+            path_str(&beta_cfg)?,
+            "--predecessor-pid",
+            &beta_pid.to_string(),
+        ],
+    )?;
+    assert_eq!(beta_upgrade["ok"], true, "{beta_upgrade}");
+    assert_eq!(beta_upgrade["result"]["status"], "upgraded_online");
+    beta_daemon.disarm();
+
+    assert!(
+        !beta_orphan_dir.exists(),
+        "beta online upgrade must sweep beta's dead orphan stage directory"
+    );
+    assert!(
+        active_alpha_stage_dir.is_dir(),
+        "sibling beta online upgrade destroyed alpha's active stage directory"
+    );
+    assert!(
+        pid_is_alive(active_alpha_stage_pid),
+        "sibling beta online upgrade killed alpha's active stage_pid {active_alpha_stage_pid}"
+    );
+    assert!(
+        alpha_orphan_dir.exists(),
+        "sibling beta online upgrade must not sweep alpha's stage directory"
+    );
+
+    // 3. Release `alpha`'s paused candidate: `alpha`'s active upgrade MUST complete cleanly!
+    fs::write(&release_flag, b"go\n")?;
+    let alpha_out = active_alpha_cli.0.take().unwrap().wait_with_output()?;
+    let alpha_json: Value = serde_json::from_slice(&alpha_out.stdout).map_err(|e| {
+        err(format!(
+            "alpha upgrade invalid JSON ({e}): stdout={} stderr={}",
+            String::from_utf8_lossy(&alpha_out.stdout),
+            String::from_utf8_lossy(&alpha_out.stderr)
+        ))
+    })?;
+    assert_eq!(alpha_json["ok"], true, "{alpha_json}");
+    assert_eq!(alpha_json["result"]["status"], "upgraded_online");
+    alpha_daemon.disarm();
+
+    // Boot both upgraded primaries and verify all 5 accounts exist on both!
+    let mut alpha_upgraded = DaemonProcess::spawn(&bins.riffdbd, &alpha_cfg, None)?;
+    alpha_upgraded.wait_ready()?;
+    let mut beta_upgraded = DaemonProcess::spawn(&bins.riffdbd, &beta_cfg, None)?;
+    beta_upgraded.wait_ready()?;
+    let alpha_dir = work.join("alpha");
+    let beta_dir = work.join("beta");
+    for idx in 1..=5_u64 {
+        let a = get_account(
+            &bins.riffdb,
+            &alpha_dir,
+            &alpha_endpoint,
+            &certs.ca_pem,
+            &alpha_admin_cred,
+            idx,
+        )?;
+        assert_eq!(a["result"]["status"], "found", "{a}");
+        let b = get_account(
+            &bins.riffdb,
+            &beta_dir,
+            &beta_endpoint,
+            &certs.ca_pem,
+            &beta_admin_cred,
+            idx,
+        )?;
+        assert_eq!(b["result"]["status"], "found", "{b}");
+    }
+    alpha_upgraded.stop()?;
+    beta_upgraded.stop()?;
+    Ok(())
+}
+
 // req: AFC-014
 #[test]
 fn systemd_user_and_system_online_epoch_upgrades_stop_unit_and_install_promoted_store()

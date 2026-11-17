@@ -713,6 +713,11 @@ async fn execute_projected_query(
 
     match outcome {
         Ok(result) => {
+            if let Err(failure) =
+                ensure_projected_enum_variants_representable(&result, service, &context, &bundle)
+            {
+                return Err(finish_failure(service, &context, &begun, failure).await);
+            }
             // Read safe point 3 (pre-release).
             begun.reauthorize_read(service, &context).await?;
             finish_success(service, &context, &begun).await?;
@@ -720,6 +725,72 @@ async fn execute_projected_query(
         }
         Err(failure) => Err(finish_failure(service, &context, &begun, failure).await),
     }
+}
+
+fn ensure_projected_enum_variants_representable(
+    result: &ExecuteProjectedQueryResult,
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    caller_bundle: &riffdb_catalog::ValidatedContractBundle,
+) -> ServiceResult<()> {
+    let ExecuteProjectedQueryResult::Ready {
+        rows,
+        result: agg_result,
+        ..
+    } = result
+    else {
+        return Ok(());
+    };
+    let enum_names = caller_bundle.enum_variant_names();
+    let cached_active = service
+        .providers
+        .catalog
+        .try_cached_active_catalog(context.control());
+    if let Some(active) = cached_active.as_ref()
+        && active.pointer().lineage() == caller_bundle.lineage()
+        && (std::ptr::eq(&**enum_names, &**active.bundle().enum_variant_names())
+            || enum_names.len() >= active.bundle().enum_variant_names().len())
+    {
+        return Ok(());
+    }
+    let aggregate_ok = |agg: &ProjectedAggregateValue| match agg {
+        ProjectedAggregateValue::Scalar(Some(value)) => {
+            crate::enum_coexistence::canonical_value_enums_representable(value, enum_names)
+        }
+        ProjectedAggregateValue::Scalar(None)
+        | ProjectedAggregateValue::Count(_)
+        | ProjectedAggregateValue::Sum(_)
+        | ProjectedAggregateValue::ExactMean { .. }
+        | ProjectedAggregateValue::Bool(_) => true,
+    };
+    let representable = rows.iter().all(|row| {
+        row.cells.iter().chain(row.primary_key.iter()).all(|cell| {
+            crate::enum_coexistence::canonical_value_enums_representable(cell, enum_names)
+        })
+    }) && agg_result.as_ref().is_none_or(|res| match res {
+        QueryResult::Rows(query_rows) => query_rows.rows.iter().all(|row| {
+            row.cells.iter().chain(row.primary_key.iter()).all(|cell| {
+                crate::enum_coexistence::canonical_value_enums_representable(cell, enum_names)
+            })
+        }),
+        QueryResult::Aggregate(agg) => aggregate_ok(agg),
+        QueryResult::Groups { groups, .. } => groups.iter().all(|(keys, aggs)| {
+            keys.iter().all(|key| {
+                crate::enum_coexistence::canonical_value_enums_representable(key, enum_names)
+            }) && aggs.iter().all(aggregate_ok)
+        }),
+    });
+    if representable {
+        return Ok(());
+    }
+    let active_version = cached_active
+        .as_ref()
+        .filter(|active| active.pointer().lineage() == caller_bundle.lineage())
+        .map_or_else(
+            || caller_bundle.contract_version(),
+            |active| active.pointer().contract_version(),
+        );
+    Err(PublicError::contract_mismatch(active_version).into())
 }
 
 #[allow(clippy::too_many_arguments)]

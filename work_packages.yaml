@@ -36330,4 +36330,75 @@ work_packages:
     - Added `--predecessor-systemd <user|system>` to `riffdb storage upgrade --online`, preserved target database `(uid, gid)` ownership across `swap_promoted_store_into_place`, updated `scripts/release-source-upgrade` (`--user` and `sudo` `--system`) so systemd-managed online epoch upgrades stop `riffdbd.service` and install the promoted successor store before unit restart, and hardened post-fence stage draining (`60s` fail-closed timeout, ignoring transient overload errors) plus `FollowerPromotionReceipt` `application_rpo == 0` verification before stopping any predecessor or swapping stores (`AFC-014`, `REC-001`).
     - Implemented bounded `250ms` pre-finalization drain-and-convergence deferral (`CUTOVER_CONVERGENCE_BUDGET = 250ms`, up to `3` deferral passes before the `3s` outer ceiling) returning automatically to `CatchingUp` with zero failed requests, and aligned `docs/contracts/MIGRATIONS.md` (`MIG-022`).
     known_limitations: null
+    follow_ups:
+    - WP-945
+- id: WP-945
+  name: Enum-expansion serving-window policy, StreamEventConsumer cutover permit retention, and locked database-scoped online upgrade stage cleanup
+  tier: guarantee
+  depends_on:
+  - WP-935
+  - WP-936
+  - WP-939
+  - WP-941
+  - WP-944
+  objective: Resolve 3 post-implementation review findings (2 P1, 1 P2) across ADR-0351, ADR-0352, and ADR-0353 by enforcing typed ContractMismatch (RDB-CONTRACT-0101) when v_old readers/streams/outcomes project newer enum variants while preserving v_floor and shared-variant reads/mutations, acquiring and retaining CutoverInFlightGuard across every StreamEventConsumer pull including the initial pull, and adding flock-owned database-scoped stage locking and cleanup in riffdb storage upgrade --online.
+  requirements:
+  - EVL-007
+  - EVL-008
+  - EVL-009
+  - MIG-022
+  - AFC-014
+  - REC-001
+  required_adrs:
+  - ADR-0351
+  - ADR-0352
+  - ADR-0353
+  - ADR-0350
+  allowed_paths:
+  - work_packages.yaml
+  - docs/**
+  - tests/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-server/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-storage-redb/src/locator_snapshot*.rs
+  - crates/riffdb-testkit-server/**
+  deliverables:
+  - Preserve v_floor across AddedEnumVariant (EVL-007) while returning typed ContractMismatch (RDB-CONTRACT-0101 / PublicError::contract_mismatch) whenever a v_old query, event stream, contextual hydration, or command outcome projects a newer enum variant absent from v_old (and LiveQueryTerminalReason::DefinitionChanged on active live queries), keeping shared-variant reads and non-projecting v_old mutations error-free
+  - Acquire CutoverInFlightGuard before capturing the application service and retain the permit through service.consume_event_stream across both the initial and subsequent StreamEventConsumer pulls
+  - Enforce advisory-locked, database-scoped stage ownership and orphan cleanup in riffdb storage upgrade --online so concurrent upgrades (including sibling databases sharing a parent directory) never kill an active stage PID or delete a live stage directory
+  acceptance_commands:
+  - cargo test --locked -p riffdb-api-grpc --all-features
+  - cargo test --locked -p riffdb-service --all-features
+  - cargo test --locked -p riffdb-cli --test online_format_upgrade --all-features
+  - cargo test --locked -p riffdb-testkit-server --test public_guarantees --all-features
+  - ./scripts/acceptance --wp WP-945
+  - ./scripts/ci-all
+  exit_gate: "All 3 RED-then-GREEN public-boundary regressions, `acceptance --wp WP-945`, `check-generated`, `handbook check`, and `ci-all` pass with typed `ContractMismatch` on unrepresentable descendant enum variants, zero bypassed `StreamEventConsumer` pulls during cutover hold, and zero interference against live online-upgrade stage directories."
+  standing_design_tests:
+    interface_safety: "Predecessor clients never receive undeclared enum variant strings that violate closed static SDK enums or details-free INTERNAL errors; every mutating event-stream pull holds a live cutover permit across execution."
+    scale: "Enum representability validation is O(1) via shared-table identity when no enum variants were added after v_old; stage lock checks use non-blocking kernel flock without polling loops."
+  human_review_triggers:
+  - A v_old query or command touching a valid v_active enum variant triggers CoordinatorFenced or a details-free INTERNAL error.
+  - StreamEventConsumer invokes consume_event_stream on a retiring generation while CutoverHoldGate is holding with in_flight == 0.
+  closure:
+    status: complete
+    completed_at: '2026-11-17'
+    requirements_satisfied:
+    - EVL-007
+    - EVL-008
+    - EVL-009
+    - MIG-022
+    - AFC-014
+    - REC-001
+    evidence: ./scripts/acceptance --wp WP-945 && ./scripts/ci-all
+    decision: Resolved all 3 post-implementation review findings (2 P1, 1 P2) across ADR-0351, ADR-0352, and ADR-0353 with RED-then-GREEN public-boundary and deterministic schedule regressions.
+    decisions_taken:
+    - Preserved `v_floor` across `AddedEnumVariant` (`EVL-003`, `EVL-007`) while enforcing typed `ContractMismatch` (`RDB-CONTRACT-0101` / `PublicError::contract_mismatch`, `RefreshContract`) whenever a `v_old` query (standard, compact, packed, covered, uncovered, projected, `riffdb-driverd`), initial watch, event consumer, contextual hydration, outcome lookup, or shimmed command encounters a descendant enum variant absent from `v_old`—and terminating active `v_old` live queries with `LiveQueryTerminalReason::DefinitionChanged`—without fencing coordinator or authoritative readiness (`EVL-007`, `EVL-008`, `EVL-009`, `REC-001`).
+    - Updated `EventService::stream_event_consumer` (`riffdb-api-grpc`) to discard pre-admitted unpermitted service handles, acquire `CutoverInFlightGuard` before capturing the active generation's `ApplicationService` on every pull (including pull #1), and retain the guard across `consume_event_stream` and stream cancellation (`MIG-022`, `REC-001`).
+    - Added non-blocking kernel advisory locking (`std::fs::File::try_lock` on per-database `.riffdb-upgrade-lock-<db>` and per-stage `upgrade-owner.lock`), database-scoped stage naming (`.riffdb-online-upgrade-<db>-<hex>`), and `promoted` metadata protection in `riffdb storage upgrade --online` so concurrent upgrades (including sibling databases sharing a parent directory) never kill an active stage PID or delete a live or promoted stage directory (`AFC-014`, `REC-001`).
+    known_limitations: null
     follow_ups: []

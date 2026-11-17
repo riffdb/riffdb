@@ -325,6 +325,7 @@ struct CheckedOutcomeCatalog {
     plan: OutcomePlanBinding,
     command_id: CommandId,
     bundle: ValidatedContractBundle,
+    active_bundle: ValidatedContractBundle,
     tool_name: Option<McpCommandToolNameV2>,
 }
 
@@ -341,6 +342,7 @@ impl CheckedOutcomeCatalog {
             ),
             command_id: reference.command_id(),
             bundle: resolved.bundle().clone(),
+            active_bundle: resolved.active_bundle().clone(),
             tool_name: resolved
                 .bundle()
                 .bundle()
@@ -2868,13 +2870,49 @@ fn declared_outcome_view(
                 .find(|candidate| candidate.id() == outcome_id)
         })
         .ok_or_else(integrity_failure)?;
-    DeclaredOutcomeView::from_checked_schema(
+    match DeclaredOutcomeView::from_checked_schema(
         outcome_catalog.plan.clone(),
         contract.schema(),
         schema,
-        value,
-    )
-    .map_err(|_| integrity_failure())
+        value.clone(),
+    ) {
+        Ok(view) => Ok(view),
+        Err(_) => {
+            // If `outcome_catalog.bundle` is an older contract version (`v_old < v_active`)
+            // and the stored outcome is valid under `v_active` (for example, carrying an
+            // enum variant added in `v_active`), fail closed with `ContractMismatch`
+            // without fencing authoritative readiness!
+            if outcome_catalog.bundle.contract_version()
+                < outcome_catalog.active_bundle.contract_version()
+            {
+                let active_contract = outcome_catalog.active_bundle.bundle();
+                if let Some(active_schema) = active_contract
+                    .commands()
+                    .iter()
+                    .find(|command| command.command_id() == outcome_catalog.command_id)
+                    .and_then(|command| {
+                        command
+                            .outcomes()
+                            .iter()
+                            .find(|candidate| candidate.id() == outcome_id)
+                    })
+                    && DeclaredOutcomeView::from_checked_schema(
+                        outcome_catalog.plan.clone(),
+                        active_contract.schema(),
+                        active_schema,
+                        value,
+                    )
+                    .is_ok()
+                {
+                    return Err(PublicError::contract_mismatch(
+                        outcome_catalog.active_bundle.contract_version(),
+                    )
+                    .into());
+                }
+            }
+            Err(integrity_failure())
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3105,6 +3143,9 @@ fn map_authoritative_error(
         // Retired history is a correct-request client outcome (RDB-HISTORY-0102),
         // never a lower-integrity failure.
         AuthoritativeReadError::HistoryPruned => PublicError::history_pruned().into(),
+        AuthoritativeReadError::ContractMismatch {
+            active_contract_version,
+        } => PublicError::contract_mismatch(active_contract_version).into(),
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             service.internal_failure(operation, InternalDefect::LowerIntegrity)
         }
@@ -3436,6 +3477,12 @@ fn map_command_execution(
                 ValidationPath::root(),
             )))
             .into(),
+            TerminalKind::Ordinary,
+        ),
+        CommandExecutionErrorKind::ContractMismatch {
+            active_contract_version,
+        } => (
+            PublicError::contract_mismatch(active_contract_version).into(),
             TerminalKind::Ordinary,
         ),
         CommandExecutionErrorKind::StorageUnavailable

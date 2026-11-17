@@ -220,6 +220,13 @@ struct ProjectionService {
     read_stage_telemetry: Option<Arc<dyn riffdb_service::ServiceTelemetry>>,
     authoritative_tuples: Arc<Mutex<AuthoritativeTupleState>>,
     tuple_commit_notify: Arc<tokio::sync::Notify>,
+    event_stream_handler: Option<
+        Arc<
+            dyn Fn() -> ServiceFuture<'static, riffdb_service::ConsumeEventStreamResult>
+                + Send
+                + Sync,
+        >,
+    >,
 }
 
 #[derive(Default)]
@@ -359,6 +366,7 @@ impl ProjectionService {
             installation: Mutex::new(None),
             authoritative_tuples: Arc::new(Mutex::new(AuthoritativeTupleState::default())),
             tuple_commit_notify: Arc::new(tokio::sync::Notify::new()),
+            event_stream_handler: None,
         }
     }
 
@@ -812,12 +820,18 @@ impl riffdb_service::EventServiceApplication for ProjectionService {
 }
 
 impl riffdb_service::EventConsumerServiceApplication for ProjectionService {
-    denied_operation!(
-        consume_event_stream,
-        RequestContext,
-        riffdb_service::ConsumeEventStreamRequest,
-        riffdb_service::ConsumeEventStreamResult
-    );
+    fn consume_event_stream(
+        &self,
+        context: RequestContext,
+        _request: riffdb_service::ConsumeEventStreamRequest,
+    ) -> ServiceFuture<'_, riffdb_service::ConsumeEventStreamResult> {
+        self.observe(&context, ServiceOperationV1::ConsumeEventStream);
+        if let Some(handler) = &self.event_stream_handler {
+            handler()
+        } else {
+            denied()
+        }
+    }
     denied_operation!(
         acknowledge_event_stream,
         RequestContext,
@@ -4035,3 +4049,6 @@ async fn concurrent_named_queries_preserve_carrier_response_across_cache_races()
 
 #[path = "archive_restore_retry.rs"]
 mod archive_restore_retry;
+
+#[path = "stream_event_consumer_cutover.rs"]
+mod stream_event_consumer_cutover;
