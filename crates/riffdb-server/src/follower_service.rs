@@ -24,6 +24,94 @@ pub(crate) struct FollowerEpochVoteConfig {
     pub(crate) promised_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FollowerDemotionReplayEvidence {
+    pub(crate) fence_operation_id: riffdb_types::ReplicationFenceOperationId,
+    pub(crate) target: riffdb_types::ReplicationFollowerAuditTargetV1,
+    pub(crate) registration_generation: riffdb_storage_api::ChangelogTransactionSequence,
+    pub(crate) handoff_point: riffdb_storage_api::ChangelogHistoryPointV3,
+    pub(crate) anchor_point: riffdb_storage_api::ChangelogHistoryPointV3,
+    pub(crate) attached_leadership_epoch: LeadershipEpochV1,
+    pub(crate) attached_hold_id: ReplicationSourceHoldIdV1,
+}
+
+struct FollowerDemotionReplayCoordinator {
+    evidence: FollowerDemotionReplayEvidence,
+}
+
+impl riffdb_service::PrimaryDemotionCoordinatorPort for FollowerDemotionReplayCoordinator {
+    fn submit(
+        &self,
+        submission: riffdb_service::PrimaryDemotionSubmission,
+    ) -> Result<
+        riffdb_service::PortReceipt<
+            riffdb_service::DemotePrimaryToFollowerResult,
+            riffdb_service::PrimaryDemotionPortError,
+        >,
+        riffdb_service::PortAdmissionError,
+    > {
+        use riffdb_service::{
+            DemotePrimaryPhase, DemotePrimaryToFollowerResult, DemotedPrimaryReceipt,
+            PrimaryDemotionAdmission, PrimaryDemotionPortError, PrimaryFenceRefusal,
+            port_completion_channel,
+        };
+        let (request, _request_id, _principal, _ingress, admission) = submission.into_parts();
+        let outcome = match admission {
+            PrimaryDemotionAdmission::Denied => Err(PrimaryDemotionPortError::AuthorizationDenied),
+            PrimaryDemotionAdmission::Unavailable => Err(PrimaryDemotionPortError::Unavailable),
+            PrimaryDemotionAdmission::Authorized(_) => {
+                if request.fence_operation_id() != self.evidence.fence_operation_id {
+                    Ok(DemotePrimaryToFollowerResult::Refused(
+                        PrimaryFenceRefusal::FenceConflict,
+                    ))
+                } else if request.target() != self.evidence.target
+                    || request.generation() != self.evidence.registration_generation
+                {
+                    Err(PrimaryDemotionPortError::SelectionConflict)
+                } else {
+                    match request.phase() {
+                        DemotePrimaryPhase::PrepareHandoff => Ok(
+                            DemotePrimaryToFollowerResult::Replayed(DemotedPrimaryReceipt::new(
+                                self.evidence.fence_operation_id,
+                                self.evidence.target,
+                                self.evidence.registration_generation,
+                                self.evidence.handoff_point,
+                                None,
+                                false,
+                            )),
+                        ),
+                        DemotePrimaryPhase::CompleteAttachment {
+                            new_follower_hold_id,
+                            new_leadership_epoch,
+                            ..
+                        } => {
+                            if *new_follower_hold_id != self.evidence.attached_hold_id
+                                || *new_leadership_epoch != self.evidence.attached_leadership_epoch
+                            {
+                                Err(PrimaryDemotionPortError::SelectionConflict)
+                            } else {
+                                Ok(DemotePrimaryToFollowerResult::Replayed(
+                                    DemotedPrimaryReceipt::new(
+                                        self.evidence.fence_operation_id,
+                                        self.evidence.target,
+                                        self.evidence.registration_generation,
+                                        self.evidence.anchor_point,
+                                        Some(self.evidence.attached_leadership_epoch),
+                                        true,
+                                    ),
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let (completion, receipt) = port_completion_channel();
+        completion.complete(outcome);
+        Ok(receipt)
+    }
+}
+
 struct FollowerEpochVoteService {
     policy: Arc<ServerCurrentPolicyPort<FollowerReadSnapshots>>,
     reads: FollowerReadSnapshots,
@@ -211,6 +299,7 @@ impl RunningFollowerService {
             lifecycle,
             promotion,
             None,
+            None,
         )
     }
 
@@ -232,6 +321,7 @@ impl RunningFollowerService {
         lifecycle: Arc<ProductionLifecycleRoute>,
         promotion: Option<Arc<crate::promotion_admission::PromotionController>>,
         epoch_vote: Option<FollowerEpochVoteConfig>,
+        demotion_replay: Option<FollowerDemotionReplayEvidence>,
     ) -> Result<Self, ProductionGraphBuildError> {
         let initial = reads
             .latest()
@@ -366,6 +456,21 @@ impl RunningFollowerService {
                     policy.clone(),
                     reads.clone(),
                     epoch_vote_config,
+                )))
+                .map_err(|source| ProductionGraphBuildError::Activation {
+                    source,
+                    cleanup: None,
+                })?;
+        }
+        if let Some(replay_evidence) = demotion_replay {
+            lifecycle
+                .install_demotion(Arc::new(riffdb_service::PrimaryDemotionService::new(
+                    database_id,
+                    environment.clone(),
+                    policy.clone(),
+                    Arc::new(FollowerDemotionReplayCoordinator {
+                        evidence: replay_evidence,
+                    }),
                 )))
                 .map_err(|source| ProductionGraphBuildError::Activation {
                     source,

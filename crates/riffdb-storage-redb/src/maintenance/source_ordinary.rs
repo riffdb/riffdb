@@ -75,6 +75,16 @@ pub trait SourceMaintenanceAccessV1:
         hold_id: riffdb_storage_api::ReplicationSourceHoldIdV1,
         encoded_promotion_anchor_receipt: &[u8],
     ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, StorageError>;
+    /// Reads the durable history state of an attached follower database, if attached.
+    fn read_attached_follower_history_state(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError>;
+    /// Advances an existing attached follower across a lossless switchover anchor receipt.
+    fn advance_attached_follower_to_switchover_anchor(
+        &mut self,
+        new_lineage: riffdb_storage_api::ChangelogLineageV3,
+        encoded_promotion_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
     fn persist_promotion_receipt(
         &mut self,
@@ -208,6 +218,22 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
             encoded_promotion_anchor_receipt,
         )
     }
+    fn read_attached_follower_history_state(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
+        RedbMaintenanceStorage::read_attached_follower_history_state(self)
+    }
+    fn advance_attached_follower_to_switchover_anchor(
+        &mut self,
+        new_lineage: riffdb_storage_api::ChangelogLineageV3,
+        encoded_promotion_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, StorageError> {
+        RedbMaintenanceStorage::advance_attached_follower_to_switchover_anchor(
+            self,
+            new_lineage,
+            encoded_promotion_anchor_receipt,
+        )
+    }
     fn persist_promotion_receipt(
         &mut self,
         receipt: &riffdb_storage_api::ReplicationPromotionReceiptV1,
@@ -335,6 +361,21 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
             expected_handoff,
             new_lineage,
             hold_id,
+            encoded_promotion_anchor_receipt,
+        )
+    }
+    fn read_attached_follower_history_state(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
+        self.owner.read_attached_follower_history_state()
+    }
+    fn advance_attached_follower_to_switchover_anchor(
+        &mut self,
+        new_lineage: riffdb_storage_api::ChangelogLineageV3,
+        encoded_promotion_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, StorageError> {
+        self.owner.advance_attached_follower_to_switchover_anchor(
+            new_lineage,
             encoded_promotion_anchor_receipt,
         )
     }

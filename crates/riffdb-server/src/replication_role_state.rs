@@ -15,16 +15,62 @@ use riffdb_config::{
     CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
 };
 use riffdb_storage_api::{
-    AuthoritativeStateCatalogV2, ChangelogLineageV3, LeadershipEpochV1, ReplicationSourceHoldIdV1,
+    AuthoritativeStateCatalogV2, ChangelogHistoryPointV3, ChangelogLineageV3,
+    ChangelogTransactionSequence, LeadershipEpochV1, ReplicationSourceHoldIdV1,
 };
-use riffdb_types::{DatabaseAlias, DatabaseId, parse_hex16};
+use riffdb_types::{
+    AdministrationSequence, CommitSequence, DatabaseAlias, DatabaseId, DualFrontier,
+    ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1, parse_hex16, parse_hex32,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{FollowerSourceConfig, ServerConfig, ServerConfigError, ServerMode};
+use crate::process_graph::FollowerDemotionReplayEvidence;
 
 const ROLE_STATE_SCHEMA_V1: &str = "riffdb.replication.role-state/v1";
 const ROLE_STATE_FILE_NAME: &str = "replication-role-state-v1.json";
 const MAX_ROLE_STATE_BYTES: u64 = 8_192;
+
+/// Retained lossless-demotion evidence allowing post-attachment idempotent replay (`ADR-0353`, `REC-001`).
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DemotedFromEvidenceV1 {
+    pub(crate) fence_operation_id: String,
+    pub(crate) previous_leadership_epoch: u64,
+    pub(crate) target_hold_id: String,
+    pub(crate) registration_generation: u64,
+    pub(crate) handoff_sequence: u64,
+    pub(crate) handoff_history_hash: String,
+    pub(crate) handoff_application_sequence: Option<u64>,
+    pub(crate) handoff_administration_sequence: Option<u64>,
+    pub(crate) anchor_sequence: u64,
+    pub(crate) anchor_history_hash: String,
+    pub(crate) anchor_application_sequence: Option<u64>,
+    pub(crate) anchor_administration_sequence: Option<u64>,
+}
+
+impl DemotedFromEvidenceV1 {
+    pub(crate) fn from_points(
+        request: &riffdb_service::DemotePrimaryToFollowerRequest,
+        handoff: ChangelogHistoryPointV3,
+        anchor: ChangelogHistoryPointV3,
+    ) -> Self {
+        Self {
+            fence_operation_id: format_uuid_hyphenated(request.fence_operation_id().as_bytes()),
+            previous_leadership_epoch: request.target().leadership_epoch().get(),
+            target_hold_id: format_hex(request.target().hold_id().as_bytes()),
+            registration_generation: request.generation().get(),
+            handoff_sequence: handoff.sequence().get(),
+            handoff_history_hash: format_hex(&handoff.history_hash()),
+            handoff_application_sequence: handoff.frontier().application().map(|s| s.get()),
+            handoff_administration_sequence: handoff.frontier().administration().map(|s| s.get()),
+            anchor_sequence: anchor.sequence().get(),
+            anchor_history_hash: format_hex(&anchor.history_hash()),
+            anchor_application_sequence: anchor.frontier().application().map(|s| s.get()),
+            anchor_administration_sequence: anchor.frontier().administration().map(|s| s.get()),
+        }
+    }
+}
 
 /// Runtime replication role persisted beside the database file (`ADR-0353` Decision 4).
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -55,7 +101,18 @@ pub(crate) enum PersistedReplicationRoleV1 {
         history_incarnation: u64,
         leadership_epoch: u64,
         hold_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        demoted_from: Option<Box<DemotedFromEvidenceV1>>,
     },
+}
+
+impl PersistedReplicationRoleV1 {
+    pub(crate) fn with_demoted_from(mut self, evidence: DemotedFromEvidenceV1) -> Self {
+        if let Self::AttachedFollower { demoted_from, .. } = &mut self {
+            *demoted_from = Some(Box::new(evidence));
+        }
+        self
+    }
 }
 
 impl std::fmt::Debug for PersistedReplicationRoleV1 {
@@ -217,6 +274,7 @@ pub(crate) fn resolve_attached_follower_config(
         history_incarnation,
         leadership_epoch,
         hold_id: hold_id_hex,
+        ..
     } = role
     else {
         return Err(invalid());
@@ -268,6 +326,94 @@ pub(crate) fn resolve_attached_follower_config(
         lineage,
         hold,
     })
+}
+
+/// Extracts post-attachment `DemotePrimaryToFollower` replay evidence when present and valid.
+pub(crate) fn resolve_demotion_replay_evidence(
+    role: &PersistedReplicationRoleV1,
+) -> Option<FollowerDemotionReplayEvidence> {
+    let PersistedReplicationRoleV1::AttachedFollower {
+        database_id: database_id_str,
+        history_incarnation,
+        leadership_epoch,
+        hold_id: attached_hold_hex,
+        demoted_from: Some(ev),
+        ..
+    } = role
+    else {
+        return None;
+    };
+    let db_id = parse_uuid_bytes(database_id_str).and_then(|b| DatabaseId::from_bytes(b).ok())?;
+    let fence_op_id = parse_uuid_bytes(&ev.fence_operation_id)
+        .and_then(|b| ReplicationFenceOperationId::from_bytes(b).ok())?;
+    let prev_epoch = LeadershipEpochV1::new(ev.previous_leadership_epoch)?;
+    let target_hold = ReplicationSourceHoldIdV1::new(parse_hex16(&ev.target_hold_id).ok()?)?;
+    let target = ReplicationFollowerAuditTargetV1::new(
+        db_id,
+        *history_incarnation,
+        prev_epoch,
+        target_hold,
+    )?;
+    let registration_generation = ChangelogTransactionSequence::new(ev.registration_generation)?;
+    let handoff_point = reconstruct_history_point(
+        ev.handoff_sequence,
+        &ev.handoff_history_hash,
+        ev.handoff_application_sequence,
+        ev.handoff_administration_sequence,
+    )?;
+    let anchor_point = reconstruct_history_point(
+        ev.anchor_sequence,
+        &ev.anchor_history_hash,
+        ev.anchor_application_sequence,
+        ev.anchor_administration_sequence,
+    )?;
+    let attached_leadership_epoch = LeadershipEpochV1::new(*leadership_epoch)?;
+    let attached_hold_id = ReplicationSourceHoldIdV1::new(parse_hex16(attached_hold_hex).ok()?)?;
+    Some(FollowerDemotionReplayEvidence {
+        fence_operation_id: fence_op_id,
+        target,
+        registration_generation,
+        handoff_point,
+        anchor_point,
+        attached_leadership_epoch,
+        attached_hold_id,
+    })
+}
+
+fn parse_uuid_bytes(uuid: &str) -> Option<[u8; 16]> {
+    if uuid.len() != 36
+        || uuid
+            .bytes()
+            .enumerate()
+            .any(|(i, b)| matches!(i, 8 | 13 | 18 | 23) && b != b'-')
+    {
+        return None;
+    }
+    let compact: String = uuid.chars().filter(|c| *c != '-').collect();
+    parse_hex16(&compact).ok()
+}
+
+fn reconstruct_history_point(
+    sequence: u64,
+    history_hash_hex: &str,
+    app_seq: Option<u64>,
+    admin_seq: Option<u64>,
+) -> Option<ChangelogHistoryPointV3> {
+    let seq = ChangelogTransactionSequence::new(sequence)?;
+    let hash = parse_hex32(history_hash_hex).ok()?;
+    let app = match app_seq {
+        Some(v) => Some(CommitSequence::new(v)?),
+        None => None,
+    };
+    let admin = match admin_seq {
+        Some(v) => Some(AdministrationSequence::new(v)?),
+        None => None,
+    };
+    Some(ChangelogHistoryPointV3::new(
+        seq,
+        hash,
+        DualFrontier::new(app, admin),
+    ))
 }
 
 /// Applies persisted `<data_dir>/replication-role-state-v1.json` overrides over static bootstrap `ServerConfig`.

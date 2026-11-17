@@ -609,7 +609,9 @@ impl RedbStore {
         if let OpenMode::PrivatePromotion(binding) | OpenMode::ReconciledPromotion(binding) =
             &open_mode
         {
-            binding.validate(&database.begin_read().map_err(transaction_error)?)?;
+            let read = database.begin_read().map_err(transaction_error)?;
+            let _resolver = crate::history_stub::HistoryResolver::register_beside(path, &read);
+            binding.validate(&read)?;
         }
         let attached = crate::follower_lifecycle::is_attached(
             &database.begin_read().map_err(transaction_error)?,

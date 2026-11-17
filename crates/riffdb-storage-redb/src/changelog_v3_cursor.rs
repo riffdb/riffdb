@@ -986,9 +986,15 @@ pub(crate) fn open(
         return Err(ChangelogCursorErrorV3::StaleEpoch);
     }
     if after.sequence() < history.minimum_resume().sequence() {
+        if let Some(cursor) = try_open_switchover_anchor(access, history, after, None)? {
+            return Ok(Box::new(cursor));
+        }
         return Err(storage_error(StorageErrorKind::HistoryPruned).into());
     }
     if after.sequence() > history.tail().sequence() {
+        if let Some(cursor) = try_open_switchover_anchor(access, history, after, None)? {
+            return Ok(Box::new(cursor));
+        }
         return Err(ChangelogCursorErrorV3::InvalidPosition);
     }
     let (root, sources) = match access {
@@ -1005,11 +1011,16 @@ pub(crate) fn open(
         history,
         sources,
         current: after,
+        switchover_handoff: None,
+        emit_anchor_first: false,
         failure: None,
         _provider_metadata: None,
     };
     let summary = cursor.read_summary(after.sequence())?;
     if summary.point() != after {
+        if let Some(anchor_cursor) = try_open_switchover_anchor(access, history, after, None)? {
+            return Ok(Box::new(anchor_cursor));
+        }
         return Err(ChangelogCursorErrorV3::InvalidPosition);
     }
     Ok(Box::new(cursor))
@@ -1042,9 +1053,15 @@ pub(crate) fn open_admitted_v1(
         return Err(ChangelogCursorErrorV3::StaleEpoch);
     }
     if after.sequence() < history.minimum_resume().sequence() {
+        if let Some(cursor) = try_open_switchover_anchor(access, history, after, Some(metadata))? {
+            return Ok(Box::new(cursor));
+        }
         return Err(storage_error(StorageErrorKind::HistoryPruned).into());
     }
     if after.sequence() > history.tail().sequence() {
+        if let Some(cursor) = try_open_switchover_anchor(access, history, after, Some(metadata))? {
+            return Ok(Box::new(cursor));
+        }
         return Err(ChangelogCursorErrorV3::InvalidPosition);
     }
     let (root, sources) = match access {
@@ -1056,19 +1073,89 @@ pub(crate) fn open_admitted_v1(
             view.changelog_suffix().sources_from(after.sequence())?,
         ),
     };
-    let cursor = ReceiptCursor {
+    let mut cursor = ReceiptCursor {
         root,
         history,
         sources,
         current: after,
+        switchover_handoff: None,
+        emit_anchor_first: false,
         failure: None,
         _provider_metadata: Some(metadata),
     };
     let receipt = cursor.read_receipt_candidate_admitted_v1(after.sequence(), budget)?;
     if ChangelogHistoryPointV3::from_receipt(&receipt.receipt).map_err(value_error)? != after {
+        let meta_taken = cursor._provider_metadata.take();
+        if let Some(anchor_cursor) = try_open_switchover_anchor(access, history, after, meta_taken)?
+        {
+            return Ok(Box::new(anchor_cursor));
+        }
         return Err(ChangelogCursorErrorV3::InvalidPosition);
     }
     Ok(Box::new(cursor))
+}
+
+fn try_open_switchover_anchor(
+    access: &RedbReadAccess,
+    history: ChangelogHistoryStateV3,
+    after: ChangelogHistoryPointV3,
+    metadata: Option<riffdb_types::exact_provider_budget_v1::SharedOwnershipCharge>,
+) -> Result<Option<ReceiptCursor>, ChangelogCursorErrorV3> {
+    if history.anchor().sequence().get() <= 1 || history.minimum_resume() != history.anchor() {
+        return Ok(None);
+    }
+    let anchor_seq = history.anchor().sequence();
+    let (root, sources) = match access {
+        RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => {
+            ((root).clone(), Vec::new())
+        }
+        RedbReadAccess::Composite(view) => (
+            view.checkpoint_root_shared(),
+            view.changelog_suffix().sources_from(anchor_seq)?,
+        ),
+    };
+    let probe = ReceiptCursor {
+        root,
+        history,
+        sources,
+        current: history.anchor(),
+        switchover_handoff: None,
+        emit_anchor_first: false,
+        failure: None,
+        _provider_metadata: metadata,
+    };
+    let anchor_receipt = probe.read_receipt(anchor_seq)?;
+    if anchor_receipt.attribution() != ChangelogAttributionV3::Promotion {
+        return Ok(None);
+    }
+    let Some(handoff_seq) = anchor_receipt.binding().predecessor else {
+        return Ok(None);
+    };
+    if handoff_seq.checked_next() != Some(anchor_seq) {
+        return Ok(None);
+    }
+    let handoff_point = ChangelogHistoryPointV3::new(
+        handoff_seq,
+        anchor_receipt.binding().prior_history_hash,
+        anchor_receipt.binding().predecessor_frontier,
+    );
+    let matches_handoff = if after.sequence() == handoff_seq {
+        after == handoff_point
+    } else if after.sequence() > handoff_seq
+        && after.sequence().get().saturating_sub(handoff_seq.get()) <= 4_096
+    {
+        after.frontier().application() == handoff_point.frontier().application()
+            && after.frontier().administration() > handoff_point.frontier().administration()
+    } else {
+        false
+    };
+    if !matches_handoff {
+        return Ok(None);
+    }
+    let mut cursor = probe;
+    cursor.switchover_handoff = Some(handoff_point);
+    cursor.emit_anchor_first = true;
+    Ok(Some(cursor))
 }
 
 struct ReceiptCursor {
@@ -1076,6 +1163,8 @@ struct ReceiptCursor {
     history: ChangelogHistoryStateV3,
     sources: Vec<SourceStrong<Source>>,
     current: ChangelogHistoryPointV3,
+    switchover_handoff: Option<ChangelogHistoryPointV3>,
+    emit_anchor_first: bool,
     failure: Option<ChangelogCursorErrorV3>,
     // Last: cursor/source-vector data is destroyed before provider metadata admission.
     _provider_metadata: Option<riffdb_types::exact_provider_budget_v1::SharedOwnershipCharge>,
@@ -1215,6 +1304,22 @@ impl ReceiptCursor {
         >,
         ChangelogCursorErrorV3,
     > {
+        if self.emit_anchor_first {
+            self.emit_anchor_first = false;
+            let anchor_seq = self.history.anchor().sequence();
+            let candidate = self.read_receipt_candidate_admitted_v1(anchor_seq, budget)?;
+            if ChangelogHistoryPointV3::from_receipt(&candidate.receipt).map_err(value_error)?
+                != self.history.anchor()
+            {
+                return Err(corrupt().into());
+            }
+            let receipt = candidate
+                .work
+                .settle_owned_value(candidate.receipt)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            self.current = self.history.anchor();
+            return Ok(Some(receipt));
+        }
         if self.current.sequence() == self.history.tail().sequence() {
             if self.current != self.history.tail() {
                 return Err(corrupt().into());
@@ -1248,6 +1353,18 @@ impl ReceiptCursor {
     }
 
     fn advance(&mut self) -> Result<Option<AuthoritativeTransactionV3>, ChangelogCursorErrorV3> {
+        if self.emit_anchor_first {
+            self.emit_anchor_first = false;
+            let anchor_seq = self.history.anchor().sequence();
+            let receipt = self.read_receipt(anchor_seq)?;
+            if ChangelogHistoryPointV3::from_receipt(&receipt).map_err(value_error)?
+                != self.history.anchor()
+            {
+                return Err(corrupt().into());
+            }
+            self.current = self.history.anchor();
+            return Ok(Some(receipt));
+        }
         if self.current.sequence() == self.history.tail().sequence() {
             if self.current != self.history.tail() {
                 return Err(corrupt().into());
@@ -1299,6 +1416,10 @@ impl ReceiptCursor {
 impl ChangelogReceiptCursorV3 for ReceiptCursor {
     fn history(&self) -> ChangelogHistoryStateV3 {
         self.history
+    }
+
+    fn switchover_handoff_point(&self) -> Option<ChangelogHistoryPointV3> {
+        self.switchover_handoff
     }
 
     fn next_receipt(

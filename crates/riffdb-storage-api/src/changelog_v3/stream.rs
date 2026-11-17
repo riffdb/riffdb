@@ -244,10 +244,11 @@ impl ChangelogFrameCursorV3 {
     ) -> Result<Self, ReplicationStreamErrorV3> {
         let cursor = snapshot.changelog_receipts_v3(handshake.lineage, handshake.after)?;
         validate_pin(cursor.as_ref(), handshake.lineage, handshake.after)?;
+        let effective_after = cursor.switchover_handoff_point().unwrap_or(handshake.after);
         Ok(Self {
             lineage: handshake.lineage,
-            position: handshake.after,
-            prior_frame_hash: handshake.after.history_hash(),
+            position: effective_after,
+            prior_frame_hash: effective_after.history_hash(),
             effective_catalog_version: handshake.effective_catalog_version,
             cursor,
             lookahead: None,
@@ -437,6 +438,15 @@ fn validate_pin(
     }
     if history.lineage().catalog_digest() != lineage.catalog_digest() {
         return Err(ReplicationStreamErrorV3::UnsupportedCatalog);
+    }
+    if let Some(handoff) = cursor.switchover_handoff_point() {
+        if history.anchor().sequence().get() <= 1
+            || history.minimum_resume() != history.anchor()
+            || handoff.sequence().checked_next() != Some(history.anchor().sequence())
+        {
+            return Err(ReplicationStreamErrorV3::InvalidPosition);
+        }
+        return Ok(());
     }
     if after.sequence() < history.minimum_resume().sequence() {
         return Err(ReplicationStreamErrorV3::HistoryPruned);

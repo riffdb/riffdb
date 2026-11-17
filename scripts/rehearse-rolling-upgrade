@@ -57,8 +57,8 @@ if [[ "$binary_dir" != /* ]]; then
     binary_dir="$repo_root/$binary_dir"
 fi
 
-if ((build_if_missing)) && [[ ! -x "$binary_dir/riffdbd" || ! -x "$binary_dir/riffdb" ]]; then
-    cargo build --locked -p riffdb-server --bin riffdbd -p riffdb-cli --bin riffdb
+if ((build_if_missing)); then
+    cargo build --locked -p riffdb-server --bin riffdbd -p riffdb-cli --bin riffdb -p riffdb-client-python-native
 fi
 
 [[ -x "$binary_dir/riffdbd" ]] || {

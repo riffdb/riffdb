@@ -45,6 +45,14 @@ pub trait ChangelogReceiptCursorV3: Send {
     /// The immutable lineage, retained resume floor and covered tail of this pin.
     fn history(&self) -> ChangelogHistoryStateV3;
 
+    /// When opening across a lossless switchover `Promotion` anchor (`anchor > 1`
+    /// with `minimum_resume == anchor`), returns the exact predecessor `S_handoff`
+    /// point bound by that anchor receipt so `ChangelogFrameCursorV3` frames the
+    /// anchor receipt starting at `S_handoff`.
+    fn switchover_handoff_point(&self) -> Option<crate::ChangelogHistoryPointV3> {
+        None
+    }
+
     /// Returns the exact successor receipt, or exact end. Bytes, keys and hashes
     /// must never appear in diagnostics. Backends validate continuity before return.
     fn next_receipt(

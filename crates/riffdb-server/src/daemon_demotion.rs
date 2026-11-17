@@ -5,8 +5,8 @@ use crate::cutover_hold_gate::CutoverHoldRoute;
 use crate::demotion_admission::DemotionTrigger;
 use crate::promotion_admission::PromotionController;
 use crate::replication_role_state::{
-    PersistedReplicationRoleV1, format_hex, format_uuid_hyphenated, persist_role_state,
-    resolve_attached_follower_config,
+    DemotedFromEvidenceV1, PersistedReplicationRoleV1, format_hex, format_uuid_hyphenated,
+    persist_role_state, resolve_attached_follower_config,
 };
 use riffdb_policy::UntrustedInvocationClaims;
 use riffdb_service::{
@@ -207,6 +207,7 @@ fn resolve_attachment_source_config(
         history_incarnation: target.history_incarnation(),
         leadership_epoch: new_leadership_epoch.get(),
         hold_id: hold_hex,
+        demoted_from: None,
     };
     let source_cfg = resolve_attached_follower_config(&persisted)
         .map_err(|_| PrimaryDemotionPortError::Unavailable)?;
@@ -424,6 +425,11 @@ pub(super) async fn run_multi(
             return Err(DaemonError::MaintenanceDriver);
         }
     };
+    let persisted_role = persisted_role.with_demoted_from(DemotedFromEvidenceV1::from_points(
+        &request,
+        expected_handoff,
+        anchor_point,
+    ));
 
     if persist_role_state(
         database_snapshot.database_path(),
@@ -655,6 +661,11 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
             return Err(DaemonError::MaintenanceDriver);
         }
     };
+    let persisted_role = persisted_role.with_demoted_from(DemotedFromEvidenceV1::from_points(
+        &request,
+        expected_handoff,
+        anchor_point,
+    ));
 
     if persist_role_state(
         database_snapshot.database_path(),

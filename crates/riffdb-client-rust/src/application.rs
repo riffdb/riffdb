@@ -162,8 +162,24 @@ impl PeerClient {
         expected: &PinnedContractIdentity,
         metadata: &CallMetadata,
     ) -> Result<(), ApplicationClientError> {
-        self.verify_active_contract_inner(expected, metadata, false)
+        match self
+            .verify_active_contract_inner(expected, metadata, false)
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(ApplicationClientError::Client(
+                ClientError::DetailsFree(DetailsFreeStatus::TransportUnavailable)
+                | ClientError::ConnectionFailure,
+            )) => {
+                // An idle HTTP/2 standby channel whose remote pod restarted during an
+                // earlier rolling upgrade reports one transport EOF before Tower's
+                // reconnect layer dials the fresh socket. Probe once more on the
+                // reconnected channel while keeping identity mismatches fail-closed.
+                self.verify_active_contract_inner(expected, metadata, false)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn verify_active_contract_inner(
@@ -1126,35 +1142,59 @@ impl StableApplicationClient {
                     && matches!(
                         &primary_error,
                         ApplicationClientError::Client(error)
-                            if client_error_triggers_standby_failover(error)
+                            if query_error_triggers_standby_failover(error)
                     )
                 {
-                    for (index, mut candidate) in standby.into_iter().enumerate() {
-                        if let Some(pinned) = &pinned
-                            && candidate
-                                .verify_standby_contract(pinned, metadata)
-                                .await
-                                .is_err()
-                        {
-                            continue;
+                    let max_passes = if query.maximum_attempts.maximum_submissions() > 1 {
+                        MAX_STANDBY_SWITCHOVER_PASSES
+                    } else {
+                        1
+                    };
+                    let jitter_seed = standby_jitter_seed();
+                    for pass in 0..max_passes {
+                        if pass > 0 {
+                            let delay = crate::command::overloaded_backoff(jitter_seed, pass - 1);
+                            crate::command::apply_overloaded_backoff(delay).await;
                         }
-                        match candidate
-                            .execute_named_application_query_wire_with_retry(
-                                query.clone(),
-                                metadata,
-                            )
-                            .await
-                        {
-                            Ok(response) => {
-                                self.promote_standby_candidate(index, candidate);
-                                return Ok(response);
+                        let mut saw_switchover_in_progress = false;
+                        for (index, mut candidate) in standby.iter().cloned().enumerate() {
+                            if let Some(pinned) = &pinned {
+                                match candidate.verify_standby_contract(pinned, metadata).await {
+                                    Ok(()) => {}
+                                    Err(ApplicationClientError::Client(ref err))
+                                        if query_error_indicates_switchover_in_progress(err) =>
+                                    {
+                                        saw_switchover_in_progress = true;
+                                        continue;
+                                    }
+                                    Err(_) => continue,
+                                }
                             }
-                            Err(ApplicationClientError::Client(ref error))
-                                if client_error_triggers_standby_failover(error) => {}
-                            Err(error) => {
-                                self.promote_standby_candidate(index, candidate);
-                                return Err(error);
+                            match candidate
+                                .execute_named_application_query_wire_with_retry(
+                                    query.clone(),
+                                    metadata,
+                                )
+                                .await
+                            {
+                                Ok(response) => {
+                                    self.promote_standby_candidate(index, candidate);
+                                    return Ok(response);
+                                }
+                                Err(ApplicationClientError::Client(ref error))
+                                    if query_error_triggers_standby_failover(error) =>
+                                {
+                                    if query_error_indicates_switchover_in_progress(error) {
+                                        saw_switchover_in_progress = true;
+                                    }
+                                }
+                                Err(error) => {
+                                    return Err(error);
+                                }
                             }
+                        }
+                        if !saw_switchover_in_progress {
+                            break;
                         }
                     }
                 }
@@ -1256,30 +1296,54 @@ impl StableApplicationClient {
             Err(primary_error) => {
                 let (standby, pinned) = self.standby_candidates();
                 if !standby.is_empty() && client_error_triggers_standby_failover(&primary_error) {
-                    for (index, mut candidate) in standby.into_iter().enumerate() {
-                        if let Some(pinned) = &pinned
-                            && candidate
-                                .verify_standby_contract(pinned, metadata)
-                                .await
-                                .is_err()
-                        {
-                            continue;
+                    let max_passes = if attempts.maximum_submissions() > 1 {
+                        MAX_STANDBY_SWITCHOVER_PASSES
+                    } else {
+                        1
+                    };
+                    let jitter_seed = standby_jitter_seed();
+                    for pass in 0..max_passes {
+                        if pass > 0 {
+                            let delay = crate::command::overloaded_backoff(jitter_seed, pass - 1);
+                            crate::command::apply_overloaded_backoff(delay).await;
                         }
-                        match candidate
-                            .execute_with_retry(&idempotent, attempts, metadata)
-                            .await
-                        {
-                            Ok(response) => {
-                                self.promote_standby_candidate(index, candidate);
-                                return raise_application_command_result(response);
+                        let mut saw_switchover_in_progress = false;
+                        for (index, mut candidate) in standby.iter().cloned().enumerate() {
+                            if let Some(pinned) = &pinned {
+                                match candidate.verify_standby_contract(pinned, metadata).await {
+                                    Ok(()) => {}
+                                    Err(ApplicationClientError::Client(ref err))
+                                        if client_error_indicates_switchover_in_progress(err) =>
+                                    {
+                                        saw_switchover_in_progress = true;
+                                        continue;
+                                    }
+                                    Err(_) => continue,
+                                }
                             }
-                            Err(error) if client_error_triggers_standby_failover(&error) => {}
-                            Err(error) => {
-                                self.promote_standby_candidate(index, candidate);
-                                return Err(ApplicationClientError::Client(
-                                    contextualize_command_client_error(error, &command_name),
-                                ));
+                            match candidate
+                                .execute_with_retry(&idempotent, attempts, metadata)
+                                .await
+                            {
+                                Ok(response) => {
+                                    self.promote_standby_candidate(index, candidate);
+                                    return raise_application_command_result(response);
+                                }
+                                Err(error) if client_error_triggers_standby_failover(&error) => {
+                                    if client_error_indicates_switchover_in_progress(&error) {
+                                        saw_switchover_in_progress = true;
+                                    }
+                                }
+                                Err(error) => {
+                                    self.promote_standby_candidate(index, candidate);
+                                    return Err(ApplicationClientError::Client(
+                                        contextualize_command_client_error(error, &command_name),
+                                    ));
+                                }
                             }
+                        }
+                        if !saw_switchover_in_progress {
+                            break;
                         }
                     }
                 }
@@ -1315,32 +1379,57 @@ impl StableApplicationClient {
                             if client_error_triggers_standby_failover(error)
                     )
                 {
-                    for (index, mut candidate) in standby.into_iter().enumerate() {
-                        if let Some(pinned) = &pinned
-                            && candidate
-                                .verify_standby_contract(pinned, metadata)
-                                .await
-                                .is_err()
-                        {
-                            continue;
+                    let max_passes = if attempts.maximum_submissions() > 1 {
+                        MAX_STANDBY_SWITCHOVER_PASSES
+                    } else {
+                        1
+                    };
+                    let jitter_seed = standby_jitter_seed();
+                    'passes: for pass in 0..max_passes {
+                        if pass > 0 {
+                            let delay = crate::command::overloaded_backoff(jitter_seed, pass - 1);
+                            crate::command::apply_overloaded_backoff(delay).await;
                         }
-                        match candidate
-                            .inner
-                            .execute_generated_with_recovery(command, attempts, metadata)
-                            .await
-                        {
-                            Ok(execution) => {
-                                self.promote_standby_candidate(index, candidate);
-                                promoted_execution = Some(Ok(execution));
-                                break;
+                        let mut saw_switchover_in_progress = false;
+                        for (index, mut candidate) in standby.iter().cloned().enumerate() {
+                            if let Some(pinned) = &pinned {
+                                match candidate.verify_standby_contract(pinned, metadata).await {
+                                    Ok(()) => {}
+                                    Err(ApplicationClientError::Client(ref err))
+                                        if client_error_indicates_switchover_in_progress(err) =>
+                                    {
+                                        saw_switchover_in_progress = true;
+                                        continue;
+                                    }
+                                    Err(_) => continue,
+                                }
                             }
-                            Err(GeneratedExecutionError::Client(ref error))
-                                if client_error_triggers_standby_failover(error) => {}
-                            Err(error) => {
-                                self.promote_standby_candidate(index, candidate);
-                                promoted_execution = Some(Err(error));
-                                break;
+                            match candidate
+                                .inner
+                                .execute_generated_with_recovery(command, attempts, metadata)
+                                .await
+                            {
+                                Ok(execution) => {
+                                    self.promote_standby_candidate(index, candidate);
+                                    promoted_execution = Some(Ok(execution));
+                                    break 'passes;
+                                }
+                                Err(GeneratedExecutionError::Client(ref error))
+                                    if client_error_triggers_standby_failover(error) =>
+                                {
+                                    if client_error_indicates_switchover_in_progress(error) {
+                                        saw_switchover_in_progress = true;
+                                    }
+                                }
+                                Err(error) => {
+                                    self.promote_standby_candidate(index, candidate);
+                                    promoted_execution = Some(Err(error));
+                                    break 'passes;
+                                }
                             }
+                        }
+                        if !saw_switchover_in_progress {
+                            break;
                         }
                     }
                 }
@@ -3170,6 +3259,56 @@ const fn query_error_requires_backoff_retry(error: &ApplicationClientError) -> b
         ApplicationClientError::InvalidInput
         | ApplicationClientError::InvalidResponse
         | ApplicationClientError::IdentifierUnavailable => false,
+    }
+}
+
+const MAX_STANDBY_SWITCHOVER_PASSES: u32 = 32;
+
+fn standby_jitter_seed() -> u64 {
+    generate_request_id().map_or(0x517c_c1b7_2722_0a95, |id| {
+        let sb = id.as_bytes();
+        u64::from_le_bytes([sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7]])
+    })
+}
+
+const fn query_error_indicates_switchover_in_progress(error: &ClientError) -> bool {
+    client_error_indicates_switchover_in_progress(error)
+        || matches!(
+            error,
+            ClientError::Application(application)
+                if matches!(application.code(), ApplicationErrorCode::FreshnessUnsatisfied)
+        )
+}
+
+const fn query_error_triggers_standby_failover(error: &ClientError) -> bool {
+    client_error_triggers_standby_failover(error)
+        || matches!(
+            error,
+            ClientError::Application(application)
+                if matches!(application.code(), ApplicationErrorCode::FreshnessUnsatisfied)
+        )
+}
+
+const fn client_error_indicates_switchover_in_progress(error: &ClientError) -> bool {
+    match error {
+        ClientError::Public(public) => matches!(
+            public.kind(),
+            PublicErrorKind::PrimaryFenced
+                | PublicErrorKind::FollowerMode
+                | PublicErrorKind::StorageUnavailable
+        ),
+        ClientError::Application(application) => matches!(
+            application.code(),
+            ApplicationErrorCode::PrimaryFenced
+                | ApplicationErrorCode::FollowerMode
+                | ApplicationErrorCode::StorageUnavailable
+        ),
+        ClientError::DetailsFree(_)
+        | ClientError::ConnectionFailure
+        | ClientError::OutcomeUnknown(_)
+        | ClientError::Protocol(_)
+        | ClientError::IdentifierGeneration(_)
+        | ClientError::Tls(_) => false,
     }
 }
 
@@ -5239,6 +5378,180 @@ mod tests {
             assert_eq!(fallback_result.outcome, "PrimaryCaughtUp");
             assert_eq!(replica.scripted_queries().len(), 2);
             assert_eq!(standby_promoted.scripted_queries().len(), 1);
+        });
+    }
+
+    // req: DRV-019, REP-011
+    #[test]
+    fn standby_failover_waits_across_transient_follower_mode_during_switchover() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        runtime.block_on(async {
+            let active_contract = v1::GetActiveContractResponse {
+                result: Some(v1::get_active_contract_response::Result::Present(
+                    v1::ContractDescriptor {
+                        contract_lineage: "TicketDesk".to_owned(),
+                        contract_version: 1,
+                        bundle_hash: vec![7; 32],
+                        ..v1::ContractDescriptor::default()
+                    },
+                )),
+                database_alias: "default".to_owned(),
+            };
+            let primary = StableApplicationClient::scripted_for_test(active_contract.clone())
+                .push_scripted_command(Err(ClientError::Public(
+                    riffdb_errors::PublicError::primary_fenced(),
+                )));
+            let standby = StableApplicationClient::scripted_for_test(active_contract)
+                .push_scripted_command(Err(ClientError::Public(
+                    riffdb_errors::PublicError::follower_mode(),
+                )))
+                .push_scripted_command(Ok(v1::ExecuteCommandResponse {
+                    status: v1::execute_command_response::CompletionStatus::Committed as i32,
+                    commit_sequence: 23,
+                    contract_version: 1,
+                    plan_hash: vec![0x55; 32],
+                    outcome_type: "Created".to_owned(),
+                    outcome: Some(v1::Value {
+                        kind: Some(v1::value::Kind::NullValue(v1::NullValue::NullValue as i32)),
+                    }),
+                    provenance_uri: String::new(),
+                    durability_mode: String::new(),
+                    outcome_uri: Some("riffdb://outcomes/23".to_owned()),
+                    history_incarnation: 1,
+                }));
+
+            let mut client = primary
+                .clone()
+                .with_standby_clients(vec![standby.clone()])
+                .expect("standby attached");
+            let metadata = CallMetadata::default();
+            client
+                .verify_active_contract("default", "TicketDesk", 1, [7; 32], &metadata)
+                .await
+                .expect("verify primary active contract");
+
+            let command = ApplicationCommand::new(
+                "CreateTicket",
+                Some(1),
+                BTreeMap::from([(
+                    "title".to_owned(),
+                    ApplicationValue::String("Switchover in flight".to_owned()),
+                )]),
+            )
+            .expect("command");
+            let result = client
+                .execute_command(
+                    command,
+                    AttemptBudget::new(3).expect("attempt budget"),
+                    &metadata,
+                )
+                .await
+                .expect("failover waits across transient FollowerMode until standby promotes");
+            assert_eq!(result.outcome.as_deref(), Some("Created"));
+            assert_eq!(result.commit_sequence, Some(23));
+            assert_eq!(standby.scripted_command_inputs().len(), 2);
+            assert_eq!(
+                primary.scripted_command_inputs()[0],
+                standby.scripted_command_inputs()[1],
+                "second switchover pass must preserve exact command input and idempotency key"
+            );
+        });
+    }
+
+    // req: DRV-019, REP-011
+    #[test]
+    fn causal_query_fails_over_from_lagging_follower_to_promoted_standby() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        runtime.block_on(async {
+            let active_contract = v1::GetActiveContractResponse {
+                result: Some(v1::get_active_contract_response::Result::Present(
+                    v1::ContractDescriptor {
+                        contract_lineage: "TicketDesk".to_owned(),
+                        contract_version: 1,
+                        bundle_hash: vec![7; 32],
+                        ..v1::ContractDescriptor::default()
+                    },
+                )),
+                database_alias: "default".to_owned(),
+            };
+            let freshness_err = || {
+                Err(ClientError::Application(Box::new(ApplicationError::new(
+                    ApplicationErrorCode::FreshnessUnsatisfied,
+                    ApplicationOperation::ExecuteQuery,
+                    ApplicationErrorContext::empty(),
+                    None,
+                ))))
+            };
+            let query_response = |head: u64, outcome: &str| app_v1::ExecuteQueryResponse {
+                identity: Some(app_v1::QueryIdentity {
+                    contract_lineage: "TicketDesk".to_owned(),
+                    contract_version: 1,
+                    contract_bundle_hash: vec![7; 32],
+                    query_name: Some("TicketPage".to_owned()),
+                    plan_hash: vec![2; 32],
+                    module_hash: Some(vec![3; 32]),
+                }),
+                outcome: outcome.to_owned(),
+                application_head: head,
+                fields: Vec::new(),
+                next_cursor: None,
+                selected_result_encoding: app_v1::NamedResultEncoding::LegacyRecords as i32,
+                compact_result: None,
+                packed_result: None,
+            };
+
+            let demoted_primary =
+                StableApplicationClient::scripted_for_test(active_contract.clone())
+                    .push_scripted_query(freshness_err())
+                    .push_scripted_query(freshness_err());
+            let sibling_follower =
+                StableApplicationClient::scripted_for_test(active_contract.clone())
+                    .push_scripted_query(freshness_err())
+                    .push_scripted_query(freshness_err());
+            let promoted_standby = StableApplicationClient::scripted_for_test(active_contract)
+                .push_scripted_query(Ok(query_response(92, "FoundOnPromoted")));
+
+            let mut client = demoted_primary
+                .with_standby_clients(vec![sibling_follower, promoted_standby])
+                .expect("standby attached");
+            let metadata = CallMetadata::default();
+            client
+                .verify_active_contract("default", "TicketDesk", 1, [7; 32], &metadata)
+                .await
+                .expect("verify primary active contract");
+
+            let causal_query = NamedQuery::new(
+                ApplicationContract::Exact {
+                    lineage: "TicketDesk".to_owned(),
+                    version: 1,
+                    bundle_hash: Some([7; 32]),
+                },
+                "TicketPage",
+                Some([3; 32]),
+                BTreeMap::new(),
+                None,
+            )
+            .expect("query")
+            .expect_plan_hash([2; 32])
+            .with_options(
+                QueryOptions::new()
+                    .with_maximum_attempts(AttemptBudget::new(2).expect("budget"))
+                    .read_after_commit(92),
+            )
+            .expect("query options");
+
+            let result = client
+                .execute_named_query(causal_query, &metadata)
+                .await
+                .expect("causal query fails over past lagging followers to promoted standby");
+            assert_eq!(result.outcome, "FoundOnPromoted");
+            assert_eq!(result.application_head, 92);
         });
     }
 

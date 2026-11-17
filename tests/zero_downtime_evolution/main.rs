@@ -1,4 +1,4 @@
-// req: REP-010, REP-011
+// req: DRV-019, REP-010, REP-011, REC-001
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![forbid(unsafe_code)]
 
@@ -19,6 +19,7 @@
 //!    delta re-attach + `<data_dir>/replication-role-state-v1.json` restart & CRC32C tamper
 //!    refusal with **zero failed client requests**.
 
+mod sdk_workers;
 #[allow(dead_code)]
 #[path = "../public_guarantees/support.rs"]
 mod support;
@@ -30,13 +31,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use riffdb_client_rust::{
     ApplicationCommand, ApplicationContract, ApplicationEventConsumer, ApplicationLiveQueryUpdate,
-    ApplicationReactiveOperation, ApplicationValue, CallMetadata, DatabaseAlias,
-    EventConsumerOptions, NamedQuery, RiffDbClient, StableApplicationClient,
+    ApplicationReactiveOperation, ApplicationValue, AttemptBudget, CallMetadata, DatabaseAlias,
+    EventConsumerOptions, NamedQuery, QueryOptions, RiffDbClient, StableApplicationClient,
     load_protected_bearer_credential, v1,
 };
 use riffdb_driver_host::{ApplicationCatalog, DriverResponse, DriverValue};
@@ -307,20 +308,37 @@ fn main() -> ExitCode {
 }
 
 async fn run_all_campaigns() -> TestResult<()> {
-    eprintln!("zde campaign 1/3: mixed-version StreamChangelog catalog negotiation (REP-010)");
-    test_mixed_version_stream_changelog_negotiation().await?;
+    let campaign_filter = std::env::var("RIFFDB_ZDE_CAMPAIGN").ok();
+    let should_run = |id: &str| campaign_filter.as_deref().is_none_or(|f| f == id);
 
-    eprintln!(
-        "zde campaign 2/3: DemotePrimaryToFollower auth & crash failover incarnation fork (REP-011, REP-005)"
-    );
-    test_demote_authorization_and_crash_failover_incarnation_fork().await?;
+    if should_run("1") {
+        eprintln!("zde campaign 1/4: mixed-version StreamChangelog catalog negotiation (REP-010)");
+        test_mixed_version_stream_changelog_negotiation().await?;
+    }
 
-    eprintln!(
-        "zde campaign 3/3: 3-node HA rolling upgrade + online migration + lossless switchover + persisted roles (REP-010, REP-011)"
-    );
-    test_three_node_ha_rolling_upgrade_switchover_online_migration_and_persisted_roles().await?;
+    if should_run("2") {
+        eprintln!(
+            "zde campaign 2/4: DemotePrimaryToFollower auth & crash failover incarnation fork (REP-011, REP-005)"
+        );
+        test_demote_authorization_and_crash_failover_incarnation_fork().await?;
+    }
 
-    eprintln!("zero_downtime_evolution: all 3 campaigns passed");
+    if should_run("3") {
+        eprintln!(
+            "zde campaign 3/4: 3-node HA rolling upgrade + online migration + lossless switchover + persisted roles (REP-010, REP-011)"
+        );
+        test_three_node_ha_rolling_upgrade_switchover_online_migration_and_persisted_roles()
+            .await?;
+    }
+
+    if should_run("4") {
+        eprintln!(
+            "zde campaign 4/4: switchover SIGKILL crash recovery & Phase 1-4 idempotent retry (REP-011, REC-001)"
+        );
+        test_switchover_crash_recovery_and_idempotent_retry_across_all_phases().await?;
+    }
+
+    eprintln!("zero_downtime_evolution: requested campaigns passed");
     Ok(())
 }
 
@@ -337,11 +355,16 @@ struct NodePaths {
 }
 
 struct NodeProcess {
+    label: String,
     controller: Option<ChildProcessController>,
 }
 
 impl NodeProcess {
     fn spawn(config_path: &Path, expected_port: u16) -> TestResult<Self> {
+        let label = config_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| config_path.display().to_string());
         let spec = if let Some(bin_dir) = std::env::var_os(BINARY_DIR_ENV) {
             let daemon_bin = PathBuf::from(bin_dir).join("riffdbd");
             ChildProcessSpec::new(daemon_bin)?
@@ -380,6 +403,7 @@ impl NodeProcess {
             return Err(format!("unexpected readiness line: {ready}").into());
         }
         Ok(Self {
+            label,
             controller: Some(controller),
         })
     }
@@ -403,10 +427,21 @@ impl NodeProcess {
 
     fn shutdown(&mut self) -> TestResult<()> {
         if let Some(mut c) = self.controller.take() {
-            let exit = c.shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?;
+            let exit = c
+                .shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)
+                .map_err(|e| format!("shutdown({}) failed: {e}", self.label))?;
             if !exit.status.success() {
-                return Err(format!("riffdbd exited non-zero: {}", exit.status).into());
+                return Err(
+                    format!("riffdbd ({}) exited non-zero: {}", self.label, exit.status).into(),
+                );
             }
+        }
+        Ok(())
+    }
+
+    fn kill_immediate(&mut self) -> TestResult<()> {
+        if let Some(mut c) = self.controller.take() {
+            let _ = c.kill(Duration::from_secs(5))?;
         }
         Ok(())
     }
@@ -1437,7 +1472,7 @@ fn simulate_older_compatible_writer_marker(db_path: &Path) -> TestResult<()> {
     Ok(())
 }
 
-// req: REP-010, REP-011
+// req: DRV-019, REP-010, REP-011
 async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_persisted_roles()
 -> TestResult<()> {
     let ws = TestWorkspace::new("zde3")?;
@@ -1463,6 +1498,8 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         None,
     )?;
     let (app_v1, reactive_v1_hash) = deploy_and_bind_role(&ws, &node0, "zde3-v1.cred")?;
+    let v1_sdk_dir = ws.root().join("v1-sdk");
+    sdk_workers::preserve_v1_sdk_artifacts(&ws.app_dir, &v1_sdk_dir)?;
 
     // Register & start followers node1 and node2.
     let reg_node1 = register_follower_cli(&node0.client_config_path, &db_uuid, 1, 1, HOLD_NODE1)?;
@@ -1521,27 +1558,33 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
     let org_id = 100_u32;
     let role_meta = load_call_meta(&app_v1.role_credential_path)?;
 
-    // Seed initial accounts via DriverHost (exercising Go/TS/Python SDK runtime) and Hosted MCP!
+    // Seed initial accounts via DriverHost (configured with HA `standby_endpoints` for live
+    // Go, TypeScript, and Python SDK subprocesses) and Hosted MCP!
     let driver_toml = ws.root().join("zde-driver.toml");
     let driver_sock = ws.root().join("zde-driver.sock");
+    let standby_endpoints_toml = serde_json::to_string(&[
+        format!("https://127.0.0.1:{}", node1.grpc_port),
+        format!("https://127.0.0.1:{}", node2.grpc_port),
+    ])?;
     let driver_cfg = format!(
         concat!(
             "[driver]\nsocket = {:?}\n\n",
             "[application]\nlock_file = {:?}\nmanifest_file = {:?}\noperation_catalog_file = {:?}\ndatabase = \"default\"\nrole = {:?}\n\n",
-            "[remote]\nendpoint = \"https://127.0.0.1:{}\"\ntls_trust_root = {:?}\ntls_server_name = \"127.0.0.1\"\ncredential_file = {:?}\npool_connections = 4\nstreams_per_connection = 64\n"
+            "[remote]\nendpoint = \"https://127.0.0.1:{}\"\nstandby_endpoints = {}\ntls_trust_root = {:?}\ntls_server_name = \"127.0.0.1\"\ncredential_file = {:?}\npool_connections = 4\nstreams_per_connection = 64\n"
         ),
         driver_sock,
-        ws.app_dir.join("riffdb.application.lock.json"),
-        ws.app_dir.join("generated/riffdb.application.exact.json"),
-        ws.app_dir.join("generated/mcp/tools.json"),
+        v1_sdk_dir.join("riffdb.application.lock.json"),
+        v1_sdk_dir.join("generated/riffdb.application.exact.json"),
+        v1_sdk_dir.join("generated/mcp/tools.json"),
         APP_ROLE,
         node0.grpc_port,
+        standby_endpoints_toml,
         ws.ca_cert_path,
         app_v1.role_credential_path,
     );
     fs::write(&driver_toml, driver_cfg)?;
     fs::set_permissions(&driver_toml, fs::Permissions::from_mode(0o600))?;
-    let mut driver_host = RunningDriverHost::spawn(&driver_toml, driver_sock).await?;
+    let mut driver_host = RunningDriverHost::spawn(&driver_toml, driver_sock.clone()).await?;
     let mut driver_conn = driver_host.connect(APP_ROLE).await?;
 
     let org_uuid_str = support::uuid_str(org_id);
@@ -1575,6 +1618,7 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
             .map_err(|e| format!("driver open account failed: {:?}", e.kind))?;
         assert!(matches!(resp, DriverResponse::Result { .. }));
     }
+    drop(driver_conn);
 
     // Exercise Hosted MCP tool call on node0!
     let mcp_node0 = McpSession::connect(
@@ -1649,9 +1693,18 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
     };
     drop(watch_stream_0);
 
-    // Spawn continuous foreground writer/reader workload with dynamic primary port routing!
-    let active_primary_port = Arc::new(AtomicU16::new(node0.grpc_port));
-    let fallback_primary_port = Arc::new(AtomicU16::new(node1.grpc_port));
+    // Spawn continuous foreground writer + causal-reader workload across ALL FOUR SDKs:
+    // - Rust (`StableApplicationClient` with `.with_standby_clients([node1, node2])` on Account 2)
+    // - Go subprocess (`generated.Connect` via `DriverRuntime` on Account 3)
+    // - TypeScript subprocess (`node` + `ZdeSuiteClient` via `DriverRuntime` on Account 4)
+    // - Python subprocess (`python3` + `ZdeSuiteClient` via `DriverRuntime` on Account 5)
+    let mut polyglot_workers = sdk_workers::PolyglotSdkWorkers::spawn(
+        ws.root(),
+        &v1_sdk_dir,
+        &driver_sock,
+        &org_uuid_str,
+    )?;
+
     let stop_load = Arc::new(AtomicBool::new(false));
     let failed_requests = Arc::new(AtomicUsize::new(0));
     let completed_requests = Arc::new(AtomicUsize::new(0));
@@ -1659,23 +1712,35 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
     let load_task = {
         let tls0 = ws.tls_config_for_port(node0.grpc_port)?;
         let tls1 = ws.tls_config_for_port(node1.grpc_port)?;
+        let tls2 = ws.tls_config_for_port(node2.grpc_port)?;
+        let v1_bundle_hash = app_v1.contract_bundle_hash;
+        let v1_module_hash = app_v1.query_module_hash;
         let meta = role_meta.clone();
-        let active_port = Arc::clone(&active_primary_port);
-        let fallback_port = Arc::clone(&fallback_primary_port);
         let stop = Arc::clone(&stop_load);
         let failures = Arc::clone(&failed_requests);
         let completed = Arc::clone(&completed_requests);
-        let node0_port = node0.grpc_port;
         tokio::spawn(async move {
-            let mut client0 = StableApplicationClient::connect_verified_tls(&tls0)
+            let primary = StableApplicationClient::connect_verified_tls(&tls0)
                 .await
-                .expect("client0");
-            let mut client1 = StableApplicationClient::connect_verified_tls(&tls1)
+                .expect("rust primary client");
+            let standby1 = StableApplicationClient::connect_verified_tls(&tls1)
                 .await
-                .expect("client1");
-            let mut seq = 1_u64;
+                .expect("rust standby1 client");
+            let standby2 = StableApplicationClient::connect_verified_tls(&tls2)
+                .await
+                .expect("rust standby2 client");
+            let mut client = primary
+                .with_standby_clients(vec![standby1, standby2])
+                .expect("attach rust standby clients");
+            client
+                .verify_active_contract("default", LINEAGE, 1, v1_bundle_hash, &meta)
+                .await
+                .expect("verify active v1 contract");
+
+            let mut seq = 1_i64;
             while !stop.load(Ordering::Acquire) {
-                let req_key = format!("bg-credit-{seq}");
+                let req_key = format!("bg-rust-credit-{seq}");
+                let expected = 200 + seq;
                 let cmd = ApplicationCommand::new(
                     "CreditAccount".to_owned(),
                     Some(1),
@@ -1688,66 +1753,64 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
                 )
                 .expect("cmd");
 
-                // HA client retry loop across primary switchover (`node0` -> `node1`).
-                let mut succeeded = false;
-                let attempt_deadline = Instant::now() + Duration::from_secs(10);
-                let mut attempt = 0_usize;
-                while Instant::now() < attempt_deadline {
-                    let preferred = active_port.load(Ordering::Acquire);
-                    let target_port = if attempt % 2 == 1 {
-                        fallback_port.load(Ordering::Acquire)
-                    } else {
-                        preferred
-                    };
-                    let res = if target_port == node0_port {
-                        let r = execute_grpc_command(&mut client0, &meta, cmd.clone(), 2).await;
-                        if r.is_err()
-                            && let Ok(fresh) =
-                                StableApplicationClient::connect_verified_tls(&tls0).await
-                        {
-                            client0 = fresh;
-                        }
-                        r
-                    } else {
-                        let r = execute_grpc_command(&mut client1, &meta, cmd.clone(), 2).await;
-                        if r.is_err()
-                            && let Ok(fresh) =
-                                StableApplicationClient::connect_verified_tls(&tls1).await
-                        {
-                            client1 = fresh;
-                        }
-                        r
-                    };
-                    match res {
-                        Ok(res) if res.outcome.as_deref() == Some("Credited") => {
-                            succeeded = true;
-                            break;
-                        }
-                        Ok(_) => break,
-                        Err(_) => {
-                            attempt += 1;
-                            tokio::time::sleep(Duration::from_millis(40)).await;
+                match execute_grpc_command(&mut client, &meta, cmd, 3).await {
+                    Ok(res) if res.outcome.as_deref() == Some("Credited") => {
+                        let commit_seq = res.commit_sequence.expect("commit_sequence");
+                        let qry_opts = QueryOptions::new()
+                            .with_maximum_attempts(AttemptBudget::new(3).expect("budget"))
+                            .read_after_commit(commit_seq);
+                        let get_q = NamedQuery::new(
+                            ApplicationContract::Exact {
+                                lineage: LINEAGE.to_owned(),
+                                version: 1,
+                                bundle_hash: Some(v1_bundle_hash),
+                            },
+                            "GetAccount".to_owned(),
+                            Some(v1_module_hash),
+                            BTreeMap::from([
+                                ("org_id".to_owned(), app_uuid(org_id)),
+                                ("account_id".to_owned(), app_uuid(2)),
+                            ]),
+                            None,
+                        )
+                        .expect("rust GetAccount query")
+                        .with_options(qry_opts)
+                        .expect("rust query options");
+                        match execute_grpc_query(&mut client, &meta, get_q).await {
+                            Ok(qres)
+                                if qres.outcome == "Found"
+                                    && qres.fields["account"].records[0].fields["balance"]
+                                        == ApplicationValue::I64(expected) =>
+                            {
+                                completed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            other => {
+                                eprintln!("rust SDK GetAccount failed at seq={seq}: {other:?}");
+                                failures.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
-                }
-                if succeeded {
-                    completed.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    failures.fetch_add(1, Ordering::Relaxed);
+                    other => {
+                        eprintln!("rust SDK CreditAccount failed at seq={seq}: {other:?}");
+                        failures.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 seq += 1;
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(750)).await;
             }
         })
     };
 
-    // Wait for initial background traffic to flow.
-    while completed_requests.load(Ordering::Relaxed) < 5 {
+    // Wait for initial foreground traffic across Rust + Go + TypeScript + Python to flow.
+    polyglot_workers
+        .wait_until_ready(Duration::from_secs(30))
+        .await?;
+    while completed_requests.load(Ordering::Relaxed) < 2 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(failed_requests.load(Ordering::Relaxed), 0);
 
-    // Step A: Stage & apply online Gate A/B migration (`v1 -> v2`) while foreground load runs!
+    // Step A: Stage & apply online Gate A/B migration (`v1 -> v2`) while all 4 SDKs run!
     stage_zde_application(
         &ws,
         &node0.client_config_path,
@@ -1773,7 +1836,7 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         .ok_or("missing migration_operation_id")?;
     wait_for_migration_complete(&ws.app_dir, mig_op_id).await?;
 
-    // Deploy v2 query/reactive modules and verify BOTH v1 (background task) and v2 execute concurrently!
+    // Deploy v2 query/reactive modules and verify BOTH v1 (4 live SDKs) and v2 execute concurrently!
     let (app_v2, _) = deploy_and_bind_role(&ws, &node0, "zde3-v2.cred")?;
     let v2_meta = load_call_meta(&app_v2.role_credential_path)?;
     let v2_open = execute_grpc_command(
@@ -1800,26 +1863,27 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
     )
     .await?;
     assert_eq!(v2_open.outcome.as_deref(), Some("Opened"));
+    polyglot_workers.assert_all_running("post-online-migration")?;
     assert_eq!(
         failed_requests.load(Ordering::Relaxed),
         0,
         "online migration must cause zero failed foreground requests"
     );
 
-    wait_for_follower_caught_up(
-        "post-migrate-n1",
-        &node0.client_config_path,
-        &node1.client_config_path,
-        "1",
-    )
-    .await?;
-    wait_for_follower_caught_up(
-        "post-migrate-n2",
-        &node0.client_config_path,
-        &node2.client_config_path,
-        "1",
-    )
-    .await?;
+    tokio::try_join!(
+        wait_for_follower_caught_up(
+            "post-migrate-n1",
+            &node0.client_config_path,
+            &node1.client_config_path,
+            "1",
+        ),
+        wait_for_follower_caught_up(
+            "post-migrate-n2",
+            &node0.client_config_path,
+            &node2.client_config_path,
+            "1",
+        ),
+    )?;
 
     // Step B: Rolling follower binary upgrade (`OnlineCompatibleAdvance`) on node1, then node2!
     proc1.shutdown()?;
@@ -1855,14 +1919,13 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         "1",
     )
     .await?;
+    polyglot_workers.assert_all_running("post-rolling-follower-upgrade")?;
     assert_eq!(failed_requests.load(Ordering::Relaxed), 0);
 
-    // Close driver_host pointed solely at node0 before demoting node0 so background load_task
-    // proves zero-error HA switchover!
-    driver_host.shutdown().await?;
     drop(grpc_node0);
 
-    // Step C: Execute coordinated lossless `riffdb follower switchover --primary <node0> --target <node1>`!
+    // Step C: Execute coordinated lossless `riffdb follower switchover --primary <node0> --target <node1>`
+    // while `driver_host` AND all 4 live SDK workers (Go, TS, Python, Rust) actively execute!
     let switchover_json = require_cli_ok(
         invoke_cli(
             [
@@ -1901,8 +1964,6 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         )?,
         "follower switchover node0 -> node1",
     )?;
-    active_primary_port.store(node1.grpc_port, Ordering::Release);
-    fallback_primary_port.store(node1.grpc_port, Ordering::Release);
 
     assert_eq!(
         switchover_json["result"]["status"].as_str(),
@@ -1926,24 +1987,69 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         Value::Bool(true)
     );
 
-    // Let background traffic run against the newly promoted primary (node1) and verify ZERO failed requests!
-    let post_switch_base = completed_requests.load(Ordering::Relaxed);
-    while completed_requests.load(Ordering::Relaxed) < post_switch_base + 5 {
+    // Let ALL FOUR SDKs (Rust, Go, TypeScript, Python) continue executing writes + causal reads
+    // on newly promoted `node1` via automatic standby failover, and verify ZERO failed requests!
+    let post_switch_rust_base = completed_requests.load(Ordering::Relaxed);
+    let post_switch_polyglot_base = polyglot_workers.read_progress();
+    polyglot_workers
+        .wait_for_progress_advance(post_switch_polyglot_base, 2, Duration::from_secs(25))
+        .await?;
+    while completed_requests.load(Ordering::Relaxed) < post_switch_rust_base + 2 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     stop_load.store(true, Ordering::Release);
     load_task.await?;
+    let polyglot_summary = polyglot_workers
+        .stop_and_verify(Duration::from_secs(15))
+        .await?;
+    driver_host.shutdown().await?;
     assert_eq!(
         failed_requests.load(Ordering::Relaxed),
         0,
-        "expected ZERO failed client requests across online migration + rolling upgrade + lossless switchover"
+        "expected ZERO failed Rust SDK requests across online migration + rolling upgrade + lossless switchover"
     );
+    let rust_completed = i64::try_from(completed_requests.load(Ordering::Relaxed))?;
 
     // Verify pre-switchover live-query cursor (`WatchNamedQuery`) AND durable event consumer
     // remain valid on promoted node1 (`history_incarnation == 1`), plus concurrent v1 & v2 reads!
     let mut grpc_node1 =
         StableApplicationClient::connect_verified_tls(&ws.tls_config_for_port(node1.grpc_port)?)
             .await?;
+    for (acct_id, expected_balance, sdk_label) in [
+        (2_u32, 200 + rust_completed, "Rust"),
+        (3_u32, 300 + polyglot_summary.go_completed, "Go"),
+        (4_u32, 400 + polyglot_summary.ts_completed, "TypeScript"),
+        (5_u32, 500 + polyglot_summary.py_completed, "Python"),
+    ] {
+        let get_sdk_acct = NamedQuery::new(
+            ApplicationContract::Exact {
+                lineage: LINEAGE.to_owned(),
+                version: 2,
+                bundle_hash: Some(app_v2.contract_bundle_hash),
+            },
+            "GetAccount".to_owned(),
+            Some(app_v2.query_module_hash),
+            BTreeMap::from([
+                ("org_id".to_owned(), app_uuid(org_id)),
+                ("account_id".to_owned(), app_uuid(acct_id)),
+            ]),
+            None,
+        )?;
+        let got_sdk = execute_grpc_query(&mut grpc_node1, &v2_meta, get_sdk_acct).await?;
+        assert_eq!(got_sdk.outcome, "Found");
+        let rec = &got_sdk.fields["account"].records[0].fields;
+        assert_eq!(
+            rec["balance"],
+            ApplicationValue::I64(expected_balance),
+            "{sdk_label} SDK account {acct_id} balance mismatch on promoted node1"
+        );
+        assert_eq!(
+            rec["tier_code"],
+            ApplicationValue::I64(expected_balance + 10),
+            "{sdk_label} SDK account {acct_id} v2 migrated tier_code mismatch on promoted node1"
+        );
+    }
+
     let mut watch_stream_1 = grpc_node1
         .watch_named_query(&watch_op, Some(saved_watch_cursor), &role_meta)
         .await?;
@@ -2002,8 +2108,8 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
             EventConsumerOptions {
                 batch_limit: 8,
                 in_flight_limit: 8,
-                lease_seconds: 60,
                 maximum_wait_nanos: 0,
+                lease_seconds: 60,
             },
             &role_meta,
         )
@@ -2031,6 +2137,48 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
     )?;
     assert_eq!(mcp_open_8["result"]["isError"], Value::Bool(false));
 
+    // Before repointing `node2` (so `node2` is deterministically lagging at pre-switchover `epoch 1`),
+    // verify that a client initially connected to lagging follower `node2` with standby `node1`
+    // fails over seamlessly on a causal `read_after_commit` query (`FreshnessUnsatisfied` -> `node1`)!
+    let get_acct8_on_n1 = NamedQuery::new(
+        ApplicationContract::Exact {
+            lineage: LINEAGE.to_owned(),
+            version: 2,
+            bundle_hash: Some(app_v2.contract_bundle_hash),
+        },
+        "GetAccount".to_owned(),
+        Some(app_v2.query_module_hash),
+        BTreeMap::from([
+            ("org_id".to_owned(), app_uuid(org_id)),
+            ("account_id".to_owned(), app_uuid(8)),
+        ]),
+        None,
+    )?;
+    let acct8_head = execute_grpc_query(&mut grpc_node1, &v2_meta, get_acct8_on_n1.clone())
+        .await?
+        .application_head;
+    let lagging_client =
+        StableApplicationClient::connect_verified_tls(&ws.tls_config_for_port(node2.grpc_port)?)
+            .await?;
+    let standby_promoted =
+        StableApplicationClient::connect_verified_tls(&ws.tls_config_for_port(node1.grpc_port)?)
+            .await?;
+    let mut causal_failover_client = lagging_client.with_standby_clients(vec![standby_promoted])?;
+    causal_failover_client
+        .verify_active_contract("default", LINEAGE, 2, app_v2.contract_bundle_hash, &v2_meta)
+        .await?;
+    let causal_get_acct8 = get_acct8_on_n1.with_options(
+        QueryOptions::new()
+            .with_maximum_attempts(AttemptBudget::new(2).ok_or("attempt budget")?)
+            .read_after_commit(acct8_head),
+    )?;
+    let causal_got_8 =
+        execute_grpc_query(&mut causal_failover_client, &v2_meta, causal_get_acct8).await?;
+    assert_eq!(
+        causal_got_8.outcome, "Found",
+        "causal read_after_commit query on lagging follower must fail over cleanly to promoted standby primary"
+    );
+
     wait_for_follower_caught_up(
         "post-switchover-n0",
         &node1.client_config_path,
@@ -2038,6 +2186,65 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         "1",
     )
     .await?;
+
+    // Repoint sibling follower `node2` (still at epoch 1) onto promoted `node1` (epoch 2)
+    // WITHOUT wiping `node2.database_path` or re-bootstrapping (`REP-011`)!
+    proc2.shutdown()?;
+    let node2_inode_before = {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(&node2.database_path)?.ino()
+    };
+    let _reg_node2_e2 =
+        register_follower_cli(&node1.client_config_path, &db_uuid, 1, 2, HOLD_NODE2)?;
+    write_follower_toml(
+        &ws,
+        &node2,
+        node1.grpc_port,
+        &repl_cred,
+        &db_uuid,
+        1,
+        2,
+        HOLD_NODE2,
+    )?;
+    proc2 = NodeProcess::spawn(&node2.server_config_path, node2.grpc_port)?;
+    wait_for_follower_caught_up(
+        "post-switchover-sibling-n2",
+        &node1.client_config_path,
+        &node2.client_config_path,
+        "1",
+    )
+    .await?;
+    let node2_inode_after = {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(&node2.database_path)?.ino()
+    };
+    assert_eq!(
+        node2_inode_after, node2_inode_before,
+        "repointed sibling follower node2 must advance across lossless switchover anchor via delta catch-up without replacing its database file"
+    );
+    let mut grpc_node2 =
+        StableApplicationClient::connect_verified_tls(&ws.tls_config_for_port(node2.grpc_port)?)
+            .await?;
+    let get_acct8_on_n2 = NamedQuery::new(
+        ApplicationContract::Exact {
+            lineage: LINEAGE.to_owned(),
+            version: 2,
+            bundle_hash: Some(app_v2.contract_bundle_hash),
+        },
+        "GetAccount".to_owned(),
+        Some(app_v2.query_module_hash),
+        BTreeMap::from([
+            ("org_id".to_owned(), app_uuid(org_id)),
+            ("account_id".to_owned(), app_uuid(8)),
+        ]),
+        None,
+    )?;
+    let got_acct8_n2 = execute_grpc_query(&mut grpc_node2, &v2_meta, get_acct8_on_n2).await?;
+    assert_eq!(
+        got_acct8_n2.outcome, "Found",
+        "repointed sibling follower node2 must serve post-switchover account 8 committed on promoted node1"
+    );
+    drop(grpc_node2);
 
     // Upgrade former primary node0 (`OnlineCompatibleAdvance`) AND restart BOTH node1 and node0
     // with UNCHANGED static `ConfigMap` TOML files (`node1` static TOML still says `mode = "follower"`,
@@ -2095,4 +2302,373 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
     proc2.shutdown()?;
     proc1.shutdown()?;
     Ok(())
+}
+
+// ============================================================================
+// Campaign 4: Switchover SIGKILL Crash Recovery & Phase 1-4 Idempotent Retry
+// ============================================================================
+
+// req: REP-011, REC-001
+async fn test_switchover_crash_recovery_and_idempotent_retry_across_all_phases() -> TestResult<()> {
+    let ws = TestWorkspace::new("riffdb-zde-c4-")?;
+    let node0 = create_node_paths(&ws, "c4-node0")?;
+    let node1 = create_node_paths(&ws, "c4-node1")?;
+
+    write_primary_toml(&ws, &node0)?;
+    write_node_client_toml(&ws, &node0.client_config_path, node0.grpc_port, None)?;
+
+    let mut proc0 = NodeProcess::spawn(&node0.server_config_path, node0.grpc_port)?;
+    let (op_cred, repl_cred) = bootstrap_full_operator_and_replication_token(&ws, &node0)?;
+    write_node_client_toml(
+        &ws,
+        &node0.client_config_path,
+        node0.grpc_port,
+        Some(&op_cred),
+    )?;
+    write_node_client_toml(
+        &ws,
+        &node1.client_config_path,
+        node1.grpc_port,
+        Some(&op_cred),
+    )?;
+
+    stage_zde_application(
+        &ws,
+        &node0.client_config_path,
+        1,
+        V1_CONTRACT,
+        QUERY_GET_V1,
+        None,
+    )?;
+    let (app_v1, _) = deploy_and_bind_role(&ws, &node0, "zde4-v1.cred")?;
+    let role_meta = load_call_meta(&app_v1.role_credential_path)?;
+
+    let mut grpc0 =
+        StableApplicationClient::connect_verified_tls(&ws.tls_config_for_port(node0.grpc_port)?)
+            .await?;
+    let org_id = 40_u32;
+    for acct in 1..=5_u32 {
+        let res = execute_grpc_command(
+            &mut grpc0,
+            &role_meta,
+            ApplicationCommand::new(
+                "OpenAccount".to_owned(),
+                Some(1),
+                BTreeMap::from([
+                    (
+                        "req_key".to_owned(),
+                        ApplicationValue::String(format!("c4-open-{acct}")),
+                    ),
+                    ("org_id".to_owned(), app_uuid(org_id)),
+                    ("account_id".to_owned(), app_uuid(acct)),
+                    (
+                        "balance".to_owned(),
+                        ApplicationValue::I64(i64::from(acct) * 100),
+                    ),
+                    (
+                        "label".to_owned(),
+                        ApplicationValue::String(format!("Acct-{acct:02}")),
+                    ),
+                ]),
+            )?,
+            3,
+        )
+        .await?;
+        assert_eq!(res.outcome.as_deref(), Some("Opened"));
+    }
+    drop(grpc0);
+
+    let db_id = riffdb_storage_redb::read_live_journal_database_id(&node0.database_path)?;
+    let db_uuid = db_id.to_string();
+    let db_bytes = db_id.into_bytes().to_vec();
+    let reg_node1 = register_follower_cli(&node0.client_config_path, &db_uuid, 1, 1, HOLD_NODE1)?;
+    write_follower_toml(
+        &ws,
+        &node1,
+        node0.grpc_port,
+        &repl_cred,
+        &db_uuid,
+        1,
+        1,
+        HOLD_NODE1,
+    )?;
+    let mut proc1 = NodeProcess::spawn(&node1.server_config_path, node1.grpc_port)?;
+    wait_for_follower_caught_up(
+        "c4-init-n1",
+        &node0.client_config_path,
+        &node1.client_config_path,
+        "1",
+    )
+    .await?;
+
+    let fence_op_uuid = riffdb_client_rust::generate_request_id()?;
+    let promote_op_uuid = riffdb_client_rust::generate_request_id()?;
+    let fence_op_str = format_uuid_v7_test(fence_op_uuid.as_bytes());
+    let promote_op_str = format_uuid_v7_test(promote_op_uuid.as_bytes());
+
+    // ------------------------------------------------------------------------
+    // Stage 1: Execute Phase 1 (`PrepareHandoff`) on `node0`, then SIGKILL `node0`!
+    // ------------------------------------------------------------------------
+    let op_meta = load_call_meta(&op_cred)?;
+    let mut raw_client0 = riffdb_client_rust::RiffDbClient::connect_verified_tls(
+        &ws.tls_config_for_port(node0.grpc_port)?,
+    )
+    .await?;
+    let target_proto = riffdb_client_rust::v1::ReplicationFollowerTarget {
+        database_id: db_bytes.clone(),
+        history_incarnation: 1,
+        leadership_epoch: 1,
+        hold_id: hex_decode_16(HOLD_NODE1).to_vec(),
+    };
+    let phase1_resp = raw_client0
+        .demote_primary_to_follower(
+            riffdb_client_rust::v1::DemotePrimaryToFollowerRequest {
+                request_id: riffdb_client_rust::generate_request_id()?
+                    .into_bytes()
+                    .to_vec(),
+                fence_operation_id: fence_op_uuid.into_bytes().to_vec(),
+                target: Some(target_proto.clone()),
+                registration_generation: reg_node1,
+                new_source_endpoint: String::new(),
+                new_source_server_name: String::new(),
+                new_follower_hold_id: Vec::new(),
+                new_leadership_epoch: 0,
+                handoff_promotion_receipt: Vec::new(),
+                new_source_trust_root_path: String::new(),
+                new_source_credential_path: String::new(),
+            },
+            &op_meta,
+        )
+        .await?;
+    assert!(matches!(
+        phase1_resp.result,
+        Some(riffdb_client_rust::v1::demote_primary_to_follower_response::Result::Receipt(_))
+    ));
+    drop(raw_client0);
+
+    // Wait for `node1` to catch up the `PrimaryFence` frame before SIGKILLing `node0`.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    proc0.kill_immediate()?;
+    proc0 = NodeProcess::spawn(&node0.server_config_path, node0.grpc_port)?;
+
+    // ------------------------------------------------------------------------
+    // Stage 2: Run `--skip-reattach` switchover with the SAME `(fence_op, promote_op)`
+    // so `node1` promotes at `epoch 2`, then SIGKILL BOTH `node0` and `node1`!
+    // ------------------------------------------------------------------------
+    let skip_reattach_json = require_cli_ok(
+        invoke_cli(
+            [
+                "--config".into(),
+                node1.client_config_path.clone().into_os_string(),
+                "--output".into(),
+                "json".into(),
+                "follower".into(),
+                "switchover".into(),
+                "--primary".into(),
+                format!("https://127.0.0.1:{}", node0.grpc_port).into(),
+                "--primary-credential-file".into(),
+                op_cred.clone().into_os_string(),
+                "--target".into(),
+                format!("https://127.0.0.1:{}", node1.grpc_port).into(),
+                "--target-credential-file".into(),
+                op_cred.clone().into_os_string(),
+                "--database-id".into(),
+                db_uuid.clone().into(),
+                "--history-incarnation".into(),
+                "1".into(),
+                "--leadership-epoch".into(),
+                "1".into(),
+                "--hold-id".into(),
+                HOLD_NODE1.into(),
+                "--registration-generation".into(),
+                reg_node1.to_string().into(),
+                "--fence-operation-id".into(),
+                fence_op_str.clone().into(),
+                "--operation-id".into(),
+                promote_op_str.clone().into(),
+                "--skip-reattach".into(),
+            ],
+            None,
+        )?,
+        "switchover --skip-reattach after Phase 1 SIGKILL",
+    )?;
+    assert_eq!(
+        skip_reattach_json["result"]["former_primary_attached"],
+        Value::Bool(false)
+    );
+
+    proc1.kill_immediate()?;
+    proc0.kill_immediate()?;
+    proc1 = NodeProcess::spawn(&node1.server_config_path, node1.grpc_port)?;
+    proc0 = NodeProcess::spawn(&node0.server_config_path, node0.grpc_port)?;
+
+    // ------------------------------------------------------------------------
+    // Stage 3: Retry FULL `follower switchover` (Phases 1-4) with the SAME IDs!
+    // Phase 1 replays on `node0`, Phase 2 replays on `node1` (with `handoff_promotion_receipt`),
+    // Phase 3 registers `HOLD_NODE0_REATTACH`, and Phase 4 attaches `node0` in place!
+    // ------------------------------------------------------------------------
+    let switchover_args = || -> Result<Vec<OsString>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(vec![
+            "--config".into(),
+            node1.client_config_path.clone().into_os_string(),
+            "--output".into(),
+            "json".into(),
+            "follower".into(),
+            "switchover".into(),
+            "--primary".into(),
+            format!("https://127.0.0.1:{}", node0.grpc_port).into(),
+            "--primary-credential-file".into(),
+            op_cred.clone().into_os_string(),
+            "--target".into(),
+            format!("https://127.0.0.1:{}", node1.grpc_port).into(),
+            "--target-credential-file".into(),
+            op_cred.clone().into_os_string(),
+            "--database-id".into(),
+            db_uuid.clone().into(),
+            "--history-incarnation".into(),
+            "1".into(),
+            "--leadership-epoch".into(),
+            "1".into(),
+            "--hold-id".into(),
+            HOLD_NODE1.into(),
+            "--registration-generation".into(),
+            reg_node1.to_string().into(),
+            "--fence-operation-id".into(),
+            fence_op_str.clone().into(),
+            "--operation-id".into(),
+            promote_op_str.clone().into(),
+            "--reattach-hold-id".into(),
+            HOLD_NODE0_REATTACH.into(),
+            "--reattach-trust-root-path".into(),
+            ws.ca_cert_path.to_str().ok_or("utf8")?.into(),
+            "--reattach-credential-path".into(),
+            repl_cred.to_str().ok_or("utf8")?.into(),
+        ])
+    };
+
+    let full_retry_json = require_cli_ok(
+        invoke_cli(switchover_args()?, None)?,
+        "full switchover retry after Phase 2 SIGKILL",
+    )?;
+    assert_eq!(
+        full_retry_json["result"]["status"].as_str(),
+        Some("switched_over")
+    );
+    assert_eq!(
+        full_retry_json["result"]["former_primary_attached"],
+        Value::Bool(true)
+    );
+
+    // ------------------------------------------------------------------------
+    // Stage 4: Simulate lost HTTP/2 response on Phase 4 (`CompleteAttachment`)!
+    // Re-running the EXACT same `follower switchover` command when `node0` is ALREADY
+    // an attached follower MUST succeed idempotently (both in-memory AND after SIGKILL restart)!
+    // ------------------------------------------------------------------------
+    let post_attach_in_mem = require_cli_ok(
+        invoke_cli(switchover_args()?, None)?,
+        "post-attachment idempotent switchover retry (in-memory)",
+    )?;
+    assert_eq!(
+        post_attach_in_mem["result"]["former_primary_attached"],
+        Value::Bool(true)
+    );
+
+    proc0.kill_immediate()?;
+    proc1.kill_immediate()?;
+    proc1 = NodeProcess::spawn(&node1.server_config_path, node1.grpc_port)?;
+    proc0 = NodeProcess::spawn(&node0.server_config_path, node0.grpc_port)?;
+
+    let post_attach_restarted = require_cli_ok(
+        invoke_cli(switchover_args()?, None)?,
+        "post-attachment idempotent switchover retry (after SIGKILL restart)",
+    )?;
+    assert_eq!(
+        post_attach_restarted["result"]["former_primary_attached"],
+        Value::Bool(true)
+    );
+
+    // Negative interface-safety checks on attached `node0`:
+    // (a) Unauthorized role credential MUST fail closed (`authorization_denied`)!
+    let mut unauth_args = switchover_args()?;
+    if let Some(pos) = unauth_args
+        .iter()
+        .position(|a| a == "--primary-credential-file")
+    {
+        unauth_args[pos + 1] = app_v1.role_credential_path.clone().into_os_string();
+    }
+    let unauth_exit = invoke_cli(unauth_args, None)?;
+    assert!(
+        !unauth_exit.status.success(),
+        "unauthorized post-attachment switchover replay must fail closed"
+    );
+
+    // (b) Conflicting `--fence-operation-id` MUST fail closed!
+    let other_fence = format_uuid_v7_test(riffdb_client_rust::generate_request_id()?.as_bytes());
+    let mut conflict_args = switchover_args()?;
+    if let Some(pos) = conflict_args
+        .iter()
+        .position(|a| a == "--fence-operation-id")
+    {
+        conflict_args[pos + 1] = other_fence.into();
+    }
+    let conflict_exit = invoke_cli(conflict_args, None)?;
+    assert!(
+        !conflict_exit.status.success(),
+        "conflicting fence_operation_id on attached former primary must fail closed"
+    );
+
+    wait_for_follower_caught_up(
+        "c4-final-n0",
+        &node1.client_config_path,
+        &node0.client_config_path,
+        "1",
+    )
+    .await?;
+
+    proc0.shutdown()?;
+    proc1.shutdown()?;
+    Ok(())
+}
+
+fn format_uuid_v7_test(bytes: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn hex_decode_16(hex: &str) -> [u8; 16] {
+    let mut out = [0_u8; 16];
+    let bytes = hex.as_bytes();
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = match bytes[idx * 2] {
+            b'0'..=b'9' => bytes[idx * 2] - b'0',
+            b'a'..=b'f' => bytes[idx * 2] - b'a' + 10,
+            b'A'..=b'F' => bytes[idx * 2] - b'A' + 10,
+            _ => 0,
+        };
+        let lo = match bytes[idx * 2 + 1] {
+            b'0'..=b'9' => bytes[idx * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[idx * 2 + 1] - b'a' + 10,
+            b'A'..=b'F' => bytes[idx * 2 + 1] - b'A' + 10,
+            _ => 0,
+        };
+        *slot = (hi << 4) | lo;
+    }
+    out
 }

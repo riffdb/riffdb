@@ -19,7 +19,7 @@ use riffdb_client_rust::{
 use riffdb_config::{
     CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{EffectiveConfig, Environment};
 use crate::credential::{CredentialError, normal_credential, retain_normal_token};
@@ -37,6 +37,21 @@ const STAGE_CATCHUP_TIMEOUT: Duration = Duration::from_secs(60);
 const STAGE_FENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const STAGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 const PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(20);
+const STAGE_DIR_PREFIX: &str = ".riffdb-online-upgrade-";
+const STAGE_META_FILE: &str = "stage-meta.json";
+const MAX_STAGE_SWEEP_DIRS: usize = 64;
+const MAX_STAGE_META_BYTES: u64 = 4_096;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnlineUpgradeStageMetaV1 {
+    database_id: String,
+    history_incarnation: u64,
+    leadership_epoch: u64,
+    hold_id: String,
+    registration_generation: u64,
+    stage_pid: Option<u32>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct FormatIdentitySummary {
@@ -764,7 +779,9 @@ pub(crate) async fn online_storage_upgrade(
             "database_path has no parent directory",
         );
     };
-    let stage_dir = db_parent.join(format!(".riffdb-online-upgrade-{stage_hex}"));
+    sweep_orphaned_online_upgrade_stages(db_parent, &mut primary_client, &metadata).await;
+
+    let stage_dir = db_parent.join(format!("{STAGE_DIR_PREFIX}{stage_hex}"));
     let stage_data_dir = stage_dir.join("data");
     let stage_backups_dir = stage_dir.join("backups");
     let stage_projections_dir = stage_dir.join("projections");
@@ -919,9 +936,29 @@ pub(crate) async fn online_storage_upgrade(
             );
         }
     };
+    let stage_meta_path = stage_dir.join(STAGE_META_FILE);
+    let _ = write_stage_meta(
+        &stage_meta_path,
+        &OnlineUpgradeStageMetaV1 {
+            database_id: database_id_str.clone(),
+            history_incarnation,
+            leadership_epoch: args.leadership_epoch.get(),
+            hold_id: hold_id_hex.clone(),
+            registration_generation,
+            stage_pid: None,
+        },
+    );
 
     let Ok(stage_port) = reserve_loopback_port() else {
-        let _ = fs::remove_dir_all(&stage_dir);
+        abort_pre_fence_stage(
+            None,
+            &mut primary_client,
+            &metadata,
+            &target_selection,
+            registration_generation,
+            &stage_dir,
+        )
+        .await;
         return local_error(
             identity,
             "loopback_port_unavailable",
@@ -947,7 +984,15 @@ pub(crate) async fn online_storage_upgrade(
         &hold_id_hex,
     );
     if write_protected_0600(&stage_cfg_path, stage_toml.as_bytes()).is_err() {
-        let _ = fs::remove_dir_all(&stage_dir);
+        abort_pre_fence_stage(
+            None,
+            &mut primary_client,
+            &metadata,
+            &target_selection,
+            registration_generation,
+            &stage_dir,
+        )
+        .await;
         return local_error(
             identity,
             "stage_config_write_failed",
@@ -958,7 +1003,15 @@ pub(crate) async fn online_storage_upgrade(
     let mut stage_daemon = match StageDaemon::spawn(candidate_binary, &stage_cfg_path) {
         Ok(daemon) => daemon,
         Err(_) => {
-            let _ = fs::remove_dir_all(&stage_dir);
+            abort_pre_fence_stage(
+                None,
+                &mut primary_client,
+                &metadata,
+                &target_selection,
+                registration_generation,
+                &stage_dir,
+            )
+            .await;
             return local_error(
                 identity,
                 "candidate_spawn_failed",
@@ -966,17 +1019,42 @@ pub(crate) async fn online_storage_upgrade(
             );
         }
     };
+    let _ = write_stage_meta(
+        &stage_meta_path,
+        &OnlineUpgradeStageMetaV1 {
+            database_id: database_id_str.clone(),
+            history_incarnation,
+            leadership_epoch: args.leadership_epoch.get(),
+            hold_id: hold_id_hex.clone(),
+            registration_generation,
+            stage_pid: stage_daemon.pid(),
+        },
+    );
     if let Err(reason) = stage_daemon.wait_ready().await {
-        stage_daemon.kill_and_reap();
-        let _ = fs::remove_dir_all(&stage_dir);
+        abort_pre_fence_stage(
+            Some(&mut stage_daemon),
+            &mut primary_client,
+            &metadata,
+            &target_selection,
+            registration_generation,
+            &stage_dir,
+        )
+        .await;
         return local_error(identity, "candidate_startup_failed", reason);
     }
 
     let Ok(follower_effective) =
         build_stage_client_config(config, primary_tls, trust_root, &stage_endpoint)
     else {
-        stage_daemon.kill_and_reap();
-        let _ = fs::remove_dir_all(&stage_dir);
+        abort_pre_fence_stage(
+            Some(&mut stage_daemon),
+            &mut primary_client,
+            &metadata,
+            &target_selection,
+            registration_generation,
+            &stage_dir,
+        )
+        .await;
         return local_error(
             identity,
             "stage_tls_invalid",
@@ -986,8 +1064,31 @@ pub(crate) async fn online_storage_upgrade(
     let mut follower_client = match connect_client(&follower_effective).await {
         Ok(client) => client,
         Err(error) => {
-            stage_daemon.kill_and_reap();
-            let _ = fs::remove_dir_all(&stage_dir);
+            if stage_daemon.has_exited() {
+                abort_pre_fence_stage(
+                    Some(&mut stage_daemon),
+                    &mut primary_client,
+                    &metadata,
+                    &target_selection,
+                    registration_generation,
+                    &stage_dir,
+                )
+                .await;
+                return local_error(
+                    identity,
+                    "stage_daemon_exited",
+                    "stage candidate follower exited unexpectedly before catch-up verification",
+                );
+            }
+            abort_pre_fence_stage(
+                Some(&mut stage_daemon),
+                &mut primary_client,
+                &metadata,
+                &target_selection,
+                registration_generation,
+                &stage_dir,
+            )
+            .await;
             return client_error(identity, &error);
         }
     };
@@ -997,6 +1098,22 @@ pub(crate) async fn online_storage_upgrade(
     let mut observed_polls = 0_u32;
     loop {
         tokio::time::sleep(Duration::from_millis(45)).await;
+        if stage_daemon.has_exited() {
+            abort_pre_fence_stage(
+                Some(&mut stage_daemon),
+                &mut primary_client,
+                &metadata,
+                &target_selection,
+                registration_generation,
+                &stage_dir,
+            )
+            .await;
+            return local_error(
+                identity,
+                "stage_daemon_exited",
+                "stage candidate follower exited unexpectedly during online catch-up",
+            );
+        }
         observed_polls = observed_polls.saturating_add(1);
         let Ok(p_req) = next_req_id() else { break };
         let Ok(f_req) = next_req_id() else { break };
@@ -1010,7 +1127,15 @@ pub(crate) async fn online_storage_upgrade(
             .await
         else {
             if Instant::now() >= catchup_deadline {
-                stage_daemon.kill_and_reap();
+                abort_pre_fence_stage(
+                    Some(&mut stage_daemon),
+                    &mut primary_client,
+                    &metadata,
+                    &target_selection,
+                    registration_generation,
+                    &stage_dir,
+                )
+                .await;
                 return local_error(
                     identity,
                     "primary_health_failed",
@@ -1028,8 +1153,32 @@ pub(crate) async fn online_storage_upgrade(
             )
             .await
         else {
+            if stage_daemon.has_exited() {
+                abort_pre_fence_stage(
+                    Some(&mut stage_daemon),
+                    &mut primary_client,
+                    &metadata,
+                    &target_selection,
+                    registration_generation,
+                    &stage_dir,
+                )
+                .await;
+                return local_error(
+                    identity,
+                    "stage_daemon_exited",
+                    "stage candidate follower exited unexpectedly during online catch-up",
+                );
+            }
             if Instant::now() >= catchup_deadline {
-                stage_daemon.kill_and_reap();
+                abort_pre_fence_stage(
+                    Some(&mut stage_daemon),
+                    &mut primary_client,
+                    &metadata,
+                    &target_selection,
+                    registration_generation,
+                    &stage_dir,
+                )
+                .await;
                 return local_error(
                     identity,
                     "stage_catchup_timeout",
@@ -1047,7 +1196,15 @@ pub(crate) async fn online_storage_upgrade(
             break;
         }
         if Instant::now() >= catchup_deadline {
-            stage_daemon.kill_and_reap();
+            abort_pre_fence_stage(
+                Some(&mut stage_daemon),
+                &mut primary_client,
+                &metadata,
+                &target_selection,
+                registration_generation,
+                &stage_dir,
+            )
+            .await;
             return local_error(
                 identity,
                 "stage_catchup_timeout",
@@ -1060,21 +1217,45 @@ pub(crate) async fn online_storage_upgrade(
     let fence_op_id = match generate_request_id() {
         Ok(id) => id.into_bytes(),
         Err(error) => {
-            stage_daemon.kill_and_reap();
+            abort_pre_fence_stage(
+                Some(&mut stage_daemon),
+                &mut primary_client,
+                &metadata,
+                &target_selection,
+                registration_generation,
+                &stage_dir,
+            )
+            .await;
             return client_error(identity, &ClientError::IdentifierGeneration(error));
         }
     };
     let promote_op_id = match generate_request_id() {
         Ok(id) => id.into_bytes(),
         Err(error) => {
-            stage_daemon.kill_and_reap();
+            abort_pre_fence_stage(
+                Some(&mut stage_daemon),
+                &mut primary_client,
+                &metadata,
+                &target_selection,
+                registration_generation,
+                &stage_dir,
+            )
+            .await;
             return client_error(identity, &ClientError::IdentifierGeneration(error));
         }
     };
     let fence_req_id = match next_req_id() {
         Ok(id) => id,
         Err(error) => {
-            stage_daemon.kill_and_reap();
+            abort_pre_fence_stage(
+                Some(&mut stage_daemon),
+                &mut primary_client,
+                &metadata,
+                &target_selection,
+                registration_generation,
+                &stage_dir,
+            )
+            .await;
             return client_error(identity, &error);
         }
     };
@@ -1099,7 +1280,15 @@ pub(crate) async fn online_storage_upgrade(
     let Some(v1::fence_replication_primary_response::Result::Receipt(fence_receipt)) =
         fence_resp.result
     else {
-        stage_daemon.kill_and_reap();
+        abort_pre_fence_stage(
+            Some(&mut stage_daemon),
+            &mut primary_client,
+            &metadata,
+            &target_selection,
+            registration_generation,
+            &stage_dir,
+        )
+        .await;
         return local_error(
             identity,
             "primary_fence_refused",
@@ -1489,6 +1678,17 @@ impl StageDaemon {
         Ok(())
     }
 
+    fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    fn has_exited(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        !matches!(child.try_wait(), Ok(None))
+    }
+
     fn kill_and_reap(&mut self) {
         self.stdin.take();
         if let Some(mut child) = self.child.take() {
@@ -1496,6 +1696,199 @@ impl StageDaemon {
             let _ = child.wait();
         }
     }
+}
+
+fn write_stage_meta(path: &Path, meta: &OnlineUpgradeStageMetaV1) -> io::Result<()> {
+    let bytes = serde_json::to_vec(meta).map_err(|_| io::Error::other("serialize stage meta"))?;
+    write_protected_0600(path, &bytes)
+}
+
+async fn abort_pre_fence_stage(
+    stage_daemon: Option<&mut StageDaemon>,
+    primary_client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+    target: &v1::ReplicationFollowerTarget,
+    registration_generation: u64,
+    stage_dir: &Path,
+) {
+    if let Some(daemon) = stage_daemon {
+        daemon.kill_and_reap();
+    }
+    retire_stage_follower_best_effort(primary_client, metadata, target, registration_generation)
+        .await;
+    let _ = fs::remove_dir_all(stage_dir);
+}
+
+async fn retire_stage_follower_best_effort(
+    primary_client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+    target: &v1::ReplicationFollowerTarget,
+    registration_generation: u64,
+) {
+    if registration_generation == 0 {
+        return;
+    }
+    let Ok(req_id) = next_req_id() else {
+        return;
+    };
+    let _ = primary_client
+        .retire_follower(
+            v1::RetireFollowerRequest {
+                request_id: req_id,
+                target: Some(target.clone()),
+                registration_generation,
+            },
+            metadata,
+        )
+        .await;
+}
+
+async fn sweep_orphaned_online_upgrade_stages(
+    db_parent: &Path,
+    primary_client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+) {
+    let Ok(entries) = fs::read_dir(db_parent) else {
+        return;
+    };
+    for entry in entries.take(MAX_STAGE_SWEEP_DIRS).flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(STAGE_DIR_PREFIX) {
+            continue;
+        }
+        let dir = entry.path();
+        let retained_dir = dir.join("predecessor-retained");
+        if retained_dir.is_dir()
+            && fs::read_dir(&retained_dir).is_ok_and(|mut iter| iter.next().is_some())
+        {
+            // Never remove a stage directory that already retained predecessor files!
+            continue;
+        }
+        let meta_path = dir.join(STAGE_META_FILE);
+        if let Ok(mut meta_file) = fs::File::open(&meta_path) {
+            let mut raw = Vec::new();
+            if std::io::Read::by_ref(&mut meta_file)
+                .take(MAX_STAGE_META_BYTES + 1)
+                .read_to_end(&mut raw)
+                .is_ok()
+                && (raw.len() as u64) <= MAX_STAGE_META_BYTES
+                && let Ok(meta) = serde_json::from_slice::<OnlineUpgradeStageMetaV1>(&raw)
+            {
+                if let Some(pid) = meta.stage_pid {
+                    kill_orphaned_stage_pid_if_matching(pid, &dir);
+                }
+                if let (Some(db_id), Some(hold_id)) = (
+                    parse_hyphenated_uuid_16(&meta.database_id),
+                    decode_hex_16(&meta.hold_id),
+                ) {
+                    let target = v1::ReplicationFollowerTarget {
+                        database_id: db_id.to_vec(),
+                        history_incarnation: meta.history_incarnation,
+                        leadership_epoch: meta.leadership_epoch,
+                        hold_id: hold_id.to_vec(),
+                    };
+                    retire_stage_follower_best_effort(
+                        primary_client,
+                        metadata,
+                        &target,
+                        meta.registration_generation,
+                    )
+                    .await;
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn kill_orphaned_stage_pid_if_matching(pid: u32, stage_dir: &Path) {
+    if pid <= 1 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline_path = format!("/proc/{pid}/cmdline");
+        let Ok(mut f) = fs::File::open(cmdline_path) else {
+            return;
+        };
+        let mut cmdline = Vec::new();
+        if std::io::Read::by_ref(&mut f)
+            .take(MAX_STAGE_META_BYTES)
+            .read_to_end(&mut cmdline)
+            .is_err()
+        {
+            return;
+        }
+        let needle = stage_dir.to_string_lossy();
+        let cmdline_text = String::from_utf8_lossy(&cmdline);
+        if !cmdline_text.contains(needle.as_ref()) {
+            return;
+        }
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let _ = ProcessCommand::new(kill_bin)
+            .args(["-KILL", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stage_dir;
+    }
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0_u8; 16];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = decode_hex_nibble(bytes[idx * 2])?;
+        let lo = decode_hex_nibble(bytes[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn parse_hyphenated_uuid_16(uuid: &str) -> Option<[u8; 16]> {
+    if uuid.len() != 36 {
+        return None;
+    }
+    let b = uuid.as_bytes();
+    if b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    let mut compact = String::with_capacity(32);
+    for (i, ch) in uuid.chars().enumerate() {
+        if !matches!(i, 8 | 13 | 18 | 23) {
+            compact.push(ch);
+        }
+    }
+    decode_hex_16(&compact)
 }
 
 impl Drop for StageDaemon {

@@ -539,6 +539,335 @@ fn compatible_advance_refusal_upgrade_check_and_online_epoch_staging_end_to_end(
     Ok(())
 }
 
+// req: AFC-014, REC-001
+#[test]
+fn online_upgrade_stage_sigkill_aborts_fast_cleans_up_and_retries_cleanly() -> TestResult<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-online-upgrade-crash-")
+        .tempdir()?;
+    let work = temp.path();
+    let bins = Binaries::resolve(work)?;
+    let certs = TlsMaterial::copy_from_fixtures(work)?;
+
+    let primary_port = reserve_loopback_port()?;
+    let primary_endpoint = format!("https://127.0.0.1:{primary_port}");
+    let primary_dir = work.join("primary");
+    fs::create_dir_all(&primary_dir)?;
+    fs::set_permissions(&primary_dir, fs::Permissions::from_mode(0o700))?;
+    let primary_cfg = write_primary_config(&primary_dir, primary_port, &certs)?;
+    let primary_db = primary_dir.join("data/default.redb");
+
+    let mut primary = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+    primary.wait_ready()?;
+    let primary_pid = primary.pid().ok_or_else(|| err("missing primary pid"))?;
+
+    let admin_cred = work.join("admin.credential");
+    bootstrap_admin(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+    )?;
+
+    let contract_file = work.join("contract.riff");
+    fs::write(&contract_file, CONTRACT_SOURCE)?;
+    let deploy = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &["contract", "deploy", path_str(&contract_file)?],
+    )?;
+    assert_eq!(deploy["ok"], true);
+
+    for idx in 1..=20_u64 {
+        execute_upsert(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            idx,
+        )?;
+    }
+
+    let fence_cred = work.join("fence-admin.credential");
+    create_service_capability(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        "fence-operator-crash-test",
+        &[
+            json!({"type": "read_health"}),
+            json!({"type": "read_statistics"}),
+            json!({"type": "create_capability"}),
+            json!({"type": "administer_capabilities"}),
+            json!({"type": "fence_replication_primary"}),
+        ],
+        &fence_cred,
+    )?;
+
+    // Build a candidate wrapper that starts real `riffdbd`, lets it bootstrap and emit
+    // readiness, and delivers SIGKILL mid-catch-up.
+    let ready_log = work.join("stage-ready.log");
+    let crashing_candidate = work.join("crashing-riffdbd.sh");
+    let script = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "rm -f {ready_log:?}\n",
+            "{riffdbd:?} \"$@\" > {ready_log:?} &\n",
+            "child=$!\n",
+            "while [ ! -s {ready_log:?} ]; do sleep 0.01; done\n",
+            "cat {ready_log:?}\n",
+            "sleep 0.06\n",
+            "kill -KILL \"$child\" 2>/dev/null || true\n",
+            "wait \"$child\"\n",
+        ),
+        ready_log = ready_log,
+        riffdbd = bins.riffdbd,
+    );
+    fs::write(&crashing_candidate, script.as_bytes())?;
+    fs::set_permissions(&crashing_candidate, fs::Permissions::from_mode(0o700))?;
+
+    // Start continuous foreground writers during the crashed attempt; none may fail!
+    let stop_bg = Arc::new(AtomicBool::new(false));
+    let bg_committed = Arc::new(AtomicU64::new(20));
+    let bg_failures = Arc::new(AtomicU64::new(0));
+    let bg_handle = {
+        let stop = Arc::clone(&stop_bg);
+        let committed = Arc::clone(&bg_committed);
+        let failures = Arc::clone(&bg_failures);
+        let cli = bins.riffdb.clone();
+        let cwd = work.to_path_buf();
+        let ep = primary_endpoint.clone();
+        let ca = certs.ca_pem.clone();
+        let cred = admin_cred.clone();
+        thread::spawn(move || {
+            let mut next = 21_u64;
+            while !stop.load(Ordering::Acquire) && next <= 80 {
+                if execute_upsert(&cli, &cwd, &ep, &ca, &cred, next).is_ok() {
+                    committed.store(next, Ordering::Release);
+                    next += 1;
+                    thread::sleep(Duration::from_millis(25));
+                } else {
+                    failures.fetch_add(1, Ordering::AcqRel);
+                    break;
+                }
+            }
+        })
+    };
+
+    // Pass `--max-cutover-lag 0` while foreground writes stream, and spawn the CLI with an 8s ceiling
+    // so an unpatched 60s hang fails immediately (`RED`).
+    let crash_start = Instant::now();
+    let mut crashed_cli = Command::new(&bins.riffdb)
+        .current_dir(work)
+        .env_remove("RIFFDB_CONFIG")
+        .env_remove("RIFFDB_ENDPOINT")
+        .env_remove("RIFFDB_CREDENTIAL_FILE")
+        .env_remove("RIFFDB_DATABASE")
+        .args([
+            "--output",
+            "json",
+            "--endpoint",
+            &primary_endpoint,
+            "--tls-trust-root",
+            path_str(&certs.ca_pem)?,
+            "--tls-server-name",
+            "127.0.0.1",
+            "--database",
+            "default",
+            "--credential-file",
+            path_str(&fence_cred)?,
+            "storage",
+            "upgrade",
+            "--online",
+            "--database-path",
+            path_str(&primary_db)?,
+            "--candidate-binary",
+            path_str(&crashing_candidate)?,
+            "--server-config",
+            path_str(&primary_cfg)?,
+            "--max-cutover-lag",
+            "0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let crash_deadline = Instant::now() + Duration::from_secs(8);
+    let exited_in_time = loop {
+        if crashed_cli.try_wait()?.is_some() {
+            break true;
+        }
+        if Instant::now() >= crash_deadline {
+            let _ = crashed_cli.kill();
+            break false;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    let crash_out = crashed_cli.wait_with_output()?;
+    let crash_elapsed = crash_start.elapsed();
+    stop_bg.store(true, Ordering::Release);
+    let _ = bg_handle.join();
+
+    assert!(
+        exited_in_time && crash_elapsed < Duration::from_secs(8),
+        "SIGKILL of stage riffdbd must abort storage upgrade --online immediately without hanging 60s (elapsed={crash_elapsed:?})"
+    );
+    assert_eq!(
+        bg_failures.load(Ordering::Acquire),
+        0,
+        "crashed stage upgrade must cause zero foreground write failures on primary"
+    );
+    let crash_json: Value = serde_json::from_slice(&crash_out.stdout)?;
+    assert_eq!(crash_json["ok"], false, "{crash_json}");
+    assert_eq!(
+        crash_json["error"]["code"], "stage_daemon_exited",
+        "expected stage_daemon_exited error code, got: {crash_json}"
+    );
+
+    let data_dir = primary_dir.join("data");
+    let leaked_stage_dirs: Vec<_> = fs::read_dir(&data_dir)?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".riffdb-online-upgrade-")
+        })
+        .collect();
+    assert!(
+        leaked_stage_dirs.is_empty(),
+        "pre-fence stage crash must clean up .riffdb-online-upgrade-* directories, found: {leaked_stage_dirs:?}"
+    );
+
+    let post_crash_status = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &["follower", "status"],
+    )?;
+    assert_eq!(
+        post_crash_status["result"]["registered_followers"], 0,
+        "pre-fence stage crash must retire its hold_id on primary: {post_crash_status}"
+    );
+
+    // Simulate a second crash mode: CLI orchestrator itself was SIGKILLed after registering a
+    // stage hold_id and writing `stage-meta.json` inside an unswapped `.riffdb-online-upgrade-*` dir.
+    let database_id = read_live_journal_database_id(&primary_db)?.to_string();
+    let orphan_hold_id = "deadbeefdeadbeefdeadbeefdeadbeef";
+    let orphan_reg = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &fence_cred,
+        &[
+            "follower",
+            "register",
+            "--database-id",
+            &database_id,
+            "--history-incarnation",
+            "1",
+            "--leadership-epoch",
+            "1",
+            "--hold-id",
+            orphan_hold_id,
+            "--hold-budget-sequences",
+            "100000",
+        ],
+    )?;
+    assert_eq!(orphan_reg["ok"], true, "{orphan_reg}");
+    let orphan_gen: u64 = orphan_reg["result"]["registration_generation"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .or_else(|| orphan_reg["result"]["registration_generation"].as_u64())
+        .ok_or_else(|| err(format!("missing registration_generation in {orphan_reg}")))?;
+    let orphan_dir = data_dir.join(".riffdb-online-upgrade-deadbeef00000000deadbeef00000000");
+    fs::create_dir_all(orphan_dir.join("predecessor-retained"))?;
+    fs::set_permissions(&orphan_dir, fs::Permissions::from_mode(0o700))?;
+    let orphan_meta = json!({
+        "database_id": database_id,
+        "history_incarnation": 1_u64,
+        "leadership_epoch": 1_u64,
+        "hold_id": orphan_hold_id,
+        "registration_generation": orphan_gen,
+        "stage_pid": null,
+    });
+    write_mode_0600(
+        &orphan_dir.join("stage-meta.json"),
+        serde_json::to_vec(&orphan_meta)?.as_slice(),
+    )?;
+
+    let before_retry_status = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &["follower", "status"],
+    )?;
+    assert_eq!(before_retry_status["result"]["registered_followers"], 1);
+
+    // Retry `riffdb storage upgrade --online` with the real `riffdbd` candidate binary!
+    let retry_upgrade = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &fence_cred,
+        &[
+            "storage",
+            "upgrade",
+            "--online",
+            "--database-path",
+            path_str(&primary_db)?,
+            "--candidate-binary",
+            path_str(&bins.riffdbd)?,
+            "--server-config",
+            path_str(&primary_cfg)?,
+            "--predecessor-pid",
+            &primary_pid.to_string(),
+        ],
+    )?;
+    assert_eq!(retry_upgrade["ok"], true, "{retry_upgrade}");
+    assert_eq!(retry_upgrade["result"]["status"], "upgraded_online");
+    primary.disarm();
+
+    assert!(
+        !orphan_dir.exists(),
+        "retry of storage upgrade --online must sweep unswapped orphan staging directory"
+    );
+
+    // Boot upgraded primary on swapped database and verify RPO = 0 across all committed rows!
+    let mut upgraded = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+    upgraded.wait_ready()?;
+    let final_committed = bg_committed.load(Ordering::Acquire);
+    assert!(final_committed >= 21);
+    for idx in 1..=final_committed {
+        let entity = get_account(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            idx,
+        )?;
+        assert_eq!(
+            entity["result"]["status"], "found",
+            "account {idx} missing after crash-retry online upgrade: {entity}"
+        );
+    }
+    upgraded.stop()?;
+    Ok(())
+}
+
 fn execute_upsert(
     cli: &Path,
     cwd: &Path,

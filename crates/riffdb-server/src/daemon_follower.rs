@@ -147,13 +147,14 @@ async fn start_inner(
             .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
             .map_err(|error| DaemonError::Replication(storage(error)))?;
     let jobs = BootstrapReceiverJobs::from_repository(repository.clone());
-    let opening = open_managed(
+    let opening = open_managed_with_maintenance(
         &jobs,
         repository,
         peer.as_ref(),
         database.database_path().to_path_buf(),
         inputs,
         source,
+        Some(&maintenance_storage),
     );
     let opened = if let Some(sig) = signal {
         tokio::select! {
@@ -233,6 +234,13 @@ async fn start_inner(
         .replication()
         .auto_failover
         .then(|| Arc::clone(&promotion));
+    let demotion_replay = crate::replication_role_state::load_verified_role_state(
+        database.database_path(),
+        database.alias(),
+    )
+    .ok()
+    .flatten()
+    .and_then(|role| crate::replication_role_state::resolve_demotion_replay_evidence(&role));
     let service = crate::process_graph::RunningFollowerService::start_with_epoch_vote(
         evidence,
         reads,
@@ -250,6 +258,7 @@ async fn start_inner(
         lifecycle,
         Some(promotion),
         Some(epoch_vote),
+        demotion_replay,
     );
     let service = match service {
         Ok(service) => service,
@@ -292,6 +301,7 @@ pub(super) async fn connect(
     ))
 }
 
+#[cfg(test)]
 pub(super) async fn open_managed(
     jobs: &BootstrapReceiverJobs,
     repository: RedbBootstrapReceiverRepository,
@@ -299,6 +309,19 @@ pub(super) async fn open_managed(
     path: PathBuf,
     inputs: StartupValidationInputs,
     source: &FollowerSourceConfig,
+) -> Result<FollowerReceiver, ReplicationFailure> {
+    open_managed_with_maintenance(jobs, repository, peer, path, inputs, source, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn open_managed_with_maintenance(
+    jobs: &BootstrapReceiverJobs,
+    repository: RedbBootstrapReceiverRepository,
+    peer: &dyn ReplicationSourcePort,
+    path: PathBuf,
+    inputs: StartupValidationInputs,
+    source: &FollowerSourceConfig,
+    maintenance_storage: Option<&crate::maintenance_adapter::SharedMaintenanceStorage>,
 ) -> Result<FollowerReceiver, ReplicationFailure> {
     let probe_path = path.clone();
     let exists = tokio::task::spawn_blocking(move || match fs::symlink_metadata(probe_path) {
@@ -325,6 +348,22 @@ pub(super) async fn open_managed(
             Ok(receiver) => return Ok(receiver),
             Err(error) => {
                 jobs.drain().await.map_err(storage)?;
+                if let Some(maint) = maintenance_storage
+                    && try_repoint_follower_across_switchover(maint, peer, source)
+                        .await
+                        .unwrap_or(false)
+                {
+                    return jobs
+                        .reopen_follower(
+                            path.clone(),
+                            inputs.clone(),
+                            source.lineage,
+                            source.hold,
+                            None,
+                        )
+                        .await
+                        .map_err(storage);
+                }
                 // Only a retained complete transfer may attempt the existing
                 // candidate-publication recovery. The publisher still checks its
                 // exact fence, inode bindings and non-regressing follower target.
@@ -375,6 +414,81 @@ pub(super) async fn open_managed(
 }
 fn storage(error: StorageError) -> ReplicationFailure {
     ReplicationFailure::Source(riffdb_storage_api::ChangelogCursorErrorV3::from(error).into())
+}
+
+async fn try_repoint_follower_across_switchover(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    peer: &dyn ReplicationSourcePort,
+    source: &FollowerSourceConfig,
+) -> Result<bool, ReplicationFailure> {
+    let maint_read = maintenance_storage.clone();
+    let local_opt = tokio::task::spawn_blocking(move || {
+        let slot = maint_read.lock().ok()?;
+        let owner = slot.ordinary_ref().ok()?;
+        owner.read_attached_follower_history_state().ok().flatten()
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?;
+    let Some(local_history) = local_opt else {
+        return Ok(false);
+    };
+    if local_history.lineage().database_id() != source.lineage.database_id()
+        || local_history.lineage().history_incarnation() != source.lineage.history_incarnation()
+        || local_history.lineage().leadership_epoch() >= source.lineage.leadership_epoch()
+    {
+        return Ok(false);
+    }
+    let tail_req = ReplicationRequest {
+        database_id: source.lineage.database_id(),
+        history_incarnation: source.lineage.history_incarnation(),
+        leadership_epoch: source.lineage.leadership_epoch().get(),
+        phase: ReplicationPhase::Tail,
+        after_sequence: local_history.tail().sequence().get(),
+        after_hash: local_history.tail().history_hash(),
+        after_frontier: local_history.tail().frontier(),
+        readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
+        catalog_digest: source.lineage.catalog_digest(),
+        maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: MAX_STAGED_COMMANDS as u64,
+        max_catalog_version: riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
+    };
+    let mut stream = match peer.open(tail_req).await {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    let first_item = tokio::time::timeout(Duration::from_secs(10), stream.next_item())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+    drop(stream);
+    let Some(riffdb_service::ReplicationItem::Frame(frame_bytes)) = first_item else {
+        return Ok(false);
+    };
+    let Ok(frame) = ChangelogFrameV3::decode(&frame_bytes) else {
+        return Ok(false);
+    };
+    let Some(anchor_receipt) = frame.receipts().first() else {
+        return Ok(false);
+    };
+    if anchor_receipt.attribution() != riffdb_storage_api::ChangelogAttributionV3::Promotion {
+        return Ok(false);
+    }
+    let Ok(encoded_anchor) = anchor_receipt.encode() else {
+        return Ok(false);
+    };
+    let maint_write = maintenance_storage.clone();
+    let new_lineage = source.lineage;
+    let advanced = tokio::task::spawn_blocking(move || {
+        let mut slot = maint_write.lock().ok()?;
+        let mut owner = slot.ordinary_mut().ok()?;
+        owner
+            .advance_attached_follower_to_switchover_anchor(new_lineage, &encoded_anchor)
+            .ok()
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?;
+    Ok(advanced.is_some())
 }
 
 #[cfg(test)]

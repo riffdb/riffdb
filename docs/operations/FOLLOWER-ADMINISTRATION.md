@@ -200,9 +200,16 @@ riffdb --config ./follower-operator.toml --output json follower switchover \
 `--target` at `leadership_epoch + 1` while preserving `history_incarnation` (so
 event consumers and query cursors remain valid), registers `--reattach-hold-id` on
 the promoted primary, and converts `--primary` in place into an attached follower
-at `S_handoff + 1` via delta catch-up without disk wipe or re-bootstrap. Uncoordinated
-crash or quorum failover (`riffdb follower failover` or `auto_failover = true`)
-continues to advance `history_incarnation + 1`.
+at `S_handoff + 1` via delta catch-up without disk wipe or re-bootstrap. Pass
+explicit `--fence-operation-id` and `--operation-id` UUIDv7 values to retry an
+interrupted switchover idempotently across any Phase 1–4 crash or lost response,
+including after `--primary` has already converted to follower mode. Additional
+caught-up sibling followers from the predecessor epoch can be repointed to the
+promoted primary at `leadership_epoch + 1` (after registering their `hold_id` on
+the promoted primary) and resume delta replication across the switchover anchor
+without wiping their data volume or re-bootstrapping. Uncoordinated crash or
+quorum failover (`riffdb follower failover` or `auto_failover = true`) continues
+to advance `history_incarnation + 1`.
 
 Success reports the exact applied application sequence, new incarnation and
 leadership epoch, administration sequence and application-sequence RPO.
@@ -222,12 +229,15 @@ up to 4 `standby_endpoints` and up to 4 `read_replica_endpoints` in the driver
 host `[remote]` section (or via `with_standby_clients` and
 `with_read_replica_clients` in Rust):
 
-- When the active primary returns `RDB-REP-0102` (`PrimaryFenced` /
-  `FollowerMode`) or transport unavailability during an idempotent command or
-  query, the client probes configured standby endpoints in order, verifies the
-  active contract identity (`GetActiveContract`), promotes the verified standby
-  channel to active primary, and retries the operation with the original
-  idempotency key.
+- When the active primary returns `RDB-REP-0102` (`PrimaryFenced`),
+  `RDB-REP-0101` (`FollowerMode`), `RDB-PROJECTION-0103`
+  (`FreshnessUnsatisfied` on a causal `read_after_commit` query against a
+  newly demoted primary), or transport unavailability during an idempotent
+  command or query, the client probes configured standby endpoints across
+  bounded jittered backoff passes while switchover promotion completes, verifies
+  the active contract identity (`GetActiveContract` and serving-window ancestry),
+  promotes the verified standby channel to active primary, and retries the
+  operation with the original idempotency key.
 - When `read_replica_endpoints` are configured, read queries that do not require
   `AdmissionHead` consistency route to healthy follower replicas first and fall
   back to the active primary if a replica is unavailable or lags behind a causal

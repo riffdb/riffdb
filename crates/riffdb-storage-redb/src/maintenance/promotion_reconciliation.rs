@@ -179,6 +179,8 @@ impl RedbMaintenanceStorage {
                 .create_file(file.try_clone().map_err(io_unavailable)?)
                 .map_err(database_error)?;
             let read = database.begin_read().map_err(transaction_error)?;
+            let _resolver =
+                crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
             if crate::follower_lifecycle::is_attached(&read)? {
                 None
             } else if let Some(record) = crate::promotion_cutover::current_record(&read)? {
@@ -297,6 +299,8 @@ impl RedbMaintenanceStorage {
                 .create_file(file.try_clone().map_err(io_unavailable)?)
                 .map_err(database_error)?;
             let read = database.begin_read().map_err(transaction_error)?;
+            let _resolver =
+                crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
             binding.validate(&read)?;
             if attempt.phase() != Phase::Succeeded {
                 binding.require_initial_cutover(&read)?;

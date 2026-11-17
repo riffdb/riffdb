@@ -36163,4 +36163,80 @@ work_packages:
     - Persisted CRC32C-verified `<data_dir>/replication-role-state-v1.json` overriding static `ConfigMap` bootstrap roles across restarts, exposed `[server.replication]` settings and role-safe StatefulSet configuration in `release/helm/riffdb`, rewrote `docs/upgrade-removal.md`, and updated `docs/operations/HELM-OPERATIONS.md`, `docs/operations/FOLLOWER-ADMINISTRATION.md`, and `docs/reference/CLI.md`.
     - Added `tests/zero_downtime_evolution/` and CI-wired `scripts/rehearse-rolling-upgrade` proving zero failed foreground requests across online Gate A/B contract migration, `v1`->`v2` application coexistence, 3-node HA rolling binary upgrades, lossless switchover, delta re-attach, and persisted role restarts.
     known_limitations: null
+    follow_ups:
+    - WP-943
+- id: WP-943
+  name: Zero-downtime switchover crash idempotency, sibling follower delta repointing, online storage-upgrade crash cleanup, and 4-SDK live subprocess failover hardening
+  tier: guarantee
+  depends_on:
+  - WP-941
+  - WP-942
+  objective: Harden production crash/retry and multi-SDK failover edge cases across
+    ADR-0351 and ADR-0353 by adding post-attachment idempotent replay for
+    `DemotePrimaryToFollower` across all switchover phases, delta repointing of
+    caught-up sibling followers onto a lossless-promoted primary without
+    re-bootstrap, immediate stage-process crash detection and orphaned hold/staging
+    cleanup in `riffdb storage upgrade --online`, bounded standby switchover
+    failover passes in `StableApplicationClient`, and live concurrent Go,
+    TypeScript, Python, and Rust subprocess SDK + Hosted MCP proof across online
+    contract migration and HA switchover.
+  requirements:
+  - DRV-019
+  - AFC-014
+  - REP-011
+  - REC-001
+  required_adrs:
+  - ADR-0353
+  - ADR-0351
+  - ADR-0352
+  - ADR-0350
+  allowed_paths:
+  - work_packages.yaml
+  - .config/nextest.toml
+  - docs/**
+  - tests/**
+  - clients/**
+  - scripts/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-service/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-driver-host/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-server/**
+  - crates/riffdb-testkit-server/**
+  deliverables:
+  - Persist `demoted_from` switchover evidence in `replication-role-state-v1.json` and expose authorized post-attachment `DemotePrimaryToFollower` replay on attached followers so `riffdb follower switchover` retries idempotently across Phase 1-4 crashes and lost HTTP/2 responses
+  - Serve lossless `Promotion` anchor receipts to caught-up predecessor-epoch followers and advance sibling followers across lossless switchover anchors via delta catch-up without disk wipe or re-bootstrap
+  - Detect stage `riffdbd` process crashes immediately in `riffdb storage upgrade --online`, retire orphaned `hold_id`s, and sweep unswapped `.riffdb-online-upgrade-*` staging directories on abort and retry
+  - Add bounded standby switchover failover passes in `StableApplicationClient` and run live Go, TypeScript, Python, and Rust subprocess SDK clients alongside Hosted MCP across online Gate A/B migration and 3-node HA switchover with zero failed requests
+  acceptance_commands:
+  - cargo test --locked -p riffdb-cli --test online_format_upgrade --all-features
+  - cargo test --locked -p riffdb-testkit-server --test zero_downtime_evolution --all-features
+  - ./scripts/rehearse-rolling-upgrade --binary-dir target/debug
+  - ./scripts/acceptance --wp WP-943
+  - ./scripts/ci-all
+  exit_gate: "`online_format_upgrade`, `zero_downtime_evolution`, `rehearse-rolling-upgrade`, `acceptance --wp WP-943`, and `ci-all` pass with RED-then-GREEN crash/retry proofs and zero failed Go, TypeScript, Python, Rust, or Hosted MCP requests."
+  standing_design_tests:
+    interface_safety: "Post-attachment `DemotePrimaryToFollower` replay requires administrative `PrimaryFence` authority and exact `(fence_operation_id, target, registration_generation)` matching; mismatched retries fail closed."
+    scale: "Caught-up sibling followers repoint onto a lossless-promoted primary in $O(\\text{delta commits})$ without re-bootstrapping."
+  human_review_triggers:
+  - Sibling follower repointing admits an uncoordinated `history_incarnation` change without full re-bootstrap (`REP-005`).
+  - Post-attachment `DemotePrimaryToFollower` replay bypasses `PrimaryFence` authorization or matches a different `fence_operation_id`.
+  closure:
+    status: complete
+    completed_at: '2026-11-16'
+    requirements_satisfied:
+    - DRV-019
+    - AFC-014
+    - REP-011
+    - REC-001
+    evidence: ./scripts/acceptance --wp WP-943 && ./scripts/ci-all
+    decision: Completed end-to-end crash/retry, sibling follower delta repointing, online storage-upgrade SIGKILL cleanup, and 4-SDK live subprocess switchover failover hardening across ADR-0351 and ADR-0353 (`DRV-019`, `AFC-014`, `REP-011`, `REC-001`).
+    decisions_taken:
+    - Persisted `demoted_from` switchover provenance in `replication-role-state-v1.json` and wired authorized `FollowerDemotionReplayCoordinator` replay on attached followers, plus registered `HistoryResolver` sidecars during committed promotion discovery/reconciliation and notified active `StreamChangelog` streams on graceful server shutdown (`REP-011`, `REC-001`).
+    - Extended `ChangelogReceiptCursorV3`, `RedbSourceStore`, and `daemon_follower` so caught-up sibling followers from a predecessor epoch rewind only post-fence source-local audit rows (`<= 4096`) and advance across a lossless switchover `Promotion` anchor via delta catch-up without disk wipe or re-bootstrap (`REP-011`).
+    - Added immediate stage-daemon exit detection (`StageDaemon::has_exited`), orphaned `hold_id` retirement, and unswapped `.riffdb-online-upgrade-*` staging directory sweeps on abort and startup retry in `riffdb storage upgrade --online` (`AFC-014`, `REC-001`).
+    - Added bounded standby switchover backoff passes (`MAX_STANDBY_SWITCHOVER_PASSES = 32`), idle standby reconnect retry in `verify_standby_contract`, and causal `FreshnessUnsatisfied` query standby failover in `StableApplicationClient`, proven by live concurrent Go, TypeScript (`node`), Python (`python3`), and Rust SDK workers alongside Hosted MCP across online Gate A/B migration and 3-node HA switchover with zero failed requests (`DRV-019`, `REP-011`).
+    known_limitations: null
     follow_ups: []

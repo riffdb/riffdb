@@ -184,6 +184,8 @@ fn cursor(
         history: suffix.history.unwrap(),
         sources: suffix.sources().unwrap(),
         current,
+        switchover_handoff: None,
+        emit_anchor_first: false,
         failure: None,
         _provider_metadata: None,
     }

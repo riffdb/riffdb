@@ -7,7 +7,9 @@
 
 #[path = "follower_service.rs"]
 mod follower;
-pub(crate) use follower::{FollowerEpochVoteConfig, RunningFollowerService};
+pub(crate) use follower::{
+    FollowerDemotionReplayEvidence, FollowerEpochVoteConfig, RunningFollowerService,
+};
 
 use std::error::Error;
 use std::fmt;
@@ -1544,6 +1546,7 @@ impl RunningProductionGraph {
     /// waiting for its next sequence hint.
     pub(crate) fn begin_transport_shutdown(&self) -> Result<(), NotificationHubError> {
         self.lifecycle.stop();
+        self.notify_replication_unavailable();
         self.notifications.shutdown()
     }
 
@@ -1575,6 +1578,7 @@ impl RunningProductionGraph {
         let graph_started = Instant::now();
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.lifecycle.stop();
+        self.notify_replication_unavailable();
         if let Some(monitor) = self.lease_monitor.take() {
             monitor.abort();
         }
@@ -1721,6 +1725,7 @@ impl RunningProductionGraph {
         let graph_started = Instant::now();
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.lifecycle.stop();
+        self.notify_replication_unavailable();
         if let Some(monitor) = self.lease_monitor.take() {
             monitor.abort();
         }
