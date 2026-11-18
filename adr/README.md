@@ -386,6 +386,7 @@ record with no front matter.
 | [0351](0351-multi-version-application-coexistence-forward-command-shims-and-rolling-client-rollouts.md) | Multi-Version Application Coexistence Forward Command Shims And Rolling Client Rollouts | Accepted | guarantee |
 | [0352](0352-resumable-online-catch-up-contract-migrations-and-zero-error-cutover-gate.md) | Resumable Online Catch-Up Contract Migrations And Zero-Error Cutover Gate | Accepted | guarantee |
 | [0353](0353-compatible-durable-format-evolution-lossless-switchover-and-rolling-binary-upgrades.md) | Compatible Durable Format Evolution Lossless Switchover And Rolling Binary Upgrades | Accepted | guarantee |
+| [0354](0354-journaled-standard-saga-transitions.md) | Journaled Standard Saga Transitions | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
