@@ -679,6 +679,7 @@ impl RedbStore {
                 path: path.to_path_buf(),
                 journal_media,
                 application_commit_profile,
+                saga_journal_reader_fenced: AtomicBool::new(false),
                 extent_profile,
                 mutation_gate: ExclusiveGate::default(),
                 write_fenced: AtomicBool::new(open_mode.is_private_validation()),

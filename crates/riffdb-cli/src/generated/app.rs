@@ -18005,7 +18005,10 @@ mod tests {
         assert_eq!(value["command"], "storage.preflight");
         assert_eq!(value["result"]["status"], "initialize_current");
         assert_eq!(value["result"]["binary"]["alpha_epoch"], 2);
-        assert_eq!(value["result"]["binary"]["writer"], 1);
+        assert_eq!(
+            value["result"]["binary"]["writer"],
+            riffdb_storage_redb::current_durable_format_manifest().writer().get()
+        );
         assert_eq!(value["result"]["action"], "initialize_current");
         assert_eq!(value["result"]["next_command"], "start riffdbd");
         assert!(!path.exists());
@@ -18037,7 +18040,10 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert_eq!(value["error"]["current"], serde_json::Value::Null);
         assert_eq!(value["error"]["binary"]["alpha_epoch"], 2);
-        assert_eq!(value["error"]["binary"]["writer"], 1);
+        assert_eq!(
+            value["error"]["binary"]["writer"],
+            riffdb_storage_redb::current_durable_format_manifest().writer().get()
+        );
         assert_eq!(
             value["error"]["next_command"],
             "run the RiffDB binary matching the database format manifest"

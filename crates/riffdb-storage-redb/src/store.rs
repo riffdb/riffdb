@@ -500,6 +500,7 @@ pub(crate) struct SharedRedb {
     /// only the hidden simulation constructor installs anything else.
     journal_media: Arc<dyn JournalMedia>,
     application_commit_profile: RedbCommitProfile,
+    saga_journal_reader_fenced: AtomicBool,
     pub(crate) extent_profile: crate::journal::JournalExtentProfile,
     pub(crate) mutation_gate: ExclusiveGate,
     pub(crate) write_fenced: AtomicBool,
@@ -2123,6 +2124,7 @@ struct RetentionPrunePublication {
 }
 
 struct ServiceAuditPublication {
+    operation: RedbTestOperation,
     audit_count: usize,
     prune: Option<RetentionPrunePublication>,
     source_reclamation: bool,
@@ -8282,12 +8284,7 @@ impl SharedRedb {
             self.fence_writes();
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
-        let operation = if publication.prune.is_some() {
-            RedbTestOperation::OnlineRetentionStep
-        } else {
-            RedbTestOperation::ServiceAudit
-        };
-        self.after_test_commit(operation)?;
+        self.after_test_commit(publication.operation)?;
         let prepared_generation = publication
             .composite_successor
             .locator_capability()

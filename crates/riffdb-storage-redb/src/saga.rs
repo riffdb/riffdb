@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use redb::ReadableTable;
-use riffdb_storage_api::ChangelogAttributionV3;
+use riffdb_storage_api::{ChangelogAttributionV3, MAX_GROUPED_WRITE_TRANSITIONS};
 use riffdb_storage_api::{
     SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1, SagaCompareExpectedV1,
     SagaCoordinationRepository, SagaId, SagaLeaseStateV1, SagaLifecycleStatusV1, StorageError,
@@ -21,10 +21,12 @@ use riffdb_types::{
 use crate::codec::{
     decode_application_installation_campaign_v1, encode_application_installation_campaign_v1,
 };
-use crate::error::{precommit_storage_error, storage_error, table_error};
+use crate::error::{precommit_storage_error, storage_error};
 use crate::hooks::RedbTestOperation;
-use crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS;
-use crate::store::RedbOperationalPorts;
+use crate::journal::JournalTable;
+use crate::store::{RedbOperationalPorts, RedbReadAccess, RedbWriteAccess};
+
+const SAGA_TABLE: JournalTable = JournalTable::ApplicationInstallationCampaigns;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct SagaAdmissionIndexKey {
@@ -314,18 +316,23 @@ impl SagaMemoryState {
     }
 }
 
-fn build_saga_memory_state_from_table_and_wal<T>(
-    table: &T,
+fn build_saga_memory_state(
+    read: &RedbReadAccess,
     database_path: &Path,
-) -> Result<SagaMemoryState, StorageError>
-where
-    T: ReadableTable<&'static [u8], &'static [u8]>,
-{
+) -> Result<SagaMemoryState, StorageError> {
     let mut state = SagaMemoryState::empty();
-    for entry in table.iter().map_err(precommit_storage_error)? {
-        let (key, value) = entry.map_err(precommit_storage_error)?;
-        if let Some(saga) = decode_saga_row_if_present(key.value(), value.value())? {
-            state.upsert(saga);
+    let mut start = Vec::new();
+    loop {
+        // Campaign records share this physical table, so use a small page to
+        // bound scratch even when neighboring records have large envelopes.
+        let rows = read.read_range_to(SAGA_TABLE, &start, None, 8)?;
+        let Some((last, _)) = rows.last() else { break };
+        start = last.to_vec();
+        start.push(0);
+        for (key, value) in rows {
+            if let Some(saga) = decode_saga_row_if_present(&key, &value)? {
+                state.upsert(saga);
+            }
         }
     }
     let wal_path = saga_wal_path(database_path);
@@ -364,7 +371,13 @@ where
                 else {
                     return Err(storage_error(StorageErrorKind::CorruptData));
                 };
-                state.upsert(saga);
+                if state
+                    .sagas_by_id
+                    .get(&saga.saga_id())
+                    .is_none_or(|current| current.revision() < saga.revision())
+                {
+                    state.upsert(saga);
+                }
                 offset = frame_end;
             }
         }
@@ -500,11 +513,7 @@ impl RedbOperationalPorts {
     }
 
     fn load_saga_memory_state(&self) -> Result<SagaMemoryState, StorageError> {
-        let transaction = self.begin_read()?;
-        let table = transaction
-            .open_table(APPLICATION_INSTALLATION_CAMPAIGNS)
-            .map_err(table_error)?;
-        build_saga_memory_state_from_table_and_wal(&table, self.database_path())
+        build_saga_memory_state(&self.begin_composite_read()?, self.database_path())
     }
 
     fn submit_saga_write(&self, request: SagaWriteRequest) -> SagaWriteResponse {
@@ -528,7 +537,8 @@ impl RedbOperationalPorts {
 
         guard.writer_active = true;
         while !guard.pending.is_empty() {
-            let mut batch = std::mem::take(&mut guard.pending);
+            let batch_size = guard.pending.len().min(MAX_GROUPED_WRITE_TRANSITIONS);
+            let mut batch = guard.pending.drain(..batch_size).collect();
             let mut cached_state = guard.cached_state.take();
             drop(guard);
 
@@ -571,46 +581,47 @@ impl RedbOperationalPorts {
         batch: &mut Vec<Arc<SagaBatchItem>>,
         cached_state: &mut Option<SagaMemoryState>,
     ) -> Result<SagaMemoryState, StorageError> {
-        let access =
-            self.begin_attributed_write(ChangelogAttributionV3::ApplicationInstallationCampaign)?;
+        let journaled = self.standard_writer_journal_enabled();
+        let access = if journaled {
+            self.begin_deferred_service_audit_write()?
+        } else {
+            self.begin_attributed_write(ChangelogAttributionV3::ApplicationInstallationCampaign)?
+        };
 
         {
             let mut guard = coord
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !guard.pending.is_empty() {
-                batch.append(&mut guard.pending);
-            }
+            let queued = guard
+                .pending
+                .len()
+                .min(MAX_GROUPED_WRITE_TRANSITIONS - batch.len());
+            batch.extend(guard.pending.drain(..queued));
         }
-
-        let mut table = access
-            .transaction()?
-            .open_table(APPLICATION_INSTALLATION_CAMPAIGNS)
-            .map_err(table_error)?;
 
         let mut mem_state = match cached_state.take() {
             Some(state) => state,
-            None => build_saga_memory_state_from_table_and_wal(&table, self.database_path())?,
+            None => self.load_saga_memory_state()?,
         };
 
-        let mut any_mutated = false;
+        let mut mutation_count = 0;
         let mut staged_responses = Vec::with_capacity(batch.len());
 
         for item in batch.iter() {
             let outcome = match &item.request {
                 SagaWriteRequest::Admit(instance) => {
-                    Self::apply_admit_in_tx(&mut table, &mut mem_state, instance, &mut any_mutated)?
-                        .map(|v| SagaWriteResponse::Admit(Ok(v)))
+                    Self::apply_admit_in_tx(&access, &mut mem_state, instance, &mut mutation_count)?
+                        .map(|outcome| SagaWriteResponse::Admit(Ok(outcome)))
                 }
                 SagaWriteRequest::Cas { expected, next } => Self::apply_cas_in_tx(
-                    &mut table,
+                    &access,
                     &mut mem_state,
                     *expected,
                     next,
-                    &mut any_mutated,
+                    &mut mutation_count,
                 )?
-                .map(|v| SagaWriteResponse::Cas(Ok(v))),
+                .map(|outcome| SagaWriteResponse::Cas(Ok(outcome))),
                 SagaWriteRequest::ClaimDue {
                     owner_id,
                     now,
@@ -618,32 +629,38 @@ impl RedbOperationalPorts {
                     max_claims,
                     cursor_partition_hash,
                 } => Self::apply_claim_due_in_tx(
-                    &mut table,
+                    &access,
                     &mut mem_state,
                     *owner_id,
                     *now,
                     *lease_expires_at,
                     *max_claims,
                     *cursor_partition_hash,
-                    &mut any_mutated,
+                    &mut mutation_count,
                 )?
-                .map(|v| SagaWriteResponse::ClaimDue(Ok(v))),
+                .map(|outcome| SagaWriteResponse::ClaimDue(Ok(outcome))),
             };
-            match outcome {
-                Ok(resp) => staged_responses.push(resp),
-                Err(err) => {
-                    drop(table);
-                    access.abort()?;
-                    return Err(err);
-                }
-            }
+            let Some(response) = outcome else { break };
+            staged_responses.push(response);
+        }
+        if staged_responses.len() < batch.len() {
+            // Leave room for the mandatory V3 allocator and preserve FIFO when a
+            // complete request does not fit after already staged transitions.
+            let mut remainder = batch.split_off(staged_responses.len());
+            let mut guard = coord
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            remainder.append(&mut guard.pending);
+            guard.pending = remainder;
         }
 
-        drop(table);
-        if any_mutated {
-            access.commit_for(RedbTestOperation::ApplicationInstallationCampaign)?;
-        } else {
+        if mutation_count == 0 {
             access.abort()?;
+        } else if journaled {
+            access.submit_saga_transitions(mutation_count)?;
+        } else {
+            access.commit_for(RedbTestOperation::ApplicationInstallationCampaign)?;
         }
 
         for (item, resp) in batch.iter().zip(staged_responses) {
@@ -670,11 +687,11 @@ impl RedbOperationalPorts {
     }
 
     fn apply_admit_in_tx(
-        table: &mut crate::changelog_v3_capture::CapturedTable<'_, '_, &'static [u8]>,
+        access: &RedbWriteAccess,
         mem_state: &mut SagaMemoryState,
         instance: &StoredSagaInstanceV1,
-        any_mutated: &mut bool,
-    ) -> Result<Result<SagaAdmissionStorageOutcomeV1, StorageError>, StorageError> {
+        mutation_count: &mut usize,
+    ) -> Result<Option<SagaAdmissionStorageOutcomeV1>, StorageError> {
         let admission_key = SagaAdmissionIndexKey::from_instance(instance);
         let existing_id = mem_state
             .index
@@ -686,13 +703,7 @@ impl RedbOperationalPorts {
             if let Some(cached) = mem_state.sagas_by_id.get(&existing_id).cloned() {
                 Some(cached)
             } else {
-                let key_bytes = existing_id.as_bytes();
-                table
-                    .get(key_bytes.as_slice())
-                    .map_err(precommit_storage_error)?
-                    .map(|raw| decode_saga_row_if_present(key_bytes, raw.value()))
-                    .transpose()?
-                    .flatten()
+                Self::read_saga_in_write(access, existing_id)?
             }
         } else {
             None
@@ -707,50 +718,38 @@ impl RedbOperationalPorts {
                 if existing.saga_plan_hash() == instance.saga_plan_hash()
                     && saga_inputs_match_for_idempotent_replay(&existing, instance)
                 {
-                    return Ok(Ok(SagaAdmissionStorageOutcomeV1::Replayed(Box::new(
+                    return Ok(Some(SagaAdmissionStorageOutcomeV1::Replayed(Box::new(
                         existing,
                     ))));
                 }
-                return Ok(Ok(
+                return Ok(Some(
                     SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(Box::new(existing)),
                 ));
             }
-            return Ok(Err(storage_error(StorageErrorKind::InvariantViolation)));
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
 
-        let envelope = encode_saga_envelope(instance)?;
-        let encoded = encode_application_installation_campaign_v1(&envelope)?;
-        table
-            .insert(instance.saga_id().as_bytes().as_slice(), encoded.as_bytes())
-            .map_err(precommit_storage_error)?;
-        mem_state.upsert(instance.clone());
-        *any_mutated = true;
-        Ok(Ok(SagaAdmissionStorageOutcomeV1::Admitted(Box::new(
-            instance.clone(),
-        ))))
+        Ok(
+            Self::stage_saga(access, mem_state, instance, mutation_count)?
+                .then(|| SagaAdmissionStorageOutcomeV1::Admitted(Box::new(instance.clone()))),
+        )
     }
 
     fn apply_cas_in_tx(
-        table: &mut crate::changelog_v3_capture::CapturedTable<'_, '_, &'static [u8]>,
+        access: &RedbWriteAccess,
         mem_state: &mut SagaMemoryState,
         expected: SagaCompareExpectedV1,
         next: &StoredSagaInstanceV1,
-        any_mutated: &mut bool,
-    ) -> Result<Result<SagaCasOutcomeV1, StorageError>, StorageError> {
+        mutation_count: &mut usize,
+    ) -> Result<Option<SagaCasOutcomeV1>, StorageError> {
         let saga_id = next.saga_id();
-        let key = saga_id.as_bytes();
         let current = if let Some(cached) = mem_state.sagas_by_id.get(&saga_id).cloned() {
             Some(cached)
         } else {
-            table
-                .get(key.as_slice())
-                .map_err(precommit_storage_error)?
-                .map(|value| decode_saga_row_if_present(key, value.value()))
-                .transpose()?
-                .flatten()
+            Self::read_saga_in_write(access, saga_id)?
         };
         let Some(current) = current else {
-            return Ok(Ok(SagaCasOutcomeV1::Conflict(None)));
+            return Ok(Some(SagaCasOutcomeV1::Conflict(None)));
         };
         let fencing_matches = expected
             .fencing_token()
@@ -761,49 +760,38 @@ impl RedbOperationalPorts {
             || current.contract_lineage() != next.contract_lineage()
             || current.saga_plan_hash() != next.saga_plan_hash()
         {
-            return Ok(Ok(SagaCasOutcomeV1::Conflict(Some(Box::new(current)))));
+            return Ok(Some(SagaCasOutcomeV1::Conflict(Some(Box::new(current)))));
         }
 
-        let envelope = encode_saga_envelope(next)?;
-        let encoded = encode_application_installation_campaign_v1(&envelope)?;
-        table
-            .insert(key.as_slice(), encoded.as_bytes())
-            .map_err(precommit_storage_error)?;
-        mem_state.upsert(next.clone());
-        *any_mutated = true;
-        Ok(Ok(SagaCasOutcomeV1::Applied(Box::new(next.clone()))))
+        Ok(Self::stage_saga(access, mem_state, next, mutation_count)?
+            .then(|| SagaCasOutcomeV1::Applied(Box::new(next.clone()))))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn apply_claim_due_in_tx(
-        table: &mut crate::changelog_v3_capture::CapturedTable<'_, '_, &'static [u8]>,
+        access: &RedbWriteAccess,
         mem_state: &mut SagaMemoryState,
         owner_id: [u8; 16],
         now: Timestamp,
         lease_expires_at: Timestamp,
         max_claims: usize,
         cursor_partition_hash: u64,
-        any_mutated: &mut bool,
-    ) -> Result<Result<Vec<StoredSagaInstanceV1>, StorageError>, StorageError> {
+        mutation_count: &mut usize,
+    ) -> Result<Option<Vec<StoredSagaInstanceV1>>, StorageError> {
+        let claim_budget = max_claims.min(MAX_GROUPED_WRITE_TRANSITIONS - *mutation_count);
+        if claim_budget == 0 {
+            return Ok(None);
+        }
         let candidate_ids =
             mem_state
                 .index
-                .select_due_candidate_ids(now, max_claims, cursor_partition_hash);
-        if candidate_ids.is_empty() {
-            return Ok(Ok(Vec::new()));
-        }
+                .select_due_candidate_ids(now, claim_budget, cursor_partition_hash);
         let mut claimed = Vec::with_capacity(candidate_ids.len());
         for saga_id in candidate_ids {
-            let key = saga_id.as_bytes();
             let current = if let Some(cached) = mem_state.sagas_by_id.get(&saga_id).cloned() {
                 Some(cached)
             } else {
-                table
-                    .get(key.as_slice())
-                    .map_err(precommit_storage_error)?
-                    .map(|value| decode_saga_row_if_present(key, value.value()))
-                    .transpose()?
-                    .flatten()
+                Self::read_saga_in_write(access, saga_id)?
             };
             let Some(current) = current else {
                 continue;
@@ -818,16 +806,55 @@ impl RedbOperationalPorts {
             }
             let updated =
                 Self::build_claimed_saga_instance(&current, owner_id, now, lease_expires_at)?;
-            let envelope = encode_saga_envelope(&updated)?;
-            let encoded = encode_application_installation_campaign_v1(&envelope)?;
-            table
-                .insert(key.as_slice(), encoded.as_bytes())
-                .map_err(precommit_storage_error)?;
-            mem_state.upsert(updated.clone());
-            *any_mutated = true;
+            if !Self::stage_saga(access, mem_state, &updated, mutation_count)? {
+                return Ok((!claimed.is_empty()).then_some(claimed));
+            }
             claimed.push(updated);
         }
-        Ok(Ok(claimed))
+        Ok(Some(claimed))
+    }
+
+    fn read_saga_in_write(
+        access: &RedbWriteAccess,
+        id: SagaId,
+    ) -> Result<Option<StoredSagaInstanceV1>, StorageError> {
+        access
+            .read_command_value(SAGA_TABLE, id.as_bytes())?
+            .map(|value| decode_saga_row_if_present(id.as_bytes(), &value))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    fn stage_saga(
+        access: &RedbWriteAccess,
+        mem_state: &mut SagaMemoryState,
+        instance: &StoredSagaInstanceV1,
+        mutation_count: &mut usize,
+    ) -> Result<bool, StorageError> {
+        if *mutation_count == MAX_GROUPED_WRITE_TRANSITIONS {
+            return Ok(false);
+        }
+        let saga_id = instance.saga_id();
+        let key = saga_id.as_bytes();
+        let envelope = encode_saga_envelope(instance)?;
+        let encoded = encode_application_installation_campaign_v1(&envelope)?;
+        if !access.saga_put_fits(key, encoded.as_bytes())? {
+            if *mutation_count == 0 {
+                return Err(storage_error(StorageErrorKind::LimitExceeded));
+            }
+            return Ok(false);
+        }
+        let prior = access.read_command_value(SAGA_TABLE, key)?;
+        if let Some(prior) = prior.as_deref()
+            && decode_saga_row_if_present(key, prior)?.is_none()
+        {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+
+        access.put_proven_command_value(SAGA_TABLE, key.to_vec(), prior, encoded)?;
+        mem_state.upsert(instance.clone());
+        *mutation_count += 1;
+        Ok(true)
     }
 
     fn build_claimed_saga_instance(
@@ -1465,14 +1492,22 @@ mod tests {
                 )
                 .expect("complete terminal saga");
 
-            let read = ports.begin_read().expect("begin_read for changelog check");
-            let history = crate::changelog_v3_roots::validate_retained_history(&read)
-                .expect("validate_retained_history")
-                .expect("v3 history present");
+            let read = ports
+                .begin_composite_read()
+                .expect("published changelog read");
+            let history = crate::changelog_v3_cursor::history(&read).expect("v3 history present");
             assert!(
                 history.tail().sequence().get() >= 5,
                 "expected saga transitions to advance V3 changelog history, got {:?}",
                 history.tail().sequence()
+            );
+
+            drop(read);
+            assert!(
+                ports
+                    .complete_graceful_close()
+                    .disposition()
+                    .is_successful()
             );
 
             (
@@ -1485,7 +1520,7 @@ mod tests {
 
         assert!(
             !super::saga_wal_path(&path.0).exists(),
-            "saga transitions must commit through redb and V3 changelog, not sidecar .sagalog"
+            "saga transitions must use the authoritative storage and V3 changelog"
         );
 
         use riffdb_storage_api::{

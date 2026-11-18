@@ -3445,10 +3445,10 @@ mod tests {
         assert!(sample.encoded_journal_bytes() > 0);
         assert_eq!(sample.mutation_census().len(), JournalTable::ALL.len());
         assert_eq!(sample.mutation_census()[0].table(), "meta");
-        // The V4 prune tables extend the closed census in declaration order.
+        // The closed census lists all journal tables in tag order.
         assert_eq!(
             sample.mutation_census().last().map(|entry| entry.table()),
-            Some("outbox_status")
+            Some("application_installation_campaigns")
         );
         let observed_mutations = sample
             .mutation_census()

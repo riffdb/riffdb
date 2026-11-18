@@ -621,6 +621,7 @@ fn receipt_from_sources<'a, T>(
                 | ChangelogAttributionV3::JournaledServiceAudit
                 | ChangelogAttributionV3::RetentionPrune
                 | ChangelogAttributionV3::HistoryReclamation
+                | ChangelogAttributionV3::ApplicationInstallationCampaign
         )
     {
         return Err(ChangelogV3Error::PredecessorMismatch);
@@ -641,7 +642,10 @@ fn receipt_from_sources<'a, T>(
             }
             continue;
         }
-        if source == ChangelogAttributionV3::HistoryReclamation {
+        if source == ChangelogAttributionV3::HistoryReclamation
+            || (source == ChangelogAttributionV3::ApplicationInstallationCampaign)
+                != (namespace == AuthoritativeNamespaceV1::ApplicationInstallationCampaigns)
+        {
             return Err(ChangelogV3Error::InvalidNamespace);
         }
         if namespace.class() != ReplicationAuthorityClassV1::ReplicatedAuthoritative {
@@ -691,6 +695,7 @@ fn check_journal_frame_binding(
         JournalFrameKind::ServiceAudit => ChangelogAttributionV3::JournaledServiceAudit,
         JournalFrameKind::RetentionPrune => ChangelogAttributionV3::RetentionPrune,
         JournalFrameKind::SourceReclamation => ChangelogAttributionV3::HistoryReclamation,
+        JournalFrameKind::SagaTransition => ChangelogAttributionV3::ApplicationInstallationCampaign,
     })
 }
 
@@ -769,6 +774,7 @@ fn fold_borrowed_sources<'a>(
                 | ChangelogAttributionV3::JournaledServiceAudit
                 | ChangelogAttributionV3::RetentionPrune
                 | ChangelogAttributionV3::HistoryReclamation
+                | ChangelogAttributionV3::ApplicationInstallationCampaign
         )
     {
         return Err(ChangelogV3Error::PredecessorMismatch);
@@ -790,7 +796,10 @@ fn fold_borrowed_sources<'a>(
             }
             continue;
         }
-        if source == ChangelogAttributionV3::HistoryReclamation {
+        if source == ChangelogAttributionV3::HistoryReclamation
+            || (source == ChangelogAttributionV3::ApplicationInstallationCampaign)
+                != (namespace == AuthoritativeNamespaceV1::ApplicationInstallationCampaigns)
+        {
             return Err(ChangelogV3Error::InvalidNamespace);
         }
         if namespace.class() != ReplicationAuthorityClassV1::ReplicatedAuthoritative {

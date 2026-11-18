@@ -101,8 +101,7 @@ fn registry_completion_writer_upgrade_preserves_predecessor_and_refuses_old_bina
     let current =
         riffdb_storage_api::decode_durable_format_marker(&std::fs::read(&marker_path).unwrap())
             .unwrap();
-    assert_eq!(current.identity().epoch().get(), 2);
-    assert_eq!(current.identity().writer().get(), 1);
+    assert_eq!(current, riffdb_storage_api::current_durable_format_marker());
     assert_ne!(current.identity(), old_marker.identity());
     let store = RedbStore::open(&database).unwrap();
     let read = store.shared.database.begin_read().unwrap();
@@ -703,7 +702,7 @@ fn genuine_writer4_requires_exact_online_epoch_upgrade_edge_without_mutation() {
     assert_eq!(marker.identity().writer().get(), 4);
     let binary = riffdb_storage_api::current_durable_format_manifest();
     assert_eq!(binary.identity().epoch().get(), 2);
-    assert_eq!(binary.identity().writer().get(), 1);
+    assert_eq!(binary.identity().writer().get(), 2);
     let before: Vec<_> = NAMES
         .iter()
         .map(|name| {

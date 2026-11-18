@@ -19,14 +19,25 @@ fn incompatible_reader_or_layout_marker_refuses_before_any_open() {
     let future_reader = DurableFormatMarker::new(
         current.storage_epoch(),
         current.physical_layout_version(),
-        DurableFormatReaderVersion::new(current.min_reader_version().get() + 1).unwrap(),
+        DurableFormatReaderVersion::new(
+            current_durable_format_manifest()
+                .binary_reader_version()
+                .get()
+                + 1,
+        )
+        .unwrap(),
         current.active_writer_version(),
     );
     assert_eq!(
         preflight_durable_format_marker(future_reader),
         Err(DurableFormatMarkerError::IncompatibleReaderVersion {
-            required: DurableFormatReaderVersion::new(current.min_reader_version().get() + 1)
-                .unwrap(),
+            required: DurableFormatReaderVersion::new(
+                current_durable_format_manifest()
+                    .binary_reader_version()
+                    .get()
+                    + 1
+            )
+            .unwrap(),
             binary: current_durable_format_manifest().binary_reader_version(),
         })
     );
@@ -49,7 +60,7 @@ fn current_manifest_names_every_closed_format_family() {
     let manifest = current_durable_format_manifest();
 
     assert_eq!(manifest.epoch(), StorageFormatEpoch::new(2).unwrap());
-    assert_eq!(manifest.writer(), FormatWriter::new(1));
+    assert_eq!(manifest.writer(), FormatWriter::new(2));
     assert_eq!(manifest.physical_layout_version(), REDB_LAYOUT_VERSION);
     assert_eq!(manifest.release(), env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest.readable_storage_versions(), &[1, 2]);
@@ -58,8 +69,8 @@ fn current_manifest_names_every_closed_format_family() {
     assert_eq!(manifest.writable_redb_layout_versions(), &[1]);
     assert_eq!(manifest.readable_registry_versions(), &[2]);
     assert_eq!(manifest.writable_registry_versions(), &[2]);
-    assert_eq!(manifest.readable_journal_frame_versions(), &[2, 3, 4, 5]);
-    assert_eq!(manifest.writable_journal_frame_versions(), &[5]);
+    assert_eq!(manifest.readable_journal_frame_versions(), &[2, 3, 4, 5, 6]);
+    assert_eq!(manifest.writable_journal_frame_versions(), &[5, 6]);
     assert_eq!(manifest.readable_journal_extent_versions(), &[3, 4]);
     assert_eq!(manifest.writable_journal_extent_versions(), &[4]);
     assert_eq!(manifest.readable_backup_versions(), &[1]);

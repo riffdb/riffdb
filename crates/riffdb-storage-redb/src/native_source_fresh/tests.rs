@@ -42,8 +42,7 @@ fn genuine_empty_v3_has_writer5_real_next1_and_exact_ten_insert_activation() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(marker.identity().epoch().get(), 2);
-    assert_eq!(marker.identity().writer().get(), 1);
+    assert_eq!(marker, riffdb_storage_api::current_durable_format_marker());
     let read = store.shared.database.begin_read().unwrap();
     let meta = read.open_table(META).unwrap();
     let stored_registry = riffdb_storage_api::proto_codec::decode_record_registry(

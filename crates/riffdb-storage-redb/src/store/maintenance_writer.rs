@@ -34,7 +34,7 @@ impl RedbWriteAccess {
         self,
         results: Vec<riffdb_storage_api::ServiceAuditAppendResult>,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
-        self.submit_maintenance(results, None, None)
+        self.submit_maintenance(results, None, None, None)
     }
 
     pub(crate) fn submit_retention_prune(
@@ -46,6 +46,7 @@ impl RedbWriteAccess {
             Vec::new(),
             Some(RetentionPrunePublication { through, segments }),
             None,
+            None,
         )
     }
 
@@ -53,7 +54,48 @@ impl RedbWriteAccess {
         self,
         proof: crate::journal::SourceReclamationProof,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
-        self.submit_maintenance(Vec::new(), None, Some(proof))
+        self.submit_maintenance(Vec::new(), None, Some(proof), None)
+    }
+
+    pub(crate) fn saga_put_fits(&self, key: &[u8], value: &[u8]) -> Result<bool, StorageError> {
+        let Some(mutations) = &self.journal_mutations else {
+            return Ok(true);
+        };
+        use riffdb_storage_api::AuthoritativeNamespaceV1 as N;
+        let history = self
+            .shared
+            .journal_runtime()?
+            .as_ref()
+            .and_then(|runtime| runtime.changelog_history)
+            .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+        let (_, successor) = history
+            .expected_allocator()
+            .allocate_one()
+            .map_err(crate::changelog_v3_write::value_error)?;
+        let allocator =
+            riffdb_storage_api::proto_codec::encode_changelog_transaction_allocator_v3(successor)
+                .map_err(crate::error::codec_error)?;
+        let allocator_key = N::NextChangelogTransaction
+            .metadata_key()
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        mutations
+            .try_borrow()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+            .fits_saga_put(
+                key.len(),
+                value.len(),
+                allocator_key.len() + allocator.as_bytes().len(),
+                self.shared.extent_profile.max_frame_bytes(),
+            )
+            .map_err(journal_storage_error)
+    }
+
+    pub(crate) fn submit_saga_transitions(self, count: usize) -> Result<(), StorageError> {
+        use riffdb_storage_api::DeferredServiceAuditFence;
+
+        let fence = self.submit_maintenance(Vec::new(), None, None, Some(count))?;
+        Box::new(fence).wait()?;
+        Ok(())
     }
 
     fn submit_maintenance(
@@ -61,6 +103,7 @@ impl RedbWriteAccess {
         results: Vec<riffdb_storage_api::ServiceAuditAppendResult>,
         prune: Option<RetentionPrunePublication>,
         source_cut: Option<crate::journal::SourceReclamationProof>,
+        saga_count: Option<usize>,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
         let ownership = self
             .ownership
@@ -78,24 +121,32 @@ impl RedbWriteAccess {
                 )
             })
             .count();
-        let transition_count = if prune.is_some() || source_cut.is_some() {
-            1
-        } else {
-            audit_count
-        };
-        let operation = if prune.is_some() {
+        let transition_count = saga_count.unwrap_or_else(|| {
+            if prune.is_some() || source_cut.is_some() {
+                1
+            } else {
+                audit_count
+            }
+        });
+        let operation = if saga_count.is_some() {
+            RedbTestOperation::ApplicationInstallationCampaign
+        } else if prune.is_some() {
             RedbTestOperation::OnlineRetentionStep
         } else {
             RedbTestOperation::ServiceAudit
         };
-        let attribution = if source_cut.is_some() {
+        let attribution = if saga_count.is_some() {
+            riffdb_storage_api::ChangelogAttributionV3::ApplicationInstallationCampaign
+        } else if source_cut.is_some() {
             riffdb_storage_api::ChangelogAttributionV3::HistoryReclamation
         } else if prune.is_some() {
             riffdb_storage_api::ChangelogAttributionV3::RetentionPrune
         } else {
             riffdb_storage_api::ChangelogAttributionV3::JournaledServiceAudit
         };
-        let kind = if source_cut.is_some() {
+        let kind = if saga_count.is_some() {
+            riffdb_storage_api::CompositeFrameKindV1::SagaTransition
+        } else if source_cut.is_some() {
             riffdb_storage_api::CompositeFrameKindV1::SourceReclamation
         } else if prune.is_some() {
             riffdb_storage_api::CompositeFrameKindV1::RetentionPrune
@@ -168,6 +219,14 @@ impl RedbWriteAccess {
             .composite_predecessor
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        if saga_count.is_some() {
+            if self.shared.is_follower_mode() {
+                return Err(storage_error(StorageErrorKind::Unavailable));
+            }
+            let root = composite_predecessor.checkpoint_root_shared();
+            let meta = root.open_table(crate::layout::META).map_err(table_error)?;
+            crate::primary_admission_roots::require_unfenced(&meta)?;
+        }
         if mutations.mutation_count() == self.journal_mutation_start {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
@@ -176,7 +235,9 @@ impl RedbWriteAccess {
         {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        if let Some(controller) = &self.shared.test_controller {
+        if saga_count.is_none()
+            && let Some(controller) = &self.shared.test_controller
+        {
             controller.before_commit(operation)?;
         }
         if self.transaction.take().is_some() {
@@ -184,7 +245,7 @@ impl RedbWriteAccess {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let covered_sequence = composite_predecessor.overlay().published_application();
-        let covered_administration_sequence = if prune.is_some() || source_cut.is_some() {
+        let covered_administration_sequence = if audit_count == 0 {
             composite_predecessor.overlay().published_administration()
         } else {
             results
@@ -248,6 +309,19 @@ impl RedbWriteAccess {
                     return Err(storage_error(StorageErrorKind::CorruptData));
                 }
                 frame.encode().map_err(journal_storage_error)?
+            } else if saga_count.is_some() {
+                crate::journal::JournalFrame::encode_buffered_saga(
+                    runtime.database_id,
+                    predecessor_sequence,
+                    predecessor_administration_sequence,
+                    u16::try_from(transition_count)
+                        .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?,
+                    runtime.last_hash,
+                    mutations,
+                    frame_changelog_binding(changelog_successor.as_ref())
+                        .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?,
+                )
+                .map_err(journal_storage_error)?
             } else if prune.is_some() {
                 crate::journal::JournalFrame::encode_buffered_retention_prune(
                     runtime.database_id,
@@ -407,6 +481,12 @@ impl RedbWriteAccess {
             crate::source_usage_footprint::SourceUsageFootprint::require_no_source_overlay(
                 &checkpoint_mutations,
             )?;
+            if saga_count.is_some() {
+                self.shared.ensure_saga_journal_reader_fenced()?;
+                if let Some(controller) = &self.shared.test_controller {
+                    controller.before_commit(operation)?;
+                }
+            }
             let receipt = runtime.lane.submit(frame).map_err(journal_io_error)?;
             runtime.changelog_history = if source_cut.is_some() {
                 crate::changelog_v3_cursor::history(&RedbReadAccess::Composite(
@@ -477,6 +557,7 @@ impl RedbWriteAccess {
         });
         let publication_payload =
             PendingPublicationPayload::ServiceAudit(ServiceAuditPublication {
+                operation,
                 successor: (successor).clone(),
                 transition_count,
                 audit_count,
@@ -517,6 +598,19 @@ impl RedbWriteAccess {
 }
 
 impl SharedRedb {
+    fn ensure_saga_journal_reader_fenced(&self) -> Result<(), StorageError> {
+        if !self.saga_journal_reader_fenced.load(Ordering::Relaxed) {
+            crate::format_preflight::fence_saga_journal_reader(
+                self.journal_media.as_ref(),
+                &self.path,
+            )
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            self.saga_journal_reader_fenced
+                .store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     pub(super) fn published_source_identity(
         &self,
     ) -> Result<Option<crate::source_validation_pin::SourceIdentity>, StorageError> {

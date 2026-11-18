@@ -7,6 +7,8 @@ mod archive_sink_crash;
 mod prefix_predecessors;
 #[path = "v3_private_archive_prefix.rs"]
 mod private_archive_prefix;
+#[path = "v3_saga_journal.rs"]
+mod saga_journal;
 
 use super::*;
 use riffdb_storage_api::{

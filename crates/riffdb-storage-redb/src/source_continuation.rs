@@ -114,7 +114,8 @@ impl SourceContinuationFootprint {
                     | T::ProvenanceLocators
                     | T::AuditByRequestLocators
                     | T::HistoryTombstones
-                    | T::OutboxStatus => true,
+                    | T::OutboxStatus
+                    | T::ApplicationInstallationCampaigns => true,
                 }
             }),
         }

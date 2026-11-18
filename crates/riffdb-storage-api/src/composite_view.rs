@@ -37,7 +37,7 @@ const OVERLAY_ENTRY_OVERHEAD: usize = OVERLAY_NODE_CONTROL_BYTES
     + 2 * OVERLAY_BYTE_CONTROL_BYTES
     + OVERLAY_FAMILY_CONTROL_BYTES
     + 128;
-const TABLE_COUNT: usize = 22;
+const TABLE_COUNT: usize = 23;
 
 /// Closed authoritative table catalog shared by journal overlays.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -87,6 +87,8 @@ pub enum CompositeTableV1 {
     HistoryTombstones = 21,
     /// Durable event delivery state.
     OutboxStatus = 22,
+    /// Authoritative saga rows in the shared installation campaign table.
+    ApplicationInstallationCampaigns = 23,
 }
 
 impl CompositeTableV1 {
@@ -114,6 +116,7 @@ impl CompositeTableV1 {
         Self::AuditByRequestLocators,
         Self::HistoryTombstones,
         Self::OutboxStatus,
+        Self::ApplicationInstallationCampaigns,
     ];
 
     const fn index(self) -> usize {
@@ -371,6 +374,8 @@ pub enum CompositeFrameKindV1 {
     RetentionPrune,
     /// One closed source-history cut; both application frontiers are unchanged.
     SourceReclamation,
+    /// One or more checked saga transitions with both frontiers unchanged.
+    SagaTransition,
 }
 
 impl CompositeFrameV1 {
@@ -411,6 +416,7 @@ impl CompositeFrameV1 {
                 app_delta == transitions && (admin_delta == 0 || admin_delta >= transitions)
             }
             CompositeFrameKindV1::ServiceAudit => app_delta == 0 && admin_delta == transitions,
+            CompositeFrameKindV1::SagaTransition => app_delta == 0 && admin_delta == 0,
             CompositeFrameKindV1::RetentionPrune | CompositeFrameKindV1::SourceReclamation => {
                 app_delta == 0 && admin_delta == 0 && transitions == 1
             }

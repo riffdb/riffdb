@@ -251,6 +251,11 @@ saga CheckoutOrder {
   or lease takeover, the recovering worker resolves that exact idempotency
   identity before re-executing any command, preventing duplicate step commits.
 
+Under Standard durability, saga admission, lease claims, and fenced state
+updates use the group durability journal. Each acknowledged update carries
+its Changelog V3 receipt and can be recovered before the next redb checkpoint.
+Hardened durability commits those updates directly to redb.
+
 ### Invoking, awaiting, cancelling, and resuming sagas
 
 Applications interact with compiled sagas through generated SDK facades

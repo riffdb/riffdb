@@ -108,7 +108,8 @@ impl SourceUsageFootprint {
                 | T::ProvenanceLocators
                 | T::AuditByRequestLocators
                 | T::HistoryTombstones
-                | T::OutboxStatus => {}
+                | T::OutboxStatus
+                | T::ApplicationInstallationCampaigns => {}
             }
         }
         Ok(())

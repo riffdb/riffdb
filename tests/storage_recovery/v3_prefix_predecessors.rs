@@ -49,7 +49,7 @@ pub(super) fn open_follower(path: &Path) -> RedbFollowerApplier {
         .unwrap()
 }
 
-fn bootstrap(ports: &RedbOperationalPorts, path: &Path) -> ChangelogHistoryStateV3 {
+pub(super) fn bootstrap(ports: &RedbOperationalPorts, path: &Path) -> ChangelogHistoryStateV3 {
     let source_path = path.with_extension("source-transfer");
     let mut build = ports
         .begin_replication_bootstrap_v3(

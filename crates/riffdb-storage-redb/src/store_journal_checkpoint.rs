@@ -127,6 +127,9 @@ impl SharedRedb {
                     crate::journal::JournalFrameKind::SourceReclamation => {
                         riffdb_storage_api::ChangelogAttributionV3::HistoryReclamation
                     }
+                    crate::journal::JournalFrameKind::SagaTransition => {
+                        ChangelogAttributionV3::ApplicationInstallationCampaign
+                    }
                     crate::journal::JournalFrameKind::RetentionPrune => {
                         ChangelogAttributionV3::RetentionPrune
                     }

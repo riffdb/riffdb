@@ -282,6 +282,35 @@ pub(crate) fn publish_upgraded_current_marker(
     )
 }
 
+/// Raises the local reader floor before the Standard writer can emit a saga frame.
+pub(crate) fn fence_saga_journal_reader(
+    media: &dyn JournalMedia,
+    database_path: &Path,
+) -> Result<(), RedbDurableFormatPreflightError> {
+    let marker_path = durable_format_marker_path(database_path);
+    let current = read_marker(media, &marker_path)?;
+    if riffdb_storage_api::preflight_durable_format_marker(current)
+        != Ok(DurableFormatAction::OpenCurrent)
+    {
+        return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
+    }
+    let minimum = riffdb_storage_api::SAGA_JOURNAL_MIN_READER_VERSION;
+    if current.min_reader_version() >= minimum {
+        // A previous process may have stopped after rename and before syncing
+        // the directory. Qualify this floor before the first append in this process.
+        return media
+            .sync_parent_all(&marker_path)
+            .map_err(|_| RedbDurableFormatPreflightError::Unavailable);
+    }
+    let target = DurableFormatMarker::new(
+        current.storage_epoch(),
+        current.physical_layout_version(),
+        minimum,
+        current.active_writer_version(),
+    );
+    replace_marker_bytes(media, database_path, target, true)
+}
+
 fn publish_marker_bytes(
     media: &dyn JournalMedia,
     database_path: &Path,
@@ -305,8 +334,23 @@ fn publish_marker_bytes(
             _ => return Err(RedbDurableFormatPreflightError::AmbiguousInventory),
         }
     }
+    replace_marker_bytes(
+        media,
+        database_path,
+        target_marker,
+        expected_witness.is_some(),
+    )
+}
+
+fn replace_marker_bytes(
+    media: &dyn JournalMedia,
+    database_path: &Path,
+    target_marker: DurableFormatMarker,
+    replace: bool,
+) -> Result<(), RedbDurableFormatPreflightError> {
+    let marker_path = durable_format_marker_path(database_path);
     let staging_path = sibling_with_suffix(database_path, MARKER_STAGING_SUFFIX);
-    if expected_witness.is_some()
+    if replace
         && media
             .try_exists(&staging_path)
             .map_err(|_| RedbDurableFormatPreflightError::Unavailable)?
@@ -559,7 +603,7 @@ mod tests {
         let future_reader = DurableFormatMarker::new(
             AlphaFormatEpoch::new(2).expect("epoch"),
             REDB_LAYOUT_VERSION,
-            DurableFormatReaderVersion::new(2).expect("reader"),
+            DurableFormatReaderVersion::new(3).expect("reader"),
             DurableFormatWriter::new(1),
         );
         let future_reader_bytes = encode_durable_format_marker(future_reader);

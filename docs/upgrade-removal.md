@@ -6,6 +6,11 @@ Every release publishes an exact durable format manifest (`release/durable-forma
 and binds each database file to a SemVer-decoupled `.riffdb-format-v2` marker recording
 `(storage_epoch, physical_layout_version, min_reader_version, active_writer_version)`.
 
+Epoch 2 writer 2 opens writer 1 databases through compatible advance. Before
+its first Standard saga journal write, it raises that database's reader floor
+to 2. Reopening those files requires a reader-2 binary. The saga records and
+Changelog V3 encoding stay compatible with eligible adjacent-release followers.
+
 - **Compatible binary releases (`compatible_restart`):** Patch, minor, and additive
   releases within the same `(storage_epoch, physical_layout_version)` where
   `min_reader_version <= binary_reader_version` open primaries and attached followers

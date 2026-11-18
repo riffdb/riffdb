@@ -455,29 +455,31 @@
         {
           "kind": "literal",
           "path": "crates/riffdb-storage-api/src/durable_format.rs",
-          "literal": "const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(1);"
+          "literal": "const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(2);"
         }
       ],
       "readable_identities": [
         "epoch-2/writer-0",
-        "epoch-2/writer-1"
+        "epoch-2/writer-1",
+        "epoch-2/writer-2"
       ],
       "writable_identities": [
-        "epoch-2/writer-1"
+        "epoch-2/writer-2"
       ],
       "current_identities": [
-        "epoch-2/writer-1"
+        "epoch-2/writer-2"
       ],
       "writer_policy": "single_current",
       "compatibility_rule": "Stores with matching (storage_epoch, physical_layout_version) and min_reader_version <= binary_reader_version open in place via OnlineCompatibleAdvance; physical epoch transitions require online Changelog V3 staging or export/reimport.",
       "breaking_when": "The storage_epoch or physical_layout_version changes incompatibly, or min_reader_version exceeds binary_reader_version.",
-      "supported_release_posture": "Clean pre-production baseline reset to StorageFormatEpoch(2) / FormatWriter(1) under ADR-0353; epoch-2/writer-0 opens via sub-second OnlineCompatibleAdvance and pre-release epoch-1 writers are retired.",
+      "supported_release_posture": "Epoch 2 writers 0 and 1 open via OnlineCompatibleAdvance. Writer 2 raises the local reader floor before the first journaled saga transition. Pre-release epoch 1 writers remain retired.",
       "lifecycle": {
         "active": [
-          "epoch-2/writer-1"
+          "epoch-2/writer-2"
         ],
         "read_only": [
-          "epoch-2/writer-0"
+          "epoch-2/writer-0",
+          "epoch-2/writer-1"
         ],
         "retirement_candidate": [],
         "retired": [
@@ -555,11 +557,11 @@
       ],
       "last_change": {
         "classification": "breaking_epoch",
-        "decision": "ADR-0353 clean baseline reset to StorageFormatEpoch(2) / FormatWriter(1) and OnlineCompatibleAdvance"
+        "decision": "ADR-0353 retains the epoch-2 boundary. ADR-0354 adds compatible writer 2 and fences the new local saga frame."
       },
       "manifest_scalar_assertions": {
         "alpha_epoch": 2,
-        "writer": 1,
+        "writer": 2,
         "minimum_supported_source_release": "0.2.5-epoch-2-predecessor",
         "maximum_supported_source_release": "0.2.5"
       }
@@ -1380,27 +1382,36 @@
           "kind": "literal",
           "path": "crates/riffdb-storage-api/src/durable_format.rs",
           "literal": "pub const DURABILITY_JOURNAL_FRAME_VERSION: u16 = 5;"
+        },
+        {
+          "kind": "literal",
+          "path": "crates/riffdb-storage-api/src/durable_format.rs",
+          "literal": "pub const SAGA_JOURNAL_FRAME_VERSION: u16 = 6;"
         }
       ],
       "readable_identities": [
         "2",
         "3",
         "4",
-        "5"
+        "5",
+        "6"
       ],
       "writable_identities": [
-        "5"
+        "5",
+        "6"
       ],
       "current_identities": [
-        "5"
+        "5",
+        "6"
       ],
-      "writer_policy": "single_current",
+      "writer_policy": "multi_current",
       "compatibility_rule": "Frames are bounded, checksummed, position-bound, and replayed only after validation.",
       "breaking_when": "Frame bytes or replay semantics change under a previously published logical version.",
-      "supported_release_posture": "Journal frame V5 adds the closed source-reclamation transition; frozen V2, V3 and V4 frames remain readable for recovery.",
+      "supported_release_posture": "V5 remains writable for existing transitions. V6 writes the closed Standard saga transition after the local reader floor advances. Frozen V2 through V4 frames remain readable.",
       "lifecycle": {
         "active": [
-          "5"
+          "5",
+          "6"
         ],
         "read_only": [
           "2",
@@ -1416,14 +1427,15 @@
         "fixtures/compatibility/journal-frame-v2.hex",
         "fixtures/compatibility/journal-frame-v3.hex",
         "fixtures/compatibility/journal-frame-v4.hex",
-        "fixtures/compatibility/journal-frame-v5-source-reclamation.hex"
+        "fixtures/compatibility/journal-frame-v5-source-reclamation.hex",
+        "fixtures/compatibility/journal-frame-v6-saga.hex"
       ],
       "checks": [
         "./scripts/check-durable-format-manifest"
       ],
       "last_change": {
         "classification": "writer_transition",
-        "decision": "ADR-0278/WP-825 closed bounded source cuts with unchanged application and administration frontiers"
+        "decision": "ADR-0354 adds the closed saga transition with unchanged application and administration frontiers"
       },
       "durable_manifest": {
         "readable_key": "readable_journal_frame_versions",

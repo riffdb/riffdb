@@ -35,7 +35,7 @@ use redb::{
 use riffdb_storage_api::{
     DURABILITY_JOURNAL_EXTENT_VERSION as EXTENT_FORMAT_VERSION,
     DURABILITY_JOURNAL_FRAME_VERSION as FORMAT_VERSION,
-    DURABILITY_JOURNAL_FRAME_VERSION_V3 as FRAME_VERSION_V3,
+    DURABILITY_JOURNAL_FRAME_VERSION_V3 as FRAME_VERSION_V3, SAGA_JOURNAL_FRAME_VERSION,
 };
 use riffdb_types::{AdministrationSequence, CommitSequence, DatabaseId};
 
@@ -479,10 +479,11 @@ pub(crate) enum JournalTable {
     AuditByRequestLocators = 20,
     HistoryTombstones = 21,
     OutboxStatus = 22,
+    ApplicationInstallationCampaigns = 23,
 }
 
 impl JournalTable {
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 23] = [
         Self::Meta,
         Self::Entities,
         Self::SecondaryIndexes,
@@ -505,6 +506,7 @@ impl JournalTable {
         Self::AuditByRequestLocators,
         Self::HistoryTombstones,
         Self::OutboxStatus,
+        Self::ApplicationInstallationCampaigns,
     ];
 
     pub(crate) const fn label(self) -> &'static str {
@@ -531,6 +533,7 @@ impl JournalTable {
             Self::AuditByRequestLocators => "audit_by_request_locators",
             Self::HistoryTombstones => "history_tombstones",
             Self::OutboxStatus => "outbox_status",
+            Self::ApplicationInstallationCampaigns => "application_installation_campaigns",
         }
     }
 
@@ -558,6 +561,7 @@ impl JournalTable {
             20 => Ok(Self::AuditByRequestLocators),
             21 => Ok(Self::HistoryTombstones),
             22 => Ok(Self::OutboxStatus),
+            23 => Ok(Self::ApplicationInstallationCampaigns),
             _ => Err(JournalCodecError::UnknownTable),
         }
     }
@@ -566,6 +570,9 @@ impl JournalTable {
         match self {
             Self::HistoryTombstones => riffdb_storage_api::CompositeTableV1::HistoryTombstones,
             Self::OutboxStatus => riffdb_storage_api::CompositeTableV1::OutboxStatus,
+            Self::ApplicationInstallationCampaigns => {
+                riffdb_storage_api::CompositeTableV1::ApplicationInstallationCampaigns
+            }
             Self::Meta => riffdb_storage_api::CompositeTableV1::Meta,
             Self::Entities => riffdb_storage_api::CompositeTableV1::Entities,
             Self::SecondaryIndexes => riffdb_storage_api::CompositeTableV1::SecondaryIndexes,
@@ -599,6 +606,7 @@ pub(crate) enum JournalFrameKind {
     ServiceAudit = 2,
     RetentionPrune = 3,
     SourceReclamation = 4,
+    SagaTransition = 5,
 }
 
 impl JournalFrameKind {
@@ -608,6 +616,7 @@ impl JournalFrameKind {
             2 => Ok(Self::ServiceAudit),
             3 => Ok(Self::RetentionPrune),
             4 => Ok(Self::SourceReclamation),
+            5 => Ok(Self::SagaTransition),
             _ => Err(JournalCodecError::UnknownVersion),
         }
     }
@@ -751,6 +760,7 @@ pub(crate) struct JournalMutationBuffer {
     command_audit_count: u16,
     audit_put_count: u16,
     service_audit_closed: bool,
+    saga_shape: saga_frame::SagaFrameShape,
     retention_prune_shape: retention_frame::RetentionPruneShape,
     selected_command_segment_bytes: usize,
     raw_command_segment_bytes: usize,
@@ -767,6 +777,7 @@ impl Default for JournalMutationBuffer {
             command_audit_count: 0,
             audit_put_count: 0,
             service_audit_closed: true,
+            saga_shape: saga_frame::SagaFrameShape::default(),
             retention_prune_shape: retention_frame::RetentionPruneShape::default(),
             selected_command_segment_bytes: 0,
             raw_command_segment_bytes: 0,
@@ -796,6 +807,33 @@ impl JournalMutationBuffer {
             self.push(&mutation)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn fits_saga_put(
+        &self,
+        key_bytes: usize,
+        value_bytes: usize,
+        allocator_payload_bytes: usize,
+        frame_limit: usize,
+    ) -> Result<bool, JournalCodecError> {
+        let mutations = self.mutation_count as usize + 2;
+        let frame_bytes = self
+            .encoded_frame_len()?
+            .checked_add(2 * MUTATION_HEADER_BYTES + key_bytes + value_bytes)
+            .and_then(|size| size.checked_add(allocator_payload_bytes))
+            .ok_or(JournalCodecError::LimitExceeded)?;
+        if frame_bytes > frame_limit {
+            return Ok(false);
+        }
+        let payload = frame_bytes
+            - FRAME_HEADER_BYTES
+            - FRAME_FOOTER_BYTES
+            - mutations * MUTATION_HEADER_BYTES;
+        match recovery_memory::admit_native_layout(mutations, payload) {
+            Ok(()) => Ok(true),
+            Err(JournalCodecError::LimitExceeded) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Appends a newly sealed command segment without decoding its canonical
@@ -898,6 +936,7 @@ impl JournalMutationBuffer {
                 .ok_or(JournalCodecError::LimitExceeded)?;
         }
         self.service_audit_closed &= service_audit_mutation_is_closed(mutation);
+        self.saga_shape.observe(mutation);
         self.retention_prune_shape.observe(mutation);
         self.bytes.push(mutation.table() as u8);
         self.bytes.push(u8::from(value.is_none()));
@@ -964,6 +1003,7 @@ impl JournalMutationBuffer {
                 covered_administration_sequence.map(AdministrationSequence::get),
             ) != Some(u64::from(audit_count))
             || self.logical_command_put_count != command_count
+            || (kind != JournalFrameKind::SagaTransition && self.saga_shape.saga_puts_present())
             || match kind {
                 JournalFrameKind::Command => {
                     transition_count != command_count
@@ -978,6 +1018,9 @@ impl JournalMutationBuffer {
                         || !self.retention_prune_shape.valid(covered_sequence)
                 }
                 JournalFrameKind::SourceReclamation => true,
+                JournalFrameKind::SagaTransition => {
+                    changelog.is_none() || !self.saga_shape.valid(database_id, transition_count)
+                }
                 JournalFrameKind::ServiceAudit => {
                     transition_count != audit_count
                         || command_count != 0
@@ -1002,7 +1045,12 @@ impl JournalMutationBuffer {
         }
         let header = &mut self.bytes[..FRAME_HEADER_BYTES];
         header[0..8].copy_from_slice(&FRAME_MAGIC);
-        header[8..10].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
+        let version = if kind == JournalFrameKind::SagaTransition {
+            SAGA_JOURNAL_FRAME_VERSION
+        } else {
+            FORMAT_VERSION
+        };
+        header[8..10].copy_from_slice(&version.to_be_bytes());
         header[10..26].copy_from_slice(database_id.as_bytes());
         header[26] = kind as u8;
         header[27] = 0;
@@ -1122,6 +1170,9 @@ fn logical_command_audits_in_commit_value(value: &[u8]) -> Result<u16, JournalCo
 #[path = "journal/retention_frame.rs"]
 mod retention_frame;
 
+#[path = "journal/saga_frame.rs"]
+mod saga_frame;
+
 mod source_reclamation;
 pub(crate) use source_reclamation::{SourceReceiptPreimage, SourceReclamationProof};
 
@@ -1155,7 +1206,8 @@ fn service_audit_mutation_is_closed(mutation: &JournalMutation) -> bool {
         | JournalTable::VectorObservations
         | JournalTable::VectorEvidenceIndex
         | JournalTable::HistoryTombstones
-        | JournalTable::OutboxStatus => false,
+        | JournalTable::OutboxStatus
+        | JournalTable::ApplicationInstallationCampaigns => false,
     }
 }
 
@@ -1700,6 +1752,30 @@ impl JournalFrame {
         )
     }
 
+    pub(crate) fn encode_buffered_saga(
+        database_id: DatabaseId,
+        application_sequence: Option<CommitSequence>,
+        administration_sequence: Option<AdministrationSequence>,
+        transition_count: u16,
+        previous_hash: [u8; HASH_BYTES],
+        mutations: JournalMutationBuffer,
+        changelog: FrameChangelogBinding,
+    ) -> Result<EncodedJournalFrame, JournalCodecError> {
+        mutations.finish(
+            database_id,
+            JournalFrameKind::SagaTransition,
+            application_sequence,
+            application_sequence,
+            administration_sequence,
+            administration_sequence,
+            transition_count,
+            0,
+            0,
+            previous_hash,
+            Some(changelog),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn new(
         database_id: DatabaseId,
@@ -1844,6 +1920,10 @@ impl JournalFrame {
                 covered_administration_sequence.map(AdministrationSequence::get),
             ) != Some(u64::from(audit_count))
             || (derive_counts && logical_command_put_count(&mutations)? != command_count)
+            || (kind != JournalFrameKind::SagaTransition
+                && mutations.iter().any(|mutation| {
+                    mutation.table() == JournalTable::ApplicationInstallationCampaigns
+                }))
             || match kind {
                 JournalFrameKind::Command => {
                     transition_count != command_count
@@ -1860,6 +1940,13 @@ impl JournalFrame {
                             &mutations,
                             covered_sequence,
                         )
+                }
+                JournalFrameKind::SagaTransition => {
+                    let mut shape = saga_frame::SagaFrameShape::default();
+                    for mutation in &mutations {
+                        shape.observe(mutation);
+                    }
+                    !shape.valid(database_id, transition_count)
                 }
                 JournalFrameKind::SourceReclamation => {
                     transition_count != 1
@@ -1879,7 +1966,11 @@ impl JournalFrame {
             return Err(JournalCodecError::InvalidValue);
         }
         let frame = Self {
-            format_version: FORMAT_VERSION,
+            format_version: if kind == JournalFrameKind::SagaTransition {
+                SAGA_JOURNAL_FRAME_VERSION
+            } else {
+                FORMAT_VERSION
+            },
             database_id,
             kind,
             predecessor_sequence,
@@ -1916,11 +2007,18 @@ impl JournalFrame {
 
     fn encode_as(&self, version: u16) -> Result<EncodedJournalFrame, JournalCodecError> {
         self.validate_source_reclamation()?;
-        if self.kind == JournalFrameKind::SourceReclamation && version < FRAME_VERSION_V5 {
+        if (self.kind == JournalFrameKind::SourceReclamation && version < FRAME_VERSION_V5)
+            || (self.kind == JournalFrameKind::SagaTransition
+                && (version != SAGA_JOURNAL_FRAME_VERSION || self.changelog.is_none()))
+            || (version == SAGA_JOURNAL_FRAME_VERSION
+                && self.kind != JournalFrameKind::SagaTransition)
+        {
             return Err(JournalCodecError::UnknownVersion);
         }
         let header_bytes = match version {
-            FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5 => FRAME_HEADER_BYTES,
+            FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5 | SAGA_JOURNAL_FRAME_VERSION => {
+                FRAME_HEADER_BYTES
+            }
             FRAME_VERSION_V2 => FRAME_HEADER_BYTES_V2,
             _ => return Err(JournalCodecError::UnknownVersion),
         };
@@ -2069,7 +2167,9 @@ impl JournalFrame {
         }
         let version = read_u16(bytes, 8)?;
         let header_bytes = match version {
-            FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5 => FRAME_HEADER_BYTES,
+            FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5 | SAGA_JOURNAL_FRAME_VERSION => {
+                FRAME_HEADER_BYTES
+            }
             FRAME_VERSION_V2 => FRAME_HEADER_BYTES_V2,
             _ => return Err(JournalCodecError::UnknownVersion),
         };
@@ -2166,6 +2266,9 @@ impl JournalFrame {
         for _ in 0..mutation_count {
             let table =
                 JournalTable::decode(*bytes.get(cursor).ok_or(JournalCodecError::Truncated)?)?;
+            if table == JournalTable::ApplicationInstallationCampaigns {
+                return Err(JournalCodecError::InvalidValue);
+            }
             if version < FRAME_VERSION_V4
                 && matches!(
                     table,
@@ -2253,7 +2356,9 @@ impl JournalFrame {
         }
         let version = read_u16(bytes, 8)?;
         let header_bytes = match version {
-            FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5 => FRAME_HEADER_BYTES,
+            FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5 | SAGA_JOURNAL_FRAME_VERSION => {
+                FRAME_HEADER_BYTES
+            }
             FRAME_VERSION_V2 => FRAME_HEADER_BYTES_V2,
             _ => return Err(JournalCodecError::UnknownVersion),
         };
@@ -2367,6 +2472,9 @@ impl JournalFrame {
             let step = (|| -> Result<DecodedMutationStep<'_>, JournalCodecError> {
                 let table =
                     JournalTable::decode(*bytes.get(cursor).ok_or(JournalCodecError::Truncated)?)?;
+                if table == JournalTable::ApplicationInstallationCampaigns {
+                    return Err(JournalCodecError::InvalidValue);
+                }
                 if version < FRAME_VERSION_V4
                     && matches!(
                         table,
@@ -2468,7 +2576,9 @@ impl JournalFrame {
             return Err(JournalCodecError::UnknownVersion);
         }
         let header_bytes = match read_u16(bytes, 8)? {
-            FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5 => FRAME_HEADER_BYTES,
+            FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5 | SAGA_JOURNAL_FRAME_VERSION => {
+                FRAME_HEADER_BYTES
+            }
             FRAME_VERSION_V2 => FRAME_HEADER_BYTES_V2,
             _ => return Err(JournalCodecError::UnknownVersion),
         };
@@ -2518,6 +2628,13 @@ impl JournalFrame {
             return Err(JournalCodecError::InvalidValue);
         }
         let kind = JournalFrameKind::decode(bytes[26])?;
+        let version = read_u16(bytes, 8)?;
+        if (version == SAGA_JOURNAL_FRAME_VERSION) != (kind == JournalFrameKind::SagaTransition) {
+            return Err(JournalCodecError::UnknownVersion);
+        }
+        if kind == JournalFrameKind::SagaTransition && changelog.is_none() {
+            return Err(JournalCodecError::InvalidValue);
+        }
         let mut cursor = header_bytes;
         let source_reclamation = if kind == JournalFrameKind::SourceReclamation {
             if read_u16(bytes, 8)? < FRAME_VERSION_V5 {
@@ -2538,7 +2655,6 @@ impl JournalFrame {
         } else {
             None
         };
-        let version = read_u16(bytes, 8)?;
         if !retain_mutations && proven.is_some() && kind == JournalFrameKind::Command {
             if mutation_count == 0
                 || FRAME_HEADER_BYTES
@@ -2552,6 +2668,9 @@ impl JournalFrame {
             for _ in 0..mutation_count {
                 let table =
                     JournalTable::decode(*bytes.get(cursor).ok_or(JournalCodecError::Truncated)?)?;
+                if table == JournalTable::ApplicationInstallationCampaigns {
+                    return Err(JournalCodecError::InvalidValue);
+                }
                 if version < FRAME_VERSION_V4
                     && matches!(
                         table,
@@ -2845,6 +2964,9 @@ impl JournalFrame {
             }
             JournalFrameKind::ServiceAudit => {
                 riffdb_storage_api::CompositeFrameKindV1::ServiceAudit
+            }
+            JournalFrameKind::SagaTransition => {
+                riffdb_storage_api::CompositeFrameKindV1::SagaTransition
             }
         };
         let mutations = self
@@ -6244,6 +6366,12 @@ pub(crate) fn apply_mutation(
         JournalTable::OutboxStatus => {
             apply_byte_mutation(transaction, crate::layout::OUTBOX_STATUS, mutation)
         }
+        JournalTable::ApplicationInstallationCampaigns => saga_frame::apply_saga_put(
+            transaction,
+            mutation.key(),
+            mutation.value(),
+            mutation.expected_hash(),
+        ),
         JournalTable::Events => apply_byte_mutation(transaction, EVENTS, mutation),
         JournalTable::EventRoutes => apply_byte_mutation(transaction, EVENT_ROUTES, mutation),
         JournalTable::Outbox => apply_byte_mutation(transaction, crate::layout::OUTBOX, mutation),
@@ -6288,6 +6416,12 @@ pub(crate) fn apply_validated_composite_mutation(
         CompositeTableV1::HistoryTombstones => apply_byte_mutation_parts(
             transaction,
             crate::layout::HISTORY_TOMBSTONES,
+            mutation.key(),
+            mutation.value(),
+            mutation.expected_hash(),
+        ),
+        CompositeTableV1::ApplicationInstallationCampaigns => saga_frame::apply_saga_put(
+            transaction,
             mutation.key(),
             mutation.value(),
             mutation.expected_hash(),
@@ -6611,6 +6745,9 @@ fn read_value_inner_bounded(
         JournalTable::AuditByRequestLocators => crate::layout::AUDIT_BY_REQUEST_LOCATORS,
         JournalTable::HistoryTombstones => crate::layout::HISTORY_TOMBSTONES,
         JournalTable::OutboxStatus => crate::layout::OUTBOX_STATUS,
+        JournalTable::ApplicationInstallationCampaigns => {
+            crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS
+        }
         JournalTable::Entities => ENTITIES,
         JournalTable::SecondaryIndexes => SECONDARY_INDEXES,
         JournalTable::IndexEpochs => INDEX_EPOCHS,
@@ -6657,6 +6794,9 @@ pub(crate) fn read_write_value(
         JournalTable::AuditByRequestLocators => crate::layout::AUDIT_BY_REQUEST_LOCATORS,
         JournalTable::HistoryTombstones => crate::layout::HISTORY_TOMBSTONES,
         JournalTable::OutboxStatus => crate::layout::OUTBOX_STATUS,
+        JournalTable::ApplicationInstallationCampaigns => {
+            crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS
+        }
         JournalTable::Entities => ENTITIES,
         JournalTable::SecondaryIndexes => SECONDARY_INDEXES,
         JournalTable::IndexEpochs => INDEX_EPOCHS,
@@ -6692,6 +6832,9 @@ pub(crate) const fn byte_table_definition(
         JournalTable::AuditByRequestLocators => Some(crate::layout::AUDIT_BY_REQUEST_LOCATORS),
         JournalTable::HistoryTombstones => Some(crate::layout::HISTORY_TOMBSTONES),
         JournalTable::OutboxStatus => Some(crate::layout::OUTBOX_STATUS),
+        JournalTable::ApplicationInstallationCampaigns => {
+            Some(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
+        }
         JournalTable::Entities => Some(ENTITIES),
         JournalTable::SecondaryIndexes => Some(SECONDARY_INDEXES),
         JournalTable::IndexEpochs => Some(INDEX_EPOCHS),

@@ -1069,6 +1069,15 @@ fn validate_canonical_entry(
                 }
             }
         }
+        CompositeTableV1::ApplicationInstallationCampaigns => {
+            let value = value.ok_or(StorageValueError::InvalidShape)?;
+            if crate::saga::decode_saga_row_if_present(key, value)
+                .map_err(invalid_shape)?
+                .is_none()
+            {
+                return Err(StorageValueError::InvalidShape);
+            }
+        }
         CompositeTableV1::OutboxStatus => {
             let event = decode_event_key(key).map_err(invalid_shape)?;
             if let Some(value) = value {
@@ -1299,6 +1308,9 @@ const fn journal_table(table: CompositeTableV1) -> crate::journal::JournalTable 
     match table {
         CompositeTableV1::HistoryTombstones => crate::journal::JournalTable::HistoryTombstones,
         CompositeTableV1::OutboxStatus => crate::journal::JournalTable::OutboxStatus,
+        CompositeTableV1::ApplicationInstallationCampaigns => {
+            crate::journal::JournalTable::ApplicationInstallationCampaigns
+        }
         CompositeTableV1::Meta => crate::journal::JournalTable::Meta,
         CompositeTableV1::Entities => crate::journal::JournalTable::Entities,
         CompositeTableV1::SecondaryIndexes => crate::journal::JournalTable::SecondaryIndexes,
@@ -1419,6 +1431,10 @@ mod tests {
                 Some("history_tombstones"),
             ),
             (CompositeTableV1::OutboxStatus, Some("outbox_status")),
+            (
+                CompositeTableV1::ApplicationInstallationCampaigns,
+                Some("application_installation_campaigns"),
+            ),
             (CompositeTableV1::Meta, None),
             (CompositeTableV1::Entities, Some("entities")),
             (
@@ -1475,7 +1491,7 @@ mod tests {
 
         // Every variant is pinned above, so no table can silently acquire a
         // mapping without also acquiring a pin.
-        assert_eq!(CompositeTableV1::ALL.len(), 22);
+        assert_eq!(CompositeTableV1::ALL.len(), 23);
     }
 
     /// The cached frontier belongs to one published view, so a successor that

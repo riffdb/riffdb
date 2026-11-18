@@ -1164,7 +1164,8 @@ mod tests {
         };
         assert_eq!(current.epoch().get(), binary.epoch().get());
         assert_eq!(current.writer().get(), 0);
-        assert_eq!(binary.writer().get(), 1);
+        let manifest = riffdb_storage_api::current_durable_format_manifest();
+        assert_eq!(binary, manifest.identity());
         assert!(matches!(
             action,
             DurableFormatAction::OfflineInPlace {
@@ -1184,7 +1185,12 @@ mod tests {
             action,
         })
         .to_string();
-        assert!(rendered.contains("current=alpha-2.0 binary=alpha-2.1"));
+        assert!(rendered.contains(&format!(
+            "current=alpha-{}.0 binary=alpha-{}.{}",
+            manifest.epoch().get(),
+            manifest.epoch().get(),
+            manifest.writer().get()
+        )));
         assert!(rendered.contains("backup_required=true"));
         assert!(rendered.contains("next: riffdb storage upgrade"));
         assert!(rendered.ends_with("no data was changed"));

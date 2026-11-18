@@ -14,6 +14,11 @@ use crate::{BackupManifestVersion, StorageFormatVersion};
 /// Version 5 adds closed source reclamation (ADR-0278).
 /// Versions 2, 3 and 4 remain readable.
 pub const DURABILITY_JOURNAL_FRAME_VERSION: u16 = 5;
+/// Journal frame version for Standard saga transitions.
+pub const SAGA_JOURNAL_FRAME_VERSION: u16 = 6;
+/// Reader version required after the first Standard saga frame is enabled.
+pub const SAGA_JOURNAL_MIN_READER_VERSION: DurableFormatReaderVersion =
+    DurableFormatReaderVersion(NonZeroU32::MIN.saturating_add(1));
 /// Fenced retention-prune frame format, still read during recovery.
 pub const DURABILITY_JOURNAL_FRAME_VERSION_V4: u16 = 4;
 /// Changelog-bound logical frame format, still read during recovery.
@@ -73,8 +78,10 @@ const READABLE_JOURNAL_FRAME_VERSIONS: &[u16] = &[
     DURABILITY_JOURNAL_FRAME_VERSION_V3,
     DURABILITY_JOURNAL_FRAME_VERSION_V4,
     DURABILITY_JOURNAL_FRAME_VERSION,
+    SAGA_JOURNAL_FRAME_VERSION,
 ];
-const WRITABLE_JOURNAL_FRAME_VERSIONS: &[u16] = &[DURABILITY_JOURNAL_FRAME_VERSION];
+const WRITABLE_JOURNAL_FRAME_VERSIONS: &[u16] =
+    &[DURABILITY_JOURNAL_FRAME_VERSION, SAGA_JOURNAL_FRAME_VERSION];
 const READABLE_JOURNAL_EXTENT_VERSIONS: &[u16] = &[
     DURABILITY_JOURNAL_EXTENT_VERSION_V3,
     DURABILITY_JOURNAL_EXTENT_VERSION,
@@ -623,10 +630,9 @@ impl DurableFormatReleaseEdge {
 const EPOCH_ONE: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN);
 // ADR-0353: clean pre-production baseline reset to StorageFormatEpoch(2) / FormatWriter(1).
 const CURRENT_EPOCH: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN.saturating_add(1));
-const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(1);
+const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(2);
 const CURRENT_MIN_READER: DurableFormatReaderVersion = DurableFormatReaderVersion(NonZeroU32::MIN);
-const CURRENT_BINARY_READER: DurableFormatReaderVersion =
-    DurableFormatReaderVersion(NonZeroU32::MIN);
+const CURRENT_BINARY_READER: DurableFormatReaderVersion = SAGA_JOURNAL_MIN_READER_VERSION;
 
 const MINIMUM_SUPPORTED_SOURCE_RELEASE: &str = "0.2.5-epoch-2-predecessor";
 const CURRENT_RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -961,7 +967,7 @@ pub fn preflight_marker_for_manifest(
         return Err(DurableFormatMarkerError::ManifestMismatch);
     }
     if marker.active_writer_version() == manifest.writer()
-        && marker.min_reader_version() == manifest.min_reader_version()
+        && marker.min_reader_version() >= manifest.min_reader_version()
     {
         return Ok(DurableFormatAction::OpenCurrent);
     }
@@ -1085,7 +1091,7 @@ mod format_v2_tests {
     fn marker_v2_is_semver_decoupled_and_selects_online_compatible_advance_only_when_safe() {
         let manifest = current_durable_format_manifest();
         assert_eq!(manifest.epoch(), StorageFormatEpoch::new(2).unwrap());
-        assert_eq!(manifest.writer(), FormatWriter::new(1));
+        assert_eq!(manifest.writer(), FormatWriter::new(2));
 
         let current = current_durable_format_marker();
         let encoded = encode_durable_format_marker(current);
@@ -1096,13 +1102,12 @@ mod format_v2_tests {
             Ok(DurableFormatAction::OpenCurrent)
         );
 
-        // Compatible predecessor writer (writer 0 -> 1 in epoch 2, min_reader=1 <= binary_reader=1)
-        // opens directly in place via OnlineCompatibleAdvance!
+        // Epoch 2 writer 1 opens through OnlineCompatibleAdvance.
         let predecessor = DurableFormatMarker::new(
             StorageFormatEpoch::new(2).unwrap(),
             REDB_LAYOUT_VERSION,
             DurableFormatReaderVersion::new(1).unwrap(),
-            FormatWriter::new(0),
+            FormatWriter::new(1),
         );
         assert_eq!(
             preflight_durable_format_marker(predecessor),
@@ -1124,18 +1129,30 @@ mod format_v2_tests {
             Ok(DurableFormatAction::OnlineCompatibleAdvance)
         );
 
-        // Store requiring min_reader_version = 2 MUST fail closed on binary_reader_version = 1!
-        let future_reader_store = DurableFormatMarker::new(
-            StorageFormatEpoch::new(2).unwrap(),
+        let activated = DurableFormatMarker::new(
+            manifest.epoch(),
             REDB_LAYOUT_VERSION,
-            DurableFormatReaderVersion::new(2).unwrap(),
-            FormatWriter::new(1),
+            SAGA_JOURNAL_MIN_READER_VERSION,
+            manifest.writer(),
         );
         assert_eq!(
-            preflight_durable_format_marker(future_reader_store),
+            preflight_durable_format_marker(activated),
+            Ok(DurableFormatAction::OpenCurrent)
+        );
+        assert_eq!(
+            advanced_marker_for_manifest(activated, simulated_next).min_reader_version(),
+            activated.min_reader_version()
+        );
+        let predecessor_binary = DurableFormatManifest {
+            identity: predecessor.identity(),
+            binary_reader_version: predecessor.min_reader_version(),
+            ..manifest
+        };
+        assert_eq!(
+            preflight_marker_for_manifest(activated, predecessor_binary),
             Err(DurableFormatMarkerError::IncompatibleReaderVersion {
-                required: DurableFormatReaderVersion::new(2).unwrap(),
-                binary: DurableFormatReaderVersion::new(1).unwrap(),
+                required: SAGA_JOURNAL_MIN_READER_VERSION,
+                binary: predecessor.min_reader_version(),
             })
         );
 

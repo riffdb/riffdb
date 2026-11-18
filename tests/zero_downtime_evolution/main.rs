@@ -1898,7 +1898,7 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         decode_durable_format_marker(&fs::read(durable_format_marker_path(&node1.database_path))?)?;
     assert_eq!(
         marker1.active_writer_version(),
-        DurableFormatWriter::new(1),
+        riffdb_storage_api::current_durable_format_manifest().writer(),
         "follower must advance active_writer_version in place on OnlineCompatibleAdvance"
     );
     wait_for_follower_caught_up(
