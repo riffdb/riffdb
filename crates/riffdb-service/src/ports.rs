@@ -848,6 +848,8 @@ pub enum AuthoritativeCommitNotification {
     },
     /// The source closed without dropping a known commit.
     Closed,
+    /// The active generation is draining idle long-poll callers for an online cutover.
+    CutoverDrain,
 }
 
 /// Exact lower notification-buffer capacity for each established commit subscription.

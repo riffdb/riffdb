@@ -115,6 +115,7 @@ mod projection_replay;
 mod promotion_cutover;
 #[doc(hidden)]
 pub use promotion_cutover::encode_committed_promotion_anchor_receipt;
+pub use promotion_cutover::{StagePromotionInspection, inspect_stage_promotion_evidence};
 mod replication_registration_links;
 mod restore_history;
 #[cfg(feature = "test-fixtures")]

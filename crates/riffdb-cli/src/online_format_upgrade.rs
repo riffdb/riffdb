@@ -56,6 +56,8 @@ struct OnlineUpgradeStageMetaV1 {
     registration_generation: u64,
     stage_pid: Option<u32>,
     #[serde(default)]
+    promotion_started: bool,
+    #[serde(default)]
     promoted: bool,
 }
 
@@ -989,7 +991,7 @@ pub(crate) async fn online_storage_upgrade(
         }
     };
     let stage_meta_path = stage_dir.join(STAGE_META_FILE);
-    let _ = write_stage_meta(
+    if write_stage_meta(
         &stage_meta_path,
         &OnlineUpgradeStageMetaV1 {
             database_id: database_id_str.clone(),
@@ -999,9 +1001,27 @@ pub(crate) async fn online_storage_upgrade(
             hold_id: hold_id_hex.clone(),
             registration_generation,
             stage_pid: None,
+            promotion_started: false,
             promoted: false,
         },
-    );
+    )
+    .is_err()
+    {
+        abort_pre_fence_stage(
+            None,
+            &mut primary_client,
+            &metadata,
+            &target_selection,
+            registration_generation,
+            &stage_dir,
+        )
+        .await;
+        return local_error(
+            identity,
+            "stage_meta_write_failed",
+            "failed to persist stage metadata before spawning candidate follower",
+        );
+    }
 
     let Ok(stage_port) = reserve_loopback_port() else {
         abort_pre_fence_stage(
@@ -1073,7 +1093,7 @@ pub(crate) async fn online_storage_upgrade(
             );
         }
     };
-    let _ = write_stage_meta(
+    if write_stage_meta(
         &stage_meta_path,
         &OnlineUpgradeStageMetaV1 {
             database_id: database_id_str.clone(),
@@ -1083,9 +1103,27 @@ pub(crate) async fn online_storage_upgrade(
             hold_id: hold_id_hex.clone(),
             registration_generation,
             stage_pid: stage_daemon.pid(),
+            promotion_started: false,
             promoted: false,
         },
-    );
+    )
+    .is_err()
+    {
+        abort_pre_fence_stage(
+            Some(&mut stage_daemon),
+            &mut primary_client,
+            &metadata,
+            &target_selection,
+            registration_generation,
+            &stage_dir,
+        )
+        .await;
+        return local_error(
+            identity,
+            "stage_meta_write_failed",
+            "failed to persist stage daemon PID in stage metadata",
+        );
+    }
     if let Err(reason) = stage_daemon.wait_ready().await {
         abort_pre_fence_stage(
             Some(&mut stage_daemon),
@@ -1398,6 +1436,30 @@ pub(crate) async fn online_storage_upgrade(
         }
     }
 
+    if write_stage_meta(
+        &stage_meta_path,
+        &OnlineUpgradeStageMetaV1 {
+            database_id: database_id_str.clone(),
+            database_file_name: Some(db_file_name_str.to_owned()),
+            history_incarnation,
+            leadership_epoch: args.leadership_epoch.get(),
+            hold_id: hold_id_hex.clone(),
+            registration_generation,
+            stage_pid: stage_daemon.pid(),
+            promotion_started: true,
+            promoted: false,
+        },
+    )
+    .is_err()
+    {
+        stage_daemon.kill_and_reap();
+        return local_error(
+            identity,
+            "stage_meta_write_failed",
+            "failed to persist pre-promotion stage metadata; promotion was not started",
+        );
+    }
+
     let promote_req_id = match next_req_id() {
         Ok(id) => id,
         Err(error) => {
@@ -1432,6 +1494,21 @@ pub(crate) async fn online_storage_upgrade(
         return local_error(identity, code, message);
     }
 
+    let meta_promoted_before_shutdown = write_stage_meta(
+        &stage_meta_path,
+        &OnlineUpgradeStageMetaV1 {
+            database_id: database_id_str.clone(),
+            database_file_name: Some(db_file_name_str.to_owned()),
+            history_incarnation,
+            leadership_epoch: args.leadership_epoch.get(),
+            hold_id: hold_id_hex.clone(),
+            registration_generation,
+            stage_pid: stage_daemon.pid(),
+            promotion_started: true,
+            promoted: true,
+        },
+    );
+
     drop(follower_client);
     drop(primary_client);
 
@@ -1443,19 +1520,29 @@ pub(crate) async fn online_storage_upgrade(
             "promoted stage daemon did not complete clean checkpoint shutdown",
         );
     }
-    let _ = write_stage_meta(
-        &stage_meta_path,
-        &OnlineUpgradeStageMetaV1 {
-            database_id: database_id_str.clone(),
-            database_file_name: Some(db_file_name_str.to_owned()),
-            history_incarnation,
-            leadership_epoch: args.leadership_epoch.get(),
-            hold_id: hold_id_hex.clone(),
-            registration_generation,
-            stage_pid: None,
-            promoted: true,
-        },
-    );
+    if meta_promoted_before_shutdown.is_err()
+        || write_stage_meta(
+            &stage_meta_path,
+            &OnlineUpgradeStageMetaV1 {
+                database_id: database_id_str.clone(),
+                database_file_name: Some(db_file_name_str.to_owned()),
+                history_incarnation,
+                leadership_epoch: args.leadership_epoch.get(),
+                hold_id: hold_id_hex.clone(),
+                registration_generation,
+                stage_pid: None,
+                promotion_started: true,
+                promoted: true,
+            },
+        )
+        .is_err()
+    {
+        return local_error(
+            identity,
+            "stage_meta_write_failed",
+            "failed to persist promoted stage metadata after clean stage shutdown; promoted stage directory is preserved",
+        );
+    }
 
     let swap_requested = if let Some(pid) = args.predecessor_pid {
         if stop_predecessor_process(pid).await.is_err() {
@@ -1800,7 +1887,13 @@ impl StageDaemon {
 
 fn write_stage_meta(path: &Path, meta: &OnlineUpgradeStageMetaV1) -> io::Result<()> {
     let bytes = serde_json::to_vec(meta).map_err(|_| io::Error::other("serialize stage meta"))?;
-    write_protected_0600(path, &bytes)
+    let tmp_path = with_sidecar_suffix(path, ".tmp");
+    write_protected_0600(&tmp_path, &bytes)?;
+    fs::rename(&tmp_path, path)?;
+    if let Some(parent) = path.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
 }
 
 async fn abort_pre_fence_stage(
@@ -1911,6 +2004,40 @@ fn try_lock_stage_owner_if_present(stage_dir: &Path) -> StageOwnerLockProbe {
     }
 }
 
+fn has_external_promotion_or_ambiguous_stage_markers(stage_dir: &Path) -> bool {
+    let promo_dir = stage_dir.join("backups/.maintenance/replication_promotion");
+    match fs::symlink_metadata(&promo_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) | Err(_) => return true,
+    }
+    let stage_data_dir = stage_dir.join("data");
+    match fs::read_dir(&stage_data_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+        Ok(mut entries) => {
+            for _ in 0..MAX_STAGE_SWEEP_DIRS {
+                match entries.next() {
+                    None => return false,
+                    Some(Err(_)) => return true,
+                    Some(Ok(entry)) => {
+                        let name = entry.file_name();
+                        let name_lossy = name.to_string_lossy();
+                        if name_lossy.ends_with("replication-role-state-v1.json")
+                            || name_lossy.contains("replication-role-state-v1.json.")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if entries.next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn sweep_orphaned_online_upgrade_stages(
     db_parent: &Path,
     db_file_name: &str,
@@ -1938,11 +2065,18 @@ async fn sweep_orphaned_online_upgrade_stages(
         }
         let dir = entry.path();
         let retained_dir = dir.join("predecessor-retained");
-        if retained_dir.is_dir()
-            && fs::read_dir(&retained_dir).is_ok_and(|mut iter| iter.next().is_some())
-        {
-            // Never remove a stage directory that already retained predecessor files!
-            continue;
+        match fs::symlink_metadata(&retained_dir) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.file_type().is_dir() => match fs::read_dir(&retained_dir) {
+                Ok(mut iter) => {
+                    if iter.next().is_some() {
+                        // Never remove a stage directory that retained predecessor files.
+                        continue;
+                    }
+                }
+                Err(_) => continue,
+            },
+            Ok(_) | Err(_) => continue,
         }
         // Never sweep an active stage whose owning upgrade process still holds its lock!
         let _owner_lock = match try_lock_stage_owner_if_present(&dir) {
@@ -1961,51 +2095,58 @@ async fn sweep_orphaned_online_upgrade_stages(
             }
             serde_json::from_slice::<OnlineUpgradeStageMetaV1>(&raw).ok()
         });
-        match parsed_meta {
-            Some(meta) => {
-                if meta.promoted {
-                    // Never delete an already-promoted successor database directory!
-                    continue;
-                }
-                if meta.database_id != expected_database_id {
-                    continue;
-                }
-                if meta
-                    .database_file_name
-                    .as_deref()
-                    .is_some_and(|recorded_name| recorded_name != db_file_name)
-                {
-                    continue;
-                }
-                if let Some(pid) = meta.stage_pid {
-                    kill_orphaned_stage_pid_if_matching(pid, &dir);
-                }
-                if let (Some(db_id), Some(hold_id)) = (
-                    parse_hyphenated_uuid_16(&meta.database_id),
-                    decode_hex_16(&meta.hold_id),
-                ) {
-                    let target = v1::ReplicationFollowerTarget {
-                        database_id: db_id.to_vec(),
-                        history_incarnation: meta.history_incarnation,
-                        leadership_epoch: meta.leadership_epoch,
-                        hold_id: hold_id.to_vec(),
-                    };
-                    retire_stage_follower_best_effort(
-                        primary_client,
-                        metadata,
-                        &target,
-                        meta.registration_generation,
-                    )
-                    .await;
-                }
+        let Some(meta) = parsed_meta else {
+            // Missing, unreadable, or corrupt `stage-meta.json` is ambiguous state; preserve it.
+            continue;
+        };
+        if meta.promoted || meta.promotion_started {
+            // Never delete a stage that started or completed promotion!
+            continue;
+        }
+        if meta.database_id != expected_database_id {
+            continue;
+        }
+        if meta
+            .database_file_name
+            .as_deref()
+            .is_some_and(|recorded_name| recorded_name != db_file_name)
+        {
+            continue;
+        }
+        if has_external_promotion_or_ambiguous_stage_markers(&dir) {
+            // Preserve stages with external promotion receipts, role-state files, or unreadable dirs!
+            continue;
+        }
+        if let Some(pid) = meta.stage_pid {
+            kill_orphaned_stage_pid_if_matching(pid, &dir);
+        }
+        let stage_db_file = meta.database_file_name.as_deref().unwrap_or(db_file_name);
+        let stage_db_path = dir.join("data").join(stage_db_file);
+        match riffdb_storage_redb::inspect_stage_promotion_evidence(&stage_db_path) {
+            riffdb_storage_redb::StagePromotionInspection::Unpromoted => {}
+            riffdb_storage_redb::StagePromotionInspection::Promoted
+            | riffdb_storage_redb::StagePromotionInspection::Ambiguous => {
+                // Preserve any stage store carrying durable promotion evidence or ambiguous state!
+                continue;
             }
-            None => {
-                if matches!(dir_match, StageDirDatabaseMatch::LegacyUnscoped) {
-                    // Legacy unscoped directory without readable `stage-meta.json` cannot be
-                    // proven to belong to this database; leave it untouched.
-                    continue;
-                }
-            }
+        }
+        if let (Some(db_id), Some(hold_id)) = (
+            parse_hyphenated_uuid_16(&meta.database_id),
+            decode_hex_16(&meta.hold_id),
+        ) {
+            let target = v1::ReplicationFollowerTarget {
+                database_id: db_id.to_vec(),
+                history_incarnation: meta.history_incarnation,
+                leadership_epoch: meta.leadership_epoch,
+                hold_id: hold_id.to_vec(),
+            };
+            retire_stage_follower_best_effort(
+                primary_client,
+                metadata,
+                &target,
+                meta.registration_generation,
+            )
+            .await;
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2017,7 +2158,8 @@ fn kill_orphaned_stage_pid_if_matching(pid: u32, stage_dir: &Path) {
     }
     #[cfg(target_os = "linux")]
     {
-        let cmdline_path = format!("/proc/{pid}/cmdline");
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let cmdline_path = proc_dir.join("cmdline");
         let Ok(mut f) = fs::File::open(cmdline_path) else {
             return;
         };
@@ -2045,6 +2187,10 @@ fn kill_orphaned_stage_pid_if_matching(pid: u32, stage_dir: &Path) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while proc_dir.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {

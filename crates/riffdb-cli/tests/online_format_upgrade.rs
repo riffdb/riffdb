@@ -1315,6 +1315,320 @@ projections_root = {projections:?}
     Ok(())
 }
 
+// req: AFC-014, REC-001
+#[test]
+fn upgrade_retry_preserves_durably_promoted_and_ambiguous_stages() -> TestResult<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-upgrade-retry-promoted-preserve-")
+        .tempdir()?;
+    let work = temp.path();
+    let bins = Binaries::resolve(work)?;
+    let certs = TlsMaterial::copy_from_fixtures(work)?;
+
+    let primary_port = reserve_loopback_port()?;
+    let primary_endpoint = format!("https://127.0.0.1:{primary_port}");
+    let primary_dir = work.join("primary");
+    fs::create_dir_all(&primary_dir)?;
+    fs::set_permissions(&primary_dir, fs::Permissions::from_mode(0o700))?;
+    let primary_cfg = write_primary_config(&primary_dir, primary_port, &certs)?;
+    let primary_db = primary_dir.join("data/default.redb");
+    let data_dir = primary_dir.join("data");
+
+    let mut primary = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+    primary.wait_ready()?;
+
+    let admin_cred = work.join("admin.credential");
+    bootstrap_admin(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+    )?;
+
+    let contract_file = work.join("contract.riff");
+    fs::write(&contract_file, CONTRACT_SOURCE)?;
+    let deploy = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &["contract", "deploy", path_str(&contract_file)?],
+    )?;
+    assert_eq!(deploy["ok"], true);
+
+    for idx in 1..=8_u64 {
+        execute_upsert(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            idx,
+        )?;
+    }
+
+    let upgrade_cred = work.join("upgrade-operator.credential");
+    create_service_capability(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        "retry-upgrade-operator",
+        &[
+            json!({"type": "read_health"}),
+            json!({"type": "read_statistics"}),
+            json!({"type": "create_capability"}),
+            json!({"type": "administer_capabilities"}),
+            json!({"type": "replicate_changelog"}),
+            json!({"type": "fence_replication_primary"}),
+        ],
+        &upgrade_cred,
+    )?;
+
+    let epoch_1_marker = DurableFormatMarker::new(
+        StorageFormatEpoch::new(1).unwrap(),
+        REDB_LAYOUT_VERSION,
+        DurableFormatReaderVersion::new(1).unwrap(),
+        FormatWriter::new(1),
+    );
+    let marker_path = durable_format_marker_path(&primary_db);
+    fs::write(&marker_path, encode_durable_format_marker(epoch_1_marker))?;
+
+    // First online upgrade without `--predecessor-pid`: fences primary and leaves the durably
+    // promoted Epoch-2 store inside `<stage_dir>/data/default.redb`.
+    let first_upgrade = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &upgrade_cred,
+        &[
+            "storage",
+            "upgrade",
+            "--online",
+            "--database-path",
+            path_str(&primary_db)?,
+            "--candidate-binary",
+            path_str(&bins.riffdbd)?,
+            "--server-config",
+            path_str(&primary_cfg)?,
+        ],
+    )?;
+    assert_eq!(first_upgrade["ok"], true, "{first_upgrade}");
+    assert_eq!(first_upgrade["result"]["status"], "upgraded_online");
+
+    let promoted_db_path = PathBuf::from(
+        first_upgrade["result"]["promoted_database_path"]
+            .as_str()
+            .ok_or_else(|| err("missing promoted_database_path"))?,
+    );
+    assert!(promoted_db_path.is_file());
+    let promoted_stage_dir = promoted_db_path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| err("unexpected promoted_database_path layout"))?
+        .to_path_buf();
+
+    // Simulate a crash after durable promotion by restoring pre-promotion `stage-meta.json`
+    // (`promoted: false`) on the durably promoted stage directory.
+    let existing_meta: Value =
+        serde_json::from_slice(&fs::read(promoted_stage_dir.join("stage-meta.json"))?)?;
+    let db_id = existing_meta["database_id"]
+        .as_str()
+        .ok_or_else(|| err("missing database_id"))?
+        .to_owned();
+    let hold_id = existing_meta["hold_id"]
+        .as_str()
+        .ok_or_else(|| err("missing hold_id"))?
+        .to_owned();
+    let reg_gen = existing_meta["registration_generation"]
+        .as_u64()
+        .unwrap_or(1);
+    let pre_promotion_meta = json!({
+        "database_id": db_id,
+        "database_file_name": "default.redb",
+        "history_incarnation": 1_u64,
+        "leadership_epoch": 1_u64,
+        "hold_id": hold_id,
+        "registration_generation": reg_gen,
+        "stage_pid": null,
+        "promoted": false,
+    });
+    write_mode_0600(
+        &promoted_stage_dir.join("stage-meta.json"),
+        serde_json::to_vec(&pre_promotion_meta)?.as_slice(),
+    )?;
+
+    // Also create a second stage directory containing ONLY the durably promoted `.redb` store
+    // (no external promotion receipts or role-state JSON) + `promoted: false` metadata, proving
+    // authoritative `.redb` inspection independently prevents deletion.
+    let redb_only_stage =
+        data_dir.join(".riffdb-online-upgrade-default.redb-22222222222222222222222222222222");
+    fs::create_dir_all(redb_only_stage.join("data"))?;
+    fs::set_permissions(&redb_only_stage, fs::Permissions::from_mode(0o700))?;
+    fs::copy(&promoted_db_path, redb_only_stage.join("data/default.redb"))?;
+    let redb_only_meta = json!({
+        "database_id": db_id,
+        "database_file_name": "default.redb",
+        "history_incarnation": 1_u64,
+        "leadership_epoch": 1_u64,
+        "hold_id": "22222222222222222222222222222222",
+        "registration_generation": 0_u64,
+        "stage_pid": null,
+        "promoted": false,
+    });
+    write_mode_0600(
+        &redb_only_stage.join("stage-meta.json"),
+        serde_json::to_vec(&redb_only_meta)?.as_slice(),
+    )?;
+
+    // Also seed two ambiguous stage directories (corrupt `stage-meta.json` and missing `stage-meta.json`)
+    // plus one genuinely unpromoted empty orphan stage directory that SHOULD be swept.
+    let corrupt_meta_stage =
+        data_dir.join(".riffdb-online-upgrade-default.redb-33333333333333333333333333333333");
+    fs::create_dir_all(corrupt_meta_stage.join("data"))?;
+    fs::set_permissions(&corrupt_meta_stage, fs::Permissions::from_mode(0o700))?;
+    write_mode_0600(
+        &corrupt_meta_stage.join("stage-meta.json"),
+        b"{truncated-json",
+    )?;
+    write_mode_0600(&corrupt_meta_stage.join("data/sentinel"), b"keep")?;
+
+    let missing_meta_stage =
+        data_dir.join(".riffdb-online-upgrade-default.redb-44444444444444444444444444444444");
+    fs::create_dir_all(missing_meta_stage.join("data"))?;
+    fs::set_permissions(&missing_meta_stage, fs::Permissions::from_mode(0o700))?;
+    write_mode_0600(&missing_meta_stage.join("data/sentinel"), b"keep")?;
+
+    let unpromoted_orphan_stage =
+        data_dir.join(".riffdb-online-upgrade-default.redb-55555555555555555555555555555555");
+    fs::create_dir_all(unpromoted_orphan_stage.join("data"))?;
+    fs::set_permissions(&unpromoted_orphan_stage, fs::Permissions::from_mode(0o700))?;
+    let unpromoted_meta = json!({
+        "database_id": db_id,
+        "database_file_name": "default.redb",
+        "history_incarnation": 1_u64,
+        "leadership_epoch": 1_u64,
+        "hold_id": "55555555555555555555555555555555",
+        "registration_generation": 0_u64,
+        "stage_pid": null,
+        "promoted": false,
+    });
+    write_mode_0600(
+        &unpromoted_orphan_stage.join("stage-meta.json"),
+        serde_json::to_vec(&unpromoted_meta)?.as_slice(),
+    )?;
+
+    // Retry `riffdb storage upgrade --online` while the fenced predecessor is still up.
+    let retry_upgrade = run_admin_cli_json(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &upgrade_cred,
+        &[
+            "storage",
+            "upgrade",
+            "--online",
+            "--database-path",
+            path_str(&primary_db)?,
+            "--candidate-binary",
+            path_str(&bins.riffdbd)?,
+            "--server-config",
+            path_str(&primary_cfg)?,
+        ],
+    )?;
+    assert_eq!(retry_upgrade["ok"], false, "{retry_upgrade}");
+
+    // CRITICAL INVARIANT: None of the durably promoted or ambiguous stages may be deleted!
+    assert!(
+        promoted_db_path.is_file(),
+        "upgrade retry deleted durably promoted store at {} when stage-meta.json had promoted=false!",
+        promoted_db_path.display()
+    );
+    assert!(
+        redb_only_stage.join("data/default.redb").is_file(),
+        "upgrade retry deleted stage store with authoritative StoredPromotionAdministrationV1 in .redb!"
+    );
+    assert!(
+        corrupt_meta_stage.join("data/sentinel").is_file(),
+        "upgrade retry deleted stage directory with corrupt/ambiguous stage-meta.json!"
+    );
+    assert!(
+        missing_meta_stage.join("data/sentinel").is_file(),
+        "upgrade retry deleted stage directory with missing/ambiguous stage-meta.json!"
+    );
+    assert!(
+        !unpromoted_orphan_stage.exists(),
+        "proven-unpromoted empty orphan stage directory should still be swept"
+    );
+
+    // Prove the preserved promoted store is completely intact and bootable as the new primary!
+    primary.stop()?;
+    let promo_src = promoted_stage_dir.join("backups/.maintenance/replication_promotion");
+    let maint_dst = primary_dir.join("backups/.maintenance");
+    let promo_dst = maint_dst.join("replication_promotion");
+    fs::create_dir_all(&promo_dst)?;
+    fs::set_permissions(&maint_dst, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&promo_dst, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(&promo_src)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let dst = promo_dst.join(entry.file_name());
+            write_mode_0600(&dst, &fs::read(entry.path())?)?;
+        }
+    }
+    for suffix in [
+        "",
+        ".riffdb-format-v2",
+        ".riffdb-format-v1",
+        ".riffjournal",
+        ".riffjournal.checkpoint",
+        ".riffjournal.spare",
+        ".locator.riffsnapshot",
+    ] {
+        let mut old_s = primary_db.as_os_str().to_os_string();
+        old_s.push(suffix);
+        let old_p = PathBuf::from(old_s);
+        if old_p.exists() {
+            fs::remove_file(&old_p)?;
+        }
+        let mut new_s = promoted_db_path.as_os_str().to_os_string();
+        new_s.push(suffix);
+        let new_p = PathBuf::from(new_s);
+        if new_p.exists() {
+            fs::rename(&new_p, &old_p)?;
+        }
+    }
+
+    let mut recovered_primary = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+    recovered_primary.wait_ready()?;
+    for idx in 1..=8_u64 {
+        let account = get_account(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            idx,
+        )?;
+        assert_eq!(account["result"]["status"], "found", "{account}");
+    }
+    execute_upsert(
+        &bins.riffdb,
+        work,
+        &primary_endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        9,
+    )?;
+    recovered_primary.stop()?;
+    Ok(())
+}
+
 // req: AFC-014
 #[test]
 fn systemd_user_and_system_online_epoch_upgrades_stop_unit_and_install_promoted_store()

@@ -21,6 +21,7 @@ pub const APPLICATION_SESSION_PROTOCOL_V1: u32 = 1;
 /// Hard public ceiling for independently in-flight session operations.
 pub const MAX_APPLICATION_SESSION_IN_FLIGHT: u16 = 128;
 const OUTBOUND_SESSION_ITEMS: usize = 257;
+const SESSION_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Invalid local construction of one exact application-session identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -275,9 +276,22 @@ impl BoundedApplicationSession {
             maximum_in_flight: self.maximum_in_flight,
             armed: true,
         };
-        let response = receiver.await;
-        guard.armed = false;
-        response.map_err(|_| ClientError::ConnectionFailure)
+        let response = tokio::time::timeout(SESSION_OPERATION_TIMEOUT, receiver).await;
+        match response {
+            Ok(Ok(response)) => {
+                guard.armed = false;
+                Ok(response)
+            }
+            Ok(Err(_)) => {
+                guard.armed = false;
+                Err(ClientError::DetailsFree(
+                    DetailsFreeStatus::TransportUnavailable,
+                ))
+            }
+            Err(_) => Err(ClientError::DetailsFree(
+                DetailsFreeStatus::TransportUnavailable,
+            )),
+        }
     }
 
     pub(crate) async fn execute_command(
@@ -694,7 +708,9 @@ mod tests {
         session.closed.store(true, Ordering::Release);
         assert!(matches!(
             call.await.expect("call task"),
-            Err(ClientError::ConnectionFailure)
+            Err(ClientError::DetailsFree(
+                DetailsFreeStatus::TransportUnavailable
+            ))
         ));
         assert!(matches!(
             session
@@ -727,7 +743,9 @@ mod tests {
         session.closed.store(true, Ordering::Release);
         assert!(matches!(
             call.await.expect("call task"),
-            Err(ClientError::ConnectionFailure)
+            Err(ClientError::DetailsFree(
+                DetailsFreeStatus::TransportUnavailable
+            ))
         ));
         assert!(matches!(
             session

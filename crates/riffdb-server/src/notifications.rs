@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, Waker};
 
@@ -44,18 +45,29 @@ enum SubscriberLifecycle {
     TerminalConsumed,
 }
 
+#[derive(Default)]
+struct CutoverIdleDrainState {
+    active: AtomicBool,
+    epoch: AtomicU64,
+}
+
 struct SubscriberProgress {
     pending: VecDeque<CommitSequence>,
     acknowledged: FrontierPosition,
     has_acknowledged: bool,
     lifecycle: SubscriberLifecycle,
+    observed_cutover_drain_epoch: u64,
     waiter: Option<Waker>,
     #[cfg(test)]
     hooks: Arc<NotificationTestHooks>,
 }
 
 impl SubscriberProgress {
-    fn new(after: Option<CommitSequence>, #[cfg(test)] hooks: Arc<NotificationTestHooks>) -> Self {
+    fn new(
+        after: Option<CommitSequence>,
+        observed_cutover_drain_epoch: u64,
+        #[cfg(test)] hooks: Arc<NotificationTestHooks>,
+    ) -> Self {
         Self {
             pending: VecDeque::with_capacity(FIRST_COMMIT_BUFFER_ITEMS),
             acknowledged: after.map_or(
@@ -64,6 +76,7 @@ impl SubscriberProgress {
             ),
             has_acknowledged: false,
             lifecycle: SubscriberLifecycle::Open,
+            observed_cutover_drain_epoch,
             waiter: None,
             #[cfg(test)]
             hooks,
@@ -114,6 +127,7 @@ struct HubState {
 #[derive(Clone)]
 pub(crate) struct FirstCommitNotificationHub {
     state: Arc<Mutex<HubState>>,
+    cutover_drain: Arc<CutoverIdleDrainState>,
     routing: RuntimeRoutingState,
 }
 
@@ -131,6 +145,7 @@ impl FirstCommitNotificationHub {
                 #[cfg(test)]
                 hooks: Arc::new(NotificationTestHooks::default()),
             })),
+            cutover_drain: Arc::new(CutoverIdleDrainState::default()),
             routing,
         }
     }
@@ -157,6 +172,7 @@ impl FirstCommitNotificationHub {
                 closed: false,
                 hooks: Arc::new(hooks),
             })),
+            cutover_drain: Arc::new(CutoverIdleDrainState::default()),
             routing,
         }
     }
@@ -199,8 +215,15 @@ impl FirstCommitNotificationHub {
             .next_subscriber_id
             .checked_add(1)
             .ok_or(NotificationHubError)?;
+        let epoch = self.cutover_drain.epoch.load(Ordering::Acquire);
+        let observed_epoch = if self.cutover_drain.active.load(Ordering::Acquire) {
+            epoch.saturating_sub(1)
+        } else {
+            epoch
+        };
         let progress = Arc::new(Mutex::new(SubscriberProgress::new(
             after,
+            observed_epoch,
             #[cfg(test)]
             Arc::clone(&state.hooks),
         )));
@@ -220,8 +243,61 @@ impl FirstCommitNotificationHub {
             hub: Arc::downgrade(&self.state),
             subscriber_id,
             progress,
+            cutover_drain: Arc::clone(&self.cutover_drain),
             routing: self.routing.clone(),
         }))
+    }
+
+    /// Wakes idle long-poll event consumers once so they release their retiring-generation
+    /// `CutoverInFlightGuard` within the `250ms` cutover convergence budget without closing
+    /// `SubscribeCommits` or `WatchNamedQuery` streams if cutover later defers.
+    pub(crate) fn begin_cutover_idle_drain(&self) -> Result<(), NotificationHubError> {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.fail_integrity();
+                return Err(NotificationHubError);
+            }
+        };
+        if state.closed {
+            return Ok(());
+        }
+        self.cutover_drain.epoch.fetch_add(1, Ordering::AcqRel);
+        self.cutover_drain.active.store(true, Ordering::Release);
+        let mut waiters = Vec::new();
+        let mut failed = false;
+        for subscriber in state.subscribers.values() {
+            match subscriber.progress.lock() {
+                Ok(mut progress) => {
+                    waiters.extend(progress.take_waiter());
+                }
+                Err(_) => failed = true,
+            }
+        }
+        drop(state);
+        for waiter in waiters {
+            waiter.wake();
+        }
+        if failed {
+            self.fail_integrity();
+            Err(NotificationHubError)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Clears the cutover idle-drain flag when a cutover attempt defers back to `CatchingUp`.
+    pub(crate) fn end_cutover_idle_drain(&self) -> Result<(), NotificationHubError> {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.fail_integrity();
+                return Err(NotificationHubError);
+            }
+        };
+        self.cutover_drain.active.store(false, Ordering::Release);
+        drop(state);
+        Ok(())
     }
 
     /// Closes every source without draining stale process-local hints.
@@ -471,12 +547,14 @@ struct FirstCommitNotificationSource {
     hub: Weak<Mutex<HubState>>,
     subscriber_id: u64,
     progress: Arc<Mutex<SubscriberProgress>>,
+    cutover_drain: Arc<CutoverIdleDrainState>,
     routing: RuntimeRoutingState,
 }
 
 impl CommitNotificationSource for FirstCommitNotificationSource {
     fn next(&mut self) -> PortFuture<'_, AuthoritativeCommitNotification, AuthoritativeReadError> {
         let progress = Arc::clone(&self.progress);
+        let cutover_drain = Arc::clone(&self.cutover_drain);
         let routing = self.routing.clone();
         Box::pin(poll_fn(move |context| {
             let Ok(mut progress) = progress.lock() else {
@@ -503,6 +581,13 @@ impl CommitNotificationSource for FirstCommitNotificationSource {
             }
             if let Some(sequence) = progress.pending.pop_front() {
                 return Poll::Ready(Ok(AuthoritativeCommitNotification::Advanced(sequence)));
+            }
+            if cutover_drain.active.load(Ordering::Acquire) {
+                let epoch = cutover_drain.epoch.load(Ordering::Acquire);
+                if progress.observed_cutover_drain_epoch < epoch {
+                    progress.observed_cutover_drain_epoch = epoch;
+                    return Poll::Ready(Ok(AuthoritativeCommitNotification::CutoverDrain));
+                }
             }
             #[cfg(test)]
             if let Some(hook) = &progress.hooks.before_waiter_registration {

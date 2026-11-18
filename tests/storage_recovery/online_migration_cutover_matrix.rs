@@ -1547,6 +1547,777 @@ async fn online_cutover_quiesces_all_writers_and_gates_sessions_before_tail_capt
 
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opening_streams_during_cutover_swap_parks_instead_of_returning_storage_unavailable() {
+    const STREAM_LINEAGE: &str = "OnlineCutoverStreams";
+    const STREAM_V1: &str = r#"
+contract OnlineCutoverStreams version 1 {
+  entity Row {
+    key (id: u64)
+    field value: i64
+    delete_policy no_inbound
+  }
+
+  aggregate Rows {
+    root Row
+    partition_by id
+    conflict_key (id)
+  }
+
+  event RowSaved {
+    partition_by (id)
+    id: u64
+    value: i64
+  }
+
+  command SaveRow {
+    input idempotency_key: string<128>
+    input id: u64
+    input value: i64
+
+    idempotency_key idempotency_key
+    create Row(id) as row
+      else RowAlreadyExists { id: id }
+
+    set row.value = value
+    emit RowSaved { id: id, value: value }
+    return RowSavedOutcome { id: id }
+  }
+}
+"#;
+    const STREAM_V2: &str = r#"
+contract OnlineCutoverStreams version 2 {
+  entity Row {
+    key (id: u64)
+    field value: i64
+    field doubled: i64
+    delete_policy no_inbound
+  }
+
+  aggregate Rows {
+    root Row
+    partition_by id
+    conflict_key (id)
+  }
+
+  event RowSaved {
+    partition_by (id)
+    id: u64
+    value: i64
+  }
+
+  command SaveRow {
+    input idempotency_key: string<128>
+    input id: u64
+    input value: i64
+
+    idempotency_key idempotency_key
+    create Row(id) as row
+      else RowAlreadyExists { id: id }
+
+    set row.value = value
+    set row.doubled = value + value
+    emit RowSaved { id: id, value: value }
+    return RowSavedOutcome { id: id }
+  }
+}
+"#;
+    const STREAM_MIGRATION: &str = r#"
+migration OnlineCutoverStreams from 1 to 2 {
+  transform Row {
+    set doubled = old.value + old.value
+  }
+}
+"#;
+    const STREAM_REACTIVE: &str = r#"
+reactive RowActivity version 1 {
+  stream RowSaves($id: Row.id) {
+    partition (id = $id);
+    event RowSaved select (id, value);
+  }
+}
+"#;
+
+    let fixture = ClusterFixture::new("online-cutover-stream-open");
+    let barrier_dir = fixture.root.path().join("stream-cutover-barriers");
+    fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (_lineage, admin_meta) = fixture.seed_primary_bootstrap();
+
+    let v1_bundle = compile_contract_source(STREAM_V1).expect("compile v1");
+    let v1_validated =
+        ValidatedContractBundle::from_compiler_bundle(v1_bundle.clone()).expect("validate v1");
+    let v2_bundle = compile_contract_successor(STREAM_V2, &v1_bundle).expect("compile v2");
+    let v2_validated =
+        ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("validate v2");
+    let migration =
+        compile_migration_source(STREAM_MIGRATION, &v1_bundle, &v2_bundle).expect("compile mig");
+    let cand_bytes = v2_bundle.canonical_bytes().to_vec();
+    let plan =
+        ValidatedMigrationPlan::from_artifacts(v1_validated.clone(), v2_validated, migration)
+            .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let mut primary =
+        fixture.start_cutover_fixture(&barrier_dir, &[("RIFFDB_CUTOVER_PAUSE_AFTER_TAIL", "1")]);
+    let mut admin_client = fixture.client("primary").await;
+    deploy_contract_source(&mut admin_client, &admin_meta, STREAM_V1).await;
+
+    let reactive_pub = admin_client
+        .deploy_reactive_module(
+            riffdb_client_rust::app_v1::DeployReactiveModuleRequest {
+                contract: Some(riffdb_client_rust::app_v1::ContractSelector {
+                    lineage: STREAM_LINEAGE.to_owned(),
+                    version: 1,
+                    bundle_hash: v1_validated.bundle_hash().as_bytes().to_vec(),
+                }),
+                source: STREAM_REACTIVE.to_owned(),
+                query_module_hashes: Vec::new(),
+                request_id: next_request_id(),
+            },
+            &admin_meta,
+        )
+        .await
+        .expect("deploy reactive module");
+    let reactive_hash = reactive_pub
+        .module
+        .expect("reactive module descriptor")
+        .module_hash;
+
+    // Mint an application capability granting ReadContract (2), InvokeCommand (5),
+    // ReadEntity (6), ReadCommit (10), SubscribeCommits (12), MigrateContract (26),
+    // and ConsumeEventStream (27) in canonical ascending tag order.
+    let mut permissions = vec![v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ReadContract(
+            v1::Unit {},
+        )),
+    }];
+    for b in [&v1_bundle, &v2_bundle] {
+        for c in b.commands() {
+            permissions.push(v1::CapabilityPermission {
+                permission: Some(v1::capability_permission::Permission::InvokeCommand(
+                    v1::LineageScopedStableId {
+                        contract_lineage: STREAM_LINEAGE.into(),
+                        stable_id: c.command_id().get(),
+                    },
+                )),
+            });
+        }
+    }
+    permissions.dedup();
+    let entity_id = v1_bundle.schema().entities()[0].id().get();
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ReadEntity(
+            v1::LineageScopedStableId {
+                contract_lineage: STREAM_LINEAGE.into(),
+                stable_id: entity_id,
+            },
+        )),
+    });
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ReadCommit(
+            v1::Unit {},
+        )),
+    });
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::SubscribeCommits(
+            v1::Unit {},
+        )),
+    });
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::MigrateContract(
+            STREAM_LINEAGE.into(),
+        )),
+    });
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ConsumeEventStream(
+            v1::ReactiveOperationPermission {
+                contract_lineage: STREAM_LINEAGE.into(),
+                reactive_module_hash: reactive_hash.clone(),
+                operation_name: "RowSaves".into(),
+            },
+        )),
+    });
+    let mut fids = std::collections::BTreeSet::new();
+    for b in [&v1_bundle, &v2_bundle] {
+        for f in b.schema().entities()[0].record().fields() {
+            fids.insert(f.id().get());
+        }
+    }
+    let cap_resp = admin_client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: next_request_id(),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id(39).as_bytes().to_vec(),
+                principal_id: "cutover-stream-open-app".into(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.into()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions,
+                    field_visibility: vec![v1::EntityFieldVisibility {
+                        contract_lineage: STREAM_LINEAGE.into(),
+                        entity_type_id: entity_id,
+                        field_ids: fids.into_iter().collect(),
+                        secret_field_ids: vec![],
+                    }],
+                    max_scan_rows: 500,
+                    ..Default::default()
+                }),
+            },
+            &admin_meta,
+        )
+        .await
+        .expect("create stream capability");
+    let Some(v1::create_capability_response::Result::Normal(normal)) = cap_resp.result else {
+        panic!("expected normal capability");
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created_cap)) = normal.result
+    else {
+        panic!("expected Created capability");
+    };
+    let app_meta =
+        CallMetadata::authenticated(BearerCredential::new(&created_cap.token).expect("bearer"));
+
+    exec_save_row(&mut admin_client, &app_meta, Some(1), 1, 30).await;
+
+    let mut event_client = fixture.client("primary").await;
+    let mut commit_client = fixture.client("primary").await;
+    // Observe incarnation before swap so `subscribe_commits` supplies observed_history_incarnation.
+    let _ = commit_client
+        .get_commit(
+            v1::GetCommitRequest {
+                request_id: next_request_id(),
+                commit_sequence: 1,
+                observed_history_incarnation: None,
+            },
+            &app_meta,
+        )
+        .await
+        .expect("get commit 1");
+    let mut fresh_session_client = fixture.stable_client("primary").await;
+    let fresh_session_identity = riffdb_client_rust::ApplicationSessionIdentity::new(
+        STREAM_LINEAGE.to_owned(),
+        1,
+        *v1_validated.bundle_hash().as_bytes(),
+        Vec::new(),
+        [0x55; 32],
+        8,
+    )
+    .expect("session identity");
+
+    let mig_op_id = operation_id(0x95);
+    let apply_resp = admin_client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: mig_op_id.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            &app_meta,
+        )
+        .await
+        .expect("ApplyContractMigration accepted online");
+    assert_eq!(
+        apply_resp.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+
+    // Pause `riffdbd` right after `clear_active_for_swap()` + `final_point` capture (`daemon_online_migration.rs:174..191`).
+    wait_for_barrier_file(&barrier_dir, "reached.AfterFinalTailCapture").await;
+
+    // 1. Open `StreamEventConsumer` during the cleared-route generation swap (`MIG-022`).
+    let event_meta = app_meta.clone();
+    let mut open_event_stream = tokio::spawn(async move {
+        let mut stream = event_client
+            .stream_event_consumer(
+                v1::ConsumeEventStreamRequest {
+                    request_id: next_request_id(),
+                    selection: Some(v1::EventConsumerSelection {
+                        reactive_module_hash: reactive_hash,
+                        operation_name: "RowSaves".to_owned(),
+                        parameters: vec![v1::EventConsumerParameter {
+                            name: "id".to_owned(),
+                            value: Some(v1::Value {
+                                kind: Some(v1::value::Kind::U64Value(1)),
+                            }),
+                        }],
+                        consumer_name: "cutover-swap-consumer".to_owned(),
+                    }),
+                    batch_limit: 4,
+                    in_flight_limit: 4,
+                    lease_seconds: 30,
+                    maximum_wait_nanos: 500_000_000,
+                    progress_cursor: Vec::new(),
+                },
+                &event_meta,
+            )
+            .await?;
+        stream.message().await
+    });
+
+    // 2. Open `SubscribeCommits` during the cleared-route generation swap.
+    let commit_meta = app_meta.clone();
+    let mut open_commit_stream = tokio::spawn(async move {
+        let mut stream = commit_client
+            .subscribe_commits(
+                v1::SubscribeCommitsRequest {
+                    request_id: next_request_id(),
+                    after_sequence: None,
+                    observed_history_incarnation: None,
+                    maximum_lifetime_nanos: 5_000_000_000,
+                },
+                &commit_meta,
+            )
+            .await?;
+        stream.message().await
+    });
+
+    // 3. Open a fresh `ApplicationSession` during the cleared-route generation swap.
+    let session_meta = app_meta.clone();
+    let mut open_session = tokio::spawn(async move {
+        fresh_session_client
+            .open_bounded_session(fresh_session_identity, &session_meta)
+            .await
+            .map(|()| fresh_session_client)
+    });
+
+    // None of the three stream openings may complete or fail while `AfterFinalTailCapture` is held!
+    let event_early = tokio::time::timeout(Duration::from_millis(80), &mut open_event_stream).await;
+    let commit_early =
+        tokio::time::timeout(Duration::from_millis(20), &mut open_commit_stream).await;
+    let session_early = tokio::time::timeout(Duration::from_millis(20), &mut open_session).await;
+    let parked_during_swap =
+        event_early.is_err() && commit_early.is_err() && session_early.is_err();
+
+    release_barrier_file(&barrier_dir, "release.AfterFinalTailCapture");
+
+    let event_outcome = match event_early {
+        Ok(done) => done.expect("event stream task join"),
+        Err(_) => open_event_stream.await.expect("event stream task join"),
+    };
+    let commit_outcome = match commit_early {
+        Ok(done) => done.expect("commit stream task join"),
+        Err(_) => open_commit_stream.await.expect("commit stream task join"),
+    };
+    let session_outcome = match session_early {
+        Ok(done) => done.expect("session open task join"),
+        Err(_) => open_session.await.expect("session open task join"),
+    };
+
+    let mut opened_session_client = session_outcome.expect(
+        "ApplicationSessionService/Open during cutover swap must park and succeed without StorageUnavailable",
+    );
+    assert!(opened_session_client.bounded_session_enabled());
+    let mut session_fields = std::collections::BTreeMap::new();
+    session_fields.insert(
+        "idempotency_key".to_owned(),
+        riffdb_client_rust::ApplicationValue::String("cutover-swap-session-9002".to_owned()),
+    );
+    session_fields.insert(
+        "id".to_owned(),
+        riffdb_client_rust::ApplicationValue::U64(9_002),
+    );
+    session_fields.insert(
+        "value".to_owned(),
+        riffdb_client_rust::ApplicationValue::I64(19),
+    );
+    let session_cmd =
+        riffdb_client_rust::ApplicationCommand::new("SaveRow", Some(1), session_fields)
+            .expect("session cmd");
+    let session_exec = opened_session_client
+        .execute_command(
+            session_cmd,
+            riffdb_client_rust::AttemptBudget::new(1).expect("single attempt"),
+            &app_meta,
+        )
+        .await
+        .expect("SaveRow(9002) over session opened during cutover swap must succeed on v2");
+    assert!(session_exec.commit_sequence > Some(1));
+    drop(opened_session_client);
+
+    let final_op = wait_for_migration_terminal(&mut admin_client, &app_meta, mig_op_id).await;
+    assert_eq!(final_op.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    let row_9002 = read_row_i64_fields(&mut admin_client, &app_meta, 9_002, &[2, 3]).await;
+    drop(admin_client);
+    fixture.stop(&mut primary);
+
+    let event_frame = event_outcome
+        .expect("StreamEventConsumer opened during cutover swap must park and succeed without StorageUnavailable")
+        .expect("StreamEventConsumer must deliver leased RowSaved batch");
+    assert_eq!(
+        event_frame.events.len(),
+        1,
+        "expected RowSaved(1) on v2 after cutover release"
+    );
+
+    let commit_frame = commit_outcome
+        .expect("SubscribeCommits opened during cutover swap must park and succeed without StorageUnavailable")
+        .expect("SubscribeCommits must deliver commit notification");
+    assert!(commit_frame.notification.is_some());
+    assert_eq!(row_9002, Some(vec![19, 38]));
+    assert!(
+        parked_during_swap,
+        "all 3 stream openings must stay parked on CutoverHoldGate while AfterFinalTailCapture is held"
+    );
+}
+
+// req: MIG-022
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_30s_stream_event_consumer_pull_rebinds_without_deferring_online_cutover() {
+    const STREAM_LINEAGE: &str = "OnlineCutoverIdlePull";
+    const STREAM_V1: &str = r#"
+contract OnlineCutoverIdlePull version 1 {
+  entity Row {
+    key (id: u64)
+    field value: i64
+    delete_policy no_inbound
+  }
+
+  aggregate Rows {
+    root Row
+    partition_by id
+    conflict_key (id)
+  }
+
+  event RowSaved {
+    partition_by (id)
+    id: u64
+    value: i64
+  }
+
+  command SaveRow {
+    input idempotency_key: string<128>
+    input id: u64
+    input value: i64
+
+    idempotency_key idempotency_key
+    create Row(id) as row
+      else RowAlreadyExists { id: id }
+
+    set row.value = value
+    emit RowSaved { id: id, value: value }
+    return RowSavedOutcome { id: id }
+  }
+}
+"#;
+    const STREAM_V2: &str = r#"
+contract OnlineCutoverIdlePull version 2 {
+  entity Row {
+    key (id: u64)
+    field value: i64
+    field doubled: i64
+    delete_policy no_inbound
+  }
+
+  aggregate Rows {
+    root Row
+    partition_by id
+    conflict_key (id)
+  }
+
+  event RowSaved {
+    partition_by (id)
+    id: u64
+    value: i64
+  }
+
+  command SaveRow {
+    input idempotency_key: string<128>
+    input id: u64
+    input value: i64
+
+    idempotency_key idempotency_key
+    create Row(id) as row
+      else RowAlreadyExists { id: id }
+
+    set row.value = value
+    set row.doubled = value + value
+    emit RowSaved { id: id, value: value }
+    return RowSavedOutcome { id: id }
+  }
+}
+"#;
+    const STREAM_MIGRATION: &str = r#"
+migration OnlineCutoverIdlePull from 1 to 2 {
+  transform Row {
+    set doubled = old.value + old.value
+  }
+}
+"#;
+    const STREAM_REACTIVE: &str = r#"
+reactive RowActivity version 1 {
+  stream RowSaves($id: Row.id) {
+    partition (id = $id);
+    event RowSaved select (id, value);
+  }
+}
+"#;
+
+    let fixture = ClusterFixture::new("online-cutover-idle-30s-pull");
+    let barrier_dir = fixture.root.path().join("idle-pull-barriers");
+    fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (_lineage, admin_meta) = fixture.seed_primary_bootstrap();
+
+    let v1_bundle = compile_contract_source(STREAM_V1).expect("compile v1");
+    let v1_validated =
+        ValidatedContractBundle::from_compiler_bundle(v1_bundle.clone()).expect("validate v1");
+    let v2_bundle = compile_contract_successor(STREAM_V2, &v1_bundle).expect("compile v2");
+    let v2_validated =
+        ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("validate v2");
+    let migration =
+        compile_migration_source(STREAM_MIGRATION, &v1_bundle, &v2_bundle).expect("compile mig");
+    let cand_bytes = v2_bundle.canonical_bytes().to_vec();
+    let plan =
+        ValidatedMigrationPlan::from_artifacts(v1_validated.clone(), v2_validated, migration)
+            .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let mut primary = fixture.start_cutover_fixture(&barrier_dir, &[]);
+    let mut admin_client = fixture.client("primary").await;
+    deploy_contract_source(&mut admin_client, &admin_meta, STREAM_V1).await;
+
+    let reactive_pub = admin_client
+        .deploy_reactive_module(
+            riffdb_client_rust::app_v1::DeployReactiveModuleRequest {
+                contract: Some(riffdb_client_rust::app_v1::ContractSelector {
+                    lineage: STREAM_LINEAGE.to_owned(),
+                    version: 1,
+                    bundle_hash: v1_validated.bundle_hash().as_bytes().to_vec(),
+                }),
+                source: STREAM_REACTIVE.to_owned(),
+                query_module_hashes: Vec::new(),
+                request_id: next_request_id(),
+            },
+            &admin_meta,
+        )
+        .await
+        .expect("deploy reactive module");
+    let reactive_hash = reactive_pub
+        .module
+        .expect("reactive module descriptor")
+        .module_hash;
+
+    let mut permissions = vec![v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ReadContract(
+            v1::Unit {},
+        )),
+    }];
+    for b in [&v1_bundle, &v2_bundle] {
+        for c in b.commands() {
+            permissions.push(v1::CapabilityPermission {
+                permission: Some(v1::capability_permission::Permission::InvokeCommand(
+                    v1::LineageScopedStableId {
+                        contract_lineage: STREAM_LINEAGE.into(),
+                        stable_id: c.command_id().get(),
+                    },
+                )),
+            });
+        }
+    }
+    permissions.dedup();
+    let entity_id = v1_bundle.schema().entities()[0].id().get();
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ReadEntity(
+            v1::LineageScopedStableId {
+                contract_lineage: STREAM_LINEAGE.into(),
+                stable_id: entity_id,
+            },
+        )),
+    });
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::MigrateContract(
+            STREAM_LINEAGE.into(),
+        )),
+    });
+    permissions.push(v1::CapabilityPermission {
+        permission: Some(v1::capability_permission::Permission::ConsumeEventStream(
+            v1::ReactiveOperationPermission {
+                contract_lineage: STREAM_LINEAGE.into(),
+                reactive_module_hash: reactive_hash.clone(),
+                operation_name: "RowSaves".into(),
+            },
+        )),
+    });
+    let mut fids = std::collections::BTreeSet::new();
+    for b in [&v1_bundle, &v2_bundle] {
+        for f in b.schema().entities()[0].record().fields() {
+            fids.insert(f.id().get());
+        }
+    }
+    let cap_resp = admin_client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: next_request_id(),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id(41).as_bytes().to_vec(),
+                principal_id: "cutover-idle-pull-app".into(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.into()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions,
+                    field_visibility: vec![v1::EntityFieldVisibility {
+                        contract_lineage: STREAM_LINEAGE.into(),
+                        entity_type_id: entity_id,
+                        field_ids: fids.into_iter().collect(),
+                        secret_field_ids: vec![],
+                    }],
+                    max_scan_rows: 500,
+                    ..Default::default()
+                }),
+            },
+            &admin_meta,
+        )
+        .await
+        .expect("create capability");
+    let Some(v1::create_capability_response::Result::Normal(normal)) = cap_resp.result else {
+        panic!("expected normal capability");
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created_cap)) = normal.result
+    else {
+        panic!("expected Created capability");
+    };
+    let app_meta =
+        CallMetadata::authenticated(BearerCredential::new(&created_cap.token).expect("bearer"));
+
+    // Seed an unrelated partition (`id = 99`) so partition `id = 1` has zero events and will
+    // park in its supported 30-second `wait_for_tail_notification` pull!
+    exec_save_row(&mut admin_client, &app_meta, Some(1), 99, 10).await;
+
+    let mut event_client = fixture.client("primary").await;
+    let event_meta = app_meta.clone();
+    let mut idle_pull_task = tokio::spawn(async move {
+        let mut stream = event_client
+            .stream_event_consumer(
+                v1::ConsumeEventStreamRequest {
+                    request_id: next_request_id(),
+                    selection: Some(v1::EventConsumerSelection {
+                        reactive_module_hash: reactive_hash,
+                        operation_name: "RowSaves".to_owned(),
+                        parameters: vec![v1::EventConsumerParameter {
+                            name: "id".to_owned(),
+                            value: Some(v1::Value {
+                                kind: Some(v1::value::Kind::U64Value(1)),
+                            }),
+                        }],
+                        consumer_name: "idle-30s-cutover-consumer".to_owned(),
+                    }),
+                    batch_limit: 4,
+                    in_flight_limit: 4,
+                    lease_seconds: 30,
+                    maximum_wait_nanos: 30_000_000_000,
+                    progress_cursor: Vec::new(),
+                },
+                &event_meta,
+            )
+            .await?;
+        stream.message().await
+    });
+
+    // Ensure the 30-second pull is actively parked on `v1` before starting online migration.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut idle_pull_task)
+            .await
+            .is_err(),
+        "idle 30s pull must remain pending while no partition-1 event has been emitted"
+    );
+
+    let mig_op_id = operation_id(0x96);
+    let apply_resp = admin_client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: mig_op_id.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            &app_meta,
+        )
+        .await
+        .expect("ApplyContractMigration accepted online");
+    assert_eq!(
+        apply_resp.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+
+    // Online cutover MUST converge without waiting out the 30-second pull or deferring to CatchingUp!
+    let cutover_outcome = tokio::time::timeout(
+        Duration::from_secs(12),
+        wait_for_migration_terminal(&mut admin_client, &app_meta, mig_op_id),
+    )
+    .await;
+    if cutover_outcome.is_err() {
+        idle_pull_task.abort();
+        drop(admin_client);
+        fixture.stop(&mut primary);
+        panic!(
+            "idle 30s StreamEventConsumer pull blocked online cutover past 12s instead of waking/rebinding!"
+        );
+    }
+    let final_op = cutover_outcome.unwrap();
+    assert_eq!(final_op.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    assert!(
+        !barrier_dir
+            .join("reached.DeferredBackToCatchingUp")
+            .exists(),
+        "idle 30s StreamEventConsumer pull must release its permit within the first 250ms drain budget with zero cutover deferrals!"
+    );
+    assert_eq!(
+        active_contract_version(&mut admin_client, &app_meta).await,
+        2
+    );
+
+    // Emit a v2 event on partition `id = 1`: the ALREADY-OPEN 30s pull must rebind to v2 and deliver it!
+    exec_save_row(&mut admin_client, &app_meta, Some(2), 1, 77).await;
+    let delivered = tokio::time::timeout(Duration::from_secs(3), idle_pull_task)
+        .await
+        .expect("rebound 30s pull must wake promptly when v2 RowSaved(1) commits")
+        .expect("idle pull join")
+        .expect("rebound StreamEventConsumer pull must succeed without error")
+        .expect("rebound StreamEventConsumer pull must yield v2 RowSaved batch");
+    assert_eq!(
+        delivered.events.len(),
+        1,
+        "rebound 30s pull must deliver the post-cutover v2 RowSaved(1) event without spurious empty frame"
+    );
+    assert_eq!(
+        read_row_i64_fields(&mut admin_client, &app_meta, 1, &[2, 3]).await,
+        Some(vec![77, 154])
+    );
+
+    drop(admin_client);
+    fixture.stop(&mut primary);
+}
+
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn online_cutover_defers_to_catching_up_when_drain_exceeds_250ms_budget_with_zero_errors() {
     let fixture = ClusterFixture::new("online-cutover-250ms-deferral");
     let barrier_dir = fixture.root.path().join("deferral-barriers");

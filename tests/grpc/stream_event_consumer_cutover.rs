@@ -103,10 +103,52 @@ impl DeterministicCutoverGate {
     }
 }
 
-struct SwappableEventRoute {
-    active_service: Mutex<Arc<dyn ApplicationService>>,
+struct ActiveGenerationSlot {
+    service: Arc<dyn ApplicationService>,
     security: CheckedGrpcSecurityContext,
+    generation: [u8; 16],
+    incarnation: u64,
+}
+
+struct SwappableEventRoute {
+    active: Mutex<Option<ActiveGenerationSlot>>,
     gate: Arc<DeterministicCutoverGate>,
+}
+
+impl SwappableEventRoute {
+    fn new(
+        service: Arc<dyn ApplicationService>,
+        security: CheckedGrpcSecurityContext,
+        gate: Arc<DeterministicCutoverGate>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(Some(ActiveGenerationSlot {
+                service,
+                security,
+                generation: SERVER_GENERATION,
+                incarnation: 1,
+            })),
+            gate,
+        })
+    }
+
+    fn clear_active_for_swap(&self) {
+        *self.active.lock().unwrap() = None;
+    }
+
+    fn install_active(
+        &self,
+        service: Arc<dyn ApplicationService>,
+        security: CheckedGrpcSecurityContext,
+        generation: [u8; 16],
+    ) {
+        *self.active.lock().unwrap() = Some(ActiveGenerationSlot {
+            service,
+            security,
+            generation,
+            incarnation: 1,
+        });
+    }
 }
 
 impl GrpcLifecycleRoute for SwappableEventRoute {
@@ -114,7 +156,11 @@ impl GrpcLifecycleRoute for SwappableEventRoute {
         &self,
         _operation: ServiceOperationV1,
     ) -> Option<Arc<dyn ApplicationService>> {
-        Some(self.active_service.lock().unwrap().clone())
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|slot| Arc::clone(&slot.service))
     }
 
     fn admit_offline_maintenance(
@@ -141,7 +187,11 @@ impl GrpcLifecycleRoute for SwappableEventRoute {
     }
 
     fn security_context(&self) -> Option<CheckedGrpcSecurityContext> {
-        Some(self.security.clone())
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|slot| slot.security.clone())
     }
 
     fn restore_retry_security_context(&self) -> Option<CheckedGrpcRestoreRetrySecurityContext> {
@@ -149,11 +199,19 @@ impl GrpcLifecycleRoute for SwappableEventRoute {
     }
 
     fn server_generation(&self) -> Option<[u8; 16]> {
-        Some(SERVER_GENERATION)
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|slot| slot.generation)
     }
 
     fn history_incarnation(&self) -> Option<u64> {
-        Some(1)
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|slot| slot.incarnation)
     }
 
     fn restricted_health(
@@ -259,11 +317,7 @@ async fn stream_event_consumer_acquires_cutover_permit_before_service_capture_an
 
     // Begin holding BEFORE opening `StreamEventConsumer` so pull #1 arrives while holding=true, in_flight=0.
     gate.begin_hold();
-    let route = Arc::new(SwappableEventRoute {
-        active_service: Mutex::new(gen_1),
-        security,
-        gate: Arc::clone(&gate),
-    });
+    let route = SwappableEventRoute::new(gen_1, security.clone(), Arc::clone(&gate));
 
     let application = GrpcApplication::new(
         Arc::clone(&route) as Arc<dyn GrpcLifecycleRoute>,
@@ -333,7 +387,7 @@ async fn stream_event_consumer_acquires_cutover_permit_before_service_capture_an
     );
 
     // Swap active generation `gen_1 -> gen_2` and release hold: pull #1 must run on `gen_2` with `in_flight == 1`!
-    *route.active_service.lock().unwrap() = gen_2;
+    route.install_active(gen_2, security.clone(), SERVER_GENERATION);
     gate.release_hold();
 
     let mut stream = tokio::time::timeout(Duration::from_secs(2), stream_task)
@@ -395,7 +449,7 @@ async fn stream_event_consumer_acquires_cutover_permit_before_service_capture_an
     assert_eq!(observations.lock().unwrap().len(), 2);
 
     // Swap active generation `gen_2 -> gen_3` and release hold: pull #3 runs on `gen_3` with `in_flight == 1`!
-    *route.active_service.lock().unwrap() = gen_3;
+    route.install_active(gen_3, security, SERVER_GENERATION);
     gate.release_hold();
 
     let third = tokio::time::timeout(Duration::from_secs(2), stream.message())
@@ -445,6 +499,258 @@ async fn stream_event_consumer_acquires_cutover_permit_before_service_capture_an
             },
         ]
     );
+
+    shutdown_sender.send(()).expect("server running");
+    server.await.expect("server task").expect("clean shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_streams_while_cutover_route_is_cleared_for_swap_parks_instead_of_returning_storage_unavailable()
+ {
+    use riffdb_api_grpc::generated::application_session_service_client::ApplicationSessionServiceClient;
+    use riffdb_api_grpc::generated::commit_service_client::CommitServiceClient;
+    use riffdb_api_grpc::generated::query_service_client::QueryServiceClient;
+    use riffdb_proto::app::v1 as app_v1;
+
+    let database_id = DatabaseId::from_unix_milliseconds_and_random(42, [0x42; 10]).unwrap();
+    let environment = Environment::new("grpc-cutover-swap").unwrap();
+    let audience = Audience::new("grpc-loopback").unwrap();
+    let authenticator_v1 = Arc::new(CountingAcceptingAuthenticator {
+        principal: authenticated_principal(database_id, environment.clone(), audience.clone()),
+        calls: AtomicUsize::new(0),
+    });
+    let security_v1 = CheckedGrpcSecurityContext::new(
+        authenticator_v1,
+        AuthenticationContext::new(database_id, environment.clone(), audience.clone()),
+        Arc::new(
+            CapabilityDigestKeyProvider::parse_document(CAPABILITY_KEYS).expect("capability keys"),
+        ),
+    );
+    let authenticator_v2 = Arc::new(CountingAcceptingAuthenticator {
+        principal: authenticated_principal(database_id, environment.clone(), audience.clone()),
+        calls: AtomicUsize::new(0),
+    });
+    let security_v2 = CheckedGrpcSecurityContext::new(
+        Arc::clone(&authenticator_v2) as Arc<dyn CredentialAuthenticator>,
+        AuthenticationContext::new(database_id, environment, audience),
+        Arc::new(
+            CapabilityDigestKeyProvider::parse_document(CAPABILITY_KEYS).expect("capability keys"),
+        ),
+    );
+
+    let gate = DeterministicCutoverGate::new();
+    let observed_generations = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+    let make_generation = |generation: usize| -> Arc<dyn ApplicationService> {
+        let obs = Arc::clone(&observed_generations);
+        let mut svc = ProjectionService::new();
+        svc.event_stream_handler = Some(Arc::new(move || {
+            let obs_inner = Arc::clone(&obs);
+            Box::pin(async move {
+                obs_inner.lock().unwrap().push(generation);
+                Ok(riffdb_service::ConsumeEventStreamResult::empty_wait_timed_out_for_test(1))
+            })
+        }));
+        Arc::new(svc)
+    };
+
+    let gen_1 = make_generation(1);
+    let gen_2 = make_generation(2);
+    let route = SwappableEventRoute::new(gen_1, security_v1, Arc::clone(&gate));
+
+    // Simulate the exact online cutover swap window (`daemon_online_migration.rs:141..174`):
+    // `begin_hold()` activates the gate AND `clear_active_for_swap()` sets the active route to `None`.
+    gate.begin_hold();
+    route.clear_active_for_swap();
+
+    let application = GrpcApplication::new(
+        Arc::clone(&route) as Arc<dyn GrpcLifecycleRoute>,
+        GrpcRequestLimits::new(Duration::from_secs(30)).unwrap(),
+    );
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = incoming.local_addr().unwrap();
+    let (shutdown_sender, shutdown_receiver) = oneshot::channel();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(application.event_server())
+            .add_service(application.query_server())
+            .add_service(application.commit_server())
+            .add_service(application.application_session_server())
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = shutdown_receiver.await;
+            }),
+    );
+
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+
+    // 1. Open `StreamEventConsumer` while active route is `None` during cutover swap.
+    let mut event_client = EventServiceClient::new(channel.clone());
+    let mut event_req = Request::new(v1::ConsumeEventStreamRequest {
+        request_id: request_id(0x61).into_bytes().to_vec(),
+        selection: Some(v1::EventConsumerSelection {
+            reactive_module_hash: vec![0x77; 32],
+            operation_name: "OrdersStream".to_owned(),
+            parameters: Vec::new(),
+            consumer_name: "swap_worker".to_owned(),
+        }),
+        batch_limit: 4,
+        in_flight_limit: 4,
+        lease_seconds: 30,
+        maximum_wait_nanos: 50_000_000,
+        progress_cursor: Vec::new(),
+    });
+    authorize(&mut event_req);
+    let event_task = tokio::spawn(async move {
+        let mut stream = event_client
+            .stream_event_consumer(event_req)
+            .await
+            .expect("StreamEventConsumer must park across cleared route swap instead of failing with StorageUnavailable")
+            .into_inner();
+        let first = stream
+            .message()
+            .await
+            .expect("pull #1 status ok")
+            .expect("pull #1 frame");
+        assert!(first.wait_timed_out);
+    });
+
+    // 2. Open `WatchNamedQuery` while active route is `None` during cutover swap.
+    let mut query_client = QueryServiceClient::new(channel.clone());
+    let mut watch_req = Request::new(v1::WatchNamedQueryRequest {
+        request_id: request_id(0x62).into_bytes().to_vec(),
+        reactive_module_hash: vec![0x88; 32],
+        operation_name: "WatchOrders".to_owned(),
+        parameters: Vec::new(),
+        cursor: None,
+    });
+    authorize(&mut watch_req);
+    let watch_task = tokio::spawn(async move {
+        let mut stream = query_client
+            .watch_named_query(watch_req)
+            .await
+            .expect("WatchNamedQuery must park across cleared route swap instead of failing with StorageUnavailable")
+            .into_inner();
+        let update = stream
+            .message()
+            .await
+            .expect("WatchNamedQuery frame ok")
+            .expect("WatchNamedQuery terminal fixture frame");
+        assert!(update.update.is_some());
+    });
+
+    // 3. Open `SubscribeCommits` while active route is `None` during cutover swap.
+    // (`ProjectionService::subscribe_to_commits` returns `PermissionDenied`, proving it parked and
+    // reached `gen_2` instead of failing pre-admission with `Unavailable` / `StorageUnavailable`.)
+    let mut commit_client = CommitServiceClient::new(channel.clone());
+    let mut sub_req = Request::new(v1::SubscribeCommitsRequest {
+        request_id: request_id(0x63).into_bytes().to_vec(),
+        after_sequence: None,
+        observed_history_incarnation: Some(1),
+        maximum_lifetime_nanos: 5_000_000_000,
+    });
+    authorize(&mut sub_req);
+    let sub_task = tokio::spawn(async move { commit_client.subscribe_commits(sub_req).await });
+
+    // 4. Open `ApplicationSessionService/Open` while active route is `None` during cutover swap.
+    // (`ProjectionService::get_application_catalog` returns `PermissionDenied`, proving it parked and
+    // reached `gen_2` instead of failing pre-admission with `Unavailable` / `StorageUnavailable`.)
+    let mut session_client = ApplicationSessionServiceClient::new(channel);
+    let open_msg = v1::ApplicationSessionRequest {
+        correlation_id: 1,
+        request: Some(v1::application_session_request::Request::Open(
+            v1::ApplicationSessionOpen {
+                protocol_version: 1,
+                contract: Some(app_v1::ContractSelector {
+                    lineage: "Orders".to_owned(),
+                    version: 2,
+                    bundle_hash: vec![0x99; 32],
+                }),
+                query_module_hashes: Vec::new(),
+                application_lock_hash: vec![0xaa; 32],
+                requested_max_in_flight: 4,
+                request_id: request_id(0x64).into_bytes().to_vec(),
+            },
+        )),
+    };
+    let mut open_req = Request::new(futures_util::stream::iter(vec![open_msg]));
+    authorize(&mut open_req);
+    let session_task = tokio::spawn(async move { session_client.open(open_req).await });
+
+    // Wait deterministically until all 4 streaming RPCs are parked on `CutoverHoldGate`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while gate.waiter_count() < 4 {
+        let notified = gate.parked_notify.notified();
+        if gate.waiter_count() >= 4 {
+            break;
+        }
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "expected all 4 streaming RPCs to park on CutoverHoldGate while active route is None, got waiter_count={}",
+                    gate.waiter_count()
+                )
+            });
+    }
+    assert_eq!(gate.in_flight(), 0);
+
+    // Install `gen_2` with a distinct `SERVER_GENERATION` and `authenticator_v2`, then release the hold.
+    let gen2_server_generation = [0x22; 16];
+    route.install_active(gen_2, security_v2, gen2_server_generation);
+    gate.release_hold();
+
+    tokio::time::timeout(Duration::from_secs(2), event_task)
+        .await
+        .expect("StreamEventConsumer completed")
+        .expect("StreamEventConsumer join");
+    tokio::time::timeout(Duration::from_secs(2), watch_task)
+        .await
+        .expect("WatchNamedQuery completed")
+        .expect("WatchNamedQuery join");
+    let sub_status = tokio::time::timeout(Duration::from_secs(2), sub_task)
+        .await
+        .expect("SubscribeCommits completed")
+        .expect("SubscribeCommits join")
+        .expect_err("ProjectionService denies subscribe_to_commits after reaching gen_2");
+    assert_eq!(
+        sub_status.code(),
+        tonic::Code::PermissionDenied,
+        "SubscribeCommits must reach gen_2 instead of failing with Unavailable: {sub_status:?}"
+    );
+    let session_status = tokio::time::timeout(Duration::from_secs(2), session_task)
+        .await
+        .expect("ApplicationSession/Open completed")
+        .expect("ApplicationSession/Open join")
+        .expect_err("ProjectionService denies get_application_catalog after reaching gen_2");
+    assert_eq!(
+        session_status.code(),
+        tonic::Code::PermissionDenied,
+        "ApplicationSession/Open must reach gen_2 instead of failing with Unavailable: {session_status:?}"
+    );
+
+    let obs = observed_generations.lock().unwrap().clone();
+    assert!(
+        !obs.is_empty() && obs.iter().all(|&g| g == 2),
+        "StreamEventConsumer pulls must run exclusively on gen_2 after waking from cleared-route swap, got {obs:?}"
+    );
+    assert!(
+        authenticator_v2.calls.load(Ordering::SeqCst) >= 4,
+        "all 4 parked streams must authenticate against gen_2 after waking"
+    );
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while gate.in_flight() > 0 {
+        let notified = gate.drained_notify.notified();
+        if gate.in_flight() == 0 {
+            break;
+        }
+        tokio::time::timeout_at(drain_deadline, notified)
+            .await
+            .expect("all setup and completed pull guards must release cleanly");
+    }
 
     shutdown_sender.send(()).expect("server running");
     server.await.expect("server task").expect("clean shutdown");

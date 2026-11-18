@@ -4052,3 +4052,6 @@ mod archive_restore_retry;
 
 #[path = "stream_event_consumer_cutover.rs"]
 mod stream_event_consumer_cutover;
+
+#[path = "standby_failover_uncertainty.rs"]
+mod standby_failover_uncertainty;

@@ -139,6 +139,7 @@ pub(crate) async fn execute_single_db_online_cutover(
         Some(cutover_route.gate()),
     );
     cutover_route.gate().begin_hold();
+    let _ = graph.begin_cutover_idle_drain();
     let hold_started = std::time::Instant::now();
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
@@ -152,6 +153,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     .await
     .is_err()
     {
+        let _ = graph.end_cutover_idle_drain();
         cutover_route.gate().release_hold();
         #[cfg(feature = "test-fixtures")]
         crate::online_cutover_probe::observe(
@@ -243,17 +245,26 @@ pub(crate) async fn execute_single_db_online_cutover(
             publish_and_complete_online_cutover(&storage_for_pub, operation_id, seq)
                 .map_err(|()| DaemonError::MaintenanceDriver)?;
         }
-        open_redb_startup_with_extent_profile(
+        let startup = open_redb_startup_with_extent_profile(
             db_config.database_path(),
             startup_inputs,
             &db_ids,
             commit_profile,
             db_config.limits().extent_profile(),
         )
-        .map_err(DaemonError::Startup)
+        .map_err(DaemonError::Startup)?;
+        startup
+            .wait_for_locator_ready()
+            .map_err(DaemonError::Startup)?;
+        Ok(startup)
     })
     .await
-    .map_err(|_| DaemonError::MaintenanceDriver)?;
+    .map_err(|_| {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        DaemonError::MaintenanceDriver
+    })?;
 
     let startup = match open_res {
         Ok(startup) => startup,
@@ -487,6 +498,9 @@ pub(crate) async fn execute_multi_db_online_cutover(
         Some(cutover_route.gate()),
     );
     cutover_route.gate().begin_hold();
+    if let Some(active_graph) = generation.graph.as_ref() {
+        let _ = active_graph.begin_cutover_idle_drain();
+    }
     let hold_started = std::time::Instant::now();
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
@@ -500,6 +514,9 @@ pub(crate) async fn execute_multi_db_online_cutover(
     .await
     .is_err()
     {
+        if let Some(active_graph) = generation.graph.as_ref() {
+            let _ = active_graph.end_cutover_idle_drain();
+        }
         cutover_route.gate().release_hold();
         if persistent_cutover.is_none() {
             restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
@@ -513,10 +530,12 @@ pub(crate) async fn execute_multi_db_online_cutover(
     }
 
     crate::hibernation::prepare_for_offline_or_shutdown(generation);
-    generation.generation = generation
-        .generation
-        .checked_add(1)
-        .ok_or(DaemonError::MaintenanceDriver)?;
+    generation.generation = generation.generation.checked_add(1).ok_or_else(|| {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        DaemonError::MaintenanceDriver
+    })?;
     let _ = cutover_route.clear_active_for_swap();
     generation.lifecycle.stop();
     let (initializing, activator, issuer) = RiffDbService::begin_initialization();
@@ -531,10 +550,12 @@ pub(crate) async fn execute_multi_db_online_cutover(
     // so the predecessor generation's `ReplicationService` releases `inventory.lock`.
     generation.lifecycle = Arc::clone(&next_lifecycle);
     generation.routing = next_routing;
-    let mut old_graph = generation
-        .graph
-        .take()
-        .ok_or(DaemonError::MaintenanceDriver)?;
+    let mut old_graph = generation.graph.take().ok_or_else(|| {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        DaemonError::MaintenanceDriver
+    })?;
     let _ = old_graph.begin_transport_shutdown();
     if let Err(err) = old_graph.quiesce_authoritative_writers_for_cutover().await {
         cutover_route
@@ -602,17 +623,26 @@ pub(crate) async fn execute_multi_db_online_cutover(
             publish_and_complete_online_cutover(&storage_for_pub, operation_id, seq)
                 .map_err(|()| DaemonError::MaintenanceDriver)?;
         }
-        open_redb_startup_with_extent_profile(
+        let startup = open_redb_startup_with_extent_profile(
             db_config.database_path(),
             startup_inputs,
             &db_ids,
             commit_profile,
             db_config.limits().extent_profile(),
         )
-        .map_err(DaemonError::Startup)
+        .map_err(DaemonError::Startup)?;
+        startup
+            .wait_for_locator_ready()
+            .map_err(DaemonError::Startup)?;
+        Ok(startup)
     })
     .await
-    .map_err(|_| DaemonError::MaintenanceDriver)?;
+    .map_err(|_| {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        DaemonError::MaintenanceDriver
+    })?;
     let startup = match open_res {
         Ok(startup) => startup,
         Err(err) => {

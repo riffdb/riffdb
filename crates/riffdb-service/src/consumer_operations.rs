@@ -192,6 +192,13 @@ impl ConsumeEventStreamRequest {
         self.progress_cursor = Some(cursor);
         self
     }
+
+    /// Narrows `maximum_wait` to the remaining budget after a cutover rebind.
+    #[must_use]
+    pub fn with_remaining_maximum_wait(mut self, remaining: Duration) -> Self {
+        self.maximum_wait = remaining.min(self.maximum_wait);
+        self
+    }
     /// Exact durable consumer selection.
     #[must_use]
     pub const fn selection(&self) -> &EventConsumerSelection {
@@ -404,6 +411,7 @@ pub struct ConsumeEventStreamResult {
     events: Vec<ConsumedEvent>,
     status: EventConsumerPublicStatus,
     disposition: EventConsumerPullDisposition,
+    cutover_rebind: bool,
 }
 
 impl ConsumeEventStreamResult {
@@ -416,7 +424,13 @@ impl ConsumeEventStreamResult {
             events,
             status,
             disposition,
+            cutover_rebind: false,
         }
+    }
+
+    pub(crate) const fn with_cutover_rebind(mut self, cutover_rebind: bool) -> Self {
+        self.cutover_rebind = cutover_rebind;
+        self
     }
 
     /// Test-only empty `WaitTimedOut` pull result for transport cutover conformance.
@@ -435,6 +449,7 @@ impl ConsumeEventStreamResult {
                 0,
             )),
             disposition: EventConsumerPullDisposition::WaitTimedOut,
+            cutover_rebind: false,
         }
     }
     /// Leased events in selected stream order.
@@ -456,6 +471,12 @@ impl ConsumeEventStreamResult {
     #[must_use]
     pub const fn wait_timed_out(&self) -> bool {
         matches!(self.disposition, EventConsumerPullDisposition::WaitTimedOut)
+    }
+    /// Whether an idle tail wait ended early so the transport can release its
+    /// retiring-generation permit and rebind across `CutoverHoldGate`.
+    #[must_use]
+    pub const fn cutover_rebind(&self) -> bool {
+        self.cutover_rebind
     }
 }
 
@@ -2181,6 +2202,26 @@ async fn consume_dispatch(
                     )
                     .await;
                 }
+            }
+            Ok(Ok(AuthoritativeCommitNotification::CutoverDrain)) => {
+                let authorization = begun.reauthorize(&service, &context).await?;
+                ensure_consumer_authorization(&service, &authorization, operation, &prepared)?;
+                let mut out = finalize_consumer_delivery(
+                    &service,
+                    &context,
+                    &begun,
+                    &prepared,
+                    Vec::new(),
+                    status,
+                    EventConsumerPullDisposition::WaitTimedOut,
+                    protected_cursor_lookup.as_ref(),
+                    operation,
+                )
+                .await?;
+                if let ConsumerDispatchResult::Stream(ref mut stream_res) = out {
+                    *stream_res = stream_res.clone().with_cutover_rebind(true);
+                }
+                return Ok(out);
             }
             Err(TailWaitError::MaximumWait) => {
                 let authorization = begun.reauthorize(&service, &context).await?;

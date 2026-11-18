@@ -605,7 +605,9 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
     };
 
     stage.persist_locator_snapshot().map_err(|_| ())?;
-    drop(stage.into_ports());
+    let ports = stage.into_ports();
+    let _ = ports.complete_graceful_close();
+    drop(ports);
 
     {
         let slot = maintenance_storage.lock().map_err(|_| ())?;

@@ -535,6 +535,7 @@ impl ServiceLiveQuerySubscription {
                 Ok(AuthoritativeCommitNotification::Closed) => {
                     Err(LiveQueryTerminalReason::ServiceUnavailable)
                 }
+                Ok(AuthoritativeCommitNotification::CutoverDrain) => Ok(None),
                 Err(AuthoritativeReadError::Integrity) => {
                     Err(LiveQueryTerminalReason::IntegrityFailure)
                 }

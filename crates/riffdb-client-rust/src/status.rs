@@ -22,6 +22,7 @@ const RESPONSE_TOO_LARGE: &str = "response exceeds the service limit";
 const EMERGENCY_INTERNAL: &str = "an internal error occurred";
 const TONIC_MISSING_STATUS_TRAILER: &str = "protocol error: missing grpc-status trailer, stream was terminated without a final status (possible truncation by a proxy or load balancer)";
 const TONIC_UNEXPECTED_EOF: &str = "Unexpected EOF decoding stream.";
+const TONIC_TIMEOUT_EXPIRED: &str = "Timeout expired";
 
 /// A valid details-free status from a closed non-`PublicError` boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,9 +263,9 @@ fn checked_details_free_status(code: Code, message: &str, has_local_source: bool
         // Tonic attaches a source to most locally synthesized transport errors,
         // and synthesizes exact source-free statuses when an HTTP/2 response
         // stream terminates mid-body or before the trailing grpc-status frame.
-        (Code::Unknown, TONIC_MISSING_STATUS_TRAILER) | (Code::Internal, TONIC_UNEXPECTED_EOF) => {
-            DetailsFreeStatus::TransportUnavailable
-        }
+        (Code::Unknown, TONIC_MISSING_STATUS_TRAILER)
+        | (Code::Internal, TONIC_UNEXPECTED_EOF)
+        | (Code::Cancelled, TONIC_TIMEOUT_EXPIRED) => DetailsFreeStatus::TransportUnavailable,
         (_, _) if has_local_source => DetailsFreeStatus::TransportUnavailable,
         (
             _,
@@ -498,6 +499,7 @@ mod tests {
         for status in [
             Status::new(Code::Unknown, TONIC_MISSING_STATUS_TRAILER),
             Status::new(Code::Internal, TONIC_UNEXPECTED_EOF),
+            Status::new(Code::Cancelled, TONIC_TIMEOUT_EXPIRED),
         ] {
             let public_checked = checked_status(status.clone());
             assert!(matches!(

@@ -1176,6 +1176,7 @@ dependencies = [
  "riffdb-contract-ir",
  "riffdb-invariant",
  "riffdb-observability",
+ "riffdb-query-ir",
  "riffdb-query-module",
  "riffdb-storage-api",
  "riffdb-types",

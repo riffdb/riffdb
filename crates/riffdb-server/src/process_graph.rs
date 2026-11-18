@@ -1561,6 +1561,14 @@ impl RunningProductionGraph {
         self.notifications.shutdown()
     }
 
+    pub(crate) fn begin_cutover_idle_drain(&self) -> Result<(), NotificationHubError> {
+        self.notifications.begin_cutover_idle_drain()
+    }
+
+    pub(crate) fn end_cutover_idle_drain(&self) -> Result<(), NotificationHubError> {
+        self.notifications.end_cutover_idle_drain()
+    }
+
     /// Signals active `StreamChangelog` subscribers to close immediately before an
     /// in-place role transition (`ADR-0353` Decision 3) where `HostedGrpc` remains open.
     pub(crate) fn notify_replication_unavailable(&self) {

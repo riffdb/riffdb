@@ -36401,4 +36401,76 @@ work_packages:
     - Updated `EventService::stream_event_consumer` (`riffdb-api-grpc`) to discard pre-admitted unpermitted service handles, acquire `CutoverInFlightGuard` before capturing the active generation's `ApplicationService` on every pull (including pull #1), and retain the guard across `consume_event_stream` and stream cancellation (`MIG-022`, `REC-001`).
     - Added non-blocking kernel advisory locking (`std::fs::File::try_lock` on per-database `.riffdb-upgrade-lock-<db>` and per-stage `upgrade-owner.lock`), database-scoped stage naming (`.riffdb-online-upgrade-<db>-<hex>`), and `promoted` metadata protection in `riffdb storage upgrade --online` so concurrent upgrades (including sibling databases sharing a parent directory) never kill an active stage PID or delete a live or promoted stage directory (`AFC-014`, `REC-001`).
     known_limitations: null
+    follow_ups:
+    - WP-946
+- id: WP-946
+  name: Cutover stream-open parking, durably promoted stage preservation on retry, monotonic standby failover uncertainty, and idle event-pull cutover drain
+  tier: guarantee
+  depends_on:
+  - WP-939
+  - WP-940
+  - WP-941
+  - WP-944
+  - WP-945
+  objective: Resolve 4 post-review findings across ADR-0352 and ADR-0353 by parking client-stream openings on CutoverHoldGate during generation swaps instead of returning StorageUnavailable, preserving durably promoted or ambiguous stage directories across riffdb storage upgrade --online retries, preserving OutcomeUnknown across StableApplicationClient standby command failover after PrimaryFenced on both symbolic and generated command paths, and waking/rebinding idle long-poll event pulls on CutoverHoldGate hold with distinct per-pull RequestIds so 30-second consumer waits never defer online cutover.
+  requirements:
+  - MIG-022
+  - AFC-014
+  - DRV-019
+  - REP-011
+  - POC-005
+  - REC-001
+  required_adrs:
+  - ADR-0352
+  - ADR-0353
+  - ADR-0350
+  allowed_paths:
+  - work_packages.yaml
+  - benchmarks/**
+  - docs/**
+  - examples/**
+  - tests/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-server/**
+  - crates/riffdb-service/**
+  - crates/riffdb-storage-redb/**
+  deliverables:
+  - Park StreamEventConsumer, SubscribeCommits, WatchNamedQuery, and ApplicationSessionService/Open HTTP setup admissions on CutoverHoldGate while the active route is cleared for generation swap, waiting for CheckedRedbStartup locator readiness before unparking onto the successor generation
+  - Persist atomic pre-promotion and pre-shutdown promoted stage metadata in riffdb storage upgrade --online (checking all write errors) and preserve any stage directory with durable promotion evidence in .redb (StoredPromotionAdministrationV1), external promotion receipts, role-state files, or missing/corrupt/ambiguous metadata during orphan stage sweeps
+  - Preserve monotonic OutcomeUnknown across StableApplicationClient standby command failover in both execute_command and execute_generated_command so transport uncertainty on a standby never falls back to an earlier PrimaryFenced or sibling FollowerMode error
+  - Signal AuthoritativeCommitNotification::CutoverDrain from FirstCommitNotificationHub when CutoverHoldGate begins holding so idle long-poll event consumers release their retiring-generation permit within the first 250ms drain budget and StreamEventConsumer rebinds across CutoverHoldGate onto the successor generation with distinct per-pull RequestIds
+  acceptance_commands:
+  - cargo test --locked -p riffdb-api-grpc --all-features
+  - cargo test --locked -p riffdb-client-rust --all-features
+  - cargo test --locked -p riffdb-cli --test online_format_upgrade --all-features
+  - cargo test --locked -p riffdb-server --test online_migration_cutover_matrix --all-features
+  - ./scripts/acceptance --wp WP-946
+  - ./scripts/ci-all
+  exit_gate: "All 4 RED-then-GREEN public-boundary regressions, `acceptance --wp WP-946`, `check-generated`, `handbook check`, and `ci-all` pass with zero `StorageUnavailable` errors on stream opens during cutover swap, zero deleted durably promoted or ambiguous upgrade stages, monotonic `OutcomeUnknown` preservation across standby failover, and zero cutover deferrals under idle 30-second event consumer pulls."
+  standing_design_tests:
+    interface_safety: "Standby command failover never downgrades transport uncertainty (`OutcomeUnknown`) into `PrimaryFenced`, preventing callers from minting a fresh idempotency key and duplicating mutations; upgrade cleanup fails closed on promoted or ambiguous stage state."
+    scale: "Cutover idle-drain notifications wake parked subscriber wakers in O(subscribers) with monotonic epoch tracking (zero polling or busy spins), and per-pull `StreamEventConsumer` `RequestId` derivation is O(1) bijective arithmetic over the 62-bit UUIDv7 random payload."
+  human_review_triggers:
+  - Standby failover returns a definite non-commit error after any primary or standby submission enters transport uncertainty.
+  - Orphan stage cleanup deletes a stage directory whose `.redb` store, receipt ledger, or metadata is promoted or unreadable.
+  closure:
+    status: complete
+    completed_at: '2026-11-17'
+    requirements_satisfied:
+    - MIG-022
+    - AFC-014
+    - DRV-019
+    - REP-011
+    - POC-005
+    - REC-001
+    evidence: ./scripts/acceptance --wp WP-946 && ./scripts/ci-all
+    decision: Resolved all 4 post-review findings across ADR-0352 and ADR-0353 with RED-then-GREEN public-boundary regressions.
+    decisions_taken:
+    - Gated client-facing streaming RPC setup (`StreamEventConsumer`, `SubscribeCommits`, `WatchNamedQuery`, and `ApplicationSessionService/Open`) through `CutoverHoldGate` in `GrpcInboundService` (leaving only `StreamChangelog`, `PromoteFollower`, and `DemotePrimaryToFollower` exempt), waited for `CheckedRedbStartup::wait_for_locator_ready` and clean stage checkpoint close before activating successor routes, and derived distinct bijective UUIDv7 `RequestId`s per `StreamEventConsumer` pull so multi-pull streams never trigger `AUDIT_BY_REQUEST` `PhaseConflict` (`MIG-022`, `REC-001`).
+    - "Added read-only `inspect_stage_promotion_evidence` (`riffdb-storage-redb` `StoredPromotionAdministrationV1` inspection), atomic fsynced `stage-meta.json` persistence (`promotion_started: true` before `promote_follower`, `promoted: true` immediately after `promote_follower` before `shutdown_cleanly`, with all write errors checked), and conservative preservation of promoted or ambiguous stage directories in `sweep_orphaned_online_upgrade_stages` (`AFC-014`, `REC-001`)."
+    - "Enforced monotonic uncertainty preservation (`carries_uncertainty`), `Arc<()>` peer-identity-checked standby promotion (`F-14c`), non-promotion on definite `Err` (`F-14d`), `ApplicationSession` post-send stream-loss/30s-timeout `OutcomeUnknown` classification (`F-14a`), and tonic `Cancelled` `Timeout expired` -> `TransportUnavailable` -> `OutcomeUnknown` mapping (`F-14b`) across `riffdb-client-rust` (`DRV-019`, `REP-011`, `POC-005`)."
+    - "Added `AuthoritativeCommitNotification::CutoverDrain`, epoch-tracked `FirstCommitNotificationHub::{begin_cutover_idle_drain, end_cutover_idle_drain}`, and `fail_hold` cleanup on early cutover errors in `daemon_online_migration.rs` so idle long-poll event pulls wake in `<1ms` when `CutoverHoldGate` begins holding, `StreamEventConsumer` releases its retiring-generation permit and rebinds across `CutoverHoldGate` onto `v2` within the remaining `maximum_wait` budget, and updated `docs/contracts/MIGRATIONS.md` (`MIG-022`)."
+    known_limitations: null
     follow_ups: []

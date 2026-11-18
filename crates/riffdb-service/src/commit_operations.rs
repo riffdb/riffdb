@@ -1365,6 +1365,7 @@ impl ServiceCommitSubscription {
                 AuthoritativeCommitNotification::Closed => {
                     return self.end(CommitSubscriptionEndReason::ServiceShutdown);
                 }
+                AuthoritativeCommitNotification::CutoverDrain => {}
             }
         };
 

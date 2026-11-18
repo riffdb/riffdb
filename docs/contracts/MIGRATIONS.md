@@ -94,8 +94,14 @@ while ordinary read and write admission on the target database remains `Ready`:
    verifies required projection generation parity, atomically swaps the stage
    into place, activates the candidate contract and multi-version serving window
    `[v_floor ..= v_active]`, and releases parked requests onto the successor
-   schema without surfacing transient errors. Pre-finalization drain and
-   multi-slice tail convergence enforce a `250ms` default hold budget: if
+   schema without surfacing transient errors. When `CutoverHoldGate` begins holding,
+   idle long-poll event pulls (`StreamEventConsumer`, `ConsumeEventStream`,
+   `ConsumeContextualSubscription`, and `ReadEvents` with `maximum_wait > 0`) wake
+   immediately so `StreamEventConsumer` releases its retiring-generation permit and
+   rebinds across `CutoverHoldGate` onto the successor generation (while unary
+   long-poll reads complete early with `wait_timed_out` / empty page) rather than
+   holding a permit through a multi-second `maximum_wait` window. Pre-finalization
+   drain and multi-slice tail convergence enforce a `250ms` default hold budget: if
    in-flight drain or delta catch-up exceeds `250ms` (for up to `3` bounded
    deferral passes), `CuttingOver` releases `CutoverHoldGate` back onto live `v1`
    and returns automatically to `CatchingUp` with zero failed live requests; on a

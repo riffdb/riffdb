@@ -1585,17 +1585,22 @@ where
             return Box::pin(async move { Ok(status.into_http()) });
         };
 
-        let is_long_lived_stream = matches!(
+        // Only administrative role-transition RPCs (`PromoteFollower`, `DemotePrimaryToFollower`)
+        // and replication `StreamChangelog` bypass `CutoverHoldGate` at HTTP ingress: the
+        // role-transition RPCs drive `CutoverHoldGate` themselves while awaiting completion, and
+        // attached followers drain fenced primaries over `StreamChangelog`. Application/client
+        // streaming RPCs (`ApplicationSessionService/Open`, `WatchNamedQuery`, `SubscribeCommits`,
+        // `StreamEventConsumer`) MUST acquire a setup permit before `pre_admit_http_request` so
+        // arrivals during `clear_active_for_swap()` park in FIFO order instead of failing with
+        // `StorageUnavailable` (`MIG-022`); Tonic's `inner.call(req)` resolves as soon as
+        // `Response::new(stream)` returns, releasing the setup permit before ongoing stream pulls.
+        let skips_cutover_gate = matches!(
             req.uri().path(),
-            "/riffdb.v1.ApplicationSessionService/Open"
-                | "/riffdb.v1.QueryService/WatchNamedQuery"
-                | "/riffdb.v1.CommitService/SubscribeCommits"
-                | "/riffdb.v1.EventService/StreamEventConsumer"
-                | "/riffdb.v1.ReplicationService/StreamChangelog"
+            "/riffdb.v1.ReplicationService/StreamChangelog"
                 | "/riffdb.v1.AdminService/PromoteFollower"
                 | "/riffdb.v1.AdminService/DemotePrimaryToFollower"
         );
-        let immediate_cutover_guard = if is_long_lived_stream {
+        let immediate_cutover_guard = if skips_cutover_gate {
             None
         } else {
             let metadata = MetadataMap::from_headers(req.headers().clone());
@@ -1614,7 +1619,8 @@ where
                 }
                 Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                     let app = self.application.clone();
-                    let mut inner = self.inner.clone();
+                    let clone = self.inner.clone();
+                    let mut inner = std::mem::replace(&mut self.inner, clone);
                     return Box::pin(async move {
                         let _permit = permit;
                         let guard = match parked_fut.await {
@@ -1629,6 +1635,7 @@ where
                                 Ok(state) => state,
                                 Err(status) => return Ok(status.into_http()),
                             };
+                        let _ = std::future::poll_fn(|cx| inner.poll_ready(cx)).await;
                         let inner_future = inner.call(req);
                         PRE_ADMITTED_STATE
                             .scope(std::sync::Mutex::new(pre_admitted), async move {
@@ -1665,7 +1672,14 @@ where
 }
 
 fn cutover_rejection_status(path: &str, err: &PublicError) -> Status {
-    if let Some((_, app_operation)) = application_query_method(path) {
+    if path == "/riffdb.v1.ApplicationSessionService/Open" {
+        status_from_application_error(&ApplicationError::new(
+            ApplicationErrorCode::StorageUnavailable,
+            ApplicationOperation::DescribeContract,
+            ApplicationErrorContext::empty(),
+            None,
+        ))
+    } else if let Some((_, app_operation)) = application_query_method(path) {
         status_from_application_error(&ApplicationError::new(
             ApplicationErrorCode::StorageUnavailable,
             app_operation,
@@ -2298,20 +2312,27 @@ fn application_session_failure(
     }
 }
 
+fn application_session_public_error(
+    correlation_id: u64,
+    operation: SessionOperationKind,
+    error: PublicError,
+) -> v1::ApplicationSessionResponse {
+    let status = match operation {
+        SessionOperationKind::Command => status_from_public_error(&error),
+        SessionOperationKind::Query => {
+            let context =
+                ApplicationErrorContextBuilder::without_trace(ApplicationOperation::ExecuteQuery);
+            status_from_application_failure(&ServiceFailure::from(error), &context)
+        }
+    };
+    application_session_failure(correlation_id, operation, status)
+}
+
 fn application_session_overloaded(
     correlation_id: u64,
     operation: SessionOperationKind,
 ) -> v1::ApplicationSessionResponse {
-    let overloaded = PublicError::overloaded();
-    let status = match operation {
-        SessionOperationKind::Command => status_from_public_error(&overloaded),
-        SessionOperationKind::Query => {
-            let context =
-                ApplicationErrorContextBuilder::without_trace(ApplicationOperation::ExecuteQuery);
-            status_from_application_failure(&ServiceFailure::from(overloaded), &context)
-        }
-    };
-    application_session_failure(correlation_id, operation, status)
+    application_session_public_error(correlation_id, operation, PublicError::overloaded())
 }
 
 fn application_session_request_matches(
@@ -2390,15 +2411,15 @@ fn application_session_operation(
         {
             None => Ok(None),
             Some(CutoverPermitAttempt::Immediate(guard)) => Ok(Some(guard)),
-            Some(CutoverPermitAttempt::Rejected(err)) => Err(status_from_public_error(&err)),
+            Some(CutoverPermitAttempt::Rejected(err)) => Err(err),
             Some(CutoverPermitAttempt::Parked(parked_fut)) => match parked_fut.await {
                 Ok(guard) => Ok(Some(guard)),
-                Err(err) => Err(status_from_public_error(&err)),
+                Err(err) => Err(err),
             },
         };
         let _cutover_guard = match cutover_guard {
             Ok(guard) => guard,
-            Err(status) => return application_session_failure(correlation_id, kind, status),
+            Err(err) => return application_session_public_error(correlation_id, kind, err),
         };
         let result = match request {
             v1::application_session_request::Request::Command(command) => {
@@ -4211,87 +4232,151 @@ impl EventService for GrpcApplication {
                     elapsed: pre_admitted.admission_elapsed,
                 });
             }
-            // HTTP pre-admission skips the cutover gate for long-lived streams; discard
-            // the pre-admitted service handle so pull #1 captures the active generation
-            // only after acquiring `CutoverInFlightGuard`.
+            // Discard the pre-admitted service handle so pull #1 captures the active
+            // generation only after acquiring pull #1's `CutoverInFlightGuard` (covering
+            // any cutover that starts between stream header return and pull #1).
             drop(pre_admitted.service);
-            Some((pre_admitted.principal, pre_admitted.deadline))
+            Some((
+                pre_admitted.principal,
+                pre_admitted.deadline,
+                lifecycle.server_generation(),
+            ))
         } else {
             let lifecycle = self.select_lifecycle(&metadata)?;
+            let direct_guard = match lifecycle.try_acquire_cutover_permit() {
+                None => None,
+                Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
+                Some(CutoverPermitAttempt::Rejected(err)) => {
+                    return Err(status_from_public_error(&err));
+                }
+                Some(CutoverPermitAttempt::Parked(parked_fut)) => Some(
+                    parked_fut
+                        .await
+                        .map_err(|err| status_from_public_error(&err))?,
+                ),
+            };
+            let _direct_guard = direct_guard;
             let (service, principal, deadline) = self.normal_batch_invocation_with(
                 lifecycle.as_ref(),
                 ServiceOperationV1::ConsumeEventStream,
                 &metadata,
             )?;
             drop(service);
-            Some((principal, deadline))
+            Some((principal, deadline, lifecycle.server_generation()))
         };
         let state = EventConsumerStreamState {
             application: self.clone(),
             metadata,
             request_id,
+            pull_ordinal: 0,
             request,
             first_auth,
             stopped: false,
         };
         let stream = futures_util::stream::unfold(state, |mut state| async move {
+            const MAX_CUTOVER_REBIND_HOPS: u8 = 8;
             if state.stopped {
                 return None;
             }
-            let cutover_guard = match state.application.select_lifecycle(&state.metadata) {
-                Ok(lifecycle) => match lifecycle.try_acquire_cutover_permit() {
-                    None => None,
-                    Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
-                    Some(CutoverPermitAttempt::Rejected(err)) => {
-                        state.stopped = true;
-                        return Some((Err(status_from_public_error(&err)), state));
-                    }
-                    Some(CutoverPermitAttempt::Parked(parked_fut)) => match parked_fut.await {
-                        Ok(guard) => Some(guard),
-                        Err(err) => {
-                            state.stopped = true;
-                            return Some((Err(status_from_public_error(&err)), state));
+            let pull_started = Instant::now();
+            let mut rebind_hops: u8 = 0;
+            let result = loop {
+                let Some(pull_request_id) =
+                    derive_stream_pull_request_id(state.request_id, state.pull_ordinal)
+                else {
+                    break Err(Status::internal(EMERGENCY_INTERNAL_MESSAGE));
+                };
+                let Some(next_ordinal) = state.pull_ordinal.checked_add(1) else {
+                    break Err(Status::resource_exhausted(EMERGENCY_INTERNAL_MESSAGE));
+                };
+                state.pull_ordinal = next_ordinal;
+                let cutover_guard = match state.application.select_lifecycle(&state.metadata) {
+                    Ok(lifecycle) => match lifecycle.try_acquire_cutover_permit() {
+                        None => None,
+                        Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
+                        Some(CutoverPermitAttempt::Rejected(err)) => {
+                            break Err(status_from_public_error(&err));
                         }
+                        Some(CutoverPermitAttempt::Parked(parked_fut)) => match parked_fut.await {
+                            Ok(guard) => Some(guard),
+                            Err(err) => {
+                                break Err(status_from_public_error(&err));
+                            }
+                        },
                     },
-                },
-                Err(status) => {
-                    state.stopped = true;
-                    return Some((Err(status), state));
-                }
-            };
-            let _cutover_guard = cutover_guard;
-            let invocation = match state.first_auth.take() {
-                Some((principal, deadline)) => state
-                    .application
-                    .select_lifecycle(&state.metadata)
-                    .and_then(|lifecycle| {
-                        let (service, _security) = state.application.normal_admission(
-                            lifecycle.as_ref(),
-                            ServiceOperationV1::ConsumeEventStream,
-                        )?;
-                        let (context, cancellation) =
-                            Self::finish_normal_invocation(state.request_id, principal, deadline);
-                        Ok((service, context, cancellation))
-                    }),
-                None => state.application.normal_invocation(
-                    ServiceOperationV1::ConsumeEventStream,
-                    &state.metadata,
-                    state.request_id,
-                ),
-            };
-            let result = match invocation {
-                Ok((service, context, cancellation)) => {
-                    let _cancellation = cancellation;
-                    match map_service(
-                        service
-                            .consume_event_stream(context, state.request.clone())
-                            .await,
-                    ) {
-                        Ok(result) => consume_event_stream_result_to_proto(&result),
-                        Err(status) => Err(status),
+                    Err(status) => {
+                        break Err(status);
                     }
+                };
+                let _cutover_guard = cutover_guard;
+                let invocation = match state.first_auth.take() {
+                    Some((principal, deadline, auth_generation)) => state
+                        .application
+                        .select_lifecycle(&state.metadata)
+                        .and_then(|lifecycle| {
+                            if lifecycle.server_generation() == auth_generation {
+                                let (service, _security) = state.application.normal_admission(
+                                    lifecycle.as_ref(),
+                                    ServiceOperationV1::ConsumeEventStream,
+                                )?;
+                                let (context, cancellation) = Self::finish_normal_invocation(
+                                    pull_request_id,
+                                    principal,
+                                    deadline,
+                                );
+                                Ok((service, context, cancellation))
+                            } else {
+                                state.application.normal_invocation_with(
+                                    lifecycle.as_ref(),
+                                    ServiceOperationV1::ConsumeEventStream,
+                                    &state.metadata,
+                                    pull_request_id,
+                                )
+                            }
+                        }),
+                    None => state.application.normal_invocation(
+                        ServiceOperationV1::ConsumeEventStream,
+                        &state.metadata,
+                        pull_request_id,
+                    ),
+                };
+                match invocation {
+                    Ok((service, context, cancellation)) => {
+                        let _cancellation = cancellation;
+                        let effective_request = if rebind_hops > 0 {
+                            state.request.clone().with_remaining_maximum_wait(
+                                state
+                                    .request
+                                    .maximum_wait()
+                                    .saturating_sub(pull_started.elapsed()),
+                            )
+                        } else {
+                            state.request.clone()
+                        };
+                        match map_service(
+                            service
+                                .consume_event_stream(context, effective_request)
+                                .await,
+                        ) {
+                            Ok(svc_result) => {
+                                if svc_result.cutover_rebind()
+                                    && state.request.progress_cursor().is_none()
+                                    && rebind_hops < MAX_CUTOVER_REBIND_HOPS
+                                    && pull_started.elapsed() < state.request.maximum_wait()
+                                {
+                                    rebind_hops = rebind_hops.saturating_add(1);
+                                    drop(service);
+                                    drop(_cancellation);
+                                    drop(_cutover_guard);
+                                    continue;
+                                }
+                                break consume_event_stream_result_to_proto(&svc_result);
+                            }
+                            Err(status) => break Err(status),
+                        }
+                    }
+                    Err(status) => break Err(status),
                 }
-                Err(status) => Err(status),
             };
             if result.is_err() {
                 state.stopped = true;
@@ -4546,9 +4631,35 @@ struct EventConsumerStreamState {
     application: GrpcApplication,
     metadata: MetadataMap,
     request_id: RequestId,
+    pull_ordinal: u64,
     request: riffdb_service::ConsumeEventStreamRequest,
-    first_auth: Option<(AuthenticatedPrincipal, Instant)>,
+    first_auth: Option<(AuthenticatedPrincipal, Instant, Option<[u8; 16]>)>,
     stopped: bool,
+}
+
+fn derive_stream_pull_request_id(base: RequestId, pull_ordinal: u64) -> Option<RequestId> {
+    if pull_ordinal == 0 {
+        return Some(base);
+    }
+    const RAND_B_MASK: u64 = (1_u64 << 62) - 1;
+    let b = base.as_bytes();
+    let unix_ms = u64::from_be_bytes([0, 0, b[0], b[1], b[2], b[3], b[4], b[5]]);
+    let rand_b = u64::from_be_bytes([b[8] & 0x3f, b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let next_rand_b = rand_b.wrapping_add(pull_ordinal) & RAND_B_MASK;
+    let tb = next_rand_b.to_be_bytes();
+    let random = [
+        b[6] & 0x0f,
+        b[7],
+        tb[0],
+        tb[1],
+        tb[2],
+        tb[3],
+        tb[4],
+        tb[5],
+        tb[6],
+        tb[7],
+    ];
+    RequestId::from_unix_milliseconds_and_random(unix_ms, random).ok()
 }
 
 #[tonic::async_trait]

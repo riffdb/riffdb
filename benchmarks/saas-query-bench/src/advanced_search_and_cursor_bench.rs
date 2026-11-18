@@ -2122,6 +2122,7 @@ impl RiffdbPublicSearchRunner {
                     expected_active_version: None,
                     expected_active_bundle_hash: Vec::new(),
                     expected_candidate_bundle_hash: Vec::new(),
+                    retire_serving_versions_before: None,
                 },
                 &admin_auth,
             )

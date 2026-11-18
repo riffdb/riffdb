@@ -145,6 +145,7 @@ struct ScriptedPeer {
 struct PeerClient {
     inner: RiffDbClient,
     scripted: Option<Arc<ScriptedPeer>>,
+    peer_token: Arc<()>,
 }
 
 impl PeerClient {
@@ -489,6 +490,7 @@ impl ClientTopology {
 pub struct StableApplicationClient {
     pub(crate) inner: RiffDbClient,
     scripted: Option<Arc<ScriptedPeer>>,
+    peer_token: Arc<()>,
     pinned_contract: Option<PinnedContractIdentity>,
     startup_contract_wait: Duration,
     topology: Option<Arc<ClientTopology>>,
@@ -579,6 +581,7 @@ impl StableApplicationClient {
         Ok(Self {
             inner: RiffDbClient::connect_verified_tls(config).await?,
             scripted: None,
+            peer_token: Arc::new(()),
             pinned_contract: None,
             startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
@@ -606,6 +609,7 @@ impl StableApplicationClient {
         Ok(Self {
             inner: RiffDbClient::connect(endpoint).await?,
             scripted: None,
+            peer_token: Arc::new(()),
             pinned_contract: None,
             startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
@@ -618,6 +622,7 @@ impl StableApplicationClient {
         Self {
             inner: RiffDbClient::from_channel(channel),
             scripted: None,
+            peer_token: Arc::new(()),
             pinned_contract: None,
             startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
@@ -651,6 +656,7 @@ impl StableApplicationClient {
                 Endpoint::from_static("http://127.0.0.1:9").connect_lazy(),
             ),
             scripted: Some(scripted),
+            peer_token: Arc::new(()),
             pinned_contract: None,
             startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
@@ -749,6 +755,7 @@ impl StableApplicationClient {
         PeerClient {
             inner: self.inner.clone(),
             scripted: self.scripted.clone(),
+            peer_token: Arc::clone(&self.peer_token),
         }
     }
 
@@ -868,6 +875,7 @@ impl StableApplicationClient {
             if let Some(promoted) = &state.promoted_active {
                 self.inner = promoted.inner.clone();
                 self.scripted = promoted.scripted.clone();
+                self.peer_token = Arc::clone(&promoted.peer_token);
             }
             if self.pinned_contract.is_none() {
                 self.pinned_contract = state.pinned_contract.clone();
@@ -889,19 +897,40 @@ impl StableApplicationClient {
         )
     }
 
-    fn promote_standby_candidate(&mut self, index: usize, promoted: PeerClient) {
+    fn promote_standby_candidate(&mut self, promoted: PeerClient) {
         self.inner = promoted.inner.clone();
         self.scripted = promoted.scripted.clone();
+        self.peer_token = Arc::clone(&promoted.peer_token);
         if let Some(topology) = &self.topology {
             let mut state = topology.lock_state();
-            if index < state.standby.len() {
-                state.standby.remove(index);
+            let current_active_token = state
+                .promoted_active
+                .as_ref()
+                .map_or(&state.initial_active.peer_token, |active| {
+                    &active.peer_token
+                });
+            if Arc::ptr_eq(current_active_token, &promoted.peer_token) {
+                return;
             }
+            let Some(pos) = state
+                .standby
+                .iter()
+                .position(|candidate| Arc::ptr_eq(&candidate.peer_token, &promoted.peer_token))
+            else {
+                return;
+            };
+            state.standby.remove(pos);
             let demoted = state
                 .promoted_active
                 .replace(promoted)
                 .unwrap_or_else(|| state.initial_active.clone());
-            state.standby.push(demoted);
+            if !state
+                .standby
+                .iter()
+                .any(|candidate| Arc::ptr_eq(&candidate.peer_token, &demoted.peer_token))
+            {
+                state.standby.push(demoted);
+            }
         }
     }
 
@@ -1157,7 +1186,7 @@ impl StableApplicationClient {
                             crate::command::apply_overloaded_backoff(delay).await;
                         }
                         let mut saw_switchover_in_progress = false;
-                        for (index, mut candidate) in standby.iter().cloned().enumerate() {
+                        for mut candidate in standby.iter().cloned() {
                             if let Some(pinned) = &pinned {
                                 match candidate.verify_standby_contract(pinned, metadata).await {
                                     Ok(()) => {}
@@ -1178,7 +1207,7 @@ impl StableApplicationClient {
                                 .await
                             {
                                 Ok(response) => {
-                                    self.promote_standby_candidate(index, candidate);
+                                    self.promote_standby_candidate(candidate);
                                     return Ok(response);
                                 }
                                 Err(ApplicationClientError::Client(ref error))
@@ -1308,7 +1337,7 @@ impl StableApplicationClient {
                             crate::command::apply_overloaded_backoff(delay).await;
                         }
                         let mut saw_switchover_in_progress = false;
-                        for (index, mut candidate) in standby.iter().cloned().enumerate() {
+                        for mut candidate in standby.iter().cloned() {
                             if let Some(pinned) = &pinned {
                                 match candidate.verify_standby_contract(pinned, metadata).await {
                                     Ok(()) => {}
@@ -1326,19 +1355,27 @@ impl StableApplicationClient {
                                 .await
                             {
                                 Ok(response) => {
-                                    self.promote_standby_candidate(index, candidate);
+                                    self.promote_standby_candidate(candidate);
                                     return raise_application_command_result(response);
                                 }
-                                Err(error) if client_error_triggers_standby_failover(&error) => {
+                                Err(error)
+                                    if !crate::status::carries_uncertainty(&error)
+                                        && client_error_triggers_standby_failover(&error) =>
+                                {
                                     if client_error_indicates_switchover_in_progress(&error) {
                                         saw_switchover_in_progress = true;
                                     }
                                 }
                                 Err(error) => {
-                                    self.promote_standby_candidate(index, candidate);
-                                    return Err(ApplicationClientError::Client(
-                                        contextualize_command_client_error(error, &command_name),
-                                    ));
+                                    let final_error =
+                                        if crate::status::carries_uncertainty(&primary_error)
+                                            || crate::status::carries_uncertainty(&error)
+                                        {
+                                            ClientError::OutcomeUnknown(crate::OutcomeUnknown)
+                                        } else {
+                                            contextualize_command_client_error(error, &command_name)
+                                        };
+                                    return Err(ApplicationClientError::Client(final_error));
                                 }
                             }
                         }
@@ -1347,9 +1384,12 @@ impl StableApplicationClient {
                         }
                     }
                 }
-                Err(ApplicationClientError::Client(
-                    contextualize_command_client_error(primary_error, &command_name),
-                ))
+                let final_error = if crate::status::carries_uncertainty(&primary_error) {
+                    ClientError::OutcomeUnknown(crate::OutcomeUnknown)
+                } else {
+                    contextualize_command_client_error(primary_error, &command_name)
+                };
+                Err(ApplicationClientError::Client(final_error))
             }
         }
     }
@@ -1370,6 +1410,11 @@ impl StableApplicationClient {
         {
             Ok(execution) => execution,
             Err(primary_error) => {
+                let primary_uncertain = matches!(
+                    &primary_error,
+                    GeneratedExecutionError::Client(error)
+                        if crate::status::carries_uncertainty(error)
+                );
                 let (standby, pinned) = self.standby_candidates();
                 let mut promoted_execution = None;
                 if !standby.is_empty()
@@ -1391,7 +1436,7 @@ impl StableApplicationClient {
                             crate::command::apply_overloaded_backoff(delay).await;
                         }
                         let mut saw_switchover_in_progress = false;
-                        for (index, mut candidate) in standby.iter().cloned().enumerate() {
+                        for mut candidate in standby.iter().cloned() {
                             if let Some(pinned) = &pinned {
                                 match candidate.verify_standby_contract(pinned, metadata).await {
                                     Ok(()) => {}
@@ -1410,20 +1455,32 @@ impl StableApplicationClient {
                                 .await
                             {
                                 Ok(execution) => {
-                                    self.promote_standby_candidate(index, candidate);
+                                    self.promote_standby_candidate(candidate);
                                     promoted_execution = Some(Ok(execution));
                                     break 'passes;
                                 }
                                 Err(GeneratedExecutionError::Client(ref error))
-                                    if client_error_triggers_standby_failover(error) =>
+                                    if !crate::status::carries_uncertainty(error)
+                                        && client_error_triggers_standby_failover(error) =>
                                 {
                                     if client_error_indicates_switchover_in_progress(error) {
                                         saw_switchover_in_progress = true;
                                     }
                                 }
                                 Err(error) => {
-                                    self.promote_standby_candidate(index, candidate);
-                                    promoted_execution = Some(Err(error));
+                                    let standby_uncertain = matches!(
+                                        &error,
+                                        GeneratedExecutionError::Client(client)
+                                            if crate::status::carries_uncertainty(client)
+                                    );
+                                    let final_error = if primary_uncertain || standby_uncertain {
+                                        GeneratedExecutionError::Client(
+                                            ClientError::OutcomeUnknown(crate::OutcomeUnknown),
+                                        )
+                                    } else {
+                                        error
+                                    };
+                                    promoted_execution = Some(Err(final_error));
                                     break 'passes;
                                 }
                             }
@@ -1435,7 +1492,14 @@ impl StableApplicationClient {
                 }
                 match promoted_execution {
                     Some(result) => result?,
-                    None => return Err(primary_error),
+                    None => {
+                        if primary_uncertain {
+                            return Err(GeneratedExecutionError::Client(
+                                ClientError::OutcomeUnknown(crate::OutcomeUnknown),
+                            ));
+                        }
+                        return Err(primary_error);
+                    }
                 }
             }
         };

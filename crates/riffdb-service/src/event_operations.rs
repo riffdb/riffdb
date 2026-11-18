@@ -1120,7 +1120,8 @@ async fn execute_event_read(
                 )
                 .await);
             }
-            Err(TailWaitError::MaximumWait) => {
+            Ok(Ok(AuthoritativeCommitNotification::CutoverDrain))
+            | Err(TailWaitError::MaximumWait) => {
                 let authorization = begun.reauthorize(&service, &context).await?;
                 if !valid_event_authorization(&service, &authorization, operation, true) {
                     return Err(begun.finish_authorization_denial(&service, &context).await);

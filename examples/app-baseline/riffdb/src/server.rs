@@ -1432,6 +1432,7 @@ async fn bootstrap_and_deploy_contract(
                 expected_active_version: None,
                 expected_active_bundle_hash: Vec::new(),
                 expected_candidate_bundle_hash: Vec::new(),
+                retire_serving_versions_before: None,
             },
             &authenticated,
         ),

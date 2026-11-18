@@ -345,3 +345,45 @@ impl PromotionValidation {
         Ok(())
     }
 }
+
+/// Result of inspecting a candidate online-upgrade stage store for durable promotion evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StagePromotionInspection {
+    /// Store file is absent or opened read-only with no committed promotion record.
+    Unpromoted,
+    /// Store contains a committed `StoredPromotionAdministrationV1` record.
+    Promoted,
+    /// Store could not be deterministically inspected (locked, unreadable, or corrupt).
+    Ambiguous,
+}
+
+/// Inspects `database_path` read-only for durable promotion evidence without mutating bytes.
+#[must_use]
+pub fn inspect_stage_promotion_evidence(
+    database_path: &std::path::Path,
+) -> StagePromotionInspection {
+    use redb::ReadableDatabase as _;
+    match std::fs::symlink_metadata(database_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return StagePromotionInspection::Ambiguous,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return StagePromotionInspection::Unpromoted;
+        }
+        Err(_) => return StagePromotionInspection::Ambiguous,
+    }
+    let Ok(database) = redb::ReadOnlyDatabase::open(database_path) else {
+        return StagePromotionInspection::Ambiguous;
+    };
+    let Ok(read) = database.begin_read() else {
+        return StagePromotionInspection::Ambiguous;
+    };
+    let _resolver = crate::history_stub::HistoryResolver::register_beside(database_path, &read);
+    match current_record(&read) {
+        Ok(Some(_)) => StagePromotionInspection::Promoted,
+        Ok(None) => match crate::follower_lifecycle::is_attached(&read) {
+            Ok(_) => StagePromotionInspection::Unpromoted,
+            Err(_) => StagePromotionInspection::Ambiguous,
+        },
+        Err(_) => StagePromotionInspection::Ambiguous,
+    }
+}

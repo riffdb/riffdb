@@ -55,7 +55,11 @@ fn run() -> Result<(), String> {
         &credential_path,
         session.backend.runner_bearer_token().as_bytes(),
     )?;
-    let endpoint = session.backend.public_grpc_uri();
+    let endpoint = session
+        .backend
+        .public_grpc_uri()
+        .trim_end_matches('/')
+        .to_owned();
     println!(
         "riffdb-python-bridge-ready-v1\t{}\t{}",
         endpoint,
