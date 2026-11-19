@@ -159,7 +159,27 @@ impl GeneratedSchemaArtifact {
         idempotency_input: Option<FieldId>,
     ) -> Result<Self, IrValidationError> {
         let (key, node, expected_size) =
-            Self::command_input_parts(command_id, record, schema, idempotency_input)?;
+            Self::command_input_parts(command_id, record, schema, idempotency_input, None)?;
+        Self::from_node(key, node, expected_size)
+    }
+
+    /// Generates one command-input artifact enriched with collection-expansion
+    /// `minItems` for live MCP tool discovery and input validation without
+    /// altering retained bundle artifact hashes.
+    pub fn command_input_for_mcp_tool(
+        command_id: CommandId,
+        record: &RecordSchema,
+        schema: &SchemaIr,
+        idempotency_input: Option<FieldId>,
+        collection_min_items: Option<(FieldId, u16)>,
+    ) -> Result<Self, IrValidationError> {
+        let (key, node, expected_size) = Self::command_input_parts(
+            command_id,
+            record,
+            schema,
+            idempotency_input,
+            collection_min_items.filter(|(_, min)| *min > 0),
+        )?;
         Self::from_node(key, node, expected_size)
     }
 
@@ -168,10 +188,14 @@ impl GeneratedSchemaArtifact {
         record: &RecordSchema,
         schema: &SchemaIr,
         idempotency_input: Option<FieldId>,
+        collection_min_items: Option<(FieldId, u16)>,
     ) -> Result<(SchemaArtifactKey, Json, usize), IrValidationError> {
         validate_command_input_artifact(command_id, record, idempotency_input)?;
         let key = SchemaArtifactKey::CommandInput(command_id);
-        let shape = RecordShape::CommandInput { idempotency_input };
+        let shape = RecordShape::CommandInput {
+            idempotency_input,
+            collection_min_items,
+        };
         let expected_size = record_node_size(record, schema, shape, true)?;
         let node = record_node(record, schema, shape, true)?;
         Ok((key, node, expected_size))
@@ -382,7 +406,10 @@ fn require_shape(construction: JsonSchemaShapeConstruction) -> Result<(), IrVali
 #[derive(Clone, Copy)]
 enum RecordShape {
     Output,
-    CommandInput { idempotency_input: Option<FieldId> },
+    CommandInput {
+        idempotency_input: Option<FieldId>,
+        collection_min_items: Option<(FieldId, u16)>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -557,10 +584,20 @@ fn record_node_size(
         }
         if matches!(
             shape,
-            RecordShape::CommandInput { idempotency_input: Some(id) } if id == field.id()
+            RecordShape::CommandInput { idempotency_input: Some(id), .. } if id == field.id()
         ) {
             node.insert("minLength", 1)?;
             node.insert(JSON_MIN_UTF8_BYTES, 1)?;
+        }
+        if let RecordShape::CommandInput {
+            collection_min_items: Some((id, min_items)),
+            ..
+        } = shape
+            && id == field.id()
+            && min_items > 0
+            && field.value_type().list_parts().is_some()
+        {
+            node.insert("minItems", number_size(min_items))?;
         }
         properties.push(field.name(), node.bytes)?;
     }
@@ -865,10 +902,20 @@ fn record_node(
         }
         if matches!(
             shape,
-            RecordShape::CommandInput { idempotency_input: Some(id) } if id == field.id()
+            RecordShape::CommandInput { idempotency_input: Some(id), .. } if id == field.id()
         ) {
             node.insert("minLength", Json::Number("1".to_owned()))?;
             node.insert(JSON_MIN_UTF8_BYTES, Json::Number("1".to_owned()))?;
+        }
+        if let RecordShape::CommandInput {
+            collection_min_items: Some((id, min_items)),
+            ..
+        } = shape
+            && id == field.id()
+            && min_items > 0
+            && field.value_type().list_parts().is_some()
+        {
+            node.insert("minItems", Json::Number(min_items.to_string()))?;
         }
         properties.insert(field.name().to_owned(), node);
     }
@@ -1604,5 +1651,55 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn command_input_for_mcp_tool_adds_min_items_without_altering_retained_bundle_artifact() {
+        let command_id = CommandId::first();
+        let req_id = FieldId::new(1).expect("req field");
+        let items_id = FieldId::new(2).expect("items field");
+        let record = RecordSchema::new(
+            RecordTypeRef::CommandInput(command_id),
+            vec![
+                FieldSchema::new(
+                    req_id,
+                    "request_key",
+                    ValueType::string(64).expect("string"),
+                )
+                .expect("req"),
+                FieldSchema::new(
+                    items_id,
+                    "items",
+                    ValueType::list(ValueType::i64(), 16).expect("list"),
+                )
+                .expect("items"),
+            ],
+        )
+        .expect("record");
+        let schema = SchemaIr::new(vec![], vec![], vec![], vec![]).expect("empty schema");
+
+        let retained =
+            GeneratedSchemaArtifact::command_input(command_id, &record, &schema, Some(req_id))
+                .expect("retained artifact");
+        assert!(
+            !retained.canonical_json().contains("\"minItems\""),
+            "retained bundle artifact stays unchanged: {}",
+            retained.canonical_json()
+        );
+
+        let mcp = GeneratedSchemaArtifact::command_input_for_mcp_tool(
+            command_id,
+            &record,
+            &schema,
+            Some(req_id),
+            Some((items_id, 1)),
+        )
+        .expect("mcp artifact");
+        assert!(
+            mcp.canonical_json().contains("\"minItems\":1"),
+            "MCP tool input schema must include minItems:1: {}",
+            mcp.canonical_json()
+        );
+        assert_ne!(retained.hash(), mcp.hash());
     }
 }

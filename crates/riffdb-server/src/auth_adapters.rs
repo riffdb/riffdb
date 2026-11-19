@@ -126,7 +126,11 @@ impl<S: CapabilityReader + Send + Sync> CredentialAuthenticator
             &self.clock,
             self.telemetry.as_ref(),
         );
-        CredentialAuthenticator::authenticate(&authenticator, credential, context)
+        let result = CredentialAuthenticator::authenticate(&authenticator, credential, context);
+        if result.is_ok() {
+            crate::connection_auth::mark_active_connection_authenticated();
+        }
+        result
     }
 }
 

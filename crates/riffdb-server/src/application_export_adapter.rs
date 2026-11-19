@@ -585,29 +585,59 @@ fn release_page(
         && inspected_work < MAX_POLICY_SOURCE_ROWS_PER_PUBLIC_PAGE
         && !class_complete
     {
-        let remaining = usize::from(target_rows) - lines.len();
-        let chunk = u16::try_from(remaining)
+        let remaining_rows = usize::from(target_rows) - lines.len();
+        let remaining_budget =
+            MAX_POLICY_SOURCE_ROWS_PER_PUBLIC_PAGE.saturating_sub(inspected_work);
+        if remaining_budget == 0 {
+            break;
+        }
+        let mut chunk = u16::try_from(remaining_rows.min(remaining_budget))
             .unwrap_or(MAX_EXPORT_LINES_PER_STORAGE_CHUNK)
-            .min(MAX_EXPORT_LINES_PER_STORAGE_CHUNK);
-        let limit =
-            StorageScanLimit::new(chunk).ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
-        let source = if class == ApplicationExportClassV1::Entity
-            && !state.portability_entity_schedule.is_empty()
-        {
-            let entity_type = *state
-                .portability_entity_schedule
-                .get(usize::from(state.portability_entity_schedule_index))
+            .clamp(1, MAX_EXPORT_LINES_PER_STORAGE_CHUNK);
+        let source = loop {
+            let limit = StorageScanLimit::new(chunk)
                 .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
-            snapshot
-                .read_application_export_entity_page(entity_type, continuation.as_deref(), limit)
-                .map_err(map_mutation_storage)?
-        } else {
-            snapshot
-                .read_application_export_source_page(class, continuation.as_deref(), limit)
-                .map_err(map_mutation_storage)?
+            let candidate = if class == ApplicationExportClassV1::Entity
+                && !state.portability_entity_schedule.is_empty()
+            {
+                let entity_type = *state
+                    .portability_entity_schedule
+                    .get(usize::from(state.portability_entity_schedule_index))
+                    .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
+                snapshot
+                    .read_application_export_entity_page(
+                        entity_type,
+                        continuation.as_deref(),
+                        limit,
+                    )
+                    .map_err(map_mutation_storage)?
+            } else {
+                snapshot
+                    .read_application_export_source_page(class, continuation.as_deref(), limit)
+                    .map_err(map_mutation_storage)?
+            };
+            match charge_application_export_source_work(inspected_work, candidate.inspected_work())
+            {
+                Ok(next_work) => break Some((candidate, next_work)),
+                Err(ApplicationExportMutationPortErrorV1::LimitExceeded)
+                    if inspected_work == 0 && chunk > 1 =>
+                {
+                    // A multi-record chunk in a heavy class (such as Command or
+                    // Provenance) can inspect more physical rows than the page
+                    // budget; retry once at chunk = 1 before refusing (F-52).
+                    chunk = 1;
+                }
+                Err(ApplicationExportMutationPortErrorV1::LimitExceeded) if inspected_work > 0 => {
+                    // Return the sparse page with the already-advancing
+                    // continuation from prior iterations instead of failing (F-52).
+                    break None;
+                }
+                Err(err) => return Err(err),
+            }
         };
-        let next_work =
-            charge_application_export_source_work(inspected_work, source.inspected_work())?;
+        let Some((source, next_work)) = source else {
+            break;
+        };
         if !source.exact_end()
             && source
                 .continuation()

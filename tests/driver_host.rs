@@ -12,6 +12,188 @@ use std::fs;
 use riffdb_driver_host::{ApplicationCatalog, OperationKind, ReactiveKind};
 use serde_json::Value;
 
+// req: DRV-010, DRV-011
+#[tokio::test]
+async fn contextual_reaction_cancellation_and_deadline_preserve_uncertainty() {
+    use std::collections::BTreeMap;
+    use std::convert::Infallible;
+    use std::num::NonZeroU32;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use riffdb_client_rust::CallMetadata;
+    use riffdb_config::{
+        CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
+    };
+    use riffdb_driver_host::{
+        DriverHost, DriverPool, DriverRequest, DriverResponse, DriverValue, InvokeOptions,
+    };
+    use tonic::body::Body;
+    use tonic::codegen::{BoxFuture, Service, http};
+    use tonic::transport::server::TcpIncoming;
+    use tonic::transport::{Identity, Server, ServerTlsConfig};
+
+    #[derive(Clone)]
+    struct PendingReaction(tokio::sync::mpsc::Sender<()>);
+
+    impl tonic::server::NamedService for PendingReaction {
+        const NAME: &'static str = "riffdb.v1.EventService";
+    }
+
+    impl Service<http::Request<Body>> for PendingReaction {
+        type Response = http::Response<Body>;
+        type Error = Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+            assert_eq!(
+                request.uri().path(),
+                "/riffdb.v1.EventService/ExecuteContextualReaction"
+            );
+            self.0.try_send(()).expect("report exact RPC submission");
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let scope = riffdb_testkit::scratch::ScratchDir::new("driver-reaction-control")
+        .expect("scratch directory");
+    let trust = scope.path().join("ca.pem");
+    fs::write(
+        &trust,
+        include_bytes!("../crates/riffdb-server/tests/fixtures/test-ca.pem"),
+    )
+    .unwrap();
+    let identity = Identity::from_pem(
+        include_bytes!("../crates/riffdb-server/tests/fixtures/localhost-cert.pem"),
+        include_bytes!("../crates/riffdb-server/tests/fixtures/localhost-key.pem"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (submitted, mut submissions) = tokio::sync::mpsc::channel(2);
+    let server = tokio::spawn(
+        Server::builder()
+            .tls_config(ServerTlsConfig::new().identity(identity))
+            .unwrap()
+            .add_service(PendingReaction(submitted))
+            .serve_with_incoming(TcpIncoming::from(listener)),
+    );
+    let config = TlsClientConfig::new(
+        CanonicalHttpsEndpoint::parse(&format!("https://{address}")).unwrap(),
+        ProtectedFilePath::new(trust).unwrap(),
+        TlsServerIdentity::parse("127.0.0.1").unwrap(),
+        Duration::from_secs(5),
+        Duration::from_secs(180),
+        NonZeroU32::new(1).unwrap(),
+        NonZeroU32::new(2).unwrap(),
+    )
+    .unwrap();
+    let pool = DriverPool::connect_verified_tls(&config).await.unwrap();
+    let catalog = ApplicationCatalog::from_exact_artifacts(
+        include_bytes!("../examples/ticketdesk/riffdb.application.lock.json"),
+        include_bytes!("../examples/ticketdesk/generated/riffdb.application.exact.json"),
+        include_bytes!("../examples/ticketdesk/generated/mcp/tools.json"),
+        "default",
+        "TicketDeskAgent",
+    )
+    .unwrap();
+    let operation = "ticket_activity_triage_ticket_react_comment";
+    let input_schema_hash = catalog.operation(operation).unwrap().input_schema_hash();
+    let host = DriverHost::new(catalog, pool, CallMetadata::default(), "00".repeat(32)).unwrap();
+    let org = DriverValue::Uuid("018f0f8b-7c6d-7e31-8a4f-2c2d37a52b10".to_owned());
+    for (request_id, cancel, deadline_millis, expected_code) in [
+        ("reaction-cancel", true, 5_000, "RDB-APP-0002"),
+        ("reaction-deadline", false, 120_000, "RDB-APP-0003"),
+    ] {
+        let request = DriverRequest::Invoke {
+            request_id: request_id.to_owned(),
+            operation: operation.to_owned(),
+            input_schema_hash: input_schema_hash.clone(),
+            input: BTreeMap::from([
+                (
+                    "consumer_name".to_owned(),
+                    DriverValue::String("triage".to_owned()),
+                ),
+                (
+                    "causation_token".to_owned(),
+                    DriverValue::String("A".repeat(48)),
+                ),
+                (
+                    "parameters".to_owned(),
+                    DriverValue::Record(BTreeMap::from([(
+                        "organization_id".to_owned(),
+                        org.clone(),
+                    )])),
+                ),
+                (
+                    "input".to_owned(),
+                    DriverValue::Record(BTreeMap::from([
+                        ("organization_id".to_owned(), org.clone()),
+                        ("ticket_id".to_owned(), org.clone()),
+                        ("comment_id".to_owned(), org.clone()),
+                        ("author_id".to_owned(), org.clone()),
+                        (
+                            "body".to_owned(),
+                            DriverValue::String("fixture comment".to_owned()),
+                        ),
+                    ])),
+                ),
+            ]),
+            options: InvokeOptions {
+                deadline_millis,
+                maximum_attempts: 1,
+                read_after_commit: None,
+                cursor: None,
+                query_consistency: None,
+                accept_compact_result: false,
+                accept_packed_result: false,
+            },
+        };
+        let invoking = host.clone();
+        let result = tokio::spawn(async move { invoking.invoke(request).await });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), submissions.recv())
+                .await
+                .unwrap(),
+            Some(()),
+        );
+        let cancellation = if cancel {
+            Some(
+                host.cancel("cancel".to_owned(), request_id.to_owned())
+                    .await,
+            )
+        } else {
+            // Start the controlled clock after the TLS peer confirms the
+            // exact RPC. Tokio advances to the next timeout while both wait.
+            tokio::time::pause();
+            None
+        };
+        let response = result.await.unwrap();
+        if !cancel {
+            tokio::time::resume();
+        }
+        assert!(
+            matches!(&response, DriverResponse::Error { code, outcome_uncertain: true, recovery_action, .. }
+                if code == expected_code && recovery_action == "resolve_with_same_idempotency_key"),
+            "submitted contextual command ended as {response:?}"
+        );
+        if let Some(cancellation) = cancellation {
+            assert!(matches!(
+                cancellation,
+                DriverResponse::Cancelled {
+                    terminal: false,
+                    outcome_uncertain: true,
+                    ..
+                }
+            ));
+        }
+    }
+    server.abort();
+}
+
 fn hash32(value: &str) -> [u8; 32] {
     assert_eq!(value.len(), 64, "exact identity must be one SHA-256 digest");
     let mut result = [0_u8; 32];

@@ -1269,44 +1269,69 @@ async fn test_demote_authorization_and_crash_failover_incarnation_fork() -> Test
     )?;
     let mut proc_b = NodeProcess::spawn(&node_b.server_config_path, node_b.grpc_port)?;
 
-    // 1. Verify DemotePrimaryToFollower without FenceReplicationPrimary authority is denied!
+    // Both phases must deny an application credential and leave the primary writable.
     let mut unpriv_admin =
         RiffDbClient::connect_verified_tls(&ws.tls_config_for_port(node_a.grpc_port)?).await?;
     let role_meta = load_call_meta(&app_v1.role_credential_path)?;
     let hold_bytes = riffdb_types::parse_hex16(HOLD_NODE1).map_err(|_| "hold hex")?;
-    let denied = unpriv_admin
-        .demote_primary_to_follower(
-            v1::DemotePrimaryToFollowerRequest {
-                request_id: uuid_v7(0x31),
-                fence_operation_id: uuid_v7(0x71),
-                target: Some(v1::ReplicationFollowerTarget {
-                    database_id: db_bytes.to_vec(),
-                    history_incarnation: 1,
-                    leadership_epoch: 1,
-                    hold_id: hold_bytes.to_vec(),
-                }),
-                registration_generation: reg_gen,
-                new_source_endpoint: String::new(),
-                new_source_server_name: String::new(),
-                new_follower_hold_id: Vec::new(),
-                new_leadership_epoch: 0,
-                handoff_promotion_receipt: Vec::new(),
-                new_source_trust_root_path: String::new(),
-                new_source_credential_path: String::new(),
-            },
-            &role_meta,
-        )
-        .await;
-    match denied {
-        Err(riffdb_client_rust::ClientError::Public(err))
-            if err.kind() == PublicErrorKind::AuthorizationDenied => {}
-        other => {
-            return Err(format!(
-                "expected AuthorizationDenied on DemotePrimaryToFollower, got {other:?}"
-            )
-            .into());
-        }
+    let prepare = v1::DemotePrimaryToFollowerRequest {
+        request_id: uuid_v7(0x31),
+        fence_operation_id: uuid_v7(0x71),
+        target: Some(v1::ReplicationFollowerTarget {
+            database_id: db_bytes.to_vec(),
+            history_incarnation: 1,
+            leadership_epoch: 1,
+            hold_id: hold_bytes.to_vec(),
+        }),
+        registration_generation: reg_gen,
+        ..Default::default()
+    };
+    let complete = v1::DemotePrimaryToFollowerRequest {
+        request_id: uuid_v7(0x32),
+        new_source_endpoint: format!("https://127.0.0.1:{}", node_b.grpc_port),
+        new_source_server_name: "localhost".to_owned(),
+        new_follower_hold_id: hold_bytes.to_vec(),
+        new_leadership_epoch: 2,
+        handoff_promotion_receipt: vec![1],
+        ..prepare.clone()
+    };
+    for (phase, request) in [("prepare", prepare), ("complete", complete)] {
+        let denied = unpriv_admin
+            .demote_primary_to_follower(request, &role_meta)
+            .await;
+        assert!(
+            matches!(denied, Err(riffdb_client_rust::ClientError::Public(ref error))
+                if error.kind() == PublicErrorKind::AuthorizationDenied),
+            "expected AuthorizationDenied on {phase} demotion, got {denied:?}"
+        );
     }
+    let mut application_client =
+        StableApplicationClient::connect_verified_tls(&ws.tls_config_for_port(node_a.grpc_port)?)
+            .await?;
+    let write = execute_grpc_command(
+        &mut application_client,
+        &role_meta,
+        ApplicationCommand::new(
+            "OpenAccount".to_owned(),
+            Some(1),
+            BTreeMap::from([
+                (
+                    "req_key".to_owned(),
+                    ApplicationValue::String("after-denied-demotion".to_owned()),
+                ),
+                ("org_id".to_owned(), app_uuid(1)),
+                ("account_id".to_owned(), app_uuid(1)),
+                ("balance".to_owned(), ApplicationValue::I64(10)),
+                (
+                    "label".to_owned(),
+                    ApplicationValue::String("Account".to_owned()),
+                ),
+            ]),
+        )?,
+        1,
+    )
+    .await?;
+    assert_eq!(write.outcome.as_deref(), Some("Opened"));
 
     // 2. Execute uncoordinated failover (`riffdb follower failover`, lossless_switchover = false)
     //    and prove REP-005 still forks `history_incarnation` to 2!
@@ -1554,6 +1579,26 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         "1",
     )
     .await?;
+
+    require_cli_ok(
+        invoke_cli(
+            [
+                "--config".into(),
+                node0.client_config_path.clone().into_os_string(),
+                "--output".into(),
+                "json".into(),
+                "application".into(),
+                "deploy".into(),
+                "riffdb.application.json".into(),
+                "--provision-role".into(),
+                APP_ROLE.into(),
+                "--deployment-dir".into(),
+                ws.root().join("attached-role-deployment").into_os_string(),
+            ],
+            Some(&ws.app_dir),
+        )?,
+        "application deploy --provision-role with attached followers",
+    )?;
 
     let org_id = 100_u32;
     let role_meta = load_call_meta(&app_v1.role_credential_path)?;
@@ -2455,41 +2500,62 @@ async fn test_switchover_crash_recovery_and_idempotent_retry_across_all_phases()
     // Stage 2: Run `--skip-reattach` switchover with the SAME `(fence_op, promote_op)`
     // so `node1` promotes at `epoch 2`, then SIGKILL BOTH `node0` and `node1`!
     // ------------------------------------------------------------------------
+    let skip_reattach_args = |target_credential: &Path, operation_id: Option<&str>| {
+        let mut args = vec![
+            "--config".into(),
+            node1.client_config_path.clone().into_os_string(),
+            "--output".into(),
+            "json".into(),
+            "follower".into(),
+            "switchover".into(),
+            "--primary".into(),
+            format!("https://127.0.0.1:{}", node0.grpc_port).into(),
+            "--primary-credential-file".into(),
+            op_cred.clone().into_os_string(),
+            "--target".into(),
+            format!("https://127.0.0.1:{}", node1.grpc_port).into(),
+            "--target-credential-file".into(),
+            target_credential.as_os_str().to_owned(),
+            "--database-id".into(),
+            db_uuid.clone().into(),
+            "--history-incarnation".into(),
+            "1".into(),
+            "--leadership-epoch".into(),
+            "1".into(),
+            "--hold-id".into(),
+            HOLD_NODE1.into(),
+            "--registration-generation".into(),
+            reg_node1.to_string().into(),
+            "--fence-operation-id".into(),
+            fence_op_str.clone().into(),
+            "--skip-reattach".into(),
+        ];
+        if let Some(operation_id) = operation_id {
+            args.extend(["--operation-id".into(), operation_id.into()]);
+        }
+        args
+    };
+    let denied = invoke_cli(skip_reattach_args(&app_v1.role_credential_path, None), None)?;
+    assert!(!denied.status.success());
+    let denied_payload: Value = serde_json::from_slice(&denied.stdout)?;
+    assert_eq!(denied_payload["error"]["code"], "authorization_denied");
+    let diagnostics = std::str::from_utf8(&denied.stderr)?;
+    let operation_line = diagnostics
+        .lines()
+        .find(|line| line.starts_with("switchover "))
+        .ok_or("switchover refusal lost the operation identifiers")?;
+    assert!(operation_line.contains(&format!("fence_operation_id={fence_op_str}")));
+    let (_, generated_operation_id) = operation_line
+        .split_once(" operation_id=")
+        .ok_or("switchover refusal lost the generated promotion identifier")?;
+    assert!(
+        riffdb_types::parse_hex16(&generated_operation_id.replace('-', ""))
+            .ok()
+            .is_some_and(|bytes| riffdb_types::RequestId::from_bytes(bytes).is_ok())
+    );
+
     let skip_reattach_json = require_cli_ok(
-        invoke_cli(
-            [
-                "--config".into(),
-                node1.client_config_path.clone().into_os_string(),
-                "--output".into(),
-                "json".into(),
-                "follower".into(),
-                "switchover".into(),
-                "--primary".into(),
-                format!("https://127.0.0.1:{}", node0.grpc_port).into(),
-                "--primary-credential-file".into(),
-                op_cred.clone().into_os_string(),
-                "--target".into(),
-                format!("https://127.0.0.1:{}", node1.grpc_port).into(),
-                "--target-credential-file".into(),
-                op_cred.clone().into_os_string(),
-                "--database-id".into(),
-                db_uuid.clone().into(),
-                "--history-incarnation".into(),
-                "1".into(),
-                "--leadership-epoch".into(),
-                "1".into(),
-                "--hold-id".into(),
-                HOLD_NODE1.into(),
-                "--registration-generation".into(),
-                reg_node1.to_string().into(),
-                "--fence-operation-id".into(),
-                fence_op_str.clone().into(),
-                "--operation-id".into(),
-                promote_op_str.clone().into(),
-                "--skip-reattach".into(),
-            ],
-            None,
-        )?,
+        invoke_cli(skip_reattach_args(&op_cred, Some(&promote_op_str)), None)?,
         "switchover --skip-reattach after Phase 1 SIGKILL",
     )?;
     assert_eq!(

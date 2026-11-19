@@ -933,7 +933,12 @@ fn webhook_delivery_policy(config: &ConfiguredWebhookOutbox) -> DeliveryPolicy {
     let lease_seconds =
         NonZeroU32::new(timeout.get().saturating_mul(2).max(10)).expect("nonzero lease seconds");
     let max_attempts = config.max_attempts();
-    let retry_delays = vec![NonZeroU32::MIN; (max_attempts.get() as usize).saturating_sub(1)];
+    let retry_delays = (0..max_attempts.get() - 1)
+        .map(|attempt| {
+            let seconds = (1_u32 << attempt.min(9)).min(300);
+            NonZeroU32::new(seconds).expect("nonzero retry delay")
+        })
+        .collect();
     DeliveryPolicy::new(
         config.destination_id().clone(),
         timeout,

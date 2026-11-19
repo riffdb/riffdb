@@ -90,6 +90,8 @@ sibling directory while foreground writes continue, fences the predecessor at cu
 drains the final delta sequence (`RPO = 0`), promotes the successor store, stops the
 predecessor cleanly when `--predecessor-pid` is provided, retains predecessor artifacts in
 `predecessor-retained/`, and swaps the promoted store into `--database-path`.
+The swap uses storage's checked file inventory for both stores, including
+sealed journal generations and spare or interrupted journal workspaces.
 
 ### Multi-Node HA Rolling Binary Upgrade (`riffdb follower switchover`)
 

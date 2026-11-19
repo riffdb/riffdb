@@ -97,6 +97,15 @@ pub(super) fn phase_from_proto(value: i32) -> Result<ServiceAuditPhaseV1, Durabl
 
 pub(super) fn ingress_from_proto(value: i32) -> Result<ServiceIngressKindV1, DurableCodecError> {
     let tag = u8::try_from(value).map_err(|_| DurableCodecError::corrupt())?;
+    let ingress = ServiceIngressKindV1::from_tag(tag).ok_or_else(DurableCodecError::corrupt)?;
+    if ingress == ServiceIngressKindV1::RestHttp {
+        return Err(DurableCodecError::corrupt());
+    }
+    Ok(ingress)
+}
+
+pub(super) fn ingress_from_proto_v2(value: i32) -> Result<ServiceIngressKindV1, DurableCodecError> {
+    let tag = u8::try_from(value).map_err(|_| DurableCodecError::corrupt())?;
     ServiceIngressKindV1::from_tag(tag).ok_or_else(DurableCodecError::corrupt)
 }
 
@@ -357,6 +366,9 @@ pub(super) fn link_from_proto(
 pub fn encode_service_audit_record_v2(
     value: &StoredServiceAuditRecordV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
+    if value.ingress() == ServiceIngressKindV1::RestHttp {
+        return Err(DurableCodecError::invariant());
+    }
     encode_message(
         AUDIT_V2,
         &wire::ServiceAuditRecordV2 {
@@ -383,6 +395,9 @@ pub fn encode_service_audit_record_v2(
 pub(crate) fn encode_service_audit_record_legacy_v1(
     value: &StoredServiceAuditRecordV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
+    if value.ingress() == ServiceIngressKindV1::RestHttp {
+        return Err(DurableCodecError::invariant());
+    }
     super::encode_readable_compact_message(
         AUDIT_V1,
         &wire::ServiceAuditRecordV1 {
@@ -494,6 +509,7 @@ pub fn decode_service_audit_record(
         AUDIT_V1 => decode_service_audit_record_v1(encoded),
         AUDIT_V2 => decode_service_audit_record_v2(encoded),
         super::audit_v3::AUDIT_V3 => super::decode_service_audit_record_v3(encoded),
+        super::audit_v3::AUDIT_V4 => super::decode_service_audit_record_v4(encoded),
         _ => Err(DurableCodecError::new(
             super::DurableCodecErrorKind::UnexpectedRecordType,
         )),

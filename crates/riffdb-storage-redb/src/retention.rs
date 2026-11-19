@@ -447,10 +447,12 @@ impl RedbOfflineRetention {
             if first > target_inclusive {
                 break;
             }
-            let last = first
+            let ceiling = target_inclusive.min(max_perm);
+            let raw_last = first
                 .saturating_add(RETENTION_PRUNE_SUBRANGE_SEQUENCES.saturating_sub(1))
-                .min(target_inclusive)
-                .min(max_perm);
+                .min(ceiling);
+            let last =
+                align_prune_subrange_to_segment_boundary(&transaction, first, raw_last, ceiling)?;
             if last < first {
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
@@ -1705,6 +1707,60 @@ impl RetainedPrunePlanBudget {
     }
 }
 
+fn align_prune_subrange_to_segment_boundary(
+    read: &redb::ReadTransaction,
+    first: u64,
+    raw_last: u64,
+    ceiling: u64,
+) -> Result<u64, StorageError> {
+    let Some(last_seq) = CommitSequence::new(raw_last) else {
+        return Ok(raw_last);
+    };
+    let table = match read.open_table(COMMITS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(raw_last),
+        Err(error) => return Err(table_error(error)),
+    };
+    let end_key = encode_application_sequence_key(last_seq);
+    let Some(entry) = table
+        .range::<&[u8]>(..=end_key.as_slice())
+        .map_err(precommit_storage_error)?
+        .next_back()
+    else {
+        return Ok(raw_last);
+    };
+    let (key, value) = entry.map_err(precommit_storage_error)?;
+    let physical_sequence = decode_application_sequence_key(key.value())
+        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+    match crate::history_stub::decode_segment_value(value.value()) {
+        Ok(segment) => {
+            let segment = segment.into_parts().0;
+            if segment.first_commit_sequence() != physical_sequence {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            let seg_first = segment.first_commit_sequence().get();
+            let seg_last = segment.last_commit_sequence().get();
+            if seg_first <= raw_last && raw_last < seg_last {
+                // Avoid splitting a command segment across subrange chunks: a mid-segment
+                // split forces rewriting every downstream segment's predecessor digest.
+                if seg_last <= ceiling {
+                    return Ok(seg_last);
+                }
+                if seg_first > first {
+                    return Ok(seg_first - 1);
+                }
+            }
+            Ok(raw_last)
+        }
+        Err(error)
+            if error.kind() == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
+        {
+            Ok(raw_last)
+        }
+        Err(error) => Err(crate::error::codec_error(error)),
+    }
+}
+
 fn rewrite_pruned_command_segments(
     write: &mut WriteTransaction,
     first: u64,
@@ -1743,7 +1799,7 @@ fn rewrite_pruned_command_segments(
                 } else if rewritten_predecessor.is_some() {
                     segment.commands().to_vec()
                 } else {
-                    continue;
+                    break;
                 };
                 let predecessor =
                     rewritten_predecessor.or_else(|| segment.predecessor_segment_digest());
@@ -1791,6 +1847,9 @@ fn rewrite_pruned_command_segments(
                 if error.kind()
                     == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
             {
+                if physical_sequence.get() > last && rewritten_predecessor.is_none() {
+                    break;
+                }
                 if physical_sequence.get() >= first && physical_sequence.get() <= last {
                     budget.charge(key.value().len())?;
                     deletes.push(key.value().to_vec());

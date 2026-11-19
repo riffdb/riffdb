@@ -411,31 +411,46 @@ pub enum ServiceIngressKindV1 {
     McpHttp,
     /// The in-process test and comparison application surface.
     InProcessTestComparison,
+    /// Direct public HTTP/JSON REST application ingress (`ADR-0331`, `ADR-0361`).
+    RestHttp,
 }
 
 impl ServiceIngressKindV1 {
-    /// Every accepted v1 ingress kind, in tag order.
-    pub const ALL: [Self; 3] = [Self::Grpc, Self::McpHttp, Self::InProcessTestComparison];
+    /// Every accepted ingress kind, in tag order.
+    pub const ALL: [Self; 4] = [
+        Self::Grpc,
+        Self::McpHttp,
+        Self::InProcessTestComparison,
+        Self::RestHttp,
+    ];
 
-    /// Returns the stable v1 semantic tag.
+    /// Returns the stable semantic tag.
     #[must_use]
     pub const fn tag(self) -> u8 {
         match self {
             Self::Grpc => 0x01,
             Self::McpHttp => 0x02,
             Self::InProcessTestComparison => 0x03,
+            Self::RestHttp => 0x04,
         }
     }
 
-    /// Decodes a stable v1 semantic tag, rejecting zero and unknown values.
+    /// Decodes a stable semantic tag, rejecting zero and unknown values.
     #[must_use]
     pub const fn from_tag(tag: u8) -> Option<Self> {
         match tag {
             0x01 => Some(Self::Grpc),
             0x02 => Some(Self::McpHttp),
             0x03 => Some(Self::InProcessTestComparison),
+            0x04 => Some(Self::RestHttp),
             _ => None,
         }
+    }
+
+    /// Returns true for hosted HTTP ingress kinds (`McpHttp` and `RestHttp`).
+    #[must_use]
+    pub const fn is_hosted_http(self) -> bool {
+        matches!(self, Self::McpHttp | Self::RestHttp)
     }
 }
 
@@ -925,13 +940,13 @@ mod tests {
 
         assert_eq!(
             ServiceIngressKindV1::ALL.map(ServiceIngressKindV1::tag),
-            [1, 2, 3]
+            [1, 2, 3, 4]
         );
         for ingress in ServiceIngressKindV1::ALL {
             assert_eq!(ServiceIngressKindV1::from_tag(ingress.tag()), Some(ingress));
         }
         assert_eq!(ServiceIngressKindV1::from_tag(0), None);
-        assert_eq!(ServiceIngressKindV1::from_tag(4), None);
+        assert_eq!(ServiceIngressKindV1::from_tag(5), None);
     }
 
     #[test]

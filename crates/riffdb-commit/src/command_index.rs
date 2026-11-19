@@ -234,7 +234,11 @@ pub(super) fn derive_delete_range_target(
     if prefix.as_bytes() != ir_prefix.as_bytes() {
         return Err(CommandIndexError::internal_defect());
     }
-    Ok(IndexRangeTarget::new(partition_key.clone(), prefix))
+    let owner = schema
+        .aggregate_for_entity(source_entity)
+        .ok_or_else(CommandIndexError::internal_defect)?;
+    let source_partition = owning_partition_key(schema, partition_key, owner)?;
+    Ok(IndexRangeTarget::new(source_partition, prefix))
 }
 
 impl CommandIndexError {
@@ -1932,34 +1936,9 @@ pub(super) fn owning_partition_key(
     command_partition: &PartitionKey,
     owner: &AggregateSchema,
 ) -> Result<PartitionKey, CommandIndexError> {
-    if owner.id() == command_partition.aggregate_type_id() {
-        return Ok(command_partition.clone());
-    }
-    let locality = schema
-        .aggregate(command_partition.aggregate_type_id())
-        .ok_or_else(CommandIndexError::internal_defect)?;
-    let values = locality
-        .keys()
-        .partition_schema()
-        .decode_partition(command_partition)
-        .map_err(|_| CommandIndexError::internal_defect())?;
-    let owned = owner
-        .keys()
-        .partition_schema()
-        .encode_partition(&values)
-        .map_err(|_| CommandIndexError::internal_defect())?;
-    // The routes must agree component-for-component, or the two aggregates do
-    // not share one route and this command should never have compiled.
-    if owner
-        .keys()
-        .partition_schema()
-        .decode_partition(&owned)
-        .map_err(|_| CommandIndexError::internal_defect())?
-        != values
-    {
-        return Err(CommandIndexError::internal_defect());
-    }
-    Ok(owned)
+    schema
+        .rebind_partition_key(command_partition, owner.id())
+        .ok_or_else(CommandIndexError::internal_defect)
 }
 
 fn insert_unique_target(

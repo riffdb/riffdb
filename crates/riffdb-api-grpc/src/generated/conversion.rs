@@ -4525,7 +4525,14 @@ pub fn health_result_to_proto(
             });
             let started_at = report.started_at();
             let build = report.build();
+            let lineage = report
+                .database_lineage()
+                .filter(|(_, incarnation, _)| *incarnation > 0 && *incarnation == history_incarnation);
             v1::health_response::Result::Authenticated(v1::AuthenticatedHealth {
+                database_lineage: lineage.map(|(id, _, epoch)| v1::HealthDatabaseLineage {
+                    database_id: id.into_bytes().to_vec(),
+                    leadership_epoch: epoch.get(),
+                }),
                 storage_scrub,
                 status: status as i32,
                 active_contract_version: report.active_contract_version().map(ContractVersion::get),

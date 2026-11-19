@@ -5,8 +5,8 @@ use std::fmt;
 use std::num::{NonZeroU8, NonZeroU64};
 
 use crate::{
-    DatabaseId, EventConsumerIdentityHash, QueryParameterHash, ReactiveModuleHash,
-    ReactiveOperationName, hash_event_consumer_identity,
+    ActorId, ActorKind, DatabaseId, EventConsumerIdentityHash, QueryParameterHash,
+    ReactiveModuleHash, ReactiveOperationName, hash_event_consumer_identity,
 };
 
 /// Maximum visible-ASCII bytes in one durable consumer name.
@@ -15,6 +15,42 @@ pub const MAX_EVENT_CONSUMER_NAME_BYTES: usize = 64;
 pub const EVENT_LEASE_TOKEN_BYTES: usize = 32;
 /// Terminal failed-attempt count for one event delivery.
 pub const MAX_EVENT_DELIVERY_ATTEMPTS: u8 = 10;
+
+/// Authenticated principal identity that owns a row-policy-protected consumer.
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct EventConsumerPrincipalScopeV1 {
+    principal_id: ActorId,
+    actor_kind: ActorKind,
+}
+
+impl EventConsumerPrincipalScopeV1 {
+    /// Binds one exact authenticated principal and actor kind.
+    #[must_use]
+    pub const fn new(principal_id: ActorId, actor_kind: ActorKind) -> Self {
+        Self {
+            principal_id,
+            actor_kind,
+        }
+    }
+
+    /// Borrows the authenticated principal identifier.
+    #[must_use]
+    pub const fn principal_id(&self) -> &ActorId {
+        &self.principal_id
+    }
+
+    /// Returns the authenticated actor kind.
+    #[must_use]
+    pub const fn actor_kind(&self) -> ActorKind {
+        self.actor_kind
+    }
+}
+
+impl fmt::Debug for EventConsumerPrincipalScopeV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("EventConsumerPrincipalScopeV1([REDACTED])")
+    }
+}
 
 /// Hashes the one canonical complete durable consumer identity tuple.
 #[must_use]
@@ -33,6 +69,42 @@ pub fn event_consumer_identity_hash(
     append_bytes(&mut bytes, operation_name.as_str().as_bytes());
     bytes.extend_from_slice(parameter_hash.as_bytes());
     append_bytes(&mut bytes, consumer_name.as_bytes());
+    hash_event_consumer_identity(&bytes)
+}
+
+/// Hashes one versioned principal-scoped durable consumer identity tuple.
+///
+/// The trailing version byte and principal frame are strictly longer than any
+/// V1 identity input, so principal-scoped hashes are domain-disjoint from V1
+/// unprotected consumer hashes.
+#[must_use]
+pub fn event_consumer_identity_hash_with_principal(
+    database_id: DatabaseId,
+    module_hash: ReactiveModuleHash,
+    operation_name: &ReactiveOperationName,
+    parameter_hash: QueryParameterHash,
+    consumer_name: &EventConsumerName,
+    principal: &EventConsumerPrincipalScopeV1,
+) -> EventConsumerIdentityHash {
+    let mut bytes = Vec::with_capacity(
+        16 + 32
+            + 4
+            + operation_name.as_str().len()
+            + 32
+            + 4
+            + consumer_name.as_bytes().len()
+            + 2
+            + 4
+            + principal.principal_id().as_str().len(),
+    );
+    bytes.extend_from_slice(database_id.as_bytes());
+    bytes.extend_from_slice(module_hash.as_bytes());
+    append_bytes(&mut bytes, operation_name.as_str().as_bytes());
+    bytes.extend_from_slice(parameter_hash.as_bytes());
+    append_bytes(&mut bytes, consumer_name.as_bytes());
+    bytes.push(0x02);
+    bytes.push(principal.actor_kind().tag());
+    append_bytes(&mut bytes, principal.principal_id().as_str().as_bytes());
     hash_event_consumer_identity(&bytes)
 }
 

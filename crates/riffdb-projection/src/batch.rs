@@ -169,11 +169,12 @@ impl ProjectionBatchBuilder {
             self.observations.insert(row.key().clone(), row.clone());
         }
         for update in member.row_updates() {
-            let row = StoredProjectionStateV1::new(
+            let row = StoredProjectionStateV1::new_with_mean_accumulators(
                 &self.schema,
                 update.key().clone(),
                 update.measures().clone(),
                 member.sequence(),
+                update.mean_accumulators().to_vec(),
             )
             .map_err(map_storage_value_error)?;
             self.overlay.insert(update.key().clone(), row);

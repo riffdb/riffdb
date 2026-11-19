@@ -696,7 +696,9 @@ pub(crate) fn encode_administration_audit_record_v1(
             encode_capability_administration_v1(value)
         }
         storage::StoredAdministrationAuditRecordV1::Service(value) => {
-            if value.targets().as_slice().iter().any(|target| {
+            if value.ingress() == riffdb_types::ServiceIngressKindV1::RestHttp {
+                storage::encode_service_audit_record_v4(value).map_err(codec_error)
+            } else if value.targets().as_slice().iter().any(|target| {
                 matches!(
                     target,
                     riffdb_types::ServiceAuditTargetV1::ReplicationFollower(_)
@@ -817,6 +819,11 @@ pub(crate) fn decode_administration_audit_record_v1(
         }
         "riffdb.storage.v1.ServiceAuditRecordV3" => {
             decode_audit_variant(encoded, storage::decode_service_audit_record_v3)
+                .map(|item| map_item(item, storage::StoredAdministrationAuditRecordV1::Service))
+                .map_err(codec_error)
+        }
+        "riffdb.storage.v1.ServiceAuditRecordV4" => {
+            decode_audit_variant(encoded, storage::decode_service_audit_record_v4)
                 .map(|item| map_item(item, storage::StoredAdministrationAuditRecordV1::Service))
                 .map_err(codec_error)
         }

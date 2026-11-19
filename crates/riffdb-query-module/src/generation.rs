@@ -3307,6 +3307,7 @@ pub(crate) fn typescript_generation_model(
         ts_claimed_methods.insert(format!("{method}Staleness"));
         ts_claimed_methods.insert(format!("{method}ModelVersions"));
     }
+    let close_method = claim_typescript_close_method(&mut ts_claimed_methods);
     let queries = module
         .queries()
         .iter()
@@ -3649,10 +3650,25 @@ pub(crate) fn typescript_generation_model(
         "commands": command_models,
         "client": {
             "name": format!("{}Client", pascal(module.contract_lineage().as_str())),
+            "close_method": close_method,
             "vector_inspections": vector_inspections,
         },
         "reactive_modules": reactive_models,
     })
+}
+
+fn claim_typescript_close_method(
+    claimed_methods: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let close = "close".to_owned();
+    if claimed_methods.insert(close.clone()) {
+        return close;
+    }
+    let mut close = "closeTransport".to_owned();
+    while !claimed_methods.insert(close.clone()) {
+        close.push('_');
+    }
+    close
 }
 
 fn typescript_reactive_generation_model(
@@ -3860,7 +3876,7 @@ fn generate_typescript_source_base(module: &QueryModule, contract: &ContractBund
          export interface CommandBatchOptions {{ readonly concurrency: number; readonly checkpoint?: number; readonly onProgress?: (progress: CommandBatchProgress) => void; }}\n\
          export interface CommandBatchItem<T> {{ readonly index: number; readonly result?: TypedCommandResult<T>; readonly error?: unknown; }}\n\
          export interface CommandBatchResult<T> {{ readonly items: ReadonlyArray<CommandBatchItem<T>>; readonly checkpoint: number; }}\n\
-         export interface ApplicationTransport {{\n  executeNamedQuery<P, R>(request: NamedQueryRequest<P, R>, options?: QueryOptions): Promise<TypedQueryResult<R>>;\n  \
+         export interface ApplicationTransport {{\n  close?(): void | Promise<void>;\n  shutdown?(): void | Promise<void>;\n  executeNamedQuery<P, R>(request: NamedQueryRequest<P, R>, options?: QueryOptions): Promise<TypedQueryResult<R>>;\n  \
          executeCommand<I, R>(request: CommandRequest<I, R>, attemptBudget: number): Promise<TypedCommandResult<R>>;\n  \
          executeCommandBatch?<I, R>(request: CommandRequest<I, R>, inputs: ReadonlyArray<I>, concurrency: number, checkpoint: number, attemptBudget: number): Promise<CommandBatchResult<R>>;\n  \
          executeVectorInspection?<P, R>(request: VectorInspectionRequest<P, R>, options?: VectorInspectionOptions): Promise<TypedVectorInspectionResult<R>>;\n}}\n\
@@ -4888,20 +4904,6 @@ fn emit_typescript_client_facade(
     vector_driver_operations: &BTreeMap<(String, String, String), (String, String)>,
 ) {
     let client_name = format!("{}Client", pascal(module.contract_lineage().as_str()));
-    writeln!(
-        output,
-        "export class {client_name} {{\n  private lastCommitSeq: bigint | undefined;\n\n  public constructor(\n    private readonly transport: ApplicationTransport,\n    \
-         private readonly commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,\n    defaultReadAfterCommit?: bigint,\n    private readonly trackCausalWrites: boolean = true,\n  ) {{\n    if (!Number.isInteger(commandAttemptBudget) || commandAttemptBudget < 1) \
-         throw new Error(\"invalid command attempt budget\");\n    if (defaultReadAfterCommit !== undefined && defaultReadAfterCommit < 0n) throw new Error(\"invalid read-after-commit sequence\");\n    this.lastCommitSeq = defaultReadAfterCommit;\n  }}\n\n  \
-         public static fromTransport(transport: ApplicationTransport, commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET): {client_name} {{\n    return new {client_name}(transport, commandAttemptBudget);\n  }}\n\n  \
-         public static driverIdentity(role: string, database?: string): ContractDriverIdentity {{\n    return driverIdentity(role, database);\n  }}\n\n  \
-         public static async connect(\n    driver: {{ connect(config: {{ readonly socketPath: string; readonly identity: ContractDriverIdentity }}): Promise<ApplicationTransport> }} | ((config: {{ readonly socketPath: string; readonly identity: ContractDriverIdentity }}) => Promise<ApplicationTransport>),\n    options: {{ readonly socketPath: string; readonly role?: string; readonly database?: string; readonly commandAttemptBudget?: number }},\n  ): Promise<{client_name}> {{\n    const identity = driverIdentity(options.role ?? \"\", options.database);\n    const transport = \"connect\" in driver ? await driver.connect({{ socketPath: options.socketPath, identity }}) : await driver({{ socketPath: options.socketPath, identity }});\n    return new {client_name}(transport, options.commandAttemptBudget ?? DEFAULT_COMMAND_ATTEMPT_BUDGET);\n  }}\n\n  \
-         public static async connectFromEnv(\n    driver: {{ connectFromEnv(options: {{ readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly tenant?: string; readonly prefix?: string; readonly envPrefix?: string; readonly identity: typeof CONTRACT_DRIVER_IDENTITY }}): Promise<ApplicationTransport> }} | ((options: {{ readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly tenant?: string; readonly prefix?: string; readonly envPrefix?: string; readonly identity: typeof CONTRACT_DRIVER_IDENTITY }}) => Promise<ApplicationTransport>),\n    options: {{ readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly tenant?: string; readonly prefix?: string; readonly envPrefix?: string; readonly commandAttemptBudget?: number }} = {{}},\n  ): Promise<{client_name}> {{\n    const {{ commandAttemptBudget, ...envOptions }} = options;\n    const connectInput = {{ ...envOptions, identity: CONTRACT_DRIVER_IDENTITY }};\n    const transport = \"connectFromEnv\" in driver ? await driver.connectFromEnv(connectInput) : await driver(connectInput);\n    return new {client_name}(transport, commandAttemptBudget ?? DEFAULT_COMMAND_ATTEMPT_BUDGET);\n  }}\n\n  \
-         public withReadAfterCommit(commitSequence: bigint | undefined): {client_name} {{\n    return new {client_name}(this.transport, this.commandAttemptBudget, commitSequence, this.trackCausalWrites);\n  }}\n\n  \
-         public causalSession(initialCommitSequence?: bigint): {client_name} {{\n    return new {client_name}(this.transport, this.commandAttemptBudget, initialCommitSequence ?? this.lastCommitSeq, true);\n  }}\n\n  \
-         public get lastCommitSequence(): bigint | undefined {{\n    return this.lastCommitSeq;\n  }}\n"
-    )
-    .infallible();
     let mut ts_claimed_methods = std::collections::BTreeSet::from([
         "fromTransport".to_owned(),
         "driverIdentity".to_owned(),
@@ -4926,6 +4928,22 @@ fn emit_typescript_client_facade(
         ts_claimed_methods.insert(format!("{method}Staleness"));
         ts_claimed_methods.insert(format!("{method}ModelVersions"));
     }
+    let close_method = claim_typescript_close_method(&mut ts_claimed_methods);
+    writeln!(
+        output,
+        "export class {client_name} {{\n  private lastCommitSeq: bigint | undefined;\n\n  public constructor(\n    private readonly transport: ApplicationTransport,\n    \
+         private readonly commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET,\n    defaultReadAfterCommit?: bigint,\n    private readonly trackCausalWrites: boolean = true,\n  ) {{\n    if (!Number.isInteger(commandAttemptBudget) || commandAttemptBudget < 1) \
+         throw new Error(\"invalid command attempt budget\");\n    if (defaultReadAfterCommit !== undefined && defaultReadAfterCommit < 0n) throw new Error(\"invalid read-after-commit sequence\");\n    this.lastCommitSeq = defaultReadAfterCommit;\n  }}\n\n  \
+         public static fromTransport(transport: ApplicationTransport, commandAttemptBudget: number = DEFAULT_COMMAND_ATTEMPT_BUDGET): {client_name} {{\n    return new {client_name}(transport, commandAttemptBudget);\n  }}\n\n  \
+         public static driverIdentity(role: string, database?: string): ContractDriverIdentity {{\n    return driverIdentity(role, database);\n  }}\n\n  \
+         public static async connect(\n    driver: {{ connect(config: {{ readonly socketPath: string; readonly identity: ContractDriverIdentity }}): Promise<ApplicationTransport> }} | ((config: {{ readonly socketPath: string; readonly identity: ContractDriverIdentity }}) => Promise<ApplicationTransport>),\n    options: {{ readonly socketPath: string; readonly role?: string; readonly database?: string; readonly commandAttemptBudget?: number }},\n  ): Promise<{client_name}> {{\n    const identity = driverIdentity(options.role ?? \"\", options.database);\n    const transport = \"connect\" in driver ? await driver.connect({{ socketPath: options.socketPath, identity }}) : await driver({{ socketPath: options.socketPath, identity }});\n    return new {client_name}(transport, options.commandAttemptBudget ?? DEFAULT_COMMAND_ATTEMPT_BUDGET);\n  }}\n\n  \
+         public static async connectFromEnv(\n    driver: {{ connectFromEnv(options: {{ readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly tenant?: string; readonly prefix?: string; readonly envPrefix?: string; readonly identity: typeof CONTRACT_DRIVER_IDENTITY }}): Promise<ApplicationTransport> }} | ((options: {{ readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly tenant?: string; readonly prefix?: string; readonly envPrefix?: string; readonly identity: typeof CONTRACT_DRIVER_IDENTITY }}) => Promise<ApplicationTransport>),\n    options: {{ readonly socketPath?: string; readonly role?: string; readonly database?: string; readonly tenant?: string; readonly prefix?: string; readonly envPrefix?: string; readonly commandAttemptBudget?: number }} = {{}},\n  ): Promise<{client_name}> {{\n    const {{ commandAttemptBudget, ...envOptions }} = options;\n    const connectInput = {{ ...envOptions, identity: CONTRACT_DRIVER_IDENTITY }};\n    const transport = \"connectFromEnv\" in driver ? await driver.connectFromEnv(connectInput) : await driver(connectInput);\n    return new {client_name}(transport, commandAttemptBudget ?? DEFAULT_COMMAND_ATTEMPT_BUDGET);\n  }}\n\n  \
+         public withReadAfterCommit(commitSequence: bigint | undefined): {client_name} {{\n    return new {client_name}(this.transport, this.commandAttemptBudget, commitSequence, this.trackCausalWrites);\n  }}\n\n  \
+         public async {close_method}(): Promise<void> {{\n    const close = this.transport.close ?? this.transport.shutdown;\n    await close?.call(this.transport);\n  }}\n\n  \
+         public causalSession(initialCommitSequence?: bigint): {client_name} {{\n    return new {client_name}(this.transport, this.commandAttemptBudget, initialCommitSequence ?? this.lastCommitSeq, true);\n  }}\n\n  \
+         public get lastCommitSequence(): bigint | undefined {{\n    return this.lastCommitSeq;\n  }}\n"
+    )
+    .infallible();
     for query in module.queries() {
         let name = query.name();
         let stem = raw_camel(name);

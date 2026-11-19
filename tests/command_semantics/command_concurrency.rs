@@ -697,6 +697,92 @@ fn unary_delete_race_commits_one_preimage_and_replays_after_reopen() {
     assert_eq!(notifications.sequences().len(), 3);
 }
 
+// req: TXN-001, TXN-042, ID-002
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn writer_private_cascade_orders_a_competing_child_delete() {
+    let database = BulkRowsDatabase::create("parallel-cascade-child-delete");
+    let ports = database.open();
+    let row = [0xb1; 16];
+    let seed = database.prepare_put(&ports, &[row], 0xb2, 0xc2, 0xd2);
+    let cascade = database.prepare_delete(&ports, &[row], 0xb3, 0xc3, 0xd3);
+    let child = database.prepare_consume_child(&ports, row, row, 0xb4, 0xc4, 0xd4);
+    let retry = database.prepare_consume_child(&ports, row, row, 0xb4, 0xc4, 0xd5);
+    let blocker = ports.begin_empty_batch().expect("hold writer admission");
+    let (clock, first_admission) = FixedAdmissionClock::observed(command_timestamp());
+    let coordinator = start_parallel_group_coordinator(
+        ports,
+        Arc::new(clock),
+        Arc::new(IncrementingProvenanceSource::new(0xe1)),
+        Arc::new(RecordingApplicationCommitNotifications::default()),
+    );
+    let executor = coordinator.command_executor();
+    runtime().block_on(async {
+        let seed = executor
+            .reserve_capacity()
+            .await
+            .unwrap()
+            .submit(seed)
+            .unwrap();
+        first_admission
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let cascade = executor
+            .reserve_capacity()
+            .await
+            .unwrap()
+            .submit(cascade)
+            .unwrap();
+        let child = executor
+            .reserve_capacity()
+            .await
+            .unwrap()
+            .submit(child)
+            .unwrap();
+        blocker.rollback();
+        assert_transition_outcome(
+            &seed.completion().await.expect("seed completion"),
+            database.outcome_id("PutRows", "Written"),
+            CommittedOutcomeDisposition::FirstCommit,
+            "seed",
+        );
+        assert_transition_outcome(
+            &cascade.completion().await.expect("cascade completion"),
+            database.outcome_id("DeleteRows", "Deleted"),
+            CommittedOutcomeDisposition::FirstCommit,
+            "cascade winner",
+        );
+        let missing = database.outcome_id("ConsumeChild", "ChildMissing");
+        assert_transition_outcome(
+            &child
+                .completion()
+                .await
+                .expect("child completion after cascade"),
+            missing,
+            CommittedOutcomeDisposition::FirstCommit,
+            "child observes ordered cascade",
+        );
+        let replayed = executor
+            .reserve_capacity()
+            .await
+            .unwrap()
+            .submit(retry)
+            .unwrap()
+            .completion()
+            .await
+            .expect("child replay completion");
+        assert_transition_outcome(
+            &replayed,
+            missing,
+            CommittedOutcomeDisposition::Replay,
+            "child refusal replay",
+        );
+    });
+    drop(executor);
+    coordinator.shutdown().expect("drain cascade coordinator");
+    database.assert_rows_present(&database.open(), &[row], false);
+}
+
 #[test]
 fn audited_standard_singleton_uses_one_unpublished_root_and_one_journal_tail() {
     let database = UniqueUserDatabase::create("audited-deferred-singleton");
@@ -853,6 +939,151 @@ fn audited_standard_group_uses_one_unpublished_root_and_one_immediate_tail() {
         ],
         "each audited group uses one private root plus one durable tail"
     );
+}
+
+// req: OUT-002
+#[test]
+fn grouped_same_key_different_input_is_a_request_rejection() {
+    let database = UniqueUserDatabase::create("grouped-idempotency-mismatch");
+    let ports = database.open();
+    let blocker_command =
+        database.prepare_organization_for(&ports, [0x83; 16], "group-blocker", 0x83, 0x93);
+    let first = database.prepare_organization_for(&ports, [0x84; 16], "group-key", 0x84, 0x94);
+    let second = database.prepare_organization_for(&ports, [0x85; 16], "group-key", 0x84, 0x95);
+    let survivor =
+        database.prepare_organization_for(&ports, [0x86; 16], "group-survivor", 0x86, 0x96);
+    let blocker = ports.begin_empty_batch().expect("hold writer admission");
+    let (clock, admission_started) = FixedAdmissionClock::observed(command_timestamp());
+    let provenance = Arc::new(IncrementingProvenanceSource::new(0xa5));
+    let notifications = Arc::new(RecordingApplicationCommitNotifications::default());
+    let coordinator = start_group_coordinator_with_notifications(
+        ports,
+        Arc::new(clock),
+        provenance,
+        notifications.clone(),
+    );
+    let executor = coordinator.command_executor();
+    runtime().block_on(async {
+        let submit = |command| {
+            let executor = &executor;
+            async move {
+                executor
+                    .reserve_capacity()
+                    .await
+                    .unwrap()
+                    .submit(command)
+                    .unwrap()
+            }
+        };
+        let initial = submit(blocker_command).await;
+        admission_started
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let first = submit(first).await;
+        let second = submit(second).await;
+        blocker.rollback();
+
+        assert!(matches!(
+            initial.completion().await,
+            Ok(CommandExecutionResult::Committed(_))
+        ));
+        let first = first.completion().await;
+        assert!(
+            matches!(first, Ok(CommandExecutionResult::Committed(_))),
+            "{first:?}"
+        );
+        let result = second.completion().await;
+        assert!(
+            matches!(result, Ok(CommandExecutionResult::InputMismatch)),
+            "{result:?}"
+        );
+        assert!(matches!(
+            submit(survivor).await.completion().await,
+            Ok(CommandExecutionResult::Committed(_))
+        ));
+    });
+    assert_eq!(notifications.sequences().len(), 3);
+    drop(executor);
+    coordinator.shutdown().unwrap();
+}
+
+// req: OUT-001, OUT-002, CTX-006, CTX-007
+#[test]
+fn contextual_causation_mismatch_rejects_only_the_request() {
+    let database = BudgetDatabase::create("contextual-idempotency-mismatch");
+    let ports = database.open();
+    let seed = database.prepare(&ports, 12_500, 0x41);
+    let cause = database.prepare_allocation(&ports, 2_500, 0x42);
+    let contextual = database.prepare_budget_for(&ports, [0x71; 16], 0x43);
+    let ordinary = database.prepare_budget_for_request(&ports, [0x71; 16], 0x43, 0x45);
+    let retry = database.prepare_budget_for_request(&ports, [0x71; 16], 0x43, 0x46);
+    let survivor = database.prepare_budget_for(&ports, [0x72; 16], 0x44);
+    let provenance = Arc::new(IncrementingProvenanceSource::new(0xa7));
+    let notifications = Arc::new(RecordingApplicationCommitNotifications::default());
+    let coordinator = start_group_coordinator_with_notifications(
+        ports,
+        Arc::new(FixedAdmissionClock::new(command_timestamp())),
+        provenance,
+        notifications.clone(),
+    );
+    let executor = coordinator.command_executor();
+    runtime().block_on(async {
+        let execute = |command| {
+            let executor = &executor;
+            async move {
+                executor
+                    .reserve_capacity()
+                    .await
+                    .unwrap()
+                    .submit(command)
+                    .unwrap()
+                    .completion()
+                    .await
+            }
+        };
+        assert!(matches!(
+            execute(seed).await,
+            Ok(CommandExecutionResult::Committed(_))
+        ));
+        let CommandExecutionResult::Committed(cause) = execute(cause).await.unwrap() else {
+            panic!("the causing command commits");
+        };
+        let root = cause.stored_outcome().admission_request_id();
+        let event = riffdb_types::EventId::new(cause.stored_outcome().commit_sequence(), 0);
+        let contextual = contextual.with_causation(event, root).unwrap();
+        let CommandExecutionResult::Committed(original) = execute(contextual).await.unwrap() else {
+            panic!("the contextual command commits");
+        };
+        assert_eq!(
+            original
+                .stored_outcome()
+                .causation()
+                .unwrap()
+                .causing_event_id(),
+            event
+        );
+        let result = execute(ordinary).await;
+        assert!(
+            matches!(result, Ok(CommandExecutionResult::InputMismatch)),
+            "{result:?}"
+        );
+        let CommandExecutionResult::Committed(replay) =
+            execute(retry.with_causation(event, root).unwrap())
+                .await
+                .unwrap()
+        else {
+            panic!("matching causation replays");
+        };
+        assert_eq!(replay.disposition(), CommittedOutcomeDisposition::Replay);
+        assert_eq!(replay.stored_outcome(), original.stored_outcome());
+        assert!(matches!(
+            execute(survivor).await,
+            Ok(CommandExecutionResult::Committed(_))
+        ));
+    });
+    assert_eq!(notifications.sequences().len(), 4);
+    drop(executor);
+    coordinator.shutdown().unwrap();
 }
 
 /// Counts CommitCallCompleted samples that feed durable-flush histograms.
@@ -1149,6 +1380,8 @@ fn notification_failure_or_panic_preserves_commit_and_stops_admission() {
     );
 }
 
+// req: TXN-001, TXN-042, ID-002
+#[cfg(feature = "test-fixtures")]
 #[test]
 fn equal_scoped_unique_values_commit_once_and_loser_replays_without_sequence() {
     let database = UniqueUserDatabase::create("same-email");
@@ -1156,7 +1389,7 @@ fn equal_scoped_unique_values_commit_once_and_loser_replays_without_sequence() {
     let organization = database.prepare_organization(&ports);
     let first_user = [0x41; 16];
     let second_user = [0x42; 16];
-    let first = database.prepare(
+    let first = database.prepare_audited(
         &ports,
         first_user,
         "same@example.test",
@@ -1164,7 +1397,7 @@ fn equal_scoped_unique_values_commit_once_and_loser_replays_without_sequence() {
         0x61,
         0x51,
     );
-    let second = database.prepare(
+    let second = database.prepare_audited(
         &ports,
         second_user,
         "same@example.test",
@@ -1172,7 +1405,7 @@ fn equal_scoped_unique_values_commit_once_and_loser_replays_without_sequence() {
         0x62,
         0x52,
     );
-    let second_replay = database.prepare(
+    let second_replay = database.prepare_audited(
         &ports,
         second_user,
         "same@example.test",
@@ -1180,10 +1413,12 @@ fn equal_scoped_unique_values_commit_once_and_loser_replays_without_sequence() {
         0x62,
         0x53,
     );
-    let admission_clock = Arc::new(FixedAdmissionClock::new(command_timestamp()));
+    let blocker = ports.begin_empty_batch().expect("hold writer admission");
+    let (admission_clock, first_admission) = FixedAdmissionClock::observed(command_timestamp());
+    let admission_clock = Arc::new(admission_clock);
     let provenance_source = Arc::new(IncrementingProvenanceSource::new(0x71));
     let notifications = Arc::new(RecordingApplicationCommitNotifications::default());
-    let coordinator = start_coordinator_with_notifications(
+    let coordinator = start_parallel_group_coordinator(
         ports,
         admission_clock,
         provenance_source,
@@ -1197,11 +1432,10 @@ fn equal_scoped_unique_values_commit_once_and_loser_replays_without_sequence() {
             .await
             .expect("reserve organization")
             .submit(organization)
-            .expect("submit organization")
-            .completion()
-            .await
-            .expect("complete organization");
-        assert!(matches!(organization, CommandExecutionResult::Committed(_)));
+            .expect("submit organization");
+        first_admission
+            .recv_timeout(Duration::from_secs(10))
+            .expect("organization reached the admission hook while the writer is blocked");
         let winner_permit = executor
             .reserve_capacity()
             .await
@@ -1214,6 +1448,14 @@ fn equal_scoped_unique_values_commit_once_and_loser_replays_without_sequence() {
         let loser_receipt = loser_permit
             .submit(second)
             .expect("submit concurrent unique loser");
+        blocker.rollback();
+        assert!(matches!(
+            organization
+                .completion()
+                .await
+                .expect("complete organization"),
+            CommandExecutionResult::Committed(_)
+        ));
         let winner = winner_receipt
             .completion()
             .await
@@ -1950,4 +2192,34 @@ fn framework_profile_declared_refusal_commits_terminally_on_the_v9_bundle() {
     coordinator
         .shutdown()
         .expect("drain declared-refusal coordinator");
+}
+
+#[cfg(feature = "test-fixtures")]
+fn start_parallel_group_coordinator(
+    ports: riffdb_storage_redb::RedbOperationalPorts,
+    admission_clock: Arc<FixedAdmissionClock>,
+    provenance_source: Arc<IncrementingProvenanceSource>,
+    notifications: Arc<dyn ApplicationCommitNotificationSink>,
+) -> riffdb_commit::RunningCommandCoordinator {
+    let reads = ports.shared_ports();
+    riffdb_commit::RunningCommandCoordinator::start_with_parallel_evaluation_fixture(
+        riffdb_commit::CoordinatorWorkloadCapacity::new(8).expect("nonzero coordinator capacity"),
+        ports,
+        reads,
+        Arc::new(
+            ShardedConflictManager::new(ConflictManagerConfig::default())
+                .expect("start conflict manager"),
+        ),
+        admission_clock,
+        Arc::new(support::FixedServiceUuidV7Source),
+        Arc::new(support::FixedAdministrationClock(support::timestamp(
+            1_700_000_002,
+        ))),
+        Arc::new(support::FixedAuthorizationClock(support::timestamp(
+            1_700_000_002,
+        ))),
+        provenance_source,
+        notifications,
+    )
+    .expect("start coordinator with parallel evaluation")
 }

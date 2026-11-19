@@ -1,5 +1,6 @@
 //! Restart-applied operator-only durable local and HTTP webhook outbox destination configuration.
 use super::*;
+use riffdb_outbox::MAX_OUTBOX_DELIVERY_ATTEMPTS;
 use riffdb_storage_api::OutboxDestinationIdV1;
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -7,7 +8,6 @@ const DEFAULT_WEBHOOK_DESTINATION_ID: &str = "server/http-webhook";
 const DEFAULT_WEBHOOK_TIMEOUT_SECONDS: u32 = 5;
 const MAX_WEBHOOK_TIMEOUT_SECONDS: u32 = 300;
 const DEFAULT_WEBHOOK_MAX_ATTEMPTS: u32 = 32;
-const MAX_WEBHOOK_MAX_ATTEMPTS: u32 = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,7 +158,7 @@ pub(super) fn parse_outbox(
                 let raw_attempts = document
                     .max_attempts
                     .unwrap_or(DEFAULT_WEBHOOK_MAX_ATTEMPTS);
-                if raw_attempts == 0 || raw_attempts > MAX_WEBHOOK_MAX_ATTEMPTS {
+                if raw_attempts == 0 || raw_attempts > MAX_OUTBOX_DELIVERY_ATTEMPTS {
                     return Err(ServerConfigError::InvalidOutboxConfiguration);
                 }
                 let max_attempts = NonZeroU32::new(raw_attempts)

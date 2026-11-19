@@ -4,7 +4,7 @@ use super::*;
 use crate::port_driver::{BlockingPortDriver, BlockingPortExecutor};
 use crate::replication_publication::ReplicationPublishedSnapshots;
 use riffdb_service::ReplicationStatistics;
-use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort;
+use riffdb_storage_api::{ChangelogLineageV3, ReplicationPrimaryAdmissionReadPort};
 
 pub(crate) struct ReplicationOperationalStatus {
     health: BlockingPortExecutor<(), OperationalHealthSnapshot, OperationalStatusError>,
@@ -50,28 +50,44 @@ impl ProductionOperationalStatusPort {
                 }
             }
 
-            let replication = if base.runtime.stop_reason().is_some() {
+            let observation = if base.runtime.stop_reason().is_some() {
                 Err(OperationalStatusError::Unavailable)
             } else {
-                observe(source.as_ref()).and_then(|(progress, degraded)| {
+                observe(source.as_ref()).and_then(|(progress, degraded, lineage)| {
                     ComponentHealth::replication_with_retention_degradation(progress, degraded)
+                        .map(|component| (component, lineage))
                         .map_err(|_| OperationalStatusError::Integrity)
                 })
             };
-            components.push(replication.unwrap_or_else(|_| {
-                ComponentHealth::new(
-                    HealthComponentKind::Replication,
-                    HealthComponentStatus::Unavailable,
-                )
-            }));
+            let lineage = match observation {
+                Ok((component, lineage)) => {
+                    components.push(component);
+                    Some(lineage)
+                }
+                Err(_) => {
+                    components.push(ComponentHealth::new(
+                        HealthComponentKind::Replication,
+                        HealthComponentStatus::Unavailable,
+                    ));
+                    None
+                }
+            };
             let snapshot = OperationalHealthSnapshot::new(components)
                 .map_err(|_| OperationalStatusError::Integrity)?;
-            attach_storage_scrub(
+            let snapshot = attach_storage_scrub(
                 snapshot,
                 base.storage_scrub
                     .as_ref()
                     .and_then(crate::scrub_worker::BackgroundScrubStatus::health),
-            )
+            )?;
+            Ok(match lineage {
+                Some(lineage) => snapshot.with_database_lineage(
+                    lineage.database_id(),
+                    lineage.history_incarnation(),
+                    lineage.leadership_epoch(),
+                ),
+                None => snapshot,
+            })
         });
         let statistics = driver.executor(move |()| {
             // Preserve the existing stopped-cache refusal and use one durable
@@ -81,7 +97,7 @@ impl ProductionOperationalStatusPort {
             self.notifications
                 .latest_sequence()
                 .map_err(map_notification_status_error)?;
-            let (progress, _) = observe(publications.as_ref())?;
+            let (progress, _, _) = observe(publications.as_ref())?;
             let pending_outbox = outbox_storage
                 .as_ref()
                 .map(|storage| storage.pending_outbox_delivery_count())
@@ -106,7 +122,7 @@ impl ProductionOperationalStatusPort {
 
 fn observe(
     source: Option<&ReplicationPublishedSnapshots>,
-) -> Result<(ReplicationStatistics, bool), OperationalStatusError> {
+) -> Result<(ReplicationStatistics, bool, ChangelogLineageV3), OperationalStatusError> {
     let mut source = source.cloned().ok_or(OperationalStatusError::Unavailable)?;
     let pin = source
         .latest()
@@ -127,7 +143,13 @@ fn observe(
         progress.follower_count(),
         progress.oldest_acknowledged().map(|point| point.frontier()),
     )
-    .map(|statistics| (statistics, progress.degraded_followers() > 0))
+    .map(|statistics| {
+        (
+            statistics,
+            progress.degraded_followers() > 0,
+            progress.history().lineage(),
+        )
+    })
     .map_err(|_| OperationalStatusError::Integrity)
 }
 

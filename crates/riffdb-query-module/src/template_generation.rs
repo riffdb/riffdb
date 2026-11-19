@@ -34,6 +34,13 @@ const RUST_REACTIVE: &str = include_str!("../../../templates/generators/rust/rea
 const TYPESCRIPT_CLIENT_HEADER: &str =
     include_str!("../../../templates/generators/typescript/client.ts.j2");
 
+pub(crate) fn go_python_string_literal(value: &str) -> String {
+    // Go rejects a literal byte-order mark anywhere in a source file.
+    serde_json::to_string(value)
+        .expect("string serializes to JSON")
+        .replace('\u{feff}', "\\ufeff")
+}
+
 const RUST_SAGAS: &str = r#"
 {% for saga in languages.rust.sagas %}#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct {{ saga.input_name }} {
@@ -86,13 +93,13 @@ export interface SagaInstanceView {
 }
 {% for saga in languages.typescript.sagas %}
 export interface {{ saga.name }}Input {
-{% for input in saga.inputs %}  readonly {{ input.name }}{% if input.optional %}?{% endif %}: {{ input.type }};
+{% for input in saga.inputs %}  readonly {{ input.name }}: {{ input.type }};
 {% endfor %}}
 export const {{ saga.constant }}_SAGA_PLAN_HASH = "{{ saga.plan_hash }}" as const;
 export function start{{ saga.pascal }}(input: {{ saga.name }}Input): CommandRequest<{{ saga.name }}Input, SagaInstanceView> {
-  const idempotencyKey = input.{{ saga.idempotency }} && input.{{ saga.idempotency }}.length > 0 ? input.{{ saga.idempotency }} : globalThis.crypto.randomUUID();
-  const resolvedInput: {{ saga.name }}Input = input.{{ saga.idempotency }} === idempotencyKey ? input : { ...input, {{ saga.idempotency }}: idempotencyKey };
-  return { driverOperation: { name: "{{ saga.operation }}", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "__saga_start__{{ saga.name }}", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: resolvedInput, idempotencyKey, inputSchema: {{ saga.input_schema }}, outcomeSchemas: {}, decodeError: decodeApplicationError };
+  const idempotencyKey = input.{{ saga.idempotency }};
+  if (typeof idempotencyKey !== "string" || idempotencyKey.length === 0) throw new Error("saga start requires an idempotency key");
+  return { driverOperation: { name: "{{ saga.operation }}", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "__saga_start__{{ saga.name }}", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input, idempotencyKey, inputSchema: {{ saga.input_schema }}, outcomeSchemas: {}, decodeError: decodeApplicationError };
 }
 export function get{{ saga.pascal }}(sagaId: string): CommandRequest<{ readonly saga_id: string }, SagaInstanceView> {
   return { driverOperation: { name: "{{ saga.operation }}_get", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "__saga_get__", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: { saga_id: sagaId }, idempotencyKey: sagaId, inputSchema: { kind: "record", fields: [{ name: "saga_id", schema: { kind: "string" } }] }, outcomeSchemas: {}, decodeError: decodeApplicationError };
@@ -114,51 +121,12 @@ const PYTHON_SAGAS: &str = r#"
 {% for saga in languages.python.sagas %}
 @dataclass(frozen=True, slots=True, kw_only=True)
 class {{ saga.name }}Input:
-{% for input in saga.inputs %}    {{ input.name }}: {{ input.type }}{% if input.is_idempotency and input.wire_name is defined %} = field(default_factory=lambda: str(__import__("uuid").uuid4()), metadata={"wire": {{ input.wire_name }}}){% elif input.is_idempotency %} = field(default_factory=lambda: str(__import__("uuid").uuid4())){% elif input.wire_name is defined %} = field(metadata={"wire": {{ input.wire_name }}}){% endif %}
+{% for input in saga.inputs %}    {{ input.name }}: {{ input.type }}{% if input.wire_name is defined %} = field(metadata={"wire": {{ input.wire_name }}}){% endif %}
 {% endfor %}
 {{ saga.constant }}_SAGA_PLAN_HASH: Final[str] = "{{ saga.plan_hash }}"
 
-def start_{{ saga.method }}(client: {{ languages.python.class_name }}Client, input: {{ saga.name }}Input) -> object:
-    return client._transport._execute_command(
-        contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
-        command_name="__saga_start__{{ saga.wire_raw }}", plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
-        input=encode_record(input), attempts=client._command_attempts,
-    )
-
-def get_{{ saga.method }}(client: {{ languages.python.class_name }}Client, saga_id: str) -> object:
-    return client._transport._execute_command(
-        contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
-        command_name="__saga_get__", plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
-        input={"saga_id": saga_id}, attempts=client._command_attempts,
-    )
-
-def await_{{ saga.method }}(client: {{ languages.python.class_name }}Client, saga_id: str, await_millis: int = 5000) -> object:
-    return client._transport._execute_command(
-        contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
-        command_name="__saga_await__", plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
-        input={"saga_id": saga_id, "await_millis": await_millis}, attempts=client._command_attempts,
-    )
-
-def cancel_{{ saga.method }}(client: {{ languages.python.class_name }}Client, saga_id: str, cancel_idempotency_key: str) -> object:
-    return client._transport._execute_command(
-        contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
-        command_name="__saga_cancel__", plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
-        input={"saga_id": saga_id, "idempotency_key": cancel_idempotency_key}, attempts=client._command_attempts,
-    )
-
-def resume_{{ saga.method }}(client: {{ languages.python.class_name }}Client, saga_id: str) -> object:
-    return client._transport._execute_command(
-        contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
-        command_name="__saga_resume__", plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
-        input={"saga_id": saga_id}, attempts=client._command_attempts,
-    )
-
-setattr({{ languages.python.class_name }}Client, "start_{{ saga.method }}", start_{{ saga.method }})
-setattr({{ languages.python.class_name }}Client, "get_{{ saga.method }}", get_{{ saga.method }})
-setattr({{ languages.python.class_name }}Client, "await_{{ saga.method }}", await_{{ saga.method }})
-setattr({{ languages.python.class_name }}Client, "cancel_{{ saga.method }}", cancel_{{ saga.method }})
-setattr({{ languages.python.class_name }}Client, "resume_{{ saga.method }}", resume_{{ saga.method }})
-{% endfor %}
+{% for action in ["start", "get", "await", "cancel", "resume"] %}{{ action }}_{{ saga.method }} = {{ languages.python.class_name }}Client.{{ action }}_{{ saga.method }}
+{% endfor %}{% endfor %}
 "#;
 
 const GO_SAGAS: &str = r#"
@@ -167,10 +135,10 @@ const GO_SAGAS: &str = r#"
 {% endfor %}}
 const {{ saga.name }}SagaPlanHash = "{{ saga.plan_hash }}"
 var {{ saga.name }}SagaOperation = riffdb.Operation{Name: {{ saga.operation }}, InputSchemaHash: {{ saga.schema_hash }}}
-func encode{{ saga.name }}SagaInput(input {{ saga.name }}Input) map[string]riffdb.Value { {% if saga.idempotency_field %}input.{{ saga.idempotency_field }} = riffdb.DefaultIdempotencyKey(input.{{ saga.idempotency_field }}); {% endif %}return map[string]riffdb.Value{
+func encode{{ saga.name }}SagaInput(input {{ saga.name }}Input) map[string]riffdb.Value { return map[string]riffdb.Value{
 {% for field in saga.inputs %}	{{ field.wire_name }}: {{ field.encode }},
 {% endfor %}} }
-func (client *Client) Start{{ saga.name }}(ctx context.Context, input {{ saga.name }}Input) (riffdb.Response, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, encode{{ saga.name }}SagaInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}) }
+func (client *Client) Start{{ saga.name }}(ctx context.Context, input {{ saga.name }}Input) (riffdb.Response, error) { {% if saga.idempotency_field %}if input.{{ saga.idempotency_field }} == "" { return riffdb.Response{}, errors.New("saga start requires an idempotency key") }; {% endif %}return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, encode{{ saga.name }}SagaInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}) }
 func (client *Client) Get{{ saga.name }}(ctx context.Context, sagaID string) (riffdb.Response, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("get"), "saga_id": riffdb.String(sagaID)}, riffdb.Options{}) }
 func (client *Client) Await{{ saga.name }}(ctx context.Context, sagaID string, awaitMillis uint64) (riffdb.Response, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("await"), "saga_id": riffdb.String(sagaID), "await_millis": riffdb.U64(awaitMillis)}, riffdb.Options{}) }
 func (client *Client) Cancel{{ saga.name }}(ctx context.Context, sagaID string, cancelIdempotencyKey string) (riffdb.Response, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("cancel"), "saga_id": riffdb.String(sagaID), "idempotency_key": riffdb.DefaultIdempotencyKey(cancelIdempotencyKey)}, riffdb.Options{MaximumAttempts: client.commandAttempts}) }
@@ -502,8 +470,8 @@ pub fn generate_canonical_generation_model(
                         "declared_name": format!("{name}For{field_name}Input"),
                         "identity_constant": identity_constant,
                         "version_constant": version_constant,
-                        "model_identity": format!("{:?}", facade.model_identity),
-                        "model_version": format!("{:?}", facade.model_version),
+                        "model_identity": go_python_string_literal(&facade.model_identity),
+                        "model_version": go_python_string_literal(&facade.model_version),
                         "fields": command.input().record().fields().iter().filter(|field| {
                             field.name() != facade.model_input_name
                                 && field.name() != facade.version_input_name
@@ -761,7 +729,6 @@ pub fn generate_canonical_generation_model(
                     "inputs": saga.inputs().iter().map(|field| json!({
                         "name": ts_identifier(field.name()),
                         "type": ts_contract_type(field.value_type(), contract),
-                        "optional": field.name() == idempotency_field_name && field.value_type().tag() == ValueTypeTag::String,
                     })).collect::<Vec<_>>(),
                     "input_schema": serde_json::to_string(&input_schema).expect("generated saga input schema"),
                 })
@@ -772,10 +739,13 @@ pub fn generate_canonical_generation_model(
             .map(|saga| {
                 let wire_name = saga.name();
                 let name = pascal(wire_name);
-                let idempotency_field = saga_idempotency_field(saga).map(|field| field.name());
+                let idempotency_field = saga_idempotency_field(saga)
+                    .filter(|field| field.value_type().tag() == ValueTypeTag::String)
+                    .map(|field| python_identifier(field.name()));
                 json!({
                     "name": name,
-                    "wire_raw": wire_name,
+                    "wire_name": format!("{:?}", wire_name),
+                    "idempotency_field": idempotency_field,
                     "method": python_identifier(&snake(wire_name)),
                     "constant": screaming_snake(wire_name),
                     "plan_hash": hex(saga.plan_hash().as_bytes()),
@@ -783,7 +753,6 @@ pub fn generate_canonical_generation_model(
                         json!({
                             "name": python_identifier(field.name()),
                             "type": python_contract_type(field.value_type(), contract),
-                            "is_idempotency": idempotency_field == Some(field.name()) && field.value_type().tag() == ValueTypeTag::String,
                         }),
                         field.name(),
                     )).collect::<Vec<_>>(),

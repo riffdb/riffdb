@@ -193,21 +193,18 @@ pub(super) fn work_bound(
             .checked_mul(u64::try_from(groups).map_err(|_| OwnedCapacityInspectionErrorV1)?)
             .ok_or(OwnedCapacityInspectionErrorV1)?,
     )?;
-    let counts_tree = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
-        inspection.prospective_btree::<ProjectionGroupKey, u64>(groups)
-    })?;
-    add(&mut total, report_bytes(counts_tree)?)?;
     let mean_entries = groups
         .checked_mul(mean_count)
         .ok_or(OwnedCapacityInspectionErrorV1)?;
     let means_tree = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
-        inspection.prospective_btree::<(ProjectionGroupKey, FieldId), i128>(mean_entries)
+        inspection.prospective_btree::<
+            (ProjectionGroupKey, FieldId),
+            riffdb_storage_api::ProjectionMeanAccumulatorV1,
+        >(mean_entries)
     })?;
     add(&mut total, report_bytes(means_tree)?)?;
     // Identical key values in different maps own distinct Vec allocations.
-    let additional_keys = groups
-        .checked_add(mean_entries)
-        .ok_or(OwnedCapacityInspectionErrorV1)?;
+    let additional_keys = mean_entries;
     add(
         &mut total,
         retained_key

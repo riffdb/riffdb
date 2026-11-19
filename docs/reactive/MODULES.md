@@ -33,6 +33,9 @@ reactive TicketActivity version 1 {
 - A stream has one complete partition binding shared by every selected event.
 - Event types and payload fields are explicit. Predicates can use only selected
   fields and typed parameters.
+- Ordered predicates compare Decimal and Money values numerically within the
+  declared type, booleans with `false` before `true`, and byte strings
+  lexicographically.
 - A patch watch is accepted only when its query returns a complete authorized
   primary key. Other bounded queries use reset updates.
 - A subscription binds one exact stream, no more than 16 bounded hydration
@@ -88,6 +91,10 @@ retry; lease expiry does the same during recovery. The tenth failed attempt is
 retained as a dead letter so later eligible events can continue without
 pretending the failed event was acknowledged.
 
+With a positive maximum wait, a pull whose eligible events are leased or
+waiting for retry can wait for delivery capacity before returning an empty
+page. A zero maximum wait keeps the pull nonblocking.
+
 Use the exact reactive module hash from the application lock or deployment
 state. Parameters use `NAME=JSON_VALUE`, so string values include JSON quotes:
 
@@ -121,6 +128,10 @@ riffdb event status \
 granted seek authority. `event retire` permanently retires that exact consumer
 and releases its retention fence. An active consumer's checkpoint prevents
 history pruning past the commit that still contains its first required event.
+When a consumer runs under a row-policy-protected capability, its durable
+consumer identity is additionally bound to the authenticated principal and actor
+kind (`StoredEventConsumerV2`), so one principal cannot advance, seek, inspect,
+or retire another principal's progress on the same stream and consumer name.
 
 Backup and restore preserve consumer state but publish a new history
 incarnation. Outstanding pre-restore lease tokens then fail closed, and the

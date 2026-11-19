@@ -682,6 +682,172 @@ async fn staged_only_recovery_denies_bad_credentials_and_restores_empty_or_corru
     Ok(())
 }
 
+// req: SEC-001, REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_restore_authorizes_before_staging_and_hides_missing_backup_names()
+-> TestResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = TemporaryDirectory::new()?;
+    let database_path = temporary.path().join("riffdb.redb");
+    let backup_root = temporary.path().join("backups");
+    let capability_keys_path = temporary.path().join("capability.keys");
+    let idempotency_keys_path = temporary.path().join("idempotency.keys");
+    let bootstrap_path = temporary.path().join("bootstrap.credential");
+
+    write_protected_file(&capability_keys_path, CAPABILITY_KEY_DOCUMENT)?;
+    write_protected_file(&idempotency_keys_path, IDEMPOTENCY_KEY_DOCUMENT)?;
+    let generated_bootstrap =
+        generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS, &SystemEntropy)?;
+    write_protected_file(
+        &bootstrap_path,
+        generated_bootstrap.render_document().expose_secret(),
+    )?;
+    drop(generated_bootstrap);
+    let retained_bootstrap = load_bootstrap_credential_file(&bootstrap_path)?;
+    let authenticated = CallMetadata::authenticated(bearer_credential(&retained_bootstrap)?);
+
+    let mut seed_process = ServerProcess::spawn(
+        &database_path,
+        &backup_root,
+        &capability_keys_path,
+        &idempotency_keys_path,
+    )?;
+    let seed_address = seed_process.wait_for_ready_address(PROCESS_START_TIMEOUT)?;
+    let mut seed_client = connect(seed_address).await?;
+    assert_bootstrap_created(
+        bounded_rpc(
+            "recovery auth fixture bootstrap",
+            seed_client.create_bootstrap_capability(
+                bootstrap_request(&retained_bootstrap)?,
+                &bootstrap_metadata(&retained_bootstrap)?,
+            ),
+        )
+        .await?,
+    )?;
+    assert_contract_activated(
+        bounded_rpc(
+            "recovery auth fixture deployment",
+            seed_client.deploy_contract(
+                v1::DeployContractRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    source: BUDGET_CONTRACT.to_owned(),
+                    expected_active_version: None,
+                    expected_active_bundle_hash: Vec::new(),
+                    expected_candidate_bundle_hash: Vec::new(),
+                    retire_serving_versions_before: None,
+                },
+                &authenticated,
+            ),
+        )
+        .await?,
+    )?;
+    let recovery_seed = CreateBudget {
+        idempotency_key: "f42-recovery-seed".to_owned(),
+        organization_id: ORGANIZATION_ID,
+        fiscal_year: FISCAL_YEAR,
+        approved_amount: amount(APPROVED_MINOR_UNITS)?,
+    };
+    let seeded = bounded_rpc(
+        "recovery auth fixture command",
+        seed_client.execute_generated(&recovery_seed, one_attempt(), &authenticated),
+    )
+    .await?;
+    assert_eq!(
+        seeded.response().status,
+        v1::execute_command_response::CompletionStatus::Committed as i32
+    );
+    let backup_name = BackupNameV1::new("recovery-source")?;
+    let create = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        backup_name.clone(),
+    );
+    let _ = bounded_rpc(
+        "recovery auth fixture backup",
+        seed_client.create_offline_backup_with_retry(&create, one_attempt(), &authenticated),
+    )
+    .await?;
+    poll_terminal_operation(&mut seed_client, create.operation_id(), &authenticated).await?;
+    drop(seed_client);
+    seed_process.shutdown_cleanly()?;
+
+    fs::remove_file(&database_path)?;
+    let recovery_address = reserve_loopback_address()?;
+    let mut recovery_process = ServerProcess::spawn_at(
+        &database_path,
+        &backup_root,
+        &capability_keys_path,
+        &idempotency_keys_path,
+        recovery_address,
+    )?;
+    let mut recovery_client = connect_eventually(recovery_address).await?;
+    let denied_credential =
+        generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS + 1, &SystemEntropy)?;
+    let denied_metadata = CallMetadata::authenticated(bearer_credential(&denied_credential)?);
+
+    // 1. Missing backup name with an unauthorized credential must return the
+    // exact same AuthorizationDenied refusal as an existing backup name.
+    let missing_restore = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        BackupNameV1::new("no-such-backup")?,
+        OfflineMaintenanceReplacementConfirmation::NotProvided,
+    );
+    require_staged_authentication_denial(&mut recovery_client, &missing_restore, &denied_metadata)
+        .await?;
+
+    // 2. Existing backup name with an unauthorized credential must fail before
+    // staging any backup copy into the staged directory.
+    let staged_dir = backup_root.join("staged");
+    let _ = fs::create_dir_all(&staged_dir);
+    fs::set_permissions(&staged_dir, std::fs::Permissions::from_mode(0o500))?;
+    let existing_restore = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        backup_name.clone(),
+        OfflineMaintenanceReplacementConfirmation::NotProvided,
+    );
+    let existing_denial = require_staged_authentication_denial(
+        &mut recovery_client,
+        &existing_restore,
+        &denied_metadata,
+    )
+    .await;
+    fs::set_permissions(&staged_dir, std::fs::Permissions::from_mode(0o700))?;
+    existing_denial?;
+
+    // 3. Legitimate disaster recovery with the valid credential still succeeds.
+    let valid_restore = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        backup_name.clone(),
+        OfflineMaintenanceReplacementConfirmation::NotProvided,
+    );
+    let restored = bounded_rpc(
+        "legitimate disaster recovery restore",
+        recovery_client.restore_offline_backup_with_retry(
+            &valid_restore,
+            retry_attempts(),
+            &authenticated,
+        ),
+    )
+    .await?;
+    require_started_operation(
+        restored.disposition,
+        restored.operation.as_ref(),
+        v1::OfflineMaintenanceStartDisposition::Terminal,
+        valid_restore.operation_id(),
+        v1::OfflineMaintenanceOperationKind::RestoreBackup,
+        &backup_name,
+        v1::OfflineMaintenancePhase::Succeeded,
+    )?;
+    drop(recovery_client);
+    if recovery_process.wait_for_ready_address(MAINTENANCE_TIMEOUT)? != recovery_address {
+        return Err(test_failure(
+            "disaster recovery restore did not reactivate listener",
+        ));
+    }
+    recovery_process.shutdown_cleanly()?;
+    Ok(())
+}
+
 fn assert_no_mcp_maintenance_surface() -> TestResult<()> {
     for forbidden in [
         "CreateOfflineBackup",

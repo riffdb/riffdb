@@ -768,13 +768,11 @@ impl CapabilityRowPolicyGrantV1 {
         &self.bindings
     }
 
-    /// True only when facts, policies, and operation classes hold or narrow.
+    /// True only when facts are identical and policy bindings and operations narrow.
     #[must_use]
     pub fn is_narrowing_of(&self, parent: &Self) -> bool {
         self.application_role_hash == parent.application_role_hash
-            && self
-                .principal_facts
-                .is_narrowing_of(&parent.principal_facts)
+            && self.principal_facts == parent.principal_facts
             && self.bindings.iter().all(|child| {
                 parent
                     .bindings
@@ -2246,7 +2244,7 @@ mod tests {
         .expect("parent extension");
         let child = CapabilityRowPolicyGrantV1::new(
             role,
-            facts(&["authors"]),
+            facts(&["authors", "operators"]),
             vec![
                 CapabilityRowPolicyBindingV1::new(
                     lineage.clone(),
@@ -2259,6 +2257,10 @@ mod tests {
         )
         .expect("child extension");
         assert!(child.is_narrowing_of(&parent));
+        let changed_facts =
+            CapabilityRowPolicyGrantV1::new(role, facts(&["authors"]), child.bindings().to_vec())
+                .expect("structurally valid grant with different facts");
+        assert!(!changed_facts.is_narrowing_of(&parent));
 
         let duplicate_entity = CapabilityRowPolicyGrantV1::new(
             role,

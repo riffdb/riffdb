@@ -3013,6 +3013,7 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                         fields,
                         order,
                         key_fields,
+                        *direction,
                         *scan_ceiling,
                         limit,
                         prior_marker.as_deref(),
@@ -8192,11 +8193,47 @@ fn decode_partition_set_marker(
         .ok_or(QueryExecutionError::InvalidContinuation)
 }
 
+// Uniform streams inherit the direction and the length-delimited root key
+// of their physical index. Mixed directions still use their logical sort.
+type PartitionSetRootKeyOrder<'a> = Option<(&'a riffdb_contract_ir::KeySchema, AccessDirection)>;
+
+fn compare_partition_root_keys(
+    left: &[CanonicalValue],
+    right: &[CanonicalValue],
+    order: PartitionSetRootKeyOrder<'_>,
+) -> Result<Ordering, QueryExecutionError> {
+    if let Some((schema, direction)) = order {
+        let encode = |values| {
+            schema
+                .encode_entity(values)
+                .map_err(|_| QueryExecutionError::InvalidProgram)
+        };
+        let left = encode(left)?;
+        let right = encode(right)?;
+        let left = left.as_bytes();
+        let right = right.as_bytes();
+        let ordering = left.len().cmp(&right.len()).then_with(|| left.cmp(right));
+        return Ok(if direction == AccessDirection::Reverse {
+            ordering.reverse()
+        } else {
+            ordering
+        });
+    }
+    for (left, right) in left.iter().zip(right) {
+        let ordering = aggregate_scalar_order(left, right)?;
+        if ordering != Ordering::Equal {
+            return Ok(ordering);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
 fn partition_set_value_order(
     left: &[CanonicalValue],
     right: &[CanonicalValue],
     order: &[QueryRootOrderTermV1],
     key_fields: &[String],
+    root_key_order: PartitionSetRootKeyOrder<'_>,
 ) -> Result<Ordering, QueryExecutionError> {
     if left.len() != right.len() || left.len() != order.len() + 1 + key_fields.len() {
         return Err(QueryExecutionError::InvalidProgram);
@@ -8236,13 +8273,12 @@ fn partition_set_value_order(
             return Ok(ordering);
         }
     }
-    for (left, right) in left[order.len()..].iter().zip(&right[order.len()..]) {
-        let ordering = aggregate_scalar_order(left, right)?;
-        if ordering != Ordering::Equal {
-            return Ok(ordering);
-        }
+    let route = order.len();
+    let ordering = aggregate_scalar_order(&left[route], &right[route])?;
+    if ordering != Ordering::Equal {
+        return Ok(ordering);
     }
-    Ok(Ordering::Equal)
+    compare_partition_root_keys(&left[route + 1..], &right[route + 1..], root_key_order)
 }
 
 fn partition_set_row_order(
@@ -8261,6 +8297,7 @@ fn partition_set_row_order(
         None,
         key_fields,
         None,
+        None,
     )
 }
 
@@ -8274,6 +8311,7 @@ fn partition_set_row_order_at_positions(
     order_positions: Option<&[usize]>,
     key_fields: &[String],
     key_positions: Option<&[usize]>,
+    root_key_order: PartitionSetRootKeyOrder<'_>,
 ) -> Result<Ordering, QueryExecutionError> {
     for (idx, term) in order.iter().enumerate() {
         let pos = order_positions.and_then(|p| p.get(idx).copied());
@@ -8324,6 +8362,21 @@ fn partition_set_row_order_at_positions(
     let route_ordering = aggregate_scalar_order(left_route, right_route)?;
     if route_ordering != Ordering::Equal {
         return Ok(route_ordering);
+    }
+    if root_key_order.is_some() {
+        let values = |row: &QueryRow| {
+            key_fields
+                .iter()
+                .enumerate()
+                .map(|(idx, field)| {
+                    let pos = key_positions.and_then(|positions| positions.get(idx).copied());
+                    row.field_at(pos, field)
+                        .cloned()
+                        .ok_or(QueryExecutionError::InvalidProgram)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        return compare_partition_root_keys(&values(left)?, &values(right)?, root_key_order);
     }
     for (idx, field) in key_fields.iter().enumerate() {
         let pos = key_positions.and_then(|p| p.get(idx).copied());
@@ -8410,6 +8463,7 @@ fn merge_partition_runs(
                 order_pos_slice,
                 key_fields,
                 key_pos_slice,
+                None,
             )?;
         }
     }
@@ -8423,6 +8477,7 @@ fn merge_partition_runs(
             order_pos_slice,
             key_fields,
             key_pos_slice,
+            None,
         )?
         else {
             break;
@@ -8444,6 +8499,7 @@ fn merge_partition_runs(
                 order_pos_slice,
                 key_fields,
                 key_pos_slice,
+                None,
             )?;
         }
     }
@@ -8539,6 +8595,7 @@ fn partition_set_physical_resume(
     route_field: &str,
     key_fields: &[String],
     order: &[QueryRootOrderTermV1],
+    direction: AccessDirection,
     route: &CanonicalValue,
     marker: &[CanonicalValue],
 ) -> Result<(Vec<u8>, bool), QueryExecutionError> {
@@ -8581,28 +8638,33 @@ fn partition_set_physical_resume(
     if physical_index.len() != schema.components().len() {
         return Err(QueryExecutionError::InvalidProgram);
     }
-    let key_offset = order.len() + 1;
-    let mut entity_values = marker[key_offset..].to_vec();
-    let mut synthetic = marker.to_vec();
-    synthetic[order.len()] = route.clone();
-    for (offset, field) in key_fields.iter().enumerate() {
-        if field == route_field {
-            entity_values[offset] = route.clone();
-            synthetic[key_offset + offset] = route.clone();
-        }
+    let route_offset = order.len();
+    let route_order = aggregate_scalar_order(route, &marker[route_offset])?;
+    if route_order != Ordering::Equal {
+        // All rows in an equal-order group share this complete index prefix.
+        // A different route orders wholly before or wholly after that group
+        // in the merge. Its root keys are independent of the cursor's root.
+        let prefix = schema
+            .encode_index_prefix(&physical_index)
+            .map_err(|_| QueryExecutionError::InvalidProgram)?;
+        let bytes = prefix.as_bytes();
+        let include_ties = route_order == Ordering::Greater;
+        let upper_boundary = include_ties == (direction == AccessDirection::Reverse);
+        let seek = if upper_boundary {
+            exclusive_prefix_end_v1(bytes).ok_or(QueryExecutionError::InvalidProgram)?
+        } else {
+            bytes.to_vec()
+        };
+        return Ok((seek, direction == AccessDirection::Forward));
     }
     let entity_key = step
         .internal_entity_key_schema()
-        .encode_entity(&entity_values)
-        .map_err(|_| QueryExecutionError::InvalidProgram)?;
-    let lower = schema
+        .encode_entity(&marker[route_offset + 1..])
+        .map_err(|_| QueryExecutionError::InvalidContinuation)?;
+    let key = schema
         .encode_index(&physical_index, entity_key)
-        .map_err(|_| QueryExecutionError::InvalidProgram)?
-        .as_bytes()
-        .to_vec();
-    let inclusive =
-        partition_set_value_order(&synthetic, marker, order, key_fields)? == Ordering::Greater;
-    Ok((lower, inclusive))
+        .map_err(|_| QueryExecutionError::InvalidContinuation)?;
+    Ok((key.as_bytes().to_vec(), false))
 }
 
 fn partition_set_exact_physical_prefix(
@@ -8711,11 +8773,13 @@ fn execute_partition_set_uniform_merge<V: QueryReadView>(
     fields: &[String],
     order: &[QueryRootOrderTermV1],
     key_fields: &[String],
+    direction: AccessDirection,
     scan_ceiling: u32,
     limit: u64,
     prior_marker: Option<&[CanonicalValue]>,
     policy: Option<&AuthorizedQueryRowPolicyContextV1>,
 ) -> Result<(Vec<QueryRow>, Vec<u8>, bool), QueryExecutionError> {
+    let root_key_order = Some((step.internal_entity_key_schema(), direction));
     let output_limit = usize::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;
     // The compiler grants maximum_rows + one head per route. Only the
     // request's unused row allowance may fund speculative prefetch. At the
@@ -8738,6 +8802,7 @@ fn execute_partition_set_uniform_merge<V: QueryReadView>(
                     route_field,
                     key_fields,
                     order,
+                    direction,
                     route,
                     marker,
                 )
@@ -8766,6 +8831,7 @@ fn execute_partition_set_uniform_merge<V: QueryReadView>(
             order_positions,
             key_fields,
             key_positions,
+            root_key_order,
             scan_ceiling,
             prior_marker,
             policy,
@@ -8788,6 +8854,7 @@ fn execute_partition_set_uniform_merge<V: QueryReadView>(
                 order_positions,
                 key_fields,
                 key_positions,
+                root_key_order,
             )?;
         }
     }
@@ -8802,6 +8869,7 @@ fn execute_partition_set_uniform_merge<V: QueryReadView>(
             order_positions,
             key_fields,
             key_positions,
+            root_key_order,
         )?
         else {
             break;
@@ -8820,6 +8888,7 @@ fn execute_partition_set_uniform_merge<V: QueryReadView>(
                 order_positions,
                 key_fields,
                 key_positions,
+                root_key_order,
             )? != Ordering::Less
         {
             return Err(QueryExecutionError::BackendIntegrity);
@@ -8837,6 +8906,7 @@ fn execute_partition_set_uniform_merge<V: QueryReadView>(
             order_positions,
             key_fields,
             key_positions,
+            root_key_order,
             scan_ceiling,
             prior_marker,
             policy,
@@ -8858,6 +8928,7 @@ fn execute_partition_set_uniform_merge<V: QueryReadView>(
                 order_positions,
                 key_fields,
                 key_positions,
+                root_key_order,
             )?;
         }
     }
@@ -8877,6 +8948,7 @@ fn load_partition_merge_row<V: QueryReadView>(
     order_positions: Option<&[usize]>,
     key_fields: &[String],
     key_positions: Option<&[usize]>,
+    root_key_order: PartitionSetRootKeyOrder<'_>,
     scan_ceiling: u32,
     prior_marker: Option<&[CanonicalValue]>,
     policy: Option<&AuthorizedQueryRowPolicyContextV1>,
@@ -8900,8 +8972,9 @@ fn load_partition_merge_row<V: QueryReadView>(
                     key_fields,
                     key_positions,
                 )
-                .and_then(|values| partition_set_value_order(&values, marker, order, key_fields))
-                    != Ok(Ordering::Greater)
+                .and_then(|values| {
+                    partition_set_value_order(&values, marker, order, key_fields, root_key_order)
+                }) != Ok(Ordering::Greater)
             }) {
                 continue;
             }
@@ -8983,6 +9056,7 @@ fn partition_heap_push(
     order_positions: Option<&[usize]>,
     key_fields: &[String],
     key_positions: Option<&[usize]>,
+    root_key_order: PartitionSetRootKeyOrder<'_>,
 ) -> Result<(), QueryExecutionError> {
     heap.push(stream);
     let mut child = heap.len() - 1;
@@ -9005,6 +9079,7 @@ fn partition_heap_push(
             order_positions,
             key_fields,
             key_positions,
+            root_key_order,
         )? != Ordering::Less
         {
             break;
@@ -9015,6 +9090,7 @@ fn partition_heap_push(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn partition_heap_pop(
     heap: &mut Vec<PartitionMergeStream>,
     route_field: &str,
@@ -9023,6 +9099,7 @@ fn partition_heap_pop(
     order_positions: Option<&[usize]>,
     key_fields: &[String],
     key_positions: Option<&[usize]>,
+    root_key_order: PartitionSetRootKeyOrder<'_>,
 ) -> Result<Option<PartitionMergeStream>, QueryExecutionError> {
     let Some(last) = heap.pop() else {
         return Ok(None);
@@ -9056,6 +9133,7 @@ fn partition_heap_pop(
                 order_positions,
                 key_fields,
                 key_positions,
+                root_key_order,
             )? == Ordering::Less
             {
                 right
@@ -9082,6 +9160,7 @@ fn partition_heap_pop(
             order_positions,
             key_fields,
             key_positions,
+            root_key_order,
         )? != Ordering::Greater
         {
             break;
@@ -9133,6 +9212,7 @@ fn execute_partition_set_stream<V: QueryReadView>(
                     route_field,
                     key_fields,
                     order,
+                    direction,
                     route,
                     marker,
                 )
@@ -9222,7 +9302,9 @@ fn execute_partition_set_stream<V: QueryReadView>(
             .filter(|row| {
                 prior_marker.is_none_or(|marker| {
                     partition_set_marker_values(row, route_field, order, key_fields).and_then(
-                        |values| partition_set_value_order(&values, marker, order, key_fields),
+                        |values| {
+                            partition_set_value_order(&values, marker, order, key_fields, None)
+                        },
                     ) == Ok(Ordering::Greater)
                 })
             })
@@ -9257,9 +9339,9 @@ fn execute_partition_set_stream<V: QueryReadView>(
     }
     if let Some(marker) = prior_marker {
         rows.retain(|row| {
-            partition_set_marker_values(row, route_field, order, key_fields)
-                .and_then(|values| partition_set_value_order(&values, marker, order, key_fields))
-                == Ok(Ordering::Greater)
+            partition_set_marker_values(row, route_field, order, key_fields).and_then(|values| {
+                partition_set_value_order(&values, marker, order, key_fields, None)
+            }) == Ok(Ordering::Greater)
         });
     }
     let limit = usize::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;

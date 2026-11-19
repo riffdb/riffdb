@@ -1,4 +1,4 @@
-//! Shared pure-read handles for the activated redb port bundle.
+//! Shared handles for the activated redb port bundle.
 //!
 //! Mutation exclusion is the exclusive mutation gate, not handle uniqueness.
 //! Readers obtained through [`RedbOperationalPorts::shared_ports`] never take a
@@ -31,8 +31,8 @@ use riffdb_storage_api::{
     ProjectionQueryReader, ProjectionQueryRequest, ProjectionQueryResult,
     ProjectionRecoveryPageLimit, ProjectionRecoveryRepository,
     ProjectionRecoveryValidationRequestV1, ProjectionRecoveryValidationResultV1, ProjectionStatus,
-    QueryModuleRepository, ReadSnapshot, SnapshotReader, SnapshotRequest, StorageError,
-    StorageErrorKind, StorageScanLimit, StoredCapabilityRecordV1,
+    QueryModuleRepository, ReadSnapshot, SagaCoordinationRepository, SnapshotReader,
+    SnapshotRequest, StorageError, StorageErrorKind, StorageScanLimit, StoredCapabilityRecordV1,
     StoredColumnarProjectionControlV1, StoredCommitRecordV1, StoredContractBundleV1,
     StoredContractMigrationEdgeV1, StoredDurableEventV1, StoredEntityRecordV1, StoredOutcomeV1,
     StoredProvenanceRecordV1, StoredQueryModuleV1, StoredVectorProjectionControlV1,
@@ -45,11 +45,14 @@ use riffdb_types::{
     CapabilityId, CapabilityTokenDigest, ColumnarProjectionSourceV1, ColumnarProjectionSpecHashV1,
     CommitSequence, ContractBundleHash, ContractLineage, ContractVersion, DefinitionFingerprint,
     EventId, FrontierPosition, ProjectionIdentity, ProvenanceId, QueryModuleHash,
+    SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1, SagaCompareExpectedV1, SagaId,
+    StoredSagaInstanceV1, Timestamp,
 };
 
 use crate::store::{RedbOperationalPorts, SharedRedb};
 
-/// Cloneable pure-read handle over one activated redb database.
+/// Cloneable handle over one activated redb database. Mutations through this
+/// handle still use the storage mutation gate.
 ///
 /// Obtained only via [`RedbOperationalPorts::shared_ports`]. Implements every
 /// `&self` semantic storage port by constructing a temporary
@@ -59,6 +62,16 @@ use crate::store::{RedbOperationalPorts, SharedRedb};
 pub struct RedbSharedPorts(Arc<SharedRedb>);
 
 impl RedbSharedPorts {
+    /// Checks whether the shared saga schedule contains claimable work.
+    pub fn has_claimable_saga(&self) -> Result<bool, StorageError> {
+        self.operational().has_claimable_saga()
+    }
+
+    /// Reads the earliest eligible wakeup from the shared saga schedule.
+    pub fn next_saga_wakeup_at(&self) -> Result<Option<Timestamp>, StorageError> {
+        self.operational().next_saga_wakeup_at()
+    }
+
     /// Current count of every undelivered intent, including claims, scheduled
     /// retries and dead letters. Delivered intents are excluded. This reads
     /// only the existing commit-coupled index; it never rebuilds, scans, drains,
@@ -894,6 +907,44 @@ impl riffdb_storage_api::ReactiveModuleRepository for RedbSharedPorts {
         riffdb_storage_api::ReactiveModuleRepository::read_reactive_module(
             &self.operational(),
             module_hash,
+        )
+    }
+}
+
+impl SagaCoordinationRepository for RedbSharedPorts {
+    fn admit_or_get_saga(
+        &self,
+        instance: &StoredSagaInstanceV1,
+    ) -> Result<SagaAdmissionStorageOutcomeV1, StorageError> {
+        self.operational().admit_or_get_saga(instance)
+    }
+
+    fn read_saga(&self, saga_id: SagaId) -> Result<Option<StoredSagaInstanceV1>, StorageError> {
+        self.operational().read_saga(saga_id)
+    }
+
+    fn compare_and_swap_saga(
+        &self,
+        expected: SagaCompareExpectedV1,
+        next: &StoredSagaInstanceV1,
+    ) -> Result<SagaCasOutcomeV1, StorageError> {
+        self.operational().compare_and_swap_saga(expected, next)
+    }
+
+    fn claim_due_sagas(
+        &self,
+        owner_id: [u8; 16],
+        now: Timestamp,
+        lease_expires_at: Timestamp,
+        max_claims: usize,
+        cursor_partition_hash: u64,
+    ) -> Result<Vec<StoredSagaInstanceV1>, StorageError> {
+        self.operational().claim_due_sagas(
+            owner_id,
+            now,
+            lease_expires_at,
+            max_claims,
+            cursor_partition_hash,
         )
     }
 }

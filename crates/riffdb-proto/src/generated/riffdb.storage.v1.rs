@@ -2749,6 +2749,20 @@ pub mod stored_event_consumer_delivery_v1 {
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EventConsumerPrincipalScopeV1 {
+    #[prost(string, tag = "1")]
+    pub principal_id: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub actor_kind: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StoredEventConsumerV2 {
+    #[prost(message, optional, tag = "1")]
+    pub consumer: ::core::option::Option<StoredEventConsumerV1>,
+    #[prost(message, optional, tag = "2")]
+    pub principal: ::core::option::Option<EventConsumerPrincipalScopeV1>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredCommandCausationV1 {
     #[prost(message, optional, tag = "1")]
     pub causing_event_id: ::core::option::Option<EventIdV1>,
@@ -4015,6 +4029,71 @@ pub mod stored_projection_checkpoint_ordinal_allocator_v1 {
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ProjectionMeanAccumulatorV1 {
+    #[prost(uint32, tag = "1")]
+    pub measure_field_id: u32,
+    #[prost(enumeration = "ProjectionMeanDomainV1", tag = "2")]
+    pub domain: i32,
+    #[prost(uint32, tag = "3")]
+    pub decimal_scale: u32,
+    #[prost(string, optional, tag = "4")]
+    pub currency: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bytes = "vec", tag = "5")]
+    pub total_be_signed: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "6")]
+    pub count: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StoredProjectionStateV2 {
+    #[prost(message, optional, tag = "1")]
+    pub state: ::core::option::Option<StoredProjectionStateV1>,
+    #[prost(message, repeated, tag = "2")]
+    pub mean_accumulators: ::prost::alloc::vec::Vec<ProjectionMeanAccumulatorV1>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProjectionMeanDomainV1 {
+    ProjectionMeanDomainUnspecified = 0,
+    ProjectionMeanDomainI64 = 1,
+    ProjectionMeanDomainU64 = 2,
+    ProjectionMeanDomainI32 = 3,
+    ProjectionMeanDomainU32 = 4,
+    ProjectionMeanDomainDecimal = 5,
+    ProjectionMeanDomainMoney = 6,
+}
+impl ProjectionMeanDomainV1 {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::ProjectionMeanDomainUnspecified => "PROJECTION_MEAN_DOMAIN_UNSPECIFIED",
+            Self::ProjectionMeanDomainI64 => "PROJECTION_MEAN_DOMAIN_I64",
+            Self::ProjectionMeanDomainU64 => "PROJECTION_MEAN_DOMAIN_U64",
+            Self::ProjectionMeanDomainI32 => "PROJECTION_MEAN_DOMAIN_I32",
+            Self::ProjectionMeanDomainU32 => "PROJECTION_MEAN_DOMAIN_U32",
+            Self::ProjectionMeanDomainDecimal => "PROJECTION_MEAN_DOMAIN_DECIMAL",
+            Self::ProjectionMeanDomainMoney => "PROJECTION_MEAN_DOMAIN_MONEY",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROJECTION_MEAN_DOMAIN_UNSPECIFIED" => {
+                Some(Self::ProjectionMeanDomainUnspecified)
+            }
+            "PROJECTION_MEAN_DOMAIN_I64" => Some(Self::ProjectionMeanDomainI64),
+            "PROJECTION_MEAN_DOMAIN_U64" => Some(Self::ProjectionMeanDomainU64),
+            "PROJECTION_MEAN_DOMAIN_I32" => Some(Self::ProjectionMeanDomainI32),
+            "PROJECTION_MEAN_DOMAIN_U32" => Some(Self::ProjectionMeanDomainU32),
+            "PROJECTION_MEAN_DOMAIN_DECIMAL" => Some(Self::ProjectionMeanDomainDecimal),
+            "PROJECTION_MEAN_DOMAIN_MONEY" => Some(Self::ProjectionMeanDomainMoney),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredPromotionAdministrationV1 {
     #[prost(uint64, tag = "1")]
     pub administration_sequence: u64,
@@ -4682,6 +4761,68 @@ pub struct ServiceAuditRecordV3 {
     pub approval_id: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "10")]
     pub link: ::core::option::Option<ServiceAuditLinkV1>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ServiceAuditRecordV4 {
+    #[prost(uint64, tag = "1")]
+    pub administration_sequence: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub timestamp: ::core::option::Option<TimestampV1>,
+    #[prost(enumeration = "ServiceOperationV1", tag = "4")]
+    pub operation: i32,
+    #[prost(enumeration = "ServiceAuditPhaseV1", tag = "5")]
+    pub phase: i32,
+    #[prost(message, optional, tag = "6")]
+    pub principal: ::core::option::Option<AuditPrincipalV1>,
+    #[prost(enumeration = "ServiceIngressKindV2", tag = "7")]
+    pub ingress: i32,
+    #[prost(message, repeated, tag = "8")]
+    pub targets: ::prost::alloc::vec::Vec<ServiceAuditTargetV3>,
+    #[prost(string, optional, tag = "9")]
+    pub approval_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "10")]
+    pub link: ::core::option::Option<ServiceAuditLinkV1>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ServiceIngressKindV2 {
+    Unspecified = 0,
+    Grpc = 1,
+    McpHttp = 2,
+    InProcessTestComparison = 3,
+    RestHttp = 4,
+}
+impl ServiceIngressKindV2 {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SERVICE_INGRESS_KIND_V2_UNSPECIFIED",
+            Self::Grpc => "SERVICE_INGRESS_KIND_V2_GRPC",
+            Self::McpHttp => "SERVICE_INGRESS_KIND_V2_MCP_HTTP",
+            Self::InProcessTestComparison => {
+                "SERVICE_INGRESS_KIND_V2_IN_PROCESS_TEST_COMPARISON"
+            }
+            Self::RestHttp => "SERVICE_INGRESS_KIND_V2_REST_HTTP",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SERVICE_INGRESS_KIND_V2_UNSPECIFIED" => Some(Self::Unspecified),
+            "SERVICE_INGRESS_KIND_V2_GRPC" => Some(Self::Grpc),
+            "SERVICE_INGRESS_KIND_V2_MCP_HTTP" => Some(Self::McpHttp),
+            "SERVICE_INGRESS_KIND_V2_IN_PROCESS_TEST_COMPARISON" => {
+                Some(Self::InProcessTestComparison)
+            }
+            "SERVICE_INGRESS_KIND_V2_REST_HTTP" => Some(Self::RestHttp),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredSourceInheritanceAdministrationV1 {

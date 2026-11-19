@@ -1,10 +1,11 @@
 //! Durable event-consumer identity, state, and atomic transition protocol.
 
 use riffdb_types::{
-    DatabaseId, EventConsumerIdentityHash, EventConsumerName, EventConsumerRevision,
-    EventDeliveryAttempt, EventId, EventLeaseToken, MAX_EVENT_DELIVERY_ATTEMPTS, PartitionKeyHash,
-    QueryParameterHash, ReactiveModuleHash, ReactiveOperationName, Timestamp,
-    event_consumer_identity_hash,
+    DatabaseId, EventConsumerIdentityHash, EventConsumerName, EventConsumerPrincipalScopeV1,
+    EventConsumerRevision, EventDeliveryAttempt, EventId, EventLeaseToken,
+    MAX_EVENT_DELIVERY_ATTEMPTS, PartitionKeyHash, QueryParameterHash, ReactiveModuleHash,
+    ReactiveOperationName, Timestamp, event_consumer_identity_hash,
+    event_consumer_identity_hash_with_principal,
 };
 
 use crate::{StorageError, StorageErrorKind};
@@ -28,6 +29,7 @@ pub struct EventConsumerIdentityV1 {
     operation_name: ReactiveOperationName,
     parameter_hash: QueryParameterHash,
     consumer_name: EventConsumerName,
+    principal: Option<EventConsumerPrincipalScopeV1>,
     identity_hash: EventConsumerIdentityHash,
 }
 
@@ -54,8 +56,44 @@ impl EventConsumerIdentityV1 {
             operation_name,
             parameter_hash,
             consumer_name,
+            principal: None,
             identity_hash,
         }
+    }
+
+    /// Constructs and hashes one versioned principal-scoped durable consumer identity.
+    #[must_use]
+    pub fn new_for_principal(
+        database_id: DatabaseId,
+        reactive_module_hash: ReactiveModuleHash,
+        operation_name: ReactiveOperationName,
+        parameter_hash: QueryParameterHash,
+        consumer_name: EventConsumerName,
+        principal: EventConsumerPrincipalScopeV1,
+    ) -> Self {
+        let identity_hash = event_consumer_identity_hash_with_principal(
+            database_id,
+            reactive_module_hash,
+            &operation_name,
+            parameter_hash,
+            &consumer_name,
+            &principal,
+        );
+        Self {
+            database_id,
+            reactive_module_hash,
+            operation_name,
+            parameter_hash,
+            consumer_name,
+            principal: Some(principal),
+            identity_hash,
+        }
+    }
+
+    /// Returns the authenticated principal scope, when this consumer is isolated per principal.
+    #[must_use]
+    pub const fn principal(&self) -> Option<&EventConsumerPrincipalScopeV1> {
+        self.principal.as_ref()
     }
 
     /// Returns the selected durable database identity.

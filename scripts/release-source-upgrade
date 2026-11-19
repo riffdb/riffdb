@@ -159,12 +159,80 @@ if [[ -f "$client_toml" ]]; then
     client_args+=(--config "$client_toml")
 fi
 
+pid_is_live() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    if [[ -r "/proc/$pid/status" ]]; then
+        if grep -Eq '^State:[[:space:]]+[ZX]' "/proc/$pid/status" 2>/dev/null; then
+            return 1
+        fi
+        return 0
+    fi
+    kill -0 "$pid" 2>/dev/null
+}
+
+pid_matches_riffdbd() {
+    local pid="$1"
+    local expected_cfg="$2"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    pid_is_live "$pid" || return 1
+    python3 - "$pid" "$expected_cfg" <<'PY'
+import os, pathlib, sys
+
+pid = sys.argv[1]
+expected_cfg = pathlib.Path(sys.argv[2]).resolve()
+cmdline_path = pathlib.Path(f"/proc/{pid}/cmdline")
+try:
+    raw = cmdline_path.read_bytes()
+except OSError:
+    sys.exit(1)
+
+argv = [part.decode("utf-8", "surrogateescape") for part in raw.split(b"\x00") if part]
+if not argv:
+    sys.exit(1)
+if os.path.basename(argv[0]) != "riffdbd":
+    sys.exit(1)
+
+cfg_value = None
+for idx, arg in enumerate(argv[1:], start=1):
+    if arg == "--config" and idx + 1 < len(argv):
+        cfg_value = argv[idx + 1]
+        break
+    if arg.startswith("--config="):
+        cfg_value = arg.split("=", 1)[1]
+        break
+
+if not cfg_value:
+    sys.exit(1)
+
+try:
+    actual_cfg = pathlib.Path(cfg_value)
+    if not actual_cfg.is_absolute():
+        cwd = pathlib.Path(os.readlink(f"/proc/{pid}/cwd"))
+        actual_cfg = (cwd / actual_cfg).resolve()
+    else:
+        actual_cfg = actual_cfg.resolve()
+except OSError:
+    sys.exit(1)
+
+sys.exit(0 if actual_cfg == expected_cfg else 1)
+PY
+}
+
 live_running=0
 running_pid=""
 if [[ "$scope" == "config_root" && -f "$pid_file" ]]; then
     running_pid="$(tr -d '[:space:]' <"$pid_file")"
-    if [[ -n "$running_pid" ]] && kill -0 "$running_pid" 2>/dev/null; then
-        live_running=1
+    if [[ -n "$running_pid" ]]; then
+        if ! [[ "$running_pid" =~ ^[0-9]+$ ]]; then
+            fail "invalid PID in $pid_file: $running_pid"
+        fi
+        if pid_is_live "$running_pid"; then
+            if ! pid_matches_riffdbd "$running_pid" "$server_toml"; then
+                fail "refusing to signal PID $running_pid from $pid_file: process is not riffdbd for $server_toml"
+            fi
+            live_running=1
+        fi
     fi
 elif [[ "$scope" == "user" ]] && command -v systemctl >/dev/null 2>&1; then
     if systemctl --user is-active --quiet riffdbd.service; then
@@ -235,41 +303,137 @@ case "$strategy" in
         ;;
 esac
 
-install_binaries_into() {
+fsync_path() {
+    local target="$1"
+    local use_sudo="$2"
+    local py_cmd=(python3 -c 'import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)' "$target")
+    if ((use_sudo == 1)); then
+        sudo "${py_cmd[@]}"
+    else
+        "${py_cmd[@]}"
+    fi
+}
+
+cleanup_staged_binaries() {
     local dest_dir="$1"
     local use_sudo="$2"
-    local name tmp
+    local name
     for name in riffdbd riffdb riffdb-mcp; do
-        tmp="$dest_dir/.${name}.upgrade.$$"
         if ((use_sudo == 1)); then
-            sudo install -m 0755 "$candidate_dir/$name" "$tmp"
-            sudo mv -f -- "$tmp" "$dest_dir/$name"
+            sudo rm -f -- "$dest_dir/.${name}.upgrade.$$" "$dest_dir/.${name}.prev.$$" 2>/dev/null || true
         else
-            install -m 0755 "$candidate_dir/$name" "$tmp"
-            mv -f -- "$tmp" "$dest_dir/$name"
+            rm -f -- "$dest_dir/.${name}.upgrade.$$" "$dest_dir/.${name}.prev.$$" 2>/dev/null || true
         fi
     done
 }
 
-pid_is_live() {
-    local pid="$1"
-    [[ -n "$pid" ]] || return 1
-    if [[ -r "/proc/$pid/status" ]]; then
-        if grep -Eq '^State:[[:space:]]+[ZX]' "/proc/$pid/status" 2>/dev/null; then
-            return 1
+rollback_binaries_in() {
+    local dest_dir="$1"
+    local use_sudo="$2"
+    local name prev
+    for name in riffdbd riffdb riffdb-mcp; do
+        prev="$dest_dir/.${name}.prev.$$"
+        if ((use_sudo == 1)); then
+            if sudo test -e "$prev"; then
+                sudo mv -f -- "$prev" "$dest_dir/$name" || true
+            fi
+            sudo rm -f -- "$dest_dir/.${name}.upgrade.$$" 2>/dev/null || true
+        else
+            if [[ -e "$prev" ]]; then
+                mv -f -- "$prev" "$dest_dir/$name" || true
+            fi
+            rm -f -- "$dest_dir/.${name}.upgrade.$$" 2>/dev/null || true
         fi
-        return 0
-    fi
-    kill -0 "$pid" 2>/dev/null
+    done
+    fsync_path "$dest_dir" "$use_sudo" 2>/dev/null || true
+}
+
+install_binaries_into() {
+    local dest_dir="$1"
+    local use_sudo="$2"
+    local name tmp prev
+    # Stage and fsync every candidate binary before replacing any live binary.
+    for name in riffdbd riffdb riffdb-mcp; do
+        tmp="$dest_dir/.${name}.upgrade.$$"
+        if ((use_sudo == 1)); then
+            sudo install -m 0755 "$candidate_dir/$name" "$tmp" || {
+                cleanup_staged_binaries "$dest_dir" "$use_sudo"
+                return 1
+            }
+        else
+            install -m 0755 "$candidate_dir/$name" "$tmp" || {
+                cleanup_staged_binaries "$dest_dir" "$use_sudo"
+                return 1
+            }
+        fi
+        fsync_path "$tmp" "$use_sudo" || {
+            cleanup_staged_binaries "$dest_dir" "$use_sudo"
+            return 1
+        }
+    done
+    # Save previous binaries so a mid-swap or post-install startup failure can roll back cleanly.
+    for name in riffdbd riffdb riffdb-mcp; do
+        prev="$dest_dir/.${name}.prev.$$"
+        if ((use_sudo == 1)); then
+            if sudo test -e "$dest_dir/$name"; then
+                sudo cp -p -- "$dest_dir/$name" "$prev" || {
+                    cleanup_staged_binaries "$dest_dir" "$use_sudo"
+                    return 1
+                }
+                fsync_path "$prev" "$use_sudo" || {
+                    cleanup_staged_binaries "$dest_dir" "$use_sudo"
+                    return 1
+                }
+            fi
+        else
+            if [[ -e "$dest_dir/$name" ]]; then
+                cp -p -- "$dest_dir/$name" "$prev" || {
+                    cleanup_staged_binaries "$dest_dir" "$use_sudo"
+                    return 1
+                }
+                fsync_path "$prev" "$use_sudo" || {
+                    cleanup_staged_binaries "$dest_dir" "$use_sudo"
+                    return 1
+                }
+            fi
+        fi
+    done
+    # Rename all three binaries into place and fsync the destination directory.
+    for name in riffdbd riffdb riffdb-mcp; do
+        tmp="$dest_dir/.${name}.upgrade.$$"
+        if ((use_sudo == 1)); then
+            sudo mv -f -- "$tmp" "$dest_dir/$name" || {
+                rollback_binaries_in "$dest_dir" "$use_sudo"
+                return 1
+            }
+        else
+            mv -f -- "$tmp" "$dest_dir/$name" || {
+                rollback_binaries_in "$dest_dir" "$use_sudo"
+                return 1
+            }
+        fi
+    done
+    fsync_path "$dest_dir" "$use_sudo" || {
+        rollback_binaries_in "$dest_dir" "$use_sudo"
+        return 1
+    }
 }
 
 stop_pid_gracefully() {
     local pid="$1"
     [[ -n "$pid" ]] || return 0
     if pid_is_live "$pid"; then
+        if ! pid_matches_riffdbd "$pid" "$server_toml"; then
+            fail "refusing to signal PID $pid: process is no longer riffdbd for $server_toml"
+        fi
         kill -TERM "$pid" 2>/dev/null || true
         local i
-        for ((i = 0; i < 400; i++)); do
+        for ((i = 0; i < 600; i++)); do
             if ! pid_is_live "$pid"; then
                 return 0
             fi
@@ -282,45 +446,69 @@ stop_pid_gracefully() {
 start_config_root_daemon() {
     local stdout_log="$cfg_dir/riffdbd.stdout.log"
     local stderr_log="$cfg_dir/riffdbd.stderr.log"
-    : >"$stdout_log"
-    : >"$stderr_log"
+    local start_offset=0
+    if [[ -f "$stdout_log" ]]; then
+        start_offset="$(wc -c <"$stdout_log" | tr -d '[:space:]')"
+    fi
     "$bin_dir/riffdbd" --config "$server_toml" </dev/null >>"$stdout_log" 2>>"$stderr_log" &
     local new_pid=$!
-    printf '%s\n' "$new_pid" >"$pid_file"
+    local pid_tmp="$pid_file.tmp.$$"
+    printf '%s\n' "$new_pid" >"$pid_tmp"
+    fsync_path "$pid_tmp" 0
+    mv -f -- "$pid_tmp" "$pid_file"
+    fsync_path "$cfg_dir" 0
     local i
-    for ((i = 0; i < 400; i++)); do
-        if grep -q '^riffdbd-ready-v1	' "$stdout_log" 2>/dev/null; then
+    for ((i = 0; i < 600; i++)); do
+        if [[ -f "$stdout_log" ]] && tail -c "+$((start_offset + 1))" "$stdout_log" 2>/dev/null | grep -q '^riffdbd-ready-v1	'; then
             return 0
         fi
-        if ! kill -0 "$new_pid" 2>/dev/null; then
-            cat "$stderr_log" >&2 || true
-            fail "restarted riffdbd ($new_pid) exited before readiness"
+        if ! pid_is_live "$new_pid"; then
+            return 1
         fi
         sleep 0.05
     done
-    fail "timed out waiting for restarted riffdbd ($new_pid) readiness"
+    kill -TERM "$new_pid" 2>/dev/null || true
+    return 1
 }
 
 if [[ "$scope" == "config_root" ]]; then
     mkdir -p -- "$bin_dir"
+    was_running="$live_running"
     if ((no_restart == 0 && live_running == 1)); then
         stop_pid_gracefully "$running_pid"
     fi
-    install_binaries_into "$bin_dir" 0
+    install_binaries_into "$bin_dir" 0 || fail "failed to install candidate binaries; previous binaries preserved"
     if ((no_restart == 0)); then
-        start_config_root_daemon
+        if ! start_config_root_daemon; then
+            rollback_binaries_in "$bin_dir" 0
+            if ((was_running == 1)); then
+                start_config_root_daemon || true
+            fi
+            fail "restarted riffdbd failed readiness; rolled back binaries"
+        fi
     fi
+    cleanup_staged_binaries "$bin_dir" 0
 elif [[ "$scope" == "user" ]]; then
     mkdir -p -- "$bin_dir"
-    install_binaries_into "$bin_dir" 0
+    install_binaries_into "$bin_dir" 0 || fail "failed to install candidate binaries; previous binaries preserved"
     if ((no_restart == 0)); then
-        systemctl --user restart riffdbd.service
+        if ! systemctl --user restart riffdbd.service; then
+            rollback_binaries_in "$bin_dir" 0
+            systemctl --user restart riffdbd.service || true
+            fail "user riffdbd.service restart failed; rolled back binaries"
+        fi
     fi
+    cleanup_staged_binaries "$bin_dir" 0
 elif [[ "$scope" == "system" ]]; then
-    install_binaries_into "$bin_dir" 1
+    install_binaries_into "$bin_dir" 1 || fail "failed to install candidate binaries; previous binaries preserved"
     if ((no_restart == 0)); then
-        sudo systemctl restart riffdbd.service
+        if ! sudo systemctl restart riffdbd.service; then
+            rollback_binaries_in "$bin_dir" 1
+            sudo systemctl restart riffdbd.service || true
+            fail "system riffdbd.service restart failed; rolled back binaries"
+        fi
     fi
+    cleanup_staged_binaries "$bin_dir" 1
 fi
 
 if ((no_restart == 0)) && [[ -f "$client_toml" ]]; then

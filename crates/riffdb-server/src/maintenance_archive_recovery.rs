@@ -50,6 +50,19 @@ pub(in crate::maintenance_driver) fn run_recovery(
         ));
     }
     if let Some(terminal) = receipt.as_ref().filter(|r| r.current_phase().is_terminal()) {
+        if let Some(credential) = credential
+            && let Err(failure) = authorize_published_recovery_retry(
+                storage.ordinary_ref(),
+                request.backup_name(),
+                &credential,
+                id,
+                request.input_hash(),
+                dependencies,
+                true,
+            )
+        {
+            return Err(MaintenanceDriverFailure::without_receipt(id, failure));
+        }
         // Return the retained outcome without performing another restore. Resolve
         // parent synchronization before claiming those terminal bytes are durable.
         storage.replace_archive_receipt(terminal).map_err(|_| {
@@ -89,6 +102,23 @@ pub(in crate::maintenance_driver) fn run_recovery(
         };
         if !published {
             let credential = credential.ok_or(DriverFault::StagedAuthorization)?;
+            preauthorize_recovery_restore(
+                storage.ordinary_ref(),
+                request.backup_name(),
+                &credential,
+                id,
+                request.input_hash(),
+                dependencies,
+            )
+            .map_err(|failure| match failure {
+                OfflineMaintenanceReceiptFailureV1::StagedAuthorizationFailed => {
+                    DriverFault::StagedAuthorization
+                }
+                OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable => {
+                    DriverFault::ArtifactUnavailable
+                }
+                _ => DriverFault::Validation,
+            })?;
             let configured = dependencies
                 .archives
                 .iter()
@@ -218,8 +248,17 @@ pub(in crate::maintenance_driver) fn run_recovery(
                 selection.lineage().history_incarnation(),
                 dependencies,
             )?;
-        } else {
-            drop(credential);
+        } else if let Some(credential) = credential {
+            authorize_published_recovery_retry(
+                storage.ordinary_ref(),
+                request.backup_name(),
+                &credential,
+                id,
+                request.input_hash(),
+                dependencies,
+                false,
+            )
+            .map_err(|_| DriverFault::StagedAuthorization)?;
         }
         let receipt = receipt.as_mut().ok_or(DriverFault::ReceiptIntegrity)?;
         restore(storage, lifecycle, dependencies, receipt, None)

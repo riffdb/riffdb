@@ -1809,6 +1809,7 @@ set -euo pipefail
 state_dir={state_dir:?}
 bin_dir={bin_dir:?}
 server_toml={server_toml:?}
+predecessor_extent={predecessor_extent:?}
 pid_file="$state_dir/service.pid"
 log_file="$state_dir/systemctl.log"
 printf '%s\n' "$*" >>"$log_file"
@@ -1851,6 +1852,12 @@ stop_unit() {{
         done
     fi
     rm -f "$pid_file"
+    if [[ ! -e "$state_dir/predecessor-extent-written" ]]; then
+        # Leave a non-authoritative interrupted spare workspace after the
+        # predecessor stops, while the swap owns the configured path.
+        printf '%s\n' 'predecessor spare workspace' >"$predecessor_extent"
+        touch "$state_dir/predecessor-extent-written"
+    fi
 }}
 
 start_unit() {{
@@ -1907,6 +1914,7 @@ esac
         state_dir = mock_systemd_dir,
         bin_dir = bin_dir,
         server_toml = server_toml,
+        predecessor_extent = primary_db.with_extension("redb.riffjournal.next.prep"),
     );
     fs::write(&systemctl_shim, systemctl_script.as_bytes())?;
     fs::set_permissions(&systemctl_shim, fs::Permissions::from_mode(0o755))?;
@@ -1951,6 +1959,24 @@ esac
         current_durable_format_marker(),
         "{scope_flag} online epoch upgrade must swap promoted Epoch-2 store into place"
     );
+    let stage_root = primary_db.parent().ok_or("database directory")?;
+    let retained = fs::read_dir(stage_root)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".riffdb-online-upgrade-")
+        })
+        .map(|entry| {
+            entry
+                .path()
+                .join("predecessor-retained/default.redb.riffjournal.next.prep")
+        })
+        .find(|extent| extent.is_file())
+        .ok_or("the predecessor's interrupted spare was left at the promoted database path")?;
+    assert_eq!(fs::read(retained)?, b"predecessor spare workspace\n");
 
     // Verify every pre-upgrade row AND a new post-upgrade write succeed on the restarted unit!
     for idx in 1..=12_u64 {

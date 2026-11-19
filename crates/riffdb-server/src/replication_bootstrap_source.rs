@@ -71,7 +71,7 @@ impl BootstrapSourceJobs {
 
     fn notify_acknowledgement(&self, hold_id: HoldId) {
         if let Some(tracker) = &self.lease_tracker {
-            let _ = tracker.record_voter_contact(hold_id, std::time::Instant::now());
+            let _ = tracker.record_voter_acknowledgement(hold_id, std::time::Instant::now());
         }
         self.ack_notifier
             .send_modify(|generation| *generation = generation.wrapping_add(1));

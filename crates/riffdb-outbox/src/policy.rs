@@ -10,7 +10,7 @@ use riffdb_types::Timestamp;
 use crate::OutboxClockError;
 
 /// Maximum delivery attempts retained by the POC worker policy.
-pub const MAX_OUTBOX_DELIVERY_ATTEMPTS: u32 = 32;
+pub const MAX_OUTBOX_DELIVERY_ATTEMPTS: u32 = 64;
 /// Maximum connector timeout in seconds.
 pub const MAX_OUTBOX_DELIVERY_TIMEOUT_SECONDS: u32 = 3_600;
 /// Maximum lease or individual retry delay in seconds.

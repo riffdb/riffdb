@@ -461,7 +461,8 @@ async fn start_saga_with_version_impl(
         SagaAdmissionStorageOutcomeV1::Replayed(existing) => {
             (StartSagaDisposition::Replayed, *existing)
         }
-        SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(_) => {
+        SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(_)
+        | SagaAdmissionStorageOutcomeV1::ConflictingInstanceId => {
             return Err(PublicError::idempotency_key_reuse().into());
         }
     };
@@ -587,7 +588,9 @@ async fn cancel_saga_impl(
     let now = sample_logical_now(context.principal());
 
     for _ in 0..8 {
-        if current.lifecycle_status().is_terminal() {
+        if current.lifecycle_status().is_terminal()
+            || current.lifecycle_status() == SagaLifecycleStatusV1::CompensationFailed
+        {
             break;
         }
         let next_revision = current
@@ -720,7 +723,11 @@ async fn resume_saga_impl(
     );
 
     for _ in 0..8 {
-        if current.lifecycle_status().is_terminal() {
+        // A known failed compensation cannot be retried under a new command
+        // identity. Keep the failure inspectable with its committed evidence.
+        if current.lifecycle_status().is_terminal()
+            || current.lifecycle_status() == SagaLifecycleStatusV1::CompensationFailed
+        {
             break;
         }
         let next_revision = current
@@ -732,14 +739,11 @@ async fn resume_saga_impl(
             .checked_next()
             .ok_or_else(PublicError::storage_unavailable)?;
         let next_status = match current.lifecycle_status() {
-            SagaLifecycleStatusV1::BlockedAuthority
-            | SagaLifecycleStatusV1::BlockedRetryable
-            | SagaLifecycleStatusV1::CompensationFailed => {
+            SagaLifecycleStatusV1::BlockedAuthority | SagaLifecycleStatusV1::BlockedRetryable => {
                 if current
                     .pending_invocation()
                     .is_some_and(|p| p.direction() == SagaStepDirectionV1::Compensate)
                     || current.cancel_requested()
-                    || current.lifecycle_status() == SagaLifecycleStatusV1::CompensationFailed
                 {
                     SagaLifecycleStatusV1::Compensating
                 } else {
@@ -889,7 +893,9 @@ async fn drive_or_await_saga(
         .min(control.deadline());
 
     // If already leased inline by this start_saga call, advance directly without an extra claim CAS.
-    if current.lifecycle_status().is_claimable()
+    if current
+        .lifecycle_status()
+        .is_auto_claimable(current.retry_count())
         && current.next_wakeup_at() <= now
         && current.lease().is_some_and(|lease| {
             *lease.owner_id() == current.saga_id().into_bytes()
@@ -911,13 +917,18 @@ async fn drive_or_await_saga(
                 current.lifecycle_status(),
                 SagaLifecycleStatusV1::BlockedAuthority | SagaLifecycleStatusV1::CompensationFailed
             )
+            || !current
+                .lifecycle_status()
+                .is_auto_claimable(current.retry_count())
         {
             return Ok(current);
         }
     }
 
     // Attempt to claim or advance directly if unleased or lease-expired.
-    if current.lifecycle_status().is_claimable()
+    if current
+        .lifecycle_status()
+        .is_auto_claimable(current.retry_count())
         && current.next_wakeup_at() <= now
         && current
             .lease()
@@ -932,6 +943,9 @@ async fn drive_or_await_saga(
                 current.lifecycle_status(),
                 SagaLifecycleStatusV1::BlockedAuthority | SagaLifecycleStatusV1::CompensationFailed
             )
+            || !current
+                .lifecycle_status()
+                .is_auto_claimable(current.retry_count())
         {
             return Ok(current);
         }
@@ -958,10 +972,15 @@ async fn drive_or_await_saga(
                 current.lifecycle_status(),
                 SagaLifecycleStatusV1::BlockedAuthority | SagaLifecycleStatusV1::CompensationFailed
             )
+            || !current
+                .lifecycle_status()
+                .is_auto_claimable(current.retry_count())
         {
             return Ok(current);
         }
-        if current.lifecycle_status().is_claimable()
+        if current
+            .lifecycle_status()
+            .is_auto_claimable(current.retry_count())
             && current.next_wakeup_at() <= now
             && current
                 .lease()
@@ -983,6 +1002,9 @@ async fn drive_or_await_saga(
                     SagaLifecycleStatusV1::BlockedAuthority
                         | SagaLifecycleStatusV1::CompensationFailed
                 )
+                || !current
+                    .lifecycle_status()
+                    .is_auto_claimable(current.retry_count())
             {
                 return Ok(current);
             }
@@ -1012,6 +1034,12 @@ async fn try_claim_single_saga(
     current: &StoredSagaInstanceV1,
     now: Timestamp,
 ) -> ServiceResult<Option<StoredSagaInstanceV1>> {
+    if !current
+        .lifecycle_status()
+        .is_auto_claimable(current.retry_count())
+    {
+        return Ok(None);
+    }
     let port = saga_port(service)?;
     let Some(next_revision) = current.revision().checked_next() else {
         return Ok(None);
@@ -2994,7 +3022,7 @@ pub(crate) async fn try_execute_saga_command(
                 None => SagaId::from_bytes(context.request_id().into_bytes())
                     .map_err(|_| invalid_saga_request(ValidationCode::InvalidValue))?,
             };
-            let default_await = context.ingress() == ServiceIngressKindV1::McpHttp
+            let default_await = context.ingress().is_hosted_http()
                 || (!has_explicit_prefix && !has_explicit_saga_op_field);
             let await_window = extract_submitted_await_window(request.input(), default_await)?;
             let cleaned_input =

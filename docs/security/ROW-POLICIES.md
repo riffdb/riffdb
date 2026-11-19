@@ -184,11 +184,13 @@ Facts are authorization state, never request claims. The V1 fact set:
 An authorization binding ties the set to one capability ID and nonzero
 revision, database, environment, principal ID/kind, canonical audience set,
 tenant scope, issue time, and exclusive expiry. Delegation inherits database
-and environment and may only reduce audiences, reduce global scope to one
-tenant (or retain the same tenant), shorten the lifetime, remove facts, retain
-an equal scalar, or reduce a set-valued fact to a subset. Adding or changing a
-scalar fact, adding a set member, changing a tenant, widening an audience, or
-extending expiry is rejected.
+and environment. A row-policy-bound delegator can reduce audiences and scope,
+shorten a lifetime, and reduce permitted policy operations. The delegated
+capability keeps the same principal ID, actor kind, and exact canonical facts.
+Removing a fact or set member can widen a rule that uses negated membership.
+Subset delegation also preserves vector-inspection target and count bounds.
+An operator with capability administration authority can issue an independent
+grant for a different principal.
 
 Capability Record V4 is an additive successor: V1, migration-only V2, and
 installation-only V3 remain byte-exact. V4 is selected only for a checked

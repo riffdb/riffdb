@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use riffdb_policy::AuthorizationClock;
 use riffdb_service::{
@@ -13,7 +13,7 @@ use riffdb_service::{
 use riffdb_storage_api::{SagaCoordinationRepository, StorageError, StorageErrorKind};
 use riffdb_types::{
     SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1, SagaCompareExpectedV1, SagaId,
-    SagaLifecycleStatusV1, StoredSagaInstanceV1, Timestamp,
+    StoredSagaInstanceV1, Timestamp,
 };
 use tokio::sync::Notify;
 
@@ -25,6 +25,7 @@ const SAGA_WORKER_BATCH_LIMIT: usize = 8;
 const SAGA_WORKER_LEASE_SECS: i64 = 30;
 const SAGA_WORKER_ACTIVE_POLL: Duration = Duration::from_millis(100);
 const SAGA_WORKER_IDLE_POLL: Duration = Duration::from_secs(1);
+const SAGA_WORKER_FAILURE_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Notification hub waking the background saga worker when new saga transitions are persisted.
 pub(crate) struct SagaWorkNotification {
@@ -46,7 +47,7 @@ impl SagaWorkNotification {
 
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.wake.notify_waiters();
+        self.wake.notify_one();
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -185,9 +186,15 @@ impl RunningSagaWorker {
         clock: ServerAuthorizationClock,
         worker_id: [u8; 16],
         notify: Arc<SagaWorkNotification>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let worker_notify = Arc::clone(&notify);
         let runtime = tokio::runtime::Handle::current();
+        #[cfg(feature = "test-fixtures")]
+        if std::env::var_os("RIFFDB_TEST_REFUSE_SAGA_WORKER_START")
+            .is_some_and(|value| value == "1")
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
         let thread = std::thread::Builder::new()
             .name("riffdb-saga".to_owned())
             .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
@@ -196,15 +203,19 @@ impl RunningSagaWorker {
                     run_saga_worker_loop(&storage, &service, &clock, worker_id, &worker_notify)
                         .await;
                 });
-            })
-            .ok();
-        Self { notify, thread }
+            })?;
+        Ok(Self {
+            notify,
+            thread: Some(thread),
+        })
     }
 
     pub(crate) fn shutdown(&mut self) {
         self.notify.stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::warn!(stage = "join", "saga worker failed");
         }
     }
 }
@@ -224,6 +235,16 @@ async fn run_saga_worker_loop(
 ) {
     let mut check_pending = true;
     let mut cursor_partition_hash = 0_u64;
+    let mut last_failure_report = None;
+    let mut report_failure = |stage| {
+        let now = Instant::now();
+        if last_failure_report
+            .is_none_or(|last| now.duration_since(last) >= SAGA_WORKER_FAILURE_REPORT_INTERVAL)
+        {
+            last_failure_report = Some(now);
+            tracing::warn!(stage, "saga worker pass failed");
+        }
+    };
     loop {
         if notify.is_stopped() {
             return;
@@ -244,7 +265,10 @@ async fn run_saga_worker_loop(
                         SAGA_WORKER_BATCH_LIMIT,
                         cursor_partition_hash,
                     )
-                    .unwrap_or_default();
+                    .unwrap_or_else(|_| {
+                        report_failure("claim");
+                        Vec::new()
+                    });
                 if let Some(last) = claimed.last() {
                     cursor_partition_hash = last.partition_hash().wrapping_add(1);
                 } else {
@@ -257,20 +281,26 @@ async fn run_saga_worker_loop(
                     if notify.is_stopped() {
                         return;
                     }
-                    if let Ok(updated) = service.advance_claimed_saga(instance, now).await
-                        && matches!(
-                            updated.lifecycle_status(),
-                            SagaLifecycleStatusV1::RunningForward
-                                | SagaLifecycleStatusV1::Compensating
-                                | SagaLifecycleStatusV1::BlockedRetryable
-                        )
-                    {
-                        keep_polling = true;
+                    match service.advance_claimed_saga(instance, now).await {
+                        Ok(updated)
+                            if updated
+                                .lifecycle_status()
+                                .is_auto_claimable(updated.retry_count()) =>
+                        {
+                            keep_polling = true
+                        }
+                        Ok(_) => {}
+                        Err(_) => report_failure("advance"),
                     }
                 }
-                if !keep_polling && storage.has_claimable_saga().unwrap_or(false) {
-                    keep_polling = true;
+                if !keep_polling {
+                    match storage.has_claimable_saga() {
+                        Ok(claimable) => keep_polling = claimable,
+                        Err(_) => report_failure("check_claimable"),
+                    }
                 }
+            } else {
+                report_failure("clock");
             }
             check_pending = keep_polling;
         }

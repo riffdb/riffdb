@@ -1943,6 +1943,61 @@ impl RunningCommandCoordinator {
         )
     }
 
+    /// Runs the production evaluation pipeline with a separate read-only test port.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments, private_bounds)]
+    pub fn start_with_parallel_evaluation_fixture<Repository, Reads>(
+        workload_capacity: CoordinatorWorkloadCapacity,
+        repository: Repository,
+        reads: Reads,
+        conflicts: Arc<dyn ConflictManager>,
+        admission_clock: Arc<dyn AdmissionClock>,
+        service_uuids: Arc<dyn crate::ServiceUuidV7Source>,
+        administration_clock: Arc<dyn AdministrationClock>,
+        authorization_clock: Arc<dyn AuthorizationClock>,
+        provenance_source: Arc<dyn ProvenanceIdSource>,
+        notifications: Arc<dyn ApplicationCommitNotificationSink>,
+    ) -> Result<Self, CoordinatorStartError>
+    where
+        Repository: AdmissionRepository
+            + AuditedAdmissionRepository
+            + SnapshotReader
+            + ApplicationCommandTransactionPort
+            + RepeatableCommandBatchPort
+            + ExecutionFailureTransitionPort
+            + ServiceAuditAppendRepository
+            + CatalogAdministrationRepository
+            + QueryModuleAdministrationRepository
+            + ReactiveModuleAdministrationRepository
+            + CapabilityAdministrationTransactionPort
+            + ReplicationAdministrationTransactionPort
+            + PrimaryFenceTransactionPort
+            + ReplicationRegistrationMaintenancePort
+            + ReplicationPrimaryAdmissionReadPort
+            + CapabilityBootstrapAdministrationRepository
+            + Send
+            + 'static,
+        Reads: AdmissionRepository + SnapshotReader + Send + Sync + 'static,
+    {
+        let pool = CommandEvaluationPool::new(reads, 2)
+            .map_err(|()| CoordinatorStartError::PreparationWorkerUnavailable)?;
+        Self::start_with_evaluation_pool(
+            workload_capacity,
+            CoordinatorDurability::Group,
+            repository,
+            conflicts,
+            admission_clock,
+            service_uuids,
+            administration_clock,
+            authorization_clock,
+            provenance_source,
+            notifications,
+            Arc::new(NoopCommitTelemetry),
+            Some(pool),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_with_evaluation_pool<Repository>(
         workload_capacity: CoordinatorWorkloadCapacity,

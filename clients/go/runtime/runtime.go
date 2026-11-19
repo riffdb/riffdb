@@ -35,6 +35,8 @@ const (
 	maxPending        = 256
 	maxCollection     = 4_096
 	maxDepth          = 32
+	frameWriteTimeout = 30 * time.Second
+	cancelGracePeriod = time.Second
 )
 
 var (
@@ -987,15 +989,13 @@ func (err *ApplicationError) Error() string {
 type Session struct {
 	socketPath    string
 	connection    net.Conn
-	reader        *bufio.Reader
 	identity      Identity
-	writeMu       sync.Mutex
+	writeGate     chan struct{}
 	mu            sync.Mutex
-	reconnectMu   sync.Mutex
+	reconnectGate chan struct{}
 	pending       map[string]chan packet
 	requestPrefix string
 	next          atomic.Uint64
-	closed        chan struct{}
 	closedErr     error
 	disconnected  bool
 	protocolFatal bool
@@ -1023,9 +1023,10 @@ func connectSession(ctx context.Context, socketPath string, identity Identity, a
 	session := &Session{
 		socketPath:    socketPath,
 		identity:      identity,
+		writeGate:     make(chan struct{}, 1),
+		reconnectGate: make(chan struct{}, 1),
 		pending:       make(map[string]chan packet),
 		requestPrefix: newSessionRequestPrefix(),
-		closed:        make(chan struct{}),
 		disconnected:  true,
 	}
 	if err := session.ensureConnected(ctx); err != nil {
@@ -1053,8 +1054,15 @@ func (session *Session) ensureConnected(ctx context.Context) error {
 	}
 	session.mu.Unlock()
 
-	session.reconnectMu.Lock()
-	defer session.reconnectMu.Unlock()
+	select {
+	case session.reconnectGate <- struct{}{}:
+		defer func() { <-session.reconnectGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	session.mu.Lock()
 	if session.userClosed || session.protocolFatal {
@@ -1082,8 +1090,6 @@ func (session *Session) ensureConnected(ctx context.Context) error {
 		return err
 	}
 	session.connection = connection
-	session.reader = reader
-	session.disconnected = false
 	session.closedErr = nil
 	identity := session.identity
 	session.mu.Unlock()
@@ -1107,7 +1113,7 @@ func (session *Session) ensureConnected(ctx context.Context) error {
 		RoleDefinitionHash:      identity.RoleDefinitionHash,
 		RemoteIdentityHash:      identity.RemoteIdentityHash,
 	}
-	body, err := session.call(ctx, requestID, request, false)
+	body, err := session.call(ctx, requestID, request, "")
 	if err != nil {
 		session.failConn(connection, err, false)
 		return err
@@ -1137,6 +1143,11 @@ func (session *Session) ensureConnected(ctx context.Context) error {
 		return mismatchErr
 	}
 	session.mu.Lock()
+	if session.connection != connection || session.userClosed {
+		err := session.closedErr
+		session.mu.Unlock()
+		return err
+	}
 	session.identity.ApplicationManifestHash = response.ApplicationManifestHash
 	session.identity.OperationCatalogHash = response.OperationCatalogHash
 	session.identity.ContractLineage = response.ContractLineage
@@ -1146,6 +1157,7 @@ func (session *Session) ensureConnected(ctx context.Context) error {
 	session.identity.Role = response.Role
 	session.identity.RoleDefinitionHash = response.RoleDefinitionHash
 	session.identity.RemoteIdentityHash = response.RemoteIdentityHash
+	session.disconnected = false
 	session.mu.Unlock()
 	return nil
 }
@@ -1249,7 +1261,7 @@ func (session *Session) Invoke(ctx context.Context, operation Operation, input m
 		return Result{}, err
 	}
 	requestID := session.requestID("invoke")
-	body, err := session.call(ctx, requestID, invokeRequest{Type: "invoke", RequestID: requestID, Operation: operation.Name, InputSchemaHash: operation.InputSchemaHash, Input: input, Options: wire}, true)
+	body, err := session.call(ctx, requestID, invokeRequest{Type: "invoke", RequestID: requestID, Operation: operation.Name, InputSchemaHash: operation.InputSchemaHash, Input: input, Options: wire}, operation.Name)
 	if err != nil {
 		return Result{}, err
 	}
@@ -1276,7 +1288,7 @@ func (session *Session) Batch(ctx context.Context, operation Operation, items []
 		return BatchResult{}, err
 	}
 	requestID := session.requestID("batch")
-	body, err := session.call(ctx, requestID, batchRequest{Type: "batch", RequestID: requestID, Operation: operation.Name, InputSchemaHash: operation.InputSchemaHash, Items: items, Concurrency: concurrency, Checkpoint: checkpoint, Options: wire}, true)
+	body, err := session.call(ctx, requestID, batchRequest{Type: "batch", RequestID: requestID, Operation: operation.Name, InputSchemaHash: operation.InputSchemaHash, Items: items, Concurrency: concurrency, Checkpoint: checkpoint, Options: wire}, operation.Name)
 	if err != nil {
 		return BatchResult{}, err
 	}
@@ -1290,6 +1302,9 @@ func (session *Session) Close() error {
 		return nil
 	}
 	session.userClosed = true
+	if session.closedErr == nil {
+		session.closedErr = errors.New("RiffDB driver session closed")
+	}
 	conn := session.connection
 	session.mu.Unlock()
 	var err error
@@ -1300,7 +1315,7 @@ func (session *Session) Close() error {
 	return err
 }
 
-func (session *Session) call(ctx context.Context, requestID string, request any, cancellable bool) ([]byte, error) {
+func (session *Session) call(ctx context.Context, requestID string, request any, operation string) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("invalid RiffDB driver context")
 	}
@@ -1313,7 +1328,8 @@ func (session *Session) call(ctx context.Context, requestID string, request any,
 	}
 	response := make(chan packet, 1)
 	session.mu.Lock()
-	if session.userClosed || session.protocolFatal || session.disconnected {
+	conn := session.connection
+	if session.userClosed || session.protocolFatal || conn == nil || (session.disconnected && operation != "") {
 		err := session.closedErr
 		if err == nil {
 			err = errors.New("RiffDB driver session failed")
@@ -1331,49 +1347,78 @@ func (session *Session) call(ctx context.Context, requestID string, request any,
 	}
 	session.pending[requestID] = response
 	session.mu.Unlock()
-	if err := session.writeFrame(body); err != nil {
-		session.remove(requestID)
+	defer session.remove(requestID)
+	writeDeadline := time.Now().Add(frameWriteTimeout)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(writeDeadline) {
+		writeDeadline = deadline
+	}
+	attempted, err := session.writeFrame(conn, body, writeDeadline)
+	if err != nil {
+		if attempted && operation != "" {
+			return nil, cancellationOutcomeUnknown(operation)
+		}
 		return nil, err
 	}
 	contextDone := ctx.Done()
+	var cancellationDeadline <-chan time.Time
 	for {
 		select {
 		case packet := <-response:
 			if packet.err != nil {
+				if operation != "" {
+					return nil, cancellationOutcomeUnknown(operation)
+				}
 				return nil, packet.err
 			}
 			return decodeEnvelope(packet.body)
 		case <-contextDone:
-			if !cancellable {
-				session.remove(requestID)
+			if operation == "" {
 				return nil, ctx.Err()
 			}
 			contextDone = nil
+			deadline := time.Now().Add(cancelGracePeriod)
+			grace := time.NewTimer(time.Until(deadline))
+			defer grace.Stop()
+			cancellationDeadline = grace.C
 			cancelID := session.requestID("cancel")
 			cancelBody, _ := json.Marshal(cancelRequest{Type: "cancel", RequestID: cancelID, TargetRequestID: requestID})
-			_ = session.writeFrame(cancelBody)
+			_, _ = session.writeFrame(conn, cancelBody, deadline)
+		case <-cancellationDeadline:
+			return nil, cancellationOutcomeUnknown(operation)
 		}
 	}
 }
 
-func (session *Session) writeFrame(body []byte) error {
-	session.writeMu.Lock()
-	defer session.writeMu.Unlock()
-	if len(body) < 2 || len(body) > maxFrameBytes {
-		return errors.New("invalid RiffDB driver frame")
+func cancellationOutcomeUnknown(operation string) error {
+	return &ApplicationError{Details: ErrorDetails{
+		Code: "RDB-UNCERTAIN-0101", Category: "uncertainty", Operation: operation,
+		Message: "command outcome is not yet known", Retryability: "not_retryable",
+		RecoveryAction: "resolve_with_same_idempotency_key", OutcomeUncertain: true,
+	}}
+}
+
+func (session *Session) writeFrame(conn net.Conn, body []byte, deadline time.Time) (bool, error) {
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case session.writeGate <- struct{}{}:
+		defer func() { <-session.writeGate }()
+	case <-timer.C:
+		return false, context.DeadlineExceeded
 	}
-	session.mu.Lock()
-	conn := session.connection
-	session.mu.Unlock()
-	if conn == nil {
-		return errors.New("RiffDB driver session failed")
+	if len(body) < 2 || len(body) > maxFrameBytes {
+		return false, errors.New("invalid RiffDB driver frame")
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return false, err
 	}
 	prefix := []byte{byte(len(body) >> 24), byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
 	if _, err := conn.Write(append(prefix, body...)); err != nil {
-		session.failConn(conn, errors.New("RiffDB driver session failed"), false)
-		return errors.New("RiffDB driver session failed")
+		failure := errors.New("RiffDB driver session failed")
+		session.failConn(conn, failure, false)
+		return true, failure
 	}
-	return nil
+	return true, nil
 }
 
 func (session *Session) readLoop(connection net.Conn, reader *bufio.Reader) {
@@ -1414,7 +1459,7 @@ func (session *Session) readLoop(connection net.Conn, reader *bufio.Reader) {
 
 func (session *Session) failConn(connection net.Conn, err error, fatal bool) {
 	session.mu.Lock()
-	if connection != nil && session.connection != nil && session.connection != connection {
+	if session.connection != connection {
 		session.mu.Unlock()
 		_ = connection.Close()
 		return
@@ -1425,20 +1470,15 @@ func (session *Session) failConn(connection net.Conn, err error, fatal bool) {
 	session.disconnected = true
 	if session.closedErr == nil {
 		session.closedErr = err
-		select {
-		case <-session.closed:
-		default:
-			close(session.closed)
-		}
 	} else {
 		err = session.closedErr
 	}
 	pending := session.pending
 	session.pending = make(map[string]chan packet)
-	currentConn := session.connection
+	session.connection = nil
 	session.mu.Unlock()
-	if currentConn != nil {
-		_ = currentConn.Close()
+	if connection != nil {
+		_ = connection.Close()
 	}
 	for _, response := range pending {
 		response <- packet{err: err}

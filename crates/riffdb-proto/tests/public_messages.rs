@@ -1998,6 +1998,7 @@ fn health_and_subscription_closed_bounds_are_checked() {
     let authenticated = v1::HealthResponse {
         result: Some(v1::health_response::Result::Authenticated(
             v1::AuthenticatedHealth {
+                database_lineage: None,
                 status: v1::HealthStatus::Degraded as i32,
                 active_contract_version: Some(1),
                 last_commit_sequence: Some(1),
@@ -2177,6 +2178,7 @@ fn storage_scrub_health_member_is_closed_and_incident_only_when_failed() {
         v1::HealthResponse {
             result: Some(v1::health_response::Result::Authenticated(
                 v1::AuthenticatedHealth {
+                    database_lineage: None,
                     status: v1::HealthStatus::Degraded as i32,
                     active_contract_version: Some(1),
                     last_commit_sequence: Some(1),

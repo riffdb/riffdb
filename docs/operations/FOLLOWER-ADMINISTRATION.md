@@ -12,6 +12,11 @@ Registration is available before contract deployment. The primary checks its
 current database ID, history incarnation and leadership epoch. Followers refuse
 both operations with the typed follower-mode error.
 
+Use authenticated `riffdb server health` or `riffdb follower status` to read
+the database ID, history incarnation, and leadership epoch observed on the
+selected database. The database ID and epoch appear together when the server
+can verify the local history.
+
 ## Register a follower
 
 Use the exact source identity and the same nonzero opaque 16-byte hold ID that
@@ -127,9 +132,16 @@ voters = [
 ]
 ```
 
+The voter list contains distinct follower hold IDs. Automatic failover
+requires a nonempty list. With `N` configured voters, an election needs a
+strict majority and the source lease needs at least `ceil(N / 2)` live
+voters. A configured quorum acknowledgement must be between `ceil(N / 2)`
+and `N`. The lease and acknowledgement thresholds each intersect a strict
+majority. Invalid voter entries and duplicate holds are configuration errors.
+
 - **Quorum Commit Durability (`commit_acknowledgement = "quorum"`):** The primary commits locally to the authoritative journal and holds external command outcome release until `quorum_ack_followers` distinct registered followers durably acknowledge the committed sequence. If the quorum barrier times out (`quorum_ack_timeout_ms`), `riffdbd` returns `OutcomeUnknown` so idempotent retry resolves the outcome safely.
 - **Unreachable-Primary Quorum Epoch Fencing (`QuorumFenceCertificateV1`):** When the former primary is unreachable during promotion, a voter follower requests `RequestReplicationEpochVote` across configured `voters`. Each voter durably persists `promised_leadership_epoch` in `.maintenance/promised-epoch.v1` before granting a vote—immediately fencing out any frames from older epochs—and only grants its vote if the candidate's durable frontier is at least as up to date as the voter's own.
-- **Monotonic Lease Self-Fencing and Automatic Failover (`auto_failover = true`):** The primary tracks monotonic voter acknowledgement timestamps and immediately self-fences (`CoordinatorFenced`) if voter quorum contact is not refreshed within `lease_duration_ms` (`< election_timeout_ms`), stopping write and linearizable read admission before any follower's deterministic priority election timeout can fire.
+- **Monotonic Lease Self-Fencing and Automatic Failover (`auto_failover = true`):** On startup the primary starts without synthetic voter contacts and refuses authoritative write and linearizable read admission (while keeping follower registration, health, replication streams, and direct primary fencing open) until `ceil(N / 2)` distinct configured voters deliver authenticated durable acknowledgements. Outgoing frames and unauthenticated/tail contacts never extend the lease. Once active, if fewer than `ceil(N / 2)` voters refresh authenticated acknowledgements within `lease_duration_ms` (`< election_timeout_ms`), the primary permanently self-fences (`CoordinatorFenced`) and revalidates the lease at admission and result release. Each voter records a local exclusion window of `lease_duration_ms` before sending an acknowledgement (and conservatively after voter restart), refusing higher-epoch votes during that exclusion and refusing renewals for older epochs after promising a higher epoch. Quorum fallback requires `auto_failover = true`, and a follower's failure detector refreshes primary activity after frame apply completes so long applies are not treated as primary silence.
 
 Fencing requires the distinct global, all-partition
 `fence_replication_primary` permission and a currently attached registration.
@@ -203,13 +215,19 @@ the promoted primary, and converts `--primary` in place into an attached followe
 at `S_handoff + 1` via delta catch-up without disk wipe or re-bootstrap. Pass
 explicit `--fence-operation-id` and `--operation-id` UUIDv7 values to retry an
 interrupted switchover idempotently across any Phase 1–4 crash or lost response,
-including after `--primary` has already converted to follower mode. Additional
-caught-up sibling followers from the predecessor epoch can be repointed to the
+including after `--primary` has already converted to follower mode. The CLI
+prints both IDs on stderr before submitting the first phase, including in JSON
+output mode. If the target cannot reach the durable fence within its catch-up
+window, it continues serving as a follower and can keep catching up for a retry.
+Additional caught-up sibling followers from the predecessor epoch can be repointed to the
 promoted primary at `leadership_epoch + 1` (after registering their `hold_id` on
 the promoted primary) and resume delta replication across the switchover anchor
 without wiping their data volume or re-bootstrapping. Uncoordinated crash or
 quorum failover (`riffdb follower failover` or `auto_failover = true`) continues
 to advance `history_incarnation + 1`.
+
+Both demotion phases require `FenceReplicationPrimary` authority. The server
+rejects unauthorized requests before initiating role changes.
 
 Success reports the exact applied application sequence, new incarnation and
 leadership epoch, administration sequence and application-sequence RPO.

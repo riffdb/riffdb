@@ -2,6 +2,8 @@ import { createConnection } from "node:net";
 const MAX_FRAME_BYTES = 8 * 1_024 * 1_024;
 const MAX_ENCODED_BYTES_VALUE = 1_398_104;
 const MAX_PENDING_REQUESTS = 256;
+const DEFAULT_DEADLINE_MILLIS = 30_000;
+const CANCELLATION_GRACE_MILLIS = 1_000;
 /** Decimal digits always inside `Number.MAX_SAFE_INTEGER` (9007199254740991). */
 const SAFE_INTEGER_DIGITS = 15;
 const MIN_SAFE_INTEGER_EXACT = BigInt(Number.MIN_SAFE_INTEGER);
@@ -102,7 +104,7 @@ export class DriverApplicationTransport {
             this.#disconnected = true;
             this.#inputChunks.length = 0;
             this.#inputLength = 0;
-            this.#fail(new Error("RiffDB driver session failed"));
+            this.#fail(new Error("RiffDB driver session failed"), true);
         });
         socket.on("close", () => {
             if (this.#socket !== socket)
@@ -110,7 +112,7 @@ export class DriverApplicationTransport {
             this.#disconnected = true;
             this.#inputChunks.length = 0;
             this.#inputLength = 0;
-            this.#fail(new Error("RiffDB driver session closed"));
+            this.#fail(new Error("RiffDB driver session closed"), true);
         });
     }
     /** Returns the bound tenant identifier when this session is tenant-scoped. */
@@ -127,15 +129,11 @@ export class DriverApplicationTransport {
     static async connect(options) {
         const tenant = resolveTransportTenant(options);
         validateTransportOptions(options);
-        const socket = createConnection({ path: options.socketPath });
-        await new Promise((resolve, reject) => {
-            const onError = () => reject(new Error("RiffDB driver session failed"));
-            socket.once("connect", () => { socket.off("error", onError); resolve(); });
-            socket.once("error", onError);
-        });
+        const deadline = AbortSignal.timeout(DEFAULT_DEADLINE_MILLIS);
+        const socket = await openDriverSocket(options.socketPath, deadline);
         const transport = new DriverApplicationTransport(options.socketPath, socket, options.identity ?? {}, tenant);
         try {
-            await transport.#handshake();
+            await transport.#handshake(deadline);
             return transport;
         }
         catch (error) {
@@ -150,10 +148,11 @@ export class DriverApplicationTransport {
         validateOperation(operation);
         validateDriverRecord(input);
         const lowered = lowerOptions(options);
+        const deadline = AbortSignal.timeout(lowered.deadline_millis);
         if (options.signal?.aborted)
             throw new Error("RiffDB driver request aborted");
-        if (this.#disconnected || this.#socket.destroyed) {
-            await this.#ensureConnected();
+        if (this.#closed || this.#disconnected || this.#socket.destroyed || this.#reconnecting !== undefined) {
+            await waitForDriver(this.#ensureConnected(), deadline, options.signal);
         }
         const requestId = this.#requestId("invoke");
         const response = await this.#request({
@@ -163,7 +162,7 @@ export class DriverApplicationTransport {
             input_schema_hash: operation.inputSchemaHash,
             input,
             options: lowered,
-        }, requestId, options.signal);
+        }, requestId, deadline, operation.name, options.signal);
         return decodeResult(response);
     }
     async batch(operation, items, concurrency, checkpoint, options = {}) {
@@ -178,10 +177,11 @@ export class DriverApplicationTransport {
         for (const input of items)
             validateDriverRecord(input);
         const lowered = lowerOptions(options);
+        const deadline = AbortSignal.timeout(lowered.deadline_millis);
         if (options.signal?.aborted)
             throw new Error("RiffDB driver request aborted");
-        if (this.#disconnected || this.#socket.destroyed) {
-            await this.#ensureConnected();
+        if (this.#closed || this.#disconnected || this.#socket.destroyed || this.#reconnecting !== undefined) {
+            await waitForDriver(this.#ensureConnected(), deadline, options.signal);
         }
         const requestId = this.#requestId("batch");
         const response = await this.#request({
@@ -193,7 +193,7 @@ export class DriverApplicationTransport {
             concurrency,
             checkpoint,
             options: lowered,
-        }, requestId, options.signal);
+        }, requestId, deadline, operation.name, options.signal);
         return decodeBatchResult(response, items.length, checkpoint);
     }
     /** Stops new work, sends a clean local EOF, and rejects unfinished waits. */
@@ -202,7 +202,7 @@ export class DriverApplicationTransport {
             return;
         this.#closed = true;
         this.#disconnected = true;
-        this.#fail(new Error("RiffDB driver session closed"));
+        this.#fail(new Error("RiffDB driver session closed"), true);
         await new Promise((resolve) => {
             if (this.#socket.destroyed) {
                 resolve();
@@ -214,19 +214,15 @@ export class DriverApplicationTransport {
     async #ensureConnected() {
         if (this.#closed)
             throw new Error("RiffDB driver session closed");
-        if (!this.#disconnected && !this.#socket.destroyed)
-            return;
         if (this.#reconnecting !== undefined) {
             await this.#reconnecting;
             return;
         }
+        if (!this.#disconnected && !this.#socket.destroyed)
+            return;
         const task = (async () => {
-            const socket = createConnection({ path: this.#socketPath });
-            await new Promise((resolve, reject) => {
-                const onError = () => reject(new Error("RiffDB driver session failed"));
-                socket.once("connect", () => { socket.off("error", onError); resolve(); });
-                socket.once("error", onError);
-            });
+            const deadline = AbortSignal.timeout(DEFAULT_DEADLINE_MILLIS);
+            const socket = await openDriverSocket(this.#socketPath, deadline);
             if (this.#closed) {
                 socket.destroy();
                 throw new Error("RiffDB driver session closed");
@@ -234,10 +230,12 @@ export class DriverApplicationTransport {
             this.#socket = socket;
             this.#inputChunks.length = 0;
             this.#inputLength = 0;
-            this.#disconnected = false;
             this.#attachSocket(socket);
             try {
-                await this.#handshake();
+                await this.#handshake(deadline);
+                if (socket.destroyed || this.#closed)
+                    throw new Error("RiffDB driver session closed");
+                this.#disconnected = false;
             }
             catch (error) {
                 this.#disconnected = true;
@@ -255,7 +253,7 @@ export class DriverApplicationTransport {
             }
         }
     }
-    async #handshake() {
+    async #handshake(deadline) {
         const requestId = this.#requestId("handshake");
         const identity = this.#identity;
         const manifestHash = identity.applicationManifestHash ?? "";
@@ -282,7 +280,7 @@ export class DriverApplicationTransport {
             role,
             role_definition_hash: roleDefinitionHash,
             remote_identity_hash: remoteIdentityHash,
-        }, requestId);
+        }, requestId, deadline);
         const resolvedContractVersion = requiredPositiveBigInt(response.contract_version);
         if (response.type !== "handshake"
             || response.protocol_version !== DRIVER_PROTOCOL_VERSION
@@ -327,35 +325,53 @@ export class DriverApplicationTransport {
         };
         this.#identity = this.#resolvedIdentity;
     }
-    async #request(request, requestId, signal) {
+    async #request(request, requestId, deadline, operation, signal) {
         if (this.#closed || this.#socket.destroyed)
             throw new Error("RiffDB driver session closed");
         if (this.#pending.size >= MAX_PENDING_REQUESTS)
             throw new Error("RiffDB driver session is over capacity");
         if (signal?.aborted === true)
             throw new Error("RiffDB driver request was cancelled before submission");
+        if (deadline.aborted)
+            throw new Error("RiffDB driver request deadline elapsed before submission");
         const frame = encodeFrame(request);
-        let abort;
+        const socket = this.#socket;
+        const cancel = () => {
+            if (operation === undefined || socket.destroyed)
+                return;
+            socket.write(encodeFrame({
+                type: "cancel",
+                request_id: this.#requestId("cancel"),
+                target_request_id: requestId,
+            }));
+        };
+        let grace;
+        const abort = () => {
+            if (!this.#pending.has(requestId))
+                return;
+            cancel();
+            grace = setTimeout(() => {
+                this.#rejectRequest(requestId, new Error("RiffDB driver request was cancelled"));
+            }, CANCELLATION_GRACE_MILLIS);
+        };
+        const timeout = () => {
+            if (!this.#pending.has(requestId))
+                return;
+            if (grace === undefined)
+                cancel();
+            this.#rejectRequest(requestId, new Error("RiffDB driver request deadline elapsed"));
+        };
         const response = new Promise((resolve, reject) => {
-            this.#pending.set(requestId, { resolve, reject });
-            if (signal !== undefined) {
-                abort = () => {
-                    if (!this.#pending.has(requestId) || this.#closed)
-                        return;
-                    const cancelId = this.#requestId("cancel");
-                    this.#socket.write(encodeFrame({
-                        type: "cancel",
-                        request_id: cancelId,
-                        target_request_id: requestId,
-                    }));
-                };
-                signal.addEventListener("abort", abort, { once: true });
-            }
-            this.#socket.write(frame, (error) => {
+            this.#pending.set(requestId, {
+                resolve,
+                reject: (error, uncertain) => reject(uncertain && operation !== undefined ? outcomeUnknown(operation) : error),
+            });
+            deadline.addEventListener("abort", timeout, { once: true });
+            signal?.addEventListener("abort", abort, { once: true });
+            socket.write(frame, (error) => {
                 if (error === null || error === undefined)
                     return;
-                this.#pending.delete(requestId);
-                reject(new Error("RiffDB driver session failed"));
+                this.#rejectRequest(requestId, new Error("RiffDB driver session failed"));
             });
         });
         try {
@@ -365,9 +381,18 @@ export class DriverApplicationTransport {
             return value;
         }
         finally {
-            if (signal !== undefined && abort !== undefined)
-                signal.removeEventListener("abort", abort);
+            deadline.removeEventListener("abort", timeout);
+            signal?.removeEventListener("abort", abort);
+            if (grace !== undefined)
+                clearTimeout(grace);
         }
+    }
+    #rejectRequest(requestId, error) {
+        const pending = this.#pending.get(requestId);
+        if (pending === undefined)
+            return;
+        this.#pending.delete(requestId);
+        pending.reject(error, true);
     }
     #receive(chunk) {
         if (this.#closed || chunk.length === 0)
@@ -489,9 +514,9 @@ export class DriverApplicationTransport {
         }
         this.#inputLength -= count;
     }
-    #fail(error) {
+    #fail(error, uncertain = false) {
         for (const pending of this.#pending.values())
-            pending.reject(error);
+            pending.reject(error, uncertain);
         this.#pending.clear();
     }
     #requestId(kind) {
@@ -500,8 +525,49 @@ export class DriverApplicationTransport {
         return value;
     }
 }
+function outcomeUnknown(operation) {
+    return new DriverApplicationError({
+        code: "RDB-UNCERTAIN-0101", category: "uncertainty", operation, symbolPath: [],
+        message: "command outcome is not yet known", retryability: "not_retryable",
+        recoveryAction: "resolve_with_same_idempotency_key", outcomeUncertain: true,
+    });
+}
+async function openDriverSocket(path, deadline) {
+    const socket = createConnection({ path });
+    try {
+        await waitForDriver(new Promise((resolve, reject) => {
+            const onError = () => reject(new Error("RiffDB driver session failed"));
+            socket.once("error", onError);
+            socket.once("connect", () => { socket.off("error", onError); resolve(); });
+        }), deadline);
+        return socket;
+    }
+    catch (error) {
+        socket.destroy();
+        throw error;
+    }
+}
+async function waitForDriver(pending, deadline, signal) {
+    const control = signal === undefined ? deadline : AbortSignal.any([deadline, signal]);
+    let abort;
+    try {
+        return await Promise.race([pending, new Promise((_resolve, reject) => {
+                abort = () => reject(new Error(deadline.aborted
+                    ? "RiffDB driver request deadline elapsed before submission"
+                    : "RiffDB driver request was cancelled before submission"));
+                if (control.aborted)
+                    abort();
+                else
+                    control.addEventListener("abort", abort, { once: true });
+            })]);
+    }
+    finally {
+        if (abort !== undefined)
+            control.removeEventListener("abort", abort);
+    }
+}
 function lowerOptions(options) {
-    const deadline = options.deadlineMillis ?? 30_000;
+    const deadline = options.deadlineMillis ?? DEFAULT_DEADLINE_MILLIS;
     const attempts = options.maximumAttempts ?? 3;
     if (!Number.isInteger(deadline) || deadline < 1 || deadline > 300_000
         || !Number.isInteger(attempts) || attempts < 1 || attempts > 10

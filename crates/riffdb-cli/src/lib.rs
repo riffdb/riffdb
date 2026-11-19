@@ -20,7 +20,7 @@ mod output;
 mod project;
 mod readiness_diagnostics;
 mod runner;
-pub mod saga;
+mod saga;
 mod scaffold;
 mod telemetry;
 mod value;

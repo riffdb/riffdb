@@ -1743,6 +1743,27 @@ impl ServiceHarness {
         )
     }
 
+    pub(crate) fn budget_mutation_snapshot(
+        &self,
+        sequence: CommitSequence,
+    ) -> AuthoritativeCommitSnapshot {
+        self.database.commit_snapshot_in_partition(
+            sequence,
+            vec![AffectedEntityView::new(
+                self.database.budget_entity_key(0),
+                EntityVersion::first(),
+            )],
+            Vec::new(),
+            riffdb_types::hash_partition_key(self.database.partition.as_bytes()),
+        )
+    }
+
+    pub(crate) fn install_streamable_event_catalog(&self) {
+        let source = include_str!("../../grpc/fixtures/budget_streamable.riff");
+        let catalog = AuditDatabase::create_from_source(source.to_owned()).active_catalog;
+        self.ports.replace_active_catalog(catalog);
+    }
+
     pub(crate) fn commit_snapshot_with_incomplete_affected_key(
         &self,
         sequence: CommitSequence,
@@ -2081,15 +2102,6 @@ impl AuditDatabase {
         additional_commands: usize,
         include_reimport_command: bool,
     ) -> Self {
-        let scope = new_database_scope();
-        let path = scope.path().join("database.redb");
-        let mut store = RedbStore::open(&path).expect("create service harness database");
-        assert_eq!(
-            store
-                .initialize_database(database_id())
-                .expect("initialize service harness database"),
-            DatabaseInitializationResult::Installed(database_id())
-        );
         let mut source = if with_index {
             BUDGET_SOURCE.replacen(
                 "    invariant non_negative:",
@@ -2119,6 +2131,19 @@ impl AuditDatabase {
                 1,
             );
         }
+        Self::create_from_source(source)
+    }
+
+    fn create_from_source(source: String) -> Self {
+        let scope = new_database_scope();
+        let path = scope.path().join("database.redb");
+        let mut store = RedbStore::open(&path).expect("create service harness database");
+        assert_eq!(
+            store
+                .initialize_database(database_id())
+                .expect("initialize service harness database"),
+            DatabaseInitializationResult::Installed(database_id())
+        );
         let checked_bundle = ValidatedContractBundle::from_compiler_bundle(
             compile_contract_source(&source).expect("compile budget contract"),
         )
@@ -2266,6 +2291,21 @@ impl AuditDatabase {
         affected_entities: Vec<AffectedEntityView>,
         events: Vec<DurableEventView>,
     ) -> AuthoritativeCommitSnapshot {
+        self.commit_snapshot_in_partition(
+            sequence,
+            affected_entities,
+            events,
+            PartitionKeyHash::from_bytes([0xa3; 32]),
+        )
+    }
+
+    fn commit_snapshot_in_partition(
+        &self,
+        sequence: CommitSequence,
+        affected_entities: Vec<AffectedEntityView>,
+        events: Vec<DurableEventView>,
+        partition_hash: PartitionKeyHash,
+    ) -> AuthoritativeCommitSnapshot {
         let bundle = self.active_catalog.bundle();
         let command = bundle
             .bundle()
@@ -2306,7 +2346,7 @@ impl AuditDatabase {
                 None,
             ),
             LogicalTime::new(timestamp(BASE_SECONDS + 40)),
-            PartitionKeyHash::from_bytes([0xa3; 32]),
+            partition_hash,
             Vec::new(),
             affected_entities,
             events,
@@ -4019,6 +4059,38 @@ struct OutboxPermit {
     shared: Arc<HarnessPortState>,
 }
 
+struct EmptyEventReplayPermit;
+
+impl
+    PortCapacityPermit<
+        riffdb_service::AuthoritativeEventReplayRequest,
+        riffdb_service::AuthoritativeEventReplayPage,
+        AuthoritativeReadError,
+    > for EmptyEventReplayPermit
+{
+    fn submit(
+        self: Box<Self>,
+        _request: riffdb_service::AuthoritativeEventReplayRequest,
+    ) -> Result<
+        PortReceipt<riffdb_service::AuthoritativeEventReplayPage, AuthoritativeReadError>,
+        PortAdmissionError,
+    > {
+        let page = riffdb_catalog::SymbolicEventReplayPage::from_policy_filtered_parts(
+            Vec::new(),
+            None,
+            riffdb_storage_api::EventRouteUpperFenceV1::Inclusive(EventId::new(
+                CommitSequence::first(),
+                0,
+            )),
+        );
+        let (sender, receipt) = port_completion_channel();
+        sender.complete(Ok(
+            riffdb_service::AuthoritativeEventReplayPage::unrestricted(page),
+        ));
+        Ok(receipt)
+    }
+}
+
 fn record_operation(shared: &HarnessPortState, operation: &'static str) {
     shared
         .operation_calls
@@ -4717,6 +4789,21 @@ impl AuthoritativeReadPort for HarnessPorts {
         Box::pin(async move { Ok(Box::new(ApplicationHeadPermit { shared }) as _) })
     }
 
+    fn reserve_replay_events<'a>(
+        &'a self,
+        _control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        riffdb_service::BoxPortCapacityPermit<
+            riffdb_service::AuthoritativeEventReplayRequest,
+            riffdb_service::AuthoritativeEventReplayPage,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        Box::pin(async { Ok(Box::new(EmptyEventReplayPermit) as _) })
+    }
+
     fn reserve_read_entity<'a>(
         &'a self,
         _control: &'a RequestControl,
@@ -5261,7 +5348,7 @@ pub(crate) struct EmptyQueryExecutor;
 /// engine scan reports that later pages exist.
 #[derive(Default)]
 pub(crate) struct ContinuedEmptyQueryExecutor {
-    calls: std::sync::atomic::AtomicU64,
+    pub(crate) calls: std::sync::atomic::AtomicU64,
 }
 
 impl riffdb_query_executor::QueryExecutionPort for ContinuedEmptyQueryExecutor {
@@ -5335,9 +5422,7 @@ impl riffdb_query_executor::QueryExecutionPort for ContinuedEmptyQueryExecutor {
                 })
             }
         }
-        let application_head = self
-            .calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let application_head = 2 * self.calls.fetch_add(1, Ordering::Relaxed);
         riffdb_query_executor::execute_page_in_snapshot(
             program,
             parameters,

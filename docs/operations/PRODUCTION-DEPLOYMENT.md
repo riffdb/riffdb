@@ -167,6 +167,15 @@ cargo riffdb bootstrap --user --renew
 riffdb capability rotate <CAPABILITY_UUIDV7> --credential-output <PATH> --revoke-old
 ```
 
+When using a JSON request with `riffdb capability bootstrap` or
+`riffdb capability create`, the CLI puts permissions into canonical order
+and removes duplicate entries before sending the request.
+
+Role provisioning can proceed when a primary's only degraded health component
+is replication, its followers have acknowledged the application frontier, and
+the reported lag is solely administrative. The CLI still checks the selected
+database and authentication audience before binding the role.
+
 ### Rerun and Binary Rollback Limits
 
 Re-running `cargo riffdb install` validates ownership, modes, non-symlink paths,

@@ -232,6 +232,22 @@ fn storage_source_import_and_type_inventory_is_exact() {
         imports,
         BTreeMap::from([
             (
+                "riffdb/storage/v1/consumer_v2.proto".to_owned(),
+                vec!["riffdb/storage/v1/consumer_v1.proto"],
+            ),
+            (
+                "riffdb/storage/v1/projection_state_v2.proto".to_owned(),
+                vec!["riffdb/storage/v1/projection.proto"],
+            ),
+            (
+                "riffdb/storage/v1/service_audit_v4.proto".to_owned(),
+                vec![
+                    "riffdb/storage/v1/audit.proto",
+                    "riffdb/storage/v1/common.proto",
+                    "riffdb/storage/v1/service_audit_v3.proto",
+                ],
+            ),
+            (
                 "riffdb/storage/v1/authoritative_catalog_transition_v1.proto".to_owned(),
                 vec![
                     "riffdb/storage/v1/common.proto",
@@ -640,7 +656,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.message_type.len())
             .sum::<usize>(),
-        230,
+        235,
         "exact top-level semantic messages, StoredEnvelope and registry support"
     );
     assert_eq!(
@@ -649,7 +665,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.enum_type.len())
             .sum::<usize>(),
-        30
+        32
     );
     assert!(
         descriptors
@@ -669,9 +685,9 @@ fn storage_source_import_and_type_inventory_is_exact() {
 
 #[test]
 fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
-    assert_eq!(CURRENT_RECORD_SCHEMA_COUNT, 105);
-    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 128);
-    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 105);
+    assert_eq!(CURRENT_RECORD_SCHEMA_COUNT, 108);
+    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 131);
+    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 108);
     assert_eq!(
         CURRENT_RECORD_SCHEMAS
             .iter()
@@ -794,6 +810,9 @@ fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
     readable_names.push("riffdb.storage.v1.StoredPromotionAdministrationV2".to_owned());
     readable_names.push("riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1".to_owned());
     readable_names.push("riffdb.storage.v1.StoredSourceInheritanceAdministrationV1".to_owned());
+    readable_names.push("riffdb.storage.v1.StoredEventConsumerV2".to_owned());
+    readable_names.push("riffdb.storage.v1.ServiceAuditRecordV4".to_owned());
+    readable_names.push("riffdb.storage.v1.StoredProjectionStateV2".to_owned());
     let mut writable_names = legacy_names.clone();
     writable_names[8] = format!("riffdb.storage.v1.{}", INDEX_V2_RECORD.0);
     writable_names[9] = "riffdb.storage.v1.StoredIndexGenerationV2".to_owned();
@@ -887,6 +906,9 @@ fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
     writable_names.push("riffdb.storage.v1.StoredPromotionAdministrationV2".to_owned());
     writable_names.push("riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1".to_owned());
     writable_names.push("riffdb.storage.v1.StoredSourceInheritanceAdministrationV1".to_owned());
+    writable_names.push("riffdb.storage.v1.StoredEventConsumerV2".to_owned());
+    writable_names.push("riffdb.storage.v1.ServiceAuditRecordV4".to_owned());
+    writable_names.push("riffdb.storage.v1.StoredProjectionStateV2".to_owned());
 
     assert_eq!(
         READABLE_RECORD_SCHEMAS
@@ -1251,8 +1273,8 @@ fn columnar_control_v1_freezes_numeric_registry_and_bounds() {
 #[test]
 fn generated_registry_fixtures_freeze_exact_membership_and_hashes() {
     let legacy = registry_fixture_entries(LEGACY_REGISTRY_FIXTURE, 26);
-    let readable = registry_fixture_entries(READABLE_REGISTRY_FIXTURE, 128);
-    let writable = registry_fixture_entries(WRITABLE_REGISTRY_FIXTURE, 105);
+    let readable = registry_fixture_entries(READABLE_REGISTRY_FIXTURE, 131);
+    let writable = registry_fixture_entries(WRITABLE_REGISTRY_FIXTURE, 108);
 
     assert_eq!(legacy, readable[..legacy.len()]);
     assert_eq!(
@@ -1483,6 +1505,8 @@ fn tag_67_successor_registry_digest_is_frozen() {
         .filter(|schema| {
             schema.compact_tag() <= 67
                 && !(schema.compact_tag() == 22 && schema.schema_revision() >= 3)
+                && !(schema.compact_tag() == 24 && schema.schema_revision() >= 2)
+                && !(schema.compact_tag() == 45 && schema.schema_revision() >= 2)
                 && !(matches!(schema.compact_tag(), 54 | 55) && schema.schema_revision() >= 6)
                 && !(schema.compact_tag() == 60 && schema.schema_revision() >= 2)
                 && !(schema.compact_tag() == 30 && schema.schema_revision() >= 2)
@@ -1600,6 +1624,7 @@ fn semantic_optional_wire_presence_is_exact() {
         "OutboxDeadLetterV1.last_safe_error",
         "OutboxRetryMetadataV1.last_safe_error",
         "ProjectionFailureV1.at_sequence",
+        "ProjectionMeanAccumulatorV1.currency",
         "ProjectionSourceDualFrontierV1.application_sequence",
         "ProjectionSourceDualFrontierV1.administration_sequence",
         "ProjectionSourcePublicationBindingV1.predecessor",
@@ -1608,6 +1633,7 @@ fn semantic_optional_wire_presence_is_exact() {
         "ServiceAuditRecordV1.approval_id",
         "ServiceAuditRecordV2.approval_id",
         "ServiceAuditRecordV3.approval_id",
+        "ServiceAuditRecordV4.approval_id",
         "StoredAdmittedProvenanceClaimsV1.approval_id",
         "StoredAdmittedProvenanceClaimsV1.reason",
         "StoredAdmittedProvenanceClaimsV1.source_commit",
@@ -1915,12 +1941,14 @@ fn closed_oneof_and_enum_registries_are_exact() {
             ("ExecutionFailureCodeV1", "EXECUTION_FAILURE_CODE_UNSPECIFIED=0,EXECUTION_FAILURE_CODE_ARITHMETIC_FAULT=1,EXECUTION_FAILURE_CODE_RESOURCE_LIMIT=2,EXECUTION_FAILURE_CODE_UNIQUE_CONFLICT=3"),
             ("ProjectionFailureCodeV1", "PROJECTION_FAILURE_CODE_UNSPECIFIED=0,PROJECTION_FAILURE_CODE_ARITHMETIC_OVERFLOW=1,PROJECTION_FAILURE_CODE_MALFORMED_DURABLE_EVENT=2,PROJECTION_FAILURE_CODE_MISSING_COMMIT=3,PROJECTION_FAILURE_CODE_PLAN_OR_SCHEMA_UNAVAILABLE=4,PROJECTION_FAILURE_CODE_PROJECTION_STATE_INTEGRITY=5,PROJECTION_FAILURE_CODE_HARD_LIMIT_EXCEEDED=6"),
             ("ProjectionLifecycleV1", "PROJECTION_LIFECYCLE_UNSPECIFIED=0,PROJECTION_LIFECYCLE_BUILDING=1,PROJECTION_LIFECYCLE_CATCHING_UP=2,PROJECTION_LIFECYCLE_READY=3,PROJECTION_LIFECYCLE_DEGRADED=4,PROJECTION_LIFECYCLE_REBUILDING=5,PROJECTION_LIFECYCLE_INVALID=6"),
+            ("ProjectionMeanDomainV1", "PROJECTION_MEAN_DOMAIN_UNSPECIFIED=0,PROJECTION_MEAN_DOMAIN_I64=1,PROJECTION_MEAN_DOMAIN_U64=2,PROJECTION_MEAN_DOMAIN_I32=3,PROJECTION_MEAN_DOMAIN_U32=4,PROJECTION_MEAN_DOMAIN_DECIMAL=5,PROJECTION_MEAN_DOMAIN_MONEY=6"),
             ("PublishedApplyModeV1", "PUBLISHED_APPLY_MODE_UNSPECIFIED=0,PUBLISHED_APPLY_MODE_ENABLED=1,PUBLISHED_APPLY_MODE_SUSPENDED=2"),
             ("RetentionAdministrationActionV1", "RETENTION_ADMINISTRATION_ACTION_V1_UNSPECIFIED=0,RETENTION_ADMINISTRATION_ACTION_V1_PROJECTION_DETACH=1,RETENTION_ADMINISTRATION_ACTION_V1_PROJECTION_REATTACH=2"),
             ("RetentionHoldKindV1", "RETENTION_HOLD_KIND_V1_UNSPECIFIED=0,RETENTION_HOLD_KIND_V1_OPERATOR=1,RETENTION_HOLD_KIND_V1_PROJECTION_DETACH=2"),
             ("RevocationReasonCodeV1", "REVOCATION_REASON_CODE_UNSPECIFIED=0,REVOCATION_REASON_CODE_REQUESTED=1,REVOCATION_REASON_CODE_REPLACED=2,REVOCATION_REASON_CODE_SUSPECTED_COMPROMISE=3,REVOCATION_REASON_CODE_POLICY_CHANGE=4"),
             ("ServiceAuditPhaseV1", "SERVICE_AUDIT_PHASE_UNSPECIFIED=0,SERVICE_AUDIT_PHASE_STARTED=1,SERVICE_AUDIT_PHASE_SUCCEEDED=2,SERVICE_AUDIT_PHASE_DENIED=3,SERVICE_AUDIT_PHASE_CANCELLED=4,SERVICE_AUDIT_PHASE_FAILED=5,SERVICE_AUDIT_PHASE_OUTCOME_UNCERTAIN=6"),
             ("ServiceIngressKindV1", "SERVICE_INGRESS_KIND_UNSPECIFIED=0,SERVICE_INGRESS_KIND_GRPC=1,SERVICE_INGRESS_KIND_MCP_HTTP=2,SERVICE_INGRESS_KIND_IN_PROCESS_TEST_COMPARISON=3"),
+            ("ServiceIngressKindV2", "SERVICE_INGRESS_KIND_V2_UNSPECIFIED=0,SERVICE_INGRESS_KIND_V2_GRPC=1,SERVICE_INGRESS_KIND_V2_MCP_HTTP=2,SERVICE_INGRESS_KIND_V2_IN_PROCESS_TEST_COMPARISON=3,SERVICE_INGRESS_KIND_V2_REST_HTTP=4"),
             ("ServiceOperationV1", "SERVICE_OPERATION_UNSPECIFIED=0,SERVICE_OPERATION_VALIDATE_CONTRACT=1,SERVICE_OPERATION_EXPLAIN_COMMAND=2,SERVICE_OPERATION_DEPLOY_CONTRACT=3,SERVICE_OPERATION_GET_ACTIVE_CONTRACT=4,SERVICE_OPERATION_GET_CONTRACT_VERSION=5,SERVICE_OPERATION_EXECUTE_COMMAND=6,SERVICE_OPERATION_RESOLVE_COMMAND_OUTCOME=7,SERVICE_OPERATION_GET_ENTITY=8,SERVICE_OPERATION_SCAN_INDEX=9,SERVICE_OPERATION_QUERY_PROJECTION=10,SERVICE_OPERATION_GET_PROJECTION_STATUS=11,SERVICE_OPERATION_GET_COMMIT=12,SERVICE_OPERATION_SCAN_COMMITS=13,SERVICE_OPERATION_SUBSCRIBE_TO_COMMITS=14,SERVICE_OPERATION_TRACE_PROVENANCE=15,SERVICE_OPERATION_GET_HEALTH=16,SERVICE_OPERATION_GET_STATISTICS=17,SERVICE_OPERATION_CREATE_CAPABILITY=18,SERVICE_OPERATION_REVOKE_CAPABILITY=19,SERVICE_OPERATION_LIST_PENDING_OUTBOX_DELIVERIES=20,SERVICE_OPERATION_DISCOVER_COMMAND_TOOLS=21,SERVICE_OPERATION_DISCOVER_RESOURCES=22,SERVICE_OPERATION_DESCRIBE_CONTRACT=23,SERVICE_OPERATION_CHECK_QUERY=24,SERVICE_OPERATION_EXPLAIN_QUERY=25,SERVICE_OPERATION_EXECUTE_QUERY=26,SERVICE_OPERATION_DEPLOY_QUERY_MODULE=27"),
             ("StoredCleanCloseLifecycleStateV1", "STORED_CLEAN_CLOSE_LIFECYCLE_STATE_V1_UNSPECIFIED=0,STORED_CLEAN_CLOSE_LIFECYCLE_STATE_V1_DIRTY=1,STORED_CLEAN_CLOSE_LIFECYCLE_STATE_V1_CLEAN=2"),
             ("StoredCommandAuditMemberV1", "STORED_COMMAND_AUDIT_MEMBER_UNSPECIFIED=0,STORED_COMMAND_AUDIT_MEMBER_STARTED=1,STORED_COMMAND_AUDIT_MEMBER_TERMINAL=2"),

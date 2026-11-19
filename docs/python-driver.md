@@ -345,3 +345,7 @@ publishes them. Maintainers can run the same focused checks with:
 ./scripts/build-python-distributions --check
 ./scripts/test-python-platform-matrix
 ```
+
+Generated synchronous and asynchronous clients expose saga start, get, await,
+cancel, and resume methods. Both direct TLS and the driver socket use the same
+compiled saga. Retain the caller-owned start key with the input for retries.

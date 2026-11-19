@@ -84,7 +84,7 @@ hash causes the driver handshake to fail closed.
 
 ```toml
 [driver]
-socket = "/tmp/riffdb-driver-a1b2c3d4.sock"
+socket = "/run/user/1000/riffdb/driver.sock"
 
 [[applications]]
 lock_file = "/srv/todos/riffdb.application.lock.json"
@@ -109,6 +109,16 @@ tls_server_name = "riffdb.internal"
 pool_connections = 4
 streams_per_connection = 64
 ```
+
+Create the socket parent directory with mode `0700` before starting the host.
+Use the runtime directory for the account running the host.
+
+Under `[remote]`, optional `standby_endpoints` and `read_replica_endpoints`
+each accept up to four HTTPS endpoints in preference order. The standby list
+supplies alternative endpoints for routing after a role change. The read
+replica list supplies endpoints for eligible reads that satisfy the request's
+freshness requirements. Both lists use the configured TLS trust root and server
+name. The host checks each endpoint against the same exact application identities.
 
 When a configured `credential_file` is rotated atomically on disk
 (`riffdb application deploy --replace-role-credential` or
@@ -216,6 +226,21 @@ commit claim. Cancelling or timing out a command after submission reports
 `outcome_uncertain: true` and prescribes resolution with the same idempotency
 identity. It never reports that the command failed merely because the local
 caller stopped waiting.
+This includes contextual reaction actions that dispatch compiled commands.
+Their recovery uses the original causation token and command input.
+
+Go and TypeScript also report `RDB-UNCERTAIN-0101` if the local socket drops
+after a command was submitted. A later call can reconnect after verifying the
+replacement session identity. For command recovery, reuse the original
+idempotency key and input.
+
+TypeScript bounds its local invocation and reconnect wait with
+`deadlineMillis`. Initial connection and handshake are jointly bounded at
+30 seconds. After submission, an explicit abort sends cancellation and waits
+up to one second for the driver's checked response, within the invocation
+deadline.
+The driver accepts operation deadlines up to 300 seconds. Its verified remote
+channels give that deadline time to elapse before the transport ceiling.
 
 Rust task cancellation also releases the local in-flight request registration
 and pool admission. Dropping a batch releases its parent registration and

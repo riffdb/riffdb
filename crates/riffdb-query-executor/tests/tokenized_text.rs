@@ -296,6 +296,7 @@ fn fuzzy_bm25_snippets_and_hybrid_rrf_execute_through_compiled_plan() {
         TokenizedMatchKindV1::Fuzzy(1),
         TokenizedRankingV1::HybridRrfV1 {
             vector_field: vec_field,
+            vector_metric: riffdb_types::DistanceMetric::Euclidean,
             snippets: true,
         },
         8,
@@ -385,4 +386,271 @@ fn fuzzy_bm25_snippets_and_hybrid_rrf_execute_through_compiled_plan() {
         "expected highlighted snippet in title, got: {}",
         snippet_title.as_str()
     );
+}
+
+#[test]
+fn hybrid_rrf_respects_declared_vector_metric_and_fuzzy_uses_adr0339_attenuation() {
+    use riffdb_projection::TokenizedTextMutationV1;
+    use riffdb_query_executor::execute_tokenized_text_with_vector_v1;
+    use riffdb_types::{CanonicalVector, FieldId};
+
+    let vec_field = FieldId::new(3).unwrap();
+    let cfg = riffdb_projection::TokenizedTextConfigV1::new(
+        [7; 32],
+        riffdb_types::TextAnalyzerV1::EnglishStemV1,
+        vec![
+            riffdb_projection::TokenizedTextFieldV1::new(field(1), 4).unwrap(),
+            riffdb_projection::TokenizedTextFieldV1::new(field(2), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut prov = riffdb_projection::TokenizedTextPartitionIndexV1::new(
+        cfg,
+        riffdb_types::PartitionKeyHash::from_bytes([9; 32]),
+        generation(),
+    );
+    let make_row = |id: u64, title: &str, body: &str, v: [f32; 4]| {
+        let out = CanonicalRecord::new(vec![
+            (
+                field(1),
+                riffdb_types::CanonicalValue::string(title).unwrap(),
+            ),
+            (
+                field(2),
+                riffdb_types::CanonicalValue::string(body).unwrap(),
+            ),
+            (
+                vec_field,
+                riffdb_types::CanonicalValue::Vector(CanonicalVector::new(v.to_vec()).unwrap()),
+            ),
+        ])
+        .unwrap();
+        TokenizedTextMutationV1::upsert(
+            key(id),
+            vec![(field(1), title.to_owned()), (field(2), body.to_owned())],
+            out,
+        )
+        .unwrap()
+    };
+
+    // Query = [1, 0, 0, 0]
+    // Doc 1: "alpha" (1x), vec [1.05, 0.2, 0, 0] -> best Euclidean (0.206), DotProduct = 1.05, Cosine > 0
+    // Doc 2: "alpha" (1x), vec [5.0, 0.0, 0, 0]  -> worst Euclidean (4.0), best DotProduct = 5.0, best Cosine = 0.0
+    // Doc 3: "alpha alpha alpha" (3x, BM25 rank 0), vec [0.0, 1.0, 0, 0] -> orthogonal (worst Dot/Cos, mid Euclid)
+    // Wait: give Doc 1 BM25 rank 2 (shortest/least), Doc 2 BM25 rank 1, Doc 3 BM25 rank 0? Even simpler:
+    // Give Doc 1 and Doc 2 identical BM25 (both have "alpha"), and give Doc 2 key(2) vs Doc 1 key(1),
+    // PLUS Doc 3 with "alpha beta" (lower BM25 due to length):
+    // Actually give Doc 1 slightly LESS BM25 than Doc 2? Wait:
+    // If Doc 1 has BM25 rank 1 (title="alpha", body="x y z") and Doc 2 has BM25 rank 0 (title="alpha alpha", body="x"):
+    // - Under Euclidean: Doc 1 is vec rank 0 (score 1/61 + 1/62), Doc 2 is vec rank 1 (score 1/62 + 1/61) -> TIE -> key(1) wins!
+    // - Under DotProduct & Cosine: Doc 2 is vec rank 0 AND BM25 rank 0 (score 2/61) -> Doc 2 STRICTLY wins!
+    // Even stronger (no tie at all): 3 docs!
+    // Doc 1: BM25 rank 0 ("alpha alpha alpha"), vec [0.0, 10.0, 0, 0] (worst Euclid, worst Dot, worst Cos) -> wait
+    // Doc 1: BM25 rank 1 ("alpha"), vec [1.05, 0.1, 0, 0] (Euclid rank 0 -> 1/61+1/62; Dot/Cos rank 1 -> 1/62+1/62)
+    // Doc 2: BM25 rank 1? No, BM25 rank 2 ("alpha filler filler filler"), vec [5.0, 0.0, 0, 0] (Euclid rank 2; Dot/Cos rank 0)
+    // Let's compare Doc 1 (key 1) vs Doc 2 (key 2) with Doc 1 having vec [5.0, 0, 0, 0] and Doc 2 having vec [1.05, 0.1, 0, 0],
+    // both with identical text ("alpha") so Doc 1 has BM25 rank 0 and Doc 2 has BM25 rank 1:
+    // - Under DotProduct / Cosine: Doc 1 gets (bm25=0, vec=0) -> wins!
+    // - Under Euclidean: Doc 2 gets (bm25=1, vec=0), Doc 1 gets (bm25=0, vec=1) -> swap roles with key 1 = [1.05, 0.1] and key 2 = [5.0, 0.0] and give key 2 higher BM25 ("alpha alpha"):
+    //   Wait: if key 1 has ("alpha alpha", [1.05, 0.1]) (BM25=0, Euclid=0 -> 2/61, Dot/Cos=1 -> 1/61+1/62)
+    //   and key 2 has ("alpha", [5.0, 0.0]) -> better: key 1 has ("alpha filler filler", [1.05, 0.1]) (BM25=1),
+    //   key 2 has ("alpha", [5.0, 0.0]) (BM25=0) ->
+    //   Under Euclidean: key 1 = (bm25=1, vec=0), key 2 = (bm25=0, vec=1) -> TIE, key(1) comes FIRST!
+    //   Under DotProduct & Cosine: key 2 = (bm25=0, vec=0) -> STRICTLY beats key 1 (bm25=1, vec=1), so key(2) comes FIRST!
+    prov.apply(
+        sequence(1),
+        &[
+            make_row(1, "alpha filler filler", "filler", [1.05, 0.1, 0.0, 0.0]),
+            make_row(2, "alpha", "", [5.0, 0.0, 0.0, 0.0]),
+        ],
+    )
+    .unwrap();
+
+    let build_desc = || {
+        riffdb_types::ProjectionProviderDescriptorV1::new(
+            riffdb_types::ProjectionProviderKindV1::TokenizedText,
+            riffdb_types::ProjectionProviderPostureV1::Exact,
+            riffdb_types::ProjectionProviderCapabilitiesV1::CANDIDATE
+                | riffdb_types::ProjectionProviderCapabilitiesV1::FILTER
+                | riffdb_types::ProjectionProviderCapabilitiesV1::ORDER
+                | riffdb_types::ProjectionProviderCapabilitiesV1::WINDOW
+                | riffdb_types::ProjectionProviderCapabilitiesV1::OUTPUT,
+            riffdb_types::ProjectionProviderPolicyModeV1::PartitionAligned,
+            riffdb_types::ProjectionProviderStaticBoundsV1 {
+                max_candidates: 64,
+                max_output_rows: 64,
+                max_measures: 0,
+                max_input_bytes: 1_024,
+                max_work_units: 1_024,
+                max_state_bytes_per_row: 65_536,
+                max_diagnostic_bytes: 1_024,
+                retained_epochs: 4,
+                max_catchup_lag: 16,
+                max_epoch_lease_steps: 64,
+            },
+            riffdb_types::ProjectionProviderStateIdentityV1::new(
+                std::num::NonZeroU32::new(1).unwrap(),
+                riffdb_types::TOKENIZED_TEXT_PROVIDER_STATE_SCHEMA_HASH_V1,
+            ),
+        )
+        .unwrap()
+    };
+
+    let build_plan = |metric: riffdb_types::DistanceMetric| {
+        riffdb_query_ir::TokenizedTextPlanV1::new(
+            riffdb_types::EntityTypeId::first(),
+            riffdb_types::IndexId::first(),
+            [7; 32],
+            riffdb_types::TextAnalyzerV1::EnglishStemV1,
+            vec![
+                riffdb_query_ir::TokenizedTextPlanFieldV1::new(field(1), 4).unwrap(),
+                riffdb_query_ir::TokenizedTextPlanFieldV1::new(field(2), 1).unwrap(),
+            ],
+            TokenizedMatchKindV1::Conjunction,
+            TokenizedRankingV1::HybridRrfV1 {
+                vector_field: vec_field,
+                vector_metric: metric,
+                snippets: false,
+            },
+            8,
+            64,
+            64,
+            build_desc(),
+            riffdb_riffql_syntax::Span { start: 0, end: 10 },
+        )
+        .unwrap()
+    };
+
+    let q = [1.0_f32, 0.0, 0.0, 0.0];
+    let euclid_page = execute_tokenized_text_with_vector_v1(
+        &build_plan(riffdb_types::DistanceMetric::Euclidean),
+        &prov,
+        generation(),
+        sequence(1),
+        "alpha",
+        Some(&q),
+        0,
+        10,
+    )
+    .unwrap();
+    let dot_plan = build_plan(riffdb_types::DistanceMetric::DotProduct);
+    let dot_page_0 = execute_tokenized_text_with_vector_v1(
+        &dot_plan,
+        &prov,
+        generation(),
+        sequence(1),
+        "alpha",
+        Some(&q),
+        0,
+        1,
+    )
+    .unwrap();
+    let dot_page_1 = execute_tokenized_text_with_vector_v1(
+        &dot_plan,
+        &prov,
+        generation(),
+        sequence(1),
+        "alpha",
+        Some(&q),
+        1,
+        1,
+    )
+    .unwrap();
+    let cos_page = execute_tokenized_text_with_vector_v1(
+        &build_plan(riffdb_types::DistanceMetric::Cosine),
+        &prov,
+        generation(),
+        sequence(1),
+        "alpha",
+        Some(&q),
+        0,
+        10,
+    )
+    .unwrap();
+
+    assert_eq!(euclid_page.rows()[0].key(), &key(1));
+    assert_eq!(euclid_page.rows()[1].key(), &key(2));
+    assert_eq!(
+        dot_page_0.rows()[0].key(),
+        &key(2),
+        "DotProduct must rank doc 2 first"
+    );
+    assert_eq!(
+        dot_page_1.rows()[0].key(),
+        &key(1),
+        "DotProduct page 2 must return doc 1 cleanly"
+    );
+    assert_eq!(
+        cos_page.rows()[0].key(),
+        &key(2),
+        "Cosine must rank doc 2 first"
+    );
+    assert_ne!(
+        build_plan(riffdb_types::DistanceMetric::Euclidean).to_canonical_bytes(),
+        build_plan(riffdb_types::DistanceMetric::DotProduct).to_canonical_bytes()
+    );
+
+    // D-03: Verify exact ADR-0339 fuzzy attenuation (100% / 75% / 50%).
+    // Doc 1 has 1 term at edit distance 1 ("abcdeg", weight = 75%).
+    // Doc 2 has 2 distinct terms at edit distance 2 ("abcdfg", "abcefg", weight = 50% + 50% = 100%).
+    // Under old buggy 2/3 & 1/3 decay, Doc 1 tied Doc 2 (2/3 == 2/3) and won by key(1) < key(2).
+    // Under ADR-0339 (75% & 50%), Doc 2 strictly beats Doc 1!
+    let mut fuzzy_prov = riffdb_projection::TokenizedTextPartitionIndexV1::new(
+        riffdb_projection::TokenizedTextConfigV1::new(
+            [8; 32],
+            riffdb_types::TextAnalyzerV1::EnglishStemV1,
+            vec![
+                riffdb_projection::TokenizedTextFieldV1::new(field(1), 1).unwrap(),
+                riffdb_projection::TokenizedTextFieldV1::new(field(2), 1).unwrap(),
+            ],
+        )
+        .unwrap(),
+        riffdb_types::PartitionKeyHash::from_bytes([9; 32]),
+        generation(),
+    );
+    fuzzy_prov
+        .apply(
+            sequence(1),
+            &[
+                make_row(1, "abcdeg zzzzzz", "", [0.0; 4]),
+                make_row(2, "abcdfg abcefg", "", [0.0; 4]),
+            ],
+        )
+        .unwrap();
+    let fuzzy_plan = riffdb_query_ir::TokenizedTextPlanV1::new(
+        riffdb_types::EntityTypeId::first(),
+        riffdb_types::IndexId::first(),
+        [8; 32],
+        riffdb_types::TextAnalyzerV1::EnglishStemV1,
+        vec![
+            riffdb_query_ir::TokenizedTextPlanFieldV1::new(field(1), 1).unwrap(),
+            riffdb_query_ir::TokenizedTextPlanFieldV1::new(field(2), 1).unwrap(),
+        ],
+        TokenizedMatchKindV1::Fuzzy(2),
+        TokenizedRankingV1::RiffBm25V1,
+        8,
+        64,
+        64,
+        build_desc(),
+        riffdb_riffql_syntax::Span { start: 0, end: 10 },
+    )
+    .unwrap();
+    let fuzzy_page = execute_tokenized_text_with_vector_v1(
+        &fuzzy_plan,
+        &fuzzy_prov,
+        generation(),
+        sequence(1),
+        "abcdef",
+        None,
+        0,
+        10,
+    )
+    .unwrap();
+    assert_eq!(fuzzy_page.exact_total(), 2);
+    assert_eq!(
+        fuzzy_page.rows()[0].key(),
+        &key(2),
+        "ADR-0339 50% + 50% = 100% must strictly outrank single 75% distance-1 match"
+    );
+    assert_eq!(fuzzy_page.rows()[1].key(), &key(1));
 }

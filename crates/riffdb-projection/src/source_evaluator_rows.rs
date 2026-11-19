@@ -109,7 +109,12 @@ impl SourceAdmittedProjectionCommitV1<'_> {
                     .schema()
                     .validate_measure_record(row.measures())
                     .map_err(|_| integrity())?;
-                self.evaluated.combine_with_prior(key, row.measures())?
+                // Source-mode `ProjectionSourceRowV1` does not carry exact mean accumulators;
+                // passing `&[]` fails closed on Mean-bearing incremental merges (`ADR-0360`).
+                let (combined, _) = self
+                    .evaluated
+                    .combine_with_prior(key, row.measures(), &[])?;
+                combined
             }
             None => delta.clone(),
         };

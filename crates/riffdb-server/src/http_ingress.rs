@@ -26,7 +26,10 @@ use axum::middleware::Next;
 use axum::routing::{get, post};
 use futures_util::stream::FuturesUnordered;
 use riffdb_api_grpc::DATABASE_METADATA_KEY;
-use riffdb_api_mcp::format_provenance_locator;
+use riffdb_api_mcp::{
+    McpRateLimitConfig, McpRateLimiter, McpRateTarget, SystemMcpRateClock,
+    format_provenance_locator,
+};
 use riffdb_auth::RetainedOpaqueCredential;
 use riffdb_config::ListenerBounds;
 use riffdb_errors::{PublicError, PublicErrorKind};
@@ -43,7 +46,7 @@ use riffdb_service::{
 };
 use riffdb_types::{
     CanonicalValue, ContractLineage, ContractVersion, CurrencyCode, DatabaseAlias, Date,
-    IdempotencyKey, MAX_DATABASES_PER_PROCESS, Timestamp,
+    IdempotencyKey, MAX_DATABASES_PER_PROCESS, ServiceOperationV1, Timestamp,
 };
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinError, JoinHandle};
@@ -70,8 +73,26 @@ pub(crate) struct HostedHttp {
 }
 
 #[derive(Clone)]
+struct HostedHttpDatabaseRoute {
+    deps: HostedHttpDependencies,
+    rate_limiter: Arc<McpRateLimiter<SystemMcpRateClock>>,
+}
+
+impl HostedHttpDatabaseRoute {
+    fn new(deps: HostedHttpDependencies) -> Self {
+        Self {
+            deps,
+            rate_limiter: Arc::new(McpRateLimiter::new(
+                SystemMcpRateClock::new(),
+                McpRateLimitConfig::poc_default(),
+            )),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct HostedHttpRoutes {
-    active: Arc<RwLock<BTreeMap<DatabaseAlias, HostedHttpDependencies>>>,
+    active: Arc<RwLock<BTreeMap<DatabaseAlias, HostedHttpDatabaseRoute>>>,
     configured: Arc<RwLock<BTreeSet<DatabaseAlias>>>,
     allow_remote_peers: bool,
     inflight_permits: Arc<Semaphore>,
@@ -95,7 +116,9 @@ struct DirectTlsHttpListener {
     acceptor: tokio_rustls::TlsAcceptor,
     handshake_timeout: Duration,
     idle_timeout: Duration,
+    pre_auth_timeout: Duration,
     permits: Arc<Semaphore>,
+    pre_auth_permits: Arc<Semaphore>,
     maximum_handshakes: usize,
     handshakes: FuturesUnordered<DirectTlsHttpHandshake>,
     accept_backoff: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -116,7 +139,11 @@ impl DirectTlsHttpListener {
             acceptor,
             handshake_timeout,
             idle_timeout,
+            pre_auth_timeout: crate::connection_auth::pre_auth_timeout(idle_timeout),
             permits: Arc::new(Semaphore::new(maximum_connections)),
+            pre_auth_permits: Arc::new(Semaphore::new(
+                crate::connection_auth::pre_auth_slot_limit(maximum_connections),
+            )),
             maximum_handshakes: maximum_connections,
             handshakes: FuturesUnordered::new(),
             accept_backoff: None,
@@ -128,9 +155,18 @@ impl DirectTlsHttpListener {
 struct PermittedTlsStream {
     inner: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    auth: Arc<crate::connection_auth::ConnectionAuthState>,
     idle_timeout: Duration,
     read_idle: Pin<Box<tokio::time::Sleep>>,
     write_idle: Pin<Box<tokio::time::Sleep>>,
+    pre_auth_read: Pin<Box<tokio::time::Sleep>>,
+    pre_auth_write: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl PermittedTlsStream {
+    fn auth_state(&self) -> Arc<crate::connection_auth::ConnectionAuthState> {
+        Arc::clone(&self.auth)
+    }
 }
 
 impl tokio::io::AsyncRead for PermittedTlsStream {
@@ -139,6 +175,12 @@ impl tokio::io::AsyncRead for PermittedTlsStream {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
+        if !self.auth.is_authenticated() && self.pre_auth_read.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-authentication deadline elapsed",
+            )));
+        }
         if self.read_idle.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -162,6 +204,12 @@ impl tokio::io::AsyncWrite for PermittedTlsStream {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        if !self.auth.is_authenticated() && self.pre_auth_write.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-authentication deadline elapsed",
+            )));
+        }
         if self.write_idle.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -200,6 +248,12 @@ impl tokio::io::AsyncWrite for PermittedTlsStream {
         cx: &mut std::task::Context<'_>,
         buffers: &[io::IoSlice<'_>],
     ) -> std::task::Poll<io::Result<usize>> {
+        if !self.auth.is_authenticated() && self.pre_auth_write.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-authentication deadline elapsed",
+            )));
+        }
         if self.write_idle.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -233,27 +287,44 @@ impl axum::serve::Listener for DirectTlsHttpListener {
                     match self.tcp.poll_accept(context) {
                         Poll::Ready(Ok((tcp_stream, peer_addr))) => {
                             let _ = tcp_stream.set_nodelay(true);
-                            let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+                            let (Ok(permit), Ok(pre_auth_permit)) = (
+                                Arc::clone(&self.permits).try_acquire_owned(),
+                                Arc::clone(&self.pre_auth_permits).try_acquire_owned(),
+                            ) else {
                                 drop(tcp_stream);
                                 continue;
                             };
                             let acceptor = self.acceptor.clone();
                             let timeout = self.handshake_timeout;
                             let idle_timeout = self.idle_timeout;
+                            let pre_auth_timeout = self.pre_auth_timeout;
                             self.handshakes.push(Box::pin(async move {
                                 match tokio::time::timeout(timeout, acceptor.accept(tcp_stream))
                                     .await
                                 {
-                                    Ok(Ok(tls_stream)) => Some((
-                                        PermittedTlsStream {
-                                            inner: tls_stream,
-                                            _permit: permit,
-                                            idle_timeout,
-                                            read_idle: Box::pin(tokio::time::sleep(idle_timeout)),
-                                            write_idle: Box::pin(tokio::time::sleep(idle_timeout)),
-                                        },
-                                        peer_addr,
-                                    )),
+                                    Ok(Ok(tls_stream)) => {
+                                        let pre_auth_deadline =
+                                            tokio::time::Instant::now() + pre_auth_timeout;
+                                        Some((
+                                            PermittedTlsStream {
+                                                inner: tls_stream,
+                                                _permit: permit,
+                                                auth: crate::connection_auth::ConnectionAuthState::unauthenticated(
+                                                    pre_auth_permit,
+                                                ),
+                                                idle_timeout,
+                                                read_idle: Box::pin(tokio::time::sleep(idle_timeout)),
+                                                write_idle: Box::pin(tokio::time::sleep(idle_timeout)),
+                                                pre_auth_read: Box::pin(tokio::time::sleep_until(
+                                                    pre_auth_deadline,
+                                                )),
+                                                pre_auth_write: Box::pin(tokio::time::sleep_until(
+                                                    pre_auth_deadline,
+                                                )),
+                                            },
+                                            peer_addr,
+                                        ))
+                                    }
                                     Ok(Err(_)) | Err(_) => None,
                                 }
                             }));
@@ -280,15 +351,21 @@ impl axum::serve::Listener for DirectTlsHttpListener {
     }
 }
 
-#[derive(Clone, Copy)]
-struct HttpPeerAddr(SocketAddr);
+#[derive(Clone)]
+struct HttpPeerAddr {
+    peer: SocketAddr,
+    auth: Option<Arc<crate::connection_auth::ConnectionAuthState>>,
+}
 
 impl
     axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
     for HttpPeerAddr
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Self(*stream.remote_addr())
+        Self {
+            peer: *stream.remote_addr(),
+            auth: None,
+        }
     }
 }
 
@@ -296,7 +373,10 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Dire
     for HttpPeerAddr
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, DirectTlsHttpListener>) -> Self {
-        Self(*stream.remote_addr())
+        Self {
+            peer: *stream.remote_addr(),
+            auth: Some(stream.io().auth_state()),
+        }
     }
 }
 
@@ -348,7 +428,10 @@ impl HostedHttp {
 
         let mut routes_map = BTreeMap::new();
         for (alias, deps) in dependencies {
-            if routes_map.insert(alias, deps).is_some() {
+            if routes_map
+                .insert(alias, HostedHttpDatabaseRoute::new(deps))
+                .is_some()
+            {
                 return Err(HostedHttpStartError::Routes);
             }
         }
@@ -392,6 +475,9 @@ impl HostedHttp {
         let application = Router::new()
             .merge(health_routes)
             .merge(database_routes)
+            .layer(axum::middleware::from_fn(
+                crate::telemetry_ingress::rest_http,
+            ))
             .layer(DefaultBodyLimit::max(
                 riffdb_service::MAX_SERVICE_COMMAND_REQUEST_BYTES,
             ))
@@ -486,7 +572,22 @@ impl HostedHttp {
             .active
             .write()
             .map_err(|_| HostedHttpStartError::Routes)?;
-        active.insert(alias.clone(), dependencies);
+        let rate_limiter = active
+            .get(alias)
+            .map(|existing| Arc::clone(&existing.rate_limiter))
+            .unwrap_or_else(|| {
+                Arc::new(McpRateLimiter::new(
+                    SystemMcpRateClock::new(),
+                    McpRateLimitConfig::poc_default(),
+                ))
+            });
+        active.insert(
+            alias.clone(),
+            HostedHttpDatabaseRoute {
+                deps: dependencies,
+                rate_limiter,
+            },
+        );
         Ok(())
     }
 
@@ -509,7 +610,7 @@ impl HostedHttp {
             .write()
             .map_err(|_| HostedHttpStartError::Routes)?;
         configured.insert(alias.clone());
-        active.insert(alias, dependencies);
+        active.insert(alias, HostedHttpDatabaseRoute::new(dependencies));
         Ok(())
     }
 
@@ -691,7 +792,7 @@ const fn decode_hex_nibble(byte: u8) -> Option<u8> {
 
 async fn admit_health_request(
     State(routes): State<HostedHttpRoutes>,
-    ConnectInfo(HttpPeerAddr(peer)): ConnectInfo<HttpPeerAddr>,
+    ConnectInfo(HttpPeerAddr { peer, auth }): ConnectInfo<HttpPeerAddr>,
     request: Request,
     next: Next,
 ) -> Response<Body> {
@@ -705,12 +806,12 @@ async fn admit_health_request(
             "service is over capacity",
         );
     };
-    next.run(request).await
+    crate::connection_auth::scope_connection_auth(auth, next.run(request)).await
 }
 
 async fn admit_and_authenticate_database_request(
     State(routes): State<HostedHttpRoutes>,
-    ConnectInfo(HttpPeerAddr(peer)): ConnectInfo<HttpPeerAddr>,
+    ConnectInfo(HttpPeerAddr { peer, auth }): ConnectInfo<HttpPeerAddr>,
     Path(path_params): Path<BTreeMap<String, String>>,
     request: Request,
     next: Next,
@@ -731,19 +832,25 @@ async fn admit_and_authenticate_database_request(
         return unauthorized_response();
     };
     let database = path_params.get("database").map(String::as_str);
-    let Some((_alias, deps)) = resolve_database_route(&routes, database) else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "database route not found",
-        );
+    let Some((_alias, route)) = resolve_database_route(&routes, database) else {
+        return unauthorized_response();
     };
+    let deps = route.deps;
     let Ok(principal) = deps
         .authenticator
         .authenticate(retained.borrow(), &deps.authentication)
     else {
         return unauthorized_response();
     };
+    if let Some(auth) = auth {
+        auth.mark_authenticated();
+    }
+    let operation = rest_database_route_operation(&path_params);
+    if let Some(response) =
+        admit_rest_post_authentication(&route.rate_limiter, &principal, operation)
+    {
+        return response;
+    }
 
     if parts.method == Method::POST {
         match validate_declared_http_body_length(&parts.headers) {
@@ -847,13 +954,10 @@ async fn handle_health(
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
     });
-    let Some((alias, deps)) = resolve_database_route(&routes, selected_db.as_deref()) else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "database route not found",
-        );
+    let Some((alias, route)) = resolve_database_route(&routes, selected_db.as_deref()) else {
+        return unauthorized_response();
     };
+    let deps = route.deps;
 
     let Ok(principal) = deps
         .authenticator
@@ -861,6 +965,13 @@ async fn handle_health(
     else {
         return unauthorized_response();
     };
+    if let Some(response) = admit_rest_post_authentication(
+        &route.rate_limiter,
+        &principal,
+        ServiceOperationV1::GetHealth,
+    ) {
+        return response;
+    }
 
     let Ok((ctx, _cancel)) = build_request_context(&deps, principal) else {
         return json_error(
@@ -1452,10 +1563,41 @@ async fn resolve_outcome_candidates(
     Ok(candidates)
 }
 
+fn rest_database_route_operation(path_params: &BTreeMap<String, String>) -> ServiceOperationV1 {
+    if path_params.contains_key("command") {
+        ServiceOperationV1::ExecuteCommand
+    } else if path_params.contains_key("query") {
+        ServiceOperationV1::ExecuteQuery
+    } else {
+        ServiceOperationV1::ResolveCommandOutcome
+    }
+}
+
+fn admit_rest_post_authentication(
+    rate_limiter: &McpRateLimiter<SystemMcpRateClock>,
+    principal: &riffdb_auth::AuthenticatedPrincipal,
+    operation: ServiceOperationV1,
+) -> Option<Response<Body>> {
+    rate_limiter
+        .admit_hosted_post_authentication(
+            principal.principal_id().clone(),
+            principal.tenant_scope().clone(),
+            McpRateTarget::Service(operation),
+        )
+        .err()
+        .map(|_| {
+            json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "overloaded",
+                "service is over capacity",
+            )
+        })
+}
+
 fn resolve_database_route(
     routes: &HostedHttpRoutes,
     requested: Option<&str>,
-) -> Option<(DatabaseAlias, HostedHttpDependencies)> {
+) -> Option<(DatabaseAlias, HostedHttpDatabaseRoute)> {
     let singleton = routes
         .configured
         .read()
@@ -1464,13 +1606,13 @@ fn resolve_database_route(
     match requested {
         Some(raw) => {
             let alias = DatabaseAlias::new(raw).ok()?;
-            let deps = active.get(&alias)?.clone();
-            Some((alias, deps))
+            let route = active.get(&alias)?.clone();
+            Some((alias, route))
         }
         None if singleton => active
             .iter()
             .next()
-            .map(|(alias, deps)| (alias.clone(), deps.clone())),
+            .map(|(alias, route)| (alias.clone(), route.clone())),
         None => None,
     }
 }
@@ -1640,7 +1782,8 @@ fn build_request_context(
         .checked_add(HOSTED_HTTP_CALL_TIMEOUT)
         .ok_or(())?;
     let (control, cancellation) = RequestControl::new(deadline);
-    let context = RequestContext::from_authenticated_mcp_http(request_id, principal, control, None);
+    let context =
+        RequestContext::from_authenticated_rest_http(request_id, principal, control, None);
     Ok((context, cancellation))
 }
 
@@ -2642,7 +2785,7 @@ extent_profile = "compact"
                                     v1::capability_permission::Permission::ExecuteNamedQuery(
                                         v1::NamedQueryPermission {
                                             contract_lineage: "HttpIngressItems".to_owned(),
-                                            query_module_hash: module_hash,
+                                            query_module_hash: module_hash.clone(),
                                             query_name: "GetItem".to_owned(),
                                         },
                                     ),
@@ -2830,6 +2973,137 @@ extent_profile = "compact"
         assert_eq!(recovered["commit_sequence"], 1);
         assert_eq!(recovered["output"]["item"]["title"], "Widget");
 
+        // 8. Isolated per-caller post-authentication rate limiting (`ADR-0361`)
+        let created_cap_b = admin_client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: generate_request_id().expect("req id").into_bytes().to_vec(),
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: generate_capability_id()
+                        .expect("cap id b")
+                        .into_bytes()
+                        .to_vec(),
+                    principal_id: "http-app-client-b".to_owned(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    audiences: vec![audience.to_owned()],
+                    requested_lifetime_seconds: 3_600,
+                    grant: Some(v1::CapabilityGrant {
+                        tenant_scope: Some(v1::TenantScope {
+                            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                        }),
+                        partition_scope: Some(v1::PartitionScope {
+                            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                        }),
+                        permissions: vec![
+                            v1::CapabilityPermission {
+                                permission: Some(
+                                    v1::capability_permission::Permission::ReadContract(
+                                        v1::Unit {},
+                                    ),
+                                ),
+                            },
+                            v1::CapabilityPermission {
+                                permission: Some(
+                                    v1::capability_permission::Permission::ReadEntity(
+                                        v1::LineageScopedStableId {
+                                            contract_lineage: "HttpIngressItems".to_owned(),
+                                            stable_id: 1,
+                                        },
+                                    ),
+                                ),
+                            },
+                            v1::CapabilityPermission {
+                                permission: Some(
+                                    v1::capability_permission::Permission::ExecuteNamedQuery(
+                                        v1::NamedQueryPermission {
+                                            contract_lineage: activated_contract
+                                                .contract_lineage
+                                                .clone(),
+                                            query_module_hash: module_hash.clone(),
+                                            query_name: "GetItem".to_owned(),
+                                        },
+                                    ),
+                                ),
+                            },
+                        ],
+                        field_visibility: vec![v1::EntityFieldVisibility {
+                            contract_lineage: "HttpIngressItems".to_owned(),
+                            entity_type_id: 1,
+                            field_ids: vec![1, 2, 3, 4],
+                            secret_field_ids: Vec::new(),
+                        }],
+                        max_scan_rows: 100,
+                        approval_required: Vec::new(),
+                        row_policy: None,
+                        export: None,
+                        reimport: None,
+                        vector_inspection: None,
+                    }),
+                },
+                &admin_auth,
+            )
+            .await
+            .expect("create second app capability");
+        let Some(v1::create_capability_response::Result::Normal(normal_b)) = created_cap_b.result
+        else {
+            panic!("expected normal capability result for caller B");
+        };
+        let Some(v1::normal_create_capability_result::Result::Created(token_b)) = normal_b.result
+        else {
+            panic!("expected created capability token for caller B");
+        };
+        let bearer_header_b = format!("Bearer {}", token_b.token);
+
+        let mut saw_rate_limited = false;
+        for _ in 0..=riffdb_api_mcp::MCP_POST_AUTH_MAX_BURST + 2 {
+            let (status, _, body) = send_http_json(
+                http_addr,
+                "POST",
+                "/v1/databases/default/queries/active/GetItem",
+                &[("Authorization", &bearer_header)],
+                query_body,
+            )
+            .await;
+            if status == 429 {
+                assert_eq!(body["error"]["code"], "overloaded");
+                saw_rate_limited = true;
+                break;
+            }
+            assert_eq!(status, 200, "unexpected non-429 response: {body}");
+        }
+        assert!(
+            saw_rate_limited,
+            "exhausting caller A post-auth burst must return 429 overloaded"
+        );
+        let (status_b, _, query_res_b) = send_http_json(
+            http_addr,
+            "POST",
+            "/v1/databases/default/queries/active/GetItem",
+            &[("Authorization", &bearer_header_b)],
+            query_body,
+        )
+        .await;
+        assert_eq!(
+            status_b, 200,
+            "caller B quota must remain isolated from caller A: {query_res_b}"
+        );
+        // Trigger a denied REST command by caller B so standalone ServiceAuditRecordV4
+        // (in addition to succeeded command-capsule audit records) is persisted and
+        // re-read after store reopen.
+        let (denied_status_b, _, denied_body_b) = send_http_json(
+            http_addr,
+            "POST",
+            "/v1/databases/default/commands/CreateItem",
+            &[
+                ("Authorization", &bearer_header_b),
+                ("Idempotency-Key", "idem-http-denied-b"),
+            ],
+            cmd_body,
+        )
+        .await;
+        assert_eq!(denied_status_b, 403, "caller B lacks InvokeCommand");
+        assert_eq!(denied_body_b["error"]["code"], "authorization_denied");
+
         drop(admin_client);
         let _ = grpc_stop_tx.send(());
         let _ = grpc_task.await;
@@ -2842,6 +3116,116 @@ extent_profile = "compact"
             let _ = running.begin_transport_shutdown();
         }
         provisioned.shutdown().await.expect("shutdown graph");
+        drop(hosted_http);
+        drop(grpc_app);
+
+        // 9. Reopen durable store through full startup validation and prove REST
+        // requests persisted distinct `ServiceIngressKindV1::RestHttp` audit records
+        // alongside gRPC records (`ADR-0361`).
+        use riffdb_storage_api::{StructuralEvidenceOpen as _, StructuralEvidenceSession as _};
+        let reopened = riffdb_storage_redb::RedbStore::open(&db_path).expect("reopen redb store");
+        let key_id = riffdb_types::DigestKeyId::new(1).expect("key id 1");
+        let readable_key = riffdb_storage_api::ReadableDigestKey::v1(key_id);
+        let inputs = riffdb_storage_api::StartupValidationInputs::new(
+            started_at,
+            riffdb_storage_api::ReadableCapabilityDigestInventory::new(vec![readable_key])
+                .expect("cap inventory"),
+            riffdb_storage_api::ReadableIdempotencyDigestInventory::new(vec![readable_key])
+                .expect("idem inventory"),
+        );
+        let mut session = reopened
+            .begin_structural_evidence(inputs)
+            .expect("begin structural evidence on reopened store");
+        let limit = riffdb_storage_api::EvidencePageLimit::new(64).expect("evidence limit");
+        let mut cursor = riffdb_storage_api::StructuralEvidenceCursor::start(
+            session.database_id(),
+            session.open_session_id(),
+        );
+        let structural_end = loop {
+            match session
+                .read_structural_evidence(cursor, limit)
+                .expect("read structural evidence page")
+            {
+                riffdb_storage_api::StructuralEvidencePage::Page { next, .. } => cursor = next,
+                riffdb_storage_api::StructuralEvidencePage::ExactEnd(end) => break end,
+            }
+        };
+        let (_, historical_end) = riffdb_catalog::validate_catalog_history(&mut session)
+            .expect("validate catalog history")
+            .into_parts();
+        let riffdb_storage_api::StructuralOpenOutcome::Clean(opened) = session
+            .finish(structural_end, historical_end)
+            .expect("finish reopened startup evidence")
+        else {
+            panic!("expected clean reopen of mixed gRPC + REST audit store");
+        };
+        let (_, _, _, dormant) = opened.into_parts();
+        let ports = dormant
+            .into_operational_after_catalog_validation()
+            .expect("activate reopened operational ports");
+        let mut saw_grpc = false;
+        let mut saw_rest_command_succeeded = false;
+        let mut saw_rest_command_denied = false;
+        let mut after = None;
+        loop {
+            let scan = riffdb_storage_api::AdministrationAuditReader::scan_administration_audit(
+                &ports,
+                riffdb_storage_api::AdministrationAuditScanRequest::new(
+                    after,
+                    riffdb_storage_api::StorageScanLimit::new(64).expect("scan limit"),
+                ),
+            )
+            .expect("read reopened administration audit page");
+            let (records, next_after) = match scan {
+                riffdb_storage_api::AdministrationAuditScan::Page {
+                    records,
+                    next_after,
+                    ..
+                } => (records, Some(next_after)),
+                riffdb_storage_api::AdministrationAuditScan::ExactEnd { records } => {
+                    (records, None)
+                }
+            };
+            for item in &records {
+                if let riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(record) =
+                    item.value()
+                {
+                    assert_ne!(
+                        record.ingress(),
+                        riffdb_types::ServiceIngressKindV1::McpHttp,
+                        "REST HTTP ingress must never be recorded as McpHttp"
+                    );
+                    if record.ingress() == riffdb_types::ServiceIngressKindV1::Grpc {
+                        saw_grpc = true;
+                    }
+                    if record.ingress() == riffdb_types::ServiceIngressKindV1::RestHttp
+                        && record.operation() == ServiceOperationV1::ExecuteCommand
+                    {
+                        match record.phase() {
+                            riffdb_types::ServiceAuditPhaseV1::Succeeded => {
+                                saw_rest_command_succeeded = true;
+                            }
+                            riffdb_types::ServiceAuditPhaseV1::Denied => {
+                                saw_rest_command_denied = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            match next_after {
+                Some(seq) => after = Some(seq),
+                None => break,
+            }
+        }
+        assert!(
+            saw_grpc,
+            "expected gRPC service audit records in mixed chain"
+        );
+        assert!(
+            saw_rest_command_succeeded && saw_rest_command_denied,
+            "expected RestHttp audit records for both succeeded command capsule and denied standalone ServiceAuditRecordV4 (succeeded={saw_rest_command_succeeded}, denied={saw_rest_command_denied})"
+        );
     }
 
     // req: API-001, NET-001, SEC-001

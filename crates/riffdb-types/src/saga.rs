@@ -121,13 +121,21 @@ impl SagaLifecycleStatusV1 {
         )
     }
 
+    /// Whether background workers or inline awaiters may automatically claim this
+    /// saga without an explicit `ResumeSaga` call (`ADR-0334` §5, F-53).
+    ///
+    /// Once a `BlockedRetryable` saga reaches `MAX_SAGA_RETRY_COUNT_V1`, automatic
+    /// retries stop while preserving the exact pending invocation for explicit resume.
+    #[must_use]
+    pub const fn is_auto_claimable(self, retry_count: u8) -> bool {
+        self.is_claimable()
+            && !(matches!(self, Self::BlockedRetryable) && retry_count >= MAX_SAGA_RETRY_COUNT_V1)
+    }
+
     /// Whether `resume_saga` may transition this saga back to active execution.
     #[must_use]
     pub const fn is_resumable(self) -> bool {
-        matches!(
-            self,
-            Self::BlockedRetryable | Self::BlockedAuthority | Self::CompensationFailed
-        )
+        matches!(self, Self::BlockedRetryable | Self::BlockedAuthority)
     }
 
     /// Stable symbolic status name.
@@ -1471,6 +1479,8 @@ pub enum SagaAdmissionStorageOutcomeV1 {
     Replayed(Box<StoredSagaInstanceV1>),
     /// An existing saga instance used the same admission idempotency key with different plan or input bytes.
     ConflictingIdempotencyKey(Box<StoredSagaInstanceV1>),
+    /// This caller-supplied saga identifier is unavailable for a new admission.
+    ConflictingInstanceId,
 }
 
 /// Expected revision and optional fencing token for fenced compare-and-swap transitions.

@@ -1305,6 +1305,7 @@ const fn ingress_label(ingress: ServiceIngressKindV1) -> &'static str {
         ServiceIngressKindV1::Grpc => "grpc",
         ServiceIngressKindV1::McpHttp => "mcp_http",
         ServiceIngressKindV1::InProcessTestComparison => "in_process_test_comparison",
+        ServiceIngressKindV1::RestHttp => "rest_http",
     }
 }
 

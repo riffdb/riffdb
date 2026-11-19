@@ -53,6 +53,7 @@ impl SagaAdmissionIndexKey {
 struct SagaScheduleEntry {
     partition_hash: u64,
     lifecycle_status: SagaLifecycleStatusV1,
+    retry_count: u8,
     next_wakeup_at: Timestamp,
     saga_id: SagaId,
 }
@@ -62,9 +63,14 @@ impl SagaScheduleEntry {
         Self {
             partition_hash: instance.partition_hash(),
             lifecycle_status: instance.lifecycle_status(),
+            retry_count: instance.retry_count(),
             next_wakeup_at: instance.next_wakeup_at(),
             saga_id: instance.saga_id(),
         }
+    }
+
+    const fn is_auto_claimable(&self) -> bool {
+        self.lifecycle_status.is_auto_claimable(self.retry_count)
     }
 }
 
@@ -100,7 +106,7 @@ impl SagaIndexState {
 
     fn has_due_candidate(&self, now: Timestamp) -> bool {
         self.active_by_id.values().any(|(entry, lease_expires_at)| {
-            entry.lifecycle_status.is_claimable()
+            entry.is_auto_claimable()
                 && entry.next_wakeup_at <= now
                 && lease_expires_at.is_none_or(|expires| expires <= now)
         })
@@ -109,13 +115,13 @@ impl SagaIndexState {
     fn has_claimable_saga(&self) -> bool {
         self.active_by_id
             .values()
-            .any(|(entry, _)| entry.lifecycle_status.is_claimable())
+            .any(|(entry, _)| entry.is_auto_claimable())
     }
 
     fn next_claimable_wakeup_at(&self) -> Option<Timestamp> {
         self.active_by_id
             .values()
-            .filter(|(entry, _)| entry.lifecycle_status.is_claimable())
+            .filter(|(entry, _)| entry.is_auto_claimable())
             .map(|(entry, lease_expires_at)| match lease_expires_at {
                 Some(expires) if *expires > entry.next_wakeup_at => *expires,
                 _ => entry.next_wakeup_at,
@@ -134,7 +140,7 @@ impl SagaIndexState {
         }
         let mut selected = Vec::with_capacity(max_claims);
         let is_due = |entry: &SagaScheduleEntry| -> bool {
-            if !entry.lifecycle_status.is_claimable() || entry.next_wakeup_at > now {
+            if !entry.is_auto_claimable() || entry.next_wakeup_at > now {
                 return false;
             }
             self.active_by_id
@@ -539,11 +545,9 @@ impl RedbOperationalPorts {
         while !guard.pending.is_empty() {
             let batch_size = guard.pending.len().min(MAX_GROUPED_WRITE_TRANSITIONS);
             let mut batch = guard.pending.drain(..batch_size).collect();
-            let mut cached_state = guard.cached_state.take();
             drop(guard);
 
-            let restored_state =
-                self.execute_saga_write_batch(&coord, &mut batch, &mut cached_state);
+            let restored_state = self.execute_saga_write_batch(&coord, &mut batch);
 
             guard = coord
                 .state
@@ -564,9 +568,8 @@ impl RedbOperationalPorts {
         &self,
         coord: &SagaStoreCoordinator,
         batch: &mut Vec<Arc<SagaBatchItem>>,
-        cached_state: &mut Option<SagaMemoryState>,
     ) -> Option<SagaMemoryState> {
-        match self.execute_saga_write_batch_inner(coord, batch, cached_state) {
+        match self.execute_saga_write_batch_inner(coord, batch) {
             Ok(mem_state) => Some(mem_state),
             Err(err) => {
                 Self::fail_batch(batch, &err);
@@ -579,7 +582,6 @@ impl RedbOperationalPorts {
         &self,
         coord: &SagaStoreCoordinator,
         batch: &mut Vec<Arc<SagaBatchItem>>,
-        cached_state: &mut Option<SagaMemoryState>,
     ) -> Result<SagaMemoryState, StorageError> {
         let journaled = self.standard_writer_journal_enabled();
         let access = if journaled {
@@ -588,7 +590,7 @@ impl RedbOperationalPorts {
             self.begin_attributed_write(ChangelogAttributionV3::ApplicationInstallationCampaign)?
         };
 
-        {
+        let cached_state = {
             let mut guard = coord
                 .state
                 .lock()
@@ -598,9 +600,12 @@ impl RedbOperationalPorts {
                 .len()
                 .min(MAX_GROUPED_WRITE_TRANSITIONS - batch.len());
             batch.extend(guard.pending.drain(..queued));
-        }
+            // Keep the committed index available while waiting to acquire the
+            // native mutation gate. The writer owns it only after admission.
+            guard.cached_state.take()
+        };
 
-        let mut mem_state = match cached_state.take() {
+        let mut mem_state = match cached_state {
             Some(state) => state,
             None => self.load_saga_memory_state()?,
         };
@@ -693,20 +698,15 @@ impl RedbOperationalPorts {
         mutation_count: &mut usize,
     ) -> Result<Option<SagaAdmissionStorageOutcomeV1>, StorageError> {
         let admission_key = SagaAdmissionIndexKey::from_instance(instance);
-        let existing_id = mem_state
+        let indexed = mem_state
             .index
             .by_admission_key
             .get(&admission_key)
-            .copied()
-            .or_else(|| Some(instance.saga_id()));
-        let existing_instance = if let Some(existing_id) = existing_id {
-            if let Some(cached) = mem_state.sagas_by_id.get(&existing_id).cloned() {
-                Some(cached)
-            } else {
-                Self::read_saga_in_write(access, existing_id)?
-            }
-        } else {
-            None
+            .copied();
+        let existing_id = indexed.unwrap_or_else(|| instance.saga_id());
+        let existing_instance = match mem_state.sagas_by_id.get(&existing_id) {
+            Some(cached) => Some(cached.clone()),
+            None => Self::read_saga_in_write(access, existing_id)?,
         };
         if let Some(existing) = existing_instance {
             if existing.database_id() == instance.database_id()
@@ -726,6 +726,12 @@ impl RedbOperationalPorts {
                     SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(Box::new(existing)),
                 ));
             }
+            if indexed.is_none() {
+                return Ok(Some(SagaAdmissionStorageOutcomeV1::ConflictingInstanceId));
+            }
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        if indexed.is_some() {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
 
@@ -796,7 +802,9 @@ impl RedbOperationalPorts {
             let Some(current) = current else {
                 continue;
             };
-            if !current.lifecycle_status().is_claimable()
+            if !current
+                .lifecycle_status()
+                .is_auto_claimable(current.retry_count())
                 || current.next_wakeup_at() > now
                 || current
                     .lease()
@@ -1582,5 +1590,149 @@ mod tests {
             restored_terminal.step_ledger()[0].outcome_payload_bytes(),
             expected_terminal.step_ledger()[0].outcome_payload_bytes()
         );
+    }
+
+    // req: WF-005
+    #[test]
+    fn saga_stops_auto_claiming_at_max_retry_count_and_preserves_pending_invocation_for_resume() {
+        use super::SagaIndexState;
+        use riffdb_types::{CommandId, PendingStepInvocationV1, SagaStepDirectionV1};
+        let base = sample_saga(0x61, "retry-cap-key", 11, b"{}".to_vec());
+        let now = Timestamp::new(1_700_000_000, 0).expect("ts");
+        let pending = PendingStepInvocationV1::new(
+            0,
+            SagaStepDirectionV1::Forward,
+            CommandId::new(1).expect("cmd"),
+            base.contract_lineage().clone(),
+            base.contract_version(),
+            base.contract_bundle_hash(),
+            PlanHash::from_bytes([0x33; 32]),
+            b"{\"qty\":1}".to_vec(),
+            base.tenant_scope().clone(),
+            base.delegated_actor_id().clone(),
+            IdempotencyKey::new("step-idem-0").expect("step idem"),
+        )
+        .expect("pending");
+
+        let mut index = SagaIndexState::empty();
+        // Below MAX_SAGA_RETRY_COUNT_V1 (7 < 8): auto-claimable.
+        let retry_7 = StoredSagaInstanceV1::new(
+            base.saga_id(),
+            base.database_id(),
+            base.environment().clone(),
+            base.tenant_scope().clone(),
+            base.contract_lineage().clone(),
+            base.contract_version(),
+            base.contract_bundle_hash(),
+            base.saga_plan_hash(),
+            base.saga_name().to_owned(),
+            base.execution_role().to_owned(),
+            base.delegated_actor_id().clone(),
+            base.partition_hash(),
+            base.caller_idempotency_key().clone(),
+            base.retained_authority().clone(),
+            base.revision(),
+            base.fencing_token(),
+            SagaLifecycleStatusV1::BlockedRetryable,
+            0,
+            false,
+            riffdb_types::MAX_SAGA_RETRY_COUNT_V1 - 1,
+            now,
+            None,
+            base.saga_input_bytes().to_vec(),
+            Some(pending.clone()),
+            Vec::new(),
+            None,
+            Some("transient".to_owned()),
+            now,
+            now,
+        )
+        .expect("retry 7");
+        index.upsert(&retry_7);
+        assert!(index.has_claimable_saga());
+        assert_eq!(
+            index.select_due_candidate_ids(now, 4, 0),
+            vec![base.saga_id()]
+        );
+
+        // At MAX_SAGA_RETRY_COUNT_V1 (8): automatic claiming stops while pending_invocation remains intact.
+        let retry_8 = StoredSagaInstanceV1::new(
+            base.saga_id(),
+            base.database_id(),
+            base.environment().clone(),
+            base.tenant_scope().clone(),
+            base.contract_lineage().clone(),
+            base.contract_version(),
+            base.contract_bundle_hash(),
+            base.saga_plan_hash(),
+            base.saga_name().to_owned(),
+            base.execution_role().to_owned(),
+            base.delegated_actor_id().clone(),
+            base.partition_hash(),
+            base.caller_idempotency_key().clone(),
+            base.retained_authority().clone(),
+            base.revision().checked_next().unwrap(),
+            base.fencing_token(),
+            SagaLifecycleStatusV1::BlockedRetryable,
+            0,
+            false,
+            riffdb_types::MAX_SAGA_RETRY_COUNT_V1,
+            now,
+            None,
+            base.saga_input_bytes().to_vec(),
+            Some(pending.clone()),
+            Vec::new(),
+            None,
+            Some("transient".to_owned()),
+            now,
+            now,
+        )
+        .expect("retry 8");
+        index.upsert(&retry_8);
+        assert!(!index.has_claimable_saga());
+        assert!(index.select_due_candidate_ids(now, 4, 0).is_empty());
+        assert_eq!(retry_8.pending_invocation(), Some(&pending));
+        assert!(retry_8.lifecycle_status().is_resumable());
+
+        // Explicit resume resets retry_count to 0 and makes the exact pending invocation claimable again.
+        let resumed = StoredSagaInstanceV1::new(
+            base.saga_id(),
+            base.database_id(),
+            base.environment().clone(),
+            base.tenant_scope().clone(),
+            base.contract_lineage().clone(),
+            base.contract_version(),
+            base.contract_bundle_hash(),
+            base.saga_plan_hash(),
+            base.saga_name().to_owned(),
+            base.execution_role().to_owned(),
+            base.delegated_actor_id().clone(),
+            base.partition_hash(),
+            base.caller_idempotency_key().clone(),
+            base.retained_authority().clone(),
+            retry_8.revision().checked_next().unwrap(),
+            base.fencing_token().checked_next().unwrap(),
+            SagaLifecycleStatusV1::RunningForward,
+            0,
+            false,
+            0,
+            now,
+            None,
+            base.saga_input_bytes().to_vec(),
+            Some(pending.clone()),
+            Vec::new(),
+            None,
+            None,
+            now,
+            now,
+        )
+        .expect("resumed");
+        index.upsert(&resumed);
+        assert!(index.has_claimable_saga());
+        assert_eq!(
+            index.select_due_candidate_ids(now, 4, 0),
+            vec![base.saga_id()]
+        );
+        assert_eq!(resumed.pending_invocation(), Some(&pending));
     }
 }

@@ -57,7 +57,7 @@ use crate::{
     },
     hosted_session::{
         HostedSessionManager, MAX_HOSTED_MCP_SESSION_ID_BYTES, McpMonotonicClock,
-        RmcpSessionIdSource,
+        RmcpSessionIdSource, observe_session_capacity,
     },
     service_backend::{HostedServiceInvocation, HostedServiceMcpBackend},
 };
@@ -687,7 +687,16 @@ where
             parts.extensions.insert(rendezvous.clone());
         }
         let request = Request::from_parts(parts, Full::new(body));
-        let response = self.inner.handle(request).await;
+        let response = if session_id.is_none() {
+            let (response, capacity_refused) =
+                observe_session_capacity(self.inner.handle(request)).await;
+            if capacity_refused {
+                return rejection(StatusCode::TOO_MANY_REQUESTS, allowed_origin, None);
+            }
+            response
+        } else {
+            self.inner.handle(request).await
+        };
         wrap_sdk_response(HostedSdkResponse {
             response,
             retained,

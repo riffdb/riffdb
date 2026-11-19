@@ -578,14 +578,24 @@ impl StableApplicationClient {
     /// Connects the application-only facade through mandatory explicit TLS
     /// trust and exact peer-name verification.
     pub async fn connect_verified_tls(config: &TlsClientConfig) -> Result<Self, ClientError> {
-        Ok(Self {
-            inner: RiffDbClient::connect_verified_tls(config).await?,
-            scripted: None,
-            peer_token: Arc::new(()),
-            pinned_contract: None,
-            startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
-            topology: None,
-        })
+        Ok(Self::from_client(
+            RiffDbClient::connect_verified_tls(config).await?,
+        ))
+    }
+
+    /// Connects with verified TLS and a caller-owned remote request ceiling.
+    ///
+    /// The ceiling must be positive and at most 310 seconds. Driver hosts
+    /// use a higher remote ceiling so their own checked invocation deadline
+    /// governs submitted operations.
+    pub async fn connect_verified_tls_with_request_timeout(
+        config: &TlsClientConfig,
+        request_timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        let inner = crate::VerifiedTlsConnector::new(config.clone())?
+            .connect_with_request_timeout(request_timeout)
+            .await?;
+        Ok(Self::from_client(inner))
     }
 
     /// Connects the application facade from one bounded loopback cleartext URI
@@ -619,8 +629,12 @@ impl StableApplicationClient {
     /// Constructs the application facade over an existing channel.
     #[must_use]
     pub fn from_channel(channel: Channel) -> Self {
+        Self::from_client(RiffDbClient::from_channel(channel))
+    }
+
+    fn from_client(inner: RiffDbClient) -> Self {
         Self {
-            inner: RiffDbClient::from_channel(channel),
+            inner,
             scripted: None,
             peer_token: Arc::new(()),
             pinned_contract: None,
@@ -1871,10 +1885,12 @@ impl BatchCheckpointState {
     }
 }
 
-/// Records one independent batch item result and advances the contiguous checkpoint.
+/// Records one independent batch item result and advances the contiguous successful checkpoint.
 ///
-/// Checkpoint advances over every terminal result (Ok or Err). Callers must only
-/// invoke this after any same-key re-entry for the item has finished.
+/// Checkpoint advances only over contiguous successful (`Ok`) results (F-62),
+/// matching `riffdb-driverd`, Go, Python, and TypeScript. Failed or uncertain
+/// items stop checkpoint advancement while remaining in `items` for inspection
+/// and same-key recovery.
 fn record_generated_batch_item_completion<T, F>(
     index: usize,
     result: Result<TypedCommandResult<T>, GeneratedExecutionError>,
@@ -1886,9 +1902,11 @@ fn record_generated_batch_item_completion<T, F>(
     F: FnMut(GeneratedBatchProgress),
 {
     state.completed += 1;
-    state.completed_after_checkpoint.insert(index);
-    while state.completed_after_checkpoint.remove(&state.checkpoint) {
-        state.checkpoint += 1;
+    if result.is_ok() {
+        state.completed_after_checkpoint.insert(index);
+        while state.completed_after_checkpoint.remove(&state.checkpoint) {
+            state.checkpoint += 1;
+        }
     }
     items.push(GeneratedBatchItem { index, result });
     report_progress(GeneratedBatchProgress {
@@ -5164,8 +5182,9 @@ mod tests {
         record_generated_batch_item_completion(1, err, total, &mut state, &mut items, &mut |p| {
             progress.push(p.checkpoint)
         });
-        assert_eq!(state.checkpoint, 3);
-        assert_eq!(progress, vec![0, 1, 3]);
+        assert_eq!(state.checkpoint, 1);
+        assert_eq!(state.completed, 3);
+        assert_eq!(progress, vec![0, 1, 1]);
         assert_eq!(items.len(), 3);
         assert!(
             items

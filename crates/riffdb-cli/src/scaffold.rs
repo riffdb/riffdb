@@ -274,10 +274,10 @@ pub(crate) fn generate_project_application_offline(
         }
         return Ok(compiled.role_coverage);
     }
-    if application_contract_version(source_path)? != 1 {
+    let compiled = compile_symbolic_application(source_path)?;
+    if compiled.lock.contract_version().get() != 1 && compiled.lock.migrations().is_empty() {
         return Err(ScaffoldError::IdentityMismatch);
     }
-    let compiled = compile_symbolic_application(source_path)?;
     publish_compiled_project_lock(source_path, &compiled, selected)?;
     Ok(compiled.role_coverage)
 }
@@ -2156,6 +2156,71 @@ fn compile_symbolic_application_mode(
     )
 }
 
+struct OfflineMigrationParent<'a> {
+    declaration: &'a riffdb_query_module::ApplicationSourceMigration,
+    bundle: ContractBundle,
+    migration_source: String,
+}
+
+fn offline_migration_parent<'a>(
+    root: &Path,
+    source: &'a ApplicationSourceManifest,
+) -> Result<Option<OfflineMigrationParent<'a>>, ScaffoldError> {
+    let mut selected: Option<OfflineMigrationParent<'_>> = None;
+    for declared in source.migrations() {
+        let migration_source = read_workspace_text(
+            root,
+            declared.source(),
+            riffdb_contract_ir::MAX_MIGRATION_SOURCE_BYTES_V1,
+        )?;
+        let document =
+            riffdb_contract_syntax::parse_migration(&migration_source).map_err(|error| {
+                contract_diagnostic(
+                    declared.source(),
+                    &migration_source,
+                    &riffdb_contract_compiler::CompilationError::Syntax(error),
+                )
+            })?;
+        let migration = document.migration.value;
+        if migration.lineage.value != source.contract().lineage()
+            || migration.to.value.parse::<u64>().ok() != Some(source.contract().version())
+        {
+            continue;
+        }
+        let bytes = read_workspace_file(
+            root,
+            declared.parent_bundle(),
+            riffdb_contract_ir::MAX_BUNDLE_BYTES,
+        )?;
+        let identity_error = || {
+            lock_diagnostic(
+                Path::new(declared.parent_bundle()),
+                riffdb_query_module::ApplicationLockErrorKind::IdentityMismatch,
+            )
+        };
+        let parent = ContractBundle::decode(&bytes).map_err(|_| identity_error())?;
+        if parent.lineage().as_str() != source.contract().lineage()
+            || migration.from.value.parse::<u64>().ok() != Some(parent.contract_version().get())
+        {
+            return Err(identity_error());
+        }
+        if let Some(previous) = &selected {
+            if previous.bundle.contract_version() == parent.contract_version() {
+                return Err(identity_error());
+            }
+            if previous.bundle.contract_version() > parent.contract_version() {
+                continue;
+            }
+        }
+        selected = Some(OfflineMigrationParent {
+            declaration: declared,
+            bundle: parent,
+            migration_source,
+        });
+    }
+    Ok(selected)
+}
+
 fn compile_symbolic_application_source_mode(
     source_path: &Path,
     source: ApplicationSourceManifest,
@@ -2248,6 +2313,23 @@ fn compile_symbolic_application_source_mode(
             })?;
             candidate
         }
+    } else if let Some(OfflineMigrationParent {
+        declaration,
+        bundle: parent,
+        migration_source,
+    }) = offline_migration_parent(root, &source)?
+    {
+        let (candidate, _) = riffdb_contract_compiler::compile_contract_migration_successor(
+            &contract_source,
+            &migration_source,
+            &parent,
+        )
+        .map_err(|error| {
+            diagnostic_path(Path::new(declaration.source()))
+                .and_then(|path| AuthoringDiagnostics::from_contract(path, &error).ok())
+                .map_or(ScaffoldError::CompileContract, ScaffoldError::Authoring)
+        })?;
+        candidate
     } else {
         compile_contract_source(&contract_source).map_err(|error| {
             contract_diagnostic(source.contract().source(), &contract_source, &error)

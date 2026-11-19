@@ -642,6 +642,7 @@ pub(crate) fn saga_step_action(
             };
             Ok(Spanned::new(action, outer_span))
         }
+        "continue" => Err(obsolete_saga_transition(action_kw.span)),
         _ => Err(SyntaxDiagnostic::new(
             SyntaxDiagnosticCode::InvalidToken,
             action_kw.span,
@@ -956,6 +957,9 @@ fn map_parse_error(
             token: (start, token, end),
             expected,
         } => {
+            if let Some(transition) = obsolete_saga_transition_span(tokens, start) {
+                return obsolete_saga_transition(transition);
+            }
             let mut diagnostic = diagnostic_with_expected(
                 SyntaxDiagnosticCode::UnexpectedToken,
                 span(start, end),
@@ -975,6 +979,40 @@ fn map_parse_error(
             .with_found(token.diagnostic_category()),
         ParseError::User { error } => error,
     }
+}
+
+fn obsolete_saga_transition(transition: Span) -> SyntaxDiagnostic {
+    let code = SyntaxDiagnosticCode::InvalidToken;
+    SyntaxDiagnostic::with_expected(code, transition, vec!["next <step>"])
+        .unwrap_or_else(|_| SyntaxDiagnostic::new(code, transition))
+        .with_found("continue")
+}
+
+fn obsolete_saga_transition_span(tokens: &[SpannedToken], error_start: usize) -> Option<Span> {
+    let error = tokens
+        .iter()
+        .position(|token| token.span.start() as usize == error_start)?;
+    // An outcome branch's next `on` can be shifted as the missing action
+    // target, so the parser may report the following outcome identifier.
+    let previous = error.checked_sub(1)?;
+    let action = if matches!(tokens[previous].value, Token::On | Token::Compensate) {
+        previous.checked_sub(1)?
+    } else {
+        previous
+    };
+    let [on, _, open, effect, close, arrow, obsolete] =
+        tokens.get(action.checked_sub(6)?..=action)?
+    else {
+        return None;
+    };
+    (matches!(on.value, Token::On)
+        && matches!(open.value, Token::LeftParen)
+        && (matches!(effect.value, Token::NoEffect)
+            || token_identifier_name(&effect.value) == Some("effectful"))
+        && matches!(close.value, Token::RightParen)
+        && matches!(arrow.value, Token::FatArrow)
+        && token_identifier_name(&obsolete.value) == Some("continue"))
+    .then_some(obsolete.span)
 }
 
 fn detect_invariant_function_call(

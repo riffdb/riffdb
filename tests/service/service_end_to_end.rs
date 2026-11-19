@@ -108,6 +108,61 @@ fn event_catalog_and_replay_use_current_operator_authority_and_symbolic_resoluti
 }
 
 // Covers: EVT-007.
+// req: EVT-008
+#[test]
+fn tail_events_returns_bounded_progress_during_unrelated_commit_activity() {
+    use riffdb_service::{
+        AuthoritativeCommitNotification, EventPageDisposition, TailEventsRequest,
+    };
+    use riffdb_types::{CommitSequence, EventId};
+
+    run_async(async move {
+        let harness = ServiceHarness::operations();
+        harness.install_streamable_event_catalog();
+        let after = EventId::new(CommitSequence::first(), 0);
+        harness.configure_commit_subscription(
+            (2..=258)
+                .map(|head| AuthoritativeCommitNotification::Advanced(sequence(head)))
+                .collect(),
+            false,
+        );
+        let selection = EventSelection::new(
+            "BudgetAllocated".to_owned(),
+            vec![
+                EventPartitionComponent::new(
+                    "organization_id".to_owned(),
+                    CanonicalValue::Uuid([0x31; 16]),
+                )
+                .expect("event partition"),
+            ],
+            vec!["matter_id".to_owned()],
+        )
+        .expect("event selection");
+        let replay = ReplayEventsRequest::new(
+            selection,
+            Some(after),
+            PageRequest::new(PageLimit::default(), None),
+        )
+        .expect("bounded replay");
+        let request = TailEventsRequest::new(replay, std::time::Duration::from_secs(15))
+            .expect("bounded wait");
+        let (context, _cancellation) = harness.context(0x22);
+        let result = harness
+            .service
+            .tail_events(context, request)
+            .await
+            .expect("bounded tail progress");
+        assert!(!result.wait_timed_out());
+        assert!(result.page().items().is_empty());
+        assert_eq!(result.page().observed_upper(), Some(after));
+        assert_eq!(
+            result.page().disposition(),
+            EventPageDisposition::BoundedProgress
+        );
+    });
+}
+
+// Covers: EVT-007.
 #[test]
 fn event_description_without_read_contract_fails_before_catalog_disclosure() {
     run_async(async move {
@@ -2391,8 +2446,9 @@ reactive ContinuedBudgetLive version 1 {
         );
         drop(seed);
 
+        let executor = Arc::new(ContinuedEmptyQueryExecutor::default());
         let harness = ServiceHarness::live_named_queries(
-            Arc::new(ContinuedEmptyQueryExecutor::default()),
+            executor.clone(),
             Arc::new(FixedQueryModulePort::new(query_module)) as Arc<dyn QueryModuleReadPort>,
             Arc::new(FixedReactiveModulePort::new(reactive_module))
                 as Arc<dyn ReactiveModuleReadPort>,
@@ -2400,9 +2456,10 @@ reactive ContinuedBudgetLive version 1 {
             vec![permission],
         );
         let first = CommitSequence::first();
-        harness.set_read_commit_snapshot(harness.commit_snapshot(first));
+        let second = first.checked_next().expect("second commit");
+        harness.set_read_commit_snapshot(harness.budget_mutation_snapshot(first));
         harness.configure_commit_subscription(
-            vec![AuthoritativeCommitNotification::Advanced(first)],
+            vec![AuthoritativeCommitNotification::Advanced(second)],
             false,
         );
         let parameters = QueryParameters::checked(BTreeMap::from([
@@ -2430,8 +2487,20 @@ reactive ContinuedBudgetLive version 1 {
                 .next()
                 .await
                 .expect("continued top-N re-execution"),
-            LiveQueryUpdate::Checkpoint(_)
+            LiveQueryUpdate::Reset(reset)
+                if reset.frontier().application_head() == second.get()
         ));
+        harness.set_read_commit_snapshot(harness.budget_mutation_snapshot(second));
+        assert!(matches!(
+            subscription.next().await.expect("closed after catch-up"),
+            LiveQueryUpdate::Terminal(terminal)
+                if terminal.reason() == riffdb_service::LiveQueryTerminalReason::ServiceUnavailable
+        ));
+        assert_eq!(executor.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(
+            harness.commit_subscription_acknowledgements(),
+            [first, second]
+        );
     });
 }
 

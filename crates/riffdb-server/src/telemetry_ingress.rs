@@ -19,11 +19,34 @@ fn parent(headers: &axum::http::HeaderMap) -> Option<W3cTraceParent> {
     }
     W3cTraceParent::parse(first.to_str().ok()?).ok()
 }
-pub(crate) async fn grpc(request: Request, next: Next) -> Response {
-    observe(request, next, ServiceIngressKindV1::Grpc).await
+pub(crate) async fn grpc(mut request: Request, next: Next) -> Response {
+    let auth = if let Some(info) = request
+        .extensions()
+        .get::<crate::connection_auth::GrpcConnectInfoWithAuth>()
+        .cloned()
+    {
+        if let Some(tcp) = info.tcp {
+            request.extensions_mut().insert(tcp);
+        }
+        #[cfg(unix)]
+        if let Some(uds) = info.uds {
+            request.extensions_mut().insert(uds);
+        }
+        Some(info.auth)
+    } else {
+        None
+    };
+    crate::connection_auth::scope_connection_auth(
+        auth,
+        observe(request, next, ServiceIngressKindV1::Grpc),
+    )
+    .await
 }
 pub(crate) async fn mcp(request: Request, next: Next) -> Response {
     observe(request, next, ServiceIngressKindV1::McpHttp).await
+}
+pub(crate) async fn rest_http(request: Request, next: Next) -> Response {
+    observe(request, next, ServiceIngressKindV1::RestHttp).await
 }
 async fn observe(mut request: Request, next: Next, transport: ServiceIngressKindV1) -> Response {
     let Some(permit) = riffdb_observability::try_admit_diagnostic_span().map(std::sync::Arc::new)

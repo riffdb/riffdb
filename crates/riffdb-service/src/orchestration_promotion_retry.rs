@@ -3,7 +3,6 @@ use super::*;
 use crate::ServiceAuditTargetMap;
 use riffdb_auth::ReplicationPromotionRequestV1;
 use riffdb_policy::{AuthorizedReplicationPromotionPreparation, ReplicationPromotionDecision};
-use riffdb_types::ServiceIngressKindV1;
 
 pub(crate) fn operation(_: ReplicationPromotionRequestV1) -> ServiceOperationV1 {
     ServiceOperationV1::PromoteFollower
@@ -16,7 +15,7 @@ impl RiffDbServiceInner {
         request: ReplicationPromotionRequestV1,
     ) -> Result<Box<AuthorizedReplicationPromotionPreparation>, (ServiceAuditPhaseV1, ServiceFailure)>
     {
-        if context.ingress() == ServiceIngressKindV1::McpHttp {
+        if context.ingress().is_hosted_http() {
             return Err((
                 ServiceAuditPhaseV1::Denied,
                 PublicError::authorization_denied().into(),

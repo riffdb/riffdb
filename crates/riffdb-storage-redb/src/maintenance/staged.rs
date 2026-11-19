@@ -958,19 +958,19 @@ impl RedbSealedStagedRestore {
         {
             return Ok(OfflineRestoreResultV1::TargetNotEmpty);
         }
-        // Remove and durably publish absence of the old marker before any new
-        // database bytes. A crash from here until the final marker rename is a
-        // typed startup refusal, never a stale-marker acceptance.
+        // Remove and durably publish absence of the old marker and old derived
+        // sidecar before publishing new database bytes and the new marker (F-65).
+        // A crash before the final marker rename leaves no new marker and forces
+        // startup to refuse rather than trusting a partially published restore
+        // or pairing a stale derived sidecar with the new marker.
         self.configured_parent_guard
             .remove_file_if_present(target_format_marker_name)?;
+        crate::store::discard_replaced_derived_sidecar(&self.configured_database_file)?;
         self.configured_parent_guard.sync()?;
         temporary.publish(target_name)?;
         journal_temporary.publish(target_journal_name)?;
-        // Publish the marker last. A crash before this rename leaves no new
-        // marker for new bytes and therefore forces startup to refuse rather
-        // than trusting a partially published restore.
+        // Publish the marker last.
         format_marker_temporary.publish(target_format_marker_name)?;
-        crate::store::discard_replaced_derived_sidecar(&self.configured_database_file)?;
         self.stage_cleanup.disarm();
         self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
         if self.configured_parent_guard.sync().is_err()

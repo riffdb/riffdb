@@ -21,6 +21,7 @@ pub const MAX_DRIVER_FRAME_BYTES: usize = MAX_ATOMIC_COMMAND_FRAME_BYTES_V2;
 const MAX_BASE64_BYTES_VALUE_BYTES: usize = MAX_BYTES_VALUE_BYTES.div_ceil(3) * 4;
 const MAX_COLLECTION_ITEMS: usize = 4_096;
 const MAX_VALUE_DEPTH: usize = 32;
+pub(crate) const MAX_INVOKE_DEADLINE_MILLIS: u64 = 300_000;
 
 /// A closed target-language request. No variant can carry credentials,
 /// endpoints, raw protobuf, or arbitrary remote method names.
@@ -623,7 +624,7 @@ fn validate_request(request: &DriverRequest) -> Result<(), ProtocolError> {
                 || input.len() > MAX_COLLECTION_ITEMS
                 || !(1..=10).contains(&options.maximum_attempts)
                 || options.deadline_millis == 0
-                || options.deadline_millis > 300_000
+                || options.deadline_millis > MAX_INVOKE_DEADLINE_MILLIS
                 || options.read_after_commit == Some(0)
                 || (options.accept_packed_result && !options.accept_compact_result)
                 || options
@@ -654,7 +655,7 @@ fn validate_request(request: &DriverRequest) -> Result<(), ProtocolError> {
                 || usize::try_from(*checkpoint).map_or(true, |value| value > items.len())
                 || !(1..=10).contains(&options.maximum_attempts)
                 || options.deadline_millis == 0
-                || options.deadline_millis > 300_000
+                || options.deadline_millis > MAX_INVOKE_DEADLINE_MILLIS
                 || options.read_after_commit.is_some()
                 || options.cursor.is_some()
                 || options.query_consistency.is_some()

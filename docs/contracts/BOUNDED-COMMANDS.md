@@ -61,6 +61,11 @@ and generated artifacts to a Rust, Go, TypeScript, and Python loopback over one 
 The harness creates consumer workspaces outside the repository; no framework schema, adapter,
 route, generated profile, or authentication policy is retained by RiffDB.
 
+A delete inside a selected `decide` arm applies the same compiled
+referential-delete policy. A restriction returns the declared refusal
+outcome, and a cascade deletes the children before their parent. Only the
+selected arm can apply its deletes.
+
 ## Compiler-bounded collection commands
 
 RiffDB collection writes are compiled commands, not caller-defined transactions. A `bulk command`
@@ -122,6 +127,10 @@ Every accepted delete names a policy on the entity:
   transaction-current empty-prefix check; a runtime scan or unindexed relationship discovery is
   never substituted.
 
+An inbound relationship can belong to another aggregate when the compiler
+proves the same partition route. Restriction reads the reverse index in the
+referencing aggregate's namespace and validates its generation at commit.
+
 An indexed-restrict delete must name the business result separately from a missing row:
 
 ```riff
@@ -141,7 +150,9 @@ with declared unique keys. RiffDB derives and removes each exact old index entry
 predecessor inside the authoritative write transaction; application input does not supply or
 guess a release conflict for a value visible only in that predecessor. Ordered execution is
 intentional: a create submitted before the delete still receives the typed unique conflict, while
-a create admitted after the committed delete may reuse the released value. `RDB-C044`, the former
+a create admitted after the committed delete may reuse the released value. Commands in the same
+writer group validate unique occupancy and inbound deletes against preceding transaction-local
+mutations. `RDB-C044`, the former
 feature seal for this audited path, is retired; unsafe deletion policy remains the source-spanned
 `RDB-C045` refusal. Ordinary commands support only the single exact-key `no_inbound` form described
 above; indexed restrict and cascade deletion remain compiler-bounded collection commands.

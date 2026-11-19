@@ -107,7 +107,7 @@ fn public_process_all_acceptance_operations() -> TestResult<()> {
 }
 
 fn run_generated_bootstrap_and_retention_order(binaries: &Binaries) -> TestResult<()> {
-    let mut harness = Harness::start(binaries)?;
+    let mut harness = Harness::start(&binaries.server)?;
     let request = harness.temporary.path().join("generate-request.json");
     let retained_before_failure = harness
         .temporary
@@ -178,7 +178,7 @@ fn run_generated_bootstrap_and_retention_order(binaries: &Binaries) -> TestResul
 }
 
 fn run_stdin_bootstrap_flow(binaries: &Binaries) -> TestResult<()> {
-    let mut harness = Harness::start(binaries)?;
+    let mut harness = Harness::start(&binaries.server)?;
     let request = harness.temporary.path().join("stdin-request.json");
     let bearer = harness.temporary.path().join("stdin.bearer");
     write_regular(&request, bootstrap_request().as_bytes())?;
@@ -215,7 +215,7 @@ fn run_stdin_bootstrap_flow(binaries: &Binaries) -> TestResult<()> {
 }
 
 fn run_core_cli_operations(binaries: &Binaries) -> TestResult<()> {
-    let mut harness = Harness::start(binaries)?;
+    let mut harness = Harness::start(&binaries.server)?;
     let endpoint = harness.endpoint.clone();
     let pre_bootstrap = harness.cli(&[
         "--endpoint",
@@ -305,7 +305,7 @@ fn run_core_cli_operations(binaries: &Binaries) -> TestResult<()> {
 }
 
 fn run_demo_case(binaries: &Binaries, case: &str) -> TestResult<()> {
-    let mut harness = Harness::start(binaries)?;
+    let mut harness = Harness::start(&binaries.server)?;
     harness.bootstrap_and_deploy()?;
     let created = harness.create_normal_credential(&format!("wp150-demo-{case}"))?;
     assert_status(&created, "created")?;
@@ -341,6 +341,51 @@ impl Binaries {
     }
 }
 
+#[test]
+#[ignore = "requires RIFFDB_TEST_RIFFDBD_BIN"]
+fn capability_json_canonicalizes_permissions_for_bootstrap_and_create() -> TestResult<()> {
+    let mut harness = Harness::start(&required_binary(SERVER_ENV)?)?;
+    assert_status(
+        &harness
+            .bootstrap_and_deploy_with_request(&scrambled_permissions(&bootstrap_request())?)?,
+        "activated",
+    )?;
+    let principal = "capability-order";
+    let request = scrambled_permissions(&normal_request(principal))?;
+    assert_status(
+        &harness.create_normal_credential_with_request(principal, &request)?,
+        "created",
+    )?;
+    Ok(())
+}
+
+// req: REP-001
+#[test]
+#[ignore = "requires RIFFDB_TEST_RIFFDBD_BIN"]
+fn operator_status_reports_database_and_leadership_identity() -> TestResult<()> {
+    let mut harness = Harness::start(&required_binary(SERVER_ENV)?)?;
+    harness.bootstrap_and_deploy()?;
+    let health = harness.authenticated(&["server", "health"])?;
+    let status = harness.authenticated(&["follower", "status"])?;
+    let database_id = riffdb_storage_redb::read_live_journal_database_id(
+        harness.temporary.path().join("database"),
+    )?;
+    for result in [&health["result"], &status["result"]] {
+        assert_eq!(result["database_id"], database_id.to_string());
+        assert_eq!(result["leadership_epoch"], "1");
+        assert_eq!(result["history_incarnation"], "1");
+    }
+    Ok(())
+}
+
+fn scrambled_permissions(request: &str) -> TestResult<String> {
+    let mut request: Value = serde_json::from_str(request)?;
+    let permissions = request["grant"]["permissions"].as_array_mut().unwrap();
+    permissions.reverse();
+    permissions.push(permissions[0].clone());
+    Ok(serde_json::to_string(&request)?)
+}
+
 struct Harness {
     temporary: TemporaryDirectory,
     process: ServerProcess,
@@ -350,14 +395,14 @@ struct Harness {
 }
 
 impl Harness {
-    fn start(binaries: &Binaries) -> TestResult<Self> {
+    fn start(server: &Path) -> TestResult<Self> {
         let temporary = TemporaryDirectory::new()?;
         let capability_keys = temporary.path().join("capability.keys");
         let idempotency_keys = temporary.path().join("idempotency.keys");
         write_protected(&capability_keys, CAPABILITY_KEYS)?;
         write_protected(&idempotency_keys, IDEMPOTENCY_KEYS)?;
         let process = ServerProcess::spawn(
-            &binaries.server,
+            server,
             &temporary.path().join("database"),
             &temporary.path().join("backups"),
             &capability_keys,
@@ -374,12 +419,17 @@ impl Harness {
     }
 
     fn bootstrap_and_deploy(&mut self) -> TestResult<()> {
+        let result = self.bootstrap_and_deploy_with_request(&bootstrap_request())?;
+        assert_status(&result, "activated")
+    }
+
+    fn bootstrap_and_deploy_with_request(&mut self, body: &str) -> TestResult<Value> {
         let bootstrap = self.temporary.path().join("bootstrap.credential");
         let request = self.temporary.path().join("bootstrap-request.json");
         self.root_path = self.temporary.path().join("root.credential");
         let generated = generate_bootstrap_credential(1_700_000_000_000, &SystemEntropy)?;
         write_protected(&bootstrap, generated.render_document().expose_secret())?;
-        write_regular(&request, bootstrap_request().as_bytes())?;
+        write_regular(&request, body.as_bytes())?;
 
         let result = self.cli(&[
             "--endpoint",
@@ -409,16 +459,24 @@ impl Harness {
             "--expected-version",
             "0",
         ])?;
-        assert_status(&deployed, "activated")
+        Ok(deployed)
     }
 
     fn create_normal_credential(&mut self, principal: &str) -> TestResult<Value> {
+        self.create_normal_credential_with_request(principal, &normal_request(principal))
+    }
+
+    fn create_normal_credential_with_request(
+        &mut self,
+        principal: &str,
+        body: &str,
+    ) -> TestResult<Value> {
         let request = self.temporary.path().join(format!("{principal}.json"));
         self.normal_path = self
             .temporary
             .path()
             .join(format!("{principal}.credential"));
-        write_regular(&request, normal_request(principal).as_bytes())?;
+        write_regular(&request, body.as_bytes())?;
         let root_path = self.root_path.clone();
         let normal_path = self.normal_path.clone();
         self.cli(&[
@@ -490,9 +548,11 @@ impl Harness {
 
 fn success_value(output: Output) -> TestResult<Value> {
     if output.status.code() != Some(0) || !output.stderr.is_empty() {
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
         return Err(test_failure(format!(
-            "CLI invocation failed with {:?}; stdout bytes {}; stderr bytes {}",
+            "CLI invocation failed with {:?} ({:?}); stdout bytes {}; stderr bytes {}",
             output.status.code(),
+            value["error"]["code"].as_str(),
             output.stdout.len(),
             output.stderr.len()
         )));

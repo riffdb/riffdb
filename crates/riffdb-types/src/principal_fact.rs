@@ -228,8 +228,8 @@ impl CapabilityPrincipalFactsV1 {
         &self.canonical_bytes
     }
 
-    /// Returns true only when every child fact is equal to or a set-subset of its parent fact.
-    /// Dropping facts is narrowing; adding, changing, or widening facts is not.
+    /// Compares the fact sets structurally, allowing omitted facts and set subsets.
+    /// Arbitrary predicates can negate these facts and require a separate authority proof.
     #[must_use]
     pub fn is_narrowing_of(&self, parent: &Self) -> bool {
         self.facts.iter().all(|child| {

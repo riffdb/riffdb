@@ -329,6 +329,26 @@ async fn run_server_composition_scenario(diagnostic_outage: bool) -> TestResult<
     assert_eq!(mcp_projection.status, 200);
     assert_mcp_projection_ready(mcp_projection.body_text()?)?;
 
+    for index in 1..=8 {
+        let initialized = mcp_post(
+            mcp_address,
+            Some(ALLOWED_ORIGIN),
+            Some(credential),
+            None,
+            initialize_body.as_bytes(),
+        )?;
+        if index < 8 {
+            assert_eq!(initialized.status, 200);
+            assert!(initialized.single_header("mcp-session-id")?.is_some());
+        } else {
+            assert_eq!(
+                initialized.status, 429,
+                "ninth session for the same capability"
+            );
+            assert!(initialized.single_header("mcp-session-id")?.is_none());
+        }
+    }
+
     if let Some(collector) = collector.as_mut() {
         collector.wait_for_all_signals().await?;
     }

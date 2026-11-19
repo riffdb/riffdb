@@ -62,6 +62,7 @@ const STORAGE_SOURCES: &[&str] = &[
     "riffdb/storage/v1/command_segment_v1.proto",
     "riffdb/storage/v1/common.proto",
     "riffdb/storage/v1/consumer_v1.proto",
+    "riffdb/storage/v1/consumer_v2.proto",
     "riffdb/storage/v1/contextual_causation_v2.proto",
     "riffdb/storage/v1/envelope.proto",
     "riffdb/storage/v1/event_route_v1.proto",
@@ -83,12 +84,14 @@ const STORAGE_SOURCES: &[&str] = &[
     "riffdb/storage/v1/outbox.proto",
     "riffdb/storage/v1/local_outbox_archive_v1.proto",
     "riffdb/storage/v1/projection.proto",
+    "riffdb/storage/v1/projection_state_v2.proto",
     "riffdb/storage/v1/reactive_module_v1.proto",
     "riffdb/storage/v1/registry_v2.proto",
     "riffdb/storage/v1/registry_v3.proto",
     "riffdb/storage/v1/service_audit_request_index_v1.proto",
     "riffdb/storage/v1/service_audit_v2.proto",
     "riffdb/storage/v1/service_audit_v3.proto",
+    "riffdb/storage/v1/service_audit_v4.proto",
     "riffdb/storage/v1/replication_administration_v1.proto",
     "riffdb/storage/v1/primary_fence_v1.proto",
     "riffdb/storage/v1/promotion_administration_v1.proto",
@@ -134,6 +137,7 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "riffdb/storage/v1/command_segment_v1.proto",
     "riffdb/storage/v1/common.proto",
     "riffdb/storage/v1/consumer_v1.proto",
+    "riffdb/storage/v1/consumer_v2.proto",
     "riffdb/storage/v1/contextual_causation_v2.proto",
     "riffdb/storage/v1/envelope.proto",
     "riffdb/storage/v1/event_route_v1.proto",
@@ -155,12 +159,14 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "riffdb/storage/v1/outbox.proto",
     "riffdb/storage/v1/local_outbox_archive_v1.proto",
     "riffdb/storage/v1/projection.proto",
+    "riffdb/storage/v1/projection_state_v2.proto",
     "riffdb/storage/v1/reactive_module_v1.proto",
     "riffdb/storage/v1/registry_v2.proto",
     "riffdb/storage/v1/registry_v3.proto",
     "riffdb/storage/v1/service_audit_request_index_v1.proto",
     "riffdb/storage/v1/service_audit_v2.proto",
     "riffdb/storage/v1/service_audit_v3.proto",
+    "riffdb/storage/v1/service_audit_v4.proto",
     "riffdb/storage/v1/replication_administration_v1.proto",
     "riffdb/storage/v1/primary_fence_v1.proto",
     "riffdb/storage/v1/validated_prefix_checkpoint_v1.proto",
@@ -862,6 +868,21 @@ const DURABLE_RECORDS: &[DurableRecord] = &[
         "source_inheritance_administration_v1.proto",
         "StoredSourceInheritanceAdministrationV1",
         PayloadBound::Exact(15 * 1024),
+    ),
+    durable(
+        "consumer_v2.proto",
+        "StoredEventConsumerV2",
+        PayloadBound::Tiny,
+    ),
+    durable(
+        "service_audit_v4.proto",
+        "ServiceAuditRecordV4",
+        PayloadBound::Admission,
+    ),
+    durable(
+        "projection_state_v2.proto",
+        "StoredProjectionStateV2",
+        PayloadBound::Document,
     ),
 ];
 
@@ -1605,7 +1626,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let transition_records = durable_registry
-        .get(121..123)
+        .get(121..126)
         .ok_or_else(|| io::Error::other("durable catalog transition registry is incomplete"))?;
     let transition_roles = [
         (
@@ -1616,6 +1637,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "StoredSourceInheritanceAdministrationV1",
             "durable-source-inheritance-administration-v1",
         ),
+        ("StoredEventConsumerV2", "durable-event-consumer-v2"),
+        ("ServiceAuditRecordV4", "durable-service-audit-v4"),
+        ("StoredProjectionStateV2", "durable-projection-state-v2"),
     ];
     for (record, (expected_name, stem)) in transition_records.iter().zip(transition_roles) {
         if record.name != expected_name {
@@ -2412,9 +2436,9 @@ struct BuiltDurableRecord {
 fn build_durable_registry(
     storage: &FileDescriptorSet,
 ) -> Result<Vec<BuiltDurableRecord>, Box<dyn Error>> {
-    if DURABLE_RECORDS.len() != 123 {
+    if DURABLE_RECORDS.len() != 126 {
         return Err(
-            io::Error::other("readable durable registry must contain exactly 123 records").into(),
+            io::Error::other("readable durable registry must contain exactly 126 records").into(),
         );
     }
     if storage.file.len() != STORAGE_SOURCES.len()
@@ -2438,9 +2462,9 @@ fn build_durable_registry(
         .iter()
         .map(|file| file.enum_type.len())
         .sum::<usize>();
-    if message_count != 230 || enum_count != 30 {
+    if message_count != 235 || enum_count != 32 {
         return Err(io::Error::other(format!(
-            "storage schema must contain exactly 230 messages and 30 enums; found {message_count} messages and {enum_count} enums"
+            "storage schema must contain exactly 235 messages and 32 enums; found {message_count} messages and {enum_count} enums"
         ))
         .into());
     }
@@ -2608,6 +2632,9 @@ fn durable_readable_registry_fixture(
         "StoredPromotionAdministrationV2",
         "StoredAuthoritativeCatalogTransitionV1",
         "StoredSourceInheritanceAdministrationV1",
+        "StoredEventConsumerV2",
+        "ServiceAuditRecordV4",
+        "StoredProjectionStateV2",
     ];
     if completion.name != "StoredRecordRegistryV3"
         || source_records.len() != expected_tail.len()
@@ -6610,6 +6637,7 @@ fn public_authenticated_health() -> v1::HealthResponse {
     v1::HealthResponse {
         result: Some(v1::health_response::Result::Authenticated(
             v1::AuthenticatedHealth {
+                database_lineage: None,
                 status: v1::HealthStatus::Ready as i32,
                 active_contract_version: Some(1),
                 last_commit_sequence: Some(1),
@@ -8222,6 +8250,7 @@ fn response_charge_authenticated_health() -> v1::HealthResponse {
     v1::HealthResponse {
         result: Some(v1::health_response::Result::Authenticated(
             v1::AuthenticatedHealth {
+                database_lineage: None,
                 status: v1::HealthStatus::Ready as i32,
                 active_contract_version: Some(1),
                 last_commit_sequence: Some(1),

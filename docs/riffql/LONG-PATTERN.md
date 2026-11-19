@@ -19,17 +19,17 @@ pattern_index by_name_pattern(
     not_like, not_ilike, matches_regex),
   max_source_bytes 8000,
   max_matched_bytes 144000,
-  max_rows 65535,
-  max_total_matched_bytes 268435456,
+  max_rows 4096,
+  max_total_matched_bytes 16777216,
   max_grams_per_row 8000,
-  max_distinct_grams 65535,
-  max_postings 1048576,
-  max_postings_bytes 67108864,
+  max_distinct_grams 32768,
+  max_postings 65536,
+  max_postings_bytes 8388608,
   max_pattern_bytes 8000,
   max_pattern_atoms 8000,
-  max_candidates 65535,
-  max_verification_bytes 268435456,
-  max_results 65534,
+  max_candidates 4096,
+  max_verification_bytes 16777216,
+  max_results 4096,
   staleness_slo 60,
   replay_age_seconds 86400,
   replay_bytes 1073741824,
@@ -67,7 +67,7 @@ candidates matching_experiments: Experiment.experiment_id
             where scope == $scope
                 && name ilike $name_pattern,
     }
-    within 65535
+    within 4096
     else IntegrityFailure
 
 many experiments from Experiment
@@ -106,7 +106,7 @@ candidates matching_experiments: Experiment.experiment_id
     from Experiment.experiment_id using by_name_pattern
         where scope == $scope
             && name matches_regex $name_pattern
-    within 65535
+    within 4096
     else IntegrityFailure
 ```
 

@@ -78,6 +78,8 @@ files
   riffdb/storage/v1/common.proto
   riffdb/storage/v1/consumer_v1.proto
     import riffdb/storage/v1/common.proto
+  riffdb/storage/v1/consumer_v2.proto
+    import riffdb/storage/v1/consumer_v1.proto
   riffdb/storage/v1/contextual_causation_v2.proto
     import riffdb/storage/v1/application.proto
     import riffdb/storage/v1/common.proto
@@ -143,6 +145,8 @@ files
     import riffdb/storage/v1/common.proto
     import riffdb/storage/v1/projection.proto
     import riffdb/storage/v1/changelog_history_state_v3.proto
+  riffdb/storage/v1/projection_state_v2.proto
+    import riffdb/storage/v1/projection.proto
   riffdb/storage/v1/promotion_administration_v1.proto
     import riffdb/storage/v1/common.proto
     import riffdb/storage/v1/audit.proto
@@ -180,6 +184,10 @@ files
     import riffdb/storage/v1/audit.proto
     import riffdb/storage/v1/common.proto
     import riffdb/storage/v1/service_audit_v2.proto
+  riffdb/storage/v1/service_audit_v4.proto
+    import riffdb/storage/v1/audit.proto
+    import riffdb/storage/v1/common.proto
+    import riffdb/storage/v1/service_audit_v3.proto
   riffdb/storage/v1/source_inheritance_administration_v1.proto
     import riffdb/storage/v1/common.proto
     import riffdb/storage/v1/changelog_history_state_v3.proto
@@ -819,6 +827,9 @@ messages
     3 operation_name optional string
     4 parameter_hash optional bytes
     5 consumer_name optional string
+  riffdb.storage.v1.EventConsumerPrincipalScopeV1 fields=2
+    1 principal_id optional string
+    2 actor_kind optional uint32
   riffdb.storage.v1.EventIdV1 fields=2
     1 commit_sequence optional uint64
     2 event_ordinal optional uint32
@@ -905,6 +916,13 @@ messages
     1 contract_lineage optional string
     2 projection_id optional uint32
     3 projection_plan_hash optional bytes
+  riffdb.storage.v1.ProjectionMeanAccumulatorV1 fields=6
+    1 measure_field_id optional uint32
+    2 domain optional .riffdb.storage.v1.ProjectionMeanDomainV1
+    3 decimal_scale optional uint32
+    4 currency optional string proto3-optional oneof=_currency
+    5 total_be_signed optional bytes
+    6 count optional uint64
   riffdb.storage.v1.ProjectionSourceDescriptorV1 fields=10
     1 identity optional .riffdb.storage.v1.ProjectionIdentityV1
     2 locator optional .riffdb.storage.v1.ProjectionSourceLocatorV1
@@ -1008,6 +1026,17 @@ messages
     5 phase optional .riffdb.storage.v1.ServiceAuditPhaseV1
     6 principal optional .riffdb.storage.v1.AuditPrincipalV1
     7 ingress optional .riffdb.storage.v1.ServiceIngressKindV1
+    8 targets repeated .riffdb.storage.v1.ServiceAuditTargetV3
+    9 approval_id optional string proto3-optional oneof=_approval_id
+    10 link optional .riffdb.storage.v1.ServiceAuditLinkV1
+  riffdb.storage.v1.ServiceAuditRecordV4 fields=10
+    1 administration_sequence optional uint64
+    2 request_id optional bytes
+    3 timestamp optional .riffdb.storage.v1.TimestampV1
+    4 operation optional .riffdb.storage.v1.ServiceOperationV1
+    5 phase optional .riffdb.storage.v1.ServiceAuditPhaseV1
+    6 principal optional .riffdb.storage.v1.AuditPrincipalV1
+    7 ingress optional .riffdb.storage.v1.ServiceIngressKindV2
     8 targets repeated .riffdb.storage.v1.ServiceAuditTargetV3
     9 approval_id optional string proto3-optional oneof=_approval_id
     10 link optional .riffdb.storage.v1.ServiceAuditLinkV1
@@ -1483,6 +1512,9 @@ messages
     4 revision optional uint64
     5 checkpoint optional .riffdb.storage.v1.EventIdV1 proto3-optional oneof=_checkpoint
     6 sparse_resolutions repeated .riffdb.storage.v1.SparseConsumerResolutionV1
+  riffdb.storage.v1.StoredEventConsumerV2 fields=2
+    1 consumer optional .riffdb.storage.v1.StoredEventConsumerV1
+    2 principal optional .riffdb.storage.v1.EventConsumerPrincipalScopeV1
   riffdb.storage.v1.StoredEventPolicyAnchorV1 fields=4
     1 contract optional .riffdb.storage.v1.DurableKeySchemaBindingV1
     2 event_type_id optional uint32
@@ -1652,6 +1684,9 @@ messages
     3 canonical_group_values repeated bytes
     4 canonical_measures optional bytes
     5 last_changed_sequence optional uint64
+  riffdb.storage.v1.StoredProjectionStateV2 fields=2
+    1 state optional .riffdb.storage.v1.StoredProjectionStateV1
+    2 mean_accumulators repeated .riffdb.storage.v1.ProjectionMeanAccumulatorV1
   riffdb.storage.v1.StoredPromotionAdministrationV1 fields=15
     1 administration_sequence optional uint64
     2 timestamp optional .riffdb.storage.v1.TimestampV1
@@ -2115,7 +2150,7 @@ messages
     2 stop_at_sequence optional uint64 proto3-optional oneof=_stop_at_sequence
     3 backup_frontier optional .riffdb.v1.ArchiveBackupFrontier
     4 restored_frontier optional .riffdb.v1.ReplicationFrontier
-  riffdb.v1.AuthenticatedHealth fields=8
+  riffdb.v1.AuthenticatedHealth fields=9
     1 status optional .riffdb.v1.HealthStatus
     2 active_contract_version optional uint64 proto3-optional oneof=_active_contract_version
     3 last_commit_sequence optional uint64 proto3-optional oneof=_last_commit_sequence
@@ -2124,6 +2159,7 @@ messages
     6 build optional .riffdb.v1.BuildInfo
     7 history_incarnation optional uint64
     8 storage_scrub optional .riffdb.v1.StorageScrubHealth proto3-optional oneof=_storage_scrub
+    9 database_lineage optional .riffdb.v1.HealthDatabaseLineage
   riffdb.v1.AvailableContextualReaction fields=4
     1 name optional string
     2 command_name optional string
@@ -2825,6 +2861,9 @@ messages
     1 component optional .riffdb.v1.HealthComponentKind
     2 status optional .riffdb.v1.HealthComponentStatus
     3 replication optional .riffdb.v1.ReplicationStatistics
+  riffdb.v1.HealthDatabaseLineage fields=2
+    1 database_id optional bytes
+    2 leadership_epoch optional uint64
   riffdb.v1.HealthRequest fields=1
     1 request_id optional bytes proto3-optional oneof=_request_id
   riffdb.v1.HealthResponse fields=4
@@ -3764,6 +3803,14 @@ enums
     4 PROJECTION_LIFECYCLE_DEGRADED
     5 PROJECTION_LIFECYCLE_REBUILDING
     6 PROJECTION_LIFECYCLE_INVALID
+  riffdb.storage.v1.ProjectionMeanDomainV1 values=7
+    0 PROJECTION_MEAN_DOMAIN_UNSPECIFIED
+    1 PROJECTION_MEAN_DOMAIN_I64
+    2 PROJECTION_MEAN_DOMAIN_U64
+    3 PROJECTION_MEAN_DOMAIN_I32
+    4 PROJECTION_MEAN_DOMAIN_U32
+    5 PROJECTION_MEAN_DOMAIN_DECIMAL
+    6 PROJECTION_MEAN_DOMAIN_MONEY
   riffdb.storage.v1.PublishedApplyModeV1 values=3
     0 PUBLISHED_APPLY_MODE_UNSPECIFIED
     1 PUBLISHED_APPLY_MODE_ENABLED
@@ -3795,6 +3842,12 @@ enums
     1 SERVICE_INGRESS_KIND_GRPC
     2 SERVICE_INGRESS_KIND_MCP_HTTP
     3 SERVICE_INGRESS_KIND_IN_PROCESS_TEST_COMPARISON
+  riffdb.storage.v1.ServiceIngressKindV2 values=5
+    0 SERVICE_INGRESS_KIND_V2_UNSPECIFIED
+    1 SERVICE_INGRESS_KIND_V2_GRPC
+    2 SERVICE_INGRESS_KIND_V2_MCP_HTTP
+    3 SERVICE_INGRESS_KIND_V2_IN_PROCESS_TEST_COMPARISON
+    4 SERVICE_INGRESS_KIND_V2_REST_HTTP
   riffdb.storage.v1.ServiceOperationV1 values=28
     0 SERVICE_OPERATION_UNSPECIFIED
     1 SERVICE_OPERATION_VALIDATE_CONTRACT

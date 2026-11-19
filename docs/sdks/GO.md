@@ -46,6 +46,9 @@ typed query parameters/results, closed command outcomes, per-item batch
 results, exact decimals/money, reactive iterators, lease operations, and live
 query cursors. `context.Context` cancellation propagates to the Rust host; a
 cancelled command is never reported as failed when its outcome is uncertain.
+After sending cancellation, the Go runtime gives the local driver up to one
+second to return the operation's result. If the driver stays silent, the call
+releases its pending slot and returns `RDB-UNCERTAIN-0101` with same-key recovery.
 
 Eligible covering named queries use the negotiated driver V2 compact result.
 The generated method validates its exact compiler-owned positional layout and
@@ -69,7 +72,8 @@ or Protobuf value in Go application code. Generated clients bake in
 one-line `Connect(ctx, socketPath, role, database...)` and
 `ConnectFromEnv(ctx, prefix...)` constructors (reading `<PREFIX>RIFFDB_DRIVER_SOCKET`
 and optional `<PREFIX>RIFFDB_ROLE` and `<PREFIX>RIFFDB_DATABASE`), automatically
-reconnect and re-handshake if `riffdb-driverd` restarts on the Unix socket,
+reconnect and verify the handshake before sending requests if `riffdb-driverd`
+restarts on the Unix socket,
 automatically generate an `IdempotencyKey` per command invocation when omitted
 from the input struct, track causal read-your-writes watermarks by default on
 each client handle (`CausalSession()`), and expose `riffdb.Instant.Time()`,

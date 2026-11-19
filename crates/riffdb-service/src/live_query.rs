@@ -406,12 +406,15 @@ impl ServiceLiveQuerySubscription {
                         Ok(commit) => commit,
                         Err(reason) => return self.end(reason),
                     };
-                    if !self.prepared.commit_is_relevant(&commit) {
+                    if sequence.get() <= self.last_frontier.application_head() {
                         if !self.acknowledge(sequence) {
                             return self.end(LiveQueryTerminalReason::IntegrityFailure);
                         }
-                        if sequence.get() <= self.last_frontier.application_head() {
-                            continue;
+                        continue;
+                    }
+                    if !self.prepared.commit_is_relevant(&commit) {
+                        if !self.acknowledge(sequence) {
+                            return self.end(LiveQueryTerminalReason::IntegrityFailure);
                         }
                         let frontier = match LiveQueryFrontier::new(
                             self.service.identity.history_incarnation(),

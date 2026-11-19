@@ -414,17 +414,23 @@ where
         let Some(next_key) = self.next_group_key(after)? else {
             return Ok(None);
         };
-        let Some((measures, last_changed)) =
+        let Some((measures, mean_accumulators, last_changed)) =
             self.replay_key_through(&next_key, self.retained_frontier)?
         else {
             return Err(ReplayError::from(ProjectionRecoveryError::new(
                 ProjectionRecoveryErrorKind::Integrity,
             )));
         };
-        StoredProjectionStateV1::new(self.schema, next_key, measures, last_changed)
-            .map(Some)
-            .map_err(map_storage_value_error)
-            .map_err(ReplayError::from)
+        StoredProjectionStateV1::new_with_mean_accumulators(
+            self.schema,
+            next_key,
+            measures,
+            last_changed,
+            mean_accumulators,
+        )
+        .map(Some)
+        .map_err(map_storage_value_error)
+        .map_err(ReplayError::from)
     }
 
     fn next_group_key(
@@ -465,16 +471,31 @@ where
         let mut updates = Vec::with_capacity(evaluated.changed_group_count());
         for (key, delta) in evaluated.grouped_deltas() {
             let prior = self.replay_key_through(key, expected_frontier)?;
-            let (prior, measures) = match prior {
-                None => (ProjectionRowPrior::Absent, delta.clone()),
-                Some((prior_measures, last_changed)) => (
-                    ProjectionRowPrior::Present(last_changed),
-                    evaluated.combine_with_prior(key, &prior_measures)?,
+            let (prior, measures, mean_accumulators) = match prior {
+                None => (
+                    ProjectionRowPrior::Absent,
+                    delta.clone(),
+                    evaluated.group_mean_accumulators(key)?,
                 ),
+                Some((prior_measures, prior_means, last_changed)) => {
+                    let (combined, combined_means) =
+                        evaluated.combine_with_prior(key, &prior_measures, &prior_means)?;
+                    (
+                        ProjectionRowPrior::Present(last_changed),
+                        combined,
+                        combined_means,
+                    )
+                }
             };
             updates.push(
-                ProjectionRowUpdateV1::new(self.schema, key.clone(), prior, measures)
-                    .map_err(map_storage_value_error)?,
+                ProjectionRowUpdateV1::new_with_mean_accumulators(
+                    self.schema,
+                    key.clone(),
+                    prior,
+                    measures,
+                    mean_accumulators,
+                )
+                .map_err(map_storage_value_error)?,
             );
         }
         riffdb_storage_api::ProjectionApplyRequestV1::new(
@@ -492,23 +513,54 @@ where
         &self,
         key: &ProjectionGroupKey,
         frontier: FrontierPosition,
-    ) -> Result<Option<(CanonicalRecord, CommitSequence)>, ReplayError> {
-        let mut state: Option<(CanonicalRecord, CommitSequence)> = self
-            .checkpoint
-            .as_ref()
-            .filter(|(seq, _)| frontier >= FrontierPosition::AppliedThrough(*seq))
-            .and_then(|(_, rows)| {
-                rows.get(key)
-                    .map(|row| (row.measures().clone(), row.last_changed_sequence()))
-            });
+    ) -> Result<
+        Option<(
+            CanonicalRecord,
+            Vec<riffdb_storage_api::ProjectionMeanAccumulatorV1>,
+            CommitSequence,
+        )>,
+        ReplayError,
+    > {
+        let requires_mean_accumulators =
+            self.resolved
+                .projection_plan()
+                .measures()
+                .iter()
+                .any(|measure| {
+                    measure.aggregation() == riffdb_contract_ir::ProjectionAggregation::Mean
+                });
+        let mut state: Option<(
+            CanonicalRecord,
+            Vec<riffdb_storage_api::ProjectionMeanAccumulatorV1>,
+            CommitSequence,
+        )> = None;
+        if let Some((seq, rows)) = &self.checkpoint
+            && frontier >= FrontierPosition::AppliedThrough(*seq)
+            && let Some(row) = rows.get(key)
+        {
+            // Legacy V1 checkpoints without exact mean accumulators cannot
+            // certify exact mean totals (`ADR-0360`).
+            if requires_mean_accumulators && row.mean_accumulators().is_empty() {
+                return Err(ReplayError::from(ProjectionRecoveryError::new(
+                    ProjectionRecoveryErrorKind::Integrity,
+                )));
+            }
+            state = Some((
+                row.measures().clone(),
+                row.mean_accumulators().to_vec(),
+                row.last_changed_sequence(),
+            ));
+        }
         self.scan_through(frontier, |commit| {
             let evaluated = self.evaluate(commit)?;
             if let Some(delta) = evaluated.grouped_deltas().get(key) {
-                let measures = state.as_ref().map_or_else(
-                    || Ok(delta.clone()),
-                    |(current, _)| evaluated.combine_with_prior(key, current),
-                )?;
-                state = Some((measures, commit.commit_sequence()));
+                let (measures, mean_accumulators) = match state.as_ref() {
+                    None => (delta.clone(), evaluated.group_mean_accumulators(key)?),
+                    Some((current, current_means, _)) => {
+                        evaluated.combine_with_prior(key, current, current_means)?
+                    }
+                };
+                state = Some((measures, mean_accumulators, commit.commit_sequence()));
             }
             Ok(ScanDirective::Continue)
         })?;

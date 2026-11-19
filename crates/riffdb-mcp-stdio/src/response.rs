@@ -3453,6 +3453,7 @@ mod tests {
         let health = health(v1::HealthResponse {
             result: Some(v1::health_response::Result::Authenticated(
                 v1::AuthenticatedHealth {
+                    database_lineage: None,
                     status: v1::HealthStatus::Ready as i32,
                     active_contract_version: Some(1),
                     last_commit_sequence: Some(2),

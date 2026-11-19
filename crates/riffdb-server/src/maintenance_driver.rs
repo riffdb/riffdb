@@ -904,6 +904,19 @@ pub(crate) fn run_recovery_restore(
                 OfflineMaintenanceReceiptFailureV1::StagedAuthorizationFailed,
             ));
         };
+        if let Err(failure) = preauthorize_recovery_restore(
+            storage.ordinary_ref(),
+            request.backup_name(),
+            &credential,
+            operation_id,
+            request.input_hash(),
+            dependencies,
+        ) {
+            return Err(MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                failure,
+            ));
+        }
         let stage = match storage
             .ordinary_ref()
             .stage_owned_recovery_restore_candidate(
@@ -945,8 +958,23 @@ pub(crate) fn run_recovery_restore(
                 ));
             }
         }
+    } else if let Some(credential) = credential {
+        if let Err(failure) = authorize_published_recovery_retry(
+            storage.ordinary_ref(),
+            request.backup_name(),
+            &credential,
+            operation_id,
+            request.input_hash(),
+            dependencies,
+            false,
+        ) {
+            return Err(MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                failure,
+            ));
+        }
+        None
     } else {
-        drop(credential);
         None
     };
 
@@ -1719,6 +1747,99 @@ fn validate_and_authorize_stage(
     Ok(PreparedStagedRestore { sealed, admission })
 }
 
+/// Checks live-store and read-only backup credentials before staging any files.
+///
+/// When the configured live store is readable, its current capability table
+/// governs first so a credential revoked after a historic backup cannot be
+/// resurrected (D-04). When the live store is absent or unreadable (disaster
+/// recovery), authorization falls back to the immutable backup snapshot and
+/// maps missing/unreadable backups to `StagedAuthorizationFailed` so backup
+/// names remain indistinguishable without authority (F-42).
+pub(crate) fn preauthorize_recovery_restore(
+    storage: &riffdb_storage_redb::RedbMaintenanceStorage,
+    backup_name: &riffdb_types::BackupNameV1,
+    credential: &RetainedOpaqueCredential,
+    operation_id: OfflineMaintenanceOperationId,
+    input_hash: riffdb_types::OfflineMaintenanceInputHash,
+    dependencies: &MaintenanceDriverDependencies<'_>,
+) -> Result<(), OfflineMaintenanceReceiptFailureV1> {
+    let live_authorized = match storage.open_configured_target_authorization_snapshot() {
+        Ok(Some((live_database_id, live_snapshot))) => {
+            authorize_staged_restore_borrowed(
+                live_snapshot,
+                live_database_id,
+                credential,
+                operation_id,
+                input_hash,
+                dependencies,
+            )?;
+            true
+        }
+        Ok(None) | Err(_) => false,
+    };
+    let (backup_database_id, backup_snapshot) =
+        match storage.open_backup_authorization_snapshot(backup_name) {
+            Ok(opened) => opened,
+            Err(error) => {
+                return Err(if live_authorized {
+                    artifact_storage_failure(&error)
+                } else {
+                    OfflineMaintenanceReceiptFailureV1::StagedAuthorizationFailed
+                });
+            }
+        };
+    authorize_staged_restore_borrowed(
+        backup_snapshot,
+        backup_database_id,
+        credential,
+        operation_id,
+        input_hash,
+        dependencies,
+    )?;
+    Ok(())
+}
+
+/// Authorizes an external RPC retry against an already-published or terminal
+/// recovery receipt (F-44).
+pub(crate) fn authorize_published_recovery_retry(
+    storage: &riffdb_storage_redb::RedbMaintenanceStorage,
+    backup_name: &riffdb_types::BackupNameV1,
+    credential: &RetainedOpaqueCredential,
+    operation_id: OfflineMaintenanceOperationId,
+    input_hash: riffdb_types::OfflineMaintenanceInputHash,
+    dependencies: &MaintenanceDriverDependencies<'_>,
+    allow_backup_fallback: bool,
+) -> Result<(), OfflineMaintenanceReceiptFailureV1> {
+    if let Ok(Some((target_database_id, target_snapshot))) =
+        storage.open_configured_target_authorization_snapshot()
+    {
+        authorize_staged_restore_borrowed(
+            target_snapshot,
+            target_database_id,
+            credential,
+            operation_id,
+            input_hash,
+            dependencies,
+        )?;
+        return Ok(());
+    }
+    if allow_backup_fallback
+        && let Ok((backup_database_id, backup_snapshot)) =
+            storage.open_backup_authorization_snapshot(backup_name)
+    {
+        authorize_staged_restore_borrowed(
+            backup_snapshot,
+            backup_database_id,
+            credential,
+            operation_id,
+            input_hash,
+            dependencies,
+        )?;
+        return Ok(());
+    }
+    Err(OfflineMaintenanceReceiptFailureV1::StagedAuthorizationFailed)
+}
+
 /// Reauthenticates and authorizes one immutable restored-state pin. This owns
 /// only semantic readers and cannot originate authoritative follower writes.
 /// The caller must validate the candidate and its exact history before pinning,
@@ -1727,6 +1848,24 @@ pub(crate) fn authorize_staged_restore(
     storage: riffdb_storage_redb::RedbOwnedSnapshot,
     staged_database_id: riffdb_types::DatabaseId,
     credential: RetainedOpaqueCredential,
+    operation_id: OfflineMaintenanceOperationId,
+    input_hash: riffdb_types::OfflineMaintenanceInputHash,
+    dependencies: &MaintenanceDriverDependencies<'_>,
+) -> Result<OfflineMaintenanceAdmissionV1, OfflineMaintenanceReceiptFailureV1> {
+    authorize_staged_restore_borrowed(
+        storage,
+        staged_database_id,
+        &credential,
+        operation_id,
+        input_hash,
+        dependencies,
+    )
+}
+
+pub(crate) fn authorize_staged_restore_borrowed(
+    storage: riffdb_storage_redb::RedbOwnedSnapshot,
+    staged_database_id: riffdb_types::DatabaseId,
+    credential: &RetainedOpaqueCredential,
     operation_id: OfflineMaintenanceOperationId,
     input_hash: riffdb_types::OfflineMaintenanceInputHash,
     dependencies: &MaintenanceDriverDependencies<'_>,
@@ -1787,7 +1926,6 @@ pub(crate) fn authorize_staged_restore(
     drop(policy);
     drop(authenticator);
     drop(storage);
-    drop(credential);
     Ok(admission)
 }
 

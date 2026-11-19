@@ -8,6 +8,7 @@ use std::path::Path;
 
 const MAX_DIRECTORY_ENTRIES: usize = 16_384;
 const MAX_SEALED_EXTENTS: usize = riffdb_storage_api::MAX_BACKUP_ARTIFACT_CHECKSUMS - 3;
+type SourceEntry = (OsString, Option<(bool, u64)>);
 
 #[cfg(test)]
 #[path = "format_upgrade_space_tests.rs"]
@@ -66,10 +67,22 @@ fn check_floor(source: u64, factor: u8, fragments: u64, fragment_bytes: u64) -> 
 }
 
 fn source_bytes(database: &Path, observed: RedbDurableFormatPreflight) -> Result<u64, Error> {
+    inventory_bytes(database, observed, source_entries(database)?)
+}
+
+fn source_entries(
+    database: &Path,
+) -> Result<impl Iterator<Item = Result<SourceEntry, Error>>, Error> {
     let parent = database
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    if !fs::symlink_metadata(parent)
+        .map_err(|_| Error::Unavailable)?
+        .is_dir()
+    {
+        return Err(Error::Unavailable);
+    }
     let entries = fs::read_dir(parent)
         .map_err(|_| Error::Unavailable)?
         .map(|entry| {
@@ -85,13 +98,48 @@ fn source_bytes(database: &Path, observed: RedbDurableFormatPreflight) -> Result
             };
             Ok((name, metadata))
         });
-    inventory_bytes(database, observed, entries)
+    Ok(entries)
+}
+
+pub(super) fn source_file_suffixes(database: &Path) -> Result<Vec<String>, Error> {
+    let base = database.file_name().ok_or(Error::Unavailable)?;
+    let mut suffixes = Vec::new();
+    inventory(database, false, source_entries(database)?, |name| {
+        let suffix = name
+            .as_encoded_bytes()
+            .strip_prefix(base.as_encoded_bytes())
+            .ok_or(Error::Unavailable)?;
+        suffixes.push(
+            std::str::from_utf8(suffix)
+                .map_err(|_| Error::Unavailable)?
+                .to_owned(),
+        );
+        Ok(())
+    })?;
+    suffixes.sort_unstable();
+    Ok(suffixes)
 }
 
 fn inventory_bytes(
     database: &Path,
     observed: RedbDurableFormatPreflight,
-    entries: impl IntoIterator<Item = Result<(OsString, Option<(bool, u64)>), Error>>,
+    entries: impl IntoIterator<Item = Result<SourceEntry, Error>>,
+) -> Result<u64, Error> {
+    let marker_required = match observed {
+        RedbDurableFormatPreflight::OfflineUpgradeRequired { current, .. } => {
+            current.writer().get() != 0
+        }
+        RedbDurableFormatPreflight::OpenCurrent => true,
+        _ => return Err(Error::UnsupportedAction),
+    };
+    inventory(database, marker_required, entries, |_| Ok(()))
+}
+
+fn inventory(
+    database: &Path,
+    marker_required: bool,
+    entries: impl IntoIterator<Item = Result<SourceEntry, Error>>,
+    mut visit: impl FnMut(&OsStr) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let mut count = 0usize;
     let mut sealed = 0usize;
@@ -127,14 +175,8 @@ fn inventory_bytes(
             }
         }
         total = total.checked_add(bytes).ok_or(Error::Unavailable)?;
+        visit(&name)?;
     }
-    let marker_required = match observed {
-        RedbDurableFormatPreflight::OfflineUpgradeRequired { current, .. } => {
-            current.writer().get() != 0
-        }
-        RedbDurableFormatPreflight::OpenCurrent => true,
-        _ => return Err(Error::UnsupportedAction),
-    };
     if fixed_seen & 1 == 0 || (marker_required && fixed_seen & 2 == 0) || total == 0 {
         return Err(Error::Unavailable);
     }
@@ -160,7 +202,7 @@ fn source_name(database: &Path, name: &OsStr) -> Result<Option<SourceName>, Erro
     // Include all retained lifecycle working files, even non-authoritative
     // spare/recycled and interrupted publication staging files. Their logical
     // lengths consume the same filesystem and must not understate the floor.
-    const FIXED: [&[u8]; 10] = [
+    const FIXED: [&[u8]; 13] = [
         b".riffdb-format-v2",
         b".riffdb-format-upgrade-v1",
         b".riffjournal",
@@ -171,6 +213,9 @@ fn source_name(database: &Path, name: &OsStr) -> Result<Option<SourceName>, Erro
         b".riffjournal.recycled",
         b".riffdb-format-v2.staging",
         b".riffdb-format-upgrade-v1.staging",
+        b".riffdb-format-v1",
+        b".locator.riffsnapshot",
+        b".locator.riffsnapshot.tmp",
     ];
     if let Some(index) = FIXED.iter().position(|s| *s == suffix) {
         return Ok(Some(SourceName::Fixed(

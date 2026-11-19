@@ -14,18 +14,40 @@ use crate::runtime_support::RuntimeStopReason;
 /// Deterministic priority step per voter index so higher-priority voters bid first.
 pub(crate) const ELECTION_RANK_STEP: Duration = Duration::from_millis(50);
 
-/// Monotonic primary quorum lease monitor (`ADR-0337` Decision 3).
+/// Monotonic primary quorum lease phase (`ADR-0358`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrimaryLeasePhase {
+    /// Started without synthetic voter contact; waits for real authenticated
+    /// acknowledgements from `required_voters` before admitting authoritative
+    /// application reads and writes. Replication streams, follower enrollment,
+    /// health, and direct primary fencing remain open so enrollment cannot deadlock.
+    AwaitingInitialLease,
+    /// Active lease backed by real authenticated voter acknowledgements. Any
+    /// drop below `required_voters` transitions permanently to `Fenced`.
+    Active,
+    /// Permanently fenced for this epoch. Late acknowledgements cannot resurrect it.
+    Fenced,
+}
+
+struct PrimaryLeaseState {
+    phase: PrimaryLeasePhase,
+    last_voter_ack: BTreeMap<ReplicationSourceHoldIdV1, Instant>,
+}
+
+/// Monotonic primary quorum lease monitor (`ADR-0337`, amended by `ADR-0358`).
 ///
-/// Tracks monotonic `Instant` timestamps of voter follower acknowledgements and
-/// stream contacts. When fewer than the required voter quorum have refreshed
-/// contact within `lease_duration`, immediately self-fences `RuntimeRoutingState`
-/// (`RuntimeStopReason::CoordinatorFenced`) before any follower's
-/// `election_timeout` (`> lease_duration`) can elapse.
+/// Tracks monotonic `Instant` timestamps of authenticated voter follower
+/// acknowledgements. Starts in `AwaitingInitialLease` with zero synthetic voter
+/// contact. Once `required_voters` have acknowledged within `lease_duration`,
+/// transitions to `Active`. When fewer than `required_voters` remain within
+/// `lease_duration`, immediately transitions permanently to `Fenced` and
+/// self-fences `RuntimeRoutingState` (`RuntimeStopReason::CoordinatorFenced`)
+/// before any follower's `election_timeout` (`> lease_duration`) can elapse.
 pub(crate) struct PrimaryQuorumLeaseTracker {
     voters: Vec<ReplicationSourceHoldIdV1>,
     required_voters: usize,
     lease_duration: Duration,
-    last_voter_contact: Mutex<BTreeMap<ReplicationSourceHoldIdV1, Instant>>,
+    state: Mutex<PrimaryLeaseState>,
     routing: RuntimeRoutingState,
 }
 
@@ -35,7 +57,7 @@ impl PrimaryQuorumLeaseTracker {
         lease_duration: Duration,
         election_timeout: Duration,
         routing: RuntimeRoutingState,
-        started_at: Instant,
+        _started_at: Instant,
     ) -> Option<Arc<Self>> {
         if voters.is_empty()
             || voters.len() > riffdb_types::MAX_REPLICATION_VOTERS_V1
@@ -44,18 +66,22 @@ impl PrimaryQuorumLeaseTracker {
         {
             return None;
         }
-        let mut last_voter_contact = BTreeMap::new();
+        let mut seen = BTreeMap::new();
         for &voter in &voters {
-            if last_voter_contact.insert(voter, started_at).is_some() {
+            if seen.insert(voter, ()).is_some() {
                 return None;
             }
         }
-        let required_voters = (voters.len() / 2).max(1);
+        // Intersect every strict majority of the configured follower voters.
+        let required_voters = voters.len().div_ceil(2);
         Some(Arc::new(Self {
             voters,
             required_voters,
             lease_duration,
-            last_voter_contact: Mutex::new(last_voter_contact),
+            state: Mutex::new(PrimaryLeaseState {
+                phase: PrimaryLeasePhase::AwaitingInitialLease,
+                last_voter_ack: BTreeMap::new(),
+            }),
             routing,
         }))
     }
@@ -68,9 +94,24 @@ impl PrimaryQuorumLeaseTracker {
         &self.voters
     }
 
-    /// Records a monotonic voter acknowledgement or stream poll contact if the
+    fn count_active_voters(
+        &self,
+        map: &BTreeMap<ReplicationSourceHoldIdV1, Instant>,
+        now: Instant,
+    ) -> usize {
+        self.voters
+            .iter()
+            .filter(|voter| {
+                map.get(voter).is_some_and(|&last_ack| {
+                    now.saturating_duration_since(last_ack) < self.lease_duration
+                })
+            })
+            .count()
+    }
+
+    /// Records an authenticated durable voter acknowledgement at `at` if the
     /// primary has not already self-fenced.
-    pub(crate) fn record_voter_contact(
+    pub(crate) fn record_voter_acknowledgement(
         &self,
         hold_id: ReplicationSourceHoldIdV1,
         at: Instant,
@@ -81,49 +122,107 @@ impl PrimaryQuorumLeaseTracker {
         if !self.voters.contains(&hold_id) {
             return false;
         }
-        let Ok(mut map) = self.last_voter_contact.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             self.routing
                 .fail_authoritative_readiness(AuthoritativeReadinessFailure::CoordinatorFenced);
             return false;
         };
-        map.entry(hold_id)
+        if state.phase == PrimaryLeasePhase::Fenced {
+            return false;
+        }
+        state
+            .last_voter_ack
+            .entry(hold_id)
             .and_modify(|prev| {
                 if at > *prev {
                     *prev = at;
                 }
             })
             .or_insert(at);
+        if state.phase == PrimaryLeasePhase::AwaitingInitialLease
+            && self.count_active_voters(&state.last_voter_ack, at) >= self.required_voters
+        {
+            state.phase = PrimaryLeasePhase::Active;
+        }
         true
     }
 
-    /// Evaluates whether the primary still holds a valid quorum lease at `now`.
-    /// If the lease has expired, immediately self-fences `RuntimeRoutingState`
-    /// (`CoordinatorFenced`) and returns `false`.
+    /// Evaluates whether the primary currently holds an active quorum lease at
+    /// `now`. Returns `false` without permanently fencing while awaiting initial
+    /// voter acknowledgements. Once active, expiry immediately transitions to
+    /// `Fenced` and self-fences `RuntimeRoutingState`.
     pub(crate) fn check_or_fence(&self, now: Instant) -> bool {
         if !self.routing.is_routing_allowed() {
             return false;
         }
-        let Ok(map) = self.last_voter_contact.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             self.routing
                 .fail_authoritative_readiness(AuthoritativeReadinessFailure::CoordinatorFenced);
             return false;
         };
-        let active_voters = self
-            .voters
-            .iter()
-            .filter(|voter| {
-                map.get(voter).is_some_and(|&last_contact| {
-                    now.saturating_duration_since(last_contact) < self.lease_duration
-                })
-            })
-            .count();
-        drop(map);
-        if active_voters < self.required_voters {
+        match state.phase {
+            PrimaryLeasePhase::Fenced => false,
+            PrimaryLeasePhase::AwaitingInitialLease => {
+                if self.count_active_voters(&state.last_voter_ack, now) >= self.required_voters {
+                    state.phase = PrimaryLeasePhase::Active;
+                    true
+                } else {
+                    false
+                }
+            }
+            PrimaryLeasePhase::Active => {
+                if self.count_active_voters(&state.last_voter_ack, now) < self.required_voters {
+                    state.phase = PrimaryLeasePhase::Fenced;
+                    drop(state);
+                    self.routing.fail_authoritative_readiness(
+                        AuthoritativeReadinessFailure::CoordinatorFenced,
+                    );
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    /// Returns whether this tracker has permanently fenced (distinct from
+    /// awaiting initial voter enrollment).
+    pub(crate) fn is_permanently_fenced(&self) -> bool {
+        if !self.routing.is_routing_allowed() {
+            return true;
+        }
+        let Ok(state) = self.state.lock() else {
+            return true;
+        };
+        state.phase == PrimaryLeasePhase::Fenced
+    }
+
+    /// Background monitor tick. Returns `false` only after permanent fencing.
+    fn monitor_tick(&self, now: Instant) -> bool {
+        if !self.routing.is_routing_allowed() {
+            return false;
+        }
+        let Ok(mut state) = self.state.lock() else {
             self.routing
                 .fail_authoritative_readiness(AuthoritativeReadinessFailure::CoordinatorFenced);
             return false;
+        };
+        match state.phase {
+            PrimaryLeasePhase::AwaitingInitialLease => true,
+            PrimaryLeasePhase::Fenced => false,
+            PrimaryLeasePhase::Active => {
+                if self.count_active_voters(&state.last_voter_ack, now) < self.required_voters {
+                    state.phase = PrimaryLeasePhase::Fenced;
+                    drop(state);
+                    self.routing.fail_authoritative_readiness(
+                        AuthoritativeReadinessFailure::CoordinatorFenced,
+                    );
+                    false
+                } else {
+                    true
+                }
+            }
         }
-        true
     }
 
     #[cfg(test)]
@@ -145,13 +244,94 @@ impl PrimaryQuorumLeaseTracker {
                     biased;
                     _ = tracker.routing.stopped() => break,
                     _ = interval.tick() => {
-                        if !tracker.check_or_fence(Instant::now()) {
+                        if !tracker.monitor_tick(Instant::now()) {
                             break;
                         }
                     }
                 }
             }
         })
+    }
+}
+
+/// Serializes a voter follower's lease-acknowledgement exclusion window against
+/// higher-epoch vote admission (`ADR-0358` Decision 3).
+pub(crate) struct VoterExclusionFence {
+    lease_duration: Duration,
+    state: Mutex<VoterExclusionState>,
+}
+
+struct VoterExclusionState {
+    excluded_epoch: u64,
+    excluded_until: Option<Instant>,
+    promised_epoch: u64,
+}
+
+impl VoterExclusionFence {
+    /// Creates a voter exclusion fence. When `conservative_startup_exclusion`
+    /// is true, the voter conservatively blocks higher-epoch votes for one full
+    /// `lease_duration` after restart so a pre-restart acknowledgement cannot
+    /// overlap with a newly granted vote.
+    pub(crate) fn new(
+        lease_duration: Duration,
+        initial_epoch: u64,
+        initial_promised_epoch: u64,
+        started_at: Instant,
+        conservative_startup_exclusion: bool,
+    ) -> Arc<Self> {
+        let excluded_until = conservative_startup_exclusion.then(|| started_at + lease_duration);
+        Arc::new(Self {
+            lease_duration,
+            state: Mutex::new(VoterExclusionState {
+                excluded_epoch: initial_epoch,
+                excluded_until,
+                promised_epoch: initial_promised_epoch.max(initial_epoch),
+            }),
+        })
+    }
+
+    /// Records a lease exclusion window `[now, now + lease_duration]` BEFORE
+    /// transmitting an authenticated renewal or acknowledgement for `epoch`.
+    /// Returns `false` if this voter has already promised a strictly higher
+    /// epoch (the caller must refuse to transmit the renewal).
+    pub(crate) fn record_acknowledgement_exclusion(&self, epoch: u64, now: Instant) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.promised_epoch > epoch {
+            return false;
+        }
+        let until = now + self.lease_duration;
+        if epoch > state.excluded_epoch {
+            state.excluded_epoch = epoch;
+            state.excluded_until = Some(until);
+        } else {
+            state.excluded_until = Some(
+                state
+                    .excluded_until
+                    .map_or(until, |existing| existing.max(until)),
+            );
+        }
+        true
+    }
+
+    /// Returns `true` if a vote for `proposed_epoch` is blocked by an active
+    /// exclusion window at `now`.
+    pub(crate) fn is_vote_excluded(&self, proposed_epoch: u64, now: Instant) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return true;
+        };
+        state
+            .excluded_until
+            .is_some_and(|until| now < until && proposed_epoch > state.excluded_epoch)
+    }
+
+    /// Records a persisted higher-epoch vote promise so no subsequent renewal
+    /// for any lower epoch may be transmitted.
+    pub(crate) fn record_promised_epoch(&self, epoch: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.promised_epoch = state.promised_epoch.max(epoch);
+        }
     }
 }
 

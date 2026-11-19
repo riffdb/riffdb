@@ -190,13 +190,17 @@ def _encode_record(value: object) -> dict[str, dict[str, object]]:
     if not is_dataclass(value) or isinstance(value, type):
         raise TypeError("generated RiffDB input must be a dataclass instance")
     hints = _resolved_hints(type(value))
-    return {
-        str(item.metadata.get("wire", item.name)): _encode_typed(
-            getattr(value, item.name), hints[item.name]
+    encoded: dict[str, dict[str, object]] = {}
+    for item in fields(value):
+        if not item.init:
+            continue
+        field_value = getattr(value, item.name)
+        if field_value is None and item.metadata.get("omit_none"):
+            continue
+        encoded[str(item.metadata.get("wire", item.name))] = _encode_typed(
+            field_value, hints[item.name]
         )
-        for item in fields(value)
-        if item.init
-    }
+    return encoded
 
 
 def encode_record(value: object) -> dict[str, dict[str, object]]:

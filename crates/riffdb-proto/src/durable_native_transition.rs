@@ -56,3 +56,70 @@ readable_message!(
     SOURCE_INHERITANCE_ADMINISTRATION_V1_RECORD_SCHEMA
 );
 writable_message!(v1::StoredSourceInheritanceAdministrationV1);
+
+pub(super) const EVENT_CONSUMER_V2_RECORD_SCHEMA: RecordSchema<'static> =
+    RecordSchema::new_current(
+        "riffdb.storage.v1.StoredEventConsumerV2",
+        SchemaHash::from_bytes(*include_bytes!(
+            "../fixtures/durable-event-consumer-v2-schema-hash.bin"
+        )),
+        u32::from_be_bytes({
+            let bounds = *include_bytes!("../fixtures/durable-event-consumer-v2-record-bound.bin");
+            [bounds[0], bounds[1], bounds[2], bounds[3]]
+        }) as usize,
+        u32::from_be_bytes({
+            let bounds = *include_bytes!("../fixtures/durable-event-consumer-v2-record-bound.bin");
+            [bounds[4], bounds[5], bounds[6], bounds[7]]
+        }) as usize,
+        preflight_payload::<123>,
+        validate_payload::<123, v1::StoredEventConsumerV2>,
+    )
+    .with_compact_identity(45, 2);
+readable_message!(v1::StoredEventConsumerV2, EVENT_CONSUMER_V2_RECORD_SCHEMA);
+writable_message!(v1::StoredEventConsumerV2);
+
+pub(super) const SERVICE_AUDIT_V4_RECORD_SCHEMA: RecordSchema<'static> = RecordSchema::new_current(
+    "riffdb.storage.v1.ServiceAuditRecordV4",
+    SchemaHash::from_bytes(*include_bytes!(
+        "../fixtures/durable-service-audit-v4-schema-hash.bin"
+    )),
+    u32::from_be_bytes({
+        let bounds = *include_bytes!("../fixtures/durable-service-audit-v4-record-bound.bin");
+        [bounds[0], bounds[1], bounds[2], bounds[3]]
+    }) as usize,
+    u32::from_be_bytes({
+        let bounds = *include_bytes!("../fixtures/durable-service-audit-v4-record-bound.bin");
+        [bounds[4], bounds[5], bounds[6], bounds[7]]
+    }) as usize,
+    preflight_payload::<124>,
+    validate_payload::<124, v1::ServiceAuditRecordV4>,
+)
+.with_compact_identity(22, 4);
+readable_message!(v1::ServiceAuditRecordV4, SERVICE_AUDIT_V4_RECORD_SCHEMA);
+writable_message!(v1::ServiceAuditRecordV4);
+
+pub(super) const PROJECTION_STATE_V2_RECORD_SCHEMA: RecordSchema<'static> =
+    RecordSchema::new_current(
+        "riffdb.storage.v1.StoredProjectionStateV2",
+        SchemaHash::from_bytes(*include_bytes!(
+            "../fixtures/durable-projection-state-v2-schema-hash.bin"
+        )),
+        u32::from_be_bytes({
+            let bounds =
+                *include_bytes!("../fixtures/durable-projection-state-v2-record-bound.bin");
+            [bounds[0], bounds[1], bounds[2], bounds[3]]
+        }) as usize,
+        u32::from_be_bytes({
+            let bounds =
+                *include_bytes!("../fixtures/durable-projection-state-v2-record-bound.bin");
+            [bounds[4], bounds[5], bounds[6], bounds[7]]
+        }) as usize,
+        preflight_payload::<125>,
+        validate_payload::<125, v1::StoredProjectionStateV2>,
+    )
+    .with_compact_identity(24, 2);
+readable_message!(
+    v1::StoredProjectionStateV2,
+    PROJECTION_STATE_V2_RECORD_SCHEMA
+);
+writable_message!(v1::StoredProjectionStateV2);

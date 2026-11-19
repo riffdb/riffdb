@@ -5,15 +5,21 @@ use crate::cutover_hold_gate::CutoverHoldRoute;
 use crate::demotion_admission::DemotionTrigger;
 use crate::promotion_admission::PromotionController;
 use crate::replication_role_state::{
-    DemotedFromEvidenceV1, PersistedReplicationRoleV1, format_hex, format_uuid_hyphenated,
-    persist_role_state, resolve_attached_follower_config,
+    DemotedFromEvidenceV1, PersistedAttachmentIntentV1, PersistedReplicationRoleV1,
+    decode_hex_bytes, format_hex, format_uuid_hyphenated, load_verified_attachment_intent,
+    load_verified_role_state, persist_attachment_intent, persist_role_state,
+    reconstruct_history_point, remove_attachment_intent, resolve_attached_follower_config,
 };
 use riffdb_policy::UntrustedInvocationClaims;
 use riffdb_service::{
     AdministrationApplication, DemotePrimaryPhase, DemotePrimaryToFollowerRequest,
     DemotePrimaryToFollowerResult, DemotedPrimaryReceipt, FenceReplicationPrimaryRequest,
     FenceReplicationPrimaryResult, PrimaryDemotionAdmission, PrimaryDemotionPortError,
-    RequestContext, RequestControl,
+    ReplicationPhase, ReplicationRequest, ReplicationSourcePort, RequestContext, RequestControl,
+};
+use riffdb_storage_api::{
+    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogFrameV3, ChangelogHistoryPointV3,
+    MAX_CHANGELOG_FRAME_BYTES, MAX_STAGED_COMMANDS,
 };
 
 struct HoldReleaseGuard<'a>(Option<&'a CutoverHoldRoute>);
@@ -180,19 +186,35 @@ fn resolve_attachment_source_config(
     else {
         return Err(PrimaryDemotionPortError::Unavailable);
     };
-    let fallback_trust = database
-        .follower()
-        .and_then(|f| f.tls.trust_root().as_path().to_str());
-    let fallback_cred = database
-        .follower()
-        .and_then(|f| f.credential.as_path().to_str());
-    let trust_root = new_source_trust_root_path
-        .as_deref()
-        .or(fallback_trust)
+    let configured_follower = database.follower();
+    let configured_voters = &database.replication().voters;
+    if !configured_voters.is_empty()
+        && !configured_voters
+            .iter()
+            .any(|voter| voter == new_source_endpoint)
+    {
+        return Err(PrimaryDemotionPortError::SelectionConflict);
+    }
+    let fallback_trust = configured_follower.and_then(|f| f.tls.trust_root().as_path().to_str());
+    let fallback_cred = configured_follower.and_then(|f| f.credential.as_path().to_str());
+    // F-08 / ADR-0359 Decision 2: if a configured follower already owns
+    // protected trust-root / credential custody, refuse silent path overrides.
+    if let (Some(supplied), Some(expected)) =
+        (new_source_trust_root_path.as_deref(), fallback_trust)
+        && supplied != expected
+    {
+        return Err(PrimaryDemotionPortError::SelectionConflict);
+    }
+    if let (Some(supplied), Some(expected)) = (new_source_credential_path.as_deref(), fallback_cred)
+        && supplied != expected
+    {
+        return Err(PrimaryDemotionPortError::SelectionConflict);
+    }
+    let trust_root = fallback_trust
+        .or(new_source_trust_root_path.as_deref())
         .ok_or(PrimaryDemotionPortError::Unavailable)?;
-    let credential_file = new_source_credential_path
-        .as_deref()
-        .or(fallback_cred)
+    let credential_file = fallback_cred
+        .or(new_source_credential_path.as_deref())
         .ok_or(PrimaryDemotionPortError::Unavailable)?;
     let target = request.target();
     let database_id_str = format_uuid_hyphenated(target.database_id().as_bytes());
@@ -212,6 +234,284 @@ fn resolve_attachment_source_config(
     let source_cfg = resolve_attached_follower_config(&persisted)
         .map_err(|_| PrimaryDemotionPortError::Unavailable)?;
     Ok((source_cfg, persisted))
+}
+
+/// Validates Phase 1 local durable `DemotedStandby` evidence and structurally
+/// binds `handoff_promotion_receipt` to the local store's handoff point (`ADR-0359`, F-08).
+fn validate_phase1_standby_and_promotion_receipt(
+    database: &DatabaseConfig,
+    request: &DemotePrimaryToFollowerRequest,
+    expected_handoff: ChangelogHistoryPointV3,
+    new_leadership_epoch: riffdb_storage_api::LeadershipEpochV1,
+    handoff_promotion_receipt: &[u8],
+) -> Result<ChangelogHistoryPointV3, PrimaryDemotionPortError> {
+    let target = request.target();
+    let expected_db_id = format_uuid_hyphenated(target.database_id().as_bytes());
+    let expected_fence_op = format_uuid_hyphenated(request.fence_operation_id().as_bytes());
+    let expected_hold = format_hex(target.hold_id().as_bytes());
+    let persisted = load_verified_role_state(database.database_path(), database.alias())
+        .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
+    let Some(PersistedReplicationRoleV1::DemotedStandby {
+        database_id,
+        history_incarnation,
+        leadership_epoch,
+        fence_operation_id,
+        target_hold_id,
+        registration_generation,
+        handoff_sequence,
+        ..
+    }) = persisted
+    else {
+        return Err(PrimaryDemotionPortError::SelectionConflict);
+    };
+    if database_id != expected_db_id
+        || history_incarnation != target.history_incarnation()
+        || leadership_epoch != target.leadership_epoch().get()
+        || fence_operation_id != expected_fence_op
+        || target_hold_id != expected_hold
+        || registration_generation != request.generation().get()
+        || handoff_sequence > expected_handoff.sequence().get()
+    {
+        return Err(PrimaryDemotionPortError::SelectionConflict);
+    }
+    if target.leadership_epoch().checked_next() != Some(new_leadership_epoch) {
+        return Err(PrimaryDemotionPortError::SelectionConflict);
+    }
+    let promotion_receipt = AuthoritativeTransactionV3::decode(handoff_promotion_receipt)
+        .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
+    let handoff_seq = promotion_receipt
+        .binding()
+        .predecessor
+        .ok_or(PrimaryDemotionPortError::SelectionConflict)?;
+    if promotion_receipt.attribution() != ChangelogAttributionV3::Promotion
+        || promotion_receipt.binding().database_id != target.database_id()
+        || promotion_receipt.binding().history_incarnation != target.history_incarnation()
+        || promotion_receipt.binding().sequence
+            != handoff_seq
+                .checked_next()
+                .ok_or(PrimaryDemotionPortError::SelectionConflict)?
+        || handoff_seq > expected_handoff.sequence()
+        || promotion_receipt
+            .binding()
+            .predecessor_frontier
+            .application()
+            != expected_handoff.frontier().application()
+    {
+        return Err(PrimaryDemotionPortError::SelectionConflict);
+    }
+    ChangelogHistoryPointV3::from_receipt(&promotion_receipt)
+        .map_err(|_| PrimaryDemotionPortError::SelectionConflict)
+}
+
+/// Connects to the configured successor peer over verified TLS with the protected
+/// replication credential and proves the successor owns the exact `(lineage, hold, anchor)`
+/// before any local attachment intent or store conversion occurs (`ADR-0359`, F-08).
+async fn verify_successor_attachment_proof(
+    source_cfg: &crate::config::FollowerSourceConfig,
+    expected_anchor: ChangelogHistoryPointV3,
+) -> Result<(), PrimaryDemotionPortError> {
+    let cred_path = source_cfg.credential.as_path().to_path_buf();
+    let credential =
+        tokio::task::spawn_blocking(move || riffdb_auth::load_capability_token_file(&cred_path))
+            .await
+            .map_err(|_| PrimaryDemotionPortError::Unavailable)?
+            .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
+    let peer = crate::VerifiedReplicationPeer::connect(
+        source_cfg.tls.clone(),
+        credential,
+        source_cfg.database.clone(),
+    )
+    .await
+    .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
+    let request = ReplicationRequest {
+        database_id: source_cfg.lineage.database_id(),
+        history_incarnation: source_cfg.lineage.history_incarnation(),
+        leadership_epoch: source_cfg.lineage.leadership_epoch().get(),
+        phase: ReplicationPhase::Follower {
+            hold_id: *source_cfg.hold.as_bytes(),
+        },
+        after_sequence: expected_anchor.sequence().get(),
+        after_hash: expected_anchor.history_hash(),
+        after_frontier: expected_anchor.frontier(),
+        readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
+        catalog_digest: source_cfg.lineage.catalog_digest(),
+        maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: MAX_STAGED_COMMANDS as u64,
+        max_catalog_version: riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
+    };
+    let stream = tokio::time::timeout(Duration::from_secs(10), peer.open(request))
+        .await
+        .map_err(|_| PrimaryDemotionPortError::Unavailable)?
+        .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
+    drop(stream);
+    Ok(())
+}
+
+fn build_attachment_intent(
+    persisted_role: &PersistedReplicationRoleV1,
+    request: &DemotePrimaryToFollowerRequest,
+    expected_handoff: ChangelogHistoryPointV3,
+    expected_anchor: ChangelogHistoryPointV3,
+    handoff_promotion_receipt: &[u8],
+) -> PersistedAttachmentIntentV1 {
+    let target_role = persisted_role
+        .clone()
+        .with_demoted_from(DemotedFromEvidenceV1::from_points(
+            request,
+            expected_handoff,
+            expected_anchor,
+        ));
+    PersistedAttachmentIntentV1 {
+        target_role,
+        expected_handoff_sequence: expected_handoff.sequence().get(),
+        expected_handoff_history_hash: format_hex(&expected_handoff.history_hash()),
+        expected_handoff_application_sequence: expected_handoff
+            .frontier()
+            .application()
+            .map(|s| s.get()),
+        expected_handoff_administration_sequence: expected_handoff
+            .frontier()
+            .administration()
+            .map(|s| s.get()),
+        expected_anchor_sequence: expected_anchor.sequence().get(),
+        expected_anchor_history_hash: format_hex(&expected_anchor.history_hash()),
+        expected_anchor_application_sequence: expected_anchor
+            .frontier()
+            .application()
+            .map(|s| s.get()),
+        expected_anchor_administration_sequence: expected_anchor
+            .frontier()
+            .administration()
+            .map(|s| s.get()),
+        handoff_promotion_receipt_hex: format_hex(handoff_promotion_receipt),
+    }
+}
+
+/// Reconciles any durable `replication-attachment-intent-v1.json` left by a crash
+/// during Phase 2 (`CompleteAttachment`) before primary or follower routes open
+/// (`ADR-0359` Decision 3, F-06).
+pub(super) async fn reconcile_pending_attachment_intents(
+    config: &mut ServerConfig,
+) -> Result<(), DaemonError> {
+    let mut reconciled_any = false;
+    for db in config.databases_mut() {
+        let Some(intent) = load_verified_attachment_intent(db.database_path(), db.alias())
+            .map_err(|_| DaemonError::MaintenanceDriver)?
+        else {
+            continue;
+        };
+        let source_cfg = resolve_attached_follower_config(&intent.target_role)
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        let expected_handoff = reconstruct_history_point(
+            intent.expected_handoff_sequence,
+            &intent.expected_handoff_history_hash,
+            intent.expected_handoff_application_sequence,
+            intent.expected_handoff_administration_sequence,
+        )
+        .ok_or(DaemonError::MaintenanceDriver)?;
+        let expected_anchor = reconstruct_history_point(
+            intent.expected_anchor_sequence,
+            &intent.expected_anchor_history_hash,
+            intent.expected_anchor_application_sequence,
+            intent.expected_anchor_administration_sequence,
+        )
+        .ok_or(DaemonError::MaintenanceDriver)?;
+        let receipt_bytes = decode_hex_bytes(&intent.handoff_promotion_receipt_hex)
+            .ok_or(DaemonError::MaintenanceDriver)?;
+
+        let current_role = load_verified_role_state(db.database_path(), db.alias())
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        match current_role {
+            Some(ref role) if role == &intent.target_role => {
+                // Crash happened after role-file publication, before intent cleanup.
+                remove_attachment_intent(db.database_path(), db.alias())
+                    .map_err(|_| DaemonError::MaintenanceDriver)?;
+                db.set_follower_override(Some(source_cfg));
+                reconciled_any = true;
+                continue;
+            }
+            Some(PersistedReplicationRoleV1::DemotedStandby {
+                database_id,
+                history_incarnation,
+                leadership_epoch,
+                fence_operation_id,
+                target_hold_id,
+                registration_generation,
+                ..
+            }) => {
+                let PersistedReplicationRoleV1::AttachedFollower {
+                    database_id: ref intent_db_id,
+                    history_incarnation: intent_incarnation,
+                    demoted_from: Some(ref ev),
+                    ..
+                } = intent.target_role
+                else {
+                    return Err(DaemonError::MaintenanceDriver);
+                };
+                if &database_id != intent_db_id
+                    || history_incarnation != intent_incarnation
+                    || leadership_epoch != ev.previous_leadership_epoch
+                    || fence_operation_id != ev.fence_operation_id
+                    || target_hold_id != ev.target_hold_id
+                    || registration_generation != ev.registration_generation
+                {
+                    return Err(DaemonError::MaintenanceDriver);
+                }
+            }
+            _ => return Err(DaemonError::MaintenanceDriver),
+        }
+
+        let db_path = db.database_path().to_path_buf();
+        let backup_root = db.backup_root().to_path_buf();
+        let new_lineage = source_cfg.lineage;
+        let new_hold = source_cfg.hold;
+        tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
+            let mut owner =
+                RedbMaintenanceStorage::acquire_for_startup_recovery(&db_path, &backup_root)
+                    .map_err(|_| DaemonError::MaintenanceDriver)?;
+            if let Some(history) = owner
+                .finalize_demoted_follower_post_commit_cleanup()
+                .map_err(|_| DaemonError::MaintenanceDriver)?
+            {
+                if history.lineage() != new_lineage
+                    || history.tail().sequence() < expected_anchor.sequence()
+                {
+                    return Err(DaemonError::MaintenanceDriver);
+                }
+            } else {
+                let anchor = owner
+                    .apply_demotion_to_attached_follower(
+                        expected_handoff,
+                        new_lineage,
+                        new_hold,
+                        &receipt_bytes,
+                    )
+                    .map_err(|_| DaemonError::MaintenanceDriver)?;
+                if anchor != expected_anchor {
+                    return Err(DaemonError::MaintenanceDriver);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| DaemonError::MaintenanceDriver)??;
+
+        persist_role_state(db.database_path(), db.alias(), &intent.target_role)
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        remove_attachment_intent(db.database_path(), db.alias())
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        db.set_follower_override(Some(source_cfg));
+        reconciled_any = true;
+    }
+    if reconciled_any {
+        let any_follower = config.databases().iter().any(|db| db.follower().is_some());
+        config.set_mode_override(if any_follower {
+            crate::config::ServerMode::Follower
+        } else {
+            crate::config::ServerMode::Primary
+        });
+    }
+    Ok(())
 }
 
 /// Executes Phase 1 or Phase 2 on a `MultiDatabaseGraph` (`run_multi_database_server`).
@@ -333,6 +633,24 @@ pub(super) async fn run_multi(
         }
     };
 
+    let expected_anchor = match validate_phase1_standby_and_promotion_receipt(
+        &database_snapshot,
+        &request,
+        expected_handoff,
+        new_leadership_epoch,
+        &handoff_promotion_receipt,
+    ) {
+        Ok(anchor) => anchor,
+        Err(err) => {
+            completion.complete(Err(err));
+            return Ok(false);
+        }
+    };
+    if let Err(err) = verify_successor_attachment_proof(&source_cfg, expected_anchor).await {
+        completion.complete(Err(err));
+        return Ok(false);
+    }
+
     let prepared = match GenerationInputs::load(config) {
         Ok(p) => p,
         Err(_) => {
@@ -347,6 +665,24 @@ pub(super) async fn run_multi(
             return Ok(false);
         }
     };
+
+    let attachment_intent = build_attachment_intent(
+        &persisted_role,
+        &request,
+        expected_handoff,
+        expected_anchor,
+        &handoff_promotion_receipt,
+    );
+    if persist_attachment_intent(
+        database_snapshot.database_path(),
+        database_snapshot.alias(),
+        &attachment_intent,
+    )
+    .is_err()
+    {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return Ok(false);
+    }
 
     // Park and drain active transport routes before closing the primary graph.
     if let Some(cutover_route) = generation.cutover_route.as_ref() {
@@ -441,6 +777,7 @@ pub(super) async fn run_multi(
         completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
         return Err(DaemonError::MaintenanceDriver);
     }
+    let _ = remove_attachment_intent(database_snapshot.database_path(), database_snapshot.alias());
 
     if let Some(db_mut) = config
         .databases_mut()
@@ -609,6 +946,53 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
         }
     };
 
+    let keep_primary_generation =
+        |graph: RunningProductionGraph,
+         cutover_route: &Arc<CutoverHoldRoute>,
+         transport: HostedGrpc,
+         hosted_mcp: &mut Option<HostedMcp>,
+         hosted_http: Option<HostedHttp>| {
+            let routing = graph.active_generation_routes().lifecycle.runtime_routing();
+            let (demotion, demotion_receiver) =
+                crate::demotion_admission::DemotionController::channel();
+            Ok(ReadyProcessCompletion::NextGeneration(Box::new(
+                ReadyGeneration {
+                    graph,
+                    routing,
+                    cutover_route: cutover_route.clone(),
+                    transport,
+                    hosted_mcp: hosted_mcp.take(),
+                    hosted_http,
+                    demotion: Some(demotion),
+                    demotion_receiver: Some(demotion_receiver),
+                },
+            )))
+        };
+
+    let expected_anchor = match validate_phase1_standby_and_promotion_receipt(
+        &database_snapshot,
+        &request,
+        expected_handoff,
+        new_leadership_epoch,
+        &handoff_promotion_receipt,
+    ) {
+        Ok(anchor) => anchor,
+        Err(err) => {
+            completion.complete(Err(err));
+            return keep_primary_generation(
+                graph,
+                cutover_route,
+                transport,
+                hosted_mcp,
+                hosted_http,
+            );
+        }
+    };
+    if let Err(err) = verify_successor_attachment_proof(&source_cfg, expected_anchor).await {
+        completion.complete(Err(err));
+        return keep_primary_generation(graph, cutover_route, transport, hosted_mcp, hosted_http);
+    }
+
     let prepared = match GenerationInputs::load(&follower_config) {
         Ok(p) => p,
         Err(err) => {
@@ -616,6 +1000,24 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
             return Err(err);
         }
     };
+
+    let attachment_intent = build_attachment_intent(
+        &persisted_role,
+        &request,
+        expected_handoff,
+        expected_anchor,
+        &handoff_promotion_receipt,
+    );
+    if persist_attachment_intent(
+        database_snapshot.database_path(),
+        database_snapshot.alias(),
+        &attachment_intent,
+    )
+    .is_err()
+    {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return keep_primary_generation(graph, cutover_route, transport, hosted_mcp, hosted_http);
+    }
 
     cutover_route.gate().begin_hold();
     cutover_route.gate().wait_for_in_flight_drain().await;
@@ -678,6 +1080,7 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
         completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
         return Err(DaemonError::MaintenanceDriver);
     }
+    let _ = remove_attachment_intent(database_snapshot.database_path(), database_snapshot.alias());
 
     follower_config.databases_mut()[0].set_follower_override(Some(source_cfg));
     follower_config.set_mode_override(crate::config::ServerMode::Follower);

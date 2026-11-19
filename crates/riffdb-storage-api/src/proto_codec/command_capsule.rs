@@ -390,7 +390,7 @@ pub(super) fn capsule_from_canonical_proto(
         .principal
         .map(audit_principal_from_proto)
         .transpose()?;
-    let ingress = audit::ingress_from_proto(audit.ingress)?;
+    let ingress = audit::ingress_from_proto_v2(audit.ingress)?;
     let approval_id = audit
         .approval_id
         .map(ApprovalId::new)

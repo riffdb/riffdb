@@ -817,6 +817,17 @@ fn primary_lease_expiry_self_fences_and_auto_failover_promotes_new_primary() {
         Duration::from_millis(550)
     );
 
+    // 0. Before any real voter acknowledgement arrives, the primary refuses
+    //    authoritative admission without permanently fencing enrollment.
+    assert!(!primary_lease.check_or_fence(t0));
+    assert!(primary_routing.is_routing_allowed());
+    assert!(!primary_lease.is_permanently_fenced());
+
+    // Record real authenticated voter acknowledgements from an intersecting quorum (2 of 3).
+    assert!(primary_lease.record_voter_acknowledgement(voter_2, t0));
+    assert!(!primary_lease.check_or_fence(t0));
+    assert!(primary_lease.record_voter_acknowledgement(voter_3, t0));
+
     // 1. At t0 + 100ms (< lease_duration): primary lease is valid and routing is allowed.
     let t_100 = t0 + Duration::from_millis(100);
     assert!(primary_lease.check_or_fence(t_100));
@@ -835,8 +846,21 @@ fn primary_lease_expiry_self_fences_and_auto_failover_promotes_new_primary() {
         Some(RuntimeStopReason::CoordinatorFenced)
     );
     // Once self-fenced, late voter contact cannot un-fence the primary:
-    assert!(!primary_lease.record_voter_contact(voter_2, t0 + Duration::from_millis(260)));
+    assert!(!primary_lease.record_voter_acknowledgement(voter_2, t0 + Duration::from_millis(260)));
     assert!(!primary_routing.is_routing_allowed());
+
+    // Voter exclusion fence: recording an acknowledgement for epoch 1 blocks
+    // higher-epoch votes until lease_duration elapses; promising epoch 2 blocks
+    // any subsequent epoch-1 renewal; restart starts conservatively excluded.
+    let exclusion =
+        crate::replication_source::VoterExclusionFence::new(lease_duration, 1, 1, t0, true);
+    assert!(exclusion.is_vote_excluded(2, t0 + Duration::from_millis(100)));
+    assert!(!exclusion.is_vote_excluded(2, t0 + Duration::from_millis(250)));
+    assert!(exclusion.record_acknowledgement_exclusion(1, t0 + Duration::from_millis(260)));
+    assert!(exclusion.is_vote_excluded(2, t0 + Duration::from_millis(400)));
+    assert!(!exclusion.is_vote_excluded(2, t0 + Duration::from_millis(470)));
+    exclusion.record_promised_epoch(2);
+    assert!(!exclusion.record_acknowledgement_exclusion(1, t0 + Duration::from_millis(480)));
 
     // 3. At t0 + 510ms (>= 500ms for rank-0 voter_2, < 550ms for rank-1 voter_3):
     //    voter_2's election timeout fires first, collects QuorumFenceCertificateV1, and promotes!

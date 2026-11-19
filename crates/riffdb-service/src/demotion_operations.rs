@@ -392,7 +392,15 @@ impl PrimaryDemotionApplication for PrimaryDemotionService {
         if context.control().is_deadline_exceeded() {
             return Box::pin(async { Err(ServiceFailure::DeadlineExceeded) });
         }
-        let allowed = matches!(&admission, PrimaryDemotionAdmission::Authorized(_));
+        match admission {
+            PrimaryDemotionAdmission::Denied => {
+                return Box::pin(async { Err(PublicError::authorization_denied().into()) });
+            }
+            PrimaryDemotionAdmission::Unavailable => {
+                return Box::pin(async { Err(PublicError::storage_unavailable().into()) });
+            }
+            PrimaryDemotionAdmission::Authorized(_) => {}
+        }
         let expected_request = request.clone();
         let submission = PrimaryDemotionSubmission {
             request,
@@ -418,7 +426,7 @@ impl PrimaryDemotionApplication for PrimaryDemotionService {
                     PrimaryDemotionPortError::Unavailable => PublicError::storage_unavailable(),
                     PrimaryDemotionPortError::OutcomeUnknown => PublicError::outcome_unknown(),
                 })?;
-            if !allowed || !result.matches_request(&expected_request) {
+            if !result.matches_request(&expected_request) {
                 return Err(PublicError::outcome_unknown().into());
             }
             ensure_response_budget(&result)?;

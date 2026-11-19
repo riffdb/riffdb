@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use riffdb_catalog::{ValidatedContractBundle, ValidatedMigrationPlan, migration_finding_code};
 use riffdb_commit::{
@@ -21,11 +22,18 @@ use riffdb_storage_redb::{
     RedbContractMigrationStage, RedbFollowerApplier, RedbFollowerStore, decode_delta_transaction,
     discard_follower_online_migration_stage, extract_online_migration_sync_events,
     publish_follower_online_migration_stage, snapshot_follower_for_online_migration,
+    try_resume_follower_online_migration_stage,
 };
 use riffdb_types::ProjectionId;
 
 use crate::projection_worker::MigrationProjectionBuilder;
 use crate::startup::{RedbStartupError, open_redb_follower_startup_cancellable};
+
+/// Maximum backfill batches executed inside one non-cutover follower step so
+/// frame acknowledgements, lease renewals, and primary-activity checks keep
+/// flowing during large online migrations (F-48).
+const MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP: usize = 16;
+const FOLLOWER_BACKFILL_STEP_TIME_BUDGET: Duration = Duration::from_secs(2);
 
 struct ActiveFollowerMigrationStage {
     prepare: OnlineMigrationPrepareV1,
@@ -33,6 +41,13 @@ struct ActiveFollowerMigrationStage {
     stage_path: PathBuf,
     anchor_point: ChangelogHistoryPointV3,
     required_projections: Vec<ProjectionId>,
+    backfill_complete: bool,
+}
+
+enum BackfillAdvanceOutcome {
+    InProgress,
+    ReadyForCatchUp,
+    NonIntegrityFailed,
 }
 
 /// Tracks at most one active parallel online contract migration stage on an
@@ -43,6 +58,55 @@ pub(crate) struct FollowerOnlineMigrationTracker {
 }
 
 impl FollowerOnlineMigrationTracker {
+    /// Returns `true` when a prepared follower online migration stage still has
+    /// remaining backfill batches to execute incrementally between frames (F-48).
+    #[must_use]
+    pub(crate) fn has_pending_backfill(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|stage| !stage.backfill_complete)
+    }
+
+    /// Advances one bounded slice of pending follower migration backfill without
+    /// blocking replication acknowledgements or losing durable progress (F-48).
+    pub(crate) fn advance_pending_backfill_step(
+        &mut self,
+        applier: &RedbFollowerApplier,
+        cancellation: &Arc<AtomicBool>,
+    ) -> Result<bool, StorageError> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(false);
+        };
+        if active.backfill_complete {
+            return Ok(false);
+        }
+        match advance_follower_backfill(
+            active,
+            cancellation,
+            Some((
+                MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
+                FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
+            )),
+        )? {
+            BackfillAdvanceOutcome::InProgress => Ok(true),
+            BackfillAdvanceOutcome::ReadyForCatchUp => {
+                let target = applier.durable_position()?;
+                if !catch_up_follower_stage_from_applier(active, applier, target, cancellation)? {
+                    let op_id = active.prepare.operation_id();
+                    self.active = None;
+                    discard_follower_online_migration_stage(applier.database_path(), op_id)?;
+                }
+                Ok(true)
+            }
+            BackfillAdvanceOutcome::NonIntegrityFailed => {
+                let op_id = active.prepare.operation_id();
+                self.active = None;
+                discard_follower_online_migration_stage(applier.database_path(), op_id)?;
+                Ok(true)
+            }
+        }
+    }
+
     /// Applies one incoming `ChangelogFrameV3` to `applier`, staging, catching up,
     /// aborting, or atomically cutting over a parallel follower migration stage
     /// whenever `OnlineMigrationReplicationEventV1` records appear (`MIG-023`).
@@ -86,8 +150,44 @@ impl FollowerOnlineMigrationTracker {
                     abort_idx > prep_idx && op_id == prepare.operation_id()
                 });
                 if !aborted_after_prepare {
-                    self.active =
-                        stage_and_backfill_follower(&applier, prepare, applied, cancellation)?;
+                    let mut stage = open_or_create_follower_stage(&applier, prepare, applied)?;
+                    match advance_follower_backfill(
+                        &mut stage,
+                        cancellation,
+                        Some((
+                            MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
+                            FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
+                        )),
+                    )? {
+                        BackfillAdvanceOutcome::InProgress => {
+                            self.active = Some(stage);
+                        }
+                        BackfillAdvanceOutcome::ReadyForCatchUp => {
+                            if catch_up_follower_stage_from_applier(
+                                &mut stage,
+                                &applier,
+                                applied,
+                                cancellation,
+                            )? {
+                                self.active = Some(stage);
+                            } else {
+                                let op_id = stage.prepare.operation_id();
+                                discard_follower_online_migration_stage(
+                                    applier.database_path(),
+                                    op_id,
+                                )?;
+                                self.active = None;
+                            }
+                        }
+                        BackfillAdvanceOutcome::NonIntegrityFailed => {
+                            let op_id = stage.prepare.operation_id();
+                            discard_follower_online_migration_stage(
+                                applier.database_path(),
+                                op_id,
+                            )?;
+                            self.active = None;
+                        }
+                    }
                 }
                 return Ok((applier, applied, false));
             }
@@ -99,7 +199,45 @@ impl FollowerOnlineMigrationTracker {
                     discard_follower_online_migration_stage(applier.database_path(), op_id)?;
                     return Ok((applier, applied, false));
                 }
-                if !replay_receipts_onto_follower_stage(active, frame.receipts(), cancellation)? {
+                if !active.backfill_complete {
+                    match advance_follower_backfill(
+                        active,
+                        cancellation,
+                        Some((
+                            MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
+                            FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
+                        )),
+                    )? {
+                        BackfillAdvanceOutcome::InProgress => {}
+                        BackfillAdvanceOutcome::ReadyForCatchUp => {
+                            if !catch_up_follower_stage_from_applier(
+                                active,
+                                &applier,
+                                applied,
+                                cancellation,
+                            )? {
+                                let op_id = active.prepare.operation_id();
+                                self.active = None;
+                                discard_follower_online_migration_stage(
+                                    applier.database_path(),
+                                    op_id,
+                                )?;
+                            }
+                        }
+                        BackfillAdvanceOutcome::NonIntegrityFailed => {
+                            let op_id = active.prepare.operation_id();
+                            self.active = None;
+                            discard_follower_online_migration_stage(
+                                applier.database_path(),
+                                op_id,
+                            )?;
+                        }
+                    }
+                } else if !replay_receipts_onto_follower_stage(
+                    active,
+                    frame.receipts(),
+                    cancellation,
+                )? {
                     let op_id = active.prepare.operation_id();
                     self.active = None;
                     discard_follower_online_migration_stage(applier.database_path(), op_id)?;
@@ -129,31 +267,70 @@ impl FollowerOnlineMigrationTracker {
                     }
                     prep
                 }
-                None => {
-                    let recovered = applier
-                        .read_online_migration_prepare_sync(cutover.operation_id())?
-                        .ok_or_else(corrupt)?;
-                    let _ = discard_follower_online_migration_stage(
-                        &follower_db_path,
-                        cutover.operation_id(),
-                    );
-                    recovered
-                }
+                None => applier
+                    .read_online_migration_prepare_sync(cutover.operation_id())?
+                    .ok_or_else(corrupt)?,
             };
-            let active_stage =
-                stage_and_backfill_follower(&applier, prepare, prefix_applied, cancellation)?
-                    .ok_or_else(corrupt)?;
+            // F-48: Resume any valid on-disk stage across restarts or bounded
+            // step deadlines instead of discarding durable backfill progress.
+            let mut active_stage =
+                open_or_create_follower_stage(&applier, prepare, prefix_applied)?;
+            match advance_follower_backfill(&mut active_stage, cancellation, None)? {
+                BackfillAdvanceOutcome::ReadyForCatchUp => {}
+                BackfillAdvanceOutcome::InProgress => return Err(corrupt()),
+                BackfillAdvanceOutcome::NonIntegrityFailed => {
+                    let op_id = active_stage.prepare.operation_id();
+                    let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
+                    return Err(corrupt());
+                }
+            }
+            if !catch_up_follower_stage_from_applier(
+                &mut active_stage,
+                &applier,
+                prefix_applied,
+                cancellation,
+            )? {
+                let op_id = active_stage.prepare.operation_id();
+                let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
+                return Err(corrupt());
+            }
             self.active = Some(active_stage);
-        } else if cutover_idx > 0 {
+        } else {
             let active = self.active.as_mut().ok_or_else(corrupt)?;
             if active.prepare.operation_id() != cutover.operation_id() {
                 return Err(corrupt());
             }
-            if !replay_receipts_onto_follower_stage(
-                active,
-                &frame.receipts()[..cutover_idx],
-                cancellation,
-            )? {
+            if !active.backfill_complete {
+                match advance_follower_backfill(active, cancellation, None)? {
+                    BackfillAdvanceOutcome::ReadyForCatchUp => {}
+                    BackfillAdvanceOutcome::InProgress => return Err(corrupt()),
+                    BackfillAdvanceOutcome::NonIntegrityFailed => {
+                        let op_id = active.prepare.operation_id();
+                        self.active = None;
+                        let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
+                        return Err(corrupt());
+                    }
+                }
+                let applier_point = applier.durable_position()?;
+                if !catch_up_follower_stage_from_applier(
+                    active,
+                    &applier,
+                    applier_point,
+                    cancellation,
+                )? {
+                    let op_id = active.prepare.operation_id();
+                    self.active = None;
+                    let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
+                    return Err(corrupt());
+                }
+            }
+            if cutover_idx > 0
+                && !replay_receipts_onto_follower_stage(
+                    active,
+                    &frame.receipts()[..cutover_idx],
+                    cancellation,
+                )?
+            {
                 let op_id = active.prepare.operation_id();
                 self.active = None;
                 let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
@@ -227,12 +404,11 @@ impl FollowerOnlineMigrationTracker {
     }
 }
 
-fn stage_and_backfill_follower(
+fn open_or_create_follower_stage(
     applier: &RedbFollowerApplier,
     prepare: OnlineMigrationPrepareV1,
     anchor_point: ChangelogHistoryPointV3,
-    cancellation: &Arc<AtomicBool>,
-) -> Result<Option<ActiveFollowerMigrationStage>, StorageError> {
+) -> Result<ActiveFollowerMigrationStage, StorageError> {
     let candidate =
         ValidatedContractBundle::decode(prepare.candidate_bundle()).map_err(|_| corrupt())?;
     let migration = MigrationBundleV1::decode(prepare.migration_bundle()).map_err(|_| corrupt())?;
@@ -240,50 +416,111 @@ fn stage_and_backfill_follower(
         ValidatedMigrationPlan::from_current_catalog_artifacts(applier, candidate, migration)
             .map_err(|_| corrupt())?;
 
-    let stage_path =
-        snapshot_follower_for_online_migration(applier.database_path(), prepare.operation_id())?;
-    let store = RedbFollowerStore::open(&stage_path)?;
-    let mut stage =
-        RedbContractMigrationStage::open_follower_online(store, &prepare, anchor_point)?;
+    let (stage_path, resolved_anchor) = if let Some(resumed) =
+        try_resume_follower_online_migration_stage(applier.database_path(), &prepare)?
+    {
+        resumed
+    } else {
+        let created = snapshot_follower_for_online_migration(
+            applier.database_path(),
+            prepare.operation_id(),
+        )?;
+        (created, anchor_point)
+    };
+    Ok(ActiveFollowerMigrationStage {
+        prepare,
+        plan,
+        stage_path,
+        anchor_point: resolved_anchor,
+        required_projections: Vec::new(),
+        backfill_complete: false,
+    })
+}
+
+fn advance_follower_backfill(
+    active: &mut ActiveFollowerMigrationStage,
+    cancellation: &Arc<AtomicBool>,
+    step_budget: Option<(usize, Duration)>,
+) -> Result<BackfillAdvanceOutcome, StorageError> {
+    if active.backfill_complete {
+        return Ok(BackfillAdvanceOutcome::ReadyForCatchUp);
+    }
+    let store = RedbFollowerStore::open(&active.stage_path)?;
+    let mut stage = RedbContractMigrationStage::open_follower_online(
+        store,
+        &active.prepare,
+        active.anchor_point,
+    )?;
     let projection_ports = stage.projection_ports();
-    let mut projections = MigrationProjectionBuilder::new(&plan, projection_ports);
-    let required_projections = loop {
+    let mut projections = MigrationProjectionBuilder::new(&active.plan, projection_ports);
+    let started = Instant::now();
+    let mut batches_applied = 0usize;
+    loop {
         check_cancel(cancellation)?;
         match MigrationCoordinator::backfill_step_with_projection_builder(
-            &plan,
+            &active.plan,
             &mut stage,
             &mut projections,
         ) {
-            Ok(MigrationBackfillStepOutcome::BatchApplied { .. }) => {}
+            Ok(MigrationBackfillStepOutcome::BatchApplied { .. }) => {
+                batches_applied = batches_applied.saturating_add(1);
+                if let Some((max_batches, max_duration)) = step_budget
+                    && (batches_applied >= max_batches || started.elapsed() >= max_duration)
+                {
+                    return Ok(BackfillAdvanceOutcome::InProgress);
+                }
+            }
             Ok(MigrationBackfillStepOutcome::ReadyForCatchUp { .. }) => {
-                let req = stage
+                active.required_projections = stage
                     .durable_online_journal()?
                     .map_or_else(Vec::new, |j| j.required_projections().to_vec());
-                break req;
+                active.backfill_complete = true;
+                return Ok(BackfillAdvanceOutcome::ReadyForCatchUp);
             }
             Err(finding) => {
                 drop(projections);
                 drop(stage);
-                let _ = discard_follower_online_migration_stage(
-                    applier.database_path(),
-                    prepare.operation_id(),
-                );
                 if finding.code() == migration_finding_code::INTEGRITY {
                     return Err(corrupt());
                 }
-                return Ok(None);
+                return Ok(BackfillAdvanceOutcome::NonIntegrityFailed);
             }
         }
-    };
-    drop(projections);
-    drop(stage);
-    Ok(Some(ActiveFollowerMigrationStage {
-        prepare,
-        plan,
-        stage_path,
-        anchor_point,
-        required_projections,
-    }))
+    }
+}
+
+fn catch_up_follower_stage_from_applier(
+    active: &mut ActiveFollowerMigrationStage,
+    applier: &RedbFollowerApplier,
+    target_point: ChangelogHistoryPointV3,
+    cancellation: &Arc<AtomicBool>,
+) -> Result<bool, StorageError> {
+    loop {
+        check_cancel(cancellation)?;
+        let stage_point = {
+            let store = RedbFollowerStore::open(&active.stage_path)?;
+            let stage = RedbContractMigrationStage::open_follower_online(
+                store,
+                &active.prepare,
+                active.anchor_point,
+            )?;
+            stage.stage_delta_v3_point().map_err(|_| corrupt())?
+        };
+        if stage_point.sequence() >= target_point.sequence() {
+            return Ok(true);
+        }
+        let receipts = applier.read_v3_receipt_range(
+            stage_point.sequence(),
+            target_point.sequence(),
+            MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH,
+        )?;
+        if receipts.is_empty() {
+            return Err(corrupt());
+        }
+        if !replay_receipts_onto_follower_stage(active, &receipts, cancellation)? {
+            return Ok(false);
+        }
+    }
 }
 
 fn replay_receipts_onto_follower_stage(

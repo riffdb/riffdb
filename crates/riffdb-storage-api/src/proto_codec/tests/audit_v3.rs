@@ -206,3 +206,57 @@ fn follower_audit_v3_canonical_fixture_preserves_the_complete_target_list() {
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), hex);
 }
+
+#[test]
+fn rest_http_audit_v4_has_distinct_identity_and_old_readers_fail_closed() {
+    let v4_record_type = "riffdb.storage.v1.ServiceAuditRecordV4";
+    let schema = readable_record_schema(v4_record_type).unwrap();
+    assert_eq!((schema.compact_tag(), schema.schema_revision()), (22, 4));
+
+    let base = sample::service_audit_record();
+    let rest_record = StoredServiceAuditRecordV1::from_stored_parts(
+        base.administration_sequence(),
+        base.request_id(),
+        base.timestamp(),
+        base.operation(),
+        base.phase(),
+        base.principal().cloned(),
+        riffdb_types::ServiceIngressKindV1::RestHttp,
+        base.targets().clone(),
+        base.approval_id().cloned(),
+        base.link(),
+    )
+    .unwrap();
+
+    // Older encoders refuse RestHttp without silent downgrade.
+    assert!(encode_service_audit_record_legacy_v1(&rest_record).is_err());
+    assert!(encode_service_audit_record_v2(&rest_record).is_err());
+    assert!(encode_service_audit_record_v3(&rest_record).is_err());
+    // V4 encoder refuses non-REST records so V2/V3 keep exact ownership.
+    assert!(encode_service_audit_record_v4(&base).is_err());
+
+    let encoded = encode_service_audit_record_v4(&rest_record).unwrap();
+    let decoded = decode_service_audit_record(encoded.as_bytes()).unwrap();
+    assert_eq!(decoded.value(), &rest_record);
+    assert_eq!(
+        decoded.value().ingress(),
+        riffdb_types::ServiceIngressKindV1::RestHttp
+    );
+
+    // Older record registries and V1/V2/V3 decoders fail closed.
+    let old_schemas = READABLE_RECORD_SCHEMAS
+        .iter()
+        .copied()
+        .filter(|entry| entry.record_type() != v4_record_type)
+        .collect::<Vec<_>>();
+    let old_registry = RecordRegistry::new(&old_schemas).unwrap();
+    assert!(old_registry.decode(encoded.as_bytes()).is_err());
+    assert!(decode_service_audit_record_v1(encoded.as_bytes()).is_err());
+    assert!(decode_service_audit_record_v2(encoded.as_bytes()).is_err());
+    assert!(decode_service_audit_record_v3(encoded.as_bytes()).is_err());
+
+    // Tampering a V3 payload to carry RestHttp tag 4 must fail closed.
+    let mut tampered = wire_record();
+    tampered.ingress = i32::from(riffdb_types::ServiceIngressKindV1::RestHttp.tag());
+    assert!(decode_service_audit_record_v3(&raw(tampered.encode_to_vec())).is_err());
+}

@@ -13,6 +13,38 @@ fn invoke(arguments: &[&str], environment: &[(&str, &str)]) -> Output {
         .envs(environment.iter().copied());
     command.output().unwrap()
 }
+
+#[test]
+fn saga_resolves_config_file_and_tls_flags_before_connecting() {
+    let root = tempfile::TempDir::new().unwrap();
+    let config = root.path().join("client.toml");
+    std::fs::write(
+        &config,
+        "[client]\nendpoint = \"https://example.com:7443\"\n",
+    )
+    .unwrap();
+    let output = invoke(
+        &[
+            "--output",
+            "json-v2",
+            "--config",
+            config.to_str().unwrap(),
+            "--tls-trust-root",
+            "relative-ca.pem",
+            "saga",
+            "get",
+            "--saga-id",
+            "018f0000-0000-7000-8000-010203040506",
+        ],
+        &[],
+    );
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(value["command"], "saga.get");
+    assert_eq!(value["error"]["code"], "configuration_invalid");
+    assert_eq!(value["diagnostics"][0]["setting"], "client.tls_trust_root");
+    assert_eq!(value["diagnostics"][0]["source"], "flag");
+}
 #[test]
 fn configuration_diagnostics_preserve_winning_source_and_safe_cause() {
     let output = invoke(

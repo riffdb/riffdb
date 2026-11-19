@@ -977,6 +977,7 @@ test("generated TypeScript client normalizes batch idempotency keys, updates cau
           driver: unknown,
           options: { readonly socketPath: string; readonly role?: string },
         ): Promise<{
+          close(): Promise<void>;
           readonly lastCommitSequence: bigint | undefined;
           createItemBatch(
             inputs: ReadonlyArray<{ readonly item_id: string; readonly title: string; readonly idempotency_key?: string }>,
@@ -988,6 +989,7 @@ test("generated TypeScript client normalizes batch idempotency keys, updates cau
           driver: unknown,
           options?: { readonly env?: Record<string, string | undefined>; readonly prefix?: string },
         ): Promise<{
+          close(): Promise<void>;
           itemPage(parameters: { readonly item_id: string }): Promise<{ readonly value: { readonly outcome: string } }>;
         }>;
         fromTransport(transport: DriverGeneratedApplicationTransport): {
@@ -1111,7 +1113,10 @@ test("generated TypeScript client normalizes batch idempotency keys, updates cau
         }
         if (request.type === "invoke") {
           const options = request.options as Record<string, unknown>;
-          assert.equal(options.read_after_commit, 43);
+          const input = request.input as { readonly item_id: { readonly value: string } };
+          if (input.item_id.value !== "018f0f79-7b5e-7c03-9b12-b16f57a4c997") {
+            assert.equal(options.read_after_commit, 43);
+          }
           return {
             type: "result",
             request_id: request.request_id,
@@ -1167,17 +1172,21 @@ test("generated TypeScript client normalizes batch idempotency keys, updates cau
       DriverGeneratedApplicationTransport,
       { socketPath: fixture.path },
     );
-    assert.ok(classConnected);
+    await classConnected.close();
     const envConnected = await agentAlphaMod.AgentAlphaClient.connectFromEnv(
       DriverGeneratedApplicationTransport,
       { env: { RIFFDB_DRIVER_SOCKET: fixture.path } },
     );
-    assert.ok(envConnected);
+    await envConnected.close();
+    await assert.rejects(
+      envConnected.itemPage({ item_id: "018f0f79-7b5e-7c03-9b12-b16f57a4c997" }),
+      /driver session closed/u,
+    );
     const adapterClassConnected = await agentAlphaMod.AgentAlphaClient.connect(
       DriverApplicationTransport,
       { socketPath: fixture.path },
     );
-    assert.ok(adapterClassConnected);
+    await adapterClassConnected.close();
 
     const corpusMod = await import(pathToFileURL(join(root, "fixtures/riffql/operational-access-corpus-v1/generated/typescript/client.js")).href) as {
       readonly CONTRACT_BUNDLE_HASH: string;
@@ -1390,7 +1399,7 @@ test("driver reactive adapter decodes vector values, protected consumer status, 
   }
 });
 
-test("driver transport automatically reconnects and re-handshakes when peer restarts", async () => {
+test("a lost submitted command remains uncertain and later calls re-handshake", async () => {
   let dropFirstInvoke = true;
   const fixture = await DriverFixture.start((request, socket) => {
     if (request.type === "invoke") {
@@ -1416,14 +1425,48 @@ test("driver transport automatically reconnects and re-handshakes when peer rest
     });
     assert.equal(transport.identity.contractLineage, "TicketDesk");
     assert.equal(transport.identity.role, "TicketDeskApplication");
-    const op = { name: "ticketdesk_get_ticket", inputSchemaHash: HASH };
+    const op = { name: "ticketdesk_create_comment", inputSchemaHash: HASH };
     await assert.rejects(
       transport.invoke(op, {}),
-      /RiffDB driver session (?:closed|failed)/u,
+      (error: unknown) => {
+        assert.ok(error instanceof DriverApplicationError);
+        assert.equal(error.details.code, "RDB-UNCERTAIN-0101");
+        assert.equal(error.details.outcomeUncertain, true);
+        assert.equal(error.details.recoveryAction, "resolve_with_same_idempotency_key");
+        return true;
+      },
     );
     const recovered = await transport.invoke(op, {});
     assert.equal(recovered.applicationHead, 99n);
     assert.equal(fixture.handshakes, 2);
+    await transport.shutdown();
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a silent driver cannot hold a dispatched request past its deadline", { timeout: 3_000 }, async () => {
+  let silent = true;
+  const fixture = await DriverFixture.start((request) => {
+    if (request.type !== "invoke" || silent) return undefined;
+    return {
+      type: "result", request_id: request.request_id, value: { type: "null" },
+      application_head: 1, cursor: null, replayed: false,
+    };
+  });
+  try {
+    const transport = await DriverApplicationTransport.connect({ socketPath: fixture.path, identity });
+    const operation = { name: "ticketdesk_create_comment", inputSchemaHash: HASH };
+    await assert.rejects(transport.invoke(operation, {}, { deadlineMillis: 25 }), (error: unknown) => {
+      assert.ok(error instanceof DriverApplicationError);
+      assert.equal(error.details.outcomeUncertain, true);
+      assert.equal(error.details.recoveryAction, "resolve_with_same_idempotency_key");
+      return true;
+    });
+    assert.equal(fixture.invocations, 1);
+    silent = false;
+    assert.equal((await transport.invoke(operation, {})).applicationHead, 1n);
+    assert.equal(fixture.handshakes, 1);
     await transport.shutdown();
   } finally {
     await fixture.close();

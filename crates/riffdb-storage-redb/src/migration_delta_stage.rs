@@ -960,6 +960,79 @@ pub fn snapshot_follower_for_online_migration(
     Ok(stage_path)
 }
 
+/// Attempts to resume an existing on-disk follower parallel migration stage for
+/// `prepare` across restarts or bounded step deadlines (`MIG-023`, F-48).
+///
+/// Returns `Ok(Some((stage_path, anchor_point)))` when a valid, non-complete
+/// durable stage matches `prepare`. Discards and returns `Ok(None)` when no
+/// stage exists or a partial copy failed validation so the caller can snapshot
+/// cleanly.
+pub fn try_resume_follower_online_migration_stage(
+    follower_db_path: &Path,
+    prepare: &OnlineMigrationPrepareV1,
+) -> Result<Option<(PathBuf, ChangelogHistoryPointV3)>, StorageError> {
+    let stage_path = follower_online_migration_stage_path(follower_db_path, prepare.operation_id());
+    if !stage_path
+        .try_exists()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+    {
+        return Ok(None);
+    }
+    let stage_marker = crate::durable_format_marker_path(&stage_path);
+    if !stage_marker
+        .try_exists()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+    {
+        discard_follower_online_migration_stage(follower_db_path, prepare.operation_id())?;
+        return Ok(None);
+    }
+    let inspect = (|| -> Result<Option<ChangelogHistoryPointV3>, StorageError> {
+        let store = crate::RedbFollowerStore::open(&stage_path)?;
+        let ports = store.into_follower_migration_stage_ports();
+        let transaction = ports.begin_read()?;
+        let active = read_active(&transaction)?;
+        if active.bundle_hash() != prepare.artifacts().parent()
+            || prepare.database_id() != read_database_id(&transaction)?
+        {
+            return Ok(None);
+        }
+        let history = match capture_v3_history(&transaction)? {
+            Some(history) if history.lineage().database_id() == prepare.database_id() => history,
+            _ => return Ok(None),
+        };
+        let hold_id = derive_follower_stage_hold_id(prepare.operation_id())?;
+        if let Some(journal) = read_journal_v2_read(&transaction, prepare.operation_id())? {
+            let Some(anchor_point) = journal.witness().anchor_v3_point() else {
+                return Ok(None);
+            };
+            if journal.database_id() != prepare.database_id()
+                || journal.operation_id() != prepare.operation_id()
+                || journal.input_hash() != prepare.input_hash()
+                || journal.artifacts() != prepare.artifacts()
+                || journal.source_hold_id() != Some(hold_id)
+                || journal.step() == ContractMigrationJournalStepV1::Complete
+            {
+                return Ok(None);
+            }
+            if validate_online_witness_counts(&transaction, &ports, &journal.witness(), history)
+                .is_err()
+            {
+                return Ok(None);
+            }
+            Ok(Some(anchor_point))
+        } else {
+            Ok(Some(history.tail()))
+        }
+    })();
+    match inspect {
+        Ok(Some(anchor_point)) => Ok(Some((stage_path, anchor_point))),
+        Ok(None) | Err(_) => {
+            discard_follower_online_migration_stage(follower_db_path, prepare.operation_id())?;
+            Ok(None)
+        }
+    }
+}
+
 /// Atomically swaps a completed follower parallel migration stage into the
 /// follower's configured `.redb` path after the old `RedbFollowerApplier` closes (`MIG-023`).
 pub fn publish_follower_online_migration_stage(
@@ -969,11 +1042,11 @@ pub fn publish_follower_online_migration_stage(
     let stage_path = follower_online_migration_stage_path(follower_db_path, operation_id);
     let stage_marker = crate::durable_format_marker_path(&stage_path);
     let target_marker = crate::durable_format_marker_path(follower_db_path);
+    crate::store::discard_replaced_derived_sidecar(follower_db_path)?;
     std::fs::rename(&stage_path, follower_db_path)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     std::fs::rename(&stage_marker, &target_marker)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    crate::store::discard_replaced_derived_sidecar(follower_db_path)?;
     let stage_derived = crate::store::derived_store_path(&stage_path);
     if stage_derived
         .try_exists()

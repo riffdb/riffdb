@@ -1,15 +1,17 @@
 use riffdb_proto::storage::v1 as wire;
 use riffdb_types::{
-    CanonicalValue, CommitSequence, ContractLineage, FrontierPosition, ProjectionApplyHash,
-    ProjectionApplyKey, ProjectionGeneration, ProjectionId, ProjectionIdentity, ProjectionPlanHash,
-    decode_canonical_value, encode_canonical_record, encode_canonical_value,
+    CanonicalValue, CommitSequence, ContractLineage, CurrencyCode, FieldId, FrontierPosition,
+    ProjectionApplyHash, ProjectionApplyKey, ProjectionGeneration, ProjectionId,
+    ProjectionIdentity, ProjectionPlanHash, decode_canonical_value, encode_canonical_record,
+    encode_canonical_value,
 };
 
 use crate::{
-    CheckedProjectionSchema, EncodedPageItem, ProjectionFailureCodeV1, ProjectionFailureV1,
-    ProjectionGenerationPosition, ProjectionLifecycleV1, PublishedApplyModeV1,
-    StoredProjectionApplyV1, StoredProjectionControlV1, StoredProjectionStateV1,
-    StructurallyDecodedProjectionStateV1,
+    CheckedProjectionSchema, EncodedPageItem, MEAN_TOTAL_I192_BYTES, MeanTotalI192V1,
+    ProjectionFailureCodeV1, ProjectionFailureV1, ProjectionGenerationPosition,
+    ProjectionLifecycleV1, ProjectionMeanAccumulatorV1, ProjectionMeanDomainV1,
+    PublishedApplyModeV1, StoredProjectionApplyV1, StoredProjectionControlV1,
+    StoredProjectionStateV1, StructurallyDecodedProjectionStateV1,
 };
 
 use super::{
@@ -18,6 +20,7 @@ use super::{
 };
 
 const STATE: &str = "riffdb.storage.v1.StoredProjectionStateV1";
+const STATE_V2: &str = "riffdb.storage.v1.StoredProjectionStateV2";
 const APPLY: &str = "riffdb.storage.v1.StoredProjectionApplyV1";
 const CONTROL: &str = "riffdb.storage.v1.StoredProjectionControlV1";
 
@@ -121,8 +124,75 @@ fn state_to_proto(
     })
 }
 
-fn structural_state_from_proto(
+fn mean_accumulator_to_proto(
+    acc: &ProjectionMeanAccumulatorV1,
+) -> wire::ProjectionMeanAccumulatorV1 {
+    let (decimal_scale, currency) = match acc.domain() {
+        ProjectionMeanDomainV1::I64 | ProjectionMeanDomainV1::U64 => (0, None),
+        ProjectionMeanDomainV1::Decimal { scale } => (u32::from(scale), None),
+        ProjectionMeanDomainV1::Money { currency, scale } => {
+            (u32::from(scale), Some(currency.to_string()))
+        }
+    };
+    wire::ProjectionMeanAccumulatorV1 {
+        measure_field_id: acc.measure_field_id().get(),
+        domain: acc.domain().wire_tag(),
+        decimal_scale,
+        currency,
+        total_be_signed: acc.total().to_be_signed_bytes().to_vec(),
+        count: acc.count(),
+    }
+}
+
+fn mean_accumulator_from_proto(
+    value: wire::ProjectionMeanAccumulatorV1,
+) -> Result<ProjectionMeanAccumulatorV1, DurableCodecError> {
+    let measure_field_id =
+        FieldId::new(value.measure_field_id).ok_or_else(DurableCodecError::corrupt)?;
+    let domain = match value.domain {
+        1 => {
+            if value.decimal_scale != 0 || value.currency.is_some() {
+                return Err(DurableCodecError::corrupt());
+            }
+            ProjectionMeanDomainV1::I64
+        }
+        2 => {
+            if value.decimal_scale != 0 || value.currency.is_some() {
+                return Err(DurableCodecError::corrupt());
+            }
+            ProjectionMeanDomainV1::U64
+        }
+        5 => {
+            if value.currency.is_some() {
+                return Err(DurableCodecError::corrupt());
+            }
+            let scale =
+                u8::try_from(value.decimal_scale).map_err(|_| DurableCodecError::corrupt())?;
+            ProjectionMeanDomainV1::Decimal { scale }
+        }
+        6 => {
+            let scale =
+                u8::try_from(value.decimal_scale).map_err(|_| DurableCodecError::corrupt())?;
+            let raw_currency = require(value.currency)?;
+            let currency =
+                CurrencyCode::new(&raw_currency).map_err(|_| DurableCodecError::corrupt())?;
+            ProjectionMeanDomainV1::Money { currency, scale }
+        }
+        _ => return Err(DurableCodecError::corrupt()),
+    };
+    let total_bytes: [u8; MEAN_TOTAL_I192_BYTES] = fixed(value.total_be_signed)?;
+    let total = MeanTotalI192V1::from_be_signed_bytes(total_bytes);
+    storage_result(ProjectionMeanAccumulatorV1::new(
+        measure_field_id,
+        domain,
+        total,
+        value.count,
+    ))
+}
+
+fn structural_state_from_proto_with_means(
     value: wire::StoredProjectionStateV1,
+    mean_accumulators: Vec<ProjectionMeanAccumulatorV1>,
 ) -> Result<StructurallyDecodedProjectionStateV1, DurableCodecError> {
     let group_values = value
         .canonical_group_values
@@ -137,54 +207,120 @@ fn structural_state_from_proto(
             Ok(decoded)
         })
         .collect::<Result<Vec<CanonicalValue>, _>>()?;
-    storage_result(StructurallyDecodedProjectionStateV1::from_stored_parts(
-        projection_identity_from_proto(require(value.identity)?)?,
-        ProjectionGeneration::new(value.generation).ok_or_else(DurableCodecError::corrupt)?,
-        group_values,
-        canonical_record_from_bytes(&value.canonical_measures)?,
-        CommitSequence::new(value.last_changed_sequence).ok_or_else(DurableCodecError::corrupt)?,
-    ))
+    storage_result(
+        StructurallyDecodedProjectionStateV1::from_stored_parts_with_mean_accumulators(
+            projection_identity_from_proto(require(value.identity)?)?,
+            ProjectionGeneration::new(value.generation).ok_or_else(DurableCodecError::corrupt)?,
+            group_values,
+            canonical_record_from_bytes(&value.canonical_measures)?,
+            CommitSequence::new(value.last_changed_sequence)
+                .ok_or_else(DurableCodecError::corrupt)?,
+            mean_accumulators,
+        ),
+    )
+}
+
+fn structural_state_from_proto(
+    value: wire::StoredProjectionStateV1,
+) -> Result<StructurallyDecodedProjectionStateV1, DurableCodecError> {
+    structural_state_from_proto_with_means(value, Vec::new())
+}
+
+fn structural_state_v2_from_proto(
+    value: wire::StoredProjectionStateV2,
+) -> Result<StructurallyDecodedProjectionStateV1, DurableCodecError> {
+    if value.mean_accumulators.is_empty() {
+        return Err(DurableCodecError::corrupt());
+    }
+    let state = require(value.state)?;
+    let accumulators = value
+        .mean_accumulators
+        .into_iter()
+        .map(mean_accumulator_from_proto)
+        .collect::<Result<Vec<_>, _>>()?;
+    structural_state_from_proto_with_means(state, accumulators)
 }
 
 /// Encodes one schema-checked projection group-state row.
+///
+/// Non-mean rows keep the exact frozen `StoredProjectionStateV1` wire record;
+/// mean-bearing rows encode as `StoredProjectionStateV2` (`ADR-0360`).
 pub fn encode_projection_state_v1(
     value: &StoredProjectionStateV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
-    encode_message(STATE, &state_to_proto(value)?)
+    let base = state_to_proto(value)?;
+    if value.mean_accumulators().is_empty() {
+        encode_message(STATE, &base)
+    } else {
+        encode_message(
+            STATE_V2,
+            &wire::StoredProjectionStateV2 {
+                state: Some(base),
+                mean_accumulators: value
+                    .mean_accumulators()
+                    .iter()
+                    .map(mean_accumulator_to_proto)
+                    .collect(),
+            },
+        )
+    }
 }
 
 /// Encodes one structurally decoded projection group-state row.
 pub fn encode_projection_state_structural_v1(
     value: &StructurallyDecodedProjectionStateV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
-    encode_message(
-        STATE,
-        &wire::StoredProjectionStateV1 {
-            identity: Some(projection_identity_to_proto(value.identity())),
-            generation: value.generation().get(),
-            canonical_group_values: value
-                .group_values()
-                .iter()
-                .map(|value| {
-                    encode_canonical_value(value).map_err(|_| DurableCodecError::invariant())
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            canonical_measures: encode_canonical_record(value.measures())
-                .map_err(|_| DurableCodecError::invariant())?,
-            last_changed_sequence: value.last_changed_sequence().get(),
-        },
-    )
+    let base = wire::StoredProjectionStateV1 {
+        identity: Some(projection_identity_to_proto(value.identity())),
+        generation: value.generation().get(),
+        canonical_group_values: value
+            .group_values()
+            .iter()
+            .map(|value| encode_canonical_value(value).map_err(|_| DurableCodecError::invariant()))
+            .collect::<Result<Vec<_>, _>>()?,
+        canonical_measures: encode_canonical_record(value.measures())
+            .map_err(|_| DurableCodecError::invariant())?,
+        last_changed_sequence: value.last_changed_sequence().get(),
+    };
+    if value.mean_accumulators().is_empty() {
+        encode_message(STATE, &base)
+    } else {
+        encode_message(
+            STATE_V2,
+            &wire::StoredProjectionStateV2 {
+                state: Some(base),
+                mean_accumulators: value
+                    .mean_accumulators()
+                    .iter()
+                    .map(mean_accumulator_to_proto)
+                    .collect(),
+            },
+        )
+    }
 }
 
-/// Structurally decodes one projection row without claiming schema validity.
+/// Structurally decodes one V1 or V2 projection row without claiming schema validity.
 pub fn decode_projection_state_structural_v1(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<StructurallyDecodedProjectionStateV1>, DurableCodecError> {
-    decode_message::<wire::StoredProjectionStateV1, _, _>(
-        STATE,
-        encoded,
-        structural_state_from_proto,
-    )
+    let decoded = riffdb_proto::durable::readable_record_registry()
+        .decode(encoded)
+        .map_err(DurableCodecError::from_decode_envelope)?;
+    match decoded.record_type() {
+        STATE => decode_message::<wire::StoredProjectionStateV1, _, _>(
+            STATE,
+            encoded,
+            structural_state_from_proto,
+        ),
+        STATE_V2 => decode_message::<wire::StoredProjectionStateV2, _, _>(
+            STATE_V2,
+            encoded,
+            structural_state_v2_from_proto,
+        ),
+        _ => Err(DurableCodecError::new(
+            super::DurableCodecErrorKind::UnexpectedRecordType,
+        )),
+    }
 }
 
 /// Decodes and validates one projection row against its exact compiled schema.

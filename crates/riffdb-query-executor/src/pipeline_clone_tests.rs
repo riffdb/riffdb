@@ -607,6 +607,7 @@ fn review_partition_buffering_preserves_order_and_maximum_point_budget() {
             fields,
             order,
             key_fields,
+            AccessDirection::Forward,
             *scan_ceiling,
             limit,
             None,

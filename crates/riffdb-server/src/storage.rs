@@ -143,6 +143,19 @@ impl SharedRedbOperationalPorts {
         self.outbox.with_mut(operation)
     }
 
+    fn with_saga<R>(
+        &self,
+        operation: impl FnOnce(&RedbSharedPorts) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        // Saga writes wait for the native mutation gate. A command holding
+        // that gate can read saga authority without taking the bridge lock.
+        self.cell.check_poison()?;
+        let _poison = StorageBridgePoisonGuard(&self.cell.poison);
+        let result = operation(&self.shared);
+        self.cell.check_poison()?;
+        result
+    }
+
     /// Sample committed undelivered membership without rebuilding or scanning.
     pub(crate) fn pending_outbox_delivery_count(&self) -> Result<u64, StorageError> {
         self.shared.pending_outbox_delivery_count()
@@ -1404,7 +1417,7 @@ impl riffdb_storage_api::SagaCoordinationRepository for SharedRedbOperationalPor
         &self,
         instance: &riffdb_types::StoredSagaInstanceV1,
     ) -> Result<riffdb_types::SagaAdmissionStorageOutcomeV1, StorageError> {
-        self.cell.with_mut(|ports| {
+        self.with_saga(|ports| {
             riffdb_storage_api::SagaCoordinationRepository::admit_or_get_saga(ports, instance)
         })
     }
@@ -1413,7 +1426,7 @@ impl riffdb_storage_api::SagaCoordinationRepository for SharedRedbOperationalPor
         &self,
         saga_id: riffdb_types::SagaId,
     ) -> Result<Option<riffdb_types::StoredSagaInstanceV1>, StorageError> {
-        self.cell.with_mut(|ports| {
+        self.with_saga(|ports| {
             riffdb_storage_api::SagaCoordinationRepository::read_saga(ports, saga_id)
         })
     }
@@ -1423,7 +1436,7 @@ impl riffdb_storage_api::SagaCoordinationRepository for SharedRedbOperationalPor
         expected: riffdb_types::SagaCompareExpectedV1,
         next: &riffdb_types::StoredSagaInstanceV1,
     ) -> Result<riffdb_types::SagaCasOutcomeV1, StorageError> {
-        self.cell.with_mut(|ports| {
+        self.with_saga(|ports| {
             riffdb_storage_api::SagaCoordinationRepository::compare_and_swap_saga(
                 ports, expected, next,
             )
@@ -1438,7 +1451,7 @@ impl riffdb_storage_api::SagaCoordinationRepository for SharedRedbOperationalPor
         max_claims: usize,
         cursor_partition_hash: u64,
     ) -> Result<Vec<riffdb_types::StoredSagaInstanceV1>, StorageError> {
-        self.cell.with_mut(|ports| {
+        self.with_saga(|ports| {
             riffdb_storage_api::SagaCoordinationRepository::claim_due_sagas(
                 ports,
                 owner_id,
@@ -1453,8 +1466,7 @@ impl riffdb_storage_api::SagaCoordinationRepository for SharedRedbOperationalPor
 
 impl SharedRedbOperationalPorts {
     pub(crate) fn has_claimable_saga(&self) -> Result<bool, StorageError> {
-        self.cell
-            .with_mut(|storage| RedbOperationalPorts::has_claimable_saga(storage))
+        self.with_saga(RedbSharedPorts::has_claimable_saga)
     }
 }
 

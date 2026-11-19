@@ -16,8 +16,14 @@ use riffdb_types::DualFrontier;
 pub(super) struct RunningFollowerGeneration {
     worker: RunningFollowerReceiver,
     service: crate::process_graph::RunningFollowerService,
+    voter_exclusion: Option<Arc<crate::replication_source::VoterExclusionFence>>,
 }
 impl RunningFollowerGeneration {
+    pub(super) fn voter_exclusion(
+        &self,
+    ) -> Option<Arc<crate::replication_source::VoterExclusionFence>> {
+        self.voter_exclusion.clone()
+    }
     pub(super) fn is_available(&self) -> bool {
         self.service.is_available()
     }
@@ -180,6 +186,7 @@ async fn start_inner(
             return Err(error);
         }
     };
+    let mut initial_promised = source.lineage.leadership_epoch().get();
     if let Some((promised, _)) = maintenance_storage
         .lock()
         .map_err(|_| DaemonError::MaintenanceDriver)?
@@ -189,7 +196,22 @@ async fn start_inner(
         .map_err(DaemonError::MaintenanceStorage)?
     {
         receiver.record_promised_leadership_epoch(promised);
+        initial_promised = initial_promised.max(promised.get());
     }
+    let voter_exclusion =
+        if database.replication().auto_failover && !database.replication().voters.is_empty() {
+            let fence = crate::replication_source::VoterExclusionFence::new(
+                database.replication().lease_duration,
+                source.lineage.leadership_epoch().get(),
+                initial_promised,
+                std::time::Instant::now(),
+                true,
+            );
+            receiver.set_voter_exclusion(Some(Arc::clone(&fence)));
+            Some(fence)
+        } else {
+            None
+        };
     if !database.replication().voters.is_empty() {
         receiver.set_lease_duration(Some(database.replication().lease_duration));
     }
@@ -212,6 +234,7 @@ async fn start_inner(
         voter_hold_id: source.hold,
         maintenance_storage,
         promised_epoch: receiver.promised_epoch_handle(),
+        voter_exclusion: voter_exclusion.clone(),
     };
     let prepared = receiver.prepare_service().await;
     let (evidence, reads, notifier) = match prepared {
@@ -276,7 +299,11 @@ async fn start_inner(
         routing,
         worker_promotion,
     ) {
-        Ok(worker) => Ok(Some(RunningFollowerGeneration { worker, service })),
+        Ok(worker) => Ok(Some(RunningFollowerGeneration {
+            worker,
+            service,
+            voter_exclusion,
+        })),
         Err(error) => {
             service
                 .shutdown()

@@ -126,6 +126,7 @@ pub(crate) struct ReplicationQuorumConfig {
     pub(crate) lease_duration: Duration,
     pub(crate) election_timeout: Duration,
     pub(crate) voters: Vec<String>,
+    pub(crate) voter_ids: Vec<ReplicationSourceHoldIdV1>,
 }
 
 impl Default for ReplicationQuorumConfig {
@@ -136,6 +137,7 @@ impl Default for ReplicationQuorumConfig {
             lease_duration: Duration::from_millis(3_000),
             election_timeout: Duration::from_millis(6_000),
             voters: Vec::new(),
+            voter_ids: Vec::new(),
         }
     }
 }
@@ -191,8 +193,30 @@ impl ReplicationQuorumDocument {
         let voters = self.voters.unwrap_or_default();
         if voters.len() > riffdb_storage_api::MAX_QUORUM_ACK_FOLLOWERS_V1
             || voters.iter().any(|v| v.is_empty() || v.len() > 256)
+            || (auto_failover && voters.is_empty())
         {
             return Err(invalid());
+        }
+        let mut voter_ids = Vec::with_capacity(voters.len());
+        for entry in &voters {
+            let (hold, _, _) =
+                crate::daemon::promotion::parse_voter_entry(entry).ok_or_else(invalid)?;
+            if voter_ids.contains(&hold) {
+                return Err(invalid());
+            }
+            voter_ids.push(hold);
+        }
+        if let CommitAcknowledgementMode::Quorum {
+            required_followers, ..
+        } = commit_acknowledgement
+            && !voter_ids.is_empty()
+        {
+            // A strict majority vote must intersect every successful commit
+            // quorum over the same set of follower hold identities.
+            let required = required_followers.get() as usize;
+            if !(voter_ids.len().div_ceil(2)..=voter_ids.len()).contains(&required) {
+                return Err(invalid());
+            }
         }
         Ok(ReplicationQuorumConfig {
             commit_acknowledgement,
@@ -200,6 +224,7 @@ impl ReplicationQuorumDocument {
             lease_duration: Duration::from_millis(lease_ms),
             election_timeout: Duration::from_millis(election_ms),
             voters,
+            voter_ids,
         })
     }
 }

@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package riffdb.storage.v1;
+
+import "riffdb/storage/v1/projection.proto";
+
+enum ProjectionMeanDomainV1 {
+  PROJECTION_MEAN_DOMAIN_UNSPECIFIED = 0;
+  PROJECTION_MEAN_DOMAIN_I64 = 1;
+  PROJECTION_MEAN_DOMAIN_U64 = 2;
+  PROJECTION_MEAN_DOMAIN_I32 = 3;
+  PROJECTION_MEAN_DOMAIN_U32 = 4;
+  PROJECTION_MEAN_DOMAIN_DECIMAL = 5;
+  PROJECTION_MEAN_DOMAIN_MONEY = 6;
+}
+
+message ProjectionMeanAccumulatorV1 {
+  uint32 measure_field_id = 1;
+  ProjectionMeanDomainV1 domain = 2;
+  uint32 decimal_scale = 3;
+  optional string currency = 4;
+  bytes total_be_signed = 5;
+  uint64 count = 6;
+}
+
+message StoredProjectionStateV2 {
+  StoredProjectionStateV1 state = 1;
+  repeated ProjectionMeanAccumulatorV1 mean_accumulators = 2;
+}

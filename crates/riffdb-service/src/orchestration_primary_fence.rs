@@ -3,7 +3,6 @@ use super::*;
 use crate::ServiceAuditTargetMap;
 use riffdb_auth::PrimaryFenceRequestV1;
 use riffdb_policy::{AuthorizedPrimaryFencePreparation, PrimaryFenceDecision};
-use riffdb_types::ServiceIngressKindV1;
 
 pub(crate) fn operation(_: PrimaryFenceRequestV1) -> ServiceOperationV1 {
     ServiceOperationV1::FenceReplicationPrimary
@@ -15,7 +14,7 @@ impl RiffDbServiceInner {
         context: &RequestContext,
         request: PrimaryFenceRequestV1,
     ) -> Result<Box<AuthorizedPrimaryFencePreparation>, (ServiceAuditPhaseV1, ServiceFailure)> {
-        if context.ingress() == ServiceIngressKindV1::McpHttp {
+        if context.ingress().is_hosted_http() {
             return Err((
                 ServiceAuditPhaseV1::Denied,
                 PublicError::authorization_denied().into(),

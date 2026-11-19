@@ -57,6 +57,19 @@ fn hex(input: &str) -> Vec<u8> {
 }
 
 #[test]
+fn impossible_collection_counts_are_rejected_before_decoding_any_entry() {
+    use riffdb_types::CanonicalCodecError;
+
+    // The input advertises 65,535 entries but only carries one unusable value.
+    for input in ["010c0000ffff01ff", "010d0000ffff0000000101ff"] {
+        assert!(matches!(
+            decode_canonical_value(&hex(input)),
+            Err(CanonicalCodecError::UnexpectedEnd)
+        ));
+    }
+}
+
+#[test]
 fn canonical_v1_tag_and_payload_vectors_are_stable() {
     let record = CanonicalValue::record(vec![
         (FieldId::new(9).expect("nonzero"), CanonicalValue::Null),

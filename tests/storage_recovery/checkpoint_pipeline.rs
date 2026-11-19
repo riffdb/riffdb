@@ -54,6 +54,71 @@ fn assert_visible(ports: &RedbOperationalPorts, ordinal: u64, present: bool) {
     );
 }
 
+const FAILED_ROTATION_CHILD: &str = "RIFFDB_FAILED_ROTATION_CHILD";
+
+#[test]
+fn rotation_failure_child() {
+    use riffdb_storage_api::StorageErrorKind;
+
+    let Some(path) = std::env::var_os(FAILED_ROTATION_CHILD).map(PathBuf::from) else {
+        return;
+    };
+    let (controller, schedule) = RedbTestController::checkpoint_schedule();
+    let mut ports = open_operational_completed_fixture(
+        RedbStore::open_with_test_controller(&path, controller).unwrap(),
+    );
+    seal(&ports, 1).wait().unwrap();
+    assert_visible(&ports, 1, true);
+
+    let spare = path.with_extension("redb.riffjournal.next");
+    std::fs::create_dir(&spare).unwrap();
+    schedule.request_checkpoint();
+    let rotation = ports.begin_deferred_command_epoch();
+    assert!(rotation.is_err(), "the spare is unavailable");
+    drop(rotation);
+    std::fs::remove_dir(&spare).unwrap();
+
+    let fixture = command_fixture_at(1);
+    let claim = OutboxClaimV1::new(
+        fixture.records.events()[0].event_id(),
+        OutboxStatusObservationV1::AbsentInitialPending,
+        OutboxDestinationIdV1::new("rotation-failure").unwrap(),
+        Timestamp::new(1_700_000_010, 0).unwrap(),
+        Timestamp::new(1_700_000_020, 0).unwrap(),
+    )
+    .unwrap();
+    let result = ports.claim_outbox(&claim);
+    assert!(
+        matches!(&result, Err(error) if error.kind() == StorageErrorKind::Unavailable),
+        "a direct write must be fenced after the journal rotation loses runtime ownership: {result:?}"
+    );
+    std::process::exit(91);
+}
+
+#[test]
+fn failed_checkpoint_rotation_fences_direct_writes_and_preserves_acknowledged_prefix() {
+    let path = TestDatabasePath::new("checkpoint-rotation-failure");
+    prepare_command_database(&path.0);
+    let child = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("checkpoint_pipeline::rotation_failure_child")
+        .env(FAILED_ROTATION_CHILD, &path.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(91), "{child:?}");
+
+    let ports = open_operational_completed_fixture(RedbStore::open(&path.0).unwrap());
+    assert_visible(&ports, 1, true);
+    assert_eq!(
+        ports
+            .shared_ports()
+            .pending_outbox_delivery_count()
+            .unwrap(),
+        1
+    );
+}
+
 #[test]
 fn checkpoint_materialization_allows_pipeline_but_installation_requires_publication() {
     let path = TestDatabasePath::new("checkpoint-pipeline-schedule");
@@ -419,4 +484,162 @@ fn checkpoint_pipeline_process_crashes_recover_exactly_and_idempotently() {
             );
         }
     }
+}
+
+const TAIL_CRASH_DATABASE: &str = "RIFFDB_RECOVERY_TAIL_CRASH_DATABASE";
+const TAIL_CRASH_PHASE: &str = "RIFFDB_RECOVERY_TAIL_CRASH_PHASE";
+
+#[test]
+fn recovery_tail_group_child() {
+    let Some(path) = std::env::var_os(TAIL_CRASH_DATABASE) else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    match std::env::var(TAIL_CRASH_PHASE).as_deref() {
+        Ok("recover-first-cut") => {
+            let recovered = open_operational_completed_fixture(
+                RedbStore::open(&path).expect("recover the acknowledged prefix"),
+            );
+            assert_visible(&recovered, 1, true);
+            assert_visible(&recovered, 2, false);
+            assert_visible(&recovered, 3, false);
+            std::process::exit(74);
+        }
+        Ok("reuse-tail") => {
+            let ports =
+                open_operational(RedbStore::open(&path).expect("resume from the recovered tail"));
+            seal(&ports, 2).wait().expect("prepare replacement frame");
+            std::process::exit(74);
+        }
+        Ok("write-original-group") => {}
+        _ => panic!("unknown tail recovery fixture phase"),
+    }
+    let (controller, schedule) = RedbTestController::checkpoint_schedule();
+    let ports =
+        open_operational(RedbStore::open_with_test_controller(&path, controller).expect("open"));
+    schedule.arm(Point::BeforeJournalSync);
+    let prefix = seal(&ports, 1);
+    schedule.wait(Point::BeforeJournalSync);
+    let first = seal(&ports, 2);
+    let second = seal(&ports, 3);
+    schedule.release(Point::BeforeJournalSync);
+    prefix.wait().expect("acknowledge the prefix");
+    // Keep the real frame bytes for injecting an exact media cut through
+    // the following native flush group in the parent process.
+    first.wait().expect("capture the first group frame");
+    second.wait().expect("capture the second group frame");
+    std::process::exit(74);
+}
+
+fn run_tail_recovery_phase(path: &Path, phase: &str) {
+    let output = Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", "checkpoint_pipeline::recovery_tail_group_child"])
+        .env(TAIL_CRASH_DATABASE, path)
+        .env(TAIL_CRASH_PHASE, phase)
+        .output()
+        .expect("exercise real journal");
+    assert_eq!(output.status.code(), Some(74), "{phase}: {output:?}");
+}
+
+const JOURNAL_FRAME_DATA_START: u64 = 8192;
+const JOURNAL_FRAME_HEADER_BYTES: usize = 128;
+const JOURNAL_FRAME_FOOTER_BYTES: u64 = 64;
+
+fn open_active_fixture_journal(path: &Path) -> std::fs::File {
+    let mut journal_path = path.as_os_str().to_os_string();
+    journal_path.push(".riffjournal");
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&journal_path)
+        .expect("active journal")
+}
+
+fn fixture_frame_length(journal: &mut std::fs::File, offset: u64) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    journal.seek(SeekFrom::Start(offset)).expect("frame offset");
+    let mut header = [0; JOURNAL_FRAME_HEADER_BYTES];
+    journal.read_exact(&mut header).expect("frame header");
+    assert_eq!(&header[..8], b"RDBJPF03");
+    u64::from(u32::from_be_bytes(header[32..36].try_into().unwrap()))
+}
+
+#[test]
+fn a_second_crash_does_not_readmit_a_discarded_same_generation_frame() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let path = TestDatabasePath::new("two-crash-tail");
+    prepare_command_database(&path.0);
+    run_tail_recovery_phase(&path.0, "write-original-group");
+    let mut journal = open_active_fixture_journal(&path.0);
+    let first =
+        JOURNAL_FRAME_DATA_START + fixture_frame_length(&mut journal, JOURNAL_FRAME_DATA_START);
+    let length = fixture_frame_length(&mut journal, first);
+    let second = first + length;
+    let _ = fixture_frame_length(&mut journal, second);
+    journal
+        .seek(SeekFrom::Start(second - JOURNAL_FRAME_FOOTER_BYTES))
+        .expect("first group footer");
+    journal
+        .write_all(&[0; JOURNAL_FRAME_FOOTER_BYTES as usize])
+        .expect("lost first footer");
+    journal.sync_data().expect("first media cut");
+    drop(journal);
+
+    run_tail_recovery_phase(&path.0, "recover-first-cut");
+    let mut journal = open_active_fixture_journal(&path.0);
+    journal
+        .seek(SeekFrom::Start(second))
+        .expect("discarded frame position");
+    let mut stale_header = [0; JOURNAL_FRAME_HEADER_BYTES];
+    journal
+        .read_exact(&mut stale_header)
+        .expect("post-recovery bytes");
+    drop(journal);
+
+    // A replacement frame can reach media before its end marker. Preserve
+    // the exact post-recovery bytes wherever that marker did not reach media.
+    run_tail_recovery_phase(&path.0, "reuse-tail");
+    let mut journal = open_active_fixture_journal(&path.0);
+    assert_eq!(fixture_frame_length(&mut journal, first), length);
+    journal
+        .seek(SeekFrom::Start(second))
+        .expect("second media cut position");
+    journal
+        .write_all(&stale_header)
+        .expect("discard the new end marker");
+    journal.sync_data().expect("second media cut");
+    drop(journal);
+
+    let recovered = open_operational_completed_fixture(
+        RedbStore::open(&path.0).expect("recover the replacement without stale successors"),
+    );
+    assert_visible(&recovered, 1, true);
+    assert_visible(&recovered, 2, true);
+    assert_visible(&recovered, 3, false);
+}
+
+#[test]
+fn a_terminal_checksum_failure_with_a_current_footer_fails_closed() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let path = TestDatabasePath::new("terminal-checksum");
+    prepare_command_database(&path.0);
+    run_tail_recovery_phase(&path.0, "write-original-group");
+    let mut journal = open_active_fixture_journal(&path.0);
+    let second =
+        JOURNAL_FRAME_DATA_START + fixture_frame_length(&mut journal, JOURNAL_FRAME_DATA_START);
+    let final_frame = second + fixture_frame_length(&mut journal, second);
+    let _ = fixture_frame_length(&mut journal, final_frame);
+    let payload = final_frame + JOURNAL_FRAME_HEADER_BYTES as u64 + 256;
+    journal.seek(SeekFrom::Start(payload)).unwrap();
+    let mut byte = [0_u8];
+    journal.read_exact(&mut byte).unwrap();
+    journal.seek(SeekFrom::Start(payload)).unwrap();
+    journal.write_all(&[byte[0] ^ 1]).unwrap();
+    journal.sync_data().unwrap();
+    drop(journal);
+
+    assert!(matches!(
+        RedbStore::open(&path.0),
+        Err(error) if error.kind() == riffdb_storage_api::StorageErrorKind::CorruptData
+    ));
 }

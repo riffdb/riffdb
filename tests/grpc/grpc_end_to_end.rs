@@ -1303,12 +1303,23 @@ impl SymbolicQueryApplication for ProjectionService {
         riffdb_service::SymbolicContractSelector,
         riffdb_service::DescribeSymbolicContractResult
     );
-    denied_operation!(
-        get_application_catalog,
-        RequestContext,
-        riffdb_service::ApplicationCatalogRequest,
-        riffdb_service::ApplicationCatalogResult
-    );
+    fn get_application_catalog(
+        &self,
+        _context: RequestContext,
+        request: riffdb_service::ApplicationCatalogRequest,
+    ) -> ServiceFuture<'_, riffdb_service::ApplicationCatalogResult> {
+        if request
+            .contract()
+            .exact_identity()
+            .is_some_and(|(lineage, _, _)| lineage.as_str() == "SessionCapacity")
+        {
+            return Box::pin(async move {
+                riffdb_service::ApplicationCatalogResult::empty_for_test(request.contract())
+                    .ok_or_else(|| PublicError::authorization_denied().into())
+            });
+        }
+        denied()
+    }
     denied_operation!(
         check_symbolic_query,
         RequestContext,
@@ -1624,6 +1635,7 @@ impl GrpcLifecycleRoute for ActiveRoute {
         matches!(
             operation,
             ServiceOperationV1::QueryProjection
+                | ServiceOperationV1::DescribeContract
                 | ServiceOperationV1::GetContractVersion
                 | ServiceOperationV1::ExecuteCommand
                 | ServiceOperationV1::ResolveCommandOutcome
@@ -3553,6 +3565,7 @@ async fn execute_query_records_five_residual_read_pipeline_stages() {
 async fn transport_authenticates_and_caps_concurrency_before_decoding_command_and_migration_messages()
  {
     use riffdb_api_grpc::generated::admin_service_server::AdminService;
+    use riffdb_api_grpc::generated::application_session_service_client::ApplicationSessionServiceClient;
     use riffdb_api_grpc::generated::command_service_server::CommandService;
 
     let database_id =
@@ -3623,6 +3636,7 @@ async fn transport_authenticates_and_caps_concurrency_before_decoding_command_an
     let (shutdown_sender, shutdown_receiver) = oneshot::channel();
     let server = tokio::spawn(
         Server::builder()
+            .add_service(application.application_session_server())
             .add_service(application.command_server())
             .add_service(application.admin_server())
             .add_service(application.query_server())
@@ -3659,6 +3673,45 @@ async fn transport_authenticates_and_caps_concurrency_before_decoding_command_an
         assert!(status.details().is_empty(), "{path}");
     }
 
+    let (send, receive) = tokio::sync::mpsc::channel(2);
+    send.send(v1::ApplicationSessionRequest {
+        correlation_id: 1,
+        request: Some(v1::application_session_request::Request::Open(
+            v1::ApplicationSessionOpen {
+                protocol_version: 1,
+                contract: Some(riffdb_proto::app::v1::ContractSelector {
+                    lineage: "SessionCapacity".to_owned(),
+                    version: 1,
+                    bundle_hash: vec![0x99; 32],
+                }),
+                query_module_hashes: Vec::new(),
+                application_lock_hash: vec![0xaa; 32],
+                requested_max_in_flight: 2,
+                request_id: request_id(88).into_bytes().to_vec(),
+            },
+        )),
+    })
+    .await
+    .expect("queue session open");
+    let mut request = Request::new(futures_util::stream::unfold(
+        receive,
+        |mut receive| async move { receive.recv().await.map(|frame| (frame, receive)) },
+    ));
+    authorize(&mut request);
+    let mut session = ApplicationSessionServiceClient::new(channel.clone())
+        .open(request)
+        .await
+        .expect("authenticated session opens")
+        .into_inner();
+    assert!(matches!(
+        session
+            .message()
+            .await
+            .expect("successful stream")
+            .and_then(|frame| frame.response),
+        Some(v1::application_session_response::Response::Opened(_))
+    ));
+
     // Hold the single concurrency permit with an in-flight query_projection(6),
     // then verify a concurrent request is rejected with ResourceExhausted before decode.
     let (started_tx, started_rx) = oneshot::channel();
@@ -3690,6 +3743,35 @@ async fn transport_authenticates_and_caps_concurrency_before_decoding_command_an
         decode_public_error(overflow_status.details()),
         Ok(PublicError::overloaded())
     );
+
+    send.send(v1::ApplicationSessionRequest {
+        correlation_id: 2,
+        request: Some(v1::application_session_request::Request::Command(
+            v1::ExecuteCommandRequest {
+                expected_contract_version: Some(1),
+                ..batch_command(89, "BudgetCreate")
+            },
+        )),
+    })
+    .await
+    .expect("queue session command");
+    let response = session
+        .message()
+        .await
+        .expect("successful stream")
+        .expect("bounded failure frame");
+    assert_eq!(response.correlation_id, 2);
+    let Some(v1::application_session_response::Response::Failure(failure)) = response.response
+    else {
+        panic!("session command should be rejected while the only server permit is held");
+    };
+    assert_eq!(failure.grpc_code, Code::ResourceExhausted as i32);
+    assert_eq!(
+        decode_public_error(&failure.details),
+        Ok(PublicError::overloaded())
+    );
+    drop(send);
+    drop(session);
 
     held_call.abort();
     let _ = held_call.await;

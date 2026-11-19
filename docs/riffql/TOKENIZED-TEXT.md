@@ -39,6 +39,9 @@ too many terms, too many candidates, or too many results returns a typed
 refusal. RiffDB never truncates an oversized match set and never falls back to
 an entity scan.
 
+A cursor-paginated `matching(...)` query can omit an offset parameter.
+RiffDB uses zero offset when the query has no offset binding.
+
 ## Compile a named operation
 
 RiffQL V10 has exactly four match shapes. The source chooses the index, shape,
@@ -192,12 +195,15 @@ const response = await client.searchDocumentsHybrid({
 When bounded fuzzy term expansion (`fuzzy, 1` or `fuzzy, 2`) is compiled, RiffDB
 expands each query token against at most 64 candidate terms in the partition's
 sorted vocabulary dictionary using a bounded Wagner-Fischer Levenshtein
-automaton and attenuates BM25 term contributions by exact integer factors
-(`1,000,000` at distance 0, `700,000` at distance 1, and `450,000` at distance
-2). When `riff_bm25_snippets_v1` or `hybrid_rrf_snippets_v1` is selected,
-indexed text fields in the returned page are formatted as UTF-8
-codepoint-bounded snippets (`extract_snippet_v1`, up to 64 codepoints and 512
-bytes) with `<<...>>` markers around matched terms. When `hybrid_rrf_v1` or
+automaton and attenuates BM25 term contributions by exact fixed-point basis
+points (`10,000` / 100% at distance 0, `7,500` / 75% at distance 1, and `5,000`
+/ 50% at distance 2; `ADR-0339`). When `riff_bm25_snippets_v1` or
+`hybrid_rrf_snippets_v1` is selected, indexed text fields in the returned page
+are formatted as UTF-8 codepoint-bounded snippets (`extract_snippet_v1`, up to
+64 codepoints and 512 bytes) with `<<...>>` markers around matched terms. When
+`hybrid_rrf_v1` or `hybrid_rrf_snippets_v1` is selected, the vector leg ranks
+using the contract-declared distance metric (`cosine`, `euclidean`, or
+`dot_product`) for the named vector field.
 `hybrid_rrf_snippets_v1` is selected, candidates are ranked by deterministic
 integer Reciprocal Rank Fusion (`k = 60`, `RRF_SCALE_V1 = 1,000,000,000`) over
 their BM25 rank and vector distance rank.

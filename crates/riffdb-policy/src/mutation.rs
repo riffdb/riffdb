@@ -1526,6 +1526,9 @@ fn create_subset(
     let requested = target.normalized_requested_record();
     requested.database_id() == current.database_id
         && requested.environment() == &current.environment
+        && (current.grant.internal_row_policy().is_none()
+            || (requested.principal_id() == &current.principal_id
+                && requested.actor_kind() == current.actor_kind))
         && audiences_subset(requested.audiences(), &current.audiences)
         && grant_subset(requested.grant(), &current.grant)
         && expected_expires <= current.expires_at
@@ -1548,6 +1551,11 @@ pub(crate) fn grant_subset(child: &CapabilityGrantV1, parent: &CapabilityGrantV1
         && permissions_subset(child, parent)
         && field_visibility_subset(child, parent)
         && row_policy_subset(child, parent)
+        && child.internal_vector_inspection().is_none_or(|child| {
+            parent
+                .internal_vector_inspection()
+                .is_some_and(|parent| child.is_narrowing_of(parent))
+        })
         && export_subset(child, parent)
         && reimport_subset(child, parent)
         && child.max_scan_rows() <= parent.max_scan_rows()
@@ -1556,7 +1564,8 @@ pub(crate) fn grant_subset(child: &CapabilityGrantV1, parent: &CapabilityGrantV1
 
 fn row_policy_subset(child: &CapabilityGrantV1, parent: &CapabilityGrantV1) -> bool {
     match (child.internal_row_policy(), parent.internal_row_policy()) {
-        (None, _) => true,
+        (None, None) => true,
+        (None, Some(_)) => false,
         (Some(_), None) => export_scope_narrows_to_principal(child, parent),
         (Some(child), Some(parent)) => child.is_narrowing_of(parent),
     }

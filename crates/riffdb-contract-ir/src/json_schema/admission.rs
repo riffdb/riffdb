@@ -173,7 +173,10 @@ impl ProviderSchemaArtifactSourceV1<'_> {
                 record_node_size(
                     record,
                     schema,
-                    RecordShape::CommandInput { idempotency_input },
+                    RecordShape::CommandInput {
+                        idempotency_input,
+                        collection_min_items: None,
+                    },
                     true,
                 )
             }
@@ -225,9 +228,13 @@ impl ProviderSchemaArtifactSourceV1<'_> {
                 id,
                 record,
                 idempotency_input,
-            } => {
-                GeneratedSchemaArtifact::command_input_parts(id, record, schema, idempotency_input)
-            }
+            } => GeneratedSchemaArtifact::command_input_parts(
+                id,
+                record,
+                schema,
+                idempotency_input,
+                None,
+            ),
             Self::CommandOutcomes { id, outcomes } => {
                 GeneratedSchemaArtifact::command_outcomes_parts(id, outcomes, schema)
             }

@@ -60,6 +60,15 @@ become durable together, so intermediate positions in a batch are not separately
 visible. A retry checks every marker, and an uncertain write is reconciled before
 notification. Command acknowledgement and durability are unchanged.
 
+Mean-bearing projection rows persist private exact 192-bit coefficient totals
+and per-measure eligible counts (`StoredProjectionStateV2`, `ADR-0360`)
+atomically alongside the public rounded scalar so split-commit updates,
+restarts, and replays match single-commit evaluation identically without
+requiring an accompanying `count()` measure. Legacy V1 mean-bearing rows without
+exact accumulators fail closed and must be rebuilt from complete authoritative
+history; non-mean projections retain their existing `StoredProjectionStateV1`
+encoding.
+
 Projected-query responses carry opaque V2 commit tokens and frontiers bound to
 the database identity, history incarnation and applied position. Carry the
 returned token unchanged for a causal projected read. A follower refuses a

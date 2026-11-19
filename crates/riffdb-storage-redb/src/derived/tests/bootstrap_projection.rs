@@ -1245,4 +1245,363 @@ contract TraceRollupContract version 1 {
         assert_eq!(measure_val(1, "max_latency"), CanonicalValue::I64(50));
         assert_eq!(measure_val(1, "mean_latency"), CanonicalValue::I64(50));
     }
+
+    // req: PRJ-001, PRJ-004
+    #[test]
+    fn projection_mean_accumulators_match_single_and_split_commits_reopen_and_refuse_legacy_v1() {
+        const MEAN_ONLY_CONTRACT: &str = r#"
+contract MeanOnlyRollup version 1 {
+  entity Sample {
+    key (org_id: i64, sample_id: i64)
+    field seen: u64
+  }
+
+  event SampleRecorded {
+    org_id: i64
+    amount: i64
+    rate: decimal<10,2>
+    price: money<USD>
+  }
+
+  aggregate Samples {
+    root Sample
+    partition_by org_id
+    conflict_key (org_id, sample_id)
+  }
+
+  command RecordSample {
+    input request_key: string<128>
+    input org_id: i64
+    input sample_id: i64
+    input amount: i64
+    input rate: decimal<10,2>
+    input price: money<USD>
+    idempotency_key request_key
+    create Sample(org_id, sample_id) as sample else Exists { sample_id: sample_id }
+    set sample.seen = 1
+    emit SampleRecorded { org_id: org_id, amount: amount, rate: rate, price: price }
+    return Recorded { sample: sample }
+  }
+
+  projection OrgMeans {
+    source event SampleRecorded
+    key (org_id)
+    measure avg_amount = mean(amount)
+    measure avg_rate = mean(rate)
+    measure avg_price = mean(price)
+    frontier transactionally_ordered
+  }
+}
+"#;
+        let compiled = compile_contract_source(MEAN_ONLY_CONTRACT).expect("mean-only contract");
+        let bundle = ValidatedContractBundle::from_compiler_bundle(compiled)
+            .expect("validated mean-only bundle");
+        let stored = bundle.to_stored().expect("stored mean-only bundle");
+        let repository = ProjectionCatalogRepository {
+            active: ActiveCatalogPointerV1::from_bundle(&stored),
+            bundle: stored,
+        };
+        let active = ActiveCatalogSnapshot::read(&repository)
+            .expect("catalog read")
+            .expect("active catalog");
+        let projection = bundle.bundle().projections().first().expect("projection");
+        let identity = ProjectionIdentity::new(
+            bundle.lineage().clone(),
+            projection.projection_id(),
+            projection.plan_hash(),
+        );
+        let resolved = active.resolve_projection(&identity).expect("resolved");
+        let schema = CheckedProjectionSchema::new(
+            bundle
+                .bundle()
+                .bound_projection_group_schema(projection.projection_id())
+                .expect("bound group schema"),
+        );
+        let event = bundle
+            .bundle()
+            .schema()
+            .event(projection.source_event())
+            .expect("source event");
+        let field = |name: &str| {
+            event
+                .payload()
+                .fields()
+                .iter()
+                .find(|f| f.name() == name)
+                .map(|f| f.id())
+                .expect("event field")
+        };
+        let org_field = field("org_id");
+        let amount_field = field("amount");
+        let rate_field = field("rate");
+        let price_field = field("price");
+        let spec = riffdb_types::DecimalSpec::new(10, 2).unwrap();
+        let money_spec = riffdb_types::DecimalSpec::new(38, 2).unwrap();
+        let usd = riffdb_types::CurrencyCode::new("USD").unwrap();
+        let command = bundle.bundle().commands().first().expect("command");
+        let plan = ExecutablePlanRef::new(
+            bundle.lineage().clone(),
+            bundle.contract_version(),
+            bundle.bundle_hash(),
+            command.command_id(),
+            command.plan_hash(),
+        );
+        let make_commit = |seq: u64, samples: &[(i64, i64, i128, i128)]| {
+            let sequence = CommitSequence::new(seq).unwrap();
+            let events = samples
+                .iter()
+                .enumerate()
+                .map(|(ordinal, (org, amount, rate_coeff, price_coeff))| {
+                    let event_id = EventId::new(sequence, u32::try_from(ordinal).unwrap());
+                    let payload = CanonicalRecord::new(vec![
+                        (org_field, CanonicalValue::I64(*org)),
+                        (amount_field, CanonicalValue::I64(*amount)),
+                        (
+                            rate_field,
+                            CanonicalValue::Decimal(
+                                riffdb_types::Decimal::new(spec, *rate_coeff).unwrap(),
+                            ),
+                        ),
+                        (
+                            price_field,
+                            CanonicalValue::Money(riffdb_types::Money::new(
+                                usd,
+                                riffdb_types::Decimal::new(money_spec, *price_coeff).unwrap(),
+                            )),
+                        ),
+                    ])
+                    .unwrap();
+                    let event_type = resolved.projection_plan().source_event();
+                    let event_hash = derive_event_hash_v1(event_id, event_type, &payload).unwrap();
+                    StoredDurableEventV1::new(event_id, event_type, payload, event_hash).unwrap()
+                })
+                .collect::<Vec<_>>();
+            let event_ids = events.iter().map(StoredDurableEventV1::event_id).collect();
+            let actor = AdmittedActorContext::new(
+                ActorId::new("mean-accumulator-test").unwrap(),
+                ActorKind::Service,
+                TenantScope::Global,
+                None,
+            );
+            let mut partition = PartitionKeyBuilder::new(AggregateTypeId::first());
+            partition.push_i64(1).unwrap();
+            let partition_hash = hash_partition_key(partition.finish().unwrap().as_bytes());
+            let dependencies =
+                StoredReadDependenciesV1::from_live(&ReadDependencies::new(Vec::new()).unwrap())
+                    .unwrap();
+            StoredCommitRecordV1::new(
+                sequence,
+                RequestId::from_bytes(evaluator_uuid_bytes(u8::try_from(seq).unwrap())).unwrap(),
+                plan.clone(),
+                CanonicalInputHash::from_bytes([0x55; 32]),
+                actor,
+                LogicalTime::new(Timestamp::new(1_767_323_700, 0).unwrap()),
+                partition_hash,
+                Vec::new(),
+                dependencies,
+                Vec::new(),
+                events,
+                DeclaredOutcome::new(
+                    OutcomeId::first(),
+                    CanonicalRecord::new(Vec::new()).unwrap(),
+                )
+                .unwrap(),
+                ProvenanceId::from_bytes(evaluator_uuid_bytes(u8::try_from(seq + 64).unwrap()))
+                    .unwrap(),
+                event_ids,
+                DurabilityMode::Memory,
+            )
+            .unwrap()
+        };
+
+        let run_scenario = |label: &str, batches: &[&[(i64, i64, i128, i128)]]| {
+            let (_path, mut ports) = operational_fixture(label, true);
+            let generation = ProjectionGeneration::first();
+            let initial = StoredProjectionControlV1::new(
+                schema.identity().clone(),
+                generation,
+                None,
+                Some(riffdb_storage_api::ProjectionGenerationPosition::new(
+                    generation,
+                    FrontierPosition::BeforeFirst,
+                )),
+                None,
+                ProjectionLifecycleV1::CatchingUp,
+                None,
+            )
+            .unwrap();
+            install_control(&ports, schema.identity(), &initial);
+            let mut latest_control = initial;
+            for (idx, batch) in batches.iter().enumerate() {
+                let commit = make_commit((idx as u64) + 1, batch);
+                seed_commit(&ports, &commit);
+                let request = evaluate_and_prepare_projection_commit(
+                    &resolved,
+                    schema.clone(),
+                    generation,
+                    &commit,
+                    &ports,
+                )
+                .unwrap();
+                let ProjectionApplyResult::Applied { control, .. } =
+                    ports.apply_projection(&request).unwrap()
+                else {
+                    panic!("apply must succeed");
+                };
+                latest_control = control;
+            }
+            let ProjectionControlResult::Updated(_) = ports
+                .transition_projection_control(ProjectionControlOperation::PublishCandidate {
+                    expected: latest_control,
+                })
+                .unwrap()
+            else {
+                panic!("publish must succeed");
+            };
+            let selector = ProjectionQuerySelector::new(schema.clone(), vec![]).unwrap();
+            let query =
+                ProjectionQueryRequest::new(selector, NonZeroU16::new(16).unwrap(), None).unwrap();
+            let ProjectionQueryResult::Ready { rows, .. } = ports.query_projection(&query).unwrap()
+            else {
+                panic!("projection must be ready");
+            };
+            rows.into_iter()
+                .map(|item| item.value().clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Group 1: (1, 2, 3) -> 2; Group 2: (10, 10, 10, 40) -> 17; Group 3: (-1, -2, -2) -> -1
+        let single_rows = run_scenario(
+            "mean-single-commit",
+            &[&[
+                (1, 1, 1, 1001),
+                (1, 2, 2, 1002),
+                (1, 3, 3, 1003),
+                (2, 10, 10, 1000),
+                (2, 10, 10, 1000),
+                (2, 10, 10, 1000),
+                (2, 40, 40, 4000),
+                (3, -1, -1, -101),
+                (3, -2, -2, -102),
+                (3, -2, -2, -102),
+            ][..]],
+        );
+        let split_rows = run_scenario(
+            "mean-split-commits",
+            &[
+                &[(1, 1, 1, 1001), (2, 10, 10, 1000), (3, -1, -1, -101)][..],
+                &[(1, 2, 2, 1002), (2, 10, 10, 1000), (3, -2, -2, -102)][..],
+                &[(1, 3, 3, 1003), (2, 10, 10, 1000), (3, -2, -2, -102)][..],
+                &[(2, 40, 40, 4000)][..],
+            ],
+        );
+
+        assert_eq!(single_rows.len(), 3);
+        assert_eq!(split_rows.len(), 3);
+        for (single, split) in single_rows.iter().zip(&split_rows) {
+            assert_eq!(single.key(), split.key());
+            assert_eq!(single.measures(), split.measures());
+            assert_eq!(single.mean_accumulators(), split.mean_accumulators());
+            assert_eq!(single.mean_accumulators().len(), 3);
+        }
+        let measure = |row: &StoredProjectionStateV1, name: &str| {
+            let id = projection
+                .measures()
+                .iter()
+                .find(|m| m.field().name() == name)
+                .unwrap()
+                .field()
+                .id();
+            row.measures()
+                .fields()
+                .iter()
+                .find(|(f, _)| *f == id)
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(
+            measure(&split_rows[0], "avg_amount"),
+            CanonicalValue::I64(2)
+        );
+        assert_eq!(
+            measure(&split_rows[0], "avg_rate"),
+            CanonicalValue::Decimal(riffdb_types::Decimal::new(spec, 2).unwrap())
+        );
+        assert_eq!(
+            measure(&split_rows[0], "avg_price"),
+            CanonicalValue::Money(riffdb_types::Money::new(
+                usd,
+                riffdb_types::Decimal::new(money_spec, 1002).unwrap()
+            ))
+        );
+        assert_eq!(
+            measure(&split_rows[1], "avg_amount"),
+            CanonicalValue::I64(17)
+        );
+        assert_eq!(
+            measure(&split_rows[2], "avg_amount"),
+            CanonicalValue::I64(-1)
+        );
+
+        // Verify StoredProjectionStateV2 wire encoding and old-reader refusal (`ADR-0360`).
+        let encoded_v2 =
+            riffdb_storage_api::encode_projection_state_v1(&split_rows[0]).expect("encode v2");
+        let old_schemas: Vec<_> = riffdb_proto::durable::READABLE_RECORD_SCHEMAS
+            .iter()
+            .copied()
+            .filter(|s| s.record_type() != "riffdb.storage.v1.StoredProjectionStateV2")
+            .collect();
+        let old_registry = riffdb_proto::envelope::RecordRegistry::new(&old_schemas).unwrap();
+        assert!(
+            old_registry.decode(encoded_v2.as_bytes()).is_err(),
+            "older readers without StoredProjectionStateV2 must fail closed"
+        );
+        let decoded_v2 =
+            riffdb_storage_api::decode_projection_state_v1(encoded_v2.as_bytes(), &schema)
+                .expect("current reader decodes V2");
+        assert_eq!(decoded_v2.value(), &split_rows[0]);
+
+        // Verify legacy V1 mean-bearing row (without exact accumulators) fails closed on incremental update.
+        let legacy_v1_row = StoredProjectionStateV1::new(
+            &schema,
+            split_rows[0].key().clone(),
+            split_rows[0].measures().clone(),
+            CommitSequence::first(),
+        )
+        .expect("construct legacy V1 row without accumulators");
+        let next_commit = make_commit(5, &[(1, 10, 10, 1010)]);
+        let evaluated = riffdb_projection::evaluate_projection_commit(
+            &resolved,
+            schema.clone(),
+            ProjectionGeneration::first(),
+            &next_commit,
+        )
+        .unwrap();
+        struct LegacySnapshotReader(StoredProjectionStateV1);
+        impl riffdb_storage_api::ProjectionApplySnapshotReader for LegacySnapshotReader {
+            fn read_apply_snapshot(
+                &self,
+                request: &riffdb_storage_api::ProjectionApplySnapshotRequest,
+            ) -> Result<riffdb_storage_api::ProjectionApplySnapshot, StorageError> {
+                riffdb_storage_api::ProjectionApplySnapshot::new(
+                    request,
+                    FrontierPosition::AppliedThrough(CommitSequence::first()),
+                    vec![riffdb_storage_api::ProjectionApplyRowObservation::Present(
+                        self.0.clone(),
+                    )],
+                )
+                .map_err(|_| StorageError::new(StorageErrorKind::CorruptData, None))
+            }
+        }
+        let err = riffdb_projection::prepare_projection_apply(
+            &evaluated,
+            &LegacySnapshotReader(legacy_v1_row),
+        )
+        .expect_err("legacy V1 mean row without accumulators must fail closed");
+        assert_eq!(
+            err.kind(),
+            riffdb_projection::ProjectionEvaluationErrorKind::ProjectionStateIntegrity
+        );
+    }
 }

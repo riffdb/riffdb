@@ -1887,7 +1887,7 @@ fn groups_have_compatible_exact_accesses(groups: &[PendingCompatibilityGroup]) -
     let mut prior_writes = std::collections::BTreeSet::new();
     for group in groups {
         for (_, state) in &group.items {
-            if state.has_indexed_selection() || !state.has_audited_lifecycle() {
+            if !state.can_stage_detached() {
                 return false;
             }
             let mut reads = std::collections::BTreeSet::new();
@@ -1926,7 +1926,7 @@ fn take_compatible_acquired_wave(
     let mut prior_writes = std::collections::BTreeSet::new();
     while let Some((_, attempt)) = acquired.front() {
         let state = attempt.pending_state();
-        if state.has_indexed_selection() || !state.has_audited_lifecycle() {
+        if !state.can_stage_detached() {
             break;
         }
         let identity = state.idempotency_identity();
@@ -1969,7 +1969,7 @@ fn pending_group_can_stage_detached(pending: &[(usize, PendingCommandAttempts)])
         if unique {
             identities.push(identity.clone());
         }
-        unique && state.has_audited_lifecycle() && !state.has_indexed_selection()
+        unique && state.can_stage_detached()
     })
 }
 
@@ -2688,7 +2688,8 @@ where
                 }
                 Ok(
                     CommandAttemptResolution::OutcomeReplay(_)
-                    | CommandAttemptResolution::ExecutionFailureReplay(_),
+                    | CommandAttemptResolution::ExecutionFailureReplay(_)
+                    | CommandAttemptResolution::InputMismatch,
                 ) => {
                     lifecycle.stop();
                     terminal = Some(CommandExecutionErrorKind::CoordinatorStopped);
@@ -2839,7 +2840,8 @@ where
                     }
                     Ok(
                         CommandAttemptResolution::OutcomeReplay(_)
-                        | CommandAttemptResolution::ExecutionFailureReplay(_),
+                        | CommandAttemptResolution::ExecutionFailureReplay(_)
+                        | CommandAttemptResolution::InputMismatch,
                     ) => {
                         lifecycle.stop();
                         terminal = Some(CommandExecutionErrorKind::CoordinatorStopped);
@@ -3211,7 +3213,8 @@ where
                     }
                     Ok(
                         CommandAttemptResolution::OutcomeReplay(_)
-                        | CommandAttemptResolution::ExecutionFailureReplay(_),
+                        | CommandAttemptResolution::ExecutionFailureReplay(_)
+                        | CommandAttemptResolution::InputMismatch,
                     ) => {
                         empty.rollback();
                         lifecycle.stop();
@@ -3458,7 +3461,8 @@ where
                         }
                         Ok(
                             CommandAttemptResolution::OutcomeReplay(_)
-                            | CommandAttemptResolution::ExecutionFailureReplay(_),
+                            | CommandAttemptResolution::ExecutionFailureReplay(_)
+                            | CommandAttemptResolution::InputMismatch,
                         ) => {
                             lifecycle.stop();
                             terminal = Some(CommandExecutionErrorKind::CoordinatorStopped);
@@ -3652,7 +3656,8 @@ where
                 }
                 Ok(
                     CommandAttemptResolution::OutcomeReplay(_)
-                    | CommandAttemptResolution::ExecutionFailureReplay(_),
+                    | CommandAttemptResolution::ExecutionFailureReplay(_)
+                    | CommandAttemptResolution::InputMismatch,
                 ) => {
                     drop(staged.rollback_into_retries());
                     lifecycle.stop();
@@ -4840,6 +4845,12 @@ where
             });
             execution_failure_replay(failure.code())
         }
+        CommandAttemptResolution::InputMismatch => {
+            telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
+                observation: CommitIdempotencyObservation::Mismatch,
+            });
+            CommandDriverContinuation::Complete(CommandExecutionResult::InputMismatch)
+        }
     }
 }
 
@@ -4911,21 +4922,13 @@ where
                 telemetry,
                 attempt,
             ),
-            CommandAttemptResolution::ExecutionFault(attempt) => {
-                continue_execution_fault(port, administration_clock, lifecycle, telemetry, attempt)
-            }
-            CommandAttemptResolution::OutcomeReplay(outcome) => {
-                telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
-                    observation: CommitIdempotencyObservation::Hit,
-                });
-                committed_replay(outcome)
-            }
-            CommandAttemptResolution::ExecutionFailureReplay(failure) => {
-                telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
-                    observation: CommitIdempotencyObservation::Hit,
-                });
-                execution_failure_replay(failure.code())
-            }
+            resolution => continuation_from_attempt_resolution(
+                port,
+                administration_clock,
+                lifecycle,
+                telemetry,
+                resolution,
+            ),
         };
         match continuation {
             CommandDriverContinuation::Complete(result) => return Ok(result),

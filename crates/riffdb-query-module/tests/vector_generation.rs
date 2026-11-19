@@ -82,7 +82,11 @@ const VECTOR_EXIT_GENERATED: &str =
     include_str!("../../../fixtures/vector-exit/generated-client.rs");
 
 fn application() -> (riffdb_contract_ir::ContractBundle, QueryModule) {
-    let contract = compile_contract_source(CONTRACT).expect("vector contract compiles");
+    application_from_source(CONTRACT)
+}
+
+fn application_from_source(source: &str) -> (riffdb_contract_ir::ContractBundle, QueryModule) {
+    let contract = compile_contract_source(source).expect("vector contract compiles");
     let candidate = QueryModuleCandidate::new(
         QueryModuleName::new("docs_vectors").expect("module name"),
         QueryModuleVersion::new(1).expect("module version"),
@@ -91,6 +95,52 @@ fn application() -> (riffdb_contract_ir::ContractBundle, QueryModule) {
     .expect("module candidate");
     let module = QueryModule::compile(candidate, &contract).expect("query module");
     (contract, module)
+}
+
+// req: VEC-002
+#[test]
+fn generated_embedding_model_literals_preserve_contract_strings() {
+    let (contract, module) = application_from_source(
+        &CONTRACT
+            .replace("embed-v1", r#"embed\b\u200b\\\"v1"#)
+            .replace("2026-08-21", r#"version\u2028\ufeff\n2"#),
+    );
+    let go = generate_go_application_client(&module, &contract, &[]);
+    let python =
+        generate_python_application_client(&module, &contract, &[]).expect("Python client");
+
+    let identity = serde_json::to_string("embed\u{8}\u{200b}\\\"v1").expect("string literal");
+    let version = "\"version\u{2028}\\ufeff\\n2\"";
+    for (language, identity_declaration, version_declaration, source) in [
+        (
+            "Go",
+            "const SetDocumentEmbeddingEmbeddingModelIdentity",
+            "const SetDocumentEmbeddingEmbeddingModelVersion",
+            go,
+        ),
+        (
+            "Python",
+            "SET_DOCUMENT_EMBEDDING_EMBEDDING_MODEL_IDENTITY: Final[str]",
+            "SET_DOCUMENT_EMBEDDING_EMBEDDING_MODEL_VERSION: Final[str]",
+            python,
+        ),
+    ] {
+        for (declaration, literal) in [
+            (identity_declaration, identity.as_str()),
+            (version_declaration, version),
+        ] {
+            let emitted = source
+                .lines()
+                .map(str::trim)
+                .find_map(|line| line.strip_prefix(declaration))
+                .expect("embedding constant");
+            assert_eq!(
+                emitted,
+                format!(" = {literal}"),
+                "{language} string literal"
+            );
+        }
+    }
 }
 
 #[test]

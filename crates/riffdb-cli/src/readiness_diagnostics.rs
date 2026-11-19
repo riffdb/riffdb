@@ -204,6 +204,43 @@ fn observations(selected: &DatabaseAlias, health: &v1::HealthResponse) -> Vec<Re
     diagnostics
 }
 
+pub(crate) fn role_provisioning_ready(health: &v1::AuthenticatedHealth) -> bool {
+    use v1::{HealthComponentKind as Kind, HealthComponentStatus as Status, HealthStatus};
+
+    if health.status == HealthStatus::Ready as i32 {
+        return true;
+    }
+    health.status == HealthStatus::Degraded as i32
+        && [
+            Kind::AuthoritativeStorage,
+            Kind::Catalog,
+            Kind::CommitCoordinator,
+        ]
+        .into_iter()
+        .all(|kind| {
+            health.components.iter().any(|component| {
+                component.component == kind as i32 && component.status == Status::Healthy as i32
+            })
+        })
+        && health.components.iter().any(|component| {
+            component.component == Kind::Replication as i32
+                && component.status == Status::Degraded as i32
+        })
+        && health.components.iter().all(|component| {
+            component.status == Status::Healthy as i32
+                || (component.component == Kind::Replication as i32
+                    && component.status == Status::Degraded as i32
+                    && component.replication.as_ref().is_some_and(|replication| {
+                        replication.role == v1::ReplicationRole::Primary as i32
+                            && replication.acknowledged_frontier.is_some()
+                            && replication.application_lag_sequences == Some(0)
+                            && replication
+                                .administration_lag_sequences
+                                .is_some_and(|lag| lag > 0)
+                    }))
+        })
+}
+
 pub(crate) fn refusal(
     identity: CommandIdentity,
     selected: &DatabaseAlias,
@@ -227,6 +264,7 @@ mod tests {
             authentication_audience: "synthetic-audience".to_owned(),
             result: Some(v1::health_response::Result::Authenticated(
                 v1::AuthenticatedHealth {
+                    database_lineage: None,
                     status: v1::HealthStatus::NotReady as i32,
                     components: vec![
                         v1::HealthComponent {

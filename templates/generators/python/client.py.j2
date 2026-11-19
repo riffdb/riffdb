@@ -9,7 +9,7 @@ from typing import Annotated, Final, Literal, TypeAlias{% if features.vector_ins
 from uuid import UUID
 
 from riffdb_application import (
-AsyncApplicationTransport, AttemptBudget, CommandBatchOptions,
+AsyncApplicationTransport, AttemptBudget, CommandBatchOptions,{% if languages.python.sagas is defined %} InvalidInput,{% endif %}
 CommandBatchProgress, CommandBatchResult, Money, QueryOptions, RiffDate,
 SyncApplicationTransport, Timestamp, TypedCommandResult, TypedQueryResult,{% if features.vector_inspection %}
 TypedVectorInspectionResult, VectorInspectionOptions, VectorModelVersionResult,
@@ -61,7 +61,7 @@ class {{ nested.name }}:
 {% endif %}
 @dataclass(frozen=True, slots=True, kw_only=True)
 class {{ query.name }}Params:
-{% if query.parameters %}{% for parameter in query.parameters %}    {{ parameter.name }}: {{ parameter.type }}{% if parameter.defaulted and parameter.wire_name is defined %} = field(default=None, metadata={"wire": {{ parameter.wire_name }}}){% elif parameter.defaulted %} = None{% elif parameter.wire_name is defined %} = field(metadata={"wire": {{ parameter.wire_name }}}){% endif %}
+{% if query.parameters %}{% for parameter in query.parameters %}    {{ parameter.name }}: {{ parameter.type }}{% if parameter.omit_none %} = field(default=None, metadata={"omit_none": True{% if parameter.wire_name is defined %}, "wire": {{ parameter.wire_name }}{% endif %}}){% elif parameter.defaulted and parameter.wire_name is defined %} = field(default=None, metadata={"wire": {{ parameter.wire_name }}}){% elif parameter.defaulted %} = None{% elif parameter.wire_name is defined %} = field(metadata={"wire": {{ parameter.wire_name }}}){% endif %}
 {% endfor %}{% else %}    pass
 {% endif %}
 {% for result in query.results %}{% for nested in result.nested %}@dataclass(frozen=True, slots=True, kw_only=True)
@@ -301,7 +301,30 @@ class {{ outcome.name }}:
                 raise ValueError({{ command.collection.message }})
 {% endif %}{% endif %}        return {{ client.await }}self._transport._command_batch(inputs, options, self.{{ command.method }}, progress)
 
-{% endif %}{% endfor %}{% endfor %}{% if features.reactive %}
+{% endif %}{% endfor %}{% if languages.python.sagas is defined %}{% for saga in languages.python.sagas %}    {% if client.async %}async {% endif %}def start_{{ saga.method }}(self, input: {{ saga.name }}Input) -> TypedCommandResult[dict[str, object]]:
+{% if saga.idempotency_field %}        if not input.{{ saga.idempotency_field }}:
+            raise InvalidInput("saga start requires an idempotency key")
+{% endif %}        encoded = encode_record(input)
+        encoded["__saga_op"] = {"kind": "string", "value": "start"}
+        return {{ client.await }}self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name={{ saga.wire_name }}, plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
+            input=encoded, attempts=self._command_attempts,
+        )
+
+{% for action in ["get", "await", "cancel", "resume"] %}    {% if client.async %}async {% endif %}def {{ action }}_{{ saga.method }}(self, saga_id: str{% if action == "await" %}, await_millis: int = 5000{% elif action == "cancel" %}, cancel_idempotency_key: str{% endif %}) -> TypedCommandResult[dict[str, object]]:
+        return {{ client.await }}self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name={{ saga.wire_name }}, plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
+            input={
+                "__saga_op": {"kind": "string", "value": "{{ action }}"},
+                "saga_id": {"kind": "string", "value": saga_id},
+{% if action == "await" %}                "__await_millis": {"kind": "u64", "value": await_millis},
+{% elif action == "cancel" %}                "idempotency_key": {"kind": "string", "value": cancel_idempotency_key},
+{% endif %}            }, attempts=self._command_attempts,
+        )
+
+{% endfor %}{% endfor %}{% endif %}{% endfor %}{% if features.reactive %}
 from collections.abc import AsyncIterator
 from typing import Any, cast
 from riffdb_application._binding import decode_record, encode_reactive_record

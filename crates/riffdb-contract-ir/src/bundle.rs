@@ -1209,7 +1209,9 @@ impl ContractBundle {
         mcp_command_names: McpCommandNameRegistryV2,
         compatibility: CompatibilityReport,
     ) -> Result<Self, IrValidationError> {
-        let version = if commands.iter().any(CommandPlan::requires_ir_v26) {
+        let version = if schema.requires_ir_v26()
+            || commands.iter().any(CommandPlan::requires_ir_v26)
+        {
             BUNDLE_FORMAT_VERSION_V26
         } else if commands.iter().any(CommandPlan::requires_ir_v25) {
             BUNDLE_FORMAT_VERSION_V25
@@ -1461,7 +1463,7 @@ impl ContractBundle {
             || (ir_version < EXECUTABLE_IR_VERSION_V5
                 && (schema.requires_ir_v5() || commands.iter().any(CommandPlan::requires_ir_v5)))
             || (ir_version < EXECUTABLE_IR_VERSION_V6
-                && commands.iter().any(CommandPlan::requires_ir_v6))
+                && (schema.requires_ir_v6() || commands.iter().any(CommandPlan::requires_ir_v6)))
             || (ir_version < EXECUTABLE_IR_VERSION_V7 && schema.requires_ir_v7())
             || (ir_version < EXECUTABLE_IR_VERSION_V8 && schema.requires_ir_v8())
             || (ir_version < EXECUTABLE_IR_VERSION_V9
@@ -1490,7 +1492,7 @@ impl ContractBundle {
             || (ir_version < EXECUTABLE_IR_VERSION_V23
                 && commands.iter().any(CommandPlan::requires_ir_v23))
             || (ir_version < EXECUTABLE_IR_VERSION_V26
-                && commands.iter().any(CommandPlan::requires_ir_v26))
+                && (schema.requires_ir_v26() || commands.iter().any(CommandPlan::requires_ir_v26)))
             || (ir_version < EXECUTABLE_IR_VERSION_V25
                 && commands.iter().any(CommandPlan::requires_ir_v25))
             || (ir_version < EXECUTABLE_IR_VERSION_V24

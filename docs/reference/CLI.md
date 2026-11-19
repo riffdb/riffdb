@@ -13,6 +13,7 @@ Usage: riffdb [OPTIONS] <COMMAND>
 
 Commands:
   lsp          Starts the bounded compiler-backed Language Server Protocol service on stdio
+  saga         Starts and manages compiled multi-step durable sagas
   outbox       Inspects the stopped server's protected local outbox destination
   telemetry    Summarizes bounded flight-recorder telemetry NDJSON logs from soak and endurance runs
   tls          Issues X.509 v3 CA, SAN-bound server leaf, and optional mTLS client leaf certificates
@@ -67,6 +68,34 @@ Options:
 Starts the bounded compiler-backed Language Server Protocol service on stdio
 
 Usage: riffdb lsp [OPTIONS]
+
+Options:
+      --config <PATH>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+### `riffdb saga`
+
+```text
+Starts and manages compiled multi-step durable sagas
+
+Usage: riffdb saga [OPTIONS] <COMMAND>
+
+Commands:
+  start   Start or idempotently replay a compiled saga instance
+  get     Read the durable status and step ledger of a saga instance
+  await   Wait up to a bounded window (`<= 30000ms`) for a saga instance to complete or block
+  cancel  Request explicit cancellation and reverse LIFO compensation of a saga instance
+  resume  Resume a blocked or failed saga instance with fresh capability authority
 
 Options:
       --config <PATH>
@@ -1001,6 +1030,134 @@ Commands:
 
 Options:
       --config <PATH>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb saga start`
+
+```text
+Start or idempotently replay a compiled saga instance
+
+Usage: riffdb saga start [OPTIONS] --name <NAME>
+
+Options:
+      --config <PATH>
+      --name <NAME>                        Compiled saga symbolic name [alias: --saga]
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --saga-id <SAGA_ID>                  Optional explicit UUIDv7 saga identifier
+      --database <DATABASE>
+      --input <INPUT>                      Inline JSON object of saga input fields
+      --input-file <INPUT_FILE>            Path to JSON file (or `-` for stdin) of saga input fields
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --await-millis <AWAIT_MILLIS>        Optional bounded wait window in milliseconds (`<= 30000`)
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb saga get`
+
+```text
+Read the durable status and step ledger of a saga instance
+
+Usage: riffdb saga get [OPTIONS] --saga-id <SAGA_ID>
+
+Options:
+      --config <PATH>
+      --saga-id <SAGA_ID>                  Target UUIDv7 saga identifier
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb saga await`
+
+```text
+Wait up to a bounded window (`<= 30000ms`) for a saga instance to complete or block
+
+Usage: riffdb saga await [OPTIONS] --saga-id <SAGA_ID>
+
+Options:
+      --config <PATH>
+
+      --saga-id <SAGA_ID>
+          Target UUIDv7 saga identifier
+      --await-millis <AWAIT_MILLIS>
+          Maximum bounded wait window in milliseconds (`<= 30000`) [default: 5000]
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --database <DATABASE>
+
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+
+      --credential-file <PATH>
+
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
+```
+
+#### `riffdb saga cancel`
+
+```text
+Request explicit cancellation and reverse LIFO compensation of a saga instance
+
+Usage: riffdb saga cancel [OPTIONS] --saga-id <SAGA_ID>
+
+Options:
+      --config <PATH>
+      --saga-id <SAGA_ID>                  Target UUIDv7 saga identifier
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb saga resume`
+
+```text
+Resume a blocked or failed saga instance with fresh capability authority
+
+Usage: riffdb saga resume [OPTIONS] --saga-id <SAGA_ID>
+
+Options:
+      --config <PATH>
+      --saga-id <SAGA_ID>                  Target UUIDv7 saga identifier
       --endpoint <HTTP_OR_HTTPS_ENDPOINT>
       --database <DATABASE>
       --output <human|json|json-v2>        [possible values: human, json, json-v2]

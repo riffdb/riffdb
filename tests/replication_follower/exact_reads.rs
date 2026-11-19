@@ -127,10 +127,10 @@ query NullableDocuments($org_id: Document.org_id, $needle: Document.title,
         "SearchDocuments",
         r#"
 query SearchDocuments($org_id: Document.org_id, $needle: Document.title,
-    $limit: Limit<499> = 25, $offset: u64 = 0) {
+    $limit: Limit<499> = 25, $cursor: Cursor?) {
   many documents from Document where org_id == $org_id
     matching(search, conjunction, $needle)
-    order by doc_id asc take $limit offset $offset
+    order by doc_id asc take $limit after $cursor
   return Found { documents: documents { org_id doc_id title } }
   outcomes Found
 }"#,

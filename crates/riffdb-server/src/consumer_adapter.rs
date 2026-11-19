@@ -380,13 +380,23 @@ fn storage_identity(
     database_id: DatabaseId,
     identity: EventConsumerPortIdentity,
 ) -> EventConsumerIdentityV1 {
-    EventConsumerIdentityV1::new(
-        database_id,
-        identity.module_hash,
-        identity.operation_name,
-        identity.parameter_hash,
-        identity.consumer_name,
-    )
+    match identity.principal {
+        Some(principal) => EventConsumerIdentityV1::new_for_principal(
+            database_id,
+            identity.module_hash,
+            identity.operation_name,
+            identity.parameter_hash,
+            identity.consumer_name,
+            principal,
+        ),
+        None => EventConsumerIdentityV1::new(
+            database_id,
+            identity.module_hash,
+            identity.operation_name,
+            identity.parameter_hash,
+            identity.consumer_name,
+        ),
+    }
 }
 
 const fn storage_checkpoint(checkpoint: EventConsumerCheckpoint) -> ConsumerCheckpointV1 {

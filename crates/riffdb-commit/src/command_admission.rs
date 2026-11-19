@@ -492,6 +492,35 @@ fn prepare_command_admission_with_hash(
         .recheck(idempotency)
         .map_err(CommandAdmissionError::Recheck)?;
 
+    let durable_binding = match &rechecked {
+        IdempotencyRecheckResultV1::Pending(pending) => Some((
+            pending.pending().partition_key(),
+            pending.pending().causation(),
+        )),
+        IdempotencyRecheckResultV1::Outcome(outcome) => {
+            Some((outcome.partition_key(), outcome.causation()))
+        }
+        IdempotencyRecheckResultV1::ExecutionFailed(failure) => Some((
+            failure.pending().partition_key(),
+            failure.pending().causation(),
+        )),
+        _ => None,
+    };
+    if let Some((partition, causation)) = durable_binding {
+        if partition != parts.input_facts.partition_key() {
+            return Err(CommandAdmissionError::Integrity);
+        }
+        if causation != parts.causation {
+            return Ok(PreparedCommandAdmission::Complete(Box::new(
+                PreparedCompleteAdmission {
+                    result: CommandAdmissionResult::InputMismatch,
+                    audited_lifecycle: parts.audited_lifecycle,
+                    audit_recheck: None,
+                },
+            )));
+        }
+    }
+
     match rechecked {
         IdempotencyRecheckResultV1::Vacant(vacant) => {
             prepare_vacant(clock, service_uuids, parts, vacant, conflict_hasher)
@@ -510,11 +539,6 @@ fn prepare_command_admission_with_hash(
                 .map(PreparedCommandAdmission::Complete)
         }
         IdempotencyRecheckResultV1::Outcome(outcome) => {
-            if outcome.partition_key() != parts.input_facts.partition_key()
-                || outcome.causation() != parts.causation
-            {
-                return Err(CommandAdmissionError::Integrity);
-            }
             let audit_recheck = admission_request_from_outcome(&outcome)?;
             Ok(PreparedCommandAdmission::Complete(Box::new(
                 PreparedCompleteAdmission {
@@ -525,11 +549,6 @@ fn prepare_command_admission_with_hash(
             )))
         }
         IdempotencyRecheckResultV1::ExecutionFailed(failure) => {
-            if failure.pending().partition_key() != parts.input_facts.partition_key()
-                || failure.pending().causation() != parts.causation
-            {
-                return Err(CommandAdmissionError::Integrity);
-            }
             let audit_recheck = admission_request_from_pending(failure.pending().clone())?;
             Ok(PreparedCommandAdmission::Complete(Box::new(
                 PreparedCompleteAdmission {
@@ -681,8 +700,6 @@ fn resume_pending(
     let (pending, normalized_input) = rechecked.into_parts();
     if normalized_input != parts.normalized_input
         || pending.plan() != parts.resolved_plan.reference()
-        || pending.partition_key() != parts.input_facts.partition_key()
-        || pending.causation() != parts.causation
     {
         return Err(CommandAdmissionError::Integrity);
     }

@@ -2335,6 +2335,16 @@ impl BudgetDatabase {
         organization: [u8; 16],
         seed: u8,
     ) -> CommandExecutionPreparation {
+        self.prepare_budget_for_request(ports, organization, seed, seed)
+    }
+
+    pub(crate) fn prepare_budget_for_request(
+        &self,
+        ports: &RedbOperationalPorts,
+        organization: [u8; 16],
+        seed: u8,
+        request_seed: u8,
+    ) -> CommandExecutionPreparation {
         let plan = self.command_plan();
         let key = format!("budget-{seed}");
         let input = input_record(
@@ -2346,7 +2356,7 @@ impl BudgetDatabase {
                 ("approved_amount", decimal(10000)),
             ],
         );
-        self.prepare_plan(ports, plan, input, &key, seed, seed)
+        self.prepare_plan(ports, plan, input, &key, seed, request_seed)
     }
 
     fn prepare_plan(
@@ -2541,7 +2551,7 @@ impl AdmissionClock for FixedAdmissionClock {
     }
 }
 
-pub(crate) struct FixedAdministrationClock(Timestamp);
+pub(crate) struct FixedAdministrationClock(pub(crate) Timestamp);
 
 pub(crate) struct FixedServiceUuidV7Source;
 
@@ -2961,7 +2971,7 @@ fn authorize_command(
         .expect("exact command authorization")
 }
 
-struct FixedAuthorizationClock(Timestamp);
+pub(crate) struct FixedAuthorizationClock(pub(crate) Timestamp);
 
 impl AuthorizationClock for FixedAuthorizationClock {
     fn now(&self) -> Result<Timestamp, AuthorizationClockError> {
@@ -3005,7 +3015,7 @@ fn request_id(seed: u8) -> RequestId {
     RequestId::from_bytes(uuid_bytes(seed)).expect("request UUIDv7")
 }
 
-fn timestamp(seconds: i64) -> Timestamp {
+pub(crate) fn timestamp(seconds: i64) -> Timestamp {
     Timestamp::new(seconds, 0).expect("canonical timestamp")
 }
 

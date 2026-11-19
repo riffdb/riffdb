@@ -58,6 +58,11 @@ lost, the event is redelivered. Repeating the reaction resolves the persisted
 outcome and cannot duplicate authoritative state. An expired token may resolve
 that exact prior outcome but cannot authorize a new commit.
 
+An invocation that reuses the key with different input or causation receives
+`IdempotencyKeyReuse`, including when the requests overlap. A retry with the
+same input and causation preserves the outcome and provenance of the original
+invocation.
+
 ## Worker order
 
 1. Pull one contextual work item.

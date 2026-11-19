@@ -33,12 +33,24 @@ const db = await AgentAlphaClient.connectFromEnv(
   { prefix: "AGENT_ALPHA_" }, // reads AGENT_ALPHA_RIFFDB_DRIVER_SOCKET (and optional ROLE/DATABASE)
 );
 
-const created = await db.createItem({
-  item_id: itemId,
-  title,
-});
-const page = await db.itemPage({ item_id: itemId });
+const { created, page } = await (async () => {
+  try {
+    const created = await db.createItem({
+      item_id: itemId,
+      title,
+    });
+    const page = await db.itemPage({ item_id: itemId });
+    return { created, page };
+  } finally {
+    await db.close();
+  }
+})();
 ```
+
+Call `close()` when the transport is no longer needed. With the driver
+transport, this releases the underlying Unix socket connections. If a contract
+operation already owns the name `close`, use the generated `closeTransport`
+method. The generator appends underscores if that name is also taken.
 
 Decoded query rows and command outcomes include non-enumerable `toJSON()`
 methods so `JSON.stringify(page.value)` works out of the box: timestamps

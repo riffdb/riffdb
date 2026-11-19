@@ -46,6 +46,18 @@ from riffdb_application._binding import (
 )
 
 
+@dataclass(kw_only=True)
+class DefaultedSearchParams:
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    optional_filter: str | None = None
+
+
+class QueryParameterDefaultsTests(unittest.TestCase):
+    def test_only_omits_none_for_nonnullable_defaults(self) -> None:
+        self.assertEqual(encode_record(DefaultedSearchParams()), {"optional_filter": {"kind": "null"}})
+        self.assertEqual(encode_record(DefaultedSearchParams(offset=0))["offset"], {"kind": "u64", "value": 0})
+
+
 class QueryConsistencyTests(unittest.TestCase):
     def test_admission_head_is_one_closed_value(self) -> None:
         options = QueryOptions(consistency=QueryConsistency.ADMISSION_HEAD)
@@ -574,3 +586,26 @@ class AsyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(batch["disposition"], "ready")
         assert native.request is not None
         self.assertEqual(native.request["maximum_wait_nanos"], 0)
+
+    def test_batch_checkpoint_advances_only_across_contiguous_successful_prefix(self) -> None:
+        from riffdb_application import CommandBatchItem, _report_batch
+
+        ok_0 = CommandBatchItem(index=0, result="ok0", error=None)
+        err_1 = CommandBatchItem(index=1, result=None, error=RuntimeError("boom"))
+        ok_2 = CommandBatchItem(index=2, result="ok2", error=None)
+
+        progress_checkpoints: list[int] = []
+        final_checkpoint = _report_batch(
+            [ok_0, err_1, ok_2],
+            0,
+            3,
+            lambda p: progress_checkpoints.append(p.checkpoint),
+        )
+        self.assertEqual(final_checkpoint, 1)
+        self.assertEqual(progress_checkpoints, [1, 1, 1])
+
+        first_failed = _report_batch([err_1, ok_2], 1, 3, None)
+        self.assertEqual(first_failed, 1)
+
+        all_ok = _report_batch([ok_0, CommandBatchItem(index=1, result="ok1", error=None), ok_2], 0, 3, None)
+        self.assertEqual(all_ok, 3)

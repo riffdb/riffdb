@@ -1039,6 +1039,7 @@ contract PartitionSetModule version 1 {
     field start_time: i64
     field lifecycle_stage: LifecycleStage
     index by_start (experiment_id, start_time, run_id)
+    index by_start_tied (experiment_id, start_time)
     index by_lifecycle_start (experiment_id, lifecycle_stage, start_time, run_id)
   }
   aggregate Runs { root Run partition_by experiment_id conflict_key (experiment_id, run_id) }
@@ -1389,88 +1390,61 @@ query SearchOneExperiment(
                 })
                 .map(|pred| pred.value().clone())
                 .expect("partition equality");
+            let QueryAccessKind::PartitionSetIndex {
+                fields, direction, ..
+            } = step.access()
+            else {
+                panic!("partition-set index");
+            };
+            let schema = step.internal_index_key_schema().expect("index key schema");
             let mut matching = self
                 .rows
                 .iter()
                 .filter(|row| row.field("experiment_id") == Some(&exp_id))
-                .cloned()
+                .map(|row| {
+                    let values = fields
+                        .iter()
+                        .map(|field| row.field(field).unwrap().clone())
+                        .collect::<Vec<_>>();
+                    let entity = step
+                        .internal_entity_key_schema()
+                        .encode_entity(&[
+                            row.field("experiment_id").unwrap().clone(),
+                            row.field("run_id").unwrap().clone(),
+                        ])
+                        .unwrap();
+                    (schema.encode_index(&values, entity).unwrap(), row)
+                })
                 .collect::<Vec<_>>();
-            // Index order for uniform SearchRuns / SearchOneExperiment is reverse (start_time desc, run_id desc).
-            matching.sort_by(|left, right| {
-                let lt = match left.field("start_time") {
-                    Some(CanonicalValue::I64(v)) => *v,
-                    _ => 0,
-                };
-                let rt = match right.field("start_time") {
-                    Some(CanonicalValue::I64(v)) => *v,
-                    _ => 0,
-                };
-                let lr = match left.field("run_id") {
-                    Some(CanonicalValue::String(v)) => v.as_str(),
-                    _ => "",
-                };
-                let rr = match right.field("run_id") {
-                    Some(CanonicalValue::String(v)) => v.as_str(),
-                    _ => "",
-                };
-                rt.cmp(&lt).then_with(|| rr.cmp(lr))
+            matching.sort_by(|(left, _), (right, _)| {
+                let ordering = left.as_bytes().cmp(right.as_bytes());
+                if *direction == AccessDirection::Reverse {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
             });
-            let start_idx = if let Some(resume_bytes) = after {
-                let schema = step.internal_index_key_schema().expect("index key schema");
+            let start_idx = after.map_or(0, |resume| {
                 matching
                     .iter()
-                    .position(|row| {
-                        let key_vals = [
-                            row.field("experiment_id").unwrap().clone(),
-                            row.field("start_time").unwrap().clone(),
-                            row.field("run_id").unwrap().clone(),
-                        ];
-                        let entity_key = step
-                            .internal_entity_key_schema()
-                            .encode_entity(&[
-                                row.field("experiment_id").unwrap().clone(),
-                                row.field("run_id").unwrap().clone(),
-                            ])
-                            .unwrap();
-                        let encoded = schema.encode_index(&key_vals, entity_key).unwrap();
-                        if after_inclusive {
-                            encoded.as_bytes() <= resume_bytes
-                        } else {
-                            encoded.as_bytes() < resume_bytes
-                        }
+                    .position(|(key, _)| {
+                        let ordering = key.as_bytes().cmp(resume);
+                        ordering == std::cmp::Ordering::Equal && after_inclusive
+                            || match direction {
+                                AccessDirection::Forward => ordering == std::cmp::Ordering::Greater,
+                                AccessDirection::Reverse => ordering == std::cmp::Ordering::Less,
+                            }
                     })
                     .unwrap_or(matching.len())
-            } else {
-                0
-            };
+            });
             let available = &matching[start_idx..];
             let take = available.len().min(limit as usize);
-            let page_rows = available[..take].to_vec();
-            let continuation = if take < available.len() && !page_rows.is_empty() {
-                let last = page_rows.last().unwrap();
-                let schema = step.internal_index_key_schema().expect("index key schema");
-                let key_vals = [
-                    last.field("experiment_id").unwrap().clone(),
-                    last.field("start_time").unwrap().clone(),
-                    last.field("run_id").unwrap().clone(),
-                ];
-                let entity_key = step
-                    .internal_entity_key_schema()
-                    .encode_entity(&[
-                        last.field("experiment_id").unwrap().clone(),
-                        last.field("run_id").unwrap().clone(),
-                    ])
-                    .unwrap();
-                Some(
-                    schema
-                        .encode_index(&key_vals, entity_key)
-                        .unwrap()
-                        .as_bytes()
-                        .to_vec(),
-                )
-            } else {
-                None
-            };
+            let page_rows = available[..take]
+                .iter()
+                .map(|(_, row)| (*row).clone())
+                .collect();
+            let continuation = (0 < take && take < available.len())
+                .then(|| available[take - 1].0.as_bytes().to_vec());
             Ok(match continuation {
                 Some(continuation) => QueryScanPage::continued(
                     page_rows,
@@ -1635,4 +1609,77 @@ query SearchOneExperiment(
         Some(&CanonicalValue::string("run-a").unwrap())
     );
     assert!(multi_page2.continuation().is_none());
+
+    // Rows can tie on the whole declared suffix. Its physical root key
+    // breaks ties within each route; a different route has an independent run.
+    for (direction, expected) in [
+        ("asc", ["z", "aaaa", "b", "yyyy", "c"]),
+        ("desc", ["c", "aaaa", "z", "yyyy", "b"]),
+    ] {
+        let source = format!(
+            r#"
+query SearchTies($experiment_ids: Set<Run.experiment_id, 2>, $limit: Limit<2>, $after: Cursor?) {{
+  many runs from Run where experiment_id in $experiment_ids
+    order by start_time {direction} take $limit after $after
+  return Found {{ runs: runs {{ experiment_id run_id start_time }} }}
+  outcomes Found
+}}
+"#
+        );
+        let compiled = QueryModule::compile(
+            QueryModuleCandidate::new(
+                QueryModuleName::new("ties").unwrap(),
+                QueryModuleVersion::new(1).unwrap(),
+                vec![NamedQuerySource::new("SearchTies", source).unwrap()],
+            )
+            .unwrap(),
+            &bundle,
+        )
+        .unwrap();
+        let plan = compiled
+            .query("SearchTies")
+            .unwrap()
+            .plan()
+            .representative_program();
+        let mut tied_view = InMemoryRunView {
+            rows: vec![
+                make_row(10, "z", 300),
+                make_row(10, "aaaa", 300),
+                make_row(20, "b", 300),
+                make_row(20, "yyyy", 300),
+                make_row(20, "c", 400),
+            ],
+        };
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let page = execute_operational_page_in_snapshot(
+                plan,
+                &[],
+                &multi_params,
+                cursor.as_ref(),
+                &mut tied_view,
+            )
+            .unwrap_or_else(|error| panic!("{direction} partition-set tie: {error:?}"));
+            let Some(QueryResultValue::Many(rows)) = page.fields().get("runs") else {
+                panic!("runs")
+            };
+            for row in rows {
+                let Some(CanonicalValue::String(id)) = row.field("run_id") else {
+                    panic!("run ID")
+                };
+                seen.push(id.as_str().to_owned());
+            }
+            cursor = page.continuation().map(|lower| {
+                QueryContinuation::checked(
+                    page.continuation_binding().unwrap().to_owned(),
+                    lower.to_vec(),
+                    page.index_epochs().clone(),
+                )
+                .unwrap()
+            });
+        }
+        assert!(cursor.is_none(), "{direction} exhausted the fixture");
+        assert_eq!(seen, expected, "{direction} includes each row exactly once");
+    }
 }

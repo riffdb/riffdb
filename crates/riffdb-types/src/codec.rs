@@ -739,9 +739,9 @@ impl Decoder<'_> {
         kind: CollectionKind,
     ) -> Result<usize, CanonicalCodecError> {
         let count = u32::from_be_bytes(self.read_array()?) as usize;
-        let maximum = match kind {
-            CollectionKind::List => MAX_LIST_ENTRIES,
-            CollectionKind::Record => MAX_RECORD_FIELDS,
+        let (maximum, minimum_entry_bytes) = match kind {
+            CollectionKind::List => (MAX_LIST_ENTRIES, 2),
+            CollectionKind::Record => (MAX_RECORD_FIELDS, 6),
         };
         if count > maximum {
             return Err(CanonicalCodecError::TooManyEntries {
@@ -749,6 +749,11 @@ impl Decoder<'_> {
                 actual: count,
                 maximum,
             });
+        }
+        // Every value has a version and tag. A record entry also carries a
+        // four-byte field ID. Check this floor before allocating entries.
+        if count > (self.input.len() - self.position) / minimum_entry_bytes {
+            return Err(CanonicalCodecError::UnexpectedEnd);
         }
         Ok(count)
     }

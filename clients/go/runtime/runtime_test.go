@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -320,6 +321,50 @@ func TestContextCancellationSendsCancel(t *testing.T) {
 	case <-done:
 		t.Fatal("cancel acknowledgement was mistaken for a terminal command result")
 	default:
+	}
+}
+
+// req: DRV-007, DRV-011
+func TestCancelledCallWithSilentDriverReportsUncertaintyAndReleasesSlot(t *testing.T) {
+	fixture := newFixture(t, func(_ map[string]any) map[string]any { return nil })
+	session, err := Connect(context.Background(), fixture.path, testIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := session.Invoke(ctx, Operation{Name: "ticketdesk_create_comment", InputSchemaHash: testHash}, map[string]Value{"body": String("hello")}, Options{})
+		done <- err
+	}()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	select {
+	case <-fixture.invoked:
+	case <-deadline.C:
+		t.Fatal("driver did not receive the invocation")
+	}
+	cancel()
+	select {
+	case <-fixture.cancelled:
+	case <-deadline.C:
+		t.Fatal("driver did not receive the cancellation")
+	}
+	select {
+	case err := <-done:
+		var application *ApplicationError
+		if !errors.As(err, &application) || !application.Details.OutcomeUncertain || application.Details.RecoveryAction != "resolve_with_same_idempotency_key" {
+			t.Fatalf("a silent driver leaves the submitted outcome uncertain, got %v", err)
+		}
+	case <-deadline.C:
+		t.Fatal("cancelled call waited indefinitely for a silent driver")
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if len(session.pending) != 0 {
+		t.Fatalf("cancelled call retained %d pending slots", len(session.pending))
 	}
 }
 
@@ -654,6 +699,7 @@ func TestExtendedYearInstantJSONRoundTripAndIncompleteBatchRejection(t *testing.
 	}
 }
 
+// req: DRV-004, DRV-007
 func TestMinimalEnvHandshakeAndAutoReconnectAfterDriverRestart(t *testing.T) {
 	socketPath := filepath.Join(shortSocketDir(t), "restart.sock")
 	listener, err := net.Listen("unix", socketPath)
@@ -664,6 +710,9 @@ func TestMinimalEnvHandshakeAndAutoReconnectAfterDriverRestart(t *testing.T) {
 
 	var handshakes atomic.Uint32
 	firstDropDone := make(chan struct{})
+	verifyingReconnect := make(chan struct{})
+	finishReconnect := make(chan struct{})
+	defer close(finishReconnect)
 	go func() {
 		// First connection: handshake, then drop on first invoke
 		conn1, acceptErr := listener.Accept()
@@ -709,6 +758,8 @@ func TestMinimalEnvHandshakeAndAutoReconnectAfterDriverRestart(t *testing.T) {
 			}
 			if req2["type"] == "handshake" {
 				handshakes.Add(1)
+				close(verifyingReconnect)
+				<-finishReconnect
 				writeTestFrame(conn2, map[string]any{
 					"type": "handshake", "request_id": req2["request_id"], "protocol_version": ProtocolVersion,
 					"driver_identity": "riffdb-driver-host/v1", "application_manifest_hash": testIdentity.ApplicationManifestHash,
@@ -741,14 +792,42 @@ func TestMinimalEnvHandshakeAndAutoReconnectAfterDriverRestart(t *testing.T) {
 		t.Fatalf("expected handshake to resolve full identity, got %#v", resolved)
 	}
 
-	op := Operation{Name: "ticketdesk_get_ticket", InputSchemaHash: testHash}
-	input := map[string]Value{"ticket_id": UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c998")}
-	if _, err := session.Invoke(context.Background(), op, input, Options{}); err == nil {
-		t.Fatal("expected first call on dropped connection to fail")
+	op := Operation{Name: "ticketdesk_create_comment", InputSchemaHash: testHash}
+	input := map[string]Value{"body": String("hello")}
+	_, err = session.Invoke(context.Background(), op, input, Options{})
+	var application *ApplicationError
+	if !errors.As(err, &application) ||
+		application.Details.Code != "RDB-UNCERTAIN-0101" ||
+		!application.Details.OutcomeUncertain ||
+		application.Details.RecoveryAction != "resolve_with_same_idempotency_key" {
+		t.Errorf("a dropped submitted command must preserve outcome uncertainty, got %v", err)
 	}
 	<-firstDropDone
 
-	result, err := session.Invoke(context.Background(), op, input, Options{})
+	type invocation struct {
+		result Result
+		err    error
+	}
+	reconnected := make(chan invocation, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		result, err := session.Invoke(ctx, op, input, Options{})
+		reconnected <- invocation{result, err}
+	}()
+	select {
+	case <-verifyingReconnect:
+	case <-ctx.Done():
+		t.Fatal("replacement connection did not send a handshake")
+	}
+	waiting, cancelWaiting := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelWaiting()
+	if _, err := session.Invoke(waiting, op, input, Options{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("an invocation waiting for a verified socket expires before submission, got %v", err)
+	}
+	finishReconnect <- struct{}{}
+	completed := <-reconnected
+	result, err := completed.result, completed.err
 	if err != nil {
 		t.Fatalf("expected second call to automatically reconnect and succeed, got %v", err)
 	}

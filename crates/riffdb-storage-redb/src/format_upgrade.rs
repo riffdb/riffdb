@@ -30,6 +30,16 @@ use crate::store::RedbStore;
 #[path = "format_upgrade_space.rs"]
 mod space;
 
+/// Lists the checked regular files of a stopped store by suffix.
+///
+/// An empty suffix denotes the database file itself. The inventory is bounded
+/// and rejects ambiguous or malformed journal and format names.
+pub fn durable_store_file_suffixes(
+    database: &Path,
+) -> Result<Vec<String>, RedbDurableFormatUpgradeError> {
+    space::source_file_suffixes(database)
+}
+
 const RECEIPT_SUFFIX: &str = ".riffdb-format-upgrade-v1";
 const RECEIPT_STAGING_SUFFIX: &str = ".riffdb-format-upgrade-v1.staging";
 const RECEIPT_MAGIC: [u8; 8] = *b"RDBUPG01";

@@ -199,6 +199,9 @@ After the version gate passes, the release workflow:
    - **PyPI**: `riffdb-application` (`x86_64` and `aarch64` `abi3` wheels plus
      source distribution), `riffdb`, and `riffdb-cli` (authenticated via
      `PYPI_TOKEN` or GitHub Actions OIDC Trusted Publishing);
+     The uploader passes its credential in the child environment. A failed
+     upload reports its exit status without registry subprocess output.
+
    - **crates.io**: the topological Rust SDK runtime closure (`riffdb-types`,
      `riffdb-errors`, `riffdb-config`, `riffdb-contract-ir`, `riffdb-proto`,
      `riffdb-client-rust`, and `riffdb-application`); and

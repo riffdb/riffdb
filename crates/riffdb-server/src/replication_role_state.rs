@@ -30,6 +30,205 @@ use crate::process_graph::FollowerDemotionReplayEvidence;
 const ROLE_STATE_SCHEMA_V1: &str = "riffdb.replication.role-state/v1";
 const ROLE_STATE_FILE_NAME: &str = "replication-role-state-v1.json";
 const MAX_ROLE_STATE_BYTES: u64 = 8_192;
+const ATTACHMENT_INTENT_SCHEMA_V1: &str = "riffdb.replication.attachment-intent/v1";
+const ATTACHMENT_INTENT_FILE_NAME: &str = "replication-attachment-intent-v1.json";
+const MAX_ATTACHMENT_INTENT_BYTES: u64 = 1_048_576;
+
+/// Durable CRC32C-verified intent persisted before draining or converting a
+/// demoted primary store into an attached follower (`ADR-0359`, F-06/F-08).
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedAttachmentIntentV1 {
+    pub(crate) target_role: PersistedReplicationRoleV1,
+    pub(crate) expected_handoff_sequence: u64,
+    pub(crate) expected_handoff_history_hash: String,
+    pub(crate) expected_handoff_application_sequence: Option<u64>,
+    pub(crate) expected_handoff_administration_sequence: Option<u64>,
+    pub(crate) expected_anchor_sequence: u64,
+    pub(crate) expected_anchor_history_hash: String,
+    pub(crate) expected_anchor_application_sequence: Option<u64>,
+    pub(crate) expected_anchor_administration_sequence: Option<u64>,
+    pub(crate) handoff_promotion_receipt_hex: String,
+}
+
+impl std::fmt::Debug for PersistedAttachmentIntentV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PersistedAttachmentIntentV1([redacted])")
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalAttachmentIntentRef<'a> {
+    schema: &'static str,
+    database_alias: &'a str,
+    intent: &'a PersistedAttachmentIntentV1,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentIntentEnvelopeV1 {
+    schema: String,
+    database_alias: String,
+    intent: PersistedAttachmentIntentV1,
+    crc32c_hex: String,
+}
+
+/// Computes the `<data_dir>/replication-attachment-intent-v1.json` path.
+#[must_use]
+pub(crate) fn attachment_intent_path(database_path: &Path, alias: &DatabaseAlias) -> PathBuf {
+    let dir = database_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if alias.as_str() == "default" {
+        dir.join(ATTACHMENT_INTENT_FILE_NAME)
+    } else {
+        dir.join(format!("{}-{ATTACHMENT_INTENT_FILE_NAME}", alias.as_str()))
+    }
+}
+
+fn compute_attachment_intent_crc_hex(
+    alias: &str,
+    intent: &PersistedAttachmentIntentV1,
+) -> Result<String, std::io::Error> {
+    let payload = serde_json::to_vec(&CanonicalAttachmentIntentRef {
+        schema: ATTACHMENT_INTENT_SCHEMA_V1,
+        database_alias: alias,
+        intent,
+    })
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "serialize attachment intent payload",
+        )
+    })?;
+    Ok(format!("{:08x}", crc32c(&payload)))
+}
+
+/// Atomically writes and fsyncs `<data_dir>/replication-attachment-intent-v1.json`
+/// with mode `0600` and CRC32C protection (`ADR-0359`).
+pub(crate) fn persist_attachment_intent(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+    intent: &PersistedAttachmentIntentV1,
+) -> Result<(), std::io::Error> {
+    let path = attachment_intent_path(database_path, alias);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let crc32c_hex = compute_attachment_intent_crc_hex(alias.as_str(), intent)?;
+    let envelope = AttachmentIntentEnvelopeV1 {
+        schema: ATTACHMENT_INTENT_SCHEMA_V1.to_owned(),
+        database_alias: alias.as_str().to_owned(),
+        intent: intent.clone(),
+        crc32c_hex,
+    };
+    let mut encoded = serde_json::to_vec_pretty(&envelope).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "serialize attachment intent envelope",
+        )
+    })?;
+    encoded.push(b'\n');
+    if encoded.len() as u64 > MAX_ATTACHMENT_INTENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "attachment intent exceeds maximum size",
+        ));
+    }
+
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, &path)?;
+    if let Ok(dir_file) = OpenOptions::new().read(true).open(parent) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
+
+/// Loads and CRC32C-verifies `<data_dir>/replication-attachment-intent-v1.json` if present.
+pub(crate) fn load_verified_attachment_intent(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+) -> Result<Option<PersistedAttachmentIntentV1>, ServerConfigError> {
+    let path = attachment_intent_path(database_path, alias);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ServerConfigError::InvalidFollowerConfiguration),
+    };
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_ATTACHMENT_INTENT_BYTES {
+        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    }
+    let mut file =
+        fs::File::open(&path).map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_ATTACHMENT_INTENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    if bytes.len() as u64 > MAX_ATTACHMENT_INTENT_BYTES {
+        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    }
+    let envelope: AttachmentIntentEnvelopeV1 = serde_json::from_slice(&bytes)
+        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    if envelope.schema != ATTACHMENT_INTENT_SCHEMA_V1 || envelope.database_alias != alias.as_str() {
+        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    }
+    let expected_crc = compute_attachment_intent_crc_hex(alias.as_str(), &envelope.intent)
+        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    if envelope.crc32c_hex != expected_crc {
+        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    }
+    Ok(Some(envelope.intent))
+}
+
+/// Removes `<data_dir>/replication-attachment-intent-v1.json` if present and fsyncs its parent directory.
+pub(crate) fn remove_attachment_intent(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+) -> Result<(), std::io::Error> {
+    let path = attachment_intent_path(database_path, alias);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir_file) = OpenOptions::new().read(true).open(parent)
+    {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for chunk in hex.as_bytes().chunks_exact(2) {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
 
 /// Retained lossless-demotion evidence allowing post-attachment idempotent replay (`ADR-0353`, `REC-001`).
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -393,7 +592,7 @@ fn parse_uuid_bytes(uuid: &str) -> Option<[u8; 16]> {
     parse_hex16(&compact).ok()
 }
 
-fn reconstruct_history_point(
+pub(crate) fn reconstruct_history_point(
     sequence: u64,
     history_hash_hex: &str,
     app_seq: Option<u64>,
@@ -523,6 +722,47 @@ mod tests {
         tampered = tampered.replace("\"leadership_epoch\": 2", "\"leadership_epoch\": 9");
         fs::write(&file_path, tampered).unwrap();
         assert!(load_verified_role_state(&db_path, &alias).is_err());
+
+        let intent = PersistedAttachmentIntentV1 {
+            target_role: PersistedReplicationRoleV1::AttachedFollower {
+                endpoint: "https://127.0.0.1:8443".to_owned(),
+                server_name: "localhost".to_owned(),
+                trust_root: "/tmp/ca.pem".to_owned(),
+                credential_file: "/tmp/cred".to_owned(),
+                database: "default".to_owned(),
+                database_id: "018f0f8b-7c6d-7e31-8a4f-2c2d37a52b10".to_owned(),
+                history_incarnation: 1,
+                leadership_epoch: 2,
+                hold_id: "0102030405060708090a0b0c0d0e0f10".to_owned(),
+                demoted_from: None,
+            },
+            expected_handoff_sequence: 10,
+            expected_handoff_history_hash: "00".repeat(32),
+            expected_handoff_application_sequence: Some(4),
+            expected_handoff_administration_sequence: Some(2),
+            expected_anchor_sequence: 11,
+            expected_anchor_history_hash: "11".repeat(32),
+            expected_anchor_application_sequence: Some(4),
+            expected_anchor_administration_sequence: Some(3),
+            handoff_promotion_receipt_hex: "aabbccdd".to_owned(),
+        };
+        persist_attachment_intent(&db_path, &alias, &intent).unwrap();
+        assert_eq!(
+            load_verified_attachment_intent(&db_path, &alias).unwrap(),
+            Some(intent)
+        );
+        let intent_file = attachment_intent_path(&db_path, &alias);
+        let tampered_intent = fs::read_to_string(&intent_file)
+            .unwrap()
+            .replace("aabbccdd", "aabbccde");
+        fs::write(&intent_file, tampered_intent).unwrap();
+        assert!(load_verified_attachment_intent(&db_path, &alias).is_err());
+        remove_attachment_intent(&db_path, &alias).unwrap();
+        assert!(
+            load_verified_attachment_intent(&db_path, &alias)
+                .unwrap()
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

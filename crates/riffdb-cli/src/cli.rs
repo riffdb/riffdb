@@ -33,6 +33,11 @@ pub(crate) struct Cli {
 pub(crate) enum TopLevel {
     /// Starts the bounded compiler-backed Language Server Protocol service on stdio.
     Lsp,
+    /// Starts and manages compiled multi-step durable sagas.
+    Saga {
+        #[command(subcommand)]
+        action: crate::saga::SagaAction,
+    },
     /// Inspects the stopped server's protected local outbox destination.
     Outbox {
         #[command(subcommand)]

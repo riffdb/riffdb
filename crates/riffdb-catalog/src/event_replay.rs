@@ -871,10 +871,16 @@ fn pop_boolean(stack: &mut Vec<PredicateValue>) -> Result<bool, EventReplayError
 
 fn scalar_order(left: &CanonicalValue, right: &CanonicalValue) -> Option<Ordering> {
     match (left, right) {
+        (CanonicalValue::Bool(left), CanonicalValue::Bool(right)) => left.partial_cmp(right),
         (CanonicalValue::I64(left), CanonicalValue::I64(right)) => left.partial_cmp(right),
         (CanonicalValue::U64(left), CanonicalValue::U64(right)) => left.partial_cmp(right),
+        (CanonicalValue::Decimal(left), CanonicalValue::Decimal(right)) => left.partial_cmp(right),
+        (CanonicalValue::Money(left), CanonicalValue::Money(right)) => left.partial_cmp(right),
         (CanonicalValue::String(left), CanonicalValue::String(right)) => {
             left.as_str().partial_cmp(right.as_str())
+        }
+        (CanonicalValue::Bytes(left), CanonicalValue::Bytes(right)) => {
+            left.as_bytes().partial_cmp(right.as_bytes())
         }
         (CanonicalValue::Timestamp(left), CanonicalValue::Timestamp(right)) => {
             left.partial_cmp(right)

@@ -221,12 +221,18 @@ impl FirstCommitNotificationHub {
         } else {
             epoch
         };
-        let progress = Arc::new(Mutex::new(SubscriberProgress::new(
+        let mut progress = SubscriberProgress::new(
             after,
             observed_epoch,
             #[cfg(test)]
             Arc::clone(&state.hooks),
-        )));
+        );
+        if let Some(latest) = state.latest_sequence
+            && after.is_none_or(|after| after < latest)
+        {
+            progress.pending.push_back(latest);
+        }
+        let progress = Arc::new(Mutex::new(progress));
         if state
             .subscribers
             .insert(

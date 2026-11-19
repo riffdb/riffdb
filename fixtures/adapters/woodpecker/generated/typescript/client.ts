@@ -177,6 +177,8 @@ export interface CommandBatchOptions { readonly concurrency: number; readonly ch
 export interface CommandBatchItem<T> { readonly index: number; readonly result?: TypedCommandResult<T>; readonly error?: unknown; }
 export interface CommandBatchResult<T> { readonly items: ReadonlyArray<CommandBatchItem<T>>; readonly checkpoint: number; }
 export interface ApplicationTransport {
+  close?(): void | Promise<void>;
+  shutdown?(): void | Promise<void>;
   executeNamedQuery<P, R>(request: NamedQueryRequest<P, R>, options?: QueryOptions): Promise<TypedQueryResult<R>>;
   executeCommand<I, R>(request: CommandRequest<I, R>, attemptBudget: number): Promise<TypedCommandResult<R>>;
   executeCommandBatch?<I, R>(request: CommandRequest<I, R>, inputs: ReadonlyArray<I>, concurrency: number, checkpoint: number, attemptBudget: number): Promise<CommandBatchResult<R>>;
@@ -390,6 +392,11 @@ export class WoodpeckerSchedulerClient {
 
   public withReadAfterCommit(commitSequence: bigint | undefined): WoodpeckerSchedulerClient {
     return new WoodpeckerSchedulerClient(this.transport, this.commandAttemptBudget, commitSequence, this.trackCausalWrites);
+  }
+
+  public async close(): Promise<void> {
+    const close = this.transport.close ?? this.transport.shutdown;
+    await close?.call(this.transport);
   }
 
   public causalSession(initialCommitSequence?: bigint): WoodpeckerSchedulerClient {

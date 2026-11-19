@@ -16,7 +16,7 @@ use std::str;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use riffdb_auth::bootstrap_secret::{
     BootstrapCredential as RetainedBootstrapCredential, SystemEntropy,
@@ -369,12 +369,12 @@ async fn real_riffdbd_restart_preserves_budget_and_bootstrap_replay() -> TestRes
     for line in second_process.stderr_lines() {
         eprintln!("DBG2 {line}");
     }
-    let live_subscription = bounded_rpc(
+    let mut live_subscription = bounded_rpc(
         "live commit subscription before clean shutdown",
         second_client.subscribe_commits(
             v1::SubscribeCommitsRequest {
                 request_id: fresh_request_id_bytes()?,
-                after_sequence: Some(2),
+                after_sequence: Some(1),
                 maximum_lifetime_nanos: 300_000_000_000,
 
                 observed_history_incarnation: None,
@@ -383,6 +383,16 @@ async fn real_riffdbd_restart_preserves_budget_and_bootstrap_replay() -> TestRes
         ),
     )
     .await?;
+    let retained = bounded_rpc(
+        "commit subscription catches up without any new writes",
+        live_subscription.message(),
+    )
+    .await?
+    .ok_or_else(|| test_failure("commit subscription closed before catch-up".to_owned()))?;
+    assert!(matches!(
+        retained.notification,
+        Some(v1::commit_notification::Notification::Commit(commit)) if commit.commit_sequence == 2
+    ));
     second_process.shutdown_cleanly()?;
     drop(live_subscription);
     drop(second_client);
@@ -691,7 +701,17 @@ async fn real_riffdbd_publishes_a_reactive_module_and_records_its_own_success_au
         ));
     };
 
-    // The one RPC under test. A rejected Succeeded audit record cannot be
+    let filtered_stream = BUDGET_STREAM_MODULE
+        .replace(
+            "$organization_id: Budget.organization_id",
+            "$organization_id: Budget.organization_id, $minimum_amount: Budget.approved_amount",
+        )
+        .replace(
+            "matter_id, amount);",
+            "matter_id, amount);\n    where event.amount > $minimum_amount;",
+        );
+
+    // A rejected Succeeded audit record cannot be
     // distinguished from a lost write by the caller, so it surfaces as the typed
     // outcome_unknown public error rather than a transport fault.
     let publication = match timeout(
@@ -703,7 +723,7 @@ async fn real_riffdbd_publishes_a_reactive_module_and_records_its_own_success_au
                     version: active.contract_version,
                     bundle_hash: active.bundle_hash.clone(),
                 }),
-                source: BUDGET_STREAM_MODULE.to_owned(),
+                source: filtered_stream,
                 query_module_hashes: Vec::new(),
                 request_id: fresh_request_id_bytes()?,
             },
@@ -743,6 +763,7 @@ async fn real_riffdbd_publishes_a_reactive_module_and_records_its_own_success_au
         .try_into()
         .map_err(|_| test_failure("a module hash is exactly 32 bytes"))?;
 
+    assert_decimal_stream_filter(&mut client, &root_metadata, &module_hash).await?;
     drop(client);
     process.shutdown_cleanly()?;
 
@@ -783,6 +804,91 @@ async fn real_riffdbd_publishes_a_reactive_module_and_records_its_own_success_au
         reactive_administration_module_hash(&database_path, administration_sequence),
         Some(ReactiveModuleHash::from_bytes(module_hash)),
         "the linked administration sequence must name the exact published module"
+    );
+    Ok(())
+}
+
+// req: EVT-005, EVT-007
+async fn assert_decimal_stream_filter(
+    client: &mut RiffDbClient,
+    root: &CallMetadata,
+    module_hash: &[u8; 32],
+) -> TestResult<()> {
+    let create = CreateBudget {
+        idempotency_key: "decimal-stream-create".to_owned(),
+        organization_id: ORGANIZATION_ID,
+        fiscal_year: FISCAL_YEAR,
+        approved_amount: amount(APPROVED_MINOR_UNITS)?,
+    };
+    let created = client
+        .execute_with_retry(&create.idempotent_command()?, one_attempt(), root)
+        .await?;
+    assert_eq!(created.commit_sequence, 1);
+    for (ordinal, coefficient) in [(1_u8, 100_i128), (2, 2_000)] {
+        let allocate = AllocateBudget {
+            idempotency_key: format!("decimal-stream-allocate-{ordinal}"),
+            organization_id: ORGANIZATION_ID,
+            fiscal_year: FISCAL_YEAR,
+            matter_id: [ordinal; 16],
+            amount: amount(coefficient)?,
+        };
+        let allocated = client
+            .execute_with_retry(&allocate.idempotent_command()?, one_attempt(), root)
+            .await?;
+        assert_eq!(allocated.commit_sequence, u64::from(ordinal) + 1);
+    }
+    let capability = client
+        .create_capability(consumer_capability_request(module_hash)?, root)
+        .await?;
+    let token = normal_capability_token(capability)?;
+    let metadata = CallMetadata::authenticated(BearerCredential::new(&token)?);
+    let mut request = consume_stream_request(module_hash)?;
+    request.in_flight_limit = 1;
+    request.selection.as_mut().unwrap().parameters.insert(
+        0,
+        v1::EventConsumerParameter {
+            name: "minimum_amount".to_owned(),
+            value: Some(v1::Value {
+                kind: Some(v1::value::Kind::DecimalValue(v1::Decimal {
+                    coefficient_twos_complement: 1_000_i16.to_be_bytes().to_vec(),
+                    precision: Some(28),
+                    scale: 2,
+                })),
+            }),
+        },
+    );
+    let response = client
+        .consume_event_stream(request.clone(), &metadata)
+        .await?;
+    let delivered = response
+        .events
+        .iter()
+        .map(|event| {
+            event
+                .event
+                .as_ref()
+                .unwrap()
+                .event_id
+                .unwrap()
+                .commit_sequence
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        delivered,
+        [3],
+        "the ordered decimal predicate selects only the larger event"
+    );
+
+    request.request_id = fresh_request_id_bytes()?;
+    request.maximum_wait_nanos = 50_000_000;
+    let blocked = client.consume_event_stream(request, &metadata).await?;
+    assert!(
+        blocked.events.is_empty(),
+        "a live lease cannot be issued twice"
+    );
+    assert!(
+        blocked.wait_timed_out,
+        "a leased window must honor the requested wait"
     );
     Ok(())
 }
@@ -1565,6 +1671,1320 @@ fn replayed_event_page(response: v1::ReplayEventsResponse) -> TestResult<v1::Eve
     response
         .page
         .ok_or_else(|| test_failure("event replay omitted its page"))
+}
+
+async fn bootstrap_contract_process(
+    temporary: &TemporaryDirectory,
+    source: &str,
+) -> TestResult<(ServerProcess, SocketAddr, RiffDbClient, CallMetadata)> {
+    use v1::capability_permission::Permission;
+
+    let database_path = temporary.path().join("riffdb.redb");
+    let capability_keys = temporary.path().join("capability.keys");
+    let idempotency_keys = temporary.path().join("idempotency.keys");
+    let bootstrap_path = temporary.path().join("bootstrap.credential");
+    write_protected_file(&capability_keys, CAPABILITY_KEY_DOCUMENT)?;
+    write_protected_file(&idempotency_keys, IDEMPOTENCY_KEY_DOCUMENT)?;
+    let generated = generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS, &SystemEntropy)?;
+    write_protected_file(&bootstrap_path, generated.render_document().expose_secret())?;
+    let bootstrap = load_bootstrap_credential_file(&bootstrap_path)?;
+    let root = CallMetadata::authenticated(bearer_credential(&bootstrap)?);
+    let compiled = compile_contract_source(source)?;
+    let mut bootstrap_request = pruned_history_bootstrap_request(&bootstrap)?;
+    let grant = bootstrap_request.grant.as_mut().unwrap();
+    grant.field_visibility.clear();
+    grant.permissions = [
+        Permission::ReadContract(v1::Unit {}),
+        Permission::DeployContract(v1::Unit {}),
+    ]
+    .into_iter()
+    .chain(compiled.commands().iter().map(|command| {
+        Permission::InvokeCommand(v1::LineageScopedStableId {
+            contract_lineage: compiled.lineage().as_str().to_owned(),
+            stable_id: command.command_id().get(),
+        })
+    }))
+    .chain([Permission::AdministerCapabilities(v1::Unit {})])
+    .map(|permission| v1::CapabilityPermission {
+        permission: Some(permission),
+    })
+    .collect();
+
+    let process = ServerProcess::spawn(&database_path, &capability_keys, &idempotency_keys)?;
+    let address = process.wait_for_ready_address()?;
+    let mut client = connect(address).await?;
+    client
+        .create_bootstrap_capability(bootstrap_request, &bootstrap_metadata(&bootstrap)?)
+        .await
+        .map_err(|error| test_failure(format!("fixture bootstrap: {error:?}")))?;
+    let deployed = client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: fresh_request_id_bytes()?,
+                source: source.to_owned(),
+                ..Default::default()
+            },
+            &root,
+        )
+        .await
+        .map_err(|error| test_failure(format!("fixture deploy: {error:?}")))?;
+    assert!(matches!(
+        deployed.result,
+        Some(v1::deploy_contract_response::Result::Activated(_))
+    ));
+    Ok((process, address, client, root))
+}
+
+fn normal_capability_metadata(response: v1::CreateCapabilityResponse) -> TestResult<CallMetadata> {
+    let Some(v1::create_capability_response::Result::Normal(result)) = response.result else {
+        return Err("expected an ordinary capability result".into());
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = result.result else {
+        return Err("expected an issued capability".into());
+    };
+    Ok(CallMetadata::authenticated(BearerCredential::new(
+        &created.token,
+    )?))
+}
+
+// req: SEC-001, PRJ-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_projection_cannot_return_globally_aggregated_events() -> TestResult<()> {
+    use riffdb_client_rust::{
+        ApplicationCommand, ApplicationContract, ApplicationUuid, ApplicationValue, NamedQuery,
+        QueryOptions, StableApplicationClient,
+    };
+    use std::collections::BTreeMap;
+    use v1::capability_permission::Permission;
+
+    const SOURCE: &str = r#"
+contract ProtectedProjection version 1 {
+  entity Document {
+    key (org_id: uuid, doc_id: uuid)
+    field owner_id: uuid
+  }
+  event Added {
+    partition_by (org_id)
+    policy_anchor current Document(org_id: org_id, doc_id: doc_id)
+    org_id: uuid
+    doc_id: uuid
+    amount: i64
+  }
+  event PublicAdded {
+    partition_by (org_id)
+    org_id: uuid
+    amount: i64
+  }
+  aggregate Documents {
+    root Document
+    partition_by org_id
+    conflict_key (org_id, doc_id)
+  }
+  row policy Ownership on Document {
+    allow read when owner_id == principal.id
+    allow create when true
+  }
+  command CreateDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input owner_id: uuid
+    idempotency_key request_key
+    create Document(org_id, doc_id) as stored else Exists {}
+    set stored.owner_id = owner_id
+    emit Added { org_id: org_id, doc_id: doc_id, amount: 7 }
+    emit PublicAdded { org_id: org_id, amount: 7 }
+    return Created {}
+  }
+  projection Totals {
+    source event Added
+    key (org_id)
+    measure value = sum(amount)
+    frontier transactionally_ordered
+  }
+  projection PublicTotals {
+    source event PublicAdded
+    key (org_id)
+    measure value = sum(amount)
+    frontier transactionally_ordered
+  }
+}
+"#;
+    const PROTECTED_QUERY: &str = r#"
+query TotalsForOrg($org_id: Document.org_id) {
+  source projected Totals
+  freshness causal inherit_session_commit true max_wait_ms 2000
+  many totals from Totals where org_id == $org_id order by org_id asc take 16
+  return Found { totals: totals { org_id value } }
+  outcomes Found
+}
+"#;
+    const PUBLIC_QUERY: &str = r#"
+query PublicTotalsForOrg($org_id: Document.org_id) {
+  source projected PublicTotals
+  freshness causal inherit_session_commit true max_wait_ms 2000
+  many totals from PublicTotals where org_id == $org_id order by org_id asc take 16
+  return Found { totals: totals { org_id value } }
+  outcomes Found
+}
+"#;
+    let temporary = TemporaryDirectory::new()?;
+    let (mut process, address, mut client, admin) =
+        bootstrap_contract_process(&temporary, SOURCE).await?;
+    let bundle = compile_contract_source(SOURCE)?;
+    let lineage = bundle.lineage().as_str().to_owned();
+    let entity = &bundle.schema().entities()[0];
+    let create_command = bundle
+        .commands()
+        .iter()
+        .find(|command| command.name() == "CreateDocument")
+        .expect("CreateDocument command");
+    let module = client
+        .deploy_query_module(
+            app_v1::DeployQueryModuleRequest {
+                request_id: fresh_request_id_bytes()?,
+                contract: Some(app_v1::ContractSelector {
+                    lineage: lineage.clone(),
+                    version: 1,
+                    bundle_hash: bundle.bundle_hash().as_bytes().to_vec(),
+                }),
+                module_name: "totals".into(),
+                module_version: 1,
+                queries: vec![
+                    app_v1::NamedQuerySource {
+                        name: "PublicTotalsForOrg".into(),
+                        source: PUBLIC_QUERY.into(),
+                    },
+                    app_v1::NamedQuerySource {
+                        name: "TotalsForOrg".into(),
+                        source: PROTECTED_QUERY.into(),
+                    },
+                ],
+                expected_active: Some(
+                    app_v1::deploy_query_module_request::ExpectedActive::AbsentActive(true),
+                ),
+            },
+            &admin,
+        )
+        .await?;
+    assert_eq!(
+        module.outcome,
+        app_v1::QueryModuleDeploymentOutcome::Activated as i32,
+        "{module:?}"
+    );
+    let module_hash: [u8; 32] = module.module.unwrap().module_hash.try_into().unwrap();
+    let org = ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x31; 16]));
+    let owner = ApplicationValue::Uuid(ApplicationUuid::from_text(
+        "018f0000-0000-7000-8000-000000000103",
+    )?);
+    let mut field_ids: Vec<u32> = entity
+        .record()
+        .fields()
+        .iter()
+        .map(|field| field.id().get())
+        .collect();
+    field_ids.sort_unstable();
+    let writer_role = vec![0x50; 32];
+    let writer_grant = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: [
+            Permission::InvokeCommand(v1::LineageScopedStableId {
+                contract_lineage: lineage.clone(),
+                stable_id: create_command.command_id().get(),
+            }),
+            Permission::ApplicationRoleIdentity(writer_role.clone()),
+        ]
+        .into_iter()
+        .map(|permission| v1::CapabilityPermission {
+            permission: Some(permission),
+        })
+        .collect(),
+        field_visibility: vec![v1::EntityFieldVisibility {
+            contract_lineage: lineage.clone(),
+            entity_type_id: entity.id().get(),
+            field_ids,
+            secret_field_ids: vec![],
+        }],
+        max_scan_rows: 100,
+        row_policy: Some(v1::CapabilityRowPolicyGrant {
+            application_role_hash: writer_role,
+            principal_facts: vec![],
+            policies: vec![v1::CapabilityRowPolicyBinding {
+                contract_lineage: lineage.clone(),
+                policy_name: "Ownership".to_owned(),
+                entity_type_id: entity.id().get(),
+                operations: vec![v1::CapabilityRowPolicyOperation::Create as i32],
+            }],
+        }),
+        ..Default::default()
+    };
+    let created_writer = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: fresh_request_id_bytes()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                principal_id: "018f0000-0000-7000-8000-000000000103".to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(writer_grant),
+            },
+            &admin,
+        )
+        .await?;
+    let writer = normal_capability_metadata(created_writer)?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let written = stable
+        .execute_command(
+            ApplicationCommand::new(
+                "CreateDocument",
+                Some(1),
+                BTreeMap::from([
+                    (
+                        "request_key".into(),
+                        ApplicationValue::String("hidden-document".into()),
+                    ),
+                    ("org_id".into(), org.clone()),
+                    (
+                        "doc_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x51; 16])),
+                    ),
+                    ("owner_id".into(), owner),
+                ]),
+            )?,
+            one_attempt(),
+            &writer,
+        )
+        .await?;
+    assert_eq!(written.outcome.as_deref(), Some("Created"));
+    let head = written.commit_sequence.unwrap();
+    let reader_role = vec![0x51; 32];
+    let reader_grant = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: [
+            Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
+                contract_lineage: lineage.clone(),
+                query_module_hash: module_hash.to_vec(),
+                query_name: "TotalsForOrg".to_owned(),
+            }),
+            Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
+                contract_lineage: lineage.clone(),
+                query_module_hash: module_hash.to_vec(),
+                query_name: "PublicTotalsForOrg".to_owned(),
+            }),
+            Permission::ApplicationRoleIdentity(reader_role.clone()),
+        ]
+        .into_iter()
+        .map(|permission| v1::CapabilityPermission {
+            permission: Some(permission),
+        })
+        .collect(),
+        max_scan_rows: 100,
+        row_policy: Some(v1::CapabilityRowPolicyGrant {
+            application_role_hash: reader_role,
+            principal_facts: vec![],
+            policies: vec![v1::CapabilityRowPolicyBinding {
+                contract_lineage: lineage,
+                policy_name: "Ownership".to_owned(),
+                entity_type_id: entity.id().get(),
+                operations: vec![v1::CapabilityRowPolicyOperation::Read as i32],
+            }],
+        }),
+        ..Default::default()
+    };
+    let created = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: fresh_request_id_bytes()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                principal_id: "018f0000-0000-7000-8000-000000000104".to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(reader_grant),
+            },
+            &admin,
+        )
+        .await?;
+    let reader = normal_capability_metadata(created)?;
+    let public_query = NamedQuery::new(
+        ApplicationContract::Active,
+        "PublicTotalsForOrg",
+        Some(module_hash),
+        BTreeMap::from([("org_id".into(), org.clone())]),
+        None,
+    )?
+    .with_options(QueryOptions::new().read_after_commit(head))?;
+    let public_result = stable
+        .execute_named_query(public_query, &reader)
+        .await
+        .expect("unprotected event projection must stay readable");
+    assert_eq!(public_result.outcome.as_str(), "Found");
+    let totals = public_result
+        .fields
+        .get("totals")
+        .expect("public totals field");
+    assert_eq!(totals.records.len(), 1);
+    assert_eq!(totals.records[0].fields.get("org_id"), Some(&org));
+    assert_eq!(
+        totals.records[0].fields.get("value"),
+        Some(&ApplicationValue::I64(7))
+    );
+    let protected_query = NamedQuery::new(
+        ApplicationContract::Active,
+        "TotalsForOrg",
+        Some(module_hash),
+        BTreeMap::from([("org_id".into(), org)]),
+        None,
+    )?
+    .with_options(QueryOptions::new().read_after_commit(head))?;
+    let error = stable
+        .execute_named_query(protected_query, &reader)
+        .await
+        .expect_err("row-policy subject must not receive a global event aggregate");
+    let riffdb_client_rust::ApplicationClientError::Client(
+        riffdb_client_rust::ClientError::Application(error),
+    ) = error
+    else {
+        panic!("expected application policy refusal, got {error:?}");
+    };
+    assert_eq!(
+        error.code(),
+        riffdb_errors::ApplicationErrorCode::AuthorizationDenied
+    );
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
+// req: SEC-001, EVT-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_consumer_isolates_progress_and_retirement_by_principal() -> TestResult<()> {
+    use riffdb_client_rust::{
+        ApplicationCommand, ApplicationUuid, ApplicationValue, StableApplicationClient,
+    };
+    use std::collections::BTreeMap;
+    use v1::capability_permission::Permission;
+
+    const SOURCE: &str = r#"
+contract ProtectedConsumer version 1 {
+  entity Document {
+    key (org_id: uuid, doc_id: uuid)
+    field owner_id: uuid
+  }
+  event Added {
+    partition_by (org_id)
+    policy_anchor current Document(org_id: org_id, doc_id: doc_id)
+    org_id: uuid
+    doc_id: uuid
+    amount: i64
+  }
+  aggregate Documents {
+    root Document
+    partition_by org_id
+    conflict_key (org_id, doc_id)
+  }
+  row policy Ownership on Document {
+    allow read when owner_id == principal.id
+    allow create when true
+  }
+  command CreateDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input owner_id: uuid
+    idempotency_key request_key
+    create Document(org_id, doc_id) as stored else Exists {}
+    set stored.owner_id = owner_id
+    emit Added { org_id: org_id, doc_id: doc_id, amount: 7 }
+    return Created {}
+  }
+}
+"#;
+    const REACTIVE: &str = r#"
+reactive DocumentActivity version 1 {
+  stream DocumentAdded($org_id: Document.org_id) {
+    partition (org_id = $org_id);
+    event Added select (org_id, doc_id, amount);
+  }
+}
+"#;
+    let temporary = TemporaryDirectory::new()?;
+    let (mut process, address, mut client, admin) =
+        bootstrap_contract_process(&temporary, SOURCE).await?;
+    let bundle = compile_contract_source(SOURCE)?;
+    let lineage = bundle.lineage().as_str().to_owned();
+    let entity = &bundle.schema().entities()[0];
+    let create_command = bundle
+        .commands()
+        .iter()
+        .find(|command| command.name() == "CreateDocument")
+        .expect("CreateDocument command");
+    let reactive = client
+        .deploy_reactive_module(
+            app_v1::DeployReactiveModuleRequest {
+                request_id: fresh_request_id_bytes()?,
+                contract: Some(app_v1::ContractSelector {
+                    lineage: lineage.clone(),
+                    version: 1,
+                    bundle_hash: bundle.bundle_hash().as_bytes().to_vec(),
+                }),
+                source: REACTIVE.to_owned(),
+                query_module_hashes: Vec::new(),
+            },
+            &admin,
+        )
+        .await?;
+    let module_hash = reactive
+        .module
+        .expect("deployed reactive module")
+        .module_hash;
+    let mut field_ids: Vec<u32> = entity
+        .record()
+        .fields()
+        .iter()
+        .map(|field| field.id().get())
+        .collect();
+    field_ids.sort_unstable();
+    let org_bytes = [0x31; 16];
+    let org = ApplicationValue::Uuid(ApplicationUuid::from_bytes(org_bytes));
+    let owner_id = "018f0000-0000-7000-8000-000000000103";
+    let other_id = "018f0000-0000-7000-8000-000000000104";
+    let owner = ApplicationValue::Uuid(ApplicationUuid::from_text(owner_id)?);
+
+    let writer_role = vec![0x60; 32];
+    let writer_grant = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: [
+            Permission::InvokeCommand(v1::LineageScopedStableId {
+                contract_lineage: lineage.clone(),
+                stable_id: create_command.command_id().get(),
+            }),
+            Permission::ApplicationRoleIdentity(writer_role.clone()),
+        ]
+        .into_iter()
+        .map(|permission| v1::CapabilityPermission {
+            permission: Some(permission),
+        })
+        .collect(),
+        field_visibility: vec![v1::EntityFieldVisibility {
+            contract_lineage: lineage.clone(),
+            entity_type_id: entity.id().get(),
+            field_ids: field_ids.clone(),
+            secret_field_ids: vec![],
+        }],
+        max_scan_rows: 100,
+        row_policy: Some(v1::CapabilityRowPolicyGrant {
+            application_role_hash: writer_role,
+            principal_facts: vec![],
+            policies: vec![v1::CapabilityRowPolicyBinding {
+                contract_lineage: lineage.clone(),
+                policy_name: "Ownership".to_owned(),
+                entity_type_id: entity.id().get(),
+                operations: vec![v1::CapabilityRowPolicyOperation::Create as i32],
+            }],
+        }),
+        ..Default::default()
+    };
+    let writer = normal_capability_metadata(
+        client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                    principal_id: owner_id.to_owned(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec![AUDIENCE.to_owned()],
+                    grant: Some(writer_grant),
+                },
+                &admin,
+            )
+            .await?,
+    )?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let written = stable
+        .execute_command(
+            ApplicationCommand::new(
+                "CreateDocument",
+                Some(1),
+                BTreeMap::from([
+                    (
+                        "request_key".into(),
+                        ApplicationValue::String("owner-doc".into()),
+                    ),
+                    ("org_id".into(), org),
+                    (
+                        "doc_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x52; 16])),
+                    ),
+                    ("owner_id".into(), owner),
+                ]),
+            )?,
+            one_attempt(),
+            &writer,
+        )
+        .await?;
+    assert_eq!(written.outcome.as_deref(), Some("Created"));
+
+    let consumer_role = vec![0x61; 32];
+    let consumer_grant = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: [
+            Permission::ApplicationRoleIdentity(consumer_role.clone()),
+            Permission::ConsumeEventStream(v1::ReactiveOperationPermission {
+                contract_lineage: lineage.clone(),
+                reactive_module_hash: module_hash.clone(),
+                operation_name: "DocumentAdded".to_owned(),
+            }),
+            Permission::SeekEventStreamConsumer(v1::ReactiveOperationPermission {
+                contract_lineage: lineage.clone(),
+                reactive_module_hash: module_hash.clone(),
+                operation_name: "DocumentAdded".to_owned(),
+            }),
+        ]
+        .into_iter()
+        .map(|permission| v1::CapabilityPermission {
+            permission: Some(permission),
+        })
+        .collect(),
+        field_visibility: vec![v1::EntityFieldVisibility {
+            contract_lineage: lineage.clone(),
+            entity_type_id: entity.id().get(),
+            field_ids,
+            secret_field_ids: vec![],
+        }],
+        max_scan_rows: 100,
+        row_policy: Some(v1::CapabilityRowPolicyGrant {
+            application_role_hash: consumer_role,
+            principal_facts: vec![],
+            policies: vec![v1::CapabilityRowPolicyBinding {
+                contract_lineage: lineage,
+                policy_name: "Ownership".to_owned(),
+                entity_type_id: entity.id().get(),
+                operations: vec![v1::CapabilityRowPolicyOperation::Read as i32],
+            }],
+        }),
+        ..Default::default()
+    };
+    let other_consumer = normal_capability_metadata(
+        client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                    principal_id: other_id.to_owned(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec![AUDIENCE.to_owned()],
+                    grant: Some(consumer_grant.clone()),
+                },
+                &admin,
+            )
+            .await?,
+    )?;
+    let owner_consumer = normal_capability_metadata(
+        client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                    principal_id: owner_id.to_owned(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec![AUDIENCE.to_owned()],
+                    grant: Some(consumer_grant),
+                },
+                &admin,
+            )
+            .await?,
+    )?;
+
+    let selection = || v1::EventConsumerSelection {
+        reactive_module_hash: module_hash.clone(),
+        operation_name: "DocumentAdded".to_owned(),
+        parameters: vec![v1::EventConsumerParameter {
+            name: "org_id".to_owned(),
+            value: Some(v1::Value {
+                kind: Some(v1::value::Kind::UuidValue(org_bytes.to_vec())),
+            }),
+        }],
+        consumer_name: "shared-worker".to_owned(),
+    };
+    let pull = || -> TestResult<v1::ConsumeEventStreamRequest> {
+        Ok(v1::ConsumeEventStreamRequest {
+            request_id: fresh_request_id_bytes()?,
+            selection: Some(selection()),
+            batch_limit: 4,
+            in_flight_limit: 4,
+            lease_seconds: 30,
+            maximum_wait_nanos: 0,
+            progress_cursor: Vec::new(),
+        })
+    };
+
+    // Principal A pulls first; owner's event is hidden from A.
+    let other_pull = client
+        .consume_event_stream(pull()?, &other_consumer)
+        .await?;
+    assert!(
+        other_pull.events.is_empty(),
+        "non-owner must not receive hidden event"
+    );
+
+    // Principal B (the owner) pulls with the same consumer name and must still
+    // receive its own event rather than seeing A's hidden acknowledgement.
+    let owner_pull = client
+        .consume_event_stream(pull()?, &owner_consumer)
+        .await?;
+    assert_eq!(
+        owner_pull.events.len(),
+        1,
+        "owner must still receive its event after another principal pulled the same consumer name: {owner_pull:?}"
+    );
+
+    // Principal A retiring "shared-worker" must not retire Principal B's consumer.
+    let _ = client
+        .retire_event_stream_consumer(
+            v1::RetireEventStreamConsumerRequest {
+                request_id: fresh_request_id_bytes()?,
+                selection: Some(selection()),
+            },
+            &other_consumer,
+        )
+        .await?;
+    let owner_status = client
+        .get_event_stream_consumer_status(
+            v1::GetEventStreamConsumerStatusRequest {
+                request_id: fresh_request_id_bytes()?,
+                selection: Some(selection()),
+            },
+            &owner_consumer,
+        )
+        .await?;
+    assert!(
+        matches!(
+            owner_status.result,
+            Some(v1::get_event_stream_consumer_status_response::Result::Protected(_))
+        ),
+        "other principal's retire must not delete owner's durable consumer: {owner_status:?}"
+    );
+
+    // Restart the daemon and verify the V2 principal-scoped consumer survives recovery.
+    process.shutdown_cleanly()?;
+    let mut restarted = ServerProcess::spawn(
+        &temporary.path().join("riffdb.redb"),
+        &temporary.path().join("capability.keys"),
+        &temporary.path().join("idempotency.keys"),
+    )?;
+    let restarted_address = restarted.wait_for_ready_address()?;
+    let mut restarted_client = connect(restarted_address).await?;
+    let restarted_status = restarted_client
+        .get_event_stream_consumer_status(
+            v1::GetEventStreamConsumerStatusRequest {
+                request_id: fresh_request_id_bytes()?,
+                selection: Some(selection()),
+            },
+            &owner_consumer,
+        )
+        .await?;
+    assert!(
+        matches!(
+            restarted_status.result,
+            Some(v1::get_event_stream_consumer_status_response::Result::Protected(_))
+        ),
+        "principal-scoped consumer state must survive daemon restart: {restarted_status:?}"
+    );
+    restarted.shutdown_cleanly()?;
+    Ok(())
+}
+
+// req: TXN-001, TXN-042, ID-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restrict_delete_checks_the_referencing_aggregate_and_replays_its_refusal() -> TestResult<()>
+{
+    use riffdb_client_rust::{
+        ApplicationCommand, ApplicationUuid, ApplicationValue, StableApplicationClient,
+    };
+    use std::collections::BTreeMap;
+
+    let temporary = TemporaryDirectory::new()?;
+    let source = include_str!("../../docs/evaluations/wp-722/runs/fleet/contract.riff");
+    let (mut process, address, _, root) = bootstrap_contract_process(&temporary, source).await?;
+    let mut client =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let fleet = ApplicationValue::Uuid(ApplicationUuid::from_text(
+        "018f0000-0000-7000-8000-000000000101",
+    )?);
+    let vehicle = ApplicationValue::Uuid(ApplicationUuid::from_text(
+        "018f0000-0000-7000-8000-000000000102",
+    )?);
+    let work_order = ApplicationValue::Uuid(ApplicationUuid::from_text(
+        "018f0000-0000-7000-8000-000000000103",
+    )?);
+    let create_vehicle = |key: &str| {
+        ApplicationCommand::new(
+            "CreateVehicle",
+            Some(1),
+            BTreeMap::from([
+                ("request_key".into(), ApplicationValue::String(key.into())),
+                ("fleet_id".into(), fleet.clone()),
+                ("vehicle_id".into(), vehicle.clone()),
+                (
+                    "label".into(),
+                    ApplicationValue::String("service vehicle".into()),
+                ),
+            ]),
+        )
+    };
+    let create_work = ApplicationCommand::new(
+        "CreateWorkOrder",
+        Some(1),
+        BTreeMap::from([
+            (
+                "request_key".into(),
+                ApplicationValue::String("work-order".into()),
+            ),
+            ("fleet_id".into(), fleet.clone()),
+            ("vehicle_id".into(), vehicle.clone()),
+            ("work_order_id".into(), work_order),
+            (
+                "summary".into(),
+                ApplicationValue::String("inspection".into()),
+            ),
+        ]),
+    )?;
+    for command in [create_vehicle("first-vehicle")?, create_work] {
+        let created = client
+            .execute_command(command, one_attempt(), &root)
+            .await?;
+        assert_eq!(created.outcome.as_deref(), Some("Created"));
+    }
+    let delete = ApplicationCommand::new(
+        "DeleteVehicles",
+        Some(1),
+        BTreeMap::from([
+            (
+                "request_key".into(),
+                ApplicationValue::String("delete-vehicle".into()),
+            ),
+            ("fleet_id".into(), fleet.clone()),
+            (
+                "vehicle_ids".into(),
+                ApplicationValue::List(vec![vehicle.clone()]),
+            ),
+        ]),
+    )?;
+    let blocked = client
+        .execute_command(delete.clone(), one_attempt(), &root)
+        .await?;
+    assert_eq!(blocked.outcome.as_deref(), Some("VehicleHasWorkOrders"));
+    let replayed = client.execute_command(delete, one_attempt(), &root).await?;
+    assert!(replayed.replayed);
+    assert_eq!(replayed.outcome, blocked.outcome);
+    assert_eq!(replayed.commit_sequence, blocked.commit_sequence);
+    let still_present = client
+        .execute_command(create_vehicle("second-vehicle")?, one_attempt(), &root)
+        .await?;
+    assert_eq!(still_present.outcome.as_deref(), Some("VehicleExists"));
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
+// req: SEC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capability_delegate_cannot_widen_row_or_vector_authority() -> TestResult<()> {
+    use v1::capability_permission::Permission;
+
+    const SOURCE: &str = r#"
+contract ScopedDelegation version 1 {
+  entity Document {
+    key (owner_id: uuid, doc_id: uuid)
+    field classification: string<32>
+    vector_field embedding(4, cosine, (classification), staleness_slo 60)
+  }
+  aggregate Documents {
+    root Document
+    partition_by owner_id
+    conflict_key (owner_id, doc_id)
+  }
+  principal fact denied: list<string<32>, 8>
+  row policy Ownership on Document {
+    allow read when owner_id == principal.id && !(classification in principal.fact.denied)
+  }
+}
+"#;
+    let temporary = TemporaryDirectory::new()?;
+    let (mut process, _, mut client, admin) =
+        bootstrap_contract_process(&temporary, SOURCE).await?;
+    let bundle = compile_contract_source(SOURCE)?;
+    let entity = bundle.schema().entities().first().unwrap();
+    let role_hash = vec![0x61; 32];
+    let lineage = bundle.lineage().as_str().to_owned();
+    let principal = "018f0000-0000-7000-8000-000000000101";
+    let base = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: [
+            Permission::ReadHealth(v1::Unit {}),
+            Permission::CreateCapability(v1::Unit {}),
+            Permission::ApplicationRoleIdentity(role_hash.clone()),
+            Permission::InspectVectorState(v1::Unit {}),
+        ]
+        .into_iter()
+        .map(|permission| v1::CapabilityPermission {
+            permission: Some(permission),
+        })
+        .collect(),
+        field_visibility: vec![v1::EntityFieldVisibility {
+            contract_lineage: lineage.clone(),
+            entity_type_id: entity.id().get(),
+            field_ids: entity
+                .record()
+                .fields()
+                .iter()
+                .map(|field| field.id().get())
+                .collect(),
+            secret_field_ids: vec![],
+        }],
+        max_scan_rows: 100,
+        ..Default::default()
+    };
+    let policy = |classifications: &[&str]| v1::CapabilityRowPolicyGrant {
+        application_role_hash: role_hash.clone(),
+        principal_facts: vec![v1::CapabilityPrincipalFact {
+            name: "denied".to_owned(),
+            value: Some(v1::Value {
+                kind: Some(v1::value::Kind::ListValue(v1::ValueList {
+                    values: classifications
+                        .iter()
+                        .map(|classification| v1::Value {
+                            kind: Some(v1::value::Kind::StringValue((*classification).to_owned())),
+                        })
+                        .collect(),
+                })),
+            }),
+        }],
+        policies: vec![v1::CapabilityRowPolicyBinding {
+            contract_lineage: lineage.clone(),
+            policy_name: "Ownership".to_owned(),
+            entity_type_id: entity.id().get(),
+            operations: vec![v1::CapabilityRowPolicyOperation::Read as i32],
+        }],
+    };
+    let create = |principal_id: &str, actor_kind: v1::ActorKind, lifetime, grant| {
+        Ok::<_, Box<dyn Error + Send + Sync>>(v1::CreateCapabilityRequest {
+            request_id: fresh_request_id_bytes()?,
+            mode: v1::CapabilityCreateMode::Normal as i32,
+            capability_id: generate_capability_id()?.as_bytes().to_vec(),
+            principal_id: principal_id.to_owned(),
+            actor_kind: actor_kind as i32,
+            requested_lifetime_seconds: lifetime,
+            audiences: vec![AUDIENCE.to_owned()],
+            grant: Some(grant),
+        })
+    };
+    let mut scoped = base.clone();
+    scoped.row_policy = Some(policy(&["private", "secret"]));
+    let parent = client
+        .create_capability(
+            create(principal, v1::ActorKind::Service, 3600, scoped.clone())?,
+            &admin,
+        )
+        .await?;
+    let parent = normal_capability_metadata(parent)?;
+    let mut changed_facts = scoped.clone();
+    changed_facts.row_policy = Some(policy(&["private"]));
+    let mut added_vector = scoped.clone();
+    added_vector.vector_inspection = Some(v1::CapabilityVectorInspectionGrant {
+        application_role_hash: role_hash,
+        targets: vec![v1::CapabilityVectorInspectionTarget {
+            contract_lineage: lineage,
+            entity_type_id: entity.id().get(),
+            field_id: entity
+                .record()
+                .fields()
+                .iter()
+                .find(|field| field.name() == "embedding")
+                .unwrap()
+                .id()
+                .get(),
+            allow_counts: false,
+        }],
+    });
+    let mut widened = Vec::new();
+    for (case, principal_id, actor_kind, grant) in [
+        ("dropped policy", principal, v1::ActorKind::Service, base),
+        (
+            "changed principal",
+            "018f0000-0000-7000-8000-000000000102",
+            v1::ActorKind::Service,
+            scoped.clone(),
+        ),
+        (
+            "changed actor kind",
+            principal,
+            v1::ActorKind::Human,
+            scoped.clone(),
+        ),
+        (
+            "removed deny-list member",
+            principal,
+            v1::ActorKind::Service,
+            changed_facts,
+        ),
+        (
+            "added vector inspection",
+            principal,
+            v1::ActorKind::Service,
+            added_vector,
+        ),
+    ] {
+        match client
+            .create_capability(create(principal_id, actor_kind, 60, grant)?, &parent)
+            .await
+        {
+            Ok(_) => widened.push(case),
+            Err(error) => assert_eq!(
+                error.public_error().map(|error| error.kind()),
+                Some(PublicErrorKind::AuthorizationDenied),
+                "{case} must give an authority refusal, got {error:?}"
+            ),
+        }
+    }
+    assert!(
+        widened.is_empty(),
+        "delegation widened authority for {widened:?}"
+    );
+    let narrower = client
+        .create_capability(
+            create(principal, v1::ActorKind::Service, 60, scoped)?,
+            &parent,
+        )
+        .await?;
+    assert!(matches!(
+        narrower.result,
+        Some(v1::create_capability_response::Result::Normal(
+            v1::NormalCreateCapabilityResult {
+                result: Some(v1::normal_create_capability_result::Result::Created(_)),
+            }
+        ))
+    ));
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
+// req: WF-011, WF-012, WF-013, TXN-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_sagas_complete_and_replay_over_the_default_journal() -> TestResult<()> {
+    use riffdb_client_rust::{
+        ApplicationCommand, ApplicationValue, ClientSagaDisposition, ClientSagaStatus,
+        StableApplicationClient,
+    };
+    use std::collections::BTreeMap;
+    let temporary = TemporaryDirectory::new()?;
+    let (mut process, address, mut client, root) =
+        bootstrap_contract_process(&temporary, include_str!("fixtures/checkout_saga.riff")).await?;
+    let database_path = temporary.path().join("riffdb.redb");
+    let capability_keys = temporary.path().join("capability.keys");
+    let idempotency_keys = temporary.path().join("idempotency.keys");
+    let mut seed_client =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    for (command, key, value) in [
+        ("SeedInventory", "sku", "available"),
+        ("SeedWallet", "user_id", "balance"),
+    ] {
+        let input = BTreeMap::from([
+            (
+                "idempotency_key".to_owned(),
+                ApplicationValue::String(command.to_owned()),
+            ),
+            (key.to_owned(), ApplicationValue::U64(1)),
+            (value.to_owned(), ApplicationValue::U64(100)),
+        ]);
+        let request = ApplicationCommand::new(command.to_owned(), Some(1), input)?;
+        let seeded = seed_client
+            .execute_command(request, one_attempt(), &root)
+            .await
+            .map_err(|error| test_failure(format!("checkout {command}: {error:?}")))?;
+        assert_eq!(seeded.outcome.as_deref(), Some("Seeded"));
+    }
+
+    const CASES: usize = 16;
+    let start = Arc::new(tokio::sync::Barrier::new(CASES));
+    let mut workers = tokio::task::JoinSet::new();
+    for ordinal in 1..=CASES {
+        let mut client = connect(address).await?;
+        let start = start.clone();
+        let root = root.clone();
+        workers.spawn(async move {
+            let saga_id =
+                riffdb_types::SagaId::from_unix_milliseconds_and_random(100, [ordinal as u8; 10])?
+                    .to_string();
+            let input = BTreeMap::from([
+                (
+                    "idempotency_key".to_owned(),
+                    ApplicationValue::String(format!("parallel-{ordinal}")),
+                ),
+                ("order_id".to_owned(), ApplicationValue::U64(ordinal as u64)),
+                ("sku".to_owned(), ApplicationValue::U64(1)),
+                ("user_id".to_owned(), ApplicationValue::U64(1)),
+                ("quantity".to_owned(), ApplicationValue::U64(1)),
+                ("amount".to_owned(), ApplicationValue::U64(1)),
+                ("reject_order".to_owned(), ApplicationValue::Bool(false)),
+            ]);
+            start.wait().await;
+            let result = client
+                .start_saga(
+                    "CheckoutOrder",
+                    Some(&saga_id),
+                    input.clone(),
+                    Some(Duration::from_secs(5)),
+                    one_attempt(),
+                    &root,
+                )
+                .await?;
+            assert_eq!(result.disposition, ClientSagaDisposition::Admitted);
+            assert_eq!(result.instance.status, ClientSagaStatus::Completed);
+            assert_eq!(result.instance.step_ledger.len(), 3);
+            let mut conflicting = input.clone();
+            conflicting.insert(
+                "idempotency_key".to_owned(),
+                ApplicationValue::String(format!("conflict-{ordinal}")),
+            );
+            let error = client
+                .start_saga(
+                    "CheckoutOrder",
+                    Some(&saga_id),
+                    conflicting,
+                    None,
+                    one_attempt(),
+                    &root,
+                )
+                .await
+                .expect_err("a saga UUID cannot admit a second idempotency key");
+            let riffdb_client_rust::ApplicationClientError::Client(error) = error else {
+                panic!("expected a public saga admission refusal, got {error:?}");
+            };
+            assert_eq!(
+                error.public_error().map(|error| error.kind()),
+                Some(PublicErrorKind::IdempotencyKeyReuse),
+            );
+            let replayed = client
+                .start_saga(
+                    "CheckoutOrder",
+                    Some(&saga_id),
+                    input,
+                    None,
+                    one_attempt(),
+                    &root,
+                )
+                .await?;
+            assert_eq!(replayed.disposition, ClientSagaDisposition::Replayed);
+            assert_eq!(replayed.instance.step_ledger, result.instance.step_ledger);
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        });
+    }
+    timeout(RPC_TIMEOUT, async {
+        while let Some(result) = workers.join_next().await {
+            result??;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })
+    .await??;
+
+    let freeze = ApplicationCommand::new(
+        "SetInventoryFrozen",
+        Some(1),
+        BTreeMap::from([
+            (
+                "idempotency_key".to_owned(),
+                ApplicationValue::String("freeze-compensation".to_owned()),
+            ),
+            ("sku".to_owned(), ApplicationValue::U64(1)),
+            ("frozen".to_owned(), ApplicationValue::Bool(true)),
+        ]),
+    )?;
+    let frozen = seed_client
+        .execute_command(freeze, one_attempt(), &root)
+        .await?;
+    assert_eq!(frozen.outcome.as_deref(), Some("Updated"));
+    let saga_id =
+        riffdb_types::SagaId::from_unix_milliseconds_and_random(100, [0xee; 10])?.to_string();
+    let input = BTreeMap::from([
+        (
+            "idempotency_key".to_owned(),
+            ApplicationValue::String("failed-compensation".to_owned()),
+        ),
+        ("order_id".to_owned(), ApplicationValue::U64(100)),
+        ("sku".to_owned(), ApplicationValue::U64(1)),
+        ("user_id".to_owned(), ApplicationValue::U64(1)),
+        ("quantity".to_owned(), ApplicationValue::U64(1)),
+        ("amount".to_owned(), ApplicationValue::U64(1_000)),
+        ("reject_order".to_owned(), ApplicationValue::Bool(false)),
+    ]);
+    let failed = client
+        .start_saga(
+            "CheckoutOrder",
+            Some(&saga_id),
+            input,
+            Some(Duration::from_secs(5)),
+            one_attempt(),
+            &root,
+        )
+        .await?
+        .instance;
+    assert_eq!(failed.status, ClientSagaStatus::CompensationFailed);
+    assert_eq!(
+        failed.step_ledger.last().unwrap().outcome_name,
+        "ReleaseFrozen"
+    );
+    process.shutdown_cleanly()?;
+
+    let mut restarted = ServerProcess::spawn(&database_path, &capability_keys, &idempotency_keys)?;
+    let mut client = connect(restarted.wait_for_ready_address()?).await?;
+    client
+        .resume_saga(&saga_id, one_attempt(), &root)
+        .await?
+        .expect("retained saga");
+    let resumed = client
+        .await_saga(&saga_id, Duration::from_secs(2), one_attempt(), &root)
+        .await?
+        .expect("retained saga");
+    assert_eq!(resumed.status, ClientSagaStatus::CompensationFailed);
+    let cancelled = client
+        .cancel_saga(&saga_id, one_attempt(), &root)
+        .await?
+        .expect("retained saga");
+    assert_eq!(cancelled.status, ClientSagaStatus::CompensationFailed);
+    assert_eq!(cancelled.revision, failed.revision);
+    assert_eq!(cancelled.step_ledger, failed.step_ledger);
+    assert_eq!(cancelled.diagnostic_reason, failed.diagnostic_reason);
+    restarted.shutdown_cleanly()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhook_retry_backoff_increases_after_the_first_failure() -> TestResult<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temporary = TemporaryDirectory::new()?;
+    let database_path = temporary.path().join("riffdb.redb");
+    let capability_keys = temporary.path().join("capability.keys");
+    let idempotency_keys = temporary.path().join("idempotency.keys");
+    let bootstrap_path = temporary.path().join("bootstrap.credential");
+    write_protected_file(&capability_keys, CAPABILITY_KEY_DOCUMENT)?;
+    write_protected_file(&idempotency_keys, IDEMPOTENCY_KEY_DOCUMENT)?;
+    let generated = generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS, &SystemEntropy)?;
+    write_protected_file(&bootstrap_path, generated.render_document().expose_secret())?;
+    let bootstrap = load_bootstrap_credential_file(&bootstrap_path)?;
+    let root = CallMetadata::authenticated(bearer_credential(&bootstrap)?);
+
+    let webhook = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let config = temporary.path().join("outbox.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[maintenance.outbox]\nkind = \"http_webhook\"\nendpoint = \"http://{}/hook\"\nmax_attempts = 64\n",
+            webhook.local_addr()?,
+        ),
+    )?;
+    let mut process = ServerProcess::spawn_with_config(
+        &database_path,
+        &capability_keys,
+        &idempotency_keys,
+        Some(&config),
+    )?;
+    let mut client = connect(process.wait_for_ready_address()?).await?;
+    client
+        .create_bootstrap_capability(
+            pruned_history_bootstrap_request(&bootstrap)?,
+            &bootstrap_metadata(&bootstrap)?,
+        )
+        .await?;
+    client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: fresh_request_id_bytes()?,
+                source: STREAMABLE_BUDGET_CONTRACT.to_owned(),
+                expected_active_version: None,
+                expected_active_bundle_hash: Vec::new(),
+                expected_candidate_bundle_hash: Vec::new(),
+                retire_serving_versions_before: None,
+            },
+            &root,
+        )
+        .await?;
+    let create = CreateBudget {
+        idempotency_key: "webhook-create".to_owned(),
+        organization_id: ORGANIZATION_ID,
+        fiscal_year: FISCAL_YEAR,
+        approved_amount: amount(APPROVED_MINOR_UNITS)?,
+    };
+    client
+        .execute_with_retry(&create.idempotent_command()?, one_attempt(), &root)
+        .await?;
+    let allocate = AllocateBudget {
+        idempotency_key: "webhook-allocate".to_owned(),
+        organization_id: ORGANIZATION_ID,
+        fiscal_year: FISCAL_YEAR,
+        matter_id: MATTER_ID,
+        amount: amount(ALLOCATED_MINOR_UNITS)?,
+    };
+    let response = client
+        .execute_with_retry(&allocate.idempotent_command()?, one_attempt(), &root)
+        .await?;
+    assert_eq!(response.commit_sequence, 2);
+    let mut arrivals = Vec::new();
+    for _ in 0..3 {
+        let (mut socket, _) = timeout(RPC_TIMEOUT, webhook.accept()).await??;
+        let mut request = [0; 4_096];
+        assert!(timeout(RPC_TIMEOUT, socket.read(&mut request)).await?? > 0);
+        arrivals.push(Instant::now());
+        socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+        socket.shutdown().await?;
+    }
+    process.shutdown_cleanly()?;
+    let second_retry_delay = arrivals[2].duration_since(arrivals[1]);
+    assert!(
+        second_retry_delay >= Duration::from_millis(1_800),
+        "second retry arrived after only {second_retry_delay:?}"
+    );
+    Ok(())
 }
 
 fn replayed_commit_sequences(page: &v1::EventPage) -> TestResult<Vec<u64>> {

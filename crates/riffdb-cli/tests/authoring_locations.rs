@@ -16,6 +16,118 @@ fn run(root: &std::path::Path, arguments: &[&str]) -> Output {
 }
 
 #[test]
+fn saga_continue_diagnostic_points_to_the_obsolete_transition() {
+    let root = tempfile::TempDir::new().unwrap();
+    assert!(
+        run(root.path(), &["new", "checkout", "--directory", "app"])
+            .status
+            .success()
+    );
+    let app = root.path().join("app");
+    let source = include_str!("../../../tests/grpc/fixtures/checkout_saga.riff").replacen(
+        "=> next charge",
+        "=> continue",
+        1,
+    );
+    let start = source.find("=> continue").unwrap() + "=> ".len();
+    std::fs::write(app.join("riffdb/contract.riff"), &source).unwrap();
+    let output = run(
+        &app,
+        &[
+            "--output",
+            "json-v2",
+            "application",
+            "check",
+            "--source-only",
+        ],
+    );
+    assert!(!output.status.success());
+    let diagnostics: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let entry = &diagnostics["diagnostics"][0];
+    assert_eq!(entry["code"], "RDB-S003", "{entry}");
+    assert_eq!(
+        entry["span"],
+        serde_json::json!({"start": start, "end": start + 8})
+    );
+    assert_eq!(entry["found"], "continue");
+    assert_eq!(entry["expected"], serde_json::json!(["next <step>"]));
+}
+
+#[test]
+fn source_only_check_and_generation_inherit_field_ids_through_retained_migration() {
+    use std::fs;
+
+    let root = tempfile::TempDir::new().unwrap();
+    let created = run(
+        root.path(),
+        &["new", "migration-demo", "--directory", "app"],
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let app = root.path().join("app");
+    fs::remove_file(app.join("riffdb.application.lock.json")).unwrap();
+    let contract = app.join("riffdb/contract.riff");
+    let genesis_source = fs::read_to_string(&contract).unwrap();
+    let genesis = riffdb_contract_compiler::compile_contract_source(&genesis_source).unwrap();
+    fs::create_dir_all(app.join("retained")).unwrap();
+    fs::write(app.join("retained/v1.bundle"), genesis.canonical_bytes()).unwrap();
+    fs::write(
+        app.join("riffdb/rename.riffm"),
+        format!(
+            "migration {} from 1 to 2 {{ rename field Item.title to alpha_title }}\n",
+            genesis.lineage(),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &contract,
+        genesis_source
+            .replacen("version 1", "version 2", 1)
+            .replace("field title:", "field alpha_title:")
+            .replace("item.title", "item.alpha_title"),
+    )
+    .unwrap();
+    let manifest = app.join("riffdb.application.json");
+    let mut source: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    source["contract"]["version"] = serde_json::json!(2);
+    source["migrations"] = serde_json::json!([{ "source": "riffdb/rename.riffm", "parent_bundle": "retained/v1.bundle" }]);
+    for query in source["query_modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|module| module["queries"].as_array().unwrap())
+    {
+        let path = app.join(query["source"].as_str().unwrap());
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("title", "alpha_title");
+        fs::write(path, text).unwrap();
+    }
+    fs::write(&manifest, serde_json::to_vec_pretty(&source).unwrap()).unwrap();
+    fs::write(
+        app.join("riffdb.toml"),
+        "[project]\nschema = \"riffdb.application.json\"\ngenerators = [\"rust\"]\n",
+    )
+    .unwrap();
+
+    for args in [
+        ["application", "check", "--source-only"].as_slice(),
+        ["generate"].as_slice(),
+    ] {
+        let output = run(&app, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn project_commands_share_source_locations_v1_compatibility_and_v2_selection() {
     let root = tempfile::TempDir::new().unwrap();
     let created = run(root.path(), &["new", "diagnostic", "--directory", "app"]);

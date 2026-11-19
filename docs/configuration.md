@@ -8,6 +8,9 @@ literal-loopback cleartext or verified direct TLS (and mTLS) on TCP. There is
 no insecure remote mode.
 See [Remote and Local Application Ingress](operations/REMOTE-INGRESS.md).
 
+Run `riffdbd --help` or `riffdbd -h` to print daemon options without loading a
+configuration. CLI saga operations accept the shared client configuration and TLS flags.
+
 ## Project `riffdb.toml`
 
 The database-shaped `init`, `push`, `generate`, `status`, `diff`, and `migrate`
@@ -115,6 +118,15 @@ application ingress listener backed by the same `ApplicationService`,
 - `GET /v1/databases/{database}/outcomes/{idempotency_key}`: recovers a
   persisted command outcome by idempotency key.
 
+Database-scoped HTTP requests return the same `401 Unauthorized` response for
+an unknown alias and a credential that the selected database cannot authenticate.
+Authenticated HTTP/JSON requests record their own durable `rest_http` service
+audit ingress identity (`ServiceAuditRecordV4`, distinct from `grpc` and
+`mcp_http`), retain every hosted HTTP control-plane restriction, and enforce
+bounded per-database, per-caller post-authentication rate limiting that returns
+`429 Too Many Requests` (`{"error":{"code":"overloaded",...}}`) without
+disclosing alias or credential validity (`ADR-0361`).
+
 Any `direct_tls` listener (`[server.application_listener]`,
 `[server.mcp_listener]`, or `[server.http_listener]`) may enable native mutual
 TLS by setting `client_ca_certificate = "/etc/riffdb/client-ca.pem"` and/or
@@ -122,6 +134,10 @@ automatic X.509 v3 certificate provisioning by setting `auto_issue = true` (with
 optional `ca_certificate`, `ca_private_key`, and `validity_days`). Operators can
 also generate complete CA, SAN-bound server, and client mTLS bundles offline
 with `riffdb tls issue --out-dir <DIR> --endpoint https://<host>:<port> --issue-client`.
+When `client_ca_certificate` names a separate file from `ca_certificate`,
+provide the client trust roots before startup. Server auto-issuance preserves
+that file. Using the same path enables auto-issuance of a client certificate
+from the generated CA.
 
 ### Server operational logging
 
@@ -351,8 +367,9 @@ for named databases, configures either:
   `max_attempts` (`1..=64`, default `32`). Webhook deliveries always execute
   outside the authoritative command commit transaction, carry the hex-encoded
   12-byte `EventId` in `Idempotency-Key` and `X-RiffDB-Event-Id`, retry `408`,
-  `429`, `5xx`, and transport errors with bounded backoff, and dead-letter
-  permanent `4xx` rejections.
+  `429`, `5xx`, and transport errors after delays that double from one second
+  up to five minutes. Permanent `4xx` rejections go directly to the dead-letter
+  state.
 
 Configuration is restart-applied and refused on followers. When online sequence
 retention (`retained_sequences`) is configured on a primary database and
@@ -593,7 +610,12 @@ The explicit listener table cannot be mixed with `grpc_listen`, `--listen`, or
 mode, mutual-TLS selector, cipher-suite selector, or provider selector. The
 certificate must contain the DNS/IP identity in `public_endpoint`; validation
 happens before bind. Certificate/key replacements are adopted atomically for
-new handshakes only after the complete pair validates.
+new handshakes only after the complete pair validates. Unauthenticated
+connections on direct-TLS gRPC, HTTP/JSON, and hosted MCP listeners share a
+bounded pre-authentication slot pool (at most half of `max_connections`, capped
+at 64, minimum 1) and must complete cryptographic authentication within 15
+seconds (clamped to `idle_timeout_seconds`); transport keepalive traffic does
+not extend that pre-authentication deadline.
 
 The equivalent multi-database form is:
 

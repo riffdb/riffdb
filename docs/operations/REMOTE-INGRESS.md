@@ -336,3 +336,6 @@ the container runtime's resolver with bounded retries, so replacing or
 restarting the database container cannot leave it pinned to a stale backend
 address. Neither surface treats proxy headers or network placement as
 authority.
+
+Hosted MCP permits up to eight initialized sessions per authenticated capability
+and 128 sessions per listener. Initialization returns HTTP 429 at either limit.

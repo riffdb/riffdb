@@ -546,7 +546,7 @@ impl QuorumFenceCertificateV1 {
                 return Err(QuorumFenceCertificateError::CandidateFrontierLagging);
             }
         }
-        let required_majority = (configured_voters.len() / 2) + 1;
+        let required_majority = configured_voters.len() / 2 + 1;
         if votes.len() < required_majority {
             return Err(QuorumFenceCertificateError::InsufficientQuorum);
         }

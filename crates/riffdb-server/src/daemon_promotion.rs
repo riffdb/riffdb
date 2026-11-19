@@ -274,6 +274,10 @@ async fn execute(
             })
             .map_err(|_| Failure::StorageUnavailable)
     };
+    let voter_exclusion = generation
+        .follower
+        .as_ref()
+        .and_then(follower::RunningFollowerGeneration::voter_exclusion);
     let (direct_peer, initial) = if authorization.is_none() {
         let evidence = collect_quorum_fence_evidence(
             database,
@@ -282,6 +286,7 @@ async fn execute(
             &prepared.identifiers,
             attempt,
             before_history,
+            voter_exclusion.as_deref(),
         )
         .await?;
         (None, evidence)
@@ -305,12 +310,7 @@ async fn execute(
                 _ => Failure::FenceInvalid,
             })?
             .into_evidence();
-            if request.lossless_switchover()
-                && (initial.application_rpo() > 0
-                    || before.sequence() <= initial.fence().observed().sequence()
-                    || before.frontier().administration()
-                        < Some(initial.fence().administration_sequence()))
-            {
+            if request.lossless_switchover() && !lossless_fence_applied(&initial) {
                 let observed_seq = initial.fence().observed().sequence();
                 let fence_admin_seq = initial.fence().administration_sequence();
                 let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -345,7 +345,10 @@ async fn execute(
         .await;
         match direct_primary {
             Ok((peer, initial)) => (Some(peer), initial),
-            Err(Failure::FenceUnavailable) if !database.replication().voters.is_empty() => {
+            Err(Failure::FenceUnavailable)
+                if database.replication().auto_failover
+                    && !database.replication().voters.is_empty() =>
+            {
                 let evidence = collect_quorum_fence_evidence(
                     database,
                     source,
@@ -353,6 +356,7 @@ async fn execute(
                     &prepared.identifiers,
                     attempt,
                     before_history,
+                    voter_exclusion.as_deref(),
                 )
                 .await?;
                 (None, evidence)
@@ -365,6 +369,9 @@ async fn execute(
         .is_some_and(|s| s.evidence().fence() != initial.fence())
     {
         return Err(Failure::FenceInvalid);
+    }
+    if request.lossless_switchover() && !lossless_fence_applied(&initial) {
+        return Err(Failure::FenceUnavailable);
     }
     phase(&owner, attempt, Phase::Draining)?;
     generation.generation = generation
@@ -446,6 +453,7 @@ async fn execute(
                     &prepared.identifiers,
                     attempt,
                     after_history,
+                    voter_exclusion.as_deref(),
                 )
                 .await?
             }
@@ -617,6 +625,14 @@ async fn execute(
     Ok(result)
 }
 
+fn lossless_fence_applied(evidence: &riffdb_storage_api::PrimaryFenceSourceEvidenceV1) -> bool {
+    let fence = evidence.fence();
+    let applied = evidence.applied();
+    evidence.application_rpo() == 0
+        && applied.sequence() > fence.observed().sequence()
+        && applied.frontier().administration() >= Some(fence.administration_sequence())
+}
+
 fn phase(
     owner: &crate::maintenance_adapter::SharedMaintenanceStorage,
     attempt: &mut Receipt,
@@ -669,11 +685,13 @@ pub(crate) async fn collect_quorum_fence_evidence(
     identifiers: &ProductionIdentifierSources,
     attempt: &Receipt,
     follower_history: riffdb_storage_api::ChangelogHistoryStateV3,
+    voter_exclusion: Option<&crate::replication_source::VoterExclusionFence>,
 ) -> Result<riffdb_storage_api::PrimaryFenceSourceEvidenceV1, Failure> {
     let applied = follower_history.tail();
     let request = attempt.request();
     let configured_voters = &database.replication().voters;
-    if configured_voters.is_empty()
+    if !database.replication().auto_failover
+        || configured_voters.is_empty()
         || configured_voters.len() > riffdb_types::MAX_REPLICATION_VOTERS_V1
     {
         return Err(Failure::FenceInvalid);
@@ -708,6 +726,11 @@ pub(crate) async fn collect_quorum_fence_evidence(
         applied.frontier(),
     );
     let self_vote = {
+        if voter_exclusion.is_some_and(|fence| {
+            fence.is_vote_excluded(proposed_epoch.get(), std::time::Instant::now())
+        }) {
+            return Err(Failure::FenceUnavailable);
+        }
         let mut slot = owner.lock().map_err(|_| Failure::StorageUnavailable)?;
         let storage = slot
             .ordinary_mut()
@@ -728,6 +751,9 @@ pub(crate) async fn collect_quorum_fence_evidence(
             .map_err(|_| Failure::StorageUnavailable)?;
         if !ok {
             return Err(Failure::FenceInvalid);
+        }
+        if let Some(fence) = voter_exclusion {
+            fence.record_promised_epoch(proposed_epoch.get());
         }
         riffdb_types::ReplicationEpochVoteV1::new(
             source.hold,

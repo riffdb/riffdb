@@ -94,6 +94,76 @@ fn generated_surfaces_expose_only_the_named_typed_operation() {
 }
 
 #[test]
+fn generated_python_omits_absent_nonnullable_defaults_and_typescript_can_close() {
+    let (contract, module) = module();
+    let python = generate_python_application_client(&module, &contract, &[]).expect("python");
+    assert!(python.contains("offset: Annotated[int, \"u64\"] | None = field(default=None, metadata={\"omit_none\": True})"));
+    let typescript = generate_typescript_application_client(&module, &contract, &[]);
+    assert!(typescript.contains("public async close(): Promise<void>"));
+    assert!(typescript.contains("this.transport.close ?? this.transport.shutdown"));
+}
+
+#[test]
+fn generated_saga_clients_use_a_caller_key_and_python_exposes_all_operations() {
+    let contract = compile_contract_source(include_str!(
+        "../../../tests/grpc/fixtures/checkout_saga.riff"
+    ))
+    .unwrap();
+    let query = NamedQuerySource::new(
+        "GetOrder",
+        r#"
+query GetOrder($order_id: Order.order_id) {
+  one purchase from Order where order_id == $order_id else Missing
+  return Found { purchase: purchase { order_id status } }
+  outcomes Found | Missing
+}
+"#,
+    )
+    .unwrap();
+    let candidate = QueryModuleCandidate::new(
+        QueryModuleName::new("checkout").unwrap(),
+        QueryModuleVersion::new(1).unwrap(),
+        vec![query],
+    )
+    .unwrap();
+    let module = QueryModule::compile(candidate, &contract).unwrap();
+    let python = generate_python_application_client(&module, &contract, &[]).unwrap();
+    for verb in ["start", "get", "await", "cancel", "resume"] {
+        assert!(
+            python.contains(&format!("async def {verb}_checkout_order(")),
+            "async {verb}"
+        );
+        assert!(python.contains(&format!("\"value\": \"{verb}\"")));
+    }
+    assert!(python.contains("command_name=\"CheckoutOrder\""));
+    assert!(
+        !python[python.find("class CheckoutOrderInput:").unwrap()..]
+            .lines()
+            .take(10)
+            .any(|line| line.contains("default_factory"))
+    );
+    let typescript = generate_typescript_application_client(&module, &contract, &[]);
+    let input = typescript
+        .split("export interface CheckoutOrderInput {")
+        .nth(1)
+        .unwrap()
+        .split('}')
+        .next()
+        .unwrap();
+    assert!(input.contains("readonly idempotency_key: string;"));
+    let go = generate_go_application_client(&module, &contract, &[]);
+    let start = go
+        .split("func (client *Client) StartCheckoutOrder(")
+        .nth(1)
+        .unwrap()
+        .split("\nfunc ")
+        .next()
+        .unwrap();
+    assert!(!start.contains("DefaultIdempotencyKey"));
+    assert!(start.contains("input.IdempotencyKey"));
+}
+
+#[test]
 fn ranked_module_keeps_scores_and_tuning_out_of_every_generated_surface() {
     let contract = compile_contract_source(CONTRACT).expect("contract");
     let ranked = QUERY.replace("$query)", "$query, riff_bm25_v1)");

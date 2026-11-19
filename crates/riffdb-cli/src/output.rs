@@ -1338,6 +1338,14 @@ pub(crate) fn render_health(response: &v1::HealthResponse) -> Terminal {
                         .last_commit_sequence
                         .map(|value| value.to_string()),
                     history_incarnation: health.history_incarnation.to_string(),
+                    database_id: health
+                        .database_lineage
+                        .as_ref()
+                        .map(|lineage| UuidText(&lineage.database_id)),
+                    leadership_epoch: health
+                        .database_lineage
+                        .as_ref()
+                        .map(|lineage| lineage.leadership_epoch.to_string()),
                     components: HealthComponents(&health.components),
                     storage_scrub: health.storage_scrub.as_ref().map(StorageScrubDto),
                     started_at: TimestampDto(started_at),
@@ -1382,6 +1390,10 @@ pub(crate) fn render_follower_status(response: &v1::HealthResponse) -> Terminal 
         status: &'a str,
         database: &'a str,
         history_incarnation: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        database_id: Option<UuidText<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        leadership_epoch: Option<String>,
         role: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         source_frontier: Option<ReplicationFrontierDto<'a>>,
@@ -1402,6 +1414,14 @@ pub(crate) fn render_follower_status(response: &v1::HealthResponse) -> Terminal 
             status,
             database: &response.database_alias,
             history_incarnation: health.history_incarnation.to_string(),
+            database_id: health
+                .database_lineage
+                .as_ref()
+                .map(|lineage| UuidText(&lineage.database_id)),
+            leadership_epoch: health
+                .database_lineage
+                .as_ref()
+                .map(|lineage| lineage.leadership_epoch.to_string()),
             role,
             source_frontier: replication
                 .source_frontier
@@ -3377,6 +3397,10 @@ struct AuthenticatedHealth<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_commit_sequence: Option<String>,
     history_incarnation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database_id: Option<UuidText<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leadership_epoch: Option<String>,
     components: HealthComponents<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     storage_scrub: Option<StorageScrubDto<'a>>,
@@ -4992,6 +5016,7 @@ mod tests {
                 unknown => panic!("unknown health status {unknown}"),
             };
             v1::health_response::Result::Authenticated(v1::AuthenticatedHealth {
+                database_lineage: None,
                 status: status as i32,
                 active_contract_version: optional_u64_string(value, "active_contract_version"),
                 last_commit_sequence: optional_u64_string(value, "last_commit_sequence"),

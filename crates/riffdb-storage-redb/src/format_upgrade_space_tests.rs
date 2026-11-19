@@ -65,6 +65,9 @@ fn source_inventory_counts_complete_lifecycle_logical_lengths_and_excludes_sibli
         "app.redb.riffdb-format-v2.staging",
         "app.redb.riffdb-format-upgrade-v1",
         "app.redb.riffdb-format-upgrade-v1.staging",
+        "app.redb.riffdb-format-v1",
+        "app.redb.locator.riffsnapshot",
+        "app.redb.locator.riffsnapshot.tmp",
     ];
     let mut entries = names
         .into_iter()
@@ -74,7 +77,7 @@ fn source_inventory_counts_complete_lifecycle_logical_lengths_and_excludes_sibli
     entries.push(entry("other.redb", u64::MAX));
     assert_eq!(
         inventory_bytes(database, RedbDurableFormatPreflight::OpenCurrent, entries).unwrap(),
-        12 * 13
+        names.len() as u64 * 13
     );
     // A legacy writer-zero source has no marker and may have no active journal.
     assert_eq!(

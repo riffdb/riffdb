@@ -417,9 +417,7 @@ pub(crate) fn authorize_context(
     context: &RequestContext,
     database: DatabaseId,
 ) -> Result<(), ReplicationFailure> {
-    if context.ingress() == riffdb_types::ServiceIngressKindV1::McpHttp
-        || database != service.identity.database_id()
-    {
+    if context.ingress().is_hosted_http() || database != service.identity.database_id() {
         return Err(ReplicationFailure::AuthorizationDenied);
     }
     authorize(

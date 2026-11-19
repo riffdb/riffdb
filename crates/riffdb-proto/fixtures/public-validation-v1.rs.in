@@ -2851,6 +2851,13 @@ fn validate_health_response(message: &v1::HealthResponse) -> Result<(), PublicWi
             if health.status == v1::HealthStatus::Ready as i32 && health.history_incarnation == 0 {
                 return Err(PublicWireError::InvalidIdentity);
             }
+            if let Some(lineage) = &health.database_lineage
+                && (lineage.leadership_epoch == 0
+                    || health.history_incarnation == 0
+                    || !valid_uuid(&lineage.database_id, riffdb_types::DatabaseId::from_bytes))
+            {
+                return Err(PublicWireError::InvalidIdentity);
+            }
             if !matches!(
                 v1::HealthStatus::try_from(health.status),
                 Ok(v1::HealthStatus::Ready
@@ -3140,6 +3147,25 @@ fn compare_permission_keys(
         .then_with(|| left.2.cmp(&right.2))
         .then_with(|| left.3.cmp(right.3))
         .then_with(|| compare_framed_bytes(left.4.as_bytes(), right.4.as_bytes()))
+}
+
+/// Orders valid capability permissions by their wire identity and removes duplicates.
+pub fn canonicalize_capability_permissions(
+    permissions: Vec<v1::CapabilityPermission>,
+) -> Result<Vec<v1::CapabilityPermission>, PublicWireError> {
+    if permissions.len() > MAX_CAPABILITY_PERMISSIONS {
+        return Err(PublicWireError::TooManyItems);
+    }
+    let mut keyed = permissions
+        .iter()
+        .map(|permission| Ok((permission_key(permission)?, permission)))
+        .collect::<Result<Vec<_>, PublicWireError>>()?;
+    keyed.sort_unstable_by(|left, right| compare_permission_keys(left.0, right.0));
+    keyed.dedup_by(|left, right| left.0 == right.0);
+    Ok(keyed
+        .into_iter()
+        .map(|(_, permission)| permission.clone())
+        .collect())
 }
 
 fn compare_scoped_partitions(left: (&str, &[u8]), right: (&str, &[u8])) -> Ordering {
@@ -7576,7 +7602,7 @@ fn preflight_build_info(input: &[u8]) -> Result<(), PublicWireError> {
 fn preflight_authenticated_health(input: &[u8]) -> Result<(), PublicWireError> {
     preflight_nested_message(
         input,
-        7,
+        9,
         &[4],
         &[],
         &[
@@ -7592,6 +7618,10 @@ fn preflight_authenticated_health(input: &[u8]) -> Result<(), PublicWireError> {
                 field: 6,
                 preflight: preflight_build_info,
             },
+            NestedRule {
+                field: 9,
+                preflight: preflight_health_database_lineage,
+            },
         ],
         &[RepeatedRule {
             field: 4,
@@ -7599,6 +7629,10 @@ fn preflight_authenticated_health(input: &[u8]) -> Result<(), PublicWireError> {
             wire: RepeatedWire::LengthDelimited,
         }],
     )
+}
+
+fn preflight_health_database_lineage(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 2, &[], &[], &[], &[])
 }
 
 fn preflight_health_response(input: &[u8]) -> Result<(), PublicWireError> {

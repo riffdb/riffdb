@@ -168,6 +168,9 @@ fn compile_tokenized_text_query_inner_v1(
             (
                 TokenizedRankingV1::HybridRrfV1 {
                     vector_field: vf.internal_id(),
+                    vector_metric: vf
+                        .vector_metric()
+                        .unwrap_or(riffdb_types::DistanceMetric::Euclidean),
                     snippets: *snippets,
                 },
                 Some(vector_parameter.value.as_str().to_owned()),

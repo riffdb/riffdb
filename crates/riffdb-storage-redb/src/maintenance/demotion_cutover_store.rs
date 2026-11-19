@@ -386,6 +386,17 @@ impl RedbMaintenanceStorage {
 
         // Retire source journal sidecars, sealed extents, and source locator snapshots
         // now that COMMITS is inline and the database is an attached follower.
+        self.cleanup_demoted_follower_artifacts()?;
+
+        crate::store::validate_follower_open(
+            &database,
+            &self.database_file,
+            &crate::media::RealJournalMedia,
+        )?;
+        Ok(anchor_point)
+    }
+
+    fn cleanup_demoted_follower_artifacts(&mut self) -> Result<(), StorageError> {
         for sidecar in [
             crate::journal::journal_path(&self.database_file),
             crate::journal::checkpoint_journal_path(&self.database_file),
@@ -424,13 +435,52 @@ impl RedbMaintenanceStorage {
             }
             directory.sync()?;
         }
+        Ok(())
+    }
 
+    /// Completes any interrupted post-commit cleanup after
+    /// `apply_demotion_to_attached_follower` committed its redb transaction
+    /// (`ADR-0359`, F-06), validates follower open invariants, and returns the
+    /// attached follower's durable `ChangelogHistoryStateV3`.
+    pub fn finalize_demoted_follower_post_commit_cleanup(
+        &mut self,
+    ) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
+        self.verify_path_custody()?;
+        let name = self.database_file.file_name().ok_or_else(invariant)?;
+        let file = self
+            .database_parent_guard
+            .open_file_read_write(name)?
+            .into_std();
+        let marker_path = crate::durable_format_marker_path(&self.database_file);
+        let marker_name = marker_path.file_name().ok_or_else(invariant)?;
+        let mut marker = self
+            .database_parent_guard
+            .open_file(marker_name)?
+            .into_std();
+        super::super::path_guard::check_admissible_marker(&mut marker)?;
+        if !self
+            .database_parent_guard
+            .regular_file_matches(name, &file)?
+        {
+            return Err(corrupt());
+        }
+        let database = redb::Database::builder()
+            .create_file(file)
+            .map_err(database_error)?;
+        let history = {
+            let read = database.begin_read().map_err(transaction_error)?;
+            if !crate::follower_lifecycle::is_attached(&read)? {
+                return Ok(None);
+            }
+            crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)?
+        };
+        self.cleanup_demoted_follower_artifacts()?;
         crate::store::validate_follower_open(
             &database,
             &self.database_file,
             &crate::media::RealJournalMedia,
         )?;
-        Ok(anchor_point)
+        Ok(Some(history))
     }
 
     /// Reads the durable `ChangelogHistoryStateV3` of an existing attached-follower

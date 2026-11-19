@@ -9,8 +9,5 @@ fn main() -> ExitCode {
 }
 #[tokio::main]
 async fn run_client() -> ExitCode {
-    if let Some(code) = riffdb_cli::saga::try_run_from_env().await {
-        return code;
-    }
     riffdb_cli::run().await
 }

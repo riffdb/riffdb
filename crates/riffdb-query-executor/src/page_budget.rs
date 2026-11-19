@@ -55,7 +55,7 @@ pub fn with_ingress_page_budget_v1<R>(ingress: ServiceIngressKindV1, run: impl F
 #[doc(hidden)]
 #[must_use]
 pub fn is_mcp_page_budget_active_v1() -> bool {
-    ACTIVE_QUERY_PAGE_INGRESS_V1.with(|cell| cell.get() == ServiceIngressKindV1::McpHttp)
+    ACTIVE_QUERY_PAGE_INGRESS_V1.with(|cell| cell.get().is_hosted_http())
 }
 
 pub(crate) fn enter_materialized_sibling_mcp_bytes_v1(

@@ -5,7 +5,6 @@ use riffdb_auth::ReplicationAdministrationRequestV1;
 use riffdb_policy::{
     AuthorizedReplicationAdministrationPreparation, ReplicationAdministrationDecision,
 };
-use riffdb_types::ServiceIngressKindV1;
 
 pub(crate) fn operation(request: ReplicationAdministrationRequestV1) -> ServiceOperationV1 {
     if request.registration_policy().is_some() {
@@ -24,7 +23,7 @@ impl RiffDbServiceInner {
         Box<AuthorizedReplicationAdministrationPreparation>,
         (ServiceAuditPhaseV1, ServiceFailure),
     > {
-        if context.ingress() == ServiceIngressKindV1::McpHttp {
+        if context.ingress().is_hosted_http() {
             return Err((
                 ServiceAuditPhaseV1::Denied,
                 PublicError::authorization_denied().into(),

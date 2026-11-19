@@ -156,18 +156,17 @@ pub fn append_columnar_worker_commit_with_crosslinks_fixture(
         {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
+        let entity_key = crate::keys::encode_entity_key(row.target().key());
         let encoded_row = crate::codec::encode_entity_record_v1(row)?;
-        if transaction
-            .open_table(ENTITIES)
-            .map_err(table_error)?
-            .insert(
-                crate::keys::encode_entity_key(row.target().key()),
-                encoded_row.as_bytes(),
-            )
-            .map_err(precommit_storage_error)?
-            .is_some()
-        {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        let mut entities = transaction.open_table(ENTITIES).map_err(table_error)?;
+        let prior = entities
+            .insert(entity_key, encoded_row.as_bytes())
+            .map_err(precommit_storage_error)?;
+        if let Some(prior) = prior {
+            let previous = crate::codec::decode_entity_record_v1(prior.value())?;
+            if previous.value().entity_version().checked_next() != Some(row.entity_version()) {
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            }
         }
         let encoded_commit = crate::codec::encode_commit_record_v1(commit)?;
         let commit_key = crate::keys::encode_application_sequence_key(expected_sequence);

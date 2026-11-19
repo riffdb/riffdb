@@ -3,48 +3,23 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
-use riffdb_client_rust::{
-    ApplicationValue, AttemptBudget, CallMetadata, ClientSagaInstanceView, RiffDbClient,
-};
+use clap::Subcommand;
+use riffdb_client_rust::{ApplicationValue, AttemptBudget, ClientSagaInstanceView};
 use serde::Serialize;
 
 use crate::cli::OutputMode;
-use crate::config_diagnostics::{
-    ConfigCause, ConfigSetting, ConfigSource, ConfigurationDiagnostic,
-};
+use crate::config::{EffectiveConfig, Environment};
+use crate::config_diagnostics::{ConfigSetting, ConfigSource};
+use crate::credential::{CredentialError, normal_credential};
 use crate::input::{MAX_INPUT_BYTES, read_path_or_stdin, utf8};
 use crate::output::{CommandIdentity, client_error, local_error, local_error_with, success};
 
-#[derive(Debug, Parser)]
-#[command(name = "riffdb")]
-struct SagaRootCli {
-    #[arg(long, global = true)]
-    endpoint: Option<String>,
-    #[arg(long, global = true)]
-    credential_file: Option<PathBuf>,
-    #[arg(long, global = true)]
-    output: Option<OutputMode>,
-    #[command(subcommand)]
-    command: SagaTopSubcommand,
-}
-
-#[derive(Debug, Subcommand)]
-enum SagaTopSubcommand {
-    /// Manage compiled multi-step durable sagas.
-    Saga {
-        #[command(subcommand)]
-        action: SagaAction,
-    },
-}
-
 /// Subcommands for `riffdb saga`.
 #[derive(Debug, Subcommand)]
-pub enum SagaAction {
+pub(crate) enum SagaAction {
     /// Start or idempotently replay a compiled saga instance.
     Start {
         /// Compiled saga symbolic name.
@@ -137,196 +112,67 @@ impl SagaCliOutput {
     }
 }
 
-/// Checks if the current process arguments invoke `riffdb saga ...` and executes it if so.
-pub async fn try_run_from_env() -> Option<ExitCode> {
-    let args: Vec<OsString> = std::env::args_os().collect();
-    if !is_saga_invocation(&args) {
-        return None;
+impl SagaAction {
+    pub(crate) const fn identity(&self) -> CommandIdentity {
+        match self {
+            Self::Start { .. } => CommandIdentity::SagaStart,
+            Self::Get { .. } => CommandIdentity::SagaGet,
+            Self::Await { .. } => CommandIdentity::SagaAwait,
+            Self::Cancel { .. } => CommandIdentity::SagaCancel,
+            Self::Resume { .. } => CommandIdentity::SagaResume,
+        }
     }
-    Some(run_saga_args(args, &mut io::stdout().lock(), &mut io::stderr().lock()).await)
 }
 
-fn is_saga_invocation(args: &[OsString]) -> bool {
-    let mut skip_next = false;
-    for arg in args.iter().skip(1) {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if matches!(
-            text,
-            "--endpoint"
-                | "--credential-file"
-                | "--output"
-                | "--config"
-                | "--database"
-                | "--max-attempts"
-        ) {
-            skip_next = true;
-            continue;
-        }
-        if text.starts_with('-') {
-            continue;
-        }
-        return text == "saga";
-    }
-    false
-}
-
-/// Executes a `riffdb saga ...` CLI invocation against a live RiffDB server.
-pub async fn run_saga_args<I, T>(
-    args: I,
+pub(crate) async fn run_resolved_saga(
+    action: SagaAction,
+    config: &EffectiveConfig,
+    environment: &dyn Environment,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) -> ExitCode
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    let parsed = match SagaRootCli::try_parse_from(args) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            let _ = writeln!(stderr, "{err}");
+) -> ExitCode {
+    let sources = config.sources;
+    let output_mode = if sources[ConfigSetting::Output.index()] == ConfigSource::Default {
+        OutputMode::Json
+    } else {
+        config.output
+    };
+    let identity = action.identity();
+    let metadata = match normal_credential(config, environment) {
+        Ok(credential) => credential.metadata,
+        Err(CredentialError::Required) if output_mode != OutputMode::JsonV2 => {
+            let _ = writeln!(
+                stderr,
+                "error: --credential-file is required for saga operations"
+            );
             return ExitCode::from(2);
         }
-    };
-    let output_mode = parsed
-        .output
-        .or_else(|| {
-            (std::env::var("RIFFDB_OUTPUT").ok().as_deref() == Some("json-v2"))
-                .then_some(OutputMode::JsonV2)
-        })
-        .unwrap_or(OutputMode::Json);
-    let SagaTopSubcommand::Saga { action } = &parsed.command;
-    let identity = match action {
-        SagaAction::Start { .. } => CommandIdentity::SagaStart,
-        SagaAction::Get { .. } => CommandIdentity::SagaGet,
-        SagaAction::Await { .. } => CommandIdentity::SagaAwait,
-        SagaAction::Cancel { .. } => CommandIdentity::SagaCancel,
-        SagaAction::Resume { .. } => CommandIdentity::SagaResume,
-    };
-    let environment_endpoint = std::env::var_os("RIFFDB_ENDPOINT");
-    let mut sources = [ConfigSource::Default; 10];
-    sources[ConfigSetting::Endpoint.index()] = ConfigSource::selected(
-        parsed.endpoint.is_some(),
-        environment_endpoint.is_some(),
-        false,
-    );
-    sources[ConfigSetting::CredentialFile.index()] = ConfigSource::selected(
-        parsed.credential_file.is_some(),
-        std::env::var_os("RIFFDB_CREDENTIAL_FILE").is_some(),
-        false,
-    );
-
-    if output_mode == OutputMode::JsonV2
-        && parsed.endpoint.is_none()
-        && environment_endpoint
-            .as_ref()
-            .is_some_and(|value| value.to_str().is_none())
-    {
-        return local_error(
-            identity,
-            "configuration_invalid",
-            "client configuration is invalid",
-        )
-        .with_configuration_diagnostic(ConfigurationDiagnostic::new(
-            ConfigSetting::Endpoint,
-            ConfigSource::Environment,
-            ConfigCause::ValueInvalid,
-        ))
-        .emit(output_mode, stdout, stderr);
-    }
-    let endpoint_str = parsed
-        .endpoint
-        .or_else(|| {
-            environment_endpoint
-                .as_ref()
-                .and_then(|value| value.to_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "http://127.0.0.1:7443".to_owned());
-    if output_mode == OutputMode::JsonV2 && crate::config::validate_endpoint(&endpoint_str).is_err()
-    {
-        return local_error(
-            identity,
-            "configuration_invalid",
-            "client configuration is invalid",
-        )
-        .with_configuration_diagnostic(ConfigurationDiagnostic::new(
-            ConfigSetting::Endpoint,
-            sources[ConfigSetting::Endpoint.index()],
-            ConfigCause::EndpointInvalid,
-        ))
-        .emit(output_mode, stdout, stderr);
-    }
-    let credential_path = parsed
-        .credential_file
-        .or_else(|| std::env::var_os("RIFFDB_CREDENTIAL_FILE").map(PathBuf::from));
-    let Some(credential_path) = credential_path else {
-        if output_mode == OutputMode::JsonV2 {
-            return local_error(
-                identity,
-                "credential_required",
-                "a capability credential is required",
-            )
-            .emit(output_mode, stdout, stderr);
-        }
-        let _ = writeln!(
-            stderr,
-            "error: --credential-file is required for saga operations"
-        );
-        return ExitCode::from(2);
-    };
-    let credential = match riffdb_client_rust::load_protected_bearer_credential_diagnosed(
-        &credential_path,
-    ) {
-        Ok(cred) => cred,
-        Err(err) => {
-            if output_mode == OutputMode::JsonV2 {
-                return local_error_with(identity,&serde_json::json!({"type":"local","code":"credential_invalid","message":"capability credential is invalid"}),"credential_invalid","capability credential is invalid",1).with_credential_file_cause(err.cause()).with_configuration_sources(sources).emit(output_mode,stdout,stderr);
-            }
-            let _ = writeln!(stderr, "error loading credential: {}", err.kind());
-            return ExitCode::from(1);
-        }
-    };
-    let metadata = CallMetadata::authenticated(credential);
-    let endpoint = match endpoint_str.parse() {
-        Ok(ep) => ep,
-        Err(_) => {
-            if output_mode == OutputMode::JsonV2 {
-                return local_error(
-                    identity,
-                    "configuration_invalid",
-                    "client configuration is invalid",
-                )
-                .with_configuration_diagnostic(ConfigurationDiagnostic::new(
-                    ConfigSetting::Endpoint,
-                    sources[ConfigSetting::Endpoint.index()],
-                    ConfigCause::EndpointInvalid,
-                ))
+        Err(error) => {
+            return crate::app::credential_terminal(identity, error)
+                .with_configuration_sources(sources)
                 .emit(output_mode, stdout, stderr);
-            }
-            let _ = writeln!(stderr, "error: invalid endpoint URL");
-            return ExitCode::from(2);
         }
     };
-    let mut client = match RiffDbClient::connect(endpoint).await {
+    let mut client = match crate::app::connect(config).await {
         Ok(client) => client,
-        Err(err) => {
-            if output_mode == OutputMode::JsonV2 {
-                return client_error(identity, &err)
-                    .with_configuration_sources(sources)
-                    .emit(output_mode, stdout, stderr);
-            }
-            let _ = writeln!(stderr, "error connecting to server: {err}");
+        Err(error) if output_mode != OutputMode::JsonV2 => {
+            let _ = writeln!(stderr, "error connecting to server: {error}");
             return ExitCode::from(1);
         }
+        Err(error) => {
+            return client_error(identity, &error)
+                .with_configuration_sources(sources)
+                .emit(output_mode, stdout, stderr);
+        }
     };
-    let attempts = AttemptBudget::new(3).expect("valid attempt budget");
-    let SagaTopSubcommand::Saga { action } = parsed.command;
+    let Some(attempts) = AttemptBudget::new(config.max_attempts) else {
+        return local_error(
+            identity,
+            "configuration_invalid",
+            "client configuration is invalid",
+        )
+        .emit(output_mode, stdout, stderr);
+    };
     let view_opt = match action {
         SagaAction::Start {
             name,
@@ -560,7 +406,8 @@ mod tests {
     // req: WF-002, WF-005, WF-011, WF-012, WF-013, ID-001, ID-002, TXN-001
     #[test]
     fn cli_saga_parser_parses_start_get_await_cancel_and_resume_subcommands() {
-        let start = SagaRootCli::try_parse_from([
+        use clap::Parser;
+        let start = crate::cli::Cli::try_parse_from([
             "riffdb",
             "saga",
             "start",
@@ -572,7 +419,7 @@ mod tests {
             "5000",
         ])
         .expect("parse saga start");
-        let SagaTopSubcommand::Saga {
+        let crate::cli::TopLevel::Saga {
             action:
                 SagaAction::Start {
                     name,
@@ -592,7 +439,7 @@ mod tests {
             Some(&ApplicationValue::U64(901))
         );
 
-        let cancel = SagaRootCli::try_parse_from([
+        let cancel = crate::cli::Cli::try_parse_from([
             "riffdb",
             "saga",
             "cancel",
@@ -600,7 +447,7 @@ mod tests {
             "018f0000-0000-7000-8000-010203040506",
         ])
         .expect("parse saga cancel");
-        let SagaTopSubcommand::Saga {
+        let crate::cli::TopLevel::Saga {
             action: SagaAction::Cancel { saga_id },
         } = cancel.command
         else {

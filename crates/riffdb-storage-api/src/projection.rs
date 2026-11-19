@@ -18,11 +18,13 @@ use riffdb_types::{
 
 use crate::{
     CheckedProjectionSchema, EncodedPageItem, MAX_SCAN_PAGE_BYTES, MAX_SCAN_PAGE_ENTRIES,
-    StorageError, StorageValueError, canonical_codec_storage_error, checked_encoded_page_content,
+    ProjectionMeanAccumulatorV1, ProjectionMeanDomainV1, StorageError, StorageValueError,
+    canonical_codec_storage_error, checked_encoded_page_content, validate_mean_accumulators,
 };
 
 const APPLY_PAYLOAD_PREFIX: &[u8] = b"RIFFDB-PROJECTION-APPLY\0";
 const APPLY_CODEC_VERSION_V1: u32 = 1;
+const APPLY_CODEC_VERSION_V2: u32 = 2;
 
 /// Durable lifecycle of one exact projection identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -487,23 +489,37 @@ pub struct StoredProjectionStateV1 {
     key: ProjectionGroupKey,
     measures: CanonicalRecord,
     last_changed_sequence: CommitSequence,
+    mean_accumulators: Vec<ProjectionMeanAccumulatorV1>,
 }
 
 impl StoredProjectionStateV1 {
-    /// Constructs and schema-validates a complete row post-image.
+    /// Constructs and schema-validates a complete row post-image without mean accumulators.
     pub fn new(
         schema: &CheckedProjectionSchema,
         key: ProjectionGroupKey,
         measures: CanonicalRecord,
         last_changed_sequence: CommitSequence,
     ) -> Result<Self, StorageValueError> {
-        validate_projection_state_structure(&key, &measures)?;
+        Self::new_with_mean_accumulators(schema, key, measures, last_changed_sequence, Vec::new())
+    }
+
+    /// Constructs and schema-validates a complete row post-image with exact mean accumulators (`ADR-0360`).
+    pub fn new_with_mean_accumulators(
+        schema: &CheckedProjectionSchema,
+        key: ProjectionGroupKey,
+        measures: CanonicalRecord,
+        last_changed_sequence: CommitSequence,
+        mean_accumulators: Vec<ProjectionMeanAccumulatorV1>,
+    ) -> Result<Self, StorageValueError> {
+        validate_projection_state_structure_with_means(&key, &measures, &mean_accumulators)?;
         schema.validate_group_key(&key)?;
         schema.validate_measure_record(&measures)?;
+        validate_mean_accumulators(&measures, &mean_accumulators)?;
         Ok(Self {
             key,
             measures,
             last_changed_sequence,
+            mean_accumulators,
         })
     }
 
@@ -542,6 +558,12 @@ impl StoredProjectionStateV1 {
     pub const fn last_changed_sequence(&self) -> CommitSequence {
         self.last_changed_sequence
     }
+
+    /// Returns persisted exact mean accumulators in canonical field-ID order (`ADR-0360`).
+    #[must_use]
+    pub fn mean_accumulators(&self) -> &[ProjectionMeanAccumulatorV1] {
+        &self.mean_accumulators
+    }
 }
 
 /// IR-opaque, structurally decoded durable projection group row.
@@ -554,10 +576,11 @@ pub struct StructurallyDecodedProjectionStateV1 {
     key: ProjectionGroupKey,
     measures: CanonicalRecord,
     last_changed_sequence: CommitSequence,
+    mean_accumulators: Vec<ProjectionMeanAccumulatorV1>,
 }
 
 impl StructurallyDecodedProjectionStateV1 {
-    /// Reconstructs the structural row from the exact durable payload parts.
+    /// Reconstructs the structural row from the exact durable V1 payload parts.
     pub fn from_stored_parts(
         identity: ProjectionIdentity,
         generation: ProjectionGeneration,
@@ -565,17 +588,38 @@ impl StructurallyDecodedProjectionStateV1 {
         measures: CanonicalRecord,
         last_changed_sequence: CommitSequence,
     ) -> Result<Self, StorageValueError> {
+        Self::from_stored_parts_with_mean_accumulators(
+            identity,
+            generation,
+            group_values,
+            measures,
+            last_changed_sequence,
+            Vec::new(),
+        )
+    }
+
+    /// Reconstructs the structural row from durable V1 or V2 payload parts (`ADR-0360`).
+    pub fn from_stored_parts_with_mean_accumulators(
+        identity: ProjectionIdentity,
+        generation: ProjectionGeneration,
+        group_values: Vec<CanonicalValue>,
+        measures: CanonicalRecord,
+        last_changed_sequence: CommitSequence,
+        mean_accumulators: Vec<ProjectionMeanAccumulatorV1>,
+    ) -> Result<Self, StorageValueError> {
         let mut key = ProjectionGroupKeyBuilder::new(identity, generation);
         for value in group_values {
             key.push_component(value)
                 .map_err(projection_key_storage_error)?;
         }
         let key = key.finish().map_err(projection_key_storage_error)?;
-        validate_projection_state_structure(&key, &measures)?;
+        validate_projection_state_structure_with_means(&key, &measures, &mean_accumulators)?;
+        validate_mean_accumulators(&measures, &mean_accumulators)?;
         Ok(Self {
             key,
             measures,
             last_changed_sequence,
+            mean_accumulators,
         })
     }
 
@@ -615,12 +659,24 @@ impl StructurallyDecodedProjectionStateV1 {
         self.last_changed_sequence
     }
 
+    /// Borrows the persisted exact mean accumulators (`ADR-0360`).
+    #[must_use]
+    pub fn mean_accumulators(&self) -> &[ProjectionMeanAccumulatorV1] {
+        &self.mean_accumulators
+    }
+
     /// Consumes the structural row and validates it against the exact schema.
     pub fn into_checked(
         self,
         schema: &CheckedProjectionSchema,
     ) -> Result<StoredProjectionStateV1, StorageValueError> {
-        StoredProjectionStateV1::new(schema, self.key, self.measures, self.last_changed_sequence)
+        StoredProjectionStateV1::new_with_mean_accumulators(
+            schema,
+            self.key,
+            self.measures,
+            self.last_changed_sequence,
+            self.mean_accumulators,
+        )
     }
 
     /// Re-keys the structural row to a new generation while preserving its parts.
@@ -628,12 +684,13 @@ impl StructurallyDecodedProjectionStateV1 {
         self,
         generation: ProjectionGeneration,
     ) -> Result<Self, StorageValueError> {
-        Self::from_stored_parts(
+        Self::from_stored_parts_with_mean_accumulators(
             self.key.identity().clone(),
             generation,
             self.key.components().to_vec(),
             self.measures,
             self.last_changed_sequence,
+            self.mean_accumulators,
         )
     }
 }
@@ -691,22 +748,36 @@ pub struct ProjectionRowUpdateV1 {
     key: ProjectionGroupKey,
     prior: ProjectionRowPrior,
     measures: CanonicalRecord,
+    mean_accumulators: Vec<ProjectionMeanAccumulatorV1>,
 }
 
 impl ProjectionRowUpdateV1 {
-    /// Constructs a schema-validated row update.
+    /// Constructs a schema-validated row update without mean accumulators.
     pub fn new(
         schema: &CheckedProjectionSchema,
         key: ProjectionGroupKey,
         prior: ProjectionRowPrior,
         measures: CanonicalRecord,
     ) -> Result<Self, StorageValueError> {
+        Self::new_with_mean_accumulators(schema, key, prior, measures, Vec::new())
+    }
+
+    /// Constructs a schema-validated row update with exact mean accumulators (`ADR-0360`).
+    pub fn new_with_mean_accumulators(
+        schema: &CheckedProjectionSchema,
+        key: ProjectionGroupKey,
+        prior: ProjectionRowPrior,
+        measures: CanonicalRecord,
+        mean_accumulators: Vec<ProjectionMeanAccumulatorV1>,
+    ) -> Result<Self, StorageValueError> {
         schema.validate_group_key(&key)?;
         schema.validate_measure_record(&measures)?;
+        validate_mean_accumulators(&measures, &mean_accumulators)?;
         Ok(Self {
             key,
             prior,
             measures,
+            mean_accumulators,
         })
     }
 
@@ -726,6 +797,12 @@ impl ProjectionRowUpdateV1 {
     #[must_use]
     pub const fn measures(&self) -> &CanonicalRecord {
         &self.measures
+    }
+
+    /// Returns exact mean accumulators for this row post-image (`ADR-0360`).
+    #[must_use]
+    pub fn mean_accumulators(&self) -> &[ProjectionMeanAccumulatorV1] {
+        &self.mean_accumulators
     }
 }
 
@@ -886,10 +963,18 @@ fn encode_apply_payload(
     expected_frontier: FrontierPosition,
     updates: &[ProjectionRowUpdateV1],
 ) -> Result<Vec<u8>, StorageValueError> {
+    let has_mean_accumulators = updates
+        .iter()
+        .any(|update| !update.mean_accumulators.is_empty());
+    let codec_version = if has_mean_accumulators {
+        APPLY_CODEC_VERSION_V2
+    } else {
+        APPLY_CODEC_VERSION_V1
+    };
     let identity_bytes = identity.to_canonical_bytes();
     let mut bytes = Vec::new();
     bytes.extend_from_slice(APPLY_PAYLOAD_PREFIX);
-    bytes.extend_from_slice(&APPLY_CODEC_VERSION_V1.to_be_bytes());
+    bytes.extend_from_slice(&codec_version.to_be_bytes());
     push_len(&mut bytes, identity_bytes.len())?;
     bytes.extend_from_slice(&identity_bytes);
     bytes.extend_from_slice(&generation.to_be_bytes());
@@ -916,6 +1001,30 @@ fn encode_apply_payload(
             .map_err(|error| canonical_codec_storage_error(&error))?;
         push_len(&mut bytes, measures.len())?;
         bytes.extend_from_slice(&measures);
+        if has_mean_accumulators {
+            push_count(&mut bytes, update.mean_accumulators.len())?;
+            for acc in &update.mean_accumulators {
+                bytes.extend_from_slice(&acc.measure_field_id().get().to_be_bytes());
+                bytes.push(acc.domain().wire_tag() as u8);
+                match acc.domain() {
+                    ProjectionMeanDomainV1::I64 | ProjectionMeanDomainV1::U64 => {
+                        bytes.push(0);
+                        bytes.push(0);
+                    }
+                    ProjectionMeanDomainV1::Decimal { scale } => {
+                        bytes.push(scale);
+                        bytes.push(0);
+                    }
+                    ProjectionMeanDomainV1::Money { currency, scale } => {
+                        bytes.push(scale);
+                        bytes.push(1);
+                        bytes.extend_from_slice(currency.as_bytes());
+                    }
+                }
+                bytes.extend_from_slice(&acc.total().to_be_signed_bytes());
+                bytes.extend_from_slice(&acc.count().to_be_bytes());
+            }
+        }
         if bytes.len() > MAX_PROJECTION_APPLY_SEMANTIC_BYTES {
             return Err(StorageValueError::LimitExceeded);
         }
@@ -1170,7 +1279,11 @@ fn projection_snapshot_observation_semantic_bytes(
                 return Err(StorageValueError::InvalidShape);
             }
             1usize
-                .checked_add(projection_state_semantic_bytes(row.key(), row.measures())?)
+                .checked_add(projection_state_semantic_bytes_with_means(
+                    row.key(),
+                    row.measures(),
+                    row.mean_accumulators(),
+                )?)
                 .ok_or(StorageValueError::SizeOverflow)
         }
     }
@@ -2792,7 +2905,11 @@ fn projection_write_set_semantic_bytes(
 ) -> Result<usize, StorageValueError> {
     let rows_bytes = rows.iter().try_fold(4usize, |total, row| {
         total
-            .checked_add(projection_state_semantic_bytes(&row.key, &row.measures)?)
+            .checked_add(projection_state_semantic_bytes_with_means(
+                &row.key,
+                &row.measures,
+                &row.mean_accumulators,
+            )?)
             .ok_or(StorageValueError::SizeOverflow)
     })?;
     let marker_key = ProjectionApplyKey::new(identity.clone(), generation, sequence);
@@ -2807,6 +2924,14 @@ fn projection_state_semantic_bytes(
     key: &ProjectionGroupKey,
     measures: &CanonicalRecord,
 ) -> Result<usize, StorageValueError> {
+    projection_state_semantic_bytes_with_means(key, measures, &[])
+}
+
+fn projection_state_semantic_bytes_with_means(
+    key: &ProjectionGroupKey,
+    measures: &CanonicalRecord,
+    mean_accumulators: &[ProjectionMeanAccumulatorV1],
+) -> Result<usize, StorageValueError> {
     let measures =
         encode_canonical_record(measures).map_err(|error| canonical_codec_storage_error(&error))?;
     let identity_generation_and_components = key
@@ -2814,11 +2939,16 @@ fn projection_state_semantic_bytes(
         .len()
         .checked_sub(2)
         .ok_or(StorageValueError::InvalidShape)?;
+    let mean_bytes = mean_accumulators
+        .len()
+        .checked_mul(ProjectionMeanAccumulatorV1::SEMANTIC_BYTES)
+        .ok_or(StorageValueError::SizeOverflow)?;
     checked_projection_sum([
         identity_generation_and_components,
         framed_bytes(measures.len())?,
         8,
         32,
+        mean_bytes,
     ])
 }
 
@@ -2826,8 +2956,16 @@ pub(crate) fn validate_projection_state_structure(
     key: &ProjectionGroupKey,
     measures: &CanonicalRecord,
 ) -> Result<(), StorageValueError> {
+    validate_projection_state_structure_with_means(key, measures, &[])
+}
+
+pub(crate) fn validate_projection_state_structure_with_means(
+    key: &ProjectionGroupKey,
+    measures: &CanonicalRecord,
+    mean_accumulators: &[ProjectionMeanAccumulatorV1],
+) -> Result<(), StorageValueError> {
     validate_projection_bound(
-        projection_state_semantic_bytes(key, measures)?,
+        projection_state_semantic_bytes_with_means(key, measures, mean_accumulators)?,
         MAX_PROJECTION_STATE_SEMANTIC_BYTES,
     )
 }

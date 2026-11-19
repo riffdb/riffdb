@@ -103,6 +103,30 @@ def run(command: list[str], *, cwd: Path = ROOT, stdin_bytes: bytes | None = Non
     return completed.stdout.decode("utf-8", errors="replace")
 
 
+def upload_pypi(packages: list[Path], token: str) -> None:
+    environment = os.environ.copy()
+    environment.pop("PYPI_TOKEN", None)
+    environment.update(TWINE_USERNAME="__token__", TWINE_PASSWORD=token)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "twine",
+            "upload",
+            "--non-interactive",
+            "--skip-existing",
+            *(str(package) for package in packages),
+        ],
+        cwd=ROOT,
+        env=environment,
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if completed.returncode != 0:
+        fail(f"PyPI upload failed (exit status {completed.returncode})")
+
+
 def verify_version_gate(release_tag: str) -> str:
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", release_tag):
         fail(f"release tag {release_tag!r} must match v<major>.<minor>.<patch>")
@@ -737,21 +761,7 @@ def publish_release_registries(
             if auth_modes["pypi"] == "token"
             else mint_pypi_oidc_token(os.environ)
         )
-        run(
-            [
-                sys.executable,
-                "-m",
-                "twine",
-                "upload",
-                "--non-interactive",
-                "--skip-existing",
-                "-u",
-                "__token__",
-                "-p",
-                pypi_token,
-                *(str(pkg) for pkg in pypi_packages),
-            ]
-        )
+        upload_pypi(pypi_packages, pypi_token)
 
         # 6. crates.io Registry
         with tempfile.TemporaryDirectory(prefix="riffdb-crates-pub-") as crate_tmp:
@@ -920,7 +930,38 @@ def mint_pypi_oidc_token(env: Mapping[str, str]) -> str:
     return pypi_token
 
 
+def verify_pypi_upload_custody() -> None:
+    import contextlib
+    from unittest.mock import patch
+
+    token = "synthetic-pypi-release-canary"
+    diagnostics = io.StringIO()
+    observed = {}
+
+    def reject_upload(command: list[str], **options: object) -> subprocess.CompletedProcess:
+        observed["argv"] = command
+        observed["env"] = options.get("env", {})
+        # Model subprocess output containing the credential, even on failure.
+        output = token.encode()
+        return subprocess.CompletedProcess(command, 17, stdout=output, stderr=output)
+
+    with patch("subprocess.run", side_effect=reject_upload), contextlib.redirect_stderr(diagnostics):
+        try:
+            upload_pypi([Path("example.whl")], token)
+        except SystemExit as error:
+            diagnostic = str(error)
+        else:
+            fail("self-test PyPI upload unexpectedly succeeded")
+    if any(token in argument for argument in observed["argv"]):
+        fail("self-test found the PyPI credential in subprocess arguments")
+    if token in diagnostics.getvalue() or token in diagnostic:
+        fail("self-test found the PyPI credential in a failure diagnostic")
+    if observed["env"].get("TWINE_PASSWORD") != token or "17" not in diagnostic:
+        fail("self-test PyPI upload lost the credential or useful failure status")
+
+
 def run_self_test() -> None:
+    verify_pypi_upload_custody()
     scratch_root = Path(os.environ.get("RIFFDB_TMP_ROOT", str(Path.home() / "tmp")))
     scratch_root.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="riffdb-release-publish-selftest-", dir=scratch_root))

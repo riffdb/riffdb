@@ -1478,12 +1478,13 @@ def _report_batch[T](
 ) -> int:
     completed = checkpoint
     contiguous = checkpoint
-    completed_indexes: set[int] = set()
+    succeeded_indexes: set[int] = set()
     for item in sorted(items, key=lambda value: value.index):
         completed += 1
-        completed_indexes.add(item.index)
-        while contiguous in completed_indexes:
-            contiguous += 1
+        if item.error is None and item.result is not None:
+            succeeded_indexes.add(item.index)
+            while contiguous in succeeded_indexes:
+                contiguous += 1
         if progress is not None:
             progress(CommandBatchProgress(completed, total, contiguous))
     return contiguous

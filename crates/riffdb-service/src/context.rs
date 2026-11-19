@@ -331,6 +331,28 @@ impl RequestContext {
         )
     }
 
+    /// Constructs an ordinary authenticated direct HTTP/JSON REST invocation
+    /// (`ADR-0331`, `ADR-0361`) with the closed empty caller-claim set.
+    ///
+    /// Initial authentication does not authorize the request; every operation
+    /// still passes through the shared current-policy safe points.
+    #[must_use]
+    pub const fn from_authenticated_rest_http(
+        request_id: RequestId,
+        principal: AuthenticatedPrincipal,
+        control: RequestControl,
+        trace: Option<TraceContext>,
+    ) -> Self {
+        Self::new(
+            request_id,
+            principal,
+            ServiceIngressKindV1::RestHttp,
+            UntrustedInvocationClaims::new(None, None, None, None, None),
+            control,
+            trace,
+        )
+    }
+
     /// Attaches process-local observation context retained by the transport.
     /// This changes no claims, principal, cancellation, deadline or authority.
     #[must_use]

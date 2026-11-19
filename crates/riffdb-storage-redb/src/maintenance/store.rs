@@ -942,15 +942,18 @@ impl RedbMaintenanceStorage {
         let target_format_marker = crate::durable_format_marker_path(&self.database_file);
         self.hit(RedbMaintenanceFailpoint::BeforeTargetPublication, false)?;
         remove_regular_file_if_present(&target_format_marker)?;
+        // Discard any replaced derived sidecar before publishing the new
+        // database and format marker so a crash after marker publication can
+        // never expose stale derived state paired with the new database (F-65).
+        crate::store::discard_replaced_derived_sidecar(&self.database_file)?;
         self.database_parent_guard.sync()?;
         fs::rename(&stage, &self.database_file).map_err(io_unavailable)?;
-        fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
-        crate::store::discard_replaced_derived_sidecar(&self.database_file)?;
         let stage_derived = crate::store::derived_store_path(&stage);
         if stage_derived.try_exists().map_err(io_unavailable)? {
             let target_derived = crate::store::derived_store_path(&self.database_file);
             fs::rename(&stage_derived, &target_derived).map_err(io_unavailable)?;
         }
+        fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
         let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
         if stage_locator.try_exists().map_err(io_unavailable)? {
             let target_locator =
@@ -1371,6 +1374,88 @@ impl RedbMaintenanceStorage {
         )?;
         self.verify_path_ownership()?;
         Ok(stage)
+    }
+
+    /// Opens an immutable read-only authorization snapshot of a named backup
+    /// artifact without copying or staging any files.
+    #[doc(hidden)]
+    pub fn open_backup_authorization_snapshot(
+        &self,
+        backup_name: &BackupNameV1,
+    ) -> Result<(riffdb_types::DatabaseId, crate::RedbOwnedSnapshot), StorageError> {
+        self.verify_path_ownership()?;
+        let backup_directory = self.named_backup_directory(backup_name);
+        let pinned = PinnedDirectory::open(&backup_directory)?;
+        pinned.verify()?;
+        let (manifest, _) = crate::backup::read_backup_manifest_binding(&backup_directory)?;
+        pinned.verify()?;
+        let file = pinned
+            .open_file(OsStr::new(crate::backup::DATABASE_ARTIFACT_FILE_NAME))?
+            .into_std();
+        let database = super::archive_backup::owned_read_only_database(&file)?;
+        let read = redb::ReadableDatabase::begin_read(&**database)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let database_id = crate::administration::read_database_id_readonly(&read)?;
+        if database_id != manifest.database_id() {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        pinned.verify()?;
+        let root = crate::checkpoint_root::CheckpointRootOwner::new(
+            crate::checkpoint_root::CheckpointRoot::new(read, 0)?
+                .retain_engine_and_history(database, None),
+        );
+        Ok((
+            database_id,
+            crate::RedbOwnedSnapshot::from_read_access(crate::store::RedbReadAccess::Durable(root)),
+        ))
+    }
+
+    /// Opens an immutable read-only authorization snapshot of the configured
+    /// target database when it is present and readable. Returns `Ok(None)` when
+    /// the target database is absent, empty, or unreadable (disaster recovery).
+    #[doc(hidden)]
+    pub fn open_configured_target_authorization_snapshot(
+        &self,
+    ) -> Result<Option<(riffdb_types::DatabaseId, crate::RedbOwnedSnapshot)>, StorageError> {
+        self.verify_path_ownership()?;
+        let Some(parent) = self.database_file.parent() else {
+            return Ok(None);
+        };
+        let Some(file_name) = self.database_file.file_name() else {
+            return Ok(None);
+        };
+        let Ok(pinned) = PinnedDirectory::open(parent) else {
+            return Ok(None);
+        };
+        if pinned.verify().is_err() {
+            return Ok(None);
+        }
+        let Ok(file) = pinned.open_file(file_name) else {
+            return Ok(None);
+        };
+        let file = file.into_std();
+        let Ok(database) = super::archive_backup::owned_read_only_database(&file) else {
+            return Ok(None);
+        };
+        let Ok(read) = redb::ReadableDatabase::begin_read(&**database) else {
+            return Ok(None);
+        };
+        let Ok(database_id) = crate::administration::read_database_id_readonly(&read) else {
+            return Ok(None);
+        };
+        let Ok(checkpoint) = crate::checkpoint_root::CheckpointRoot::new(read, 0) else {
+            return Ok(None);
+        };
+        if pinned.verify().is_err() {
+            return Ok(None);
+        }
+        let root = crate::checkpoint_root::CheckpointRootOwner::new(
+            checkpoint.retain_engine_and_history(database, None),
+        );
+        Ok(Some((
+            database_id,
+            crate::RedbOwnedSnapshot::from_read_access(crate::store::RedbReadAccess::Durable(root)),
+        )))
     }
 
     /// Native complete-proof construction for the ordinary server recovery driver.

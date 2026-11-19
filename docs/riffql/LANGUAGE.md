@@ -211,6 +211,9 @@ applies global order, limit, and cursor selection after merging the selected
 partitions. See [Bounded partition-set queries](PARTITION-SET-QUERIES.md) for
 the complete locality, scale, authorization, candidate, and cursor rules.
 
+A RiffQL type can nest at most 32 `Set<…>` wrappers. The parser reports
+`NestingTooDeep` at the opening angle bracket of the first excess wrapper.
+
 For same-partition batch lookups (`field in $ids`), `Set<Entity.field>` defaults
 to a `200`-item bound and `Set<Entity.field, MAX>` (`1..=65535`) declares an
 explicit single-snapshot bound matched by `take`. When all primary-key fields
@@ -490,6 +493,11 @@ event projections (`projection <Name>`) and scalar columnar projections
      `<=`, `<`).
    - Group-key components and declared measures (`count`, `sum`, `min`, `max`,
      `mean`) are projected as ordinary typed RiffQL fields.
+   - Materialized event projections whose source event declares a
+     `policy_anchor` to a row-policy-protected entity fail closed with
+     `AuthorizationDenied` for row-policy-bound callers until a policy-safe
+     event-projection provider exists; unprotected event projections remain
+     readable.
 2. **Scalar columnar projections (`source projected <ColumnarProjectionName>`)**:
    - Requires `freshness available`, `freshness bounded max_lag_ms N`, or
      `freshness causal inherit_session_commit true max_wait_ms N`.

@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package riffdb.storage.v1;
+
+import "riffdb/storage/v1/consumer_v1.proto";
+
+// Versioned principal scope for row-policy-protected durable consumers.
+// StoredEventConsumerV1 remains frozen and readable/writable for unprotected
+// V1 consumers.
+message EventConsumerPrincipalScopeV1 {
+  string principal_id = 1;
+  uint32 actor_kind = 2;
+}
+
+message StoredEventConsumerV2 {
+  StoredEventConsumerV1 consumer = 1;
+  EventConsumerPrincipalScopeV1 principal = 2;
+}

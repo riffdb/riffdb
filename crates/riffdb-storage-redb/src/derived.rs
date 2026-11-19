@@ -1117,11 +1117,12 @@ pub(crate) fn projection_post_image(
     request: &ProjectionApplyRequestV1,
     update: &riffdb_storage_api::ProjectionRowUpdateV1,
 ) -> Result<StoredProjectionStateV1, StorageError> {
-    StoredProjectionStateV1::new(
+    StoredProjectionStateV1::new_with_mean_accumulators(
         request.schema(),
         update.key().clone(),
         update.measures().clone(),
         request.sequence(),
+        update.mean_accumulators().to_vec(),
     )
     .map_err(request_value_error)
 }

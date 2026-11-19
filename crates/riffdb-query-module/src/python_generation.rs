@@ -18,7 +18,7 @@ use crate::generation::{
     workflow_revision_bindings, workflow_success_outcome_name,
 };
 use crate::template_generation::{
-    generate_canonical_generation_model, render_python_client_header,
+    generate_canonical_generation_model, go_python_string_literal, render_python_client_header,
 };
 
 /// Source symbol responsible for one Python name collision.
@@ -480,6 +480,8 @@ pub(crate) fn python_generation_model(module: &QueryModule, contract: &ContractB
                             "name": python_identifier(parameter.name()),
                             "type": value_type,
                             "defaulted": defaulted,
+                            "omit_none": parameter.has_default()
+                                && !matches!(parameter.value_type(), NamedTypeSchema::Optional(_)),
                         }),
                         parameter.name(),
                     )
@@ -583,8 +585,8 @@ pub(crate) fn python_generation_model(module: &QueryModule, contract: &ContractB
                 json!({
                     "identity_constant": format!("{prefix}_{field_constant}_MODEL_IDENTITY"),
                     "version_constant": format!("{prefix}_{field_constant}_MODEL_VERSION"),
-                    "model_identity": format!("{:?}", facade.model_identity),
-                    "model_version": format!("{:?}", facade.model_version),
+                    "model_identity": go_python_string_literal(&facade.model_identity),
+                    "model_version": go_python_string_literal(&facade.model_version),
                     "function": python_identifier(&format!("{}_for_{}", command.name(), facade.vector_field_name)),
                     "arguments": command.input().record().fields().iter().filter(|field| {
                         field.name() != facade.model_input_name && field.name() != facade.version_input_name

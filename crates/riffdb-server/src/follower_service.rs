@@ -22,6 +22,7 @@ pub(crate) struct FollowerEpochVoteConfig {
     pub(crate) voter_hold_id: ReplicationSourceHoldIdV1,
     pub(crate) maintenance_storage: SharedMaintenanceStorage,
     pub(crate) promised_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) voter_exclusion: Option<Arc<crate::replication_source::VoterExclusionFence>>,
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +119,7 @@ struct FollowerEpochVoteService {
     voter_hold_id: ReplicationSourceHoldIdV1,
     maintenance_storage: SharedMaintenanceStorage,
     promised_epoch: Arc<std::sync::atomic::AtomicU64>,
+    voter_exclusion: Option<Arc<crate::replication_source::VoterExclusionFence>>,
 }
 
 impl FollowerEpochVoteService {
@@ -134,6 +136,7 @@ impl FollowerEpochVoteService {
             voter_hold_id: config.voter_hold_id,
             maintenance_storage: config.maintenance_storage,
             promised_epoch: config.promised_epoch,
+            voter_exclusion: config.voter_exclusion,
         }
     }
 }
@@ -155,6 +158,7 @@ impl ReplicationEpochVoteHandler for FollowerEpochVoteService {
         let voter_hold_id = self.voter_hold_id;
         let storage = self.maintenance_storage.clone();
         let promised_epoch = Arc::clone(&self.promised_epoch);
+        let voter_exclusion = self.voter_exclusion.clone();
         Box::pin(async move {
             match policy.authorize_replication(&principal) {
                 Ok(ReplicationDecision::Allow(_)) => {}
@@ -199,29 +203,36 @@ impl ReplicationEpochVoteHandler for FollowerEpochVoteService {
                 let proposed = request.proposed_epoch();
                 let candidate_pos = request.candidate_applied();
                 let up_to_date = candidate_pos.is_at_least_as_up_to_date_as(voter_applied);
-                let (granted, effective_epoch) = if !up_to_date || proposed < current_promised {
-                    (false, current_promised.max(proposed))
-                } else {
-                    let ok = owner
-                        .ordinary_ref()
-                        .persist_promised_leadership_epoch(proposed, target.hold_id())
-                        .map_err(|_| PublicError::storage_unavailable())?;
-                    if ok {
-                        promised_epoch
-                            .fetch_max(proposed.get(), std::sync::atomic::Ordering::SeqCst);
-                        (true, proposed)
+                let excluded = voter_exclusion.as_ref().is_some_and(|fence| {
+                    fence.is_vote_excluded(proposed.get(), std::time::Instant::now())
+                });
+                let (granted, effective_epoch) =
+                    if excluded || !up_to_date || proposed < current_promised {
+                        (false, current_promised.max(proposed))
                     } else {
-                        let refreshed = owner
+                        let ok = owner
                             .ordinary_ref()
-                            .read_promised_leadership_epoch()
-                            .map_err(|_| PublicError::storage_unavailable())?
-                            .map(|(e, _)| e)
-                            .unwrap_or(current_promised);
-                        promised_epoch
-                            .fetch_max(refreshed.get(), std::sync::atomic::Ordering::SeqCst);
-                        (false, refreshed.max(proposed))
-                    }
-                };
+                            .persist_promised_leadership_epoch(proposed, target.hold_id())
+                            .map_err(|_| PublicError::storage_unavailable())?;
+                        if ok {
+                            promised_epoch
+                                .fetch_max(proposed.get(), std::sync::atomic::Ordering::SeqCst);
+                            if let Some(fence) = &voter_exclusion {
+                                fence.record_promised_epoch(proposed.get());
+                            }
+                            (true, proposed)
+                        } else {
+                            let refreshed = owner
+                                .ordinary_ref()
+                                .read_promised_leadership_epoch()
+                                .map_err(|_| PublicError::storage_unavailable())?
+                                .map(|(e, _)| e)
+                                .unwrap_or(current_promised);
+                            promised_epoch
+                                .fetch_max(refreshed.get(), std::sync::atomic::Ordering::SeqCst);
+                            (false, refreshed.max(proposed))
+                        }
+                    };
                 let effective_epoch = LeadershipEpochV1::new(
                     effective_epoch
                         .get()
@@ -729,9 +740,16 @@ impl FollowerOperationalStatus {
                 // ADR-0203: the member is present in authenticated health. A
                 // follower's startup always takes the complete path and runs no
                 // background scrub, so its member honestly stays pending.
-                snapshot.with_storage_scrub(riffdb_service::StorageScrubHealth::new(
-                    riffdb_service::StorageScrubHealthState::Pending,
-                )?)
+                let lineage = view.history().lineage();
+                snapshot
+                    .with_database_lineage(
+                        lineage.database_id(),
+                        lineage.history_incarnation(),
+                        lineage.leadership_epoch(),
+                    )
+                    .with_storage_scrub(riffdb_service::StorageScrubHealth::new(
+                        riffdb_service::StorageScrubHealthState::Pending,
+                    )?)
             })
             .map_err(|_| OperationalStatusError::Integrity)
         });

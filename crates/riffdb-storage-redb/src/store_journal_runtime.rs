@@ -8,6 +8,16 @@ enum JournalRuntimePurpose {
     GracefulClose,
 }
 
+struct JournalRotationFailureFence<'a>(Option<&'a SharedRedb>);
+
+impl Drop for JournalRotationFailureFence<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0 {
+            shared.fence_writes();
+        }
+    }
+}
+
 impl SharedRedb {
     pub(super) fn journal_runtime(
         &self,
@@ -452,9 +462,13 @@ impl SharedRedb {
         let runtime = runtime_guard
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        // No writer may treat the vacant slot as an empty journal after a
+        // failed rotation. Reopen resolves which extent owns the prefix.
+        let mut failure_fence = JournalRotationFailureFence(Some(self));
         drop(runtime_guard);
         if Arc::strong_count(&runtime.lane) != 1 {
             self.restore_journal_runtime(runtime)?;
+            failure_fence.0 = None;
             return Ok(());
         }
         drop(runtime.lane);
@@ -467,7 +481,6 @@ impl SharedRedb {
             .try_exists(&checkpoint_path)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
         {
-            self.fence_writes();
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
         let covered_overlay = covered_view.overlay();
@@ -475,7 +488,6 @@ impl SharedRedb {
         if covered_overlay.transition_count() != runtime.suffix_transitions
             || covered_overlay.encoded_frame_bytes() != runtime.suffix_bytes
         {
-            self.fence_writes();
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let batch = JournalCheckpointBatch {
@@ -616,10 +628,10 @@ impl SharedRedb {
                 checkpoint.completion = None;
                 checkpoint.result = Some(Err(error.clone()));
             }
-            self.fence_writes();
             return Err(error);
         }
         self.mutation_gate.clear_source_checkpoint_request()?;
+        failure_fence.0 = None;
         Ok(())
     }
 }

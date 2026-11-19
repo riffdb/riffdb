@@ -178,57 +178,62 @@ contract-level `saga`:
 
 ```riff
 saga CheckoutOrder {
-  execution_role CheckoutOrchestrator
-  input idempotency_key: string<64>
+  partition_by order_id
+  input idempotency_key: string<128>
+  input saga_id: uuid
   input order_id: u64
   input sku: u64
   input user_id: u64
   input quantity: u64
   input amount: u64
+  input reject_order: bool
   idempotency_key idempotency_key
+  execution_role CheckoutOrchestrator
 
-  step reserve = invoke ReserveInventory {
-    sku: sku,
-    quantity: quantity,
-    order_id: order_id
-  } compensate ReleaseInventory {
-    sku: sku,
-    quantity: quantity,
-    order_id: order_id
-  } on {
-    Reserved(r) => effectful continue
-    OutOfStock(e) => no_effect abort OutOfStockAbort { requested: quantity }
+  step reserve {
+    command ReserveInventory(idempotency_key, sku, quantity)
+    compensate ReleaseInventory(idempotency_key, sku, reserve.reserved_qty)
+    on Reserved (effectful) => next charge
+    on OutOfStock (no_effect) => abort OrderOutOfStock { order_id: order_id }
+    on MissingInventory (no_effect) => abort OrderOutOfStock { order_id: order_id }
   }
 
-  step charge = invoke ChargeWallet {
-    user_id: user_id,
-    amount: amount,
-    order_id: order_id
-  } compensate RefundWallet {
-    user_id: user_id,
-    amount: amount,
-    order_id: order_id
-  } on {
-    Charged(c) => effectful continue
-    InsufficientFunds(e) => no_effect compensate PaymentDeclined { needed: amount }
+  step charge {
+    command ChargeWallet(idempotency_key, user_id, amount)
+    compensate RefundWallet(idempotency_key, user_id, charge.charged_amount)
+    on Charged (effectful) => next confirm
+    on InsufficientFunds (no_effect) => compensate OrderRolledBack { order_id: order_id }
+    on MissingWallet (no_effect) => compensate OrderRolledBack { order_id: order_id }
   }
 
-  step confirm = invoke ConfirmOrder {
-    order_id: order_id,
-    reservation_code: reserve.Reserved.code,
-    receipt_code: charge.Charged.receipt
-  } on {
-    Confirmed(o) => effectful complete OrderCompleted {
-      order_id: order_id,
-      reservation_code: reserve.Reserved.code,
-      receipt_code: charge.Charged.receipt
+  step confirm {
+    command ConfirmOrder(
+      idempotency_key,
+      order_id,
+      sku,
+      user_id,
+      quantity,
+      amount,
+      reject_order
+    )
+    on Confirmed (effectful) => complete OrderCompleted {
+      order_id: confirm.order_id,
+      charged_amount: charge.charged_amount
     }
-    OrderRejected(e) => no_effect compensate OrderRejectedCompensated {
+    on OrderRejected (no_effect) => compensate OrderRolledBack {
+      order_id: order_id
+    }
+    on OrderAlreadyExists (no_effect) => compensate OrderRolledBack {
       order_id: order_id
     }
   }
 }
 ```
+
+Generated Go, Python, and TypeScript saga starts require a caller-owned
+idempotency key. Retain it with the start input so a retry after an uncertain
+outcome can recover the same saga. A saga identifier reserved by a different
+admission returns the same key-reuse refusal as conflicting start input.
 
 ### Static safety and compensation rules
 
@@ -236,12 +241,12 @@ saga CheckoutOrder {
   strict topological order with no loops, recursion, or wall-clock sleeps.
 - **Exhaustive outcome routing**: Every `step` must match every outcome variant
   of its forward command, classify the branch as `effectful` or `no_effect`,
-  and choose an explicit transition (`continue`, `complete`, `compensate`,
+  and choose an explicit transition (`next <step>`, `complete`, `compensate`,
   `abort`, or `abort_uncompensated`).
 - **Compiler-verified disposition**: A branch that mutates entities, emits
   domain events, or enqueues outbox messages cannot be marked `no_effect`, and
   a pure zero-mutation rejection outcome cannot be marked `effectful`.
-- **Reverse LIFO compensation**: Every step that has an `effectful continue`
+- **Reverse LIFO compensation**: Every step that has an `(effectful) => next <step>`
   branch must declare a `compensate <Command>` block whenever any subsequent
   step can trigger `compensate`. Compensation runs in strict reverse order over
   previously committed `effectful` steps only.
@@ -255,6 +260,10 @@ Under Standard durability, saga admission, lease claims, and fenced state
 updates use the group durability journal. Each acknowledged update carries
 its Changelog V3 receipt and can be recovered before the next redb checkpoint.
 Hardened durability commits those updates directly to redb.
+
+The daemon reports `saga_worker` if the recovery worker cannot start. During
+operation, the worker logs the stage of a failed pass and retries on its normal
+polling schedule. Worker diagnostics carry no saga identities or payloads.
 
 ### Invoking, awaiting, cancelling, and resuming sagas
 
@@ -272,6 +281,11 @@ riffdb saga await --saga-id 018f0000-0000-7000-8000-010203040506 --await-millis 
 riffdb saga cancel --saga-id 018f0000-0000-7000-8000-010203040506
 riffdb saga resume --saga-id 018f0000-0000-7000-8000-010203040506
 ```
+
+A saga with a known failed compensation remains in `CompensationFailed` when
+cancelled or resumed. Both operations return the same retained failure and
+step ledger. The compensating command has a fixed idempotency identity, which
+resolves to its recorded outcome.
 
 Wait windows are bounded (`<= 30,000 ms`). If a saga is still running when the
 wait window elapses—or if a client disconnects—the saga continues executing

@@ -183,6 +183,11 @@ pub(crate) async fn execute_switchover(
         new_source_trust_root_path: String::new(),
         new_source_credential_path: String::new(),
     };
+    eprintln!(
+        "switchover fence_operation_id={} operation_id={}",
+        format_uuid_v7(&fence_operation_id),
+        format_uuid_v7(&operation_id),
+    );
     let phase1_receipt = match primary_client
         .demote_primary_to_follower(phase1_req, &primary_meta)
         .await

@@ -228,7 +228,9 @@ struct DirectTlsMcpListener {
     acceptor: tokio_rustls::TlsAcceptor,
     handshake_timeout: Duration,
     idle_timeout: Duration,
+    pre_auth_timeout: Duration,
     permits: Arc<tokio::sync::Semaphore>,
+    pre_auth_permits: Arc<tokio::sync::Semaphore>,
     maximum_handshakes: usize,
     handshakes: FuturesUnordered<DirectTlsMcpHandshake>,
     accept_backoff: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -249,7 +251,11 @@ impl DirectTlsMcpListener {
             acceptor,
             handshake_timeout,
             idle_timeout,
+            pre_auth_timeout: crate::connection_auth::pre_auth_timeout(idle_timeout),
             permits: Arc::new(tokio::sync::Semaphore::new(maximum_connections)),
+            pre_auth_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::connection_auth::pre_auth_slot_limit(maximum_connections),
+            )),
             maximum_handshakes: maximum_connections,
             handshakes: FuturesUnordered::new(),
             accept_backoff: None,
@@ -261,9 +267,18 @@ impl DirectTlsMcpListener {
 struct PermittedTlsStream {
     inner: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    auth: Arc<crate::connection_auth::ConnectionAuthState>,
     idle_timeout: Duration,
     read_idle: Pin<Box<tokio::time::Sleep>>,
     write_idle: Pin<Box<tokio::time::Sleep>>,
+    pre_auth_read: Pin<Box<tokio::time::Sleep>>,
+    pre_auth_write: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl PermittedTlsStream {
+    fn auth_state(&self) -> Arc<crate::connection_auth::ConnectionAuthState> {
+        Arc::clone(&self.auth)
+    }
 }
 
 impl tokio::io::AsyncRead for PermittedTlsStream {
@@ -272,6 +287,12 @@ impl tokio::io::AsyncRead for PermittedTlsStream {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
+        if !self.auth.is_authenticated() && self.pre_auth_read.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-authentication deadline elapsed",
+            )));
+        }
         if self.read_idle.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -295,6 +316,12 @@ impl tokio::io::AsyncWrite for PermittedTlsStream {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        if !self.auth.is_authenticated() && self.pre_auth_write.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-authentication deadline elapsed",
+            )));
+        }
         if self.write_idle.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -333,6 +360,12 @@ impl tokio::io::AsyncWrite for PermittedTlsStream {
         cx: &mut std::task::Context<'_>,
         buffers: &[io::IoSlice<'_>],
     ) -> std::task::Poll<io::Result<usize>> {
+        if !self.auth.is_authenticated() && self.pre_auth_write.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-authentication deadline elapsed",
+            )));
+        }
         if self.write_idle.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -366,27 +399,44 @@ impl axum::serve::Listener for DirectTlsMcpListener {
                     match self.tcp.poll_accept(context) {
                         Poll::Ready(Ok((tcp_stream, peer_addr))) => {
                             let _ = tcp_stream.set_nodelay(true);
-                            let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+                            let (Ok(permit), Ok(pre_auth_permit)) = (
+                                Arc::clone(&self.permits).try_acquire_owned(),
+                                Arc::clone(&self.pre_auth_permits).try_acquire_owned(),
+                            ) else {
                                 drop(tcp_stream);
                                 continue;
                             };
                             let acceptor = self.acceptor.clone();
                             let timeout = self.handshake_timeout;
                             let idle_timeout = self.idle_timeout;
+                            let pre_auth_timeout = self.pre_auth_timeout;
                             self.handshakes.push(Box::pin(async move {
                                 match tokio::time::timeout(timeout, acceptor.accept(tcp_stream))
                                     .await
                                 {
-                                    Ok(Ok(tls_stream)) => Some((
-                                        PermittedTlsStream {
-                                            inner: tls_stream,
-                                            _permit: permit,
-                                            idle_timeout,
-                                            read_idle: Box::pin(tokio::time::sleep(idle_timeout)),
-                                            write_idle: Box::pin(tokio::time::sleep(idle_timeout)),
-                                        },
-                                        peer_addr,
-                                    )),
+                                    Ok(Ok(tls_stream)) => {
+                                        let pre_auth_deadline =
+                                            tokio::time::Instant::now() + pre_auth_timeout;
+                                        Some((
+                                            PermittedTlsStream {
+                                                inner: tls_stream,
+                                                _permit: permit,
+                                                auth: crate::connection_auth::ConnectionAuthState::unauthenticated(
+                                                    pre_auth_permit,
+                                                ),
+                                                idle_timeout,
+                                                read_idle: Box::pin(tokio::time::sleep(idle_timeout)),
+                                                write_idle: Box::pin(tokio::time::sleep(idle_timeout)),
+                                                pre_auth_read: Box::pin(tokio::time::sleep_until(
+                                                    pre_auth_deadline,
+                                                )),
+                                                pre_auth_write: Box::pin(tokio::time::sleep_until(
+                                                    pre_auth_deadline,
+                                                )),
+                                            },
+                                            peer_addr,
+                                        ))
+                                    }
                                     Ok(Err(_)) | Err(_) => None,
                                 }
                             }));
@@ -413,15 +463,21 @@ impl axum::serve::Listener for DirectTlsMcpListener {
     }
 }
 
-#[derive(Clone, Copy)]
-struct McpPeerAddr(SocketAddr);
+#[derive(Clone)]
+struct McpPeerAddr {
+    peer: SocketAddr,
+    auth: Option<Arc<crate::connection_auth::ConnectionAuthState>>,
+}
 
 impl
     axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
     for McpPeerAddr
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Self(*stream.remote_addr())
+        Self {
+            peer: *stream.remote_addr(),
+            auth: None,
+        }
     }
 }
 
@@ -429,7 +485,10 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Dire
     for McpPeerAddr
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, DirectTlsMcpListener>) -> Self {
-        Self(*stream.remote_addr())
+        Self {
+            peer: *stream.remote_addr(),
+            auth: Some(stream.io().auth_state()),
+        }
     }
 }
 
@@ -744,7 +803,7 @@ impl fmt::Debug for HostedMcp {
 
 async fn proxy(
     State(routes): State<HostedMcpRoutes>,
-    ConnectInfo(McpPeerAddr(peer)): ConnectInfo<McpPeerAddr>,
+    ConnectInfo(McpPeerAddr { peer, auth }): ConnectInfo<McpPeerAddr>,
     request: Request<Body>,
 ) -> Response<Body> {
     let mut values = request.headers().get_all(DATABASE_METADATA_KEY).iter();
@@ -780,7 +839,7 @@ async fn proxy(
             .body(Body::empty())
             .expect("the static MCP peer rejection response is valid");
     };
-    match connection.call(request).await {
+    match crate::connection_auth::scope_connection_auth(auth, connection.call(request)).await {
         Ok(response) => response.map(Body::new),
         Err(never) => match never {},
     }

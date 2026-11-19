@@ -244,7 +244,7 @@ impl BootstrapServiceAuditStartV1 {
         targets: ServiceAuditTargetsV1,
         approval_id: Option<ApprovalId>,
     ) -> Result<Self, StorageValueError> {
-        if matches!(ingress, ServiceIngressKindV1::McpHttp) {
+        if ingress.is_hosted_http() {
             return Err(StorageValueError::InvalidShape);
         }
         let fixed = service_audit_semantic_bytes(
@@ -910,8 +910,7 @@ fn validate_stored_service_audit_shape(
     else {
         return Err(StorageValueError::InvalidShape);
     };
-    if operation != ServiceOperationV1::CreateCapability || ingress == ServiceIngressKindV1::McpHttp
-    {
+    if operation != ServiceOperationV1::CreateCapability || ingress.is_hosted_http() {
         return Err(StorageValueError::InvalidShape);
     }
 

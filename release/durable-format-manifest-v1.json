@@ -27,7 +27,7 @@
   "writable_format_upgrade_receipt_versions": [1],
   "readable_format_marker_versions": [1, 2],
   "writable_format_marker_versions": [2],
-  "record_registry_digest": "d24373d700c28b6345781e328d1dac37b599d19d6cad55d620151ec58a4f75d2",
+  "record_registry_digest": "188b2aeb06c78f14cc7fe183222198e0784871685ffd734411edb3d08cad9d37",
   "readable_records": [
     {"record_type":"riffdb.storage.v1.StoredStorageFormatVersionV1","tag":1,"revision":1,"schema_hash":"07371c0b9eba9bfcad3118b345064b3d33a20a13641c6bde017e5c99dc6020ab"},
     {"record_type":"riffdb.storage.v1.StoredDatabaseIdentityV1","tag":2,"revision":1,"schema_hash":"de6f4f35fa52ca7664a85d9ffaa0041c506f3c5eb22632ba0ecd757dc6df1dea"},
@@ -156,7 +156,10 @@
     {"record_type":"riffdb.storage.v1.StoredPrimaryFenceAdministrationV2","tag":77,"revision":2,"schema_hash":"e5bc3a364affa9e3d7f7a7a0c8dd81d3650b6b0d399258e135763ee2446a7cde"},
     {"record_type":"riffdb.storage.v1.StoredPromotionAdministrationV2","tag":78,"revision":2,"schema_hash":"6238dfeaba7a4611b87607223140b1d3a8f6cfe4492e894138dac345d5b3bfd4"},
     {"record_type":"riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1","tag":85,"revision":1,"schema_hash":"fb15da2c957b7d07d6bcb7f50c96f15759f1920aaf3dd803312a98af2f1524c6"},
-    {"record_type":"riffdb.storage.v1.StoredSourceInheritanceAdministrationV1","tag":86,"revision":1,"schema_hash":"388644430fdcb66ab0fee8362dd894172e15ea65007b8acdf5d09678ed49da69"}
+    {"record_type":"riffdb.storage.v1.StoredSourceInheritanceAdministrationV1","tag":86,"revision":1,"schema_hash":"388644430fdcb66ab0fee8362dd894172e15ea65007b8acdf5d09678ed49da69"},
+    {"record_type":"riffdb.storage.v1.StoredEventConsumerV2","tag":45,"revision":2,"schema_hash":"7298ebea846a8b1706c1ed12f18912174e6b10c57f862b182be20c815f0f8a43"},
+    {"record_type":"riffdb.storage.v1.ServiceAuditRecordV4","tag":22,"revision":4,"schema_hash":"244e2188ac2360f6fe53ff6beeec52147a34cfcf22a7b737a7ddd64e5282bf8c"},
+    {"record_type":"riffdb.storage.v1.StoredProjectionStateV2","tag":24,"revision":2,"schema_hash":"6503657cdb66bd6a9301450c6853bb1a3cb72a645d3049713441564170d38726"}
   ],
   "writable_records": [
     {"record_type":"riffdb.storage.v1.StoredStorageFormatVersionV1","tag":1,"revision":1,"schema_hash":"07371c0b9eba9bfcad3118b345064b3d33a20a13641c6bde017e5c99dc6020ab"},
@@ -263,9 +266,12 @@
     {"record_type":"riffdb.storage.v1.StoredPrimaryFenceAdministrationV2","tag":77,"revision":2,"schema_hash":"e5bc3a364affa9e3d7f7a7a0c8dd81d3650b6b0d399258e135763ee2446a7cde"},
     {"record_type":"riffdb.storage.v1.StoredPromotionAdministrationV2","tag":78,"revision":2,"schema_hash":"6238dfeaba7a4611b87607223140b1d3a8f6cfe4492e894138dac345d5b3bfd4"},
     {"record_type":"riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1","tag":85,"revision":1,"schema_hash":"fb15da2c957b7d07d6bcb7f50c96f15759f1920aaf3dd803312a98af2f1524c6"},
-    {"record_type":"riffdb.storage.v1.StoredSourceInheritanceAdministrationV1","tag":86,"revision":1,"schema_hash":"388644430fdcb66ab0fee8362dd894172e15ea65007b8acdf5d09678ed49da69"}
+    {"record_type":"riffdb.storage.v1.StoredSourceInheritanceAdministrationV1","tag":86,"revision":1,"schema_hash":"388644430fdcb66ab0fee8362dd894172e15ea65007b8acdf5d09678ed49da69"},
+    {"record_type":"riffdb.storage.v1.StoredEventConsumerV2","tag":45,"revision":2,"schema_hash":"7298ebea846a8b1706c1ed12f18912174e6b10c57f862b182be20c815f0f8a43"},
+    {"record_type":"riffdb.storage.v1.ServiceAuditRecordV4","tag":22,"revision":4,"schema_hash":"244e2188ac2360f6fe53ff6beeec52147a34cfcf22a7b737a7ddd64e5282bf8c"},
+    {"record_type":"riffdb.storage.v1.StoredProjectionStateV2","tag":24,"revision":2,"schema_hash":"6503657cdb66bd6a9301450c6853bb1a3cb72a645d3049713441564170d38726"}
   ],
-  "compatibility_fixture_digest": "617b9cb0bb896114122a1bf29d1b230f770bff90250001f8815dcc3e8005e418",
+  "compatibility_fixture_digest": "6ce73acd737318d1980bbf8839c741407ace5b44b199406656fd7439b72723d7",
   "upgrade_table": "compatibility/release-pairs-v1.json",
   "physical_format_inventory": "compatibility/physical-formats-v1.json",
   "backup_required_before_upgrade": true,

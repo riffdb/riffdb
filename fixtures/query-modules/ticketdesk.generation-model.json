@@ -4215,16 +4215,19 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "project_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "status",
+              "omit_none": false,
               "type": "TicketStatus"
             }
           ],
@@ -4345,16 +4348,19 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "project_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "status",
+              "omit_none": false,
               "type": "TicketStatus"
             }
           ],
@@ -4475,16 +4481,19 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "project_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "status",
+              "omit_none": false,
               "type": "TicketStatus"
             }
           ],
@@ -4561,11 +4570,13 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "ticket_id",
+              "omit_none": false,
               "type": "UUID"
             }
           ],
@@ -4650,11 +4661,13 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "user_id",
+              "omit_none": false,
               "type": "UUID"
             }
           ],
@@ -4733,21 +4746,25 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "ticket_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": true,
               "name": "after",
+              "omit_none": false,
               "type": "str | None"
             },
             {
               "defaulted": true,
               "name": "limit",
+              "omit_none": true,
               "type": "Annotated[int, \"u64\"] | None"
             }
           ],
@@ -4823,26 +4840,31 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "project_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "statuses",
+              "omit_none": false,
               "type": "tuple[TicketStatus, ...]"
             },
             {
               "defaulted": true,
               "name": "after",
+              "omit_none": false,
               "type": "str | None"
             },
             {
               "defaulted": true,
               "name": "limit",
+              "omit_none": true,
               "type": "Annotated[int, \"u64\"] | None"
             }
           ],
@@ -4933,26 +4955,31 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "assignee_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "statuses",
+              "omit_none": false,
               "type": "tuple[TicketStatus, ...]"
             },
             {
               "defaulted": true,
               "name": "after",
+              "omit_none": false,
               "type": "str | None"
             },
             {
               "defaulted": true,
               "name": "limit",
+              "omit_none": true,
               "type": "Annotated[int, \"u64\"] | None"
             }
           ],
@@ -5037,16 +5064,19 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "project_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": true,
               "name": "after",
+              "omit_none": false,
               "type": "str | None"
             }
           ],
@@ -5103,16 +5133,19 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "project_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "status",
+              "omit_none": false,
               "type": "TicketStatus"
             }
           ],
@@ -5207,11 +5240,13 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "ticket_id",
+              "omit_none": false,
               "type": "UUID"
             }
           ],
@@ -5437,16 +5472,19 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "ticket_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": true,
               "name": "comments_after",
+              "omit_none": false,
               "type": "str | None"
             }
           ],
@@ -5669,11 +5707,13 @@
             {
               "defaulted": false,
               "name": "organization_id",
+              "omit_none": false,
               "type": "UUID"
             },
             {
               "defaulted": false,
               "name": "project_id",
+              "omit_none": false,
               "type": "UUID"
             }
           ],
@@ -9981,6 +10021,7 @@
     },
     "typescript": {
       "client": {
+        "close_method": "close",
         "name": "TicketDeskClient",
         "vector_inspections": []
       },

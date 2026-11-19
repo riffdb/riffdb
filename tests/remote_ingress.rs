@@ -107,6 +107,12 @@ fn direct_tls_real_process_acceptance() -> TestResult<()> {
         port,
         "127.0.0.1",
     )?;
+    let http_port = reserve_loopback_port()?;
+    let configured = fs::read_to_string(&config)?.replace(
+        "[server]\n",
+        &format!("[server]\nhttp_listen = \"127.0.0.1:{http_port}\"\n"),
+    );
+    fs::write(&config, configured)?;
 
     let specification = child_specification(config)?;
     let mut process = ChildProcessController::spawn(&specification)?;
@@ -117,6 +123,7 @@ fn direct_tls_real_process_acceptance() -> TestResult<()> {
     }
     eprintln!("remote-ingress phase=downgrade");
     assert_cleartext_downgrade_rejected(port)?;
+    assert_http_authentication_hides_database_aliases(http_port)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -190,7 +197,78 @@ fn direct_tls_real_process_acceptance() -> TestResult<()> {
     if !exit.status.success() {
         return Err("direct-TLS daemon did not drain cleanly".into());
     }
+
+    let auto_config = root.path().join("auto-tls.toml");
+    let issued_certificate = root.path().join("auto-server.pem");
+    let issued_key = root.path().join("auto-server.key");
+    let issued_ca = root.path().join("auto-ca.pem");
+    let issued_ca_key = root.path().join("auto-ca.key");
+    write_server_config(
+        &auto_config,
+        ServerConfigPaths {
+            database: &database,
+            capability_keys: &capability_keys,
+            idempotency_keys: &idempotency_keys,
+            certificate: &issued_certificate,
+            private_key: &issued_key,
+            backup_root: &backup_root,
+        },
+        port,
+        "127.0.0.1",
+    )?;
+    let configured = fs::read_to_string(&auto_config)?.replace(
+        "[server.application_listener.bounds]",
+        &format!(
+            "auto_issue = true\nclient_ca_certificate = {trust_root:?}\nca_certificate = {issued_ca:?}\nca_private_key = {issued_ca_key:?}\n\n[server.application_listener.bounds]"
+        ),
+    );
+    fs::write(&auto_config, configured)?;
+    let original_client_ca = fs::read(&trust_root)?;
+    let mut issued_process = ChildProcessController::spawn(&child_specification(auto_config)?)?;
+    issued_process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
+    assert!(issued_certificate.is_file());
+    assert!(
+        fs::read(&trust_root)? == original_client_ca,
+        "server certificate issuance modified the operator's client CA"
+    );
+    assert!(
+        issued_process
+            .shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?
+            .status
+            .success()
+    );
+
     eprintln!("remote-ingress phase=complete");
+    Ok(())
+}
+
+// req: SEC-001, NET-006
+fn assert_http_authentication_hides_database_aliases(port: u16) -> TestResult<()> {
+    let invalid_token = "x".repeat(riffdb_auth::CAPABILITY_TOKEN_TEXT_BYTES);
+    for alias in ["default", "absent"] {
+        for path in [
+            format!("/v1/databases/{alias}/outcomes/example"),
+            format!("/v1/health?database={alias}"),
+        ] {
+            let mut stream = TcpStream::connect_timeout(
+                &format!("127.0.0.1:{port}").parse()?,
+                Duration::from_secs(2),
+            )?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {invalid_token}\r\n\r\n"
+            )?;
+            let mut response = String::new();
+            stream.take(2_048).read_to_string(&mut response)?;
+            assert!(
+                response.starts_with("HTTP/1.1 401 "),
+                "a rejected credential disclosed the route: {path} {response}"
+            );
+            assert!(response.contains("\"code\":\"unauthenticated\""));
+        }
+    }
     Ok(())
 }
 

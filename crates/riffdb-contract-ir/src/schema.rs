@@ -3470,6 +3470,13 @@ impl SchemaIr {
     pub fn requires_ir_v21(&self) -> bool {
         !self.long_pattern_specs.is_empty()
     }
+    /// Whether this schema requires V26 columnar projections, role specs, or sagas (F-56).
+    #[must_use]
+    pub fn requires_ir_v26(&self) -> bool {
+        !self.columnar_projection_specs.is_empty()
+            || !self.role_specs.is_empty()
+            || !self.saga_plans.is_empty()
+    }
     /// Resolves an entity.
     #[must_use]
     pub fn entity(&self, id: EntityTypeId) -> Option<&EntitySchema> {
@@ -3508,6 +3515,29 @@ impl SchemaIr {
         self.aggregates
             .iter()
             .find(|aggregate| aggregate.owns(entity))
+    }
+
+    /// Encodes an already proven partition route in another aggregate's namespace.
+    ///
+    /// Callers prove locality through the command or relationship plan. This
+    /// check preserves the exact canonical route values across both codecs.
+    pub fn rebind_partition_key(
+        &self,
+        partition: &riffdb_types::PartitionKey,
+        destination: AggregateTypeId,
+    ) -> Option<riffdb_types::PartitionKey> {
+        if destination == partition.aggregate_type_id() {
+            return Some(partition.clone());
+        }
+        let source = self.aggregate(partition.aggregate_type_id())?;
+        let route = source
+            .keys()
+            .partition_schema()
+            .decode_partition(partition)
+            .ok()?;
+        let destination = self.aggregate(destination)?.keys().partition_schema();
+        let rebound = destination.encode_partition(&route).ok()?;
+        (destination.decode_partition(&rebound).ok()? == route).then_some(rebound)
     }
 
     /// Returns the entity fields that form its complete aggregate partition route.

@@ -293,7 +293,7 @@ impl CapabilityBootstrapPreparation {
         }
         // Constructing the storage start here would require inventing its clock. The
         // remaining closed shape is checked when the actor supplies that one sample.
-        if matches!(ingress, ServiceIngressKindV1::McpHttp) {
+        if ingress.is_hosted_http() {
             return Err(ControlPlanePreparationError::InvalidBootstrap);
         }
         Ok(Self {

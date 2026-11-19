@@ -1,8 +1,8 @@
 use riffdb_proto::storage::v1 as wire;
 use riffdb_types::{
-    DatabaseId, EventConsumerIdentityHash, EventConsumerName, EventConsumerRevision,
-    EventDeliveryAttempt, EventLeaseToken, PartitionKeyHash, QueryParameterHash,
-    ReactiveModuleHash, ReactiveOperationName,
+    ActorId, ActorKind, DatabaseId, EventConsumerIdentityHash, EventConsumerName,
+    EventConsumerPrincipalScopeV1, EventConsumerRevision, EventDeliveryAttempt, EventLeaseToken,
+    PartitionKeyHash, QueryParameterHash, ReactiveModuleHash, ReactiveOperationName,
 };
 
 use crate::{
@@ -12,12 +12,13 @@ use crate::{
 };
 
 use super::{
-    CanonicalStoredEnvelopeV1, DurableCodecError, decode_message, encode_message,
-    event_id_from_proto, event_id_to_proto, fixed, require, timestamp_from_proto,
+    CanonicalStoredEnvelopeV1, DurableCodecError, DurableCodecErrorKind, decode_message,
+    encode_message, event_id_from_proto, event_id_to_proto, fixed, require, timestamp_from_proto,
     timestamp_to_proto,
 };
 
 const CONSUMER: &str = "riffdb.storage.v1.StoredEventConsumerV1";
+const CONSUMER_V2: &str = "riffdb.storage.v1.StoredEventConsumerV2";
 const DELIVERY: &str = "riffdb.storage.v1.StoredEventConsumerDeliveryV1";
 
 fn identity_to_proto(value: &EventConsumerIdentityV1) -> wire::EventConsumerIdentityV1 {
@@ -32,84 +33,154 @@ fn identity_to_proto(value: &EventConsumerIdentityV1) -> wire::EventConsumerIden
 
 fn identity_from_proto(
     value: wire::EventConsumerIdentityV1,
+    principal: Option<EventConsumerPrincipalScopeV1>,
 ) -> Result<EventConsumerIdentityV1, DurableCodecError> {
-    Ok(EventConsumerIdentityV1::new(
-        DatabaseId::from_bytes(fixed(value.database_id)?)
-            .map_err(|_| DurableCodecError::corrupt())?,
-        ReactiveModuleHash::from_bytes(fixed(value.reactive_module_hash)?),
-        ReactiveOperationName::new(value.operation_name)
-            .map_err(|_| DurableCodecError::corrupt())?,
-        QueryParameterHash::from_bytes(fixed(value.parameter_hash)?),
-        EventConsumerName::new(value.consumer_name).map_err(|_| DurableCodecError::corrupt())?,
-    ))
+    let database_id = DatabaseId::from_bytes(fixed(value.database_id)?)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    let module_hash = ReactiveModuleHash::from_bytes(fixed(value.reactive_module_hash)?);
+    let operation_name = ReactiveOperationName::new(value.operation_name)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    let parameter_hash = QueryParameterHash::from_bytes(fixed(value.parameter_hash)?);
+    let consumer_name =
+        EventConsumerName::new(value.consumer_name).map_err(|_| DurableCodecError::corrupt())?;
+    Ok(match principal {
+        Some(principal) => EventConsumerIdentityV1::new_for_principal(
+            database_id,
+            module_hash,
+            operation_name,
+            parameter_hash,
+            consumer_name,
+            principal,
+        ),
+        None => EventConsumerIdentityV1::new(
+            database_id,
+            module_hash,
+            operation_name,
+            parameter_hash,
+            consumer_name,
+        ),
+    })
+}
+
+fn principal_to_proto(
+    value: &EventConsumerPrincipalScopeV1,
+) -> wire::EventConsumerPrincipalScopeV1 {
+    wire::EventConsumerPrincipalScopeV1 {
+        principal_id: value.principal_id().as_str().to_owned(),
+        actor_kind: u32::from(value.actor_kind().tag()),
+    }
+}
+
+fn principal_from_proto(
+    value: wire::EventConsumerPrincipalScopeV1,
+) -> Result<EventConsumerPrincipalScopeV1, DurableCodecError> {
+    let principal_id =
+        ActorId::new(value.principal_id).map_err(|_| DurableCodecError::corrupt())?;
+    let tag = u8::try_from(value.actor_kind).map_err(|_| DurableCodecError::corrupt())?;
+    let actor_kind = ActorKind::from_tag(tag).ok_or_else(DurableCodecError::corrupt)?;
+    Ok(EventConsumerPrincipalScopeV1::new(principal_id, actor_kind))
+}
+
+fn consumer_to_proto(value: &StoredEventConsumerV1) -> wire::StoredEventConsumerV1 {
+    wire::StoredEventConsumerV1 {
+        identity: Some(identity_to_proto(value.identity())),
+        partition_hash: value.partition_hash().as_bytes().to_vec(),
+        history_incarnation: value.history_incarnation(),
+        revision: value.revision().get(),
+        checkpoint: match value.checkpoint() {
+            ConsumerCheckpointV1::BeforeFirst => None,
+            ConsumerCheckpointV1::After(event_id) => Some(event_id_to_proto(event_id)),
+        },
+        sparse_resolutions: value
+            .sparse_resolutions()
+            .iter()
+            .map(|resolution| wire::SparseConsumerResolutionV1 {
+                event_id: Some(event_id_to_proto(resolution.event_id())),
+                kind: match resolution.kind() {
+                    SparseResolutionKindV1::Acknowledged => 1,
+                    SparseResolutionKindV1::DeadLettered => 2,
+                },
+            })
+            .collect(),
+    }
+}
+
+fn consumer_from_proto(
+    value: wire::StoredEventConsumerV1,
+    principal: Option<EventConsumerPrincipalScopeV1>,
+) -> Result<StoredEventConsumerV1, DurableCodecError> {
+    let sparse = value
+        .sparse_resolutions
+        .into_iter()
+        .map(|resolution| {
+            Ok(SparseConsumerResolutionV1::new(
+                event_id_from_proto(require(resolution.event_id)?)?,
+                match resolution.kind {
+                    1 => SparseResolutionKindV1::Acknowledged,
+                    2 => SparseResolutionKindV1::DeadLettered,
+                    _ => return Err(DurableCodecError::corrupt()),
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    StoredEventConsumerV1::checked(
+        identity_from_proto(require(value.identity)?, principal)?,
+        PartitionKeyHash::from_bytes(fixed(value.partition_hash)?),
+        value.history_incarnation,
+        EventConsumerRevision::new(value.revision).ok_or_else(DurableCodecError::corrupt)?,
+        value
+            .checkpoint
+            .map(event_id_from_proto)
+            .transpose()?
+            .map_or(
+                ConsumerCheckpointV1::BeforeFirst,
+                ConsumerCheckpointV1::After,
+            ),
+        sparse,
+    )
+    .map_err(|_| DurableCodecError::corrupt())
+}
+
+fn consumer_v2_from_proto(
+    value: wire::StoredEventConsumerV2,
+) -> Result<StoredEventConsumerV1, DurableCodecError> {
+    let principal = principal_from_proto(require(value.principal)?)?;
+    consumer_from_proto(require(value.consumer)?, Some(principal))
 }
 
 /// Encodes one bounded durable consumer record.
 pub fn encode_event_consumer_v1(
     value: &StoredEventConsumerV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
-    encode_message(
-        CONSUMER,
-        &wire::StoredEventConsumerV1 {
-            identity: Some(identity_to_proto(value.identity())),
-            partition_hash: value.partition_hash().as_bytes().to_vec(),
-            history_incarnation: value.history_incarnation(),
-            revision: value.revision().get(),
-            checkpoint: match value.checkpoint() {
-                ConsumerCheckpointV1::BeforeFirst => None,
-                ConsumerCheckpointV1::After(event_id) => Some(event_id_to_proto(event_id)),
+    match value.identity().principal() {
+        Some(principal) => encode_message(
+            CONSUMER_V2,
+            &wire::StoredEventConsumerV2 {
+                consumer: Some(consumer_to_proto(value)),
+                principal: Some(principal_to_proto(principal)),
             },
-            sparse_resolutions: value
-                .sparse_resolutions()
-                .iter()
-                .map(|resolution| wire::SparseConsumerResolutionV1 {
-                    event_id: Some(event_id_to_proto(resolution.event_id())),
-                    kind: match resolution.kind() {
-                        SparseResolutionKindV1::Acknowledged => 1,
-                        SparseResolutionKindV1::DeadLettered => 2,
-                    },
-                })
-                .collect(),
-        },
-    )
+        ),
+        None => encode_message(CONSUMER, &consumer_to_proto(value)),
+    }
 }
 
-/// Decodes and validates one bounded durable consumer record.
+/// Decodes and validates one bounded durable consumer record (V1 or V2).
 pub fn decode_event_consumer_v1(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<StoredEventConsumerV1>, DurableCodecError> {
-    decode_message::<wire::StoredEventConsumerV1, _, _>(CONSUMER, encoded, |value| {
-        let sparse = value
-            .sparse_resolutions
-            .into_iter()
-            .map(|resolution| {
-                Ok(SparseConsumerResolutionV1::new(
-                    event_id_from_proto(require(resolution.event_id)?)?,
-                    match resolution.kind {
-                        1 => SparseResolutionKindV1::Acknowledged,
-                        2 => SparseResolutionKindV1::DeadLettered,
-                        _ => return Err(DurableCodecError::corrupt()),
-                    },
-                ))
+    match decode_message::<wire::StoredEventConsumerV2, _, _>(
+        CONSUMER_V2,
+        encoded,
+        consumer_v2_from_proto,
+    ) {
+        Ok(item) => Ok(item),
+        Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {
+            decode_message::<wire::StoredEventConsumerV1, _, _>(CONSUMER, encoded, |value| {
+                consumer_from_proto(value, None)
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        StoredEventConsumerV1::checked(
-            identity_from_proto(require(value.identity)?)?,
-            PartitionKeyHash::from_bytes(fixed(value.partition_hash)?),
-            value.history_incarnation,
-            EventConsumerRevision::new(value.revision).ok_or_else(DurableCodecError::corrupt)?,
-            value
-                .checkpoint
-                .map(event_id_from_proto)
-                .transpose()?
-                .map_or(
-                    ConsumerCheckpointV1::BeforeFirst,
-                    ConsumerCheckpointV1::After,
-                ),
-            sparse,
-        )
-        .map_err(|_| DurableCodecError::corrupt())
-    })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Encodes one payload-free durable delivery row.

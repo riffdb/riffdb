@@ -41,6 +41,43 @@ use riffdb_client_rust::{BearerCredential, CallMetadata, RiffDbClient, v1};
 use riffdb_errors::PublicErrorKind;
 use support::*;
 
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn primary_reports_saga_worker_spawn_failure_before_readiness() {
+    use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
+
+    let fixture = Fixture::new();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    seed_primary(&fixture.database("primary"));
+    let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
+        .unwrap()
+        .clear_environment()
+        .arg("--config")
+        .unwrap()
+        .arg(fixture.config("primary"))
+        .unwrap()
+        .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
+        .unwrap()
+        .env("RIFFDB_TEST_REFUSE_SAGA_WORKER_START", "1")
+        .unwrap();
+    let mut child = ChildProcessController::spawn(&spec).unwrap();
+    let evidence = child
+        .wait_for_readiness("riffdbd-", STARTUP_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        evidence,
+        "riffdbd-test-failure-v1\tkind=graph_build class=saga_worker"
+    );
+    assert!(
+        !child
+            .wait_for_exit(STARTUP_TIMEOUT)
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
 // req: REP-004, PRJ-008, PRJ-009
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

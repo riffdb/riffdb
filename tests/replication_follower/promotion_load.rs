@@ -236,6 +236,32 @@ async fn drill(profile: &str, lagging: bool) {
         .last_commit_sequence
         .unwrap();
     assert_eq!(before, if lagging { 1 } else { fenced });
+    if lagging && !hardened {
+        promoted
+            .promote_follower(
+                v1::PromoteFollowerRequest {
+                    request_id: request_id(236),
+                    operation_id: request_id(237),
+                    fence_operation_id: request_id(232),
+                    target: Some(target.clone()),
+                    registration_generation: registered.registration_generation,
+                    lossless_switchover: true,
+                },
+                &admin,
+            )
+            .await
+            .expect_err("the held receiver has not reached the fence");
+        let still_serving = promoted
+            .stats(
+                v1::StatsRequest {
+                    request_id: request_id(238),
+                },
+                &admin,
+            )
+            .await
+            .expect("a lagging lossless attempt leaves the follower serving");
+        assert_eq!(still_serving.last_commit_sequence, Some(before));
+    }
     let result = promoted
         .promote_follower(
             v1::PromoteFollowerRequest {
@@ -302,4 +328,73 @@ fn position(frontier: &v1::FrontierPosition) -> u64 {
         v1::frontier_position::Position::BeforeFirst(_) => 0,
         v1::frontier_position::Position::AppliedThrough(value) => *value,
     }
+}
+
+// req: REP-002, REP-005, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_requires_a_real_voter_ack_before_accepting_writes() {
+    let fixture = Fixture::new();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut control = fixture.client("primary").await;
+    workload::deploy(&mut control, &admin).await;
+    let writer = workload::authority_with_seed(&mut control, &admin, 30).await;
+    let registered = control
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: request_id(230),
+                target: Some(v1::ReplicationFollowerTarget {
+                    database_id: lineage.database_id().as_bytes().to_vec(),
+                    history_incarnation: lineage.history_incarnation(),
+                    leadership_epoch: lineage.leadership_epoch().get(),
+                    hold_id: vec![1; 16],
+                }),
+                hold_budget_sequences: 4096,
+                expires_at_application_sequence: None,
+            },
+            &admin,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        registered.result,
+        Some(v1::register_follower_response::Result::Receipt(_))
+    ));
+    drop(control);
+    stop(&mut primary);
+
+    let config = fixture.config("primary");
+    let mut document = std::fs::read_to_string(&config).unwrap();
+    document.push_str(
+        r#"
+[server.replication]
+auto_failover = true
+lease_duration_ms = 30000
+election_timeout_ms = 60000
+voters = ["01010101010101010101010101010101"]
+"#,
+    );
+    std::fs::write(config, document).unwrap();
+    let started = std::time::Instant::now();
+    primary = fixture.start("primary", None);
+    let mut client = riffdb_ticketdesk::TicketDeskClient::new(
+        fixture.application_client().await,
+        writer,
+        AttemptBudget::new(1).unwrap(),
+    );
+    let result = client
+        .create_organization(input(0x80, "no voter acknowledgement"))
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the test must reach admission before a synthetic startup contact could expire"
+    );
+    stop(&mut primary);
+    let refusal = result.expect_err("no peer connected or acknowledged this primary");
+    assert_eq!(
+        refusal.semantic_error().map(|error| error.code()),
+        Some(ApplicationErrorCode::StorageUnavailable)
+    );
 }

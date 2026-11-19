@@ -112,12 +112,15 @@ item. All four reject zero items, more than 4,096 items, and concurrency
 outside `1..=384` before submitting work. This SDK ceiling is distinct from
 the CLI's operator-facing `1..=32` bound documented above.
 
-Both bindings report a monotonically increasing completed count and the largest
-contiguous input checkpoint. Completion may arrive out of order, but a reported
-checkpoint advances only after every earlier item has an independent result.
+All four SDKs (Rust, Go, Python, and TypeScript) and `riffdb-driverd` report a
+monotonically increasing completed count and the largest contiguous
+**successful** input checkpoint. Completion may arrive out of order, and a
+reported checkpoint advances only after every earlier item has succeeded.
 Persist that checkpoint and pass it back when resuming; skipped inputs are never
-resubmitted, while any uncertain later item still retains its original
-idempotency key.
+resubmitted, while any failed or uncertain item stops checkpoint advancement so
+resuming from `checkpoint` retries from the first unsuccessful item (and any
+already-succeeded later items replay idempotently by their caller-owned
+idempotency keys).
 
 Batch methods do not introduce a second write semantic. The Rust SDK and CLI
 coalesce independent items into the public bounded transport batch
@@ -147,11 +150,12 @@ deadline, response size, emergency containment) still fail the whole
 transport RPC. Older servers that omit the item list keep the historical
 whole-RPC recovery path.
 
-A batch checkpoint is the largest contiguous input prefix that already has
-an independent terminal result (success or non-reentered failure after the
-item's attempt budget). Resume skips that prefix and never resubmits those
-indices; retryable items are re-entered inside the original batch call before
-the checkpoint advances past them.
+A batch checkpoint is the largest contiguous input prefix that has succeeded
+without error or outcome uncertainty (consistent across Rust, Go, Python,
+TypeScript, and `riffdb-driverd`). Resume skips that successful prefix and
+never resubmits those indices; per-item errors and `OutcomeUnknown` results are
+retained in `items` for inspection and same-key recovery, and resuming from
+`checkpoint` begins at the first unsuccessful item.
 
 ## Why batching is not a bulk-write API
 

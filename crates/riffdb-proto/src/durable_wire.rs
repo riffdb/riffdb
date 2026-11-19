@@ -857,6 +857,11 @@ shape!(EVENT_CONSUMER [
     message(5, &EVENT_ID),
     repeated_message(6, 64, &SPARSE_CONSUMER_RESOLUTION),
 ]);
+shape!(EVENT_CONSUMER_PRINCIPAL_SCOPE[string(1, MAX_TEXT_ID_BYTES)]);
+shape!(EVENT_CONSUMER_V2 [
+    message(1, &EVENT_CONSUMER),
+    message(2, &EVENT_CONSUMER_PRINCIPAL_SCOPE),
+]);
 shape!(LEASED_CONSUMER_DELIVERY [
     fixed_bytes(2, 32),
     message(3, &TIMESTAMP),
@@ -956,6 +961,14 @@ shape!(PROJECTION_STATE [
     message(1, &PROJECTION_IDENTITY),
     repeated_bytes(3, 1_024, MAX_DOCUMENT_BYTES),
     bytes(4, MAX_DOCUMENT_BYTES),
+]);
+shape!(PROJECTION_MEAN_ACCUMULATOR [
+    string(4, 16),
+    fixed_bytes(5, 24),
+]);
+shape!(PROJECTION_STATE_V2 [
+    message(1, &PROJECTION_STATE),
+    repeated_message(2, 128, &PROJECTION_MEAN_ACCUMULATOR),
 ]);
 shape!(PROJECTION_APPLY [
     message(1, &PROJECTION_IDENTITY),
@@ -1143,7 +1156,7 @@ mod catalog_fencing;
 #[path = "durable_wire_native_transition.rs"]
 mod native_transition;
 
-const ROOTS: [&Shape; 123] = [
+const ROOTS: [&Shape; 126] = [
     &ROOT_EMPTY,
     &ROOT_DATABASE_ID,
     &ROOT_OPTIONAL_UNIT_FIELD_TWO,
@@ -1278,6 +1291,9 @@ const ROOTS: [&Shape; 123] = [
     catalog_fencing::PROMOTION,
     native_transition::CATALOG_TRANSITION,
     native_transition::SOURCE_INHERITANCE,
+    &EVENT_CONSUMER_V2,
+    &SERVICE_AUDIT_V3,
+    &PROJECTION_STATE_V2,
 ];
 
 pub(crate) fn payload(record_index: usize, input: &[u8]) -> Result<(), DurablePreflightError> {

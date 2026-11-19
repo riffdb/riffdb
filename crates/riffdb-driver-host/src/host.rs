@@ -32,6 +32,7 @@ use crate::protocol::{
     DRIVER_PROTOCOL_VERSION, DRIVER_PROTOCOL_VERSION_V1, DRIVER_PROTOCOL_VERSION_V2,
     DRIVER_PROTOCOL_VERSION_V3, DriverBatchItem, DriverBatchOutcome, DriverPackedColumn,
     DriverRequest, DriverResponse, DriverTimestamp, DriverValue, InvokeOptions,
+    MAX_INVOKE_DEADLINE_MILLIS,
 };
 
 #[cfg(test)]
@@ -52,6 +53,20 @@ const MAX_POOL_CONNECTIONS: usize = 16;
 const MAX_QUEUED_OPERATIONS: usize = 4_096;
 const MAX_APPLICATION_TARGETS: usize = 64;
 const REACTIVE_PROCESSING_ALLOWANCE: Duration = Duration::from_secs(5);
+const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_millis(MAX_INVOKE_DEADLINE_MILLIS)
+    .saturating_add(REACTIVE_PROCESSING_ALLOWANCE)
+    .saturating_add(Duration::from_secs(5));
+
+async fn connect_driver_peer(
+    config: &TlsClientConfig,
+) -> Result<StableApplicationClient, DriverHostError> {
+    StableApplicationClient::connect_verified_tls_with_request_timeout(
+        config,
+        REMOTE_REQUEST_TIMEOUT,
+    )
+    .await
+    .map_err(|_| DriverHostError::RemoteUnavailable)
+}
 
 /// Bounded reusable pool of verified application-only connections.
 #[derive(Clone)]
@@ -72,11 +87,7 @@ impl DriverPool {
         }
         let mut clients = Vec::with_capacity(count);
         for _ in 0..count {
-            clients.push(
-                StableApplicationClient::connect_verified_tls(config)
-                    .await
-                    .map_err(|_| DriverHostError::RemoteUnavailable)?,
-            );
+            clients.push(connect_driver_peer(config).await?);
         }
         let streams = usize::try_from(config.max_streams_per_connection().get())
             .map_err(|_| DriverHostError::InvalidConfiguration)?;
@@ -106,19 +117,11 @@ impl DriverPool {
         let pool = Self::connect_verified_tls(config).await?;
         let mut standbys = Vec::with_capacity(standby_configs.len());
         for standby_config in standby_configs {
-            standbys.push(
-                StableApplicationClient::connect_verified_tls(standby_config)
-                    .await
-                    .map_err(|_| DriverHostError::RemoteUnavailable)?,
-            );
+            standbys.push(connect_driver_peer(standby_config).await?);
         }
         let mut replicas = Vec::with_capacity(read_replica_configs.len());
         for replica_config in read_replica_configs {
-            replicas.push(
-                StableApplicationClient::connect_verified_tls(replica_config)
-                    .await
-                    .map_err(|_| DriverHostError::RemoteUnavailable)?,
-            );
+            replicas.push(connect_driver_peer(replica_config).await?);
         }
         pool.with_standby_clients(standbys)?
             .with_read_replica_clients(replicas)
@@ -742,6 +745,7 @@ impl DriverHost {
                 );
             }
         };
+        let submits_command = spec.submits_command();
         let (cancel, mut cancelled) = watch::channel(false);
         {
             let mut inflight = self.inflight();
@@ -760,7 +764,7 @@ impl DriverHost {
                 request_id.clone(),
                 InflightRequest {
                     cancel: cancel.clone(),
-                    command: spec.kind() == OperationKind::Command,
+                    command: submits_command,
                 },
             );
         }
@@ -778,11 +782,11 @@ impl DriverHost {
         let response = tokio::select! {
             result = tokio::time::timeout(deadline, execution) => match result {
                 Ok(response) => response,
-                Err(_) => local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0003", "control", "application request deadline elapsed", spec.kind() == OperationKind::Command, if spec.kind() == OperationKind::Command { "resolve_with_same_idempotency_key" } else { "retry" }),
+                Err(_) => local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0003", "control", "application request deadline elapsed", submits_command, if submits_command { "resolve_with_same_idempotency_key" } else { "retry" }),
             },
             changed = cancelled.changed() => {
                 let _ = changed;
-                local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0002", "control", "application request was cancelled", spec.kind() == OperationKind::Command, if spec.kind() == OperationKind::Command { "resolve_with_same_idempotency_key" } else { "none" })
+                local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0002", "control", "application request was cancelled", submits_command, if submits_command { "resolve_with_same_idempotency_key" } else { "none" })
             },
             changed = async {
                 match parent_cancelled.as_mut() {
@@ -791,7 +795,7 @@ impl DriverHost {
                 }
             } => {
                 let _ = changed;
-                local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0002", "control", "application batch was cancelled", spec.kind() == OperationKind::Command, if spec.kind() == OperationKind::Command { "resolve_with_same_idempotency_key" } else { "none" })
+                local_error(Some(request_id.clone()), Some(operation.clone()), "RDB-APP-0002", "control", "application batch was cancelled", submits_command, if submits_command { "resolve_with_same_idempotency_key" } else { "none" })
             },
         };
         response
@@ -1657,7 +1661,7 @@ impl DriverHost {
                 cursor,
                 replayed: false,
             },
-            Err(error) => application_error(request_id, spec, error, action.starts_with("react_")),
+            Err(error) => application_error(request_id, spec, error, spec.submits_command()),
         }
     }
 }

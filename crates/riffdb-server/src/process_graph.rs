@@ -745,17 +745,8 @@ impl ProductionGraphBuilder {
                 ));
             }
         };
-        let configured_voter_ids = if !replication_quorum.voters.is_empty() {
-            let mut voter_ids = Vec::with_capacity(replication_quorum.voters.len());
-            for entry in &replication_quorum.voters {
-                if let Some((hold_id, _, _)) = crate::daemon::promotion::parse_voter_entry(entry) {
-                    voter_ids.push(hold_id);
-                }
-            }
-            Some(voter_ids)
-        } else {
-            None
-        };
+        let configured_voter_ids = (!replication_quorum.voter_ids.is_empty())
+            .then(|| replication_quorum.voter_ids.clone());
         let primary_lease = if replication_quorum.auto_failover {
             configured_voter_ids.as_ref().and_then(|voter_ids| {
                 crate::replication_source::PrimaryQuorumLeaseTracker::new(
@@ -1186,6 +1177,27 @@ impl ProductionGraphBuilder {
         let hosted_service: Arc<dyn ApplicationService> =
             Arc::new(LifecycleApplicationService::new(lifecycle_for_hosted));
 
+        let saga_worker = match crate::saga_worker::RunningSagaWorker::start(
+            storage.clone(),
+            saga_service,
+            saga_clock,
+            saga_worker_id,
+            saga_notify,
+        ) {
+            Ok(worker) => worker,
+            Err(source) => {
+                lifecycle.stop();
+                let cleanup = cleanup_unpublished_graph(
+                    exact_worker,
+                    columnar_worker,
+                    projection_worker,
+                    coordinator,
+                    blocking,
+                    &notifications,
+                );
+                return Err(ProductionGraphBuildError::SagaWorker { source, cleanup });
+            }
+        };
         let archive_workers = crate::archive_worker::RunningArchiveWorkers::start(
             archives,
             backup_root,
@@ -1197,13 +1209,6 @@ impl ProductionGraphBuilder {
                 registration_publications,
                 coordinator.control_plane_executor(),
             );
-        let saga_worker = crate::saga_worker::RunningSagaWorker::start(
-            storage.clone(),
-            saga_service,
-            saga_clock,
-            saga_worker_id,
-            saga_notify,
-        );
         // ADR-0182 Decision 3: after readiness the server starts one
         // background scrub driving the complete exact-end validation over a
         // least-authority MVCC reader. It holds no mutation lease, advances
@@ -2321,6 +2326,10 @@ pub(crate) enum ProductionGraphBuildError {
         source: ExactTextWorkerStartError,
         cleanup: Option<ProductionGraphShutdownError>,
     },
+    SagaWorker {
+        source: std::io::Error,
+        cleanup: Option<ProductionGraphShutdownError>,
+    },
     Activation {
         source: LifecycleInstallError,
         cleanup: Option<ProductionGraphShutdownError>,
@@ -2351,6 +2360,7 @@ impl ProductionGraphBuildError {
             Self::ColumnarWorker { .. } => "columnar_worker",
             Self::ExactTextRuntime { .. } => "exact_text_runtime",
             Self::ExactTextWorker { .. } => "exact_text_worker",
+            Self::SagaWorker { .. } => "saga_worker",
             Self::Activation { .. } => "activation",
         }
     }
@@ -2372,6 +2382,7 @@ impl fmt::Display for ProductionGraphBuildError {
             | Self::ColumnarWorker { cleanup, .. }
             | Self::ExactTextRuntime { cleanup, .. }
             | Self::ExactTextWorker { cleanup, .. }
+            | Self::SagaWorker { cleanup, .. }
             | Self::Activation { cleanup, .. } => cleanup.is_some(),
             Self::ServerGeneration(_)
             | Self::CurrentView
@@ -2407,6 +2418,7 @@ impl Error for ProductionGraphBuildError {
             Self::ColumnarWorker { source, .. } => Some(source),
             Self::ExactTextRuntime { source, .. } => Some(source),
             Self::ExactTextWorker { source, .. } => Some(source),
+            Self::SagaWorker { source, .. } => Some(source),
             Self::Activation { source, .. } => Some(source),
         }
     }

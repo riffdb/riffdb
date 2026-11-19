@@ -41,8 +41,11 @@ const STAGE_DIR_PREFIX: &str = ".riffdb-online-upgrade-";
 const STAGE_LOCK_PREFIX: &str = ".riffdb-upgrade-lock-";
 const STAGE_OWNER_LOCK_FILE: &str = "upgrade-owner.lock";
 const STAGE_META_FILE: &str = "stage-meta.json";
+const SWAP_JOURNAL_FILE: &str = "swap-journal.json";
+const SWAP_JOURNAL_SCHEMA_V1: &str = "riffdb.online-upgrade.swap-journal/v1";
 const MAX_STAGE_SWEEP_DIRS: usize = 64;
 const MAX_STAGE_META_BYTES: u64 = 4_096;
+const MAX_SWAP_JOURNAL_BYTES: u64 = 16_384;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,9 +59,45 @@ struct OnlineUpgradeStageMetaV1 {
     registration_generation: u64,
     stage_pid: Option<u32>,
     #[serde(default)]
+    fence_operation_id: Option<String>,
+    #[serde(default)]
+    promote_operation_id: Option<String>,
+    #[serde(default)]
+    fence_submitted: bool,
+    #[serde(default)]
+    final_application_sequence: Option<u64>,
+    #[serde(default)]
+    observed_phase: Option<String>,
+    #[serde(default)]
     promotion_started: bool,
     #[serde(default)]
     promoted: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SwapJournalPhaseV1 {
+    ReceiptsCopied,
+    MovingPredecessor,
+    MovingSuccessor,
+    Completed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnlineUpgradeSwapJournalV1 {
+    schema: String,
+    database_id: String,
+    fence_operation_id: String,
+    promote_operation_id: String,
+    target_db: PathBuf,
+    stage_db: PathBuf,
+    retained_dir: PathBuf,
+    predecessor_suffixes: Vec<String>,
+    successor_suffixes: Vec<String>,
+    phase: SwapJournalPhaseV1,
+    completed_predecessor_renames: Vec<String>,
+    completed_successor_renames: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -1001,6 +1040,11 @@ pub(crate) async fn online_storage_upgrade(
             hold_id: hold_id_hex.clone(),
             registration_generation,
             stage_pid: None,
+            fence_operation_id: None,
+            promote_operation_id: None,
+            fence_submitted: false,
+            final_application_sequence: None,
+            observed_phase: Some("pre_fence".to_owned()),
             promotion_started: false,
             promoted: false,
         },
@@ -1103,6 +1147,11 @@ pub(crate) async fn online_storage_upgrade(
             hold_id: hold_id_hex.clone(),
             registration_generation,
             stage_pid: stage_daemon.pid(),
+            fence_operation_id: None,
+            promote_operation_id: None,
+            fence_submitted: false,
+            final_application_sequence: None,
+            observed_phase: Some("catching_up".to_owned()),
             promotion_started: false,
             promoted: false,
         },
@@ -1353,6 +1402,50 @@ pub(crate) async fn online_storage_upgrade(
             return client_error(identity, &error);
         }
     };
+    let fence_op_id_hex = encode_hex(&fence_op_id);
+    let promote_op_id_hex = encode_hex(&promote_op_id);
+    // ADR-0359 Decision 1 (F-09): persist the exact operation journal BEFORE
+    // submitting the source fence so the stage is immediately protected from
+    // orphan reclamation and the operator has exact resumption identities.
+    if write_stage_meta(
+        &stage_meta_path,
+        &OnlineUpgradeStageMetaV1 {
+            database_id: database_id_str.clone(),
+            database_file_name: Some(db_file_name_str.to_owned()),
+            history_incarnation,
+            leadership_epoch: args.leadership_epoch.get(),
+            hold_id: hold_id_hex.clone(),
+            registration_generation,
+            stage_pid: stage_daemon.pid(),
+            fence_operation_id: Some(fence_op_id_hex.clone()),
+            promote_operation_id: Some(promote_op_id_hex.clone()),
+            fence_submitted: true,
+            final_application_sequence: None,
+            observed_phase: Some("fence_submitted".to_owned()),
+            promotion_started: false,
+            promoted: false,
+        },
+    )
+    .is_err()
+    {
+        abort_pre_fence_stage(
+            Some(&mut stage_daemon),
+            &mut primary_client,
+            &metadata,
+            &target_selection,
+            registration_generation,
+            &stage_dir,
+        )
+        .await;
+        return local_error(
+            identity,
+            "stage_meta_write_failed",
+            "failed to persist pre-fence operation journal; primary was not fenced",
+        );
+    }
+    eprintln!(
+        "online upgrade fence_operation_id={fence_op_id_hex} promote_operation_id={promote_op_id_hex} phase=fence_submitted"
+    );
     let fence_resp = match primary_client
         .fence_replication_primary(
             v1::FenceReplicationPrimaryRequest {
@@ -1400,10 +1493,13 @@ pub(crate) async fn online_storage_upgrade(
         loop {
             if stage_daemon.has_exited() {
                 stage_daemon.kill_and_reap();
+                eprintln!(
+                    "online upgrade interrupted fence_operation_id={fence_op_id_hex} promote_operation_id={promote_op_id_hex} phase=fenced"
+                );
                 return local_error(
                     identity,
                     "stage_daemon_exited",
-                    "stage candidate follower exited before draining final fenced commits; predecessor database remains untouched",
+                    "stage candidate follower exited before draining final fenced commits; stage directory and fenced predecessor are preserved for recovery",
                 );
             }
             let f_req = match next_req_id() {
@@ -1426,10 +1522,13 @@ pub(crate) async fn online_storage_upgrade(
             }
             if Instant::now() >= drain_deadline {
                 stage_daemon.kill_and_reap();
+                eprintln!(
+                    "online upgrade interrupted fence_operation_id={fence_op_id_hex} promote_operation_id={promote_op_id_hex} phase=fenced"
+                );
                 return local_error(
                     identity,
                     "stage_fence_drain_timeout",
-                    "timed out waiting for stage follower to drain final fenced commits; predecessor database remains untouched",
+                    "timed out waiting for stage follower to drain final fenced commits; stage directory and fenced predecessor are preserved for recovery",
                 );
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -1446,6 +1545,11 @@ pub(crate) async fn online_storage_upgrade(
             hold_id: hold_id_hex.clone(),
             registration_generation,
             stage_pid: stage_daemon.pid(),
+            fence_operation_id: Some(fence_op_id_hex.clone()),
+            promote_operation_id: Some(promote_op_id_hex.clone()),
+            fence_submitted: true,
+            final_application_sequence: final_seq,
+            observed_phase: Some("promotion_started".to_owned()),
             promotion_started: true,
             promoted: false,
         },
@@ -1504,6 +1608,11 @@ pub(crate) async fn online_storage_upgrade(
             hold_id: hold_id_hex.clone(),
             registration_generation,
             stage_pid: stage_daemon.pid(),
+            fence_operation_id: Some(fence_op_id_hex.clone()),
+            promote_operation_id: Some(promote_op_id_hex.clone()),
+            fence_submitted: true,
+            final_application_sequence: final_seq,
+            observed_phase: Some("promoted".to_owned()),
             promotion_started: true,
             promoted: true,
         },
@@ -1531,6 +1640,11 @@ pub(crate) async fn online_storage_upgrade(
                 hold_id: hold_id_hex.clone(),
                 registration_generation,
                 stage_pid: None,
+                fence_operation_id: Some(fence_op_id_hex.clone()),
+                promote_operation_id: Some(promote_op_id_hex.clone()),
+                fence_submitted: true,
+                final_application_sequence: final_seq,
+                observed_phase: Some("promoted_stopped".to_owned()),
                 promotion_started: true,
                 promoted: true,
             },
@@ -1567,7 +1681,10 @@ pub(crate) async fn online_storage_upgrade(
     };
 
     if swap_requested {
-        if swap_promoted_store_into_place(
+        if swap_promoted_store_into_place_journaled(
+            &database_id_str,
+            &fence_op_id_hex,
+            &promote_op_id_hex,
             &database_path,
             &stage_db_path,
             &retained_predecessor_dir,
@@ -1576,12 +1693,34 @@ pub(crate) async fn online_storage_upgrade(
         )
         .is_err()
         {
+            eprintln!(
+                "online upgrade interrupted fence_operation_id={fence_op_id_hex} promote_operation_id={promote_op_id_hex} phase=swapping"
+            );
             return local_error(
                 identity,
                 "online_swap_failed",
-                "failed to swap promoted successor database into configured path; predecessor artifacts remain in retained directory",
+                "failed to swap promoted successor database into configured path; swap journal and predecessor artifacts remain in stage directory for resumption",
             );
         }
+        let _ = write_stage_meta(
+            &stage_meta_path,
+            &OnlineUpgradeStageMetaV1 {
+                database_id: database_id_str.clone(),
+                database_file_name: Some(db_file_name_str.to_owned()),
+                history_incarnation,
+                leadership_epoch: args.leadership_epoch.get(),
+                hold_id: hold_id_hex.clone(),
+                registration_generation,
+                stage_pid: None,
+                fence_operation_id: Some(fence_op_id_hex),
+                promote_operation_id: Some(promote_op_id_hex),
+                fence_submitted: true,
+                final_application_sequence: final_seq,
+                observed_phase: Some("completed".to_owned()),
+                promotion_started: true,
+                promoted: true,
+            },
+        );
         return success(
             identity,
             "upgraded_online",
@@ -2099,8 +2238,13 @@ async fn sweep_orphaned_online_upgrade_stages(
             // Missing, unreadable, or corrupt `stage-meta.json` is ambiguous state; preserve it.
             continue;
         };
-        if meta.promoted || meta.promotion_started {
-            // Never delete a stage that started or completed promotion!
+        if meta.fence_submitted || meta.promoted || meta.promotion_started {
+            // ADR-0359 Decision 1: never sweep a stage once fence submission can
+            // have occurred, or once promotion has started or completed!
+            continue;
+        }
+        if dir.join(SWAP_JOURNAL_FILE).exists() {
+            // Never sweep a stage carrying a durable swap journal!
             continue;
         }
         if meta.database_id != expected_database_id {
@@ -2374,23 +2518,163 @@ fn query_systemd_main_pid(is_user: bool) -> Option<u32> {
     (pid > 1).then_some(pid)
 }
 
-fn swap_promoted_store_into_place(
+fn write_swap_journal(path: &Path, journal: &OnlineUpgradeSwapJournalV1) -> io::Result<()> {
+    let mut encoded = serde_json::to_vec_pretty(journal)
+        .map_err(|_| io::Error::other("serialize online upgrade swap journal"))?;
+    encoded.push(b'\n');
+    if encoded.len() as u64 > MAX_SWAP_JOURNAL_BYTES {
+        return Err(io::Error::other(
+            "online upgrade swap journal exceeds bound",
+        ));
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    write_protected_0600(&tmp_path, &encoded)?;
+    fs::rename(&tmp_path, path)?;
+    if let Some(parent) = path.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+fn read_swap_journal(path: &Path) -> io::Result<OnlineUpgradeSwapJournalV1> {
+    let mut file = fs::File::open(path)?;
+    let mut raw = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_SWAP_JOURNAL_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if (raw.len() as u64) > MAX_SWAP_JOURNAL_BYTES {
+        return Err(io::Error::other(
+            "online upgrade swap journal exceeds bound",
+        ));
+    }
+    let journal: OnlineUpgradeSwapJournalV1 = serde_json::from_slice(&raw)
+        .map_err(|_| io::Error::other("invalid online upgrade swap journal"))?;
+    if journal.schema != SWAP_JOURNAL_SCHEMA_V1 {
+        return Err(io::Error::other("unexpected swap journal schema"));
+    }
+    Ok(journal)
+}
+
+fn execute_resumable_swap_step(
+    src: &Path,
+    dst: &Path,
+    #[cfg(unix)] original_owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let src_exists = fs::symlink_metadata(src).is_ok();
+    let dst_exists = fs::symlink_metadata(dst).is_ok();
+    match (src_exists, dst_exists) {
+        (true, false) => {
+            fs::rename(src, dst)?;
+            #[cfg(unix)]
+            if let Some((uid, gid)) = original_owner {
+                let _ = std::os::unix::fs::chown(dst, Some(uid), Some(gid));
+            }
+            if let Some(parent) = dst.parent() {
+                sync_directory(parent)?;
+            }
+            if let Some(parent) = src.parent() {
+                sync_directory(parent)?;
+            }
+            Ok(())
+        }
+        (false, true) => {
+            // Already moved before a prior crash; ensure directory metadata is synced.
+            if let Some(parent) = dst.parent() {
+                sync_directory(parent)?;
+            }
+            Ok(())
+        }
+        (true, true) => Err(io::Error::other(
+            "ambiguous swap boundary: both source and destination file exist",
+        )),
+        (false, false) => Err(io::Error::other(
+            "missing swap file: neither source nor destination file exists",
+        )),
+    }
+}
+
+fn resume_online_upgrade_swap_journal(
+    journal_path: &Path,
+    #[cfg(unix)] original_owner: Option<(u32, u32)>,
+) -> io::Result<OnlineUpgradeSwapJournalV1> {
+    let mut journal = read_swap_journal(journal_path)?;
+    if journal.phase == SwapJournalPhaseV1::Completed {
+        return Ok(journal);
+    }
+    let source_name = journal
+        .target_db
+        .file_name()
+        .ok_or_else(|| io::Error::other("invalid database file name"))?
+        .to_os_string();
+    let retained_database = journal.retained_dir.join(source_name);
+
+    if matches!(
+        journal.phase,
+        SwapJournalPhaseV1::ReceiptsCopied | SwapJournalPhaseV1::MovingPredecessor
+    ) {
+        journal.phase = SwapJournalPhaseV1::MovingPredecessor;
+        write_swap_journal(journal_path, &journal)?;
+        for suffix in journal.predecessor_suffixes.clone() {
+            let src = with_sidecar_suffix(&journal.target_db, &suffix);
+            let retained = with_sidecar_suffix(&retained_database, &suffix);
+            execute_resumable_swap_step(
+                &src,
+                &retained,
+                #[cfg(unix)]
+                None,
+            )?;
+            if !journal.completed_predecessor_renames.contains(&suffix) {
+                journal.completed_predecessor_renames.push(suffix);
+                write_swap_journal(journal_path, &journal)?;
+            }
+        }
+        journal.phase = SwapJournalPhaseV1::MovingSuccessor;
+        write_swap_journal(journal_path, &journal)?;
+    }
+
+    if journal.phase == SwapJournalPhaseV1::MovingSuccessor {
+        for suffix in journal.successor_suffixes.clone() {
+            let staged = with_sidecar_suffix(&journal.stage_db, &suffix);
+            let dst = with_sidecar_suffix(&journal.target_db, &suffix);
+            execute_resumable_swap_step(
+                &staged,
+                &dst,
+                #[cfg(unix)]
+                original_owner,
+            )?;
+            if !journal.completed_successor_renames.contains(&suffix) {
+                journal.completed_successor_renames.push(suffix);
+                write_swap_journal(journal_path, &journal)?;
+            }
+        }
+        sync_directory(&journal.retained_dir)?;
+        if let Some(parent) = journal.stage_db.parent() {
+            sync_directory(parent)?;
+        }
+        if let Some(parent) = journal.target_db.parent() {
+            sync_directory(parent)?;
+        }
+        journal.phase = SwapJournalPhaseV1::Completed;
+        write_swap_journal(journal_path, &journal)?;
+    }
+    Ok(journal)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swap_promoted_store_into_place_journaled(
+    database_id: &str,
+    fence_operation_id: &str,
+    promote_operation_id: &str,
     target_db: &Path,
     stage_db: &Path,
     retained_dir: &Path,
     stage_backups: &Path,
     primary_backups: &Path,
 ) -> io::Result<()> {
-    const SIDECAR_SUFFIXES: [&str; 7] = [
-        "",
-        ".riffdb-format-v2",
-        ".riffdb-format-v1",
-        ".riffjournal",
-        ".riffjournal.checkpoint",
-        ".riffjournal.spare",
-        ".locator.riffsnapshot",
-    ];
-
+    let stage_root = retained_dir
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid retained predecessor directory"))?;
+    let journal_path = stage_root.join(SWAP_JOURNAL_FILE);
     #[cfg(unix)]
     let original_owner = {
         use std::os::unix::fs::MetadataExt;
@@ -2398,6 +2682,32 @@ fn swap_promoted_store_into_place(
             .ok()
             .map(|meta| (meta.uid(), meta.gid()))
     };
+    if journal_path.exists() {
+        let _ = resume_online_upgrade_swap_journal(
+            &journal_path,
+            #[cfg(unix)]
+            original_owner,
+        )?;
+        return Ok(());
+    }
+
+    let inventory = |database: &Path| {
+        riffdb_storage_redb::durable_store_file_suffixes(database)
+            .map_err(|_| io::Error::other("invalid stopped store file inventory"))
+    };
+    let predecessor = inventory(target_db)?;
+    let successor = inventory(stage_db)?;
+    let source_name = target_db
+        .file_name()
+        .ok_or_else(|| io::Error::other("invalid database file name"))?;
+    let retained_database = retained_dir.join(source_name);
+    for suffix in &predecessor {
+        match fs::symlink_metadata(with_sidecar_suffix(&retained_database, suffix)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("retained store already contains a file")),
+        }
+    }
 
     // Copy promoted external receipt ledger so primary startup reconciles promotion cleanly.
     let stage_promo_dir = stage_backups.join(".maintenance/replication_promotion");
@@ -2428,40 +2738,32 @@ fn swap_promoted_store_into_place(
         sync_directory(&primary_promo_dir)?;
     }
 
-    // Move predecessor files into retained sibling backup directory.
     #[cfg(unix)]
     if let Some((uid, gid)) = original_owner {
-        if let Some(stage_root) = retained_dir.parent() {
-            let _ = std::os::unix::fs::chown(stage_root, Some(uid), Some(gid));
-        }
+        let _ = std::os::unix::fs::chown(stage_root, Some(uid), Some(gid));
         let _ = std::os::unix::fs::chown(retained_dir, Some(uid), Some(gid));
     }
-    for suffix in SIDECAR_SUFFIXES {
-        let src = with_sidecar_suffix(target_db, suffix);
-        if src.exists()
-            && let Some(name) = src.file_name()
-        {
-            fs::rename(&src, retained_dir.join(name))?;
-        }
-    }
 
-    // Move promoted successor files into place.
-    for suffix in SIDECAR_SUFFIXES {
-        let staged = with_sidecar_suffix(stage_db, suffix);
-        if staged.exists() {
-            let dst = with_sidecar_suffix(target_db, suffix);
-            fs::rename(&staged, &dst)?;
-            #[cfg(unix)]
-            if let Some((uid, gid)) = original_owner {
-                let _ = std::os::unix::fs::chown(&dst, Some(uid), Some(gid));
-            }
-        }
-    }
-
-    sync_directory(retained_dir)?;
-    if let Some(parent) = target_db.parent() {
-        sync_directory(parent)?;
-    }
+    let journal = OnlineUpgradeSwapJournalV1 {
+        schema: SWAP_JOURNAL_SCHEMA_V1.to_owned(),
+        database_id: database_id.to_owned(),
+        fence_operation_id: fence_operation_id.to_owned(),
+        promote_operation_id: promote_operation_id.to_owned(),
+        target_db: target_db.to_path_buf(),
+        stage_db: stage_db.to_path_buf(),
+        retained_dir: retained_dir.to_path_buf(),
+        predecessor_suffixes: predecessor,
+        successor_suffixes: successor,
+        phase: SwapJournalPhaseV1::ReceiptsCopied,
+        completed_predecessor_renames: Vec::new(),
+        completed_successor_renames: Vec::new(),
+    };
+    write_swap_journal(&journal_path, &journal)?;
+    let _ = resume_online_upgrade_swap_journal(
+        &journal_path,
+        #[cfg(unix)]
+        original_owner,
+    )?;
     Ok(())
 }
 
@@ -2565,6 +2867,7 @@ mod tests {
             authentication_audience: "test".to_owned(),
             result: Some(v1::health_response::Result::Authenticated(
                 v1::AuthenticatedHealth {
+                    database_lineage: None,
                     status: v1::HealthStatus::Ready as i32,
                     active_contract_version: Some(1),
                     last_commit_sequence: (seq > 0).then_some(seq),
@@ -2676,5 +2979,97 @@ mod tests {
             validate_online_upgrade_promotion_receipt(&exact_receipt, Some(95)),
             Ok(())
         );
+    }
+
+    // req: REP-005, REC-001
+    #[test]
+    fn online_upgrade_swap_journal_resumes_interrupted_renames_and_refuses_ambiguity() {
+        let dir =
+            std::env::temp_dir().join(format!("riffdb-swap-journal-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_dir = dir.join(".riffdb-online-upgrade-test");
+        let stage_data = stage_dir.join("data");
+        let retained_dir = stage_dir.join("predecessor-retained");
+        fs::create_dir_all(&stage_data).unwrap();
+        fs::create_dir_all(&retained_dir).unwrap();
+
+        let target_db = dir.join("riffdb.redb");
+        let stage_db = stage_data.join("riffdb.redb");
+        let journal_path = stage_dir.join(SWAP_JOURNAL_FILE);
+
+        // Simulate crash mid-MovingPredecessor: primary moved to retained, marker still at target.
+        fs::write(retained_dir.join("riffdb.redb"), b"old-db").unwrap();
+        fs::write(
+            with_sidecar_suffix(&target_db, ".riffdb-format"),
+            b"old-fmt",
+        )
+        .unwrap();
+        fs::write(&stage_db, b"new-db").unwrap();
+        fs::write(with_sidecar_suffix(&stage_db, ".riffdb-format"), b"new-fmt").unwrap();
+
+        let journal = OnlineUpgradeSwapJournalV1 {
+            schema: SWAP_JOURNAL_SCHEMA_V1.to_owned(),
+            database_id: "018f0f8b-7c6d-7e31-8a4f-2c2d37a52b10".to_owned(),
+            fence_operation_id: "00112233445566778899aabbccddeeff".to_owned(),
+            promote_operation_id: "ffeeddccbbaa99887766554433221100".to_owned(),
+            target_db: target_db.clone(),
+            stage_db: stage_db.clone(),
+            retained_dir: retained_dir.clone(),
+            predecessor_suffixes: vec![String::new(), ".riffdb-format".to_owned()],
+            successor_suffixes: vec![String::new(), ".riffdb-format".to_owned()],
+            phase: SwapJournalPhaseV1::MovingPredecessor,
+            completed_predecessor_renames: vec![String::new()],
+            completed_successor_renames: Vec::new(),
+        };
+        write_swap_journal(&journal_path, &journal).unwrap();
+
+        let finished = resume_online_upgrade_swap_journal(
+            &journal_path,
+            #[cfg(unix)]
+            None,
+        )
+        .unwrap();
+        assert_eq!(finished.phase, SwapJournalPhaseV1::Completed);
+        assert_eq!(fs::read(&target_db).unwrap(), b"new-db");
+        assert_eq!(
+            fs::read(with_sidecar_suffix(&target_db, ".riffdb-format")).unwrap(),
+            b"new-fmt"
+        );
+        assert_eq!(
+            fs::read(retained_dir.join("riffdb.redb")).unwrap(),
+            b"old-db"
+        );
+        assert_eq!(
+            fs::read(retained_dir.join("riffdb.redb.riffdb-format")).unwrap(),
+            b"old-fmt"
+        );
+
+        // Re-running a completed journal is an idempotent no-op.
+        let replayed = resume_online_upgrade_swap_journal(
+            &journal_path,
+            #[cfg(unix)]
+            None,
+        )
+        .unwrap();
+        assert_eq!(replayed.phase, SwapJournalPhaseV1::Completed);
+
+        // Ambiguous both-exist state fails closed without clobbering either file.
+        let ambig_src = dir.join("ambig-src");
+        let ambig_dst = dir.join("ambig-dst");
+        fs::write(&ambig_src, b"a").unwrap();
+        fs::write(&ambig_dst, b"b").unwrap();
+        assert!(
+            execute_resumable_swap_step(
+                &ambig_src,
+                &ambig_dst,
+                #[cfg(unix)]
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&ambig_src).unwrap(), b"a");
+        assert_eq!(fs::read(&ambig_dst).unwrap(), b"b");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

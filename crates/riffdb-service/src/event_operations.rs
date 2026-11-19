@@ -42,7 +42,6 @@ pub const MAX_EVENT_SELECTED_FIELDS: usize = 256;
 pub const MAX_EVENT_TAIL_WAIT: Duration = Duration::from_secs(30);
 const MAX_EVENT_SYMBOL_BYTES: usize = 256;
 const MAX_EVENT_TAIL_ROUTE_PAGES: u16 = 256;
-const MAX_EVENT_TAIL_NOTIFICATIONS: u16 = 256;
 
 /// One exact symbolic partition component.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -998,21 +997,9 @@ async fn execute_event_read(
             None => None,
         };
     let mut route_pages = 0_u16;
-    let mut notifications = 0_u16;
 
     loop {
-        route_pages = route_pages
-            .checked_add(1)
-            .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
-        if route_pages > MAX_EVENT_TAIL_ROUTE_PAGES && tail_source.is_some() {
-            return Err(finish_failure(
-                &service,
-                &context,
-                &begun,
-                ServiceFailure::ResponseTooLarge,
-            )
-            .await);
-        }
+        route_pages += 1;
         let (lower_page, return_limit, disposition) = read_event_page(
             &service,
             &context,
@@ -1034,10 +1021,17 @@ async fn execute_event_read(
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
 
+        let reached_tail_limit = tail_source.is_some() && route_pages == MAX_EVENT_TAIL_ROUTE_PAGES;
         if !items.is_empty()
             || tail_source.is_none()
             || disposition == AuthoritativeEventReplayDisposition::BoundedProgress
+            || reached_tail_limit
         {
+            let disposition = if reached_tail_limit && items.is_empty() {
+                AuthoritativeEventReplayDisposition::BoundedProgress
+            } else {
+                disposition
+            };
             let page = publish_event_page(
                 &service,
                 &context,
@@ -1072,18 +1066,6 @@ async fn execute_event_read(
         .await
         {
             Ok(Ok(AuthoritativeCommitNotification::Advanced(_))) => {
-                notifications = notifications.checked_add(1).ok_or_else(|| {
-                    service.internal_failure(operation, InternalDefect::ProofMismatch)
-                })?;
-                if notifications > MAX_EVENT_TAIL_NOTIFICATIONS {
-                    return Err(finish_failure(
-                        &service,
-                        &context,
-                        &begun,
-                        ServiceFailure::ResponseTooLarge,
-                    )
-                    .await);
-                }
                 position = EventReplayPosition::Initial {
                     after: observed_upper,
                 };

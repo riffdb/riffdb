@@ -31,7 +31,8 @@ use riffdb_storage_api::{
 use riffdb_types::{
     AdmittedActorContext, CanonicalCodecError, CanonicalRecord, CanonicalValue, EmbeddingMetadata,
     EntityKey, FieldId, LogicalTime, MAX_CANONICAL_DOCUMENT_BYTES, PartitionKey, RequestId,
-    RowPolicyName, Timestamp, ValueError, encode_canonical_record, encode_canonical_value,
+    RowPolicyName, Timestamp, ValueError, canonical_record_encoded_len,
+    canonical_value_encoded_len,
 };
 
 /// Immutable values admitted for one deterministic command evaluation.
@@ -1105,9 +1106,7 @@ fn execute_collection_decision_command(
             .try_fold(0usize, |total, element| {
                 total
                     .checked_add(
-                        encode_canonical_value(element)
-                            .map_err(map_canonical_codec_error)?
-                            .len(),
+                        canonical_value_encoded_len(element).map_err(map_canonical_codec_error)?,
                     )
                     .ok_or(ExecutionFault::ResourceLimit)
             })?;
@@ -1118,6 +1117,13 @@ fn execute_collection_decision_command(
     let facts =
         derive_input_command_facts(plan, input.clone()).map_err(map_prepared_evaluation_error)?;
     validate_collection_decision_snapshot(plan, snapshot, context, &facts)?;
+    let delete_evidence = validate_collection_delete_evidence(
+        bundle,
+        plan,
+        &facts,
+        snapshot,
+        context.partition_key(),
+    )?;
 
     let first_binding = expansion.first_binding().get() as usize;
     let binding_end = first_binding
@@ -1174,6 +1180,7 @@ fn execute_collection_decision_command(
     materialize_collection_roots(bundle, plan, snapshot, &facts, None, &mut roots)?;
 
     let mut mutations = Vec::new();
+    let mut cascaded = false;
     let mut events = Vec::new();
     let mut embedding_writes = Vec::new();
     let mut selected_shared = BTreeSet::new();
@@ -1200,6 +1207,7 @@ fn execute_collection_decision_command(
             context,
             budget,
             &facts,
+            &delete_evidence,
             &mut evaluator,
             &mut records,
             &roots,
@@ -1301,6 +1309,7 @@ fn execute_collection_decision_command(
                 context,
                 budget,
                 &facts,
+                &delete_evidence,
                 &mut evaluator,
                 &mut records,
                 &roots,
@@ -1333,6 +1342,14 @@ fn execute_collection_decision_command(
         for binding_id in selected_local {
             let slot = collection_binding_slot(&facts, binding_id, Some(ordinal))?;
             let index = binding_id.get() as usize;
+            cascaded |= append_collection_delete_children(
+                bundle,
+                plan,
+                snapshot,
+                &delete_evidence,
+                slot,
+                &mut mutations,
+            )?;
             mutations.push(collection_binding_mutation(
                 bundle,
                 plan,
@@ -1355,6 +1372,14 @@ fn execute_collection_decision_command(
     for binding_id in selected_shared {
         let slot = collection_binding_slot(&facts, binding_id, None)?;
         let index = binding_id.get() as usize;
+        cascaded |= append_collection_delete_children(
+            bundle,
+            plan,
+            snapshot,
+            &delete_evidence,
+            slot,
+            &mut mutations,
+        )?;
         mutations.push(collection_binding_mutation(
             bundle,
             plan,
@@ -1371,10 +1396,13 @@ fn execute_collection_decision_command(
                 .ok_or(ExecutionFault::Integrity)?,
         )?);
     }
-    mutations.sort_unstable_by_key(|mutation| mutation_order_key(mutation.target()));
+    if !cascaded {
+        mutations.sort_unstable_by_key(|mutation| mutation_order_key(mutation.target()));
+    }
+    let mut mutation_targets = BTreeSet::new();
     if mutations
-        .windows(2)
-        .any(|pair| pair[0].target() == pair[1].target())
+        .iter()
+        .any(|mutation| !mutation_targets.insert(mutation.target()))
     {
         return Err(ExecutionFault::Integrity);
     }
@@ -1631,6 +1659,7 @@ fn handle_collection_decision_action<'action>(
     context: &TransactionContext,
     budget: EvaluationBudget,
     facts: &InputDerivedCommandFacts,
+    delete_evidence: &CollectionDeleteEvidence,
     evaluator: &mut ExpressionEvaluator<'_>,
     records: &mut [Option<CanonicalRecord>],
     roots: &[Option<CanonicalRecord>],
@@ -1716,51 +1745,84 @@ fn handle_collection_decision_action<'action>(
                 };
                 if !materialized {
                     let failure = binding.failure().ok_or(ExecutionFault::Integrity)?;
-                    let outcome = match element {
-                        Some((_, element)) => {
-                            let values = CollectionRuntimeValues::new(
-                                bundle.schema(),
-                                plan,
-                                input,
-                                records,
-                                roots,
-                                context,
-                                element,
-                            );
-                            construct_outcome(failure, &mut evaluator.batch(&values))?
-                        }
-                        None => {
-                            let values = RuntimeValues {
-                                schema: bundle.schema(),
-                                plan,
-                                input,
-                                records,
-                                roots,
-                                tx_time: context.tx_time(),
-                                service_values: context.service_values(),
-                            };
-                            construct_outcome(failure, &mut evaluator.batch(&values))?
-                        }
-                    };
-                    return finish_declared(
-                        plan,
-                        snapshot,
-                        budget,
-                        outcome,
-                        vec![],
-                        vec![],
-                        vec![],
-                    )
-                    .map(Box::new)
-                    .map(DecisionActionExecution::Terminal);
+                    return reject_collection_decision_binding(
+                        bundle, plan, input, snapshot, context, budget, evaluator, records, roots,
+                        element, failure,
+                    );
                 }
                 if binding.mode() != BindingMode::Read {
                     selected.insert(*binding_id);
                 }
             }
+            for binding_id in bindings {
+                let slot = collection_binding_slot(
+                    facts,
+                    *binding_id,
+                    element.map(|(ordinal, _)| ordinal),
+                )?;
+                if delete_evidence.failed_bindings[slot] {
+                    let binding = plan
+                        .bindings()
+                        .get(binding_id.get() as usize)
+                        .ok_or(ExecutionFault::Integrity)?;
+                    let failure = binding
+                        .restriction_failure()
+                        .or_else(|| binding.cascade_failure())
+                        .ok_or(ExecutionFault::Integrity)?;
+                    return reject_collection_decision_binding(
+                        bundle, plan, input, snapshot, context, budget, evaluator, records, roots,
+                        element, failure,
+                    );
+                }
+            }
             Ok(DecisionActionExecution::Effects(instructions))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reject_collection_decision_binding<'action>(
+    bundle: &ContractBundle,
+    plan: &CommandPlan,
+    input: &CanonicalRecord,
+    snapshot: &ReadSnapshot,
+    context: &TransactionContext,
+    budget: EvaluationBudget,
+    evaluator: &mut ExpressionEvaluator<'_>,
+    records: &[Option<CanonicalRecord>],
+    roots: &[Option<CanonicalRecord>],
+    element: Option<(u16, &CanonicalValue)>,
+    failure: &riffdb_contract_ir::OutcomeConstruction,
+) -> Result<DecisionActionExecution<'action>, ExecutionFault> {
+    let outcome = match element {
+        Some((_, element)) => {
+            let values = CollectionRuntimeValues::new(
+                bundle.schema(),
+                plan,
+                input,
+                records,
+                roots,
+                context,
+                element,
+            );
+            construct_outcome(failure, &mut evaluator.batch(&values))?
+        }
+        None => {
+            let values = RuntimeValues {
+                schema: bundle.schema(),
+                plan,
+                input,
+                records,
+                roots,
+                tx_time: context.tx_time(),
+                service_values: context.service_values(),
+            };
+            construct_outcome(failure, &mut evaluator.batch(&values))?
+        }
+    };
+    finish_declared(plan, snapshot, budget, outcome, vec![], vec![], vec![])
+        .map(Box::new)
+        .map(DecisionActionExecution::Terminal)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2440,9 +2502,7 @@ fn execute_collection_command(
         for element in elements.values() {
             observed = observed
                 .checked_add(
-                    encode_canonical_value(element)
-                        .map_err(map_canonical_codec_error)?
-                        .len(),
+                    canonical_value_encoded_len(element).map_err(map_canonical_codec_error)?,
                 )
                 .ok_or(ExecutionFault::ResourceLimit)?;
             if observed > maximum {
@@ -2668,7 +2728,11 @@ fn execute_collection_command(
             record.fields(),
         )?);
     }
-    if let Some(binding_slot) = delete_evidence.failure_binding_slot {
+    if let Some(binding_slot) = delete_evidence
+        .failed_bindings
+        .iter()
+        .position(|failed| *failed)
+    {
         let binding_index = *facts
             .binding_plan_indices()
             .get(binding_slot)
@@ -2997,40 +3061,14 @@ fn execute_collection_command(
             if binding.mode() == BindingMode::Read {
                 continue;
             }
-            if binding.mode() == BindingMode::Delete {
-                for child_position in delete_evidence
-                    .child_positions_by_binding
-                    .get(slot)
-                    .ok_or(ExecutionFault::Integrity)?
-                {
-                    let EntityObservation::Present(child) = snapshot
-                        .cascade_predecessors()
-                        .get(*child_position)
-                        .ok_or(ExecutionFault::Integrity)?
-                    else {
-                        return Err(ExecutionFault::Integrity);
-                    };
-                    let child_entity = bundle
-                        .schema()
-                        .entity(child.target().entity_type_id())
-                        .ok_or(ExecutionFault::Integrity)?;
-                    validate_entity_post_image(
-                        bundle.schema(),
-                        child_entity.record(),
-                        child.fields(),
-                    )?;
-                    let prior_image = EntityPostImage::new(
-                        child.target().clone(),
-                        plan.contract_version(),
-                        child.fields().clone(),
-                    )
-                    .map_err(map_storage_value_error)?;
-                    mutations.push(EntityMutation::Delete {
-                        expected_version: child.entity_version(),
-                        prior_image,
-                    });
-                }
-            }
+            append_collection_delete_children(
+                bundle,
+                plan,
+                snapshot,
+                &delete_evidence,
+                slot,
+                &mut mutations,
+            )?;
             mutations.push(collection_binding_mutation(
                 bundle,
                 plan,
@@ -3431,9 +3469,48 @@ fn validate_snapshot_targets(
     Ok(())
 }
 
+fn append_collection_delete_children(
+    bundle: &ContractBundle,
+    plan: &CommandPlan,
+    snapshot: &ReadSnapshot,
+    evidence: &CollectionDeleteEvidence,
+    slot: usize,
+    mutations: &mut Vec<EntityMutation>,
+) -> Result<bool, ExecutionFault> {
+    let positions = evidence
+        .child_positions_by_binding
+        .get(slot)
+        .ok_or(ExecutionFault::Integrity)?;
+    for child_position in positions {
+        let EntityObservation::Present(child) = snapshot
+            .cascade_predecessors()
+            .get(*child_position)
+            .ok_or(ExecutionFault::Integrity)?
+        else {
+            return Err(ExecutionFault::Integrity);
+        };
+        let child_entity = bundle
+            .schema()
+            .entity(child.target().entity_type_id())
+            .ok_or(ExecutionFault::Integrity)?;
+        validate_entity_post_image(bundle.schema(), child_entity.record(), child.fields())?;
+        let prior_image = EntityPostImage::new(
+            child.target().clone(),
+            plan.contract_version(),
+            child.fields().clone(),
+        )
+        .map_err(map_storage_value_error)?;
+        mutations.push(EntityMutation::Delete {
+            expected_version: child.entity_version(),
+            prior_image,
+        });
+    }
+    Ok(!positions.is_empty())
+}
+
 struct CollectionDeleteEvidence {
     child_positions_by_binding: Vec<Vec<usize>>,
-    failure_binding_slot: Option<usize>,
+    failed_bindings: Vec<bool>,
     has_cascade: bool,
 }
 
@@ -3447,7 +3524,7 @@ fn validate_collection_delete_evidence(
     let mut child_positions_by_binding = vec![Vec::new(); snapshot.bindings().len()];
     let mut expected_children = Vec::new();
     let mut used_ranges = BTreeSet::new();
-    let mut failure_binding_slot = None;
+    let mut failed_bindings = vec![false; snapshot.bindings().len()];
     let mut has_cascade = false;
 
     for (binding_slot, ((plan_index, key), _observation)) in facts
@@ -3490,11 +3567,8 @@ fn validate_collection_delete_evidence(
                 if !used_ranges.insert(range_position) {
                     return Err(ExecutionFault::Integrity);
                 }
-                if !snapshot.ranges()[range_position].entries().is_empty()
-                    && failure_binding_slot.is_none()
-                {
-                    failure_binding_slot = Some(binding_slot);
-                }
+                failed_bindings[binding_slot] =
+                    !snapshot.ranges()[range_position].entries().is_empty();
             }
             DeleteCheckModeV1::Cascade { relationships } => {
                 has_cascade = true;
@@ -3511,11 +3585,8 @@ fn validate_collection_delete_evidence(
                         return Err(ExecutionFault::Integrity);
                     }
                     let range = &snapshot.ranges()[range_position];
-                    if range.entries().len() > usize::from(relationship.maximum())
-                        && failure_binding_slot.is_none()
-                    {
-                        failure_binding_slot = Some(binding_slot);
-                    }
+                    failed_bindings[binding_slot] |=
+                        range.entries().len() > usize::from(relationship.maximum());
                     let source = bundle
                         .schema()
                         .entity(relationship.source_entity())
@@ -3560,7 +3631,7 @@ fn validate_collection_delete_evidence(
 
     Ok(CollectionDeleteEvidence {
         child_positions_by_binding,
-        failure_binding_slot,
+        failed_bindings,
         has_cascade,
     })
 }
@@ -3590,10 +3661,16 @@ fn exact_delete_range_position(
         .key_schema()
         .encode_index_prefix(target_key_values)
         .map_err(|_| ExecutionFault::Integrity)?;
+    let owner = schema
+        .aggregate_for_entity(source_entity)
+        .ok_or(ExecutionFault::Integrity)?;
+    let source_partition = schema
+        .rebind_partition_key(partition_key, owner.id())
+        .ok_or(ExecutionFault::Integrity)?;
     let mut matches = snapshot.ranges().iter().enumerate().filter(|(_, range)| {
         range.target().prefix().index_id() == index_id
             && range.target().prefix().as_bytes() == expected.as_bytes()
-            && range.target().generation_target().partition_key() == partition_key
+            && range.target().generation_target().partition_key() == &source_partition
     });
     let (position, _) = matches.next().ok_or(ExecutionFault::Integrity)?;
     if matches.next().is_some() {
@@ -3791,14 +3868,16 @@ fn set_working_field(
     validate_value(schema, field.value_type(), &value)?;
     let record = records
         .get_mut(binding_id.get() as usize)
-        .and_then(Option::as_mut)
         .ok_or(ExecutionFault::Integrity)?;
-    let mut fields = record.fields().to_vec();
+    let mut fields = record
+        .take()
+        .ok_or(ExecutionFault::Integrity)?
+        .into_fields();
     match fields.binary_search_by_key(&field_id, |(field, _)| *field) {
         Ok(index) => fields[index].1 = value,
         Err(index) => fields.insert(index, (field_id, value)),
     }
-    *record = CanonicalRecord::new(fields).map_err(map_value_error)?;
+    *record = Some(CanonicalRecord::new(fields).map_err(map_value_error)?);
     Ok(())
 }
 
@@ -3816,14 +3895,11 @@ fn construct_record<Values: ExpressionValueSource + ?Sized>(
 ) -> Result<CanonicalRecord, ExecutionFault> {
     let mut fields = Vec::with_capacity(construction.fields().len());
     let empty = CanonicalRecord::new(Vec::new()).map_err(map_value_error)?;
-    let mut encoded_bytes = encode_canonical_record(&empty)
-        .map_err(map_canonical_codec_error)?
-        .len();
+    let mut encoded_bytes =
+        canonical_record_encoded_len(&empty).map_err(map_canonical_codec_error)?;
     for mapping in construction.fields() {
         let value = evaluation.evaluate(mapping.expression())?;
-        let value_bytes = encode_canonical_value(&value)
-            .map_err(map_canonical_codec_error)?
-            .len();
+        let value_bytes = canonical_value_encoded_len(&value).map_err(map_canonical_codec_error)?;
         let next = encoded_bytes
             .checked_add(mapping.field_id().get().to_be_bytes().len())
             .and_then(|total| total.checked_add(value_bytes))

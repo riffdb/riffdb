@@ -1246,7 +1246,17 @@ macro_rules! delegate_direct_operation {
                     if !self.ensure_primary_lease_valid() {
                         return unavailable();
                     }
-                    self.service.$method($($arg_name),*)
+                    let future = self.service.$method($($arg_name),*);
+                    if self.primary_lease.is_none() {
+                        return future;
+                    }
+                    Box::pin(async move {
+                        let result = future.await?;
+                        if !self.ensure_primary_lease_valid() {
+                            return Err(PublicError::storage_unavailable().into());
+                        }
+                        Ok(result)
+                    })
                 }
             )*
         }
@@ -1485,39 +1495,119 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
     }
 }
 
-delegate_direct_operation! {
-    AdministrationApplication {
-        fence_replication_primary(
-            context: RequestContext,
-            request: riffdb_service::FenceReplicationPrimaryRequest
-        ) -> riffdb_service::FenceReplicationPrimaryResult;
-        health(
-            context: HealthContext,
-            request: HealthRequest
-        ) -> HealthResult;
-        statistics(
-            context: RequestContext,
-            request: StatisticsRequest
-        ) -> StatisticsResult;
-        create_capability(
-            invocation: CreateCapabilityInvocation
-        ) -> CreateCapabilityResult;
-        register_follower(
-            context: RequestContext,
-            request: riffdb_service::RegisterFollowerRequest
-        ) -> riffdb_service::RegisterFollowerResult;
-        retire_follower(
-            context: RequestContext,
-            request: riffdb_service::RetireFollowerRequest
-        ) -> riffdb_service::RetireFollowerResult;
-        revoke_capability(
-            context: RequestContext,
-            request: RevokeCapabilityRequest
-        ) -> RevokeCapabilityResult;
-        list_pending_outbox_deliveries(
-            context: RequestContext,
-            request: ListPendingOutboxDeliveriesRequest
-        ) -> ListPendingOutboxDeliveriesResult;
+impl AdministrationApplication for ProductionApplicationService {
+    fn fence_replication_primary(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::FenceReplicationPrimaryRequest,
+    ) -> ServiceFuture<'_, riffdb_service::FenceReplicationPrimaryResult> {
+        // Direct authenticated primary fencing stays available regardless of lease state (ADR-0358).
+        self.service.fence_replication_primary(context, request)
+    }
+
+    fn health(
+        &self,
+        context: HealthContext,
+        request: HealthRequest,
+    ) -> ServiceFuture<'_, HealthResult> {
+        self.service.health(context, request)
+    }
+
+    fn statistics(
+        &self,
+        context: RequestContext,
+        request: StatisticsRequest,
+    ) -> ServiceFuture<'_, StatisticsResult> {
+        self.service.statistics(context, request)
+    }
+
+    fn create_capability(
+        &self,
+        invocation: CreateCapabilityInvocation,
+    ) -> ServiceFuture<'_, CreateCapabilityResult> {
+        if self
+            .primary_lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_permanently_fenced())
+        {
+            return unavailable();
+        }
+        self.service.create_capability(invocation)
+    }
+
+    fn register_follower(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::RegisterFollowerRequest,
+    ) -> ServiceFuture<'_, riffdb_service::RegisterFollowerResult> {
+        // Initial follower enrollment remains open while awaiting the first voter lease.
+        if self
+            .primary_lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_permanently_fenced())
+        {
+            return unavailable();
+        }
+        self.service.register_follower(context, request)
+    }
+
+    fn retire_follower(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::RetireFollowerRequest,
+    ) -> ServiceFuture<'_, riffdb_service::RetireFollowerResult> {
+        if self
+            .primary_lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_permanently_fenced())
+        {
+            return unavailable();
+        }
+        self.service.retire_follower(context, request)
+    }
+
+    fn revoke_capability(
+        &self,
+        context: RequestContext,
+        request: RevokeCapabilityRequest,
+    ) -> ServiceFuture<'_, RevokeCapabilityResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let future = self.service.revoke_capability(context, request);
+        if self.primary_lease.is_none() {
+            return future;
+        }
+        Box::pin(async move {
+            let result = future.await?;
+            if !self.ensure_primary_lease_valid() {
+                return Err(PublicError::storage_unavailable().into());
+            }
+            Ok(result)
+        })
+    }
+
+    fn list_pending_outbox_deliveries(
+        &self,
+        context: RequestContext,
+        request: ListPendingOutboxDeliveriesRequest,
+    ) -> ServiceFuture<'_, ListPendingOutboxDeliveriesResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let future = self
+            .service
+            .list_pending_outbox_deliveries(context, request);
+        if self.primary_lease.is_none() {
+            return future;
+        }
+        Box::pin(async move {
+            let result = future.await?;
+            if !self.ensure_primary_lease_valid() {
+                return Err(PublicError::storage_unavailable().into());
+            }
+            Ok(result)
+        })
     }
 }
 

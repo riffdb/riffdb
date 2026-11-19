@@ -12,8 +12,9 @@ use riffdb_contract_ir::{ProjectionAggregation, ProjectionMeasurePlan};
 use riffdb_invariant::{EvaluationError, ExpressionEvaluator, ExpressionValueSource};
 use riffdb_storage_api::{
     CheckedProjectionSchema, ProjectionApplyRequestV1, ProjectionApplyRowObservation,
-    ProjectionApplySnapshotReader, ProjectionApplySnapshotRequest, ProjectionRowPrior,
-    ProjectionRowUpdateV1, StorageError, StorageErrorKind, StorageValueError, StoredCommitRecordV1,
+    ProjectionApplySnapshotReader, ProjectionApplySnapshotRequest, ProjectionMeanAccumulatorV1,
+    ProjectionRowPrior, ProjectionRowUpdateV1, StorageError, StorageErrorKind, StorageValueError,
+    StoredCommitRecordV1,
 };
 use riffdb_types::{
     CanonicalRecord, CanonicalValue, CommitSequence, Date, FieldId, LogicalTime,
@@ -120,8 +121,7 @@ pub struct EvaluatedProjectionCommit {
     sequence: CommitSequence,
     measures: Vec<ProjectionMeasurePlan>,
     grouped_deltas: BTreeMap<ProjectionGroupKey, CanonicalRecord>,
-    grouped_event_counts: BTreeMap<ProjectionGroupKey, u64>,
-    grouped_mean_totals: BTreeMap<(ProjectionGroupKey, FieldId), i128>,
+    grouped_mean_accumulators: BTreeMap<(ProjectionGroupKey, FieldId), ProjectionMeanAccumulatorV1>,
 }
 
 impl EvaluatedProjectionCommit {
@@ -161,11 +161,35 @@ impl EvaluatedProjectionCommit {
         &self.grouped_deltas
     }
 
+    pub(crate) fn group_mean_accumulators(
+        &self,
+        key: &ProjectionGroupKey,
+    ) -> Result<Vec<ProjectionMeanAccumulatorV1>, ProjectionEvaluationError> {
+        let mut accumulators = Vec::new();
+        for measure in &self.measures {
+            if measure.aggregation() == ProjectionAggregation::Mean {
+                let acc = self
+                    .grouped_mean_accumulators
+                    .get(&(key.clone(), measure.field().id()))
+                    .copied()
+                    .ok_or_else(|| {
+                        ProjectionEvaluationError::new(
+                            ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
+                        )
+                    })?;
+                accumulators.push(acc);
+            }
+        }
+        Ok(accumulators)
+    }
+
     pub(crate) fn combine_with_prior(
         &self,
         key: &ProjectionGroupKey,
         prior_measures: &CanonicalRecord,
-    ) -> Result<CanonicalRecord, ProjectionEvaluationError> {
+        prior_means: &[ProjectionMeanAccumulatorV1],
+    ) -> Result<(CanonicalRecord, Vec<ProjectionMeanAccumulatorV1>), ProjectionEvaluationError>
+    {
         let Some(delta) = self.grouped_deltas.get(key) else {
             return Err(ProjectionEvaluationError::new(
                 ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
@@ -178,9 +202,8 @@ impl EvaluatedProjectionCommit {
                 ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
             ));
         }
-        let prior_count = self.prior_event_count(prior_measures)?;
-        let delta_count = self.grouped_event_counts.get(key).copied().unwrap_or(1);
         let mut fields = Vec::with_capacity(self.measures.len());
+        let mut combined_means = Vec::new();
         for ((measure, (current_id, current)), (delta_id, delta_val)) in self
             .measures
             .iter()
@@ -199,62 +222,39 @@ impl EvaluatedProjectionCommit {
                 ProjectionAggregation::Min => checked_min(current, delta_val)?,
                 ProjectionAggregation::Max => checked_max(current, delta_val)?,
                 ProjectionAggregation::Mean => {
-                    if prior_count == 0 {
-                        delta_val.clone()
-                    } else {
-                        let prior_total = value_to_i128(current)?
-                            .checked_mul(i128::from(prior_count))
-                            .ok_or_else(|| {
-                                ProjectionEvaluationError::new(
-                                    ProjectionEvaluationErrorKind::ArithmeticOverflow,
-                                )
-                            })?;
-                        let delta_total = self
-                            .grouped_mean_totals
-                            .get(&(key.clone(), *current_id))
-                            .copied()
-                            .ok_or_else(|| {
-                                ProjectionEvaluationError::new(
-                                    ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
-                                )
-                            })?;
-                        let total = prior_total.checked_add(delta_total).ok_or_else(|| {
+                    // Fail closed if a legacy V1 mean-bearing row lacks its exact accumulator (`ADR-0360`).
+                    let prior_acc = prior_means
+                        .iter()
+                        .find(|acc| acc.measure_field_id() == *current_id)
+                        .ok_or_else(|| {
                             ProjectionEvaluationError::new(
-                                ProjectionEvaluationErrorKind::ArithmeticOverflow,
+                                ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
                             )
                         })?;
-                        let total_count =
-                            prior_count.checked_add(delta_count).ok_or_else(|| {
-                                ProjectionEvaluationError::new(
-                                    ProjectionEvaluationErrorKind::ArithmeticOverflow,
-                                )
-                            })?;
-                        i128_to_mean_value(total, total_count, current)?
-                    }
+                    let delta_acc = self
+                        .grouped_mean_accumulators
+                        .get(&(key.clone(), *current_id))
+                        .ok_or_else(|| {
+                            ProjectionEvaluationError::new(
+                                ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
+                            )
+                        })?;
+                    let next_acc = prior_acc
+                        .checked_combine(delta_acc)
+                        .map_err(map_mean_storage_value_error)?;
+                    let derived = next_acc
+                        .derive_value(current)
+                        .map_err(map_mean_storage_value_error)?;
+                    combined_means.push(next_acc);
+                    derived
                 }
             };
             fields.push((*current_id, combined));
         }
-        CanonicalRecord::new(fields).map_err(|_| {
+        let record = CanonicalRecord::new(fields).map_err(|_| {
             ProjectionEvaluationError::new(ProjectionEvaluationErrorKind::ProjectionStateIntegrity)
-        })
-    }
-
-    fn prior_event_count(
-        &self,
-        prior_measures: &CanonicalRecord,
-    ) -> Result<u64, ProjectionEvaluationError> {
-        for (measure, (_, value)) in self.measures.iter().zip(prior_measures.fields()) {
-            if measure.aggregation() == ProjectionAggregation::Count {
-                return match value {
-                    CanonicalValue::U64(count) => Ok(*count),
-                    _ => Err(ProjectionEvaluationError::new(
-                        ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
-                    )),
-                };
-            }
-        }
-        Ok(1)
+        })?;
+        Ok((record, combined_means))
     }
 }
 
@@ -302,12 +302,10 @@ pub fn evaluate_projection_commit(
         clippy::mutable_key_type,
         reason = "Projection keys compare immutable canonical bytes; lifecycle accounting cannot change their ordering."
     )]
-    let mut grouped_event_counts: BTreeMap<ProjectionGroupKey, u64> = BTreeMap::new();
-    #[expect(
-        clippy::mutable_key_type,
-        reason = "Projection keys compare immutable canonical bytes; lifecycle accounting cannot change their ordering."
-    )]
-    let mut grouped_mean_totals: BTreeMap<(ProjectionGroupKey, FieldId), i128> = BTreeMap::new();
+    let mut grouped_mean_accumulators: BTreeMap<
+        (ProjectionGroupKey, FieldId),
+        ProjectionMeanAccumulatorV1,
+    > = BTreeMap::new();
     let measures = plan.measures().to_vec();
     // Every event materialized below reports this same resolved plan, so the
     // expression arena is identical for the whole pass and the memo cache is
@@ -344,21 +342,12 @@ pub fn evaluate_projection_commit(
         };
 
         if let Some(current) = grouped_deltas.get_mut(&key) {
-            let count = grouped_event_counts.get_mut(&key).ok_or_else(|| {
-                ProjectionEvaluationError::new(
-                    ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
-                )
-            })?;
-            *count = count.checked_add(1).ok_or_else(|| {
-                ProjectionEvaluationError::new(ProjectionEvaluationErrorKind::ArithmeticOverflow)
-            })?;
             *current = combine_commit_measure_records(
                 &key,
                 &measures,
                 current,
                 &delta,
-                *count,
-                &mut grouped_mean_totals,
+                &mut grouped_mean_accumulators,
             )?;
         } else {
             if grouped_deltas.len() == MAX_PROJECTION_ROW_UPDATES {
@@ -368,10 +357,11 @@ pub fn evaluate_projection_commit(
             }
             for (measure, (field_id, value)) in measures.iter().zip(delta.fields()) {
                 if measure.aggregation() == ProjectionAggregation::Mean {
-                    grouped_mean_totals.insert((key.clone(), *field_id), value_to_i128(value)?);
+                    let acc = ProjectionMeanAccumulatorV1::from_single_value(*field_id, value)
+                        .map_err(map_mean_storage_value_error)?;
+                    grouped_mean_accumulators.insert((key.clone(), *field_id), acc);
                 }
             }
-            grouped_event_counts.insert(key.clone(), 1);
             grouped_deltas.insert(key, delta);
         }
     }
@@ -382,8 +372,7 @@ pub fn evaluate_projection_commit(
         sequence: commit.commit_sequence(),
         measures,
         grouped_deltas,
-        grouped_event_counts,
-        grouped_mean_totals,
+        grouped_mean_accumulators,
     })
 }
 
@@ -408,16 +397,31 @@ pub fn prepare_projection_apply(
                 ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
             ));
         }
-        let (prior, measures) = match observation {
-            ProjectionApplyRowObservation::Absent(_) => (ProjectionRowPrior::Absent, delta.clone()),
-            ProjectionApplyRowObservation::Present(row) => (
-                ProjectionRowPrior::Present(row.last_changed_sequence()),
-                evaluated.combine_with_prior(key, row.measures())?,
+        let (prior, measures, mean_accumulators) = match observation {
+            ProjectionApplyRowObservation::Absent(_) => (
+                ProjectionRowPrior::Absent,
+                delta.clone(),
+                evaluated.group_mean_accumulators(key)?,
             ),
+            ProjectionApplyRowObservation::Present(row) => {
+                let (combined, combined_means) =
+                    evaluated.combine_with_prior(key, row.measures(), row.mean_accumulators())?;
+                (
+                    ProjectionRowPrior::Present(row.last_changed_sequence()),
+                    combined,
+                    combined_means,
+                )
+            }
         };
         updates.push(
-            ProjectionRowUpdateV1::new(evaluated.schema(), key.clone(), prior, measures)
-                .map_err(map_storage_value_error)?,
+            ProjectionRowUpdateV1::new_with_mean_accumulators(
+                evaluated.schema(),
+                key.clone(),
+                prior,
+                measures,
+                mean_accumulators,
+            )
+            .map_err(map_storage_value_error)?,
         );
     }
     ProjectionApplyRequestV1::new(
@@ -509,8 +513,7 @@ fn combine_commit_measure_records(
     measures: &[ProjectionMeasurePlan],
     current: &CanonicalRecord,
     delta: &CanonicalRecord,
-    event_count: u64,
-    mean_totals: &mut BTreeMap<(ProjectionGroupKey, FieldId), i128>,
+    mean_accumulators: &mut BTreeMap<(ProjectionGroupKey, FieldId), ProjectionMeanAccumulatorV1>,
 ) -> Result<CanonicalRecord, ProjectionEvaluationError> {
     if current.fields().len() != delta.fields().len() || current.fields().len() != measures.len() {
         return Err(ProjectionEvaluationError::new(
@@ -533,21 +536,18 @@ fn combine_commit_measure_records(
             ProjectionAggregation::Min => checked_min(current_val, delta_val)?,
             ProjectionAggregation::Max => checked_max(current_val, delta_val)?,
             ProjectionAggregation::Mean => {
-                let total = mean_totals
+                let acc = mean_accumulators
                     .get_mut(&(key.clone(), *current_id))
                     .ok_or_else(|| {
                         ProjectionEvaluationError::new(
                             ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
                         )
                     })?;
-                *total = total
-                    .checked_add(value_to_i128(delta_val)?)
-                    .ok_or_else(|| {
-                        ProjectionEvaluationError::new(
-                            ProjectionEvaluationErrorKind::ArithmeticOverflow,
-                        )
-                    })?;
-                i128_to_mean_value(*total, event_count, current_val)?
+                *acc = acc
+                    .checked_add_value(delta_val)
+                    .map_err(map_mean_storage_value_error)?;
+                acc.derive_value(current_val)
+                    .map_err(map_mean_storage_value_error)?
             }
         };
         fields.push((*current_id, next));
@@ -690,53 +690,16 @@ fn checked_max(
     }
 }
 
-fn value_to_i128(value: &CanonicalValue) -> Result<i128, ProjectionEvaluationError> {
-    match value {
-        CanonicalValue::I64(v) => Ok(i128::from(*v)),
-        CanonicalValue::U64(v) => Ok(i128::from(*v)),
-        CanonicalValue::Decimal(v) => Ok(v.coefficient()),
-        CanonicalValue::Money(v) => Ok(v.amount().coefficient()),
-        _ => Err(ProjectionEvaluationError::new(
-            ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
-        )),
-    }
-}
-
-fn i128_to_mean_value(
-    total: i128,
-    count: u64,
-    prototype: &CanonicalValue,
-) -> Result<CanonicalValue, ProjectionEvaluationError> {
-    let divisor = i128::from(count);
-    if divisor <= 0 {
-        return Err(ProjectionEvaluationError::new(
-            ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
-        ));
-    }
-    let mean = total.checked_div(divisor).ok_or_else(|| {
-        ProjectionEvaluationError::new(ProjectionEvaluationErrorKind::ArithmeticOverflow)
-    })?;
-    match prototype {
-        CanonicalValue::I64(_) => i64::try_from(mean).map(CanonicalValue::I64).map_err(|_| {
-            ProjectionEvaluationError::new(ProjectionEvaluationErrorKind::ArithmeticOverflow)
-        }),
-        CanonicalValue::U64(_) => u64::try_from(mean).map(CanonicalValue::U64).map_err(|_| {
-            ProjectionEvaluationError::new(ProjectionEvaluationErrorKind::ArithmeticOverflow)
-        }),
-        CanonicalValue::Decimal(d) => riffdb_types::Decimal::new(d.spec(), mean)
-            .map(CanonicalValue::Decimal)
-            .map_err(|_| {
-                ProjectionEvaluationError::new(ProjectionEvaluationErrorKind::ArithmeticOverflow)
-            }),
-        CanonicalValue::Money(m) => riffdb_types::Decimal::new(m.amount().spec(), mean)
-            .map(|amount| CanonicalValue::Money(riffdb_types::Money::new(m.currency(), amount)))
-            .map_err(|_| {
-                ProjectionEvaluationError::new(ProjectionEvaluationErrorKind::ArithmeticOverflow)
-            }),
-        _ => Err(ProjectionEvaluationError::new(
-            ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
-        )),
-    }
+fn map_mean_storage_value_error(error: StorageValueError) -> ProjectionEvaluationError {
+    ProjectionEvaluationError::new(match error {
+        StorageValueError::SizeOverflow => ProjectionEvaluationErrorKind::ArithmeticOverflow,
+        StorageValueError::LimitExceeded => ProjectionEvaluationErrorKind::HardLimitExceeded,
+        StorageValueError::Empty
+        | StorageValueError::InvalidShape
+        | StorageValueError::IdentityMismatch
+        | StorageValueError::NonCanonicalOrder
+        | StorageValueError::Duplicate => ProjectionEvaluationErrorKind::ProjectionStateIntegrity,
+    })
 }
 
 fn transaction_date(logical_time: LogicalTime) -> Result<Date, ProjectionEvaluationError> {

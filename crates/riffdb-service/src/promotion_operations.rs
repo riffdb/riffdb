@@ -158,7 +158,7 @@ impl FollowerPromotionApplication for FollowerPromotionService {
         if let Some(failure) = pre_submission_control(&context) {
             return Box::pin(async move { Err(failure) });
         }
-        let admission = if context.ingress() == ServiceIngressKindV1::McpHttp
+        let admission = if context.ingress().is_hosted_http()
             || request.target().database_id() != self.database_id
         {
             FollowerPromotionAdmission::Denied

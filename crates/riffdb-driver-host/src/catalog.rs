@@ -166,6 +166,10 @@ impl OperationSpec {
     pub const fn reaction(&self) -> Option<&ReactionSpec> {
         self.reaction.as_ref()
     }
+    /// Whether dispatch can submit a compiled command with durable effects.
+    pub(crate) const fn submits_command(&self) -> bool {
+        matches!(self.kind, OperationKind::Command) || self.reaction.is_some()
+    }
     /// Compiler-sealed vector target when this is an inspection operation.
     #[must_use]
     pub const fn vector_target(&self) -> Option<&VectorInspectionSpec> {

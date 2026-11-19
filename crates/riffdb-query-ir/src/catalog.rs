@@ -24,6 +24,7 @@ pub struct FieldSymbol {
     key: bool,
     secret: bool,
     production_vector: bool,
+    vector_metric: Option<riffdb_types::DistanceMetric>,
     present_and_non_null_across_lineage: bool,
 }
 
@@ -56,6 +57,12 @@ impl FieldSymbol {
     #[must_use]
     pub const fn is_production_vector(&self) -> bool {
         self.production_vector
+    }
+
+    /// Contract-declared distance metric for a vector field, when specified.
+    #[must_use]
+    pub const fn vector_metric(&self) -> Option<riffdb_types::DistanceMetric> {
+        self.vector_metric
     }
 
     /// Whether the supplied complete lineage proves this field always has a value.
@@ -802,6 +809,10 @@ impl SymbolicCatalog {
                         .schema()
                         .vector_production_spec(entity.id(), field.id())
                         .is_some(),
+                    vector_metric: bundle
+                        .schema()
+                        .vector_field_spec(entity.id(), field.id())
+                        .map(riffdb_contract_ir::VectorFieldSpecV1::metric),
                     present_and_non_null_across_lineage: !field.value_type().is_optional()
                         && bundle.contract_version().get() == 1,
                 };
@@ -1127,6 +1138,7 @@ impl SymbolicCatalog {
                     key: true,
                     secret: false,
                     production_vector: false,
+                    vector_metric: None,
                     present_and_non_null_across_lineage: true,
                 };
                 if fields.insert(field_name.clone(), symbol).is_some() {
@@ -1155,6 +1167,7 @@ impl SymbolicCatalog {
                     key: false,
                     secret: false,
                     production_vector: false,
+                    vector_metric: None,
                     present_and_non_null_across_lineage: true,
                 };
                 if fields.insert(field_name.clone(), symbol).is_some() {

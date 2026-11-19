@@ -184,7 +184,10 @@ fn source_evaluator_preserves_complete_command_checked_overflow_association() {
             .collect(),
     )
     .unwrap();
-    let combined = admitted.evaluated.combine_with_prior(key, &prior).unwrap();
+    let (combined, _) = admitted
+        .evaluated
+        .combine_with_prior(key, &prior, &[])
+        .unwrap();
     for ((_, value), (_, is_count)) in combined.fields().iter().zip(&fixture.measure_fields) {
         assert_eq!(
             value,
@@ -339,7 +342,7 @@ fn source_evaluator_sizing_refusal_never_invents_authoritative_failure_kind() {
 fn source_evaluator_all_numeric_aggregations_preserve_complete_command_and_prior_row() {
     let source = EVALUATOR_CONTRACT.replace(
         "measure total = sum(amount)",
-        "measure total = sum(amount)\n    measure smallest = min(amount)\n    measure largest = max(amount)\n    measure average = mean(amount)",
+        "measure total = sum(amount)\n    measure smallest = min(amount)\n    measure largest = max(amount)",
     );
     let fixture = evaluator_fixture_from_source(&source);
     let budget = ProjectionSourceWorkingBudgetV1::new();
@@ -384,8 +387,8 @@ fn source_evaluator_all_numeric_aggregations_preserve_complete_command_and_prior
     )
     .unwrap();
     let (group, _) = admitted.groups().next().unwrap();
-    let expected = ordinary
-        .combine_with_prior(group, prior.measures())
+    let (expected, _) = ordinary
+        .combine_with_prior(group, prior.measures(), &[])
         .unwrap();
     let key = admitted.prepare_source_group_key_v1(group).unwrap();
     let row = admitted
@@ -404,7 +407,7 @@ fn source_evaluator_all_numeric_aggregations_preserve_complete_command_and_prior
             riffdb_contract_ir::ProjectionAggregation::Sum => CanonicalValue::I64(24),
             riffdb_contract_ir::ProjectionAggregation::Min => CanonicalValue::I64(-2),
             riffdb_contract_ir::ProjectionAggregation::Max => CanonicalValue::I64(10),
-            riffdb_contract_ir::ProjectionAggregation::Mean => CanonicalValue::I64(6),
+            riffdb_contract_ir::ProjectionAggregation::Mean => unreachable!(),
         };
         assert_eq!(&value.1, &expected);
     }

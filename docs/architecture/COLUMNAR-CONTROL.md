@@ -29,6 +29,10 @@ exact length and checksum recorded by control. Directory enumeration, a legacy
 the control update leaves an ignored orphan. A crash after it reopens the exact
 selected artifact.
 
+A V1 catch-up pass scans commits and reads the rows they reference from one
+pinned application view. Updates after that view was captured are applied
+by a later pass.
+
 ## Canonical vector cells in V2
 
 The accepted canonical-vector amendment stores
@@ -107,3 +111,6 @@ for bounded structural validation through the epoch-1 compatibility window.
 It is not writable and contributes no selection, retention, health, recovery,
 metrics, or migration input. Its values and old directories are never copied or
 translated into common control; the epoch-2 format reset removes that predecessor family.
+
+Columnar range comparisons, ordering, and extrema use numeric order for Decimal
+and for Money values in the same currency.

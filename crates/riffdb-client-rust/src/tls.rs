@@ -19,6 +19,7 @@ const MAX_TRUST_ROOT_BYTES: u64 = 1_024 * 1_024;
 const MAX_CLIENT_PRIVATE_KEY_BYTES: u64 = 65_536;
 const MAX_TRUST_ROOT_CERTIFICATES: usize = 512;
 const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(310);
 const SYSTEM_CA_BUNDLE_CANDIDATES: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -161,8 +162,19 @@ impl VerifiedTlsConnector {
 
     /// Connects one reusable HTTP/2 channel using the current valid snapshot.
     pub async fn connect(&mut self) -> Result<RiffDbClient, ClientError> {
+        self.connect_with_request_timeout(DEFAULT_REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn connect_with_request_timeout(
+        &mut self,
+        request_timeout: std::time::Duration,
+    ) -> Result<RiffDbClient, ClientError> {
+        if request_timeout.is_zero() || request_timeout > MAX_REQUEST_TIMEOUT {
+            return Err(ClientError::Tls(TlsClientFailure::InvalidConfiguration));
+        }
         self.reload_trust_root_for_new_handshake();
-        connect_with_trust_root(&self.config, self.current.bytes.clone()).await
+        connect_with_trust_root(&self.config, self.current.bytes.clone(), request_timeout).await
     }
 
     /// Returns a path-free disposition suitable for operator diagnostics.
@@ -230,6 +242,7 @@ impl RiffDbClient {
 async fn connect_with_trust_root(
     config: &TlsClientConfig,
     trust_root: Vec<u8>,
+    request_timeout: std::time::Duration,
 ) -> Result<RiffDbClient, ClientError> {
     let mut tls = TonicTlsConfig::new()
         .ca_certificate(Certificate::from_pem(trust_root))
@@ -241,7 +254,7 @@ async fn connect_with_trust_root(
     let endpoint = Endpoint::from_shared(config.endpoint().as_str().to_owned())
         .map_err(|_| ClientError::Tls(TlsClientFailure::InvalidConfiguration))?
         .connect_timeout(config.connect_timeout())
-        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .timeout(request_timeout)
         .http2_keep_alive_interval(config.keepalive_interval())
         .keep_alive_while_idle(true)
         .tls_config(tls)
@@ -585,8 +598,7 @@ mod tests {
     #[test]
     fn verified_tls_channels_have_a_bounded_request_lifetime() {
         assert_eq!(DEFAULT_REQUEST_TIMEOUT, Duration::from_secs(30));
-        let source = include_str!("tls.rs");
-        assert!(source.contains(".timeout(DEFAULT_REQUEST_TIMEOUT)"));
+        assert_eq!(MAX_REQUEST_TIMEOUT, Duration::from_secs(310));
     }
 
     fn config(path: PathBuf) -> TlsClientConfig {

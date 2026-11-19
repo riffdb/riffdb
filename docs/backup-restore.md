@@ -193,8 +193,19 @@ verified target and its pre-built locator snapshot into place, and reopen with
 authorization result cannot satisfy staged authorization.
 
 For an empty, unreadable, or corrupt target, the restricted recovery path
-validates the staged backup and authorizes only against that staged database.
-It does not claim a trustworthy current authorization state.
+pre-authorizes the caller against an immutable read-only snapshot before
+copying or staging any backup files, then validates the staged backup and
+re-authorizes against the staged database. Missing or unreadable backup names
+without proven authority return the same `AuthorizationDenied` refusal as an
+unauthorized credential. External RPC retries of an already-published or
+terminal recovery receipt must also present a valid authorized credential.
+When a live target database's capability table is still readable in recovery
+mode, RiffDB enforces that live capability table first so credentials revoked
+after a historic backup was taken cannot restore that backup. When live storage
+is absent or unreadable (disaster recovery), authorization relies on the
+backup's capability table evaluated against the daemon's current clock and
+current `capability.keys` (so expired credentials and keys removed by key
+rotation remain denied).
 
 Ordinary self-contained restore verifies every immutable artifact checksum,
 refuses private engine repair, checks physical engine integrity, recovers the

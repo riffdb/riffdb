@@ -5283,6 +5283,7 @@ pub struct HealthReport {
     last_commit_sequence: Option<CommitSequence>,
     components: Vec<ComponentHealth>,
     storage_scrub: Option<StorageScrubHealth>,
+    database_lineage: Option<(riffdb_types::DatabaseId, u64, riffdb_types::LeadershipEpochV1)>,
     started_at: Timestamp,
     build: BuildInfo,
 }
@@ -5297,6 +5298,7 @@ impl HealthReport {
         build: BuildInfo,
     ) -> Self {
         let storage_scrub = operational.storage_scrub();
+        let database_lineage = operational.database_lineage;
         let components = operational.into_components();
         let status = classify_health(active_contract_version, &components, storage_scrub);
         Self {
@@ -5305,6 +5307,7 @@ impl HealthReport {
             last_commit_sequence,
             components,
             storage_scrub,
+            database_lineage,
             started_at,
             build,
         }
@@ -5346,6 +5349,11 @@ impl HealthReport {
     pub const fn storage_scrub(&self) -> Option<StorageScrubHealth> {
         self.storage_scrub
     }
+    /// Returns the identity of the locally observed database history.
+    #[must_use]
+    pub const fn database_lineage(&self) -> Option<(riffdb_types::DatabaseId, u64, riffdb_types::LeadershipEpochV1)> {
+        self.database_lineage
+    }
     /// Returns process start time.
     #[must_use]
     pub const fn started_at(&self) -> Timestamp {
@@ -5382,13 +5390,25 @@ pub enum HealthResult {
 pub struct OperationalHealthSnapshot {
     components: Vec<ComponentHealth>,
     storage_scrub: Option<StorageScrubHealth>,
+    database_lineage: Option<(riffdb_types::DatabaseId, u64, riffdb_types::LeadershipEpochV1)>,
 }
 
 impl OperationalHealthSnapshot {
     /// Canonicalizes closed component signals without classifying overall readiness.
     pub fn new(mut components: Vec<ComponentHealth>) -> Result<Self, ServiceDtoError> {
         canonicalize_health_components(&mut components)?;
-        Ok(Self { components, storage_scrub: None })
+        Ok(Self { components, storage_scrub: None, database_lineage: None })
+    }
+    /// Attaches a checked local history observation taken with the component signals.
+    #[must_use]
+    pub fn with_database_lineage(
+        mut self,
+        database_id: riffdb_types::DatabaseId,
+        history_incarnation: u64,
+        leadership_epoch: riffdb_types::LeadershipEpochV1,
+    ) -> Self {
+        self.database_lineage = Some((database_id, history_incarnation, leadership_epoch));
+        self
     }
     /// Attaches the background scrub's member. A failed scrub requires the
     /// authoritative-storage component to be exactly `Degraded`, and only a

@@ -20,6 +20,9 @@ use riffdb_types::{
 #[path = "runtime/cross_binding_fence.rs"]
 mod cross_binding_fence;
 
+#[path = "runtime/decided_collection_delete.rs"]
+mod decided_collection_delete;
+
 #[path = "runtime/write_proof_characterization.rs"]
 mod write_proof_characterization;
 

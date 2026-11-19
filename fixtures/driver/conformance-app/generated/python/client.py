@@ -211,8 +211,8 @@ class SearchItemsParams:
     organization_id: UUID
     needle: str
     item_id: UUID | None = None
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SearchItemsFoundItems:
@@ -245,7 +245,7 @@ WIDE_NOTES_PAGE_QUERY_PLAN_HASH: Final[str] = "a3caeb51494222280c521e196dcef695f
 class WideNotesPageParams:
     organization_id: UUID
     anchor_item_id: UUID
-    limit: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
     after: str | None = None
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -21,6 +21,26 @@ const IDEMPOTENCY_KEYS: &[u8] = b"riffdb-idempotency-digest-keys-v1\n1:202122232
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[test]
+fn help_runs_without_server_configuration() -> TestResult<()> {
+    for flag in ["--help", "-h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_riffdbd"))
+            .env_clear()
+            .arg(flag)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        let usage = std::str::from_utf8(&output.stdout)?;
+        assert!(usage.contains("Usage: riffdbd"));
+        assert!(usage.contains("--config"));
+    }
+    Ok(())
+}
+
+#[test]
 fn toml_environment_and_cli_precedence_start_real_riffdbd() -> TestResult<()> {
     let root = TestRoot::new("precedence")?;
     let paths = ProcessPaths::new(root.path())?;
@@ -66,6 +86,53 @@ fn explicitly_selected_toml_can_supply_every_server_field() -> TestResult<()> {
     run_to_readiness_and_shutdown(command)?;
     if !paths.toml_database.is_file() {
         return Err("TOML-selected database was not opened".into());
+    }
+    Ok(())
+}
+
+// req: REP-011
+#[test]
+fn automatic_failover_rejects_nonintersecting_ack_quorums_and_ambiguous_voters() -> TestResult<()> {
+    let root = TestRoot::new("intersecting-quorums")?;
+    let paths = ProcessPaths::new(root.path())?;
+    let config =
+        paths.write_config("toml.redb", "127.0.0.1:0", "quorum", "riffdb-grpc-loopback")?;
+    let base = fs::read_to_string(&config)?;
+    let voters = [
+        "71717171717171717171717171717171",
+        "72727272727272727272727272727272",
+        "73737373737373737373737373737373",
+    ];
+    for (voters, required, case) in [
+        (&voters[..], 1, "disjoint quorum"),
+        (&voters[..2], 3, "unattainable quorum"),
+        (&[voters[0], voters[0]][..], 2, "duplicate hold"),
+        (&[voters[0], "malformed"][..], 2, "invalid hold"),
+        (&[][..], 1, "missing election membership"),
+    ] {
+        fs::write(
+            &config,
+            format!(
+                "{base}\n[server.replication]\nauto_failover = true\ncommit_acknowledgement = \"quorum\"\nquorum_ack_followers = {required}\nvoters = {voters:?}\n"
+            ),
+        )?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+        clear_server_environment(&mut command);
+        let mut child = command
+            .arg("--config")
+            .arg(&config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"shutdown\n");
+        }
+        let output = child.wait_with_output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success(), "{case} reached daemon startup");
+        assert!(output.stdout.is_empty(), "{case} opened the listener");
+        assert!(stderr.starts_with("RDB-CONFIG-0001: "), "{case}: {stderr}");
     }
     Ok(())
 }

@@ -111,8 +111,9 @@ classification when the durable result cannot be resolved.
 
 One session is bound to one database, credential presentation, exact contract,
 and finite set of query modules. Metadata or application-identity drift fails
-closed. The session ceiling is 128 independently in-flight operations; response
-state, cancellation state, total lifetime work, and output stalls are bounded.
+closed. Each session permits up to 128 in-flight operations. Active session
+operations also share the server-wide concurrency limit with unary requests.
+Response state, cancellation state, total lifetime work, and output stalls are bounded.
 There is no automatic fallback after a session has opened. If establishment is
 unavailable, the application may deliberately keep the unchanged unary client;
 diagnostics and benchmarks must report which transport was selected.

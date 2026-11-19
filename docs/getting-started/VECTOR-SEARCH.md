@@ -66,6 +66,9 @@ record. Generated clients provide a field-specific constructor using the
 contract-sealed model identity and version. Generic `set` cannot mutate a
 vector field.
 
+Generated Go and Python clients preserve the exact contract strings for model
+identity and version, including Unicode and escaped characters.
+
 Changing a declared source field without a later embedding command makes that
 row stale. Generated clients expose bounded symbolic stale-row and model-version
 inspection when the application role declares the corresponding authority.

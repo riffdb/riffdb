@@ -133,6 +133,7 @@ pub struct FollowerReceiver {
     lineage: ChangelogLineageV3,
     hold_id: HoldId,
     promised_epoch: Arc<std::sync::atomic::AtomicU64>,
+    voter_exclusion: Option<Arc<crate::replication_source::VoterExclusionFence>>,
     auto_failover: Option<crate::replication_source::AutoFailoverCoordinator>,
     lease_duration: Option<Duration>,
     attachment: Option<Manifest>,
@@ -216,6 +217,7 @@ impl FollowerReceiver {
             lineage,
             hold_id,
             promised_epoch,
+            voter_exclusion: None,
             auto_failover: None,
             lease_duration: None,
             attachment,
@@ -242,6 +244,13 @@ impl FollowerReceiver {
             .promised_epoch
             .fetch_max(epoch.get(), std::sync::atomic::Ordering::SeqCst);
         riffdb_types::LeadershipEpochV1::new(prev.max(epoch.get())).unwrap_or(epoch)
+    }
+
+    pub(crate) fn set_voter_exclusion(
+        &mut self,
+        voter_exclusion: Option<Arc<crate::replication_source::VoterExclusionFence>>,
+    ) {
+        self.voter_exclusion = voter_exclusion;
     }
 
     pub(crate) fn set_auto_failover(
@@ -420,6 +429,21 @@ impl FollowerReceiver {
                     max_catalog_version:
                         riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
                 };
+                if matches!(
+                    request.phase,
+                    ReplicationPhase::Follower { .. } | ReplicationPhase::Attach { .. }
+                ) && let Some(exclusion) = &self.voter_exclusion
+                    && !exclusion.record_acknowledgement_exclusion(
+                        lineage.leadership_epoch().get(),
+                        std::time::Instant::now(),
+                    )
+                {
+                    self.owner = Some(owner);
+                    publication_attempt.complete();
+                    return Err(Failure::Source(
+                        riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
+                    ));
+                }
                 let deadline = owner.deadline;
                 let open_deadline = match self
                     .auto_failover
@@ -464,6 +488,9 @@ impl FollowerReceiver {
                 }
             }
         };
+        let has_pending_backfill = self.online_migration.as_ref().is_some_and(
+            crate::follower_online_migration::FollowerOnlineMigrationTracker::has_pending_backfill,
+        );
         let item_deadline = match self
             .auto_failover
             .as_ref()
@@ -475,6 +502,11 @@ impl FollowerReceiver {
                 .min(Instant::now() + ((lease * 2) / 3).max(Duration::from_millis(50))),
             None => stream.deadline,
         };
+        let item_deadline = if has_pending_backfill {
+            item_deadline.min(Instant::now() + Duration::from_millis(200))
+        } else {
+            item_deadline
+        };
         let result = if Instant::now() >= item_deadline {
             None
         } else {
@@ -485,6 +517,25 @@ impl FollowerReceiver {
             .and_then(Result::ok)
         };
         let Some(result) = result else {
+            // If an online migration stage still has pending backfill batches,
+            // advance one bounded slice here so work progresses incrementally
+            // while frame acknowledgements and lease renewals keep flowing (F-48).
+            if has_pending_backfill {
+                owner.deadline = Instant::now() + LIFETIME;
+                let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
+                let returned = run_step(owner, move |applier, cancellation| {
+                    let _ =
+                        online_migration.advance_pending_backfill_step(&applier, cancellation)?;
+                    Ok((applier, online_migration))
+                })
+                .await
+                .map_err(storage)?;
+                let (next_owner, online_migration) = returned.separate();
+                self.online_migration = Some(online_migration);
+                self.owner = Some(next_owner);
+                publication_attempt.complete();
+                return Ok(None);
+            }
             // No storage work has started for this receive. Expiry closes only
             // the network stream; an uncertain claim remains pending for retry.
             self.owner = Some(owner);
@@ -599,6 +650,9 @@ impl FollowerReceiver {
         ) = returned.separate();
         self.projection = Some(projection);
         self.online_migration = Some(online_migration);
+        if let Some(coord) = self.auto_failover.as_mut() {
+            coord.record_primary_activity(Instant::now().into());
+        }
         if stream.claim_pending {
             owner = retire_scratch(owner).await.map_err(storage)?;
             self.attachment = None;

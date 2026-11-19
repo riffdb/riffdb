@@ -90,6 +90,9 @@ During iterative source editing, `application check --source-only` compiles the
 complete author-owned contract, queries, and roles without comparing the old
 compiler-owned generation. Success explicitly says no lock or generated
 artifact was checked. This mode never writes, deploys, or grants authority.
+When a declared migration targets the current contract, the check and offline
+generation use its retained `parent_bundle` to preserve stable field and
+command identities across renames.
 
 When the default lock exists, exact `application check` verifies the source, pinned
 contract bundle, exact lock, and every generated artifact. It cannot report a

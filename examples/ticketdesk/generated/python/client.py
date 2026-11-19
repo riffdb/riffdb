@@ -341,7 +341,7 @@ class ListCommentsParams:
     organization_id: UUID
     ticket_id: UUID
     after: str | None = None
-    limit: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ListCommentsFoundComments:
@@ -371,7 +371,7 @@ class ListTicketsParams:
     project_id: UUID
     statuses: tuple[TicketStatus, ...]
     after: str | None = None
-    limit: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ListTicketsFoundTickets:
@@ -404,7 +404,7 @@ class ListTicketsByAssigneeParams:
     assignee_id: UUID
     statuses: tuple[TicketStatus, ...]
     after: str | None = None
-    limit: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ListTicketsByAssigneeFoundTickets:

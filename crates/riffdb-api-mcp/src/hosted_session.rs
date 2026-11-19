@@ -1,6 +1,7 @@
 //! Bounded stateful-session ownership for hosted Streamable HTTP.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     error::Error,
     fmt, io,
@@ -37,6 +38,28 @@ use crate::{
 
 /// Maximum number of hosted MCP sessions, including pending initialization.
 pub(crate) const MAX_HOSTED_MCP_SESSIONS: usize = 128;
+const MAX_HOSTED_MCP_SESSIONS_PER_CAPABILITY: usize = 8;
+
+tokio::task_local! {
+    static SESSION_CAPACITY_REFUSED: Cell<bool>;
+}
+
+/// Preserves the closed capacity reason across the SDK's generic error mapping.
+pub(crate) async fn observe_session_capacity<F: std::future::Future>(
+    handle: F,
+) -> (F::Output, bool) {
+    SESSION_CAPACITY_REFUSED
+        .scope(Cell::new(false), async {
+            let response = handle.await;
+            (response, SESSION_CAPACITY_REFUSED.with(Cell::get))
+        })
+        .await
+}
+
+fn capacity_refused() -> HostedSessionError {
+    let _ = SESSION_CAPACITY_REFUSED.try_with(|refused| refused.set(true));
+    HostedSessionError::AdmissionDenied
+}
 /// Maximum accepted visible-ASCII session identifier length.
 pub(crate) const MAX_HOSTED_MCP_SESSION_ID_BYTES: usize = 128;
 /// Maximum inactivity period refreshed only by authenticated client traffic.
@@ -443,9 +466,10 @@ impl SessionManager for HostedSessionManager {
                         .and_then(entry_handle_owned)
                 })
                 .collect::<Vec<_>>();
-            if registry.sessions.len() >= MAX_HOSTED_MCP_SESSIONS
-                || registry.sessions.contains_key(&id)
-            {
+            if registry.sessions.len() >= MAX_HOSTED_MCP_SESSIONS {
+                return Err(capacity_refused());
+            }
+            if registry.sessions.contains_key(&id) {
                 return Err(HostedSessionError::AdmissionDenied);
             }
             registry.sessions.insert(
@@ -546,7 +570,18 @@ impl SessionManager for HostedSessionManager {
                                 initializing: true,
                                 created_at,
                             } => match session_expired(now, created_at, now) {
-                                Ok(false) => {
+                                Ok(false)
+                                    if registry
+                                        .sessions
+                                        .values()
+                                        .filter(|entry| {
+                                            matches!(entry, SessionEntry::Active {
+                                    capability_id: active, ..
+                                } if *active == capability_id)
+                                        })
+                                        .count()
+                                        < MAX_HOSTED_MCP_SESSIONS_PER_CAPABILITY =>
+                                {
                                     registry.sessions.insert(
                                         id.clone(),
                                         SessionEntry::Active {
@@ -558,6 +593,7 @@ impl SessionManager for HostedSessionManager {
                                     );
                                     (Ok(()), None)
                                 }
+                                Ok(false) => (Err(capacity_refused()), Some(active_handle)),
                                 Ok(true) => (
                                     Err(HostedSessionError::SessionUnavailable),
                                     Some(active_handle),

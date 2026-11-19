@@ -142,7 +142,11 @@ than splicing old and new authority.
 
 Tail performs a race-free catch-up before waiting for a commit wakeup and then
 replays authoritative routes again. It waits for at most 30 seconds and reports
-`wait_timed_out: true` only when that interval expires without a selected event:
+`wait_timed_out: true` when that interval expires without a selected event.
+If unrelated commits exhaust the bounded work for one call, tail returns an
+empty `bounded_progress` page. If the page has a replay cursor, use it to
+finish scanning the captured window through replay. Otherwise, use the page's
+`observed_upper` as the starting position for another tail call.
 
 ```bash
 riffdb --database ticketdesk event tail TicketCreated \
@@ -154,8 +158,8 @@ riffdb --database ticketdesk event tail TicketCreated \
 
 Both replay and tail return the current `history_incarnation`. Supplying it on
 a later call detects restore and fails closed instead of interpreting a stale
-position against replacement history. A tail request does not accept a replay
-cursor; use the last returned event ID as its next `--after` position.
+position against replacement history. For a tail page with events, use the
+last returned event ID as the next `--after` position.
 
 The singleton global reactive-wakeup resource has no stream, consumer, or
 partition identity, so it cannot distinguish visible from hidden commits.

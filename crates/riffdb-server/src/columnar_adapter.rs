@@ -2780,10 +2780,22 @@ contract VectorBoard version 1 {
         append_board_ticket_for_worker_at(runtime, CommitSequence::first(), 0x42);
     }
 
+    include!("../tests/fixtures/columnar_v1_snapshot_race.rs");
+
     pub(crate) fn append_board_ticket_for_worker_at(
         runtime: &ColumnarRuntime,
         sequence: CommitSequence,
         ticket_seed: u8,
+    ) {
+        append_board_ticket_version_for_worker(runtime, sequence, ticket_seed, ticket_seed, false);
+    }
+
+    fn append_board_ticket_version_for_worker(
+        runtime: &ColumnarRuntime,
+        sequence: CommitSequence,
+        ticket_seed: u8,
+        attempt_seed: u8,
+        update: bool,
     ) {
         let bundle = riffdb_contract_compiler::compile_contract_source(ADAPTER_BOARD_CONTRACT)
             .expect("compile board contract");
@@ -2819,7 +2831,7 @@ contract VectorBoard version 1 {
             .expect("entity target");
         let row = StoredEntityRecordV1::new(
             target.clone(),
-            EntityVersion::first(),
+            EntityVersion::new(if update { 2 } else { 1 }).expect("version"),
             bundle.contract_version(),
             DurableKeySchemaBindingV1::from_plan(&plan),
             CanonicalRecord::new(vec![
@@ -2837,7 +2849,11 @@ contract VectorBoard version 1 {
         let dependencies = StoredReadDependenciesV1::from_live(
             &ReadDependencies::new(vec![ReadDependency::EntityObservation {
                 target,
-                expected: ExpectedEntityState::Absent,
+                expected: if update {
+                    ExpectedEntityState::Present(EntityVersion::first())
+                } else {
+                    ExpectedEntityState::Absent
+                },
             }])
             .expect("read dependencies"),
         )
@@ -2861,12 +2877,12 @@ contract VectorBoard version 1 {
             CanonicalRecord::new(Vec::new()).expect("outcome record"),
         )
         .expect("outcome");
-        let provenance_id = ProvenanceId::from_bytes(uuid_bytes(ticket_seed.wrapping_add(0x12)))
+        let provenance_id = ProvenanceId::from_bytes(uuid_bytes(attempt_seed.wrapping_add(0x12)))
             .expect("provenance");
         let request_id =
-            RequestId::from_bytes(uuid_bytes(ticket_seed.wrapping_add(0x0f))).expect("request id");
+            RequestId::from_bytes(uuid_bytes(attempt_seed.wrapping_add(0x0f))).expect("request id");
         let canonical_input_hash =
-            CanonicalInputHash::from_bytes([ticket_seed.wrapping_add(0x10); 32]);
+            CanonicalInputHash::from_bytes([attempt_seed.wrapping_add(0x10); 32]);
         let commit = StoredCommitRecordV1::new(
             sequence,
             request_id,
@@ -2894,7 +2910,7 @@ contract VectorBoard version 1 {
             plan.command_id(),
             IdempotencyKeyDigest::from_hmac_bytes(
                 DigestKeyId::new(1).expect("digest key"),
-                [ticket_seed; 32],
+                [attempt_seed; 32],
             ),
         );
         let outcome = StoredOutcomeV1::new(

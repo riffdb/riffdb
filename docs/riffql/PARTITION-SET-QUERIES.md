@@ -46,7 +46,10 @@ the opposite lifecycle.
 
 Execution opens one storage read view for the complete operation. Uniform
 index orders use a bounded k-way heap: one initial row is observed from each
-selected partition, then only the winning stream is advanced. Mixed-direction
+selected partition, then only the winning stream is advanced. Within one
+partition, equal declared order values follow the physical index direction for
+the remaining root-key tie. Resuming a page starts strictly after the last
+returned row in that order. Mixed-direction
 orders use the compiler-bounded complete-group path. Candidate indexes and
 long-pattern providers complete independently in every selected partition.
 Partition providers may rebuild independently. The merged result binds every

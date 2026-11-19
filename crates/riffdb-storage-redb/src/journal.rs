@@ -6888,9 +6888,20 @@ pub(crate) fn advance_journal_anchor_with_media(
         .open_read_write(path)
         .map_err(|_| JournalIoError::Io)?;
     if tail.incomplete_tail {
-        // A torn terminal frame stays in place under the same generation. Fence
-        // it before the anchor names its position, so no later scan mistakes it
-        // for a complete frame or an incomplete tail after the anchor.
+        // One native flush may have placed later same-generation frames on
+        // media after the first incomplete frame. Clear the discarded suffix
+        // before clearing its first header. Until then a crash must still stop
+        // at that incomplete frame and repeat this cleanup on the next open.
+        let extent_end = extent_file_bytes(state.header.data_bytes);
+        let mut offset = tail.complete_bytes + EXTENT_FRAME_HEADER_BYTES;
+        let zeros = vec![0_u8; EXTENT_ZERO_FILL_SYNC_BYTES];
+        while offset < extent_end {
+            let count = zeros.len().min(extent_end - offset);
+            file.write_all_at(&zeros[..count], offset)
+                .and_then(|()| file.sync_data())
+                .map_err(|_| JournalIoError::Io)?;
+            offset += count;
+        }
         file.write_all_at(&[0_u8; EXTENT_FRAME_HEADER_BYTES], tail.complete_bytes)
             .and_then(|()| file.sync_data())
             .map_err(|_| JournalIoError::Io)?;

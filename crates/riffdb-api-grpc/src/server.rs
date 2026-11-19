@@ -2403,6 +2403,9 @@ fn application_session_operation(
 ) -> (ApplicationSessionOperation, AbortHandle) {
     let (abort, registration) = AbortHandle::new_pair();
     let operation = async move {
+        let Ok(_permit) = application.inbound_permits.try_acquire() else {
+            return application_session_overloaded(correlation_id, kind);
+        };
         let op_metadata = metadata.copy_for_operation();
         let cutover_guard = match application
             .select_lifecycle(&op_metadata)

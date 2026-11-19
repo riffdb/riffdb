@@ -7,6 +7,7 @@
     "tenant_scope": {"type": "global"},
     "partition_scope": {"type": "all"},
     "permissions": [
+      {"type": "validate_contract"},
       {"type": "read_contract"},
       {"type": "deploy_contract"},
       {"type": "read_health"},

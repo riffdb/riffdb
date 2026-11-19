@@ -520,7 +520,9 @@ fn restore_request_from_receipt(
 /// diagnostics. All later process failures retain one static nonsecret message.
 #[must_use]
 pub fn riffdbd_main() -> ExitCode {
-    if let Some(code) = crate::version::early_version_from_env() {
+    if let Some(code) =
+        crate::version::early_version_from_env().or_else(crate::version::early_help_from_env)
+    {
         return code;
     }
     let mut logging = None;
@@ -739,7 +741,7 @@ fn run_from_process(
 }
 
 async fn run_server(
-    config: ServerConfig,
+    mut config: ServerConfig,
     recovery: MaintenanceRecoveryController,
 ) -> Result<(), DaemonError> {
     // Register before any blocking startup work so a service-manager signal
@@ -749,6 +751,7 @@ async fn run_server(
     // Internal benchmark synchronization only: the runtime and signal owner
     // now exist, while no database or application population has been opened.
     emit_diagnostic(Diagnostic::ProcessBaseline);
+    demotion::reconcile_pending_attachment_intents(&mut config).await?;
     if config.mode() == crate::config::ServerMode::Follower
         || config.databases().len() > 1
         || config.uses_named_databases()
@@ -5764,27 +5767,46 @@ async fn shutdown_signal(stopped: oneshot::Receiver<()>) {
 struct BoundedIncoming<S> {
     incoming: Pin<Box<S>>,
     permits: Arc<Semaphore>,
+    pre_auth_permits: Arc<Semaphore>,
     idle_timeout: Duration,
+    pre_auth_timeout: Duration,
 }
 
 impl<S> BoundedIncoming<S> {
     fn new(incoming: S, maximum_connections: NonZeroU32, idle_timeout: Duration) -> Self {
+        let max_connections = maximum_connections.get() as usize;
         Self {
             incoming: Box::pin(incoming),
-            permits: Arc::new(Semaphore::new(maximum_connections.get() as usize)),
+            permits: Arc::new(Semaphore::new(max_connections)),
+            pre_auth_permits: Arc::new(Semaphore::new(
+                crate::connection_auth::pre_auth_slot_limit(max_connections),
+            )),
             idle_timeout,
+            pre_auth_timeout: crate::connection_auth::pre_auth_timeout(idle_timeout),
         }
     }
 }
 
 // A duplex connection may be polled by two tasks. Each direction keeps its
-// own registered timer waker; activity in either direction resets both timers.
+// own registered timer waker; activity in either direction resets both idle
+// timers, while the pre-authentication timers are never reset by raw transport
+// I/O (including HTTP/2 keepalive PINGs) and are disarmed only upon successful
+// application authentication.
 struct AdmittedConnection<IO> {
     io: IO,
     _permit: OwnedSemaphorePermit,
+    auth: Arc<crate::connection_auth::ConnectionAuthState>,
     idle_timeout: Duration,
     read_idle: Pin<Box<tokio::time::Sleep>>,
     write_idle: Pin<Box<tokio::time::Sleep>>,
+    pre_auth_read: Pin<Box<tokio::time::Sleep>>,
+    pre_auth_write: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<IO> AdmittedConnection<IO> {
+    fn auth_state(&self) -> Arc<crate::connection_auth::ConnectionAuthState> {
+        Arc::clone(&self.auth)
+    }
 }
 
 #[cfg(test)]
@@ -5805,17 +5827,26 @@ where
                 Poll::Pending => return Poll::Pending,
             };
             match item {
-                Ok(io) => match Arc::clone(&self.permits).try_acquire_owned() {
-                    Ok(permit) => {
+                Ok(io) => match (
+                    Arc::clone(&self.permits).try_acquire_owned(),
+                    Arc::clone(&self.pre_auth_permits).try_acquire_owned(),
+                ) {
+                    (Ok(permit), Ok(pre_auth_permit)) => {
+                        let pre_auth_deadline = tokio::time::Instant::now() + self.pre_auth_timeout;
                         return Poll::Ready(Some(Ok(AdmittedConnection {
                             io,
                             _permit: permit,
+                            auth: crate::connection_auth::ConnectionAuthState::unauthenticated(
+                                pre_auth_permit,
+                            ),
                             idle_timeout: self.idle_timeout,
                             read_idle: Box::pin(tokio::time::sleep(self.idle_timeout)),
                             write_idle: Box::pin(tokio::time::sleep(self.idle_timeout)),
+                            pre_auth_read: Box::pin(tokio::time::sleep_until(pre_auth_deadline)),
+                            pre_auth_write: Box::pin(tokio::time::sleep_until(pre_auth_deadline)),
                         })));
                     }
-                    Err(_) => drop(io),
+                    _ => drop(io),
                 },
                 Err(error) => return Poll::Ready(Some(Err(error))),
             }
@@ -5829,6 +5860,12 @@ impl<IO: AsyncRead + Unpin> AsyncRead for AdmittedConnection<IO> {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if !self.auth.is_authenticated() && self.pre_auth_read.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-authentication deadline elapsed",
+            )));
+        }
         if self.read_idle.as_mut().poll(context).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -5852,6 +5889,12 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for AdmittedConnection<IO> {
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
+        if !self.auth.is_authenticated() && self.pre_auth_write.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-authentication deadline elapsed",
+            )));
+        }
         if self.write_idle.as_mut().poll(context).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -5890,6 +5933,12 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for AdmittedConnection<IO> {
         context: &mut Context<'_>,
         buffers: &[io::IoSlice<'_>],
     ) -> Poll<Result<usize, io::Error>> {
+        if !self.auth.is_authenticated() && self.pre_auth_write.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-authentication deadline elapsed",
+            )));
+        }
         if self.write_idle.as_mut().poll(context).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -5906,11 +5955,29 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for AdmittedConnection<IO> {
     }
 }
 
-impl<IO: Connected> Connected for AdmittedConnection<IO> {
-    type ConnectInfo = IO::ConnectInfo;
+impl Connected for AdmittedConnection<tokio::net::TcpStream> {
+    type ConnectInfo = crate::connection_auth::GrpcConnectInfoWithAuth;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.io.connect_info()
+        crate::connection_auth::GrpcConnectInfoWithAuth {
+            tcp: Some(self.io.connect_info()),
+            #[cfg(unix)]
+            uds: None,
+            auth: self.auth_state(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Connected for AdmittedConnection<tokio::net::UnixStream> {
+    type ConnectInfo = crate::connection_auth::GrpcConnectInfoWithAuth;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        crate::connection_auth::GrpcConnectInfoWithAuth {
+            tcp: None,
+            uds: Some(self.io.connect_info()),
+            auth: self.auth_state(),
+        }
     }
 }
 
@@ -6063,11 +6130,17 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for GenerationDrainedConnection<IO> {
     }
 }
 
-impl<IO: Connected> Connected for GenerationDrainedConnection<IO> {
-    type ConnectInfo = IO::ConnectInfo;
+impl Connected for GenerationDrainedConnection<RawTlsConnection> {
+    type ConnectInfo = crate::connection_auth::GrpcConnectInfoWithAuth;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.io.connect_info()
+        let admitted = &self.io.get_ref().0;
+        crate::connection_auth::GrpcConnectInfoWithAuth {
+            tcp: Some(admitted.io.connect_info()),
+            #[cfg(unix)]
+            uds: None,
+            auth: admitted.auth_state(),
+        }
     }
 }
 
@@ -6283,7 +6356,10 @@ pub(crate) fn ensure_auto_issued_tls_files(
         return Ok(());
     }
 
-    let issue_client = client_ca_path.is_some();
+    if let Some(client_ca) = client_ca_path.filter(|path| *path != ca_cert_path) {
+        load_client_ca_root_store(client_ca)?;
+    }
+    let issue_client = client_ca_path == Some(ca_cert_path);
     let bundle = riffdb_config::issue_tls_bundle(
         listener.public_endpoint(),
         auto.validity_days().get(),
@@ -6300,12 +6376,6 @@ pub(crate) fn ensure_auto_issued_tls_files(
     riffdb_config::write_protected_pem_file(key_path, bundle.server().private_key_pem(), true)
         .map_err(|_| DaemonError::TlsMaterial)?;
 
-    if let Some(client_ca) = client_ca_path
-        && client_ca != ca_cert_path
-    {
-        riffdb_config::write_protected_pem_file(client_ca, bundle.ca().certificate_pem(), false)
-            .map_err(|_| DaemonError::TlsMaterial)?;
-    }
     if let Some(client_identity) = bundle.client()
         && let Some(parent) = ca_cert_path.parent()
     {

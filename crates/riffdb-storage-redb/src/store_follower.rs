@@ -360,6 +360,52 @@ impl RedbFollowerApplier {
         }
     }
 
+    /// Reads a bounded range of committed V3 receipts `(after_sequence, through_sequence]`
+    /// so a follower's parallel online migration stage can catch up committed deltas
+    /// across incremental backfill steps or restarts without discarding durable progress.
+    pub fn read_v3_receipt_range(
+        &self,
+        after_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+        through_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+        limit: usize,
+    ) -> Result<Vec<riffdb_storage_api::AuthoritativeTransactionV3>, StorageError> {
+        let limit = limit.min(riffdb_storage_api::MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH);
+        if limit == 0 || through_sequence <= after_sequence {
+            return Ok(Vec::new());
+        }
+        let read = self
+            .shared
+            .database
+            .begin_read()
+            .map_err(transaction_error)?;
+        let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let table = read
+            .open_table(crate::changelog_v3_activation::HISTORY)
+            .map_err(crate::error::table_error)?;
+        let mut receipts = Vec::new();
+        let mut cursor = after_sequence;
+        while receipts.len() < limit && cursor < through_sequence {
+            let Some(next) = cursor.checked_next() else {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            };
+            let row = table
+                .get(next.get().to_be_bytes().as_slice())
+                .map_err(crate::error::precommit_storage_error)?
+                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+            let receipt = crate::history_stub::decode_history_value(row.value())?;
+            if receipt.binding().sequence != next
+                || receipt.binding().database_id != history.lineage().database_id()
+                || receipt.binding().history_incarnation != history.lineage().history_incarnation()
+            {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            receipts.push(receipt);
+            cursor = next;
+        }
+        Ok(receipts)
+    }
+
     pub(super) fn from_validated_shared(shared: Arc<SharedRedb>) -> Result<Self, StorageError> {
         if shared.open_mode != OpenMode::Follower {
             return Err(storage_error(StorageErrorKind::InvariantViolation));

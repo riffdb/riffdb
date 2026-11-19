@@ -1,0 +1,237 @@
+contract CheckoutService version 1 {
+  entity Inventory {
+    key (sku: u64)
+    field available: u64
+    field frozen: bool
+  }
+
+  aggregate Inventories {
+    root Inventory
+    partition_by sku
+    conflict_key (sku)
+  }
+
+  entity Wallet {
+    key (user_id: u64)
+    field balance: u64
+  }
+
+  aggregate Wallets {
+    root Wallet
+    partition_by user_id
+    conflict_key (user_id)
+  }
+
+  entity Order {
+    key (order_id: u64)
+    field sku: u64
+    field user_id: u64
+    field quantity: u64
+    field amount: u64
+    field status: string<32>
+  }
+
+  aggregate Orders {
+    root Order
+    partition_by order_id
+    conflict_key (order_id)
+  }
+
+  command SeedInventory {
+    input idempotency_key: string<64>
+    input sku: u64
+    input available: u64
+    idempotency_key idempotency_key
+    create Inventory(sku) as inv else DuplicateInventory { sku: sku }
+    set inv.available = available
+    set inv.frozen = false
+    return Seeded { sku: inv.sku }
+  }
+
+  command SetInventoryFrozen {
+    input idempotency_key: string<64>
+    input sku: u64
+    input frozen: bool
+    idempotency_key idempotency_key
+    mutate Inventory(sku) as inv else MissingInventory { sku: sku }
+    overwrite inv.frozen = frozen
+    return Updated { sku: inv.sku }
+  }
+
+  command SeedWallet {
+    input idempotency_key: string<64>
+    input user_id: u64
+    input balance: u64
+    idempotency_key idempotency_key
+    create Wallet(user_id) as wallet else DuplicateWallet { user_id: user_id }
+    set wallet.balance = balance
+    return Seeded { user_id: wallet.user_id }
+  }
+
+  command ReserveInventory {
+    input idempotency_key: string<128>
+    input sku: u64
+    input quantity: u64
+    idempotency_key idempotency_key
+    mutate Inventory(sku) as inv else MissingInventory { sku: sku }
+    require has_stock: inv.available >= quantity else OutOfStock { sku: inv.sku }
+    set inv.available = inv.available - quantity
+    return Reserved {
+      sku: inv.sku,
+      reserved_qty: quantity
+    }
+  }
+
+  command ReleaseInventory {
+    input idempotency_key: string<128>
+    input sku: u64
+    input quantity: u64
+    idempotency_key idempotency_key
+    mutate Inventory(sku) as inv else MissingInventory { sku: sku }
+    require not_frozen: !inv.frozen else ReleaseFrozen { sku: inv.sku }
+    set inv.available = inv.available + quantity
+    return Released {
+      sku: inv.sku
+    }
+  }
+
+  command ChargeWallet {
+    input idempotency_key: string<128>
+    input user_id: u64
+    input amount: u64
+    idempotency_key idempotency_key
+    mutate Wallet(user_id) as wallet else MissingWallet { user_id: user_id }
+    require enough_balance: wallet.balance >= amount else InsufficientFunds { user_id: wallet.user_id }
+    set wallet.balance = wallet.balance - amount
+    return Charged {
+      user_id: wallet.user_id,
+      charged_amount: amount
+    }
+  }
+
+  command RefundWallet {
+    input idempotency_key: string<128>
+    input user_id: u64
+    input amount: u64
+    idempotency_key idempotency_key
+    mutate Wallet(user_id) as wallet else MissingWallet { user_id: user_id }
+    set wallet.balance = wallet.balance + amount
+    return Refunded {
+      user_id: wallet.user_id
+    }
+  }
+
+  command ConfirmOrder {
+    input idempotency_key: string<128>
+    input order_id: u64
+    input sku: u64
+    input user_id: u64
+    input quantity: u64
+    input amount: u64
+    input reject_order: bool
+    idempotency_key idempotency_key
+    create Order(order_id) as ord else OrderAlreadyExists { order_id: order_id }
+    require order_allowed: !reject_order else OrderRejected { order_id: order_id }
+    set ord.sku = sku
+    set ord.user_id = user_id
+    set ord.quantity = quantity
+    set ord.amount = amount
+    set ord.status = "CONFIRMED"
+    return Confirmed {
+      order_id: ord.order_id
+    }
+  }
+
+  role CheckoutOrchestrator {
+    commands (
+      SeedInventory,
+      SetInventoryFrozen,
+      SeedWallet,
+      ReserveInventory,
+      ReleaseInventory,
+      ChargeWallet,
+      RefundWallet,
+      ConfirmOrder
+    )
+  }
+
+  saga CheckoutOrder {
+    partition_by order_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input order_id: u64
+    input sku: u64
+    input user_id: u64
+    input quantity: u64
+    input amount: u64
+    input reject_order: bool
+    idempotency_key idempotency_key
+    execution_role CheckoutOrchestrator
+
+    step reserve {
+      command ReserveInventory(idempotency_key, sku, quantity)
+      compensate ReleaseInventory(idempotency_key, sku, reserve.reserved_qty)
+      on Reserved (effectful) => next charge
+      on OutOfStock (no_effect) => abort OrderOutOfStock { order_id: order_id }
+      on MissingInventory (no_effect) => abort OrderOutOfStock { order_id: order_id }
+    }
+
+    step charge {
+      command ChargeWallet(idempotency_key, user_id, amount)
+      compensate RefundWallet(idempotency_key, user_id, charge.charged_amount)
+      on Charged (effectful) => next confirm
+      on InsufficientFunds (no_effect) => compensate OrderRolledBack { order_id: order_id }
+      on MissingWallet (no_effect) => compensate OrderRolledBack { order_id: order_id }
+    }
+
+    step confirm {
+      command ConfirmOrder(
+        idempotency_key,
+        order_id,
+        sku,
+        user_id,
+        quantity,
+        amount,
+        reject_order
+      )
+      on Confirmed (effectful) => complete OrderCompleted {
+        order_id: confirm.order_id,
+        charged_amount: charge.charged_amount
+      }
+      on OrderRejected (no_effect) => compensate OrderRolledBack {
+        order_id: order_id
+      }
+      on OrderAlreadyExists (no_effect) => compensate OrderRolledBack {
+        order_id: order_id
+      }
+    }
+  }
+
+  saga UncompensatedAuditCheckout {
+    partition_by order_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input order_id: u64
+    input sku: u64
+    input user_id: u64
+    input quantity: u64
+    input amount: u64
+    idempotency_key idempotency_key
+    execution_role CheckoutOrchestrator
+
+    step reserve {
+      command ReserveInventory(idempotency_key, sku, quantity)
+      compensate ReleaseInventory(idempotency_key, sku, reserve.reserved_qty)
+      on Reserved (effectful) => next charge
+      on OutOfStock (no_effect) => abort OrderAborted { order_id: order_id }
+      on MissingInventory (no_effect) => abort OrderAborted { order_id: order_id }
+    }
+
+    step charge {
+      command ChargeWallet(idempotency_key, user_id, amount)
+      on Charged (effectful) => complete OrderCompleted { order_id: order_id }
+      on InsufficientFunds (no_effect) => abort_uncompensated OrderLeftReserved { order_id: order_id }
+      on MissingWallet (no_effect) => abort_uncompensated OrderLeftReserved { order_id: order_id }
+    }
+  }
+}

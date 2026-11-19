@@ -42,6 +42,9 @@ allocator advance. The state that recovery itself owns is capped at a compiled
 64 MiB; exceeding the cap is a typed internal-defect refusal, never a partial
 start.
 
+An I/O failure during journal extent rotation fences writes until the database
+reopens and recovers the acknowledged journal prefix.
+
 Journal checkpoint transactions commit to `database.redb` using redb's two-phase
 commit mode and open `database.redb` with quick-repair enabled, so restarting
 after an abrupt stop does not require a storage-engine repair walk proportional
@@ -419,3 +422,7 @@ is an error, never evidence that a committed command is absent. Follower
 replacement retains the prior manifest and event membership needed to remove
 old indexes even after payload eviction. These limits are internal and do not
 add operator tuning or weaken recovery checks.
+
+If a journal flush left an incomplete tail, recovery clears the discarded
+suffix before reusing that extent position. A frame with a current footer
+and a failed checksum still prevents startup.

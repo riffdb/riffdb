@@ -1182,6 +1182,11 @@ pub async fn run() -> ExitCode {
             &mut io::stderr().lock(),
         );
     }
+    if let TopLevel::Saga { action } = cli.command {
+        return crate::saga::run_resolved_saga(
+            action, &config, &environment, &mut io::stdout().lock(), &mut io::stderr().lock(),
+        ).await;
+    }
     let mut stdin = io::stdin().lock();
     let terminal = dispatch(cli.command, &config, &environment, &mut stdin).await
         .with_configuration_sources(config.sources);
@@ -2137,6 +2142,7 @@ async fn dispatch(
     stdin: &mut dyn Read,
 ) -> Terminal {
     match command {
+        TopLevel::Saga { action } => local_error(action.identity(), "local_dispatch_invalid", "the saga command was not dispatched"),
         TopLevel::Outbox { .. } => local_error(
             CommandIdentity::LocalArchiveInspect,
             "local_dispatch_invalid",
@@ -3759,7 +3765,7 @@ async fn application_command(
                         if matches!(
                             health.result.as_ref(),
                             Some(v1::health_response::Result::Authenticated(ready))
-                                if ready.status == v1::HealthStatus::Ready as i32
+                                if crate::readiness_diagnostics::role_provisioning_ready(ready)
                         ) && health.database_alias == config.database.as_str()
                             && !health.authentication_audience.is_empty() =>
                     {
@@ -14435,6 +14441,8 @@ fn capability_grant(input: CapabilityGrantInput) -> Result<v1::CapabilityGrant, 
         .into_iter()
         .map(capability_permission)
         .collect::<Result<_, _>>()?;
+    let permissions = riffdb_client_rust::canonicalize_capability_permissions(permissions)
+        .map_err(|_| ())?;
     let field_visibility = field_visibility
         .into_iter()
         .map(|visibility| {
@@ -15071,7 +15079,7 @@ fn demo_error(
     )
 }
 
-async fn connect(config: &EffectiveConfig) -> Result<RiffDbClient, ClientError> {
+pub(crate) async fn connect(config: &EffectiveConfig) -> Result<RiffDbClient, ClientError> {
     if let Some(tls) = &config.tls {
         return RiffDbClient::connect_verified_tls(tls).await;
     }
@@ -15098,7 +15106,7 @@ fn required_metadata(
         .map_err(|error| credential_terminal(command, error))
 }
 
-fn credential_terminal(command: CommandIdentity, error: CredentialError) -> Terminal {
+pub(crate) fn credential_terminal(command: CommandIdentity, error: CredentialError) -> Terminal {
     match error {
         CredentialError::Required => local_error(
             command,
@@ -15965,6 +15973,7 @@ const fn restore_confirmation(confirmed: bool) -> OfflineMaintenanceReplacementC
 
 const fn command_identity(command: &TopLevel) -> CommandIdentity {
     match command {
+        TopLevel::Saga { action } => action.identity(),
         TopLevel::Outbox { .. } => CommandIdentity::LocalArchiveInspect,
         TopLevel::Telemetry { .. } => CommandIdentity::TelemetrySummarize,
         TopLevel::Tls { .. } => CommandIdentity::TlsIssue,
@@ -21067,6 +21076,7 @@ query GetDocument(
             authentication_audience: "riffdb.public.v1".to_owned(),
             result: Some(v1::health_response::Result::Authenticated(
                 v1::AuthenticatedHealth {
+                    database_lineage: None,
                     status: v1::HealthStatus::Ready as i32,
                     active_contract_version: Some(1),
                     last_commit_sequence: Some(42),

@@ -1921,6 +1921,14 @@ fn compare_values(left: &CanonicalValue, right: &CanonicalValue) -> Ordering {
         (CanonicalValue::Bytes(a), CanonicalValue::Bytes(b)) => a.as_bytes().cmp(b.as_bytes()),
         (CanonicalValue::Timestamp(a), CanonicalValue::Timestamp(b)) => a.cmp(b),
         (CanonicalValue::Date(a), CanonicalValue::Date(b)) => a.cmp(b),
+        (CanonicalValue::Decimal(a), CanonicalValue::Decimal(b)) if a.spec() == b.spec() => {
+            a.coefficient().cmp(&b.coefficient())
+        }
+        (CanonicalValue::Money(a), CanonicalValue::Money(b))
+            if a.currency() == b.currency() && a.amount().spec() == b.amount().spec() =>
+        {
+            a.amount().coefficient().cmp(&b.amount().coefficient())
+        }
         (CanonicalValue::Null, CanonicalValue::Null) => Ordering::Equal,
         (CanonicalValue::Null, _) => Ordering::Less,
         (_, CanonicalValue::Null) => Ordering::Greater,
@@ -2226,7 +2234,7 @@ mod order_proof_tests {
 
     // req: OQ-019, OQ-021
     #[test]
-    fn decimal_and_money_range_order_is_canonical_not_numeric() {
+    fn decimal_and_money_range_order_matches_typed_numeric_order() {
         let spec = DecimalSpec::new(12, 2).expect("decimal spec");
         let negative = Decimal::new(spec, -1).expect("negative");
         let zero = Decimal::new(spec, 0).expect("zero");
@@ -2235,13 +2243,11 @@ mod order_proof_tests {
                 &CanonicalValue::Decimal(zero),
                 &CanonicalValue::Decimal(negative),
             ),
-            Ordering::Less,
-            "the production range executor uses canonical bytes"
+            Ordering::Greater,
         );
         assert_eq!(
             zero.checked_cmp(negative).expect("same decimal type"),
             Ordering::Greater,
-            "typed numeric order is intentionally not the executor order"
         );
 
         let currency = CurrencyCode::new("USD").expect("currency");
@@ -2252,8 +2258,7 @@ mod order_proof_tests {
                 &CanonicalValue::Money(zero),
                 &CanonicalValue::Money(negative),
             ),
-            Ordering::Less,
-            "money inherits the canonical decimal coefficient ordering"
+            Ordering::Greater,
         );
         assert_eq!(
             zero.checked_cmp(negative).expect("same money type"),

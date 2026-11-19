@@ -971,8 +971,8 @@ fn successor_source_roles_are_registered_with_exact_generated_schema_bounds() {
             assert_eq!(readable.max_envelope_bytes(), 4096);
         }
     }
-    assert_eq!(READABLE_RECORD_SCHEMAS.len(), FROZEN_READABLE.len() + 12);
-    assert_eq!(WRITABLE_RECORD_SCHEMAS.len(), FROZEN_WRITABLE.len() + 12);
+    assert_eq!(READABLE_RECORD_SCHEMAS.len(), FROZEN_READABLE.len() + 15);
+    assert_eq!(WRITABLE_RECORD_SCHEMAS.len(), FROZEN_WRITABLE.len() + 15);
 }
 
 // req: STO-012, STO-020, PRJ-004

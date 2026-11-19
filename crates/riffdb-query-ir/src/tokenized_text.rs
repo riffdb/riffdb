@@ -71,6 +71,8 @@ pub enum TokenizedRankingV1 {
     HybridRrfV1 {
         /// Entity vector field used for distance ranking.
         vector_field: FieldId,
+        /// Contract-declared distance metric for `vector_field` (F-69).
+        vector_metric: riffdb_types::DistanceMetric,
         /// Whether indexed text fields in returned rows are formatted as UTF-8 highlighted snippets.
         snippets: bool,
     },
@@ -293,8 +295,14 @@ impl TokenizedTextPlanV1 {
         bytes.extend_from_slice(&self.max_candidates.to_be_bytes());
         bytes.extend_from_slice(&self.max_results.to_be_bytes());
         bytes.extend_from_slice(&self.descriptor.to_canonical_bytes());
-        if let Some(vector_field) = self.ranking.vector_field() {
+        if let TokenizedRankingV1::HybridRrfV1 {
+            vector_field,
+            vector_metric,
+            ..
+        } = self.ranking
+        {
             bytes.extend_from_slice(&vector_field.get().to_be_bytes());
+            bytes.push(vector_metric.tag());
         }
         bytes.extend_from_slice(&self.span.start.to_be_bytes());
         bytes.extend_from_slice(&self.span.end.to_be_bytes());

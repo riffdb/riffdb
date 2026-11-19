@@ -70,6 +70,13 @@ pub struct StorageScrubHealth {
     #[prost(bytes = "vec", optional, tag = "2")]
     pub incident_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HealthDatabaseLineage {
+    #[prost(bytes = "vec", tag = "1")]
+    pub database_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub leadership_epoch: u64,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AuthenticatedHealth {
     #[prost(enumeration = "HealthStatus", tag = "1")]
@@ -88,6 +95,8 @@ pub struct AuthenticatedHealth {
     pub history_incarnation: u64,
     #[prost(message, optional, tag = "8")]
     pub storage_scrub: ::core::option::Option<StorageScrubHealth>,
+    #[prost(message, optional, tag = "9")]
+    pub database_lineage: ::core::option::Option<HealthDatabaseLineage>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HealthResponse {

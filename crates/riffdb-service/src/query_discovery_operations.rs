@@ -1186,6 +1186,23 @@ async fn query_projection(
     let begun = service
         .begin_invocation(&context, policy_request, targets, AuditScope::StandardRead)
         .await?;
+    let Some(protected_event_projection) =
+        crate::symbolic_query::event_projection_has_protected_policy_anchor(
+            contract,
+            request.projection_id(),
+        )
+    else {
+        let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    };
+    if protected_event_projection
+        && begun
+            .initial_authorization()
+            .internal_row_policy_authority()
+            .is_some()
+    {
+        return Err(begun.finish_authorization_denial(&service, &context).await);
+    }
 
     let Some(initial_policy) = current_projection_policy(
         &service,
@@ -1263,6 +1280,9 @@ async fn query_projection(
         };
 
         let authorization = begun.reauthorize(&service, &context).await?;
+        if protected_event_projection && authorization.internal_row_policy_authority().is_some() {
+            return Err(begun.finish_authorization_denial(&service, &context).await);
+        }
         let Some(current_policy) =
             current_projection_policy(&service, &authorization, page_request.limit())
         else {
@@ -1354,6 +1374,11 @@ async fn query_projection(
         // reused after the next bounded capacity wait; the loop reauthorizes
         // again while holding the newly reserved permit before submission.
         let wake_authorization = begun.reauthorize(&service, &context).await?;
+        if protected_event_projection
+            && wake_authorization.internal_row_policy_authority().is_some()
+        {
+            return Err(begun.finish_authorization_denial(&service, &context).await);
+        }
         let Some(wake_policy) =
             current_projection_policy(&service, &wake_authorization, page_request.limit())
         else {
@@ -1376,6 +1401,13 @@ async fn query_projection(
     // A bounded projection wait is a second policy safe point. No result from
     // the lower wait is shaped or released before this fresh decision.
     let return_authorization = begun.reauthorize(&service, &context).await?;
+    if protected_event_projection
+        && return_authorization
+            .internal_row_policy_authority()
+            .is_some()
+    {
+        return Err(begun.finish_authorization_denial(&service, &context).await);
+    }
     let Some(return_current_policy) =
         current_projection_policy(&service, &return_authorization, page_request.limit())
     else {
@@ -1826,7 +1858,7 @@ async fn discover_command_tools(
                     return Err(finish_failure(&service, &context, &begun, failure).await);
                 }
             };
-            let input_schema = match schema_artifact(
+            let stored_input_schema = match schema_artifact(
                 contract.schema_artifacts(),
                 SchemaArtifactKey::CommandInput(command.command_id()),
             ) {
@@ -1835,6 +1867,25 @@ async fn discover_command_tools(
                     let failure = lower_integrity_failure(&service, OPERATION);
                     return Err(finish_failure(&service, &context, &begun, failure).await);
                 }
+            };
+            let input_schema = match command.collection_expansion() {
+                Some(expansion) if expansion.minimum_elements() > 0 => {
+                    let min_items = u16::try_from(expansion.minimum_elements()).ok();
+                    match riffdb_contract_ir::GeneratedSchemaArtifact::command_input_for_mcp_tool(
+                        command.command_id(),
+                        command.input().record(),
+                        contract.schema(),
+                        command.idempotency_input(),
+                        min_items.map(|min| (expansion.input_field(), min)),
+                    ) {
+                        Ok(schema) => schema,
+                        Err(_) => {
+                            let failure = lower_integrity_failure(&service, OPERATION);
+                            return Err(finish_failure(&service, &context, &begun, failure).await);
+                        }
+                    }
+                }
+                _ => stored_input_schema.clone(),
             };
             let outcome_schema = match schema_artifact(
                 contract.schema_artifacts(),
@@ -1852,7 +1903,7 @@ async fn discover_command_tools(
                 contract.lineage().clone(),
                 contract.contract_version(),
                 command.command_id(),
-                input_schema.clone(),
+                input_schema,
                 outcome_schema.clone(),
             ) {
                 Ok(descriptor) => descriptor,

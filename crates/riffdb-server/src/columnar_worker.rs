@@ -25,8 +25,8 @@ use riffdb_storage_api::{
     ColumnarProjectionControlRepository, ColumnarProjectionControlWriteResultV1,
     ColumnarProjectionFailureReasonV1, ColumnarProjectionFailureTargetV1,
     ColumnarProjectionGenerationRoleV1, ColumnarProjectionLayoutV1, ColumnarProjectionLifecycleV1,
-    StorageError, StorageErrorKind, StorageScanLimit, StoredColumnarProjectionControlV1,
-    StoredColumnarProjectionGenerationV1,
+    OwnedSnapshotReader, StorageError, StorageErrorKind, StorageScanLimit,
+    StoredColumnarProjectionControlV1, StoredColumnarProjectionGenerationV1,
 };
 use riffdb_types::{FrontierPosition, ProjectionGeneration};
 
@@ -929,8 +929,7 @@ fn advance_v1_candidate(
         };
         current = recovered;
     } else {
-        match successor
-            .apply_available_for_worker(runtime.apply_source(), stop_before_next_page)
+        match apply_v1_worker_pass(runtime, &mut successor, stop_before_next_page)
             .map_err(ColumnarWorkerError::Apply)?
         {
             WorkerApplyOutcome::Completed(_) => {}
@@ -1301,8 +1300,7 @@ fn populate_v1_from_export_snapshot(
     rebuild
         .install(successor, snapshot_frontier)
         .map_err(ColumnarWorkerError::Apply)?;
-    match successor
-        .apply_available_for_worker(runtime.apply_source(), stop_before_next_page)
+    match apply_v1_worker_pass(runtime, successor, stop_before_next_page)
         .map_err(ColumnarWorkerError::Apply)?
     {
         WorkerApplyOutcome::Completed(_) => Ok(Some(snapshot_frontier)),
@@ -1376,6 +1374,18 @@ fn reopen_prepared_v1(
         .map_err(ColumnarWorkerError::Apply)
 }
 
+fn apply_v1_worker_pass(
+    runtime: &ColumnarRuntime,
+    engine: &mut riffdb_columnar::ColumnarEngine,
+    stop_before_next_page: impl FnMut() -> bool,
+) -> Result<WorkerApplyOutcome, ColumnarError> {
+    // Scan the commit fence and resolve its entity versions from one view.
+    // A later commit can supersede a row in the next pass.
+    let ports = runtime.storage().shared_read_ports();
+    let snapshot = ports.open_owned_snapshot()?;
+    engine.apply_available_for_worker(&snapshot, stop_before_next_page)
+}
+
 fn advance_published_v1(
     runtime: &ColumnarRuntime,
     binding: &ColumnarControlBinding,
@@ -1388,8 +1398,7 @@ fn advance_published_v1(
     let mut successor = runtime
         .open_controlled_generation(binding, published)
         .map_err(ColumnarWorkerError::Apply)?;
-    match successor.apply_available_for_worker(runtime.apply_source(), &mut *stop_before_next_page)
-    {
+    match apply_v1_worker_pass(runtime, &mut successor, &mut *stop_before_next_page) {
         Ok(WorkerApplyOutcome::Completed(_)) => {}
         Ok(WorkerApplyOutcome::AbandonedUnpublished) => return Ok(false),
         Err(ColumnarError::Storage(failure))
@@ -1914,8 +1923,24 @@ pub(crate) fn advance_one_published_v1_for_test(
     runtime: &ColumnarRuntime,
     binding: &ColumnarControlBinding,
 ) {
+    assert!(advance_v1_at_page_boundary_for_test(
+        runtime,
+        binding,
+        || false
+    ));
+}
+
+#[cfg(test)]
+pub(crate) fn advance_v1_at_page_boundary_for_test(
+    runtime: &ColumnarRuntime,
+    binding: &ColumnarControlBinding,
+    mut stop_before_next_page: impl FnMut() -> bool,
+) -> bool {
     let control = recover_control(runtime, binding).expect("test control");
-    assert!(advance_published_v1(runtime, binding, &control, &mut || false).expect("V1 advance"));
+    matches!(
+        advance_published_v1(runtime, binding, &control, &mut stop_before_next_page),
+        Ok(true)
+    )
 }
 
 #[cfg(test)]
@@ -1961,7 +1986,7 @@ pub(crate) fn apply_available_for_worker_for_test(
     runtime: &ColumnarRuntime,
     engine: &mut riffdb_columnar::ColumnarEngine,
 ) -> Result<WorkerApplyOutcome, ColumnarError> {
-    engine.apply_available_for_worker(runtime.apply_source(), || false)
+    apply_v1_worker_pass(runtime, engine, || false)
 }
 
 fn read_head(runtime: &ColumnarRuntime) -> Result<FrontierPosition, ColumnarWorkerError> {

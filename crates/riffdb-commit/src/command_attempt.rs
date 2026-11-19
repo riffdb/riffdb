@@ -207,6 +207,23 @@ impl PendingCommandAttempts {
         self.snapshot_request.root_validation_targets()
     }
 
+    pub(crate) fn can_stage_detached(&self) -> bool {
+        let plan = self.resolved_plan.plan();
+        let schema = self.resolved_plan.bundle().bundle().schema();
+        // Entity keys alone cannot prove independence for unique occupancy or
+        // inbound delete ranges. Stage these commands against the preceding
+        // mutations in the writer's transaction.
+        self.has_audited_lifecycle()
+            && !self.has_indexed_selection()
+            && plan.delete_checks().is_empty()
+            && !schema.unique_keys().iter().any(|unique| {
+                plan.bindings().iter().any(|binding| {
+                    binding.mode() != BindingMode::Read
+                        && binding.entity_type() == unique.source_entity()
+                })
+            })
+    }
+
     /// Returns the compiler-derived grouping proof, if this command remains a
     /// pure child append under the exact deployed schema.
     pub(crate) fn commutative_child_append_proof(
@@ -262,6 +279,8 @@ pub(crate) enum CommandAttemptResolution {
     OutcomeReplay(StoredOutcomeV1),
     /// A matching durable deterministic failure won before snapshot materialization.
     ExecutionFailureReplay(StoredExecutionFailedV1),
+    /// A different invocation won the same key before snapshot materialization.
+    InputMismatch,
 }
 
 impl fmt::Debug for CommandAttemptResolution {
@@ -273,6 +292,7 @@ impl fmt::Debug for CommandAttemptResolution {
             Self::ExecutionFailureReplay(_) => {
                 "CommandAttemptResolution::ExecutionFailureReplay([REDACTED])"
             }
+            Self::InputMismatch => "CommandAttemptResolution::InputMismatch",
         })
     }
 }
@@ -1413,6 +1433,13 @@ fn lower_acquired_admission(
 ) -> Result<AcquiredAdmissionDecision, CommandAttemptError> {
     let AcquiredCommandAttempt { state, lease } = acquired;
     match durable {
+        AdmissionLookupResultV1::Found(found)
+            if state.terminal_admission && terminal_invocation_mismatch(&state, &found) =>
+        {
+            return Ok(AcquiredAdmissionDecision::Complete(
+                CommandAttemptResolution::InputMismatch,
+            ));
+        }
         AdmissionLookupResultV1::Found(found) => match *found {
             StoredAdmissionStateV1::Pending(pending)
                 if !state.terminal_admission && pending == *state.commit_context.pending() => {}
@@ -1967,6 +1994,38 @@ fn outcome_matches_context(
         && outcome.partition_hash() == context.partition_hash()
         && outcome.conflict_hashes() == context.conflict_hashes()
         && outcome.admitted_claims() == pending.provenance_claims()
+        && outcome.causation() == pending.causation()
+}
+
+fn terminal_invocation_mismatch(
+    state: &PendingCommandAttempts,
+    found: &StoredAdmissionStateV1,
+) -> bool {
+    let pending = state.commit_context.pending();
+    let (plan, input_hash, causation, matches_input_facts) = match found {
+        StoredAdmissionStateV1::StoredOutcome(outcome) => (
+            outcome.plan(),
+            outcome.canonical_input_hash(),
+            outcome.causation(),
+            outcome.partition_key() == pending.partition_key()
+                && outcome.partition_hash() == state.commit_context.partition_hash()
+                && outcome.conflict_hashes() == state.commit_context.conflict_hashes(),
+        ),
+        StoredAdmissionStateV1::ExecutionFailed(failure) => {
+            let failed = failure.pending();
+            (
+                failed.plan(),
+                failed.canonical_input_hash(),
+                failed.causation(),
+                failed.partition_key() == pending.partition_key(),
+            )
+        }
+        StoredAdmissionStateV1::Pending(_) => return false,
+    };
+    state.lookup_candidates.contains(found.identity())
+        && plan == pending.plan()
+        && (input_hash != pending.canonical_input_hash()
+            || (matches_input_facts && causation != pending.causation()))
 }
 
 fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttempts) -> bool {
@@ -1977,11 +2036,10 @@ fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttemp
     state.lookup_candidates.contains(outcome.identity())
         && outcome.plan() == pending.plan()
         && outcome.canonical_input_hash() == pending.canonical_input_hash()
-        && outcome.actor() == pending.actor()
         && outcome.partition_key() == pending.partition_key()
         && outcome.partition_hash() == state.commit_context.partition_hash()
         && outcome.conflict_hashes() == state.commit_context.conflict_hashes()
-        && outcome.admitted_claims() == pending.provenance_claims()
+        && outcome.causation() == pending.causation()
 }
 
 fn failure_matches_state(
@@ -1997,9 +2055,8 @@ fn failure_matches_state(
         .contains(failure.pending().identity())
         && failure.pending().plan() == pending.plan()
         && failure.pending().canonical_input_hash() == pending.canonical_input_hash()
-        && failure.pending().actor() == pending.actor()
         && failure.pending().partition_key() == pending.partition_key()
-        && failure.pending().provenance_claims() == pending.provenance_claims()
+        && failure.pending().causation() == pending.causation()
 }
 
 #[cfg(test)]

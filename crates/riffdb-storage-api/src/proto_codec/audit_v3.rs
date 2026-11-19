@@ -1,8 +1,8 @@
 //! Successor follower-target audit codec; V1/V2 keep their frozen identities.
 
 use super::audit::{
-    ingress_from_proto, link_from_proto, link_to_proto, operation_from_proto, phase_from_proto,
-    target_from_proto_v2, target_to_proto_v2,
+    ingress_from_proto, ingress_from_proto_v2, link_from_proto, link_to_proto,
+    operation_from_proto, phase_from_proto, target_from_proto_v2, target_to_proto_v2,
 };
 use super::{
     CanonicalStoredEnvelopeV1, DurableCodecError, audit_principal_from_proto,
@@ -14,10 +14,11 @@ use riffdb_proto::storage::v1 as wire;
 use riffdb_types::{
     AdministrationSequence, ApprovalId, DatabaseId, LeadershipEpochV1,
     ReplicationFollowerAuditTargetV1, ReplicationSourceHoldIdV1, RequestId, ServiceAuditTargetV1,
-    ServiceAuditTargetsV1,
+    ServiceAuditTargetsV1, ServiceIngressKindV1,
 };
 
 pub(super) const AUDIT_V3: &str = "riffdb.storage.v1.ServiceAuditRecordV3";
+pub(super) const AUDIT_V4: &str = "riffdb.storage.v1.ServiceAuditRecordV4";
 
 fn target_to_proto_v3(
     value: &ServiceAuditTargetV1,
@@ -92,6 +93,9 @@ fn target_from_proto_v3(
 pub fn encode_service_audit_record_v3(
     value: &StoredServiceAuditRecordV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
+    if value.ingress() == ServiceIngressKindV1::RestHttp {
+        return Err(DurableCodecError::invariant());
+    }
     if !value
         .targets()
         .as_slice()
@@ -150,6 +154,74 @@ pub fn decode_service_audit_record_v3(
                 .map(audit_principal_from_proto)
                 .transpose()?,
             ingress_from_proto(value.ingress)?,
+            targets,
+            value
+                .approval_id
+                .map(ApprovalId::new)
+                .transpose()
+                .map_err(|_| DurableCodecError::corrupt())?,
+            link_from_proto(require(value.link)?)?,
+        ))
+    })
+}
+
+/// Encodes one V4 durable API-neutral service-audit record for REST HTTP ingress (`ADR-0361`).
+pub fn encode_service_audit_record_v4(
+    value: &StoredServiceAuditRecordV1,
+) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
+    if value.ingress() != ServiceIngressKindV1::RestHttp {
+        return Err(DurableCodecError::invariant());
+    }
+    encode_message(
+        AUDIT_V4,
+        &wire::ServiceAuditRecordV4 {
+            administration_sequence: value.administration_sequence().get(),
+            request_id: value.request_id().as_bytes().to_vec(),
+            timestamp: Some(timestamp_to_proto(value.timestamp())),
+            operation: i32::from(value.operation().tag()),
+            phase: i32::from(value.phase().tag()),
+            principal: value.principal().map(audit_principal_to_proto),
+            ingress: i32::from(value.ingress().tag()),
+            targets: value
+                .targets()
+                .as_slice()
+                .iter()
+                .map(target_to_proto_v3)
+                .collect::<Result<Vec<_>, _>>()?,
+            approval_id: value.approval_id().map(|value| value.as_str().to_owned()),
+            link: Some(link_to_proto(value.link())),
+        },
+    )
+}
+
+/// Decodes one V4 durable API-neutral service-audit record (`ADR-0361`).
+pub fn decode_service_audit_record_v4(
+    encoded: &[u8],
+) -> Result<EncodedPageItem<StoredServiceAuditRecordV1>, DurableCodecError> {
+    decode_message::<wire::ServiceAuditRecordV4, _, _>(AUDIT_V4, encoded, |value| {
+        let raw_targets = value
+            .targets
+            .into_iter()
+            .map(target_from_proto_v3)
+            .collect::<Result<Vec<_>, _>>()?;
+        let targets = ServiceAuditTargetsV1::new(raw_targets.clone())
+            .map_err(|_| DurableCodecError::corrupt())?;
+        if targets.as_slice() != raw_targets {
+            return Err(DurableCodecError::corrupt());
+        }
+        storage_result(StoredServiceAuditRecordV1::from_stored_parts(
+            AdministrationSequence::new(value.administration_sequence)
+                .ok_or_else(DurableCodecError::corrupt)?,
+            RequestId::from_bytes(fixed(value.request_id)?)
+                .map_err(|_| DurableCodecError::corrupt())?,
+            timestamp_from_proto(require(value.timestamp)?)?,
+            operation_from_proto(value.operation)?,
+            phase_from_proto(value.phase)?,
+            value
+                .principal
+                .map(audit_principal_from_proto)
+                .transpose()?,
+            ingress_from_proto_v2(value.ingress)?,
             targets,
             value
                 .approval_id

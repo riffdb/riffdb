@@ -442,8 +442,10 @@ impl Parser {
     fn type_reference(&mut self) -> Result<Spanned<TypeReference>, ParseDiagnostics> {
         let start = self.current_start();
         let mut value = if self.take_word("Set").is_some() {
+            self.enter_nesting()?;
             self.expect(TokenKind::Less)?;
             let inner = self.type_reference()?;
+            self.leave_nesting();
             if type_contains_bounded_limit(&inner.value) {
                 return Err(ParseDiagnostics::one(ParseDiagnostic::new(
                     DiagnosticCode::InvalidToken,

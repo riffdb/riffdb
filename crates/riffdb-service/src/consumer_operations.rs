@@ -22,10 +22,12 @@ use riffdb_policy::{
 };
 use riffdb_query_executor::{QueryExecutionRequest, QueryOwnedSnapshot};
 use riffdb_types::{
-    CommitSequence, ContractVersion, EntityTypeId, EventConsumerName, EventConsumerRevision,
-    EventDeliveryAttempt, EventId, EventLeaseToken, PartitionKey, PartitionKeyHash,
-    QueryParameterHash, ReactiveModuleHash, ReactiveOperationName, ServiceAuditLinkV1,
-    ServiceAuditPhaseV1, ServiceOperationV1, TenantScope, Timestamp, event_consumer_identity_hash,
+    CommitSequence, ContractVersion, EntityTypeId, EventConsumerName,
+    EventConsumerPrincipalScopeV1, EventConsumerRevision, EventDeliveryAttempt, EventId,
+    EventLeaseToken, PartitionKey, PartitionKeyHash, QueryParameterHash, ReactiveModuleHash,
+    ReactiveOperationName, ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceOperationV1,
+    TenantScope, Timestamp, event_consumer_identity_hash,
+    event_consumer_identity_hash_with_principal,
 };
 
 use crate::cursor::{
@@ -638,6 +640,8 @@ pub struct EventConsumerPortIdentity {
     pub parameter_hash: QueryParameterHash,
     /// Consumer name.
     pub consumer_name: EventConsumerName,
+    /// Authenticated principal scope for row-policy-protected consumers.
+    pub principal: Option<EventConsumerPrincipalScopeV1>,
 }
 
 /// One closed request crossing the consumer-owned lower port.
@@ -807,6 +811,24 @@ pub enum EventConsumerPortRequest {
         /// Exact immutable consumer identity.
         identity: EventConsumerPortIdentity,
     },
+}
+
+impl EventConsumerPortRequest {
+    const fn identity(&self) -> &EventConsumerPortIdentity {
+        match self {
+            Self::Inspect { identity }
+            | Self::ValidateLease { identity, .. }
+            | Self::ProtectedValidateLease { identity, .. }
+            | Self::Lease { identity, .. }
+            | Self::ProtectedLease { identity, .. }
+            | Self::ProtectedAcknowledge { identity, .. }
+            | Self::ProtectedNegativeAcknowledge { identity, .. }
+            | Self::Acknowledge { identity, .. }
+            | Self::NegativeAcknowledge { identity, .. }
+            | Self::Seek { identity, .. }
+            | Self::Retire { identity } => identity,
+        }
+    }
 }
 
 impl std::fmt::Debug for EventConsumerPortRequest {
@@ -1076,13 +1098,30 @@ struct PreparedConsumer {
     selection: EventConsumerSelection,
 }
 
+fn consumer_principal_scope(
+    context: &RequestContext,
+    authorization: &AuthorizedOperation,
+) -> Option<EventConsumerPrincipalScopeV1> {
+    authorization.internal_row_policy_authority().map(|_| {
+        EventConsumerPrincipalScopeV1::new(
+            context.principal().principal_id().clone(),
+            context.principal().actor_kind(),
+        )
+    })
+}
+
 impl PreparedConsumer {
-    fn port_identity(&self) -> EventConsumerPortIdentity {
+    fn port_identity_for(
+        &self,
+        context: &RequestContext,
+        authorization: &AuthorizedOperation,
+    ) -> EventConsumerPortIdentity {
         EventConsumerPortIdentity {
             module_hash: self.selection.module_hash(),
             operation_name: self.selection.operation_name().clone(),
             parameter_hash: self.parameter_hash,
             consumer_name: self.selection.consumer_name().clone(),
+            principal: consumer_principal_scope(context, authorization),
         }
     }
 
@@ -1106,17 +1145,20 @@ impl PreparedConsumer {
     fn progress_cursor_lookup(
         &self,
         service: &RiffDbServiceInner,
+        context: &RequestContext,
         authorization: &AuthorizedOperation,
     ) -> Option<EventConsumerProgressCursorLookup> {
         let authority = authorization.internal_row_policy_authority()?;
+        let principal = consumer_principal_scope(context, authorization)?;
         let (capability_id, capability_revision) = authorization.internal_capability_identity();
         Some(EventConsumerProgressCursorLookup::new(
-            event_consumer_identity_hash(
+            event_consumer_identity_hash_with_principal(
                 service.identity.database_id(),
                 self.selection.module_hash(),
                 self.selection.operation_name(),
                 self.parameter_hash,
                 self.selection.consumer_name(),
+                &principal,
             ),
             service.identity.history_incarnation(),
             capability_id,
@@ -1394,7 +1436,7 @@ async fn inspect_consumer(
     )?;
     let receipt = permit
         .submit(EventConsumerPortRequest::Inspect {
-            identity: prepared.port_identity(),
+            identity: prepared.port_identity_for(context, &authorization),
         })
         .map_err(map_admission)?;
     match receipt.completion().await {
@@ -1663,6 +1705,9 @@ async fn submit_consumer_mutation(
         begun.initial_authorization().operation(),
         prepared,
     )?;
+    if request.identity().principal != consumer_principal_scope(context, &authorization) {
+        return Err(PublicError::authorization_denied().into());
+    }
     let receipt = permit.submit(request).map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(response)) => Ok(response),
@@ -1715,7 +1760,7 @@ async fn submit_protected_consumer_lease(
     .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
     let receipt = permit
         .submit(EventConsumerPortRequest::ProtectedLease {
-            identity: prepared.port_identity(),
+            identity: prepared.port_identity_for(context, &authorization),
             partition_hash: prepared.partition_hash,
             history_incarnation: service.identity.history_incarnation(),
             observed_at,
@@ -1777,7 +1822,7 @@ async fn submit_protected_consumer_resolution(
     .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
     let request = match eligible_at {
         None => EventConsumerPortRequest::ProtectedAcknowledge {
-            identity: prepared.port_identity(),
+            identity: prepared.port_identity_for(context, &authorization),
             event_id,
             token,
             history_incarnation,
@@ -1786,7 +1831,7 @@ async fn submit_protected_consumer_resolution(
             policy,
         },
         Some(eligible_at) => EventConsumerPortRequest::ProtectedNegativeAcknowledge {
-            identity: prepared.port_identity(),
+            identity: prepared.port_identity_for(context, &authorization),
             event_id,
             token,
             observed_at,
@@ -1832,6 +1877,7 @@ async fn consume_dispatch(
 ) -> ServiceResult<ConsumerDispatchResult> {
     const MAX_STATE_CHANGE_RETRIES: u8 = 8;
     const MAX_NOTIFICATIONS: u16 = 256;
+    const DELIVERY_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
     let requested_progress_cursor = request.progress_cursor;
     let prepared = prepare_consumer(&service, &context, request.selection, operation).await?;
     let (batch_limit, in_flight_limit, lease) = match prepared.operation.plan() {
@@ -1864,7 +1910,7 @@ async fn consume_dispatch(
     };
     let protected_cursor_lookup = if protected_delivery {
         let lookup = prepared
-            .progress_cursor_lookup(&service, begun.initial_authorization())
+            .progress_cursor_lookup(&service, &context, begun.initial_authorization())
             .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
         if let Some(cursor) = requested_progress_cursor {
             let resolved = match service.cursors.resolve_event_consumer_progress(
@@ -1988,12 +2034,13 @@ async fn consume_dispatch(
             .await;
         }
         let window_limit = remaining_candidates.min(MAX_CONSUMER_EVENT_WINDOW_ITEMS);
+        let checkpoint_before = prepared.checkpoint_after(status.as_ref());
         let window = match read_window(
             &service,
             &context,
             &begun,
             &prepared,
-            prepared.checkpoint_after(status.as_ref()),
+            checkpoint_before,
             window_limit,
         )
         .await
@@ -2062,7 +2109,7 @@ async fn consume_dispatch(
                 &begun,
                 &prepared,
                 EventConsumerPortRequest::Lease {
-                    identity: prepared.port_identity(),
+                    identity: prepared.port_identity_for(&context, begun.initial_authorization()),
                     partition_hash: prepared.partition_hash,
                     history_incarnation: service.identity.history_incarnation(),
                     observed_at,
@@ -2140,7 +2187,10 @@ async fn consume_dispatch(
             )
             .await;
         }
-        if protected_delivery && window_had_events {
+        let awaiting_delivery = window_had_events
+            && (status.live_leases() > 0 || status.retries() > 0)
+            && prepared.checkpoint_after(Some(&status)) == checkpoint_before;
+        if protected_delivery && window_had_events && !awaiting_delivery {
             if examined_candidates >= MAX_PROTECTED_CONSUMER_CANDIDATES {
                 return finalize_consumer_delivery(
                     &service,
@@ -2157,7 +2207,7 @@ async fn consume_dispatch(
             }
             continue;
         }
-        if window_had_events || notification_source.is_none() {
+        if notification_source.is_none() {
             return finalize_consumer_delivery(
                 &service,
                 &context,
@@ -2176,10 +2226,15 @@ async fn consume_dispatch(
             .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
         let deadline = wait_deadline
             .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+        let wait_until = if awaiting_delivery {
+            deadline.min(Instant::now() + DELIVERY_RECHECK_INTERVAL)
+        } else {
+            deadline
+        };
         match wait_for_tail_notification(
             context.control(),
             service.providers.deadline_scheduler.as_ref(),
-            deadline,
+            wait_until,
             source.next(),
         )
         .await
@@ -2223,6 +2278,7 @@ async fn consume_dispatch(
                 }
                 return Ok(out);
             }
+            Err(TailWaitError::MaximumWait) if wait_until < deadline => continue,
             Err(TailWaitError::MaximumWait) => {
                 let authorization = begun.reauthorize(&service, &context).await?;
                 ensure_consumer_authorization(&service, &authorization, operation, &prepared)?;
@@ -2300,7 +2356,7 @@ async fn finalize_consumer_delivery(
             let authorization = begun.reauthorize(service, context).await?;
             ensure_consumer_authorization(service, &authorization, operation, prepared)?;
             if prepared
-                .progress_cursor_lookup(service, &authorization)
+                .progress_cursor_lookup(service, context, &authorization)
                 .as_ref()
                 != Some(lookup)
             {
@@ -2905,7 +2961,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
         .map_err(|_| PublicError::storage_unavailable())?;
     let validation_request = match row_policy {
         Some(policy) => EventConsumerPortRequest::ProtectedValidateLease {
-            identity: prepared.port_identity(),
+            identity: prepared.port_identity_for(&context, &authorization),
             partition_hash: prepared.partition_hash,
             event_id: claims.event_id(),
             attempt: claims.attempt(),
@@ -2915,7 +2971,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
             policy,
         },
         None => EventConsumerPortRequest::ValidateLease {
-            identity: prepared.port_identity(),
+            identity: prepared.port_identity_for(&context, &authorization),
             partition_hash: prepared.partition_hash,
             event_id: claims.event_id(),
             attempt: claims.attempt(),
@@ -3157,7 +3213,7 @@ async fn acknowledge(
     } else {
         let port_request = match eligible_at {
             None => EventConsumerPortRequest::Acknowledge {
-                identity: prepared.port_identity(),
+                identity: prepared.port_identity_for(&context, begun.initial_authorization()),
                 event_id,
                 token,
                 history_incarnation,
@@ -3165,7 +3221,7 @@ async fn acknowledge(
                 selected_prefix,
             },
             Some(eligible_at) => EventConsumerPortRequest::NegativeAcknowledge {
-                identity: prepared.port_identity(),
+                identity: prepared.port_identity_for(&context, begun.initial_authorization()),
                 event_id,
                 token,
                 observed_at,
@@ -3202,7 +3258,7 @@ async fn seek(
         (false, EventConsumerSeekTarget::Exact(checkpoint)) => checkpoint,
         (true, EventConsumerSeekTarget::Protected(cursor)) => {
             let lookup = prepared
-                .progress_cursor_lookup(&service, begun.initial_authorization())
+                .progress_cursor_lookup(&service, &context, begun.initial_authorization())
                 .ok_or_else(|| {
                     service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
                 })?;
@@ -3267,7 +3323,7 @@ async fn seek(
         &begun,
         &prepared,
         EventConsumerPortRequest::Seek {
-            identity: prepared.port_identity(),
+            identity: prepared.port_identity_for(&context, begun.initial_authorization()),
             checkpoint,
         },
     )
@@ -3295,7 +3351,7 @@ async fn retire(
         &begun,
         &prepared,
         EventConsumerPortRequest::Retire {
-            identity: prepared.port_identity(),
+            identity: prepared.port_identity_for(&context, begun.initial_authorization()),
         },
     )
     .await;
@@ -3329,14 +3385,14 @@ async fn status(
                 .is_some() =>
         {
             let lookup = prepared
-                .progress_cursor_lookup(&service, begun.initial_authorization())
+                .progress_cursor_lookup(&service, &context, begun.initial_authorization())
                 .ok_or_else(|| {
                     service.internal_failure(operation, InternalDefect::ProofMismatch)
                 })?;
             let authorization = begun.reauthorize(&service, &context).await?;
             ensure_consumer_authorization(&service, &authorization, operation, &prepared)?;
             if prepared
-                .progress_cursor_lookup(&service, &authorization)
+                .progress_cursor_lookup(&service, &context, &authorization)
                 .as_ref()
                 != Some(&lookup)
             {

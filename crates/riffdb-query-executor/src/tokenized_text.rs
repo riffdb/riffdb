@@ -206,7 +206,12 @@ pub fn execute_tokenized_text_with_vector_v1(
             Ok((score, key, output))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if let TokenizedRankingV1::HybridRrfV1 { vector_field, .. } = plan.ranking() {
+    if let TokenizedRankingV1::HybridRrfV1 {
+        vector_field,
+        vector_metric,
+        ..
+    } = plan.ranking()
+    {
         let qvec = query_vector.ok_or(TokenizedTextExecutionErrorV1::InputLimit)?;
         // Sort by BM25 descending first to assign 0-based bm25_rank.
         ranked.sort_unstable_by(|left, right| {
@@ -227,16 +232,9 @@ pub fn execute_tokenized_text_with_vector_v1(
                 if doc_vec.components().len() != qvec.len() {
                     return Err(TokenizedTextExecutionErrorV1::InputLimit);
                 }
-                let sq_dist: f64 = doc_vec
-                    .components()
-                    .iter()
-                    .zip(qvec.iter())
-                    .map(|(&a, &b)| {
-                        let d = f64::from(a) - f64::from(b);
-                        d * d
-                    })
-                    .sum();
-                Ok((bm25_rank, sq_dist, key, output))
+                let distance =
+                    compute_hybrid_vector_distance(doc_vec.components(), qvec, vector_metric);
+                Ok((bm25_rank, distance, key, output))
             })
             .collect::<Result<Vec<_>, _>>()?;
         // Sort by vector distance ascending to assign 0-based vector_rank.
@@ -500,6 +498,53 @@ fn score_with_statistics(
     u64::try_from(score).map_err(|_| TokenizedTextExecutionErrorV1::ScoreOverflow)
 }
 
+fn compute_hybrid_vector_distance(
+    a: &[f32],
+    b: &[f32],
+    metric: riffdb_types::DistanceMetric,
+) -> f64 {
+    let distance = match metric {
+        riffdb_types::DistanceMetric::Euclidean => {
+            let mut sum = 0.0_f64;
+            for (&ai, &bi) in a.iter().zip(b.iter()) {
+                let d = f64::from(ai) - f64::from(bi);
+                sum += d * d;
+            }
+            sum.sqrt()
+        }
+        riffdb_types::DistanceMetric::Cosine => {
+            let mut dot = 0.0_f64;
+            let mut norm_a = 0.0_f64;
+            let mut norm_b = 0.0_f64;
+            for (&ai, &bi) in a.iter().zip(b.iter()) {
+                let af = f64::from(ai);
+                let bf = f64::from(bi);
+                dot += af * bf;
+                norm_a += af * af;
+                norm_b += bf * bf;
+            }
+            let denom = norm_a.sqrt() * norm_b.sqrt();
+            if denom == 0.0 {
+                1.0
+            } else {
+                1.0 - (dot / denom)
+            }
+        }
+        riffdb_types::DistanceMetric::DotProduct => {
+            let mut dot = 0.0_f64;
+            for (&ai, &bi) in a.iter().zip(b.iter()) {
+                dot += f64::from(ai) * f64::from(bi);
+            }
+            -dot
+        }
+    };
+    if distance.is_finite() {
+        distance
+    } else {
+        f64::INFINITY
+    }
+}
+
 fn score_fuzzy_with_statistics(
     plan: &TokenizedTextPlanV1,
     provider: &TokenizedTextPartitionIndexV1,
@@ -511,11 +556,14 @@ fn score_fuzzy_with_statistics(
     for (term, dist) in expansions {
         let single = [term.clone()];
         let raw = score_with_statistics(plan, provider, candidate, &single, statistics)?;
-        let decay = u64::from(3u8.saturating_sub(*dist));
-        let decayed = raw
-            .checked_mul(decay)
-            .ok_or(TokenizedTextExecutionErrorV1::ScoreOverflow)?
-            / 3;
+        let bps = riffdb_projection::fuzzy_distance_attenuation_bps_v1(*dist);
+        let decayed = u64::try_from(
+            u128::from(raw)
+                .checked_mul(u128::from(bps))
+                .ok_or(TokenizedTextExecutionErrorV1::ScoreOverflow)?
+                / 10_000,
+        )
+        .map_err(|_| TokenizedTextExecutionErrorV1::ScoreOverflow)?;
         total = total
             .checked_add(decayed)
             .ok_or(TokenizedTextExecutionErrorV1::ScoreOverflow)?;

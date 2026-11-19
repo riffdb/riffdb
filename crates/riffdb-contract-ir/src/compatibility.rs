@@ -13,10 +13,11 @@ use crate::format_registry::{
     record_owner as record_owner_tag,
 };
 use crate::{
-    BindingPlan, CommandPlan, CommitCheckPlan, ContractBundle, EventConstruction, ExpressionArena,
-    ExpressionKind, FieldExpression, Instruction, IrValidationError, LineageEntryState,
-    McpCommandNameRegistryV2, OutcomeConstruction, ProjectionPlan, RecordSchema, RecordTypeRef,
-    SchemaIr, StableIdNamespace, StableIdNamespaceTag, StableIdentity, ValueType, checked_len,
+    BindingPlan, CommandDecisionActionV1, CommandPlan, CommitCheckPlan, ContractBundle,
+    EventConstruction, ExpressionArena, ExpressionKind, FieldExpression, Instruction,
+    IrValidationError, LineageEntryState, McpCommandNameRegistryV2, OutcomeConstruction,
+    ProjectionPlan, RecordSchema, RecordTypeRef, SchemaIr, StableIdNamespace, StableIdNamespaceTag,
+    StableIdentity, ValueType, WorkflowLeaseOperation, checked_len,
 };
 
 /// Closed compatibility classes from least to most restrictive.
@@ -1109,8 +1110,14 @@ fn command_semantics_compatible(
     if old.success_outcome() != next.success_outcome()
         || old.idempotency_input() != next.idempotency_input()
         || old.execution_class() != next.execution_class()
+        || old.invocation_class() != next.invocation_class()
         || old.retry_policy() != next.retry_policy()
         || old.required_capability() != next.required_capability()
+        || old.service_values() != next.service_values()
+        || old.delete_checks() != next.delete_checks()
+        || old.collection_expansion() != next.collection_expansion()
+        || old.secret_reveals() != next.secret_reveals()
+        || old.decisions().len() != next.decisions().len()
         || old.bindings().len() != next.bindings().len()
         || old.root_validation_reads().len() != next.root_validation_reads().len()
     {
@@ -1183,6 +1190,15 @@ fn command_semantics_compatible(
         )? {
             return Ok(false);
         }
+    }
+    if !decisions_compatible(
+        old,
+        next,
+        next_schema,
+        compatible_schema,
+        &added_optional_inputs,
+    )? {
+        return Ok(false);
     }
     if !locality_semantics_equal(old, next)? {
         return Ok(false);
@@ -1475,6 +1491,310 @@ fn existing_instruction_compatible(
                 added_optional_inputs,
             )
         }
+        (
+            Instruction::WorkflowTransition {
+                binding: left_binding,
+                state_field: left_state_field,
+                source_states: left_source_states,
+                destination: left_destination,
+                expected_revision: left_expected_revision,
+                stale: left_stale,
+                illegal: left_illegal,
+            },
+            Instruction::WorkflowTransition {
+                binding: right_binding,
+                state_field: right_state_field,
+                source_states: right_source_states,
+                destination: right_destination,
+                expected_revision: right_expected_revision,
+                stale: right_stale,
+                illegal: right_illegal,
+            },
+        ) => Ok(left_binding == right_binding
+            && left_state_field == right_state_field
+            && left_source_states == right_source_states
+            && left_destination == right_destination
+            && expression_trees_equal(
+                old_plan.expressions(),
+                *left_expected_revision,
+                next_plan.expressions(),
+                *right_expected_revision,
+            )?
+            && outcome_constructions_compatible(
+                old_plan,
+                left_stale,
+                next_plan,
+                right_stale,
+                compatible_schema,
+                added_optional_inputs,
+            )?
+            && outcome_constructions_compatible(
+                old_plan,
+                left_illegal,
+                next_plan,
+                right_illegal,
+                compatible_schema,
+                added_optional_inputs,
+            )?),
+        (
+            Instruction::WorkflowLease {
+                binding: left_binding,
+                fields: left_fields,
+                operation: left_operation,
+            },
+            Instruction::WorkflowLease {
+                binding: right_binding,
+                fields: right_fields,
+                operation: right_operation,
+            },
+        ) => Ok(left_binding == right_binding
+            && left_fields == right_fields
+            && workflow_lease_operations_compatible(
+                old_plan,
+                left_operation,
+                next_plan,
+                right_operation,
+                compatible_schema,
+                added_optional_inputs,
+            )?),
+        _ => Ok(false),
+    }
+}
+
+fn workflow_lease_operations_compatible(
+    old_plan: &CommandPlan,
+    old: &WorkflowLeaseOperation,
+    next_plan: &CommandPlan,
+    next: &WorkflowLeaseOperation,
+    compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
+) -> Result<bool, IrValidationError> {
+    let eq_expr =
+        |l, r| expression_trees_equal(old_plan.expressions(), l, next_plan.expressions(), r);
+    let eq_out = |l, r| {
+        outcome_constructions_compatible(
+            old_plan,
+            l,
+            next_plan,
+            r,
+            compatible_schema,
+            added_optional_inputs,
+        )
+    };
+    match (old, next) {
+        (
+            WorkflowLeaseOperation::Claim {
+                owner: lo,
+                duration_seconds: ld,
+                expected_revision: lr,
+                stale: ls,
+                unavailable: lu,
+                invalid: li,
+                exhausted: le,
+            },
+            WorkflowLeaseOperation::Claim {
+                owner: ro,
+                duration_seconds: rd,
+                expected_revision: rr,
+                stale: rs,
+                unavailable: ru,
+                invalid: ri,
+                exhausted: re,
+            },
+        ) => Ok(eq_expr(*lo, *ro)?
+            && eq_expr(*ld, *rd)?
+            && eq_expr(*lr, *rr)?
+            && eq_out(ls, rs)?
+            && eq_out(lu, ru)?
+            && eq_out(li, ri)?
+            && eq_out(le, re)?),
+        (
+            WorkflowLeaseOperation::Renew {
+                owner: lo,
+                fencing_token: lf,
+                duration_seconds: ld,
+                expected_revision: lr,
+                stale: ls,
+                invalid: li,
+                expired: lx,
+                exhausted: le,
+            },
+            WorkflowLeaseOperation::Renew {
+                owner: ro,
+                fencing_token: rf,
+                duration_seconds: rd,
+                expected_revision: rr,
+                stale: rs,
+                invalid: ri,
+                expired: rx,
+                exhausted: re,
+            },
+        ) => Ok(eq_expr(*lo, *ro)?
+            && eq_expr(*lf, *rf)?
+            && eq_expr(*ld, *rd)?
+            && eq_expr(*lr, *rr)?
+            && eq_out(ls, rs)?
+            && eq_out(li, ri)?
+            && eq_out(lx, rx)?
+            && eq_out(le, re)?),
+        (
+            WorkflowLeaseOperation::Release {
+                owner: lo,
+                fencing_token: lf,
+                expected_revision: lr,
+                stale: ls,
+                invalid: li,
+            },
+            WorkflowLeaseOperation::Release {
+                owner: ro,
+                fencing_token: rf,
+                expected_revision: rr,
+                stale: rs,
+                invalid: ri,
+            },
+        ) => Ok(eq_expr(*lo, *ro)?
+            && eq_expr(*lf, *rf)?
+            && eq_expr(*lr, *rr)?
+            && eq_out(ls, rs)?
+            && eq_out(li, ri)?),
+        (
+            WorkflowLeaseOperation::Expire {
+                expected_revision: lr,
+                stale: ls,
+                active: la,
+            },
+            WorkflowLeaseOperation::Expire {
+                expected_revision: rr,
+                stale: rs,
+                active: ra,
+            },
+        ) => Ok(eq_expr(*lr, *rr)? && eq_out(ls, rs)? && eq_out(la, ra)?),
+        (
+            WorkflowLeaseOperation::Fence {
+                owner: lo,
+                fencing_token: lf,
+                expected_revision: lr,
+                stale: ls,
+                invalid: li,
+                expired: lx,
+            },
+            WorkflowLeaseOperation::Fence {
+                owner: ro,
+                fencing_token: rf,
+                expected_revision: rr,
+                stale: rs,
+                invalid: ri,
+                expired: rx,
+            },
+        ) => Ok(eq_expr(*lo, *ro)?
+            && eq_expr(*lf, *rf)?
+            && eq_expr(*lr, *rr)?
+            && eq_out(ls, rs)?
+            && eq_out(li, ri)?
+            && eq_out(lx, rx)?),
+        _ => Ok(false),
+    }
+}
+
+fn decisions_compatible(
+    old_plan: &CommandPlan,
+    next_plan: &CommandPlan,
+    next_schema: &SchemaIr,
+    compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
+) -> Result<bool, IrValidationError> {
+    if old_plan.decisions().len() != next_plan.decisions().len() {
+        return Ok(false);
+    }
+    for (left, right) in old_plan.decisions().iter().zip(next_plan.decisions()) {
+        if left.binding() != right.binding()
+            || left.collection_local() != right.collection_local()
+            || left.when_arms().len() != right.when_arms().len()
+        {
+            return Ok(false);
+        }
+        for (l_arm, r_arm) in left.when_arms().iter().zip(right.when_arms()) {
+            if !expression_trees_equal(
+                old_plan.expressions(),
+                l_arm.predicate(),
+                next_plan.expressions(),
+                r_arm.predicate(),
+            )? || !decision_actions_compatible(
+                old_plan,
+                l_arm.action(),
+                next_plan,
+                r_arm.action(),
+                next_schema,
+                compatible_schema,
+                added_optional_inputs,
+            )? {
+                return Ok(false);
+            }
+        }
+        if !decision_actions_compatible(
+            old_plan,
+            left.else_action(),
+            next_plan,
+            right.else_action(),
+            next_schema,
+            compatible_schema,
+            added_optional_inputs,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn decision_actions_compatible(
+    old_plan: &CommandPlan,
+    old: &CommandDecisionActionV1,
+    next_plan: &CommandPlan,
+    next: &CommandDecisionActionV1,
+    next_schema: &SchemaIr,
+    compatible_schema: &CompatibleSchemaChanges,
+    added_optional_inputs: &BTreeSet<FieldId>,
+) -> Result<bool, IrValidationError> {
+    match (old, next) {
+        (CommandDecisionActionV1::NoEffect, CommandDecisionActionV1::NoEffect) => Ok(true),
+        (CommandDecisionActionV1::Reject(l), CommandDecisionActionV1::Reject(r)) => {
+            outcome_constructions_compatible(
+                old_plan,
+                l,
+                next_plan,
+                r,
+                compatible_schema,
+                added_optional_inputs,
+            )
+        }
+        (
+            CommandDecisionActionV1::Apply {
+                bindings: l_bindings,
+                instructions: l_instructions,
+            },
+            CommandDecisionActionV1::Apply {
+                bindings: r_bindings,
+                instructions: r_instructions,
+            },
+        ) => {
+            if l_bindings != r_bindings || l_instructions.len() != r_instructions.len() {
+                return Ok(false);
+            }
+            for (l_inst, r_inst) in l_instructions.iter().zip(r_instructions) {
+                if !existing_instruction_compatible(
+                    old_plan,
+                    l_inst,
+                    next_plan,
+                    r_inst,
+                    next_schema,
+                    compatible_schema,
+                    added_optional_inputs,
+                )? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -1562,19 +1882,25 @@ fn bindings_compatible(
             return Ok(false);
         }
     }
-    let failure_ok = match (old.failure(), next.failure()) {
-        (Some(old_fail), Some(next_fail)) => outcome_constructions_compatible(
-            old_plan,
-            old_fail,
-            next_plan,
-            next_fail,
-            compatible_schema,
-            added_optional_inputs,
-        )?,
-        (None, None) => true,
-        (Some(_), None) | (None, Some(_)) => false,
-    };
-    if !failure_ok {
+    let optional_outcome_ok =
+        |old_opt: Option<&OutcomeConstruction>, next_opt: Option<&OutcomeConstruction>| match (
+            old_opt, next_opt,
+        ) {
+            (Some(old_fail), Some(next_fail)) => outcome_constructions_compatible(
+                old_plan,
+                old_fail,
+                next_plan,
+                next_fail,
+                compatible_schema,
+                added_optional_inputs,
+            ),
+            (None, None) => Ok(true),
+            (Some(_), None) | (None, Some(_)) => Ok(false),
+        };
+    if !optional_outcome_ok(old.failure(), next.failure())?
+        || !optional_outcome_ok(old.restriction_failure(), next.restriction_failure())?
+        || !optional_outcome_ok(old.cascade_failure(), next.cascade_failure())?
+    {
         return Ok(false);
     }
     if compatible_schema
@@ -1973,6 +2299,13 @@ fn expression_trees_equal(
             ) if left_read == right_read && left_field == right_field => {}
             (ExpressionKind::SourceEventField(left), ExpressionKind::SourceEventField(right))
                 if left == right => {}
+            (ExpressionKind::ServiceValue(left), ExpressionKind::ServiceValue(right))
+                if left == right => {}
+            (ExpressionKind::CollectionElement, ExpressionKind::CollectionElement) => {}
+            (
+                ExpressionKind::CollectionElementField(left),
+                ExpressionKind::CollectionElementField(right),
+            ) if left == right => {}
             (ExpressionKind::TransactionTime, ExpressionKind::TransactionTime)
             | (ExpressionKind::TransactionDate, ExpressionKind::TransactionDate) => {}
             (
@@ -2692,6 +3025,33 @@ mod tests {
                 4,
             ),
             "aggregate:13/invariant:4"
+        );
+    }
+
+    #[test]
+    fn expression_comparison_supports_service_value_and_collection_element_nodes() {
+        let arena = ExpressionArena::new(vec![
+            (
+                ExpressionKind::ServiceValue(FieldId::new(1).expect("sv id")),
+                ValueType::i64(),
+            ),
+            (ExpressionKind::CollectionElement, ValueType::i64()),
+            (
+                ExpressionKind::CollectionElementField(FieldId::new(2).expect("field")),
+                ValueType::i64(),
+            ),
+        ])
+        .expect("arena");
+        for idx in 0..3 {
+            let id = crate::ExprId::new(idx);
+            assert!(
+                expression_trees_equal(&arena, id, &arena, id).expect("same expr"),
+                "node {idx} must compare equal to itself"
+            );
+        }
+        assert!(
+            !expression_trees_equal(&arena, crate::ExprId::new(0), &arena, crate::ExprId::new(1))
+                .expect("distinct expr")
         );
     }
 }

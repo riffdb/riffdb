@@ -35,7 +35,9 @@ pub use riffdb_proto::app::v1 as app_v1;
 /// requests without taking a second direct dependency on the Proto owner.
 pub use riffdb_proto::v1;
 #[doc(hidden)]
-pub use riffdb_proto::{canonical_value_from_proto, canonical_value_to_proto};
+pub use riffdb_proto::{
+    canonical_value_from_proto, canonical_value_to_proto, canonicalize_capability_permissions,
+};
 #[doc(hidden)]
 pub use riffdb_types::{CanonicalValue, decode_canonical_value};
 

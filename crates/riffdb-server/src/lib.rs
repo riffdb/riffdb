@@ -24,6 +24,7 @@ mod clocks;
 mod columnar_adapter;
 mod columnar_worker;
 mod config;
+mod connection_auth;
 mod consumer_adapter;
 mod consumer_token;
 mod cursor;

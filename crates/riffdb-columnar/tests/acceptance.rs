@@ -22,6 +22,127 @@ use riffdb_columnar::{
 
 use common::*;
 
+// req: OQ-019, OQ-021
+#[test]
+fn decimal_and_money_predicates_order_and_extrema_are_numeric() {
+    use riffdb_storage_api::EntityTarget;
+    use riffdb_types::{CanonicalRecord, CurrencyCode, Decimal, DecimalSpec, Money};
+
+    let bundle = riffdb_contract_compiler::compile_contract_source(r#"
+contract AccountBalances version 1 {
+  entity Account {
+    key (organization_id: uuid, account_id: u64)
+    field value: decimal<28,2>
+    field balance: money<USD>
+  }
+  aggregate Accounts { root Account partition_by organization_id conflict_key (organization_id, account_id) }
+}
+"#).unwrap();
+    let entity = bundle.schema().entities().first().unwrap();
+    let org_field = field_id(&bundle, "Account", "organization_id");
+    let account_id = field_id(&bundle, "Account", "account_id");
+    let decimal_field = field_id(&bundle, "Account", "value");
+    let money_field = field_id(&bundle, "Account", "balance");
+    let definition = RegisteredDefinition::register(
+        ColumnarProjectionDefinition {
+            name: "balances".into(),
+            entity_name: "Account".into(),
+            projected_fields: vec![decimal_field, money_field],
+            org_scope_field: org_field,
+        },
+        &bundle,
+    )
+    .unwrap();
+    let mut engine = open_engine(definition.clone(), "decimal-money-order");
+    let mut rebuild = ColumnarSnapshotRebuild::new(definition);
+    let org = CanonicalValue::Uuid(uuid(0x18));
+    let decimal = |value| Decimal::new(DecimalSpec::new(28, 2).unwrap(), value).unwrap();
+    let money = |value| Money::new(CurrencyCode::new("USD").unwrap(), decimal(value));
+    let records = [40, -90, 0, -20]
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let key = entity
+                .primary_key()
+                .encode_entity(&[org.clone(), CanonicalValue::U64(index as u64 + 1)])
+                .unwrap();
+            HistorySource::make_entity(
+                EntityTarget::new(entity.id(), key).unwrap(),
+                EntityVersion::first(),
+                CanonicalRecord::new(vec![
+                    (org_field, org.clone()),
+                    (account_id, CanonicalValue::U64(index as u64 + 1)),
+                    (decimal_field, CanonicalValue::Decimal(decimal(value))),
+                    (money_field, CanonicalValue::Money(money(value))),
+                ])
+                .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    rebuild.apply_page(&records).unwrap();
+    rebuild
+        .install(
+            &mut engine,
+            FrontierPosition::AppliedThrough(CommitSequence::first()),
+        )
+        .unwrap();
+
+    for (field, value) in [
+        (decimal_field, CanonicalValue::Decimal(decimal(0))),
+        (money_field, CanonicalValue::Money(money(0))),
+    ] {
+        let make_value = |coefficient| {
+            if field == decimal_field {
+                CanonicalValue::Decimal(decimal(coefficient))
+            } else {
+                CanonicalValue::Money(money(coefficient))
+            }
+        };
+        let request = ColumnarQueryRequest {
+            org_scope: org.clone(),
+            select: vec![field],
+            predicates: vec![ColumnPredicate::Range {
+                field,
+                low: None,
+                high: Some(value),
+            }],
+            order: vec![OrderSpec {
+                field,
+                direction: SortDirection::Asc,
+            }],
+            limit: Some(8),
+            group_by: None,
+            aggregate: None,
+            budget: QueryBudget::default(),
+        };
+        assert_eq!(
+            rows_of(engine.query(&request).unwrap()),
+            vec![vec![make_value(-90)], vec![make_value(-20)]]
+        );
+        for (op, expected) in [
+            (AggregateOp::Min { field }, -90),
+            (AggregateOp::Max { field }, 40),
+        ] {
+            let aggregate = engine
+                .query(&ColumnarQueryRequest {
+                    select: Vec::new(),
+                    predicates: Vec::new(),
+                    order: Vec::new(),
+                    limit: None,
+                    aggregate: Some(op),
+                    ..request.clone()
+                })
+                .unwrap();
+            assert_eq!(
+                aggregate,
+                QueryResult::Aggregate(riffdb_columnar::AggregateValue::Scalar(Some(make_value(
+                    expected
+                ))))
+            );
+        }
+    }
+}
+
 #[test]
 // req: PRJ-004
 fn authoritative_snapshot_rebuild_is_private_until_exact_publication() {

@@ -380,7 +380,7 @@ pub use format_preflight::{
 pub use format_upgrade::{
     RedbDurableFormatUpgrade, RedbDurableFormatUpgradeDisposition, RedbDurableFormatUpgradeError,
     RedbDurableFormatUpgradePhase, RedbDurableFormatUpgradeReceipt, RedbDurableFormatUpgradeResult,
-    durable_format_upgrade_receipt_path,
+    durable_format_upgrade_receipt_path, durable_store_file_suffixes,
 };
 #[doc(hidden)]
 #[cfg(feature = "test-fixtures")]
@@ -426,6 +426,7 @@ pub use migration_stage::{
     decode_delta_transaction, discard_follower_online_migration_stage,
     extract_online_migration_sync_events, follower_online_migration_stage_path,
     publish_follower_online_migration_stage, snapshot_follower_for_online_migration,
+    try_resume_follower_online_migration_stage,
 };
 pub use online_migration::RedbOnlineMigrationController;
 pub use outbox_ports::RedbOutboxPorts;

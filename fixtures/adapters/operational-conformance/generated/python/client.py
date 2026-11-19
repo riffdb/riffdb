@@ -150,8 +150,8 @@ class ExactDocumentsContainsAscParams:
     site_id: UUID
     needle: str
     document_id: UUID | None = None
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExactDocumentsContainsAscFoundDocuments:
@@ -184,8 +184,8 @@ class ExactDocumentsEndsWithDescParams:
     site_id: UUID
     needle: str
     document_id: UUID | None = None
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExactDocumentsEndsWithDescFoundDocuments:
@@ -218,8 +218,8 @@ class ExactDocumentsStartsWithAscParams:
     site_id: UUID
     needle: str
     document_id: UUID | None = None
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExactDocumentsStartsWithAscFoundDocuments:
@@ -326,8 +326,8 @@ INVENTORY_BY_OBSERVED_ASC_NULLS_LAST_QUERY_PLAN_HASH: Final[str] = "7b217ea99d90
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryByObservedAscNullsLastParams:
     organization_id: UUID
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryByObservedAscNullsLastFoundRecords:
@@ -360,8 +360,8 @@ INVENTORY_BY_OBSERVED_DESC_NULLS_FIRST_QUERY_PLAN_HASH: Final[str] = "5b0284f6bb
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryByObservedDescNullsFirstParams:
     organization_id: UUID
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryByObservedDescNullsFirstFoundRecords:
@@ -394,8 +394,8 @@ INVENTORY_BY_SUBTITLE_ASC_NULLS_FIRST_QUERY_PLAN_HASH: Final[str] = "4b2d42f54a3
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryBySubtitleAscNullsFirstParams:
     organization_id: UUID
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryBySubtitleAscNullsFirstFoundRecords:
@@ -428,8 +428,8 @@ INVENTORY_BY_SUBTITLE_DESC_NULLS_LAST_QUERY_PLAN_HASH: Final[str] = "94f0956e189
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryBySubtitleDescNullsLastParams:
     organization_id: UUID
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryBySubtitleDescNullsLastFoundRecords:
@@ -602,8 +602,8 @@ class ReviewedDirectoryUsersParams:
     organization_id: UUID
     states: tuple[str, ...]
     before_created_at: Annotated[int, "u64"]
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReviewedDirectoryUsersFoundUsers:
@@ -640,8 +640,8 @@ class SearchDirectoryUsersParams:
     needle: str
     excluded_states: tuple[str, ...]
     maximum_created_at: Annotated[int, "u64"] | None = None
-    limit: Annotated[int, "u64"] | None = None
-    offset: Annotated[int, "u64"] | None = None
+    limit: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
+    offset: Annotated[int, "u64"] | None = field(default=None, metadata={"omit_none": True})
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SearchDirectoryUsersFoundUsers:
