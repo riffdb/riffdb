@@ -220,7 +220,7 @@ five minutes; the 256-connection host ceiling bounds that retained resource.
 ## Cancellation and uncertainty
 
 Local requests and batches have explicit identities and may be cancelled from
-the same or another authenticated local session. Batch cancellation propagates
+the same authenticated local session. Batch cancellation propagates
 to each in-flight ordinary command. Cancelling a read stops waiting without a
 commit claim. Cancelling or timing out a command after submission reports
 `outcome_uncertain: true` and prescribes resolution with the same idempotency

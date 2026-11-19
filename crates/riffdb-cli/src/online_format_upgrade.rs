@@ -1485,11 +1485,14 @@ pub(crate) async fn online_storage_upgrade(
     let final_seq = extract_frontier_seq(fence_receipt.final_application_frontier.as_ref());
 
     // Wait for the stage follower's live stream to drain every transaction committed before
-    // `PrimaryFence` (`RPO = 0`). Once the follower applies `final_seq` and encounters the
-    // terminal `PrimaryFence` frame, its read snapshot marks `Health` as `storage_unavailable`
-    // while awaiting `promote_follower`. Never break early on transient overload or timeout.
+    // `PrimaryFence` (both application AND pre-fence administration commits, `RPO = 0`).
+    // Once the follower applies `final_seq` and encounters the terminal `PrimaryFence`
+    // frame, its read snapshot marks `Health` as `storage_unavailable` while awaiting
+    // `promote_follower`. Never break early on a single transient error or before the
+    // terminal `PrimaryFence` withdrawal (M-2).
     if let Some(target_seq) = final_seq {
         let drain_deadline = Instant::now() + STAGE_FENCE_DRAIN_TIMEOUT;
+        let mut drain_state = FencedStageDrainState::default();
         loop {
             if stage_daemon.has_exited() {
                 stage_daemon.kill_and_reap();
@@ -1517,7 +1520,7 @@ pub(crate) async fn online_storage_upgrade(
                     &metadata,
                 )
                 .await;
-            if is_fenced_stage_drain_satisfied(target_seq, &health_outcome) {
+            if drain_state.observe(target_seq, &health_outcome) {
                 break;
             }
             if Instant::now() >= drain_deadline {
@@ -1591,9 +1594,11 @@ pub(crate) async fn online_storage_upgrade(
             return client_error(identity, &error);
         }
     };
-    if let Err((code, message)) =
-        validate_online_upgrade_promotion_receipt(&promote_resp, final_seq)
-    {
+    if let Err((code, message)) = validate_online_upgrade_promotion_receipt(
+        &promote_resp,
+        final_seq,
+        fence_receipt.administration_sequence,
+    ) {
         stage_daemon.kill_and_reap();
         return local_error(identity, code, message);
     }
@@ -2812,25 +2817,51 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn is_fenced_stage_drain_satisfied(
-    target_seq: u64,
-    health_outcome: &Result<v1::HealthResponse, ClientError>,
-) -> bool {
-    match health_outcome {
-        Ok(f_health) => {
-            target_seq > 0
-                && extract_follower_applied_seq(f_health).is_some_and(|s| s >= target_seq)
+const SUSTAINED_FENCE_WITHDRAWAL_POLLS: u32 = 3;
+
+#[derive(Default)]
+struct FencedStageDrainState {
+    seen_target_app_seq: bool,
+    consecutive_unavailable: u32,
+}
+
+impl FencedStageDrainState {
+    fn observe(
+        &mut self,
+        target_seq: u64,
+        health_outcome: &Result<v1::HealthResponse, ClientError>,
+    ) -> bool {
+        match health_outcome {
+            Ok(f_health) => {
+                self.consecutive_unavailable = 0;
+                if target_seq > 0
+                    && extract_follower_applied_seq(f_health).is_some_and(|s| s >= target_seq)
+                {
+                    self.seen_target_app_seq = true;
+                }
+                // Wait for terminal `PrimaryFence` snapshot withdrawal so any
+                // pre-fence administration commits after `target_seq` also apply.
+                false
+            }
+            Err(ClientError::Public(public))
+                if public.kind() == riffdb_client_rust::PublicErrorKind::StorageUnavailable =>
+            {
+                self.consecutive_unavailable = self.consecutive_unavailable.saturating_add(1);
+                self.seen_target_app_seq
+                    || self.consecutive_unavailable >= SUSTAINED_FENCE_WITHDRAWAL_POLLS
+            }
+            Err(_) => {
+                self.consecutive_unavailable = 0;
+                false
+            }
         }
-        Err(ClientError::Public(public)) => {
-            public.kind() == riffdb_client_rust::PublicErrorKind::StorageUnavailable
-        }
-        Err(_) => false,
     }
 }
 
 fn validate_online_upgrade_promotion_receipt(
     promote_resp: &v1::PromoteFollowerResponse,
     final_seq: Option<u64>,
+    fence_admin_seq: u64,
 ) -> Result<(), (&'static str, &'static str)> {
     let Some(receipt) = promote_resp.receipt.as_ref() else {
         return Err((
@@ -2841,6 +2872,7 @@ fn validate_online_upgrade_promotion_receipt(
     let promoted_seq = extract_frontier_seq(receipt.applied_application_frontier.as_ref());
     if receipt.application_rpo != 0
         || final_seq.is_some_and(|expected| promoted_seq != Some(expected))
+        || receipt.administration_sequence < fence_admin_seq
     {
         return Err((
             "stage_promotion_rpo_nonzero",
@@ -2901,33 +2933,36 @@ mod tests {
     #[test]
     fn fenced_stage_drain_waits_past_lagging_and_transient_errors_until_target_or_fence_withdrawal()
     {
-        assert!(!is_fenced_stage_drain_satisfied(
-            95,
-            &Ok(follower_health_at(94))
-        ));
-        assert!(!is_fenced_stage_drain_satisfied(
-            95,
-            &Err(ClientError::Public(PublicError::overloaded()))
-        ));
-        assert!(!is_fenced_stage_drain_satisfied(
-            95,
-            &Err(ClientError::ConnectionFailure)
-        ));
-        assert!(is_fenced_stage_drain_satisfied(
-            95,
-            &Ok(follower_health_at(95))
-        ));
-        assert!(is_fenced_stage_drain_satisfied(
+        let mut state = FencedStageDrainState::default();
+        assert!(!state.observe(95, &Ok(follower_health_at(94))));
+        // A single transient StorageUnavailable while still lagging must NOT satisfy drain.
+        assert!(!state.observe(
             95,
             &Err(ClientError::Public(PublicError::storage_unavailable()))
         ));
-        // Empty application frontier (`0`) waits for terminal `PrimaryFence` withdrawal so
-        // pre-fence administration frames are also guaranteed drained.
-        assert!(!is_fenced_stage_drain_satisfied(
-            0,
-            &Ok(follower_health_at(0))
+        assert!(!state.observe(95, &Err(ClientError::Public(PublicError::overloaded()))));
+        assert!(!state.observe(95, &Err(ClientError::ConnectionFailure)));
+        // Reaching target app seq alone still waits for terminal PrimaryFence withdrawal
+        // so pre-fence administration commits after target_seq are also applied.
+        assert!(!state.observe(95, &Ok(follower_health_at(95))));
+        assert!(state.observe(
+            95,
+            &Err(ClientError::Public(PublicError::storage_unavailable()))
         ));
-        assert!(is_fenced_stage_drain_satisfied(
+
+        // Already-withdrawn stage (including empty application frontier `0`) requires
+        // sustained StorageUnavailable polls so one transient blip cannot cut over early.
+        let mut withdrawn = FencedStageDrainState::default();
+        assert!(!withdrawn.observe(0, &Ok(follower_health_at(0))));
+        assert!(!withdrawn.observe(
+            0,
+            &Err(ClientError::Public(PublicError::storage_unavailable()))
+        ));
+        assert!(!withdrawn.observe(
+            0,
+            &Err(ClientError::Public(PublicError::storage_unavailable()))
+        ));
+        assert!(withdrawn.observe(
             0,
             &Err(ClientError::Public(PublicError::storage_unavailable()))
         ));
@@ -2939,6 +2974,7 @@ mod tests {
             validate_online_upgrade_promotion_receipt(
                 &v1::PromoteFollowerResponse { receipt: None },
                 Some(95),
+                4,
             )
             .map_err(|(code, _)| code),
             Err("stage_promotion_missing_receipt")
@@ -2961,7 +2997,23 @@ mod tests {
             }),
         };
         assert_eq!(
-            validate_online_upgrade_promotion_receipt(&lagging_receipt, Some(95))
+            validate_online_upgrade_promotion_receipt(&lagging_receipt, Some(95), 4)
+                .map_err(|(code, _)| code),
+            Err("stage_promotion_rpo_nonzero")
+        );
+
+        let lagging_admin_receipt = v1::PromoteFollowerResponse {
+            receipt: Some(v1::FollowerPromotionReceipt {
+                applied_application_frontier: Some(v1::FrontierPosition {
+                    position: Some(v1::frontier_position::Position::AppliedThrough(95)),
+                }),
+                application_rpo: 0,
+                administration_sequence: 3,
+                ..lagging_receipt.receipt.clone().unwrap()
+            }),
+        };
+        assert_eq!(
+            validate_online_upgrade_promotion_receipt(&lagging_admin_receipt, Some(95), 4)
                 .map_err(|(code, _)| code),
             Err("stage_promotion_rpo_nonzero")
         );
@@ -2972,11 +3024,12 @@ mod tests {
                     position: Some(v1::frontier_position::Position::AppliedThrough(95)),
                 }),
                 application_rpo: 0,
+                administration_sequence: 5,
                 ..lagging_receipt.receipt.unwrap()
             }),
         };
         assert_eq!(
-            validate_online_upgrade_promotion_receipt(&exact_receipt, Some(95)),
+            validate_online_upgrade_promotion_receipt(&exact_receipt, Some(95), 4),
             Ok(())
         );
     }

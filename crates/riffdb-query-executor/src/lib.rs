@@ -5853,6 +5853,15 @@ fn encoded_aggregate_rows(
     Ok(bytes)
 }
 
+/// Validates and resolves the requested row limit for one query access step
+/// before any parameter rewriting or backend execution.
+pub fn validate_row_limit(
+    step: &QueryAccessStep,
+    parameters: &QueryParameters,
+) -> Result<u64, QueryExecutionError> {
+    resolve_row_limit(step, parameters)
+}
+
 fn resolve_row_limit(
     step: &QueryAccessStep,
     parameters: &QueryParameters,

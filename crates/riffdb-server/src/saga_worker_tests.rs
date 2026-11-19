@@ -700,6 +700,7 @@ impl SagaTestServer {
             self.clocks.authorization(),
             worker_id,
             Arc::clone(&self.saga_notify),
+            None,
         )
         .expect("test saga worker starts")
     }

@@ -62,6 +62,10 @@ pub const MAX_LIVE_QUERY_PATCH_BYTES: usize = 4 * 1_024 * 1_024;
 pub const MAX_LIVE_QUERY_CURSOR_BYTES: usize = 4_096;
 /// Maximum delay before an idle watch revalidates definition and authority.
 pub const LIVE_QUERY_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
+/// Number of consecutive idle revalidation intervals (10 s) before emitting a
+/// keepalive `Checkpoint` update so client drivers with bounded poll deadlines
+/// (such as the 30 s default) never expire idle live-query streams.
+const LIVE_QUERY_IDLE_HEARTBEAT_TICKS: u32 = 10;
 
 /// Why a complete bounded result replaced retained client state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -363,6 +367,7 @@ struct ServiceLiveQuerySubscription {
     pending_upper: Option<CommitSequence>,
     initial: Option<LiveQueryUpdate>,
     terminal: Option<LiveQueryTerminal>,
+    idle_revalidations: u32,
 }
 
 impl LiveQuerySubscription for ServiceLiveQuerySubscription {
@@ -473,9 +478,28 @@ impl ServiceLiveQuerySubscription {
                     );
                     self.last_result = Some(next);
                     self.last_frontier = frontier;
+                    self.idle_revalidations = 0;
                     return update;
                 }
-                Ok(None) => continue,
+                Ok(None) => {
+                    if self.idle_revalidations >= LIVE_QUERY_IDLE_HEARTBEAT_TICKS {
+                        self.idle_revalidations = 0;
+                        let frontier = self.last_frontier;
+                        let cursor = match encode_live_cursor(
+                            &self.prepared.cursor_binding(),
+                            frontier,
+                            self.cursor_expires_at,
+                        ) {
+                            Some(cursor) => cursor,
+                            None => return self.end(LiveQueryTerminalReason::IntegrityFailure),
+                        };
+                        return LiveQueryUpdate::Checkpoint(LiveQueryCheckpoint {
+                            frontier,
+                            cursor,
+                        });
+                    }
+                    continue;
+                }
                 Err(reason) => return self.end(reason),
             }
         }
@@ -512,38 +536,42 @@ impl ServiceLiveQuerySubscription {
                 if !self.authorized_now() {
                     return Err(LiveQueryTerminalReason::AuthorizationChanged);
                 }
+                self.idle_revalidations = self.idle_revalidations.saturating_add(1);
                 Ok(None)
             }
-            Ok(LiveNotificationWait::Notification(notification)) => match notification {
-                Ok(AuthoritativeCommitNotification::Advanced(upper)) => {
-                    let expected = self
-                        .last_acknowledged
-                        .map_or(Some(CommitSequence::first()), CommitSequence::checked_next)
-                        .ok_or(LiveQueryTerminalReason::IntegrityFailure)?;
-                    if upper >= expected {
-                        self.pending_upper = Some(upper);
+            Ok(LiveNotificationWait::Notification(notification)) => {
+                self.idle_revalidations = 0;
+                match notification {
+                    Ok(AuthoritativeCommitNotification::Advanced(upper)) => {
+                        let expected = self
+                            .last_acknowledged
+                            .map_or(Some(CommitSequence::first()), CommitSequence::checked_next)
+                            .ok_or(LiveQueryTerminalReason::IntegrityFailure)?;
+                        if upper >= expected {
+                            self.pending_upper = Some(upper);
+                        }
+                        Ok(None)
                     }
-                    Ok(None)
-                }
-                Ok(AuthoritativeCommitNotification::Lagged { resume_after }) => {
-                    if resume_after != self.acknowledged_frontier() {
+                    Ok(AuthoritativeCommitNotification::Lagged { resume_after }) => {
+                        if resume_after != self.acknowledged_frontier() {
+                            Err(LiveQueryTerminalReason::IntegrityFailure)
+                        } else {
+                            Err(LiveQueryTerminalReason::BufferPressure)
+                        }
+                    }
+                    Ok(AuthoritativeCommitNotification::Gap { .. }) => {
                         Err(LiveQueryTerminalReason::IntegrityFailure)
-                    } else {
-                        Err(LiveQueryTerminalReason::BufferPressure)
                     }
+                    Ok(AuthoritativeCommitNotification::Closed) => {
+                        Err(LiveQueryTerminalReason::ServiceUnavailable)
+                    }
+                    Ok(AuthoritativeCommitNotification::CutoverDrain) => Ok(None),
+                    Err(AuthoritativeReadError::Integrity) => {
+                        Err(LiveQueryTerminalReason::IntegrityFailure)
+                    }
+                    Err(_) => Err(LiveQueryTerminalReason::ServiceUnavailable),
                 }
-                Ok(AuthoritativeCommitNotification::Gap { .. }) => {
-                    Err(LiveQueryTerminalReason::IntegrityFailure)
-                }
-                Ok(AuthoritativeCommitNotification::Closed) => {
-                    Err(LiveQueryTerminalReason::ServiceUnavailable)
-                }
-                Ok(AuthoritativeCommitNotification::CutoverDrain) => Ok(None),
-                Err(AuthoritativeReadError::Integrity) => {
-                    Err(LiveQueryTerminalReason::IntegrityFailure)
-                }
-                Err(_) => Err(LiveQueryTerminalReason::ServiceUnavailable),
-            },
+            }
             Err(LiveStreamWaitError::Lifetime) => Err(LiveQueryTerminalReason::LifetimeExpired),
             Err(LiveStreamWaitError::Cancelled | LiveStreamWaitError::RequestDeadline) => {
                 Err(LiveQueryTerminalReason::ServiceUnavailable)
@@ -906,6 +934,7 @@ async fn establish_live_query(
         pending_upper: None,
         initial: Some(initial),
         terminal: None,
+        idle_revalidations: 0,
     };
     Ok(WatchLiveNamedQueryResult::new(Box::new(subscription)))
 }

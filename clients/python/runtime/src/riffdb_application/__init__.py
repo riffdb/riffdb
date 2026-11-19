@@ -599,16 +599,20 @@ _AUTHORIZATION_DIAGNOSTIC_CODES: frozenset[str] = frozenset(
 )
 
 
-def _translate_native(error: BaseException) -> Exception:
+def _translate_native(error: BaseException, *, mutating: bool = False) -> Exception:
     error_type = type(error)
     if not isinstance(error, Exception):
         if (
             error_type.__module__ == "pyo3_runtime"
             and error_type.__name__ == "PanicException"
         ):
+            if mutating:
+                return OutcomeUnknown("the command outcome remains unknown")
             return ProtocolError("the native RiffDB client failed")
         raise error
     if not isinstance(error, _native.NativeError) or len(error.args) != 2:
+        if mutating:
+            return OutcomeUnknown("the command outcome remains unknown")
         return ProtocolError("the native RiffDB client failed")
     kind, encoded = error.args
     if kind == "invalid_input":
@@ -815,7 +819,7 @@ class SyncApplicationTransport:
         ):
             raise
         except BaseException as error:
-            raise _translate_native(error) from None
+            raise _translate_native(error, mutating=True) from None
 
     def _inspect_vector_state(
         self, **request: object
@@ -1011,7 +1015,7 @@ class AsyncApplicationTransport:
         ):
             raise
         except BaseException as error:
-            raise _translate_native(error) from None
+            raise _translate_native(error, mutating=True) from None
 
     async def _inspect_vector_state(
         self, **request: object
@@ -1197,7 +1201,7 @@ class AsyncApplicationTransport:
         ):
             raise
         except BaseException as error:
-            raise _translate_native(error) from None
+            raise _translate_native(error, mutating=True) from None
 
     async def _acknowledge_event(self, **request: object) -> str:
         request["action"] = "ack"

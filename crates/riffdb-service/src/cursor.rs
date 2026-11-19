@@ -1719,6 +1719,8 @@ pub(crate) struct RetainedProjectedTableSnapshotV1 {
     pub(crate) application_head: u64,
     pub(crate) epoch_key: String,
     pub(crate) epoch: u64,
+    pub(crate) policy_candidates:
+        Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
 }
 
 /// Registry-only ranked tokenized continuation bound to one retained provider snapshot.

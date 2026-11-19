@@ -202,6 +202,7 @@ fn compile(
             &parts.projections,
             &parts.mcp_names,
         )
+        .map(|candidate| candidate.with_workflows(&parts.workflows))
         .and_then(|candidate| compare_successor(parent, candidate)),
         None => Ok(CompatibilityReport::genesis()),
     }

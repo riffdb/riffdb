@@ -186,6 +186,7 @@ impl RunningSagaWorker {
         clock: ServerAuthorizationClock,
         worker_id: [u8; 16],
         notify: Arc<SagaWorkNotification>,
+        primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
     ) -> std::io::Result<Self> {
         let worker_notify = Arc::clone(&notify);
         let runtime = tokio::runtime::Handle::current();
@@ -200,8 +201,15 @@ impl RunningSagaWorker {
             .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
             .spawn(move || {
                 runtime.block_on(async move {
-                    run_saga_worker_loop(&storage, &service, &clock, worker_id, &worker_notify)
-                        .await;
+                    run_saga_worker_loop(
+                        &storage,
+                        &service,
+                        &clock,
+                        worker_id,
+                        &worker_notify,
+                        primary_lease.as_deref(),
+                    )
+                    .await;
                 });
             })?;
         Ok(Self {
@@ -232,6 +240,7 @@ async fn run_saga_worker_loop(
     clock: &ServerAuthorizationClock,
     worker_id: [u8; 16],
     notify: &SagaWorkNotification,
+    primary_lease: Option<&crate::replication_source::PrimaryQuorumLeaseTracker>,
 ) {
     let mut check_pending = true;
     let mut cursor_partition_hash = 0_u64;
@@ -250,7 +259,8 @@ async fn run_saga_worker_loop(
             return;
         }
         let mut keep_polling = false;
-        if check_pending {
+        let lease_valid = primary_lease.is_none_or(|lease| lease.check_or_fence(Instant::now()));
+        if check_pending && lease_valid {
             if let Ok(now) = clock.now() {
                 let lease_expires_at = Timestamp::new(
                     now.seconds().saturating_add(SAGA_WORKER_LEASE_SECS),
@@ -280,6 +290,9 @@ async fn run_saga_worker_loop(
                 for instance in claimed {
                     if notify.is_stopped() {
                         return;
+                    }
+                    if primary_lease.is_some_and(|lease| !lease.check_or_fence(Instant::now())) {
+                        break;
                     }
                     match service.advance_claimed_saga(instance, now).await {
                         Ok(updated)

@@ -1901,6 +1901,12 @@ fn derive_grammar_v1_indexes(
         let cascade_fields = normalized_cascade
             .as_ref()
             .map_or_else(|| record.fields(), StoredEntityRecordV1::fields);
+        let owner_aggregate = bundle
+            .schema()
+            .aggregate_for_entity(entity.id())
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        let owner_partition =
+            owning_partition_key(bundle.schema(), command_partition, owner_aggregate)?;
         for index in entity.indexes() {
             let old_values = index_values(index, cascade_fields)?;
             let old_key = index
@@ -1908,7 +1914,7 @@ fn derive_grammar_v1_indexes(
                 .encode_index(&old_values, target.key().clone())
                 .map_err(|_| CommandIndexError::internal_defect())?;
             builder.push_entry(IndexEntryMutationV1::Delete(old_key))?;
-            insert_generation(index, &old_values, command_partition, &mut builder)?;
+            insert_generation(index, &old_values, &owner_partition, &mut builder)?;
         }
     }
     builder.finish()

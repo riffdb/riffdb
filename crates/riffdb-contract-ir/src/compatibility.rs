@@ -484,6 +484,7 @@ pub struct ContractCandidateV1<'a> {
     commands: &'a [CommandPlan],
     projections: &'a [ProjectionPlan],
     mcp_names: &'a McpCommandNameRegistryV2,
+    workflows: &'a [crate::WorkflowSchema],
 }
 
 impl<'a> ContractCandidateV1<'a> {
@@ -541,6 +542,7 @@ impl<'a> ContractCandidateV1<'a> {
             commands,
             projections,
             mcp_names,
+            workflows: &[],
         };
         let identities = candidate_identities(candidate)?;
         let mut unique_identities = BTreeSet::new();
@@ -580,6 +582,19 @@ impl<'a> ContractCandidateV1<'a> {
     pub const fn mcp_names(self) -> &'a McpCommandNameRegistryV2 {
         self.mcp_names
     }
+
+    /// Attaches candidate workflow declarations for successor compatibility comparison.
+    #[must_use]
+    pub const fn with_workflows(mut self, workflows: &'a [crate::WorkflowSchema]) -> Self {
+        self.workflows = workflows;
+        self
+    }
+
+    /// Candidate workflow declarations.
+    #[must_use]
+    pub const fn workflows(self) -> &'a [crate::WorkflowSchema] {
+        self.workflows
+    }
 }
 
 /// Compares one fully checked candidate against its exact parent bundle.
@@ -606,6 +621,11 @@ pub fn compare_successor(
         parent.projections(),
         next.projections,
         parent.schema(),
+        &mut findings,
+    );
+    compare_workflows(
+        parent.workflows().workflows(),
+        next.workflows,
         &mut findings,
     );
     CompatibilityReport::successor(
@@ -739,7 +759,10 @@ fn compare_schema(
         if old.name() != event.name() {
             add(findings, CompatibilityCode::RenamedIdentity, path.clone());
         }
-        if !partition_compatible || !only_optional_additions(old.payload(), event.payload()) {
+        if !partition_compatible
+            || old.policy_anchor() != event.policy_anchor()
+            || !only_optional_additions(old.payload(), event.payload())
+        {
             add(findings, CompatibilityCode::EventChange, path);
         } else if old.payload() != event.payload() {
             compatible.optional_events.insert(event.id());
@@ -912,6 +935,21 @@ fn compare_schema(
                 CompatibilityCode::InvariantChange,
                 format!("entity:{}/delete-policy", target.get()),
             );
+        }
+    }
+    let next_sagas = next
+        .saga_plans()
+        .iter()
+        .map(|saga| (saga.name(), saga))
+        .collect::<BTreeMap<_, _>>();
+    for old_saga in parent.saga_plans() {
+        match next_sagas.get(old_saga.name()) {
+            Some(next_saga) if *next_saga == old_saga => {}
+            _ => add(
+                findings,
+                CompatibilityCode::ExistingPlanChange,
+                format!("saga:{}", old_saga.name()),
+            ),
         }
     }
     compatible
@@ -2369,9 +2407,51 @@ fn compare_projections(
             || parent.key_expressions() != projection.key_expressions()
             || parent.measures() != projection.measures()
             || parent.frontier() != projection.frontier()
-            || parent.group_schema() != projection.group_schema()
+            || !projection_group_schema_compatible(parent.group_schema(), projection.group_schema())
         {
             add(findings, CompatibilityCode::ExistingPlanChange, path);
+        }
+    }
+}
+
+fn projection_group_schema_compatible(
+    parent: &crate::ProjectionGroupSchema,
+    next: &crate::ProjectionGroupSchema,
+) -> bool {
+    parent.codec_version() == next.codec_version()
+        && parent.measures() == next.measures()
+        && parent.group_components().len() == next.group_components().len()
+        && parent
+            .group_components()
+            .iter()
+            .zip(next.group_components())
+            .all(|(old, new)| {
+                old.value_type() == new.value_type()
+                    && old.maximum_framed_bytes() == new.maximum_framed_bytes()
+                    && old
+                        .enum_variants()
+                        .iter()
+                        .all(|variant| new.enum_variants().contains(variant))
+            })
+}
+
+fn compare_workflows(
+    parent: &[crate::WorkflowSchema],
+    next: &[crate::WorkflowSchema],
+    findings: &mut BTreeSet<(CompatibilityCode, String)>,
+) {
+    let next_by_name = next
+        .iter()
+        .map(|workflow| (workflow.name(), workflow))
+        .collect::<BTreeMap<_, _>>();
+    for old_workflow in parent {
+        match next_by_name.get(old_workflow.name()) {
+            Some(next_workflow) if *next_workflow == old_workflow => {}
+            _ => add(
+                findings,
+                CompatibilityCode::ExistingPlanChange,
+                format!("workflow:{}", old_workflow.name()),
+            ),
         }
     }
 }
@@ -3053,5 +3133,47 @@ mod tests {
             !expression_trees_equal(&arena, crate::ExprId::new(0), &arena, crate::ExprId::new(1))
                 .expect("distinct expr")
         );
+    }
+
+    #[test]
+    fn projection_group_schema_allows_enum_variant_superset_and_rejects_narrowing() {
+        let proj_id = riffdb_types::ProjectionId::new(1).expect("proj id");
+        let enum_id = riffdb_types::EnumTypeId::new(1).expect("enum id");
+        let v1 = riffdb_types::EnumVariantId::new(1).expect("v1");
+        let v2 = riffdb_types::EnumVariantId::new(2).expect("v2");
+        let measures = crate::RecordSchema::new(
+            RecordTypeRef::ProjectionResult(proj_id),
+            vec![
+                crate::FieldSchema::new(FieldId::new(1).expect("f1"), "total", ValueType::u64())
+                    .expect("field"),
+            ],
+        )
+        .expect("measures");
+        let old = crate::ProjectionGroupSchema::new(
+            proj_id,
+            vec![
+                crate::ProjectionGroupComponentSchema::new(
+                    ValueType::enumeration(enum_id),
+                    vec![v1],
+                )
+                .expect("old component"),
+            ],
+            measures.clone(),
+        )
+        .expect("old group");
+        let extended = crate::ProjectionGroupSchema::new(
+            proj_id,
+            vec![
+                crate::ProjectionGroupComponentSchema::new(
+                    ValueType::enumeration(enum_id),
+                    vec![v1, v2],
+                )
+                .expect("extended component"),
+            ],
+            measures,
+        )
+        .expect("extended group");
+        assert!(projection_group_schema_compatible(&old, &extended));
+        assert!(!projection_group_schema_compatible(&extended, &old));
     }
 }

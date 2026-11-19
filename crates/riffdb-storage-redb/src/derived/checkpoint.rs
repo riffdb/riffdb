@@ -305,29 +305,55 @@ fn watermark_in_write(primary_write: &redb::WriteTransaction) -> Result<u64, Sto
     Ok(decoded.value().watermark_sequence())
 }
 
+/// Reads ready derived checkpoints from an optional derived sidecar DB without
+/// mutating `primary_write`, then applies them into `primary_write` while
+/// propagating any primary-transaction write error (`L-10`).
+pub(crate) fn flush_optional_derived_for_recovery(
+    derived_read: &redb::ReadTransaction,
+    primary_write: &redb::WriteTransaction,
+    max_seq: CommitSequence,
+) -> Result<(), StorageError> {
+    let Ok(prepared) = prepare_derived_flush_entries(derived_read, primary_write, max_seq, false)
+    else {
+        return Ok(());
+    };
+    write_prepared_derived_flush_entries(primary_write, prepared)
+}
+
 pub(crate) fn flush_derived_to_primary_write(
     derived_read: &redb::ReadTransaction,
     primary_write: &redb::WriteTransaction,
     max_seq: CommitSequence,
     force_latest: bool,
 ) -> Result<(), StorageError> {
+    let prepared =
+        prepare_derived_flush_entries(derived_read, primary_write, max_seq, force_latest)?;
+    write_prepared_derived_flush_entries(primary_write, prepared)
+}
+
+fn prepare_derived_flush_entries(
+    derived_read: &redb::ReadTransaction,
+    primary_write: &redb::WriteTransaction,
+    max_seq: CommitSequence,
+    force_latest: bool,
+) -> Result<Vec<(ProjectionIdentity, CachedProjectionCheckpoint)>, StorageError> {
     let watermark = watermark_in_write(primary_write)?;
     if watermark == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let derived_controls = match derived_read.open_table(PROJECTION_FRONTIER) {
         Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(error) => return Err(table_error(error)),
     };
     let derived_rows = match derived_read.open_table(PROJECTION_STATE) {
         Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(error) => return Err(table_error(error)),
     };
     let derived_markers = match derived_read.open_table(PROJECTION_APPLIED) {
         Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(error) => return Err(table_error(error)),
     };
     let primary_controls = primary_write
@@ -387,6 +413,13 @@ pub(crate) fn flush_derived_to_primary_write(
         }
     }
     drop(primary_controls);
+    Ok(prepared)
+}
+
+fn write_prepared_derived_flush_entries(
+    primary_write: &redb::WriteTransaction,
+    prepared: Vec<(ProjectionIdentity, CachedProjectionCheckpoint)>,
+) -> Result<(), StorageError> {
     if !prepared.is_empty() {
         let mut primary_rows = primary_write
             .open_table(PROJECTION_STATE)

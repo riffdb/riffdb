@@ -609,3 +609,22 @@ class AsyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         all_ok = _report_batch([ok_0, CommandBatchItem(index=1, result="ok1", error=None), ok_2], 0, 3, None)
         self.assertEqual(all_ok, 3)
+
+    def test_native_panic_maps_to_outcome_unknown_for_mutating_commands(self) -> None:
+        from riffdb_application import OutcomeUnknown, ProtocolError, _translate_native
+
+        class FakePanic(BaseException):
+            pass
+
+        FakePanic.__module__ = "pyo3_runtime"
+        FakePanic.__name__ = "PanicException"
+
+        self.assertIsInstance(_translate_native(FakePanic("boom")), ProtocolError)
+        self.assertIsInstance(
+            _translate_native(FakePanic("boom"), mutating=True),
+            OutcomeUnknown,
+        )
+        self.assertIsInstance(
+            _translate_native(RuntimeError("unexpected"), mutating=True),
+            OutcomeUnknown,
+        )

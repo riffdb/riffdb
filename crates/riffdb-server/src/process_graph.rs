@@ -1054,7 +1054,7 @@ impl ProductionGraphBuilder {
                 controller,
             )) as Arc<dyn riffdb_service::PrimaryDemotionApplication>
         });
-        let application_service: Arc<dyn ApplicationService> = Arc::new(
+        let production_service = Arc::new(
             crate::lifecycle_service::ProductionApplicationService::new(
                 service.clone(),
                 storage.clone(),
@@ -1067,11 +1067,14 @@ impl ProductionGraphBuilder {
                 follower_ack_receiver,
             )
             .with_quorum_voters(configured_voter_ids)
-            .with_primary_lease(primary_lease.clone()),
+            .with_primary_lease(primary_lease.clone())
+            .with_migration(service.clone())
+            .with_reimport(service.clone()),
         );
-        let migration_service: Arc<dyn ContractMigrationApplication> = service.clone();
+        let application_service: Arc<dyn ApplicationService> = production_service.clone();
+        let migration_service: Arc<dyn ContractMigrationApplication> = production_service.clone();
         let export_service: Arc<dyn ApplicationExportApplication> = service.clone();
-        let reimport_service: Arc<dyn ApplicationReimportApplication> = service.clone();
+        let reimport_service: Arc<dyn ApplicationReimportApplication> = production_service;
         let raw_service = Some(service.clone());
         let saga_service = service;
 
@@ -1183,6 +1186,7 @@ impl ProductionGraphBuilder {
             saga_clock,
             saga_worker_id,
             saga_notify,
+            primary_lease.clone(),
         ) {
             Ok(worker) => worker,
             Err(source) => {
@@ -1621,7 +1625,12 @@ impl RunningProductionGraph {
         drop(self.raw_service.take());
         self.registration_worker.shutdown();
         self.saga_worker.shutdown();
-        self.spawner.wait_for_idle().await;
+        let job_drain_timed_out = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.spawner.wait_for_idle(),
+        )
+        .await
+        .is_err();
         self.archive_workers.shutdown();
         elapsed_us[0] = finish_shutdown_stage(0, started);
 
@@ -1654,7 +1663,7 @@ impl RunningProductionGraph {
             .err();
         elapsed_us[3] = finish_shutdown_stage(3, started);
         let started = begin_shutdown_stage(4);
-        let notification_failed = self.notifications.shutdown().is_err();
+        let notification_failed = self.notifications.shutdown().is_err() || job_drain_timed_out;
         elapsed_us[4] = finish_shutdown_stage(4, started);
         let started = begin_shutdown_stage(5);
         let coordinator = self
@@ -1754,7 +1763,12 @@ impl RunningProductionGraph {
         drop(self.raw_service.take());
         self.registration_worker.shutdown();
         self.saga_worker.shutdown();
-        self.spawner.wait_for_idle().await;
+        let job_drain_timed_out = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.spawner.wait_for_idle(),
+        )
+        .await
+        .is_err();
         self.archive_workers.shutdown();
 
         let exact = self
@@ -1776,7 +1790,7 @@ impl RunningProductionGraph {
             .projection_worker
             .take()
             .and_then(|worker| worker.shutdown().err());
-        let notification_failed = self.notifications.shutdown().is_err();
+        let notification_failed = self.notifications.shutdown().is_err() || job_drain_timed_out;
         let coordinator = self
             .coordinator
             .take()
@@ -1858,7 +1872,12 @@ impl RunningProductionGraph {
         drop(self.raw_service.take());
         self.registration_worker.shutdown();
         self.saga_worker.shutdown();
-        self.spawner.wait_for_idle().await;
+        let job_drain_timed_out = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.spawner.wait_for_idle(),
+        )
+        .await
+        .is_err();
         self.archive_workers.shutdown();
         elapsed_us[0] = elapsed_microseconds(started);
 
@@ -1903,7 +1922,8 @@ impl RunningProductionGraph {
                     .err();
                 elapsed_us[3] = elapsed_microseconds(started);
                 let started = Instant::now();
-                let notification_failed = self.notifications.shutdown().is_err();
+                let notification_failed =
+                    self.notifications.shutdown().is_err() || job_drain_timed_out;
                 elapsed_us[4] = elapsed_microseconds(started);
                 let started = Instant::now();
                 let coordinator = self
@@ -2594,7 +2614,9 @@ mod tests {
             .expect("maintenance shutdown follows production shutdown")
             .0;
         let route = body.find("self.lifecycle.stop()").expect("route close");
-        let jobs = body.find("wait_for_idle().await").expect("job drain");
+        let jobs = body
+            .find("self.spawner.wait_for_idle()")
+            .expect("job drain");
         let columnar = body
             .find("let columnar = self")
             .expect("columnar worker drain");

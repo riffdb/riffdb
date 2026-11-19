@@ -4231,75 +4231,99 @@ async fn execute_projected_table_named_query(
     let execute_started = Instant::now();
     let step = &program.steps()[0];
     let admission_head_fenced = consistency == Some(QueryConsistencyV1::AdmissionHead);
-    let (candidate_rows, application_head, epoch_key, epoch) = if let Some(retained) = prior
-        .as_deref()
-        .and_then(TokenizedTextCursorState::projected_snapshot)
-    {
-        (
-            retained.candidate_rows.clone(),
-            retained.application_head,
-            retained.epoch_key.clone(),
-            retained.epoch,
-        )
-    } else {
-        match &source {
-            riffdb_query_ir::ProjectedTableSourceV1::Event {
-                projection_name,
-                projection_id,
-                freshness,
-            } => {
-                match fetch_event_projection_candidate_rows(
-                    &service,
-                    &context,
-                    &begun,
-                    bundle.bundle(),
-                    step,
-                    &parameters,
-                    projection_name,
-                    *projection_id,
-                    freshness,
-                    minimum_application_head,
-                    admission_head_fenced,
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(failure) => {
-                        return Err(finish_failure(&service, &context, &begun, failure).await);
+    let (candidate_rows, application_head, epoch_key, epoch, policy_candidates) =
+        if let Some(retained) = prior
+            .as_deref()
+            .and_then(TokenizedTextCursorState::projected_snapshot)
+        {
+            if let Some(policy) = row_policy.as_deref() {
+                let Some((entity_type, keys)) = &retained.policy_candidates else {
+                    return Err(application_validation_failure(
+                        ValidationCode::InvalidValue,
+                        ApplicationErrorCode::CursorInvalid,
+                    ));
+                };
+                if !keys.is_empty() {
+                    let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
+                        service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
+                    })?;
+                    let admission = executor
+                        .authorize_projected_candidates(*entity_type, keys, policy)
+                        .map_err(|error| execution_failure(&service, OPERATION, error))?;
+                    if keys.iter().any(|key| !admission.admits(key)) {
+                        return Err(application_validation_failure(
+                            ValidationCode::InvalidValue,
+                            ApplicationErrorCode::CursorInvalid,
+                        ));
                     }
                 }
             }
-            riffdb_query_ir::ProjectedTableSourceV1::Columnar {
-                projection_name,
-                entity_id,
-                freshness,
-                ..
-            } => {
-                match fetch_columnar_projection_candidate_rows(
-                    &service,
-                    &context,
-                    &begun,
-                    bundle.bundle(),
-                    &program,
-                    step,
-                    &parameters,
+            (
+                retained.candidate_rows.clone(),
+                retained.application_head,
+                retained.epoch_key.clone(),
+                retained.epoch,
+                retained.policy_candidates.clone(),
+            )
+        } else {
+            match &source {
+                riffdb_query_ir::ProjectedTableSourceV1::Event {
                     projection_name,
-                    *entity_id,
+                    projection_id,
                     freshness,
-                    row_policy.as_deref(),
-                    minimum_application_head,
-                    admission_head_fenced,
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(failure) => {
-                        return Err(finish_failure(&service, &context, &begun, failure).await);
+                } => {
+                    match fetch_event_projection_candidate_rows(
+                        &service,
+                        &context,
+                        &begun,
+                        bundle.bundle(),
+                        step,
+                        &parameters,
+                        projection_name,
+                        *projection_id,
+                        freshness,
+                        minimum_application_head,
+                        admission_head_fenced,
+                    )
+                    .await
+                    {
+                        Ok((rows, head, key, ep)) => (rows, head, key, ep, None),
+                        Err(failure) => {
+                            return Err(finish_failure(&service, &context, &begun, failure).await);
+                        }
+                    }
+                }
+                riffdb_query_ir::ProjectedTableSourceV1::Columnar {
+                    projection_name,
+                    entity_id,
+                    freshness,
+                    ..
+                } => {
+                    match fetch_columnar_projection_candidate_rows(
+                        &service,
+                        &context,
+                        &begun,
+                        bundle.bundle(),
+                        &program,
+                        step,
+                        &parameters,
+                        projection_name,
+                        *entity_id,
+                        freshness,
+                        row_policy.as_deref(),
+                        minimum_application_head,
+                        admission_head_fenced,
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(failure) => {
+                            return Err(finish_failure(&service, &context, &begun, failure).await);
+                        }
                     }
                 }
             }
-        }
-    };
+        };
     let (snapshot, prior_offset, page_limit, cursor_guard) =
         match crate::symbolic_query_continuation::execute_projected_table_page(
             &service,
@@ -4310,6 +4334,7 @@ async fn execute_projected_table_named_query(
             application_head,
             epoch_key,
             epoch,
+            policy_candidates,
             cursor_lookup,
             prior.as_deref(),
             response_plan_hash,
@@ -4629,7 +4654,13 @@ async fn fetch_columnar_projection_candidate_rows(
     row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     minimum_application_head: Option<u64>,
     admission_head_fenced: bool,
-) -> ServiceResult<(Vec<QueryRow>, u64, String, u64)> {
+) -> ServiceResult<(
+    Vec<QueryRow>,
+    u64,
+    String,
+    u64,
+    Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
+)> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ExecuteQuery;
     const MAX_OBSERVATIONS: usize = 64;
     let Some(columnar) = service.providers.columnar.as_ref() else {
@@ -4823,6 +4854,7 @@ async fn fetch_columnar_projection_candidate_rows(
         budget: riffdb_columnar::QueryBudget::default(),
     };
     let snapshot_arc = observation.snapshot_arc();
+    let mut policy_candidates = None;
     let query_result = match row_policy {
         Some(policy) => {
             let org =
@@ -4854,6 +4886,11 @@ async fn fetch_columnar_projection_candidate_rows(
             let admission = executor
                 .authorize_projected_candidates(definition.entity_type_id(), &candidates, policy)
                 .map_err(|error| execution_failure(service, OPERATION, error))?;
+            let admitted_keys = candidates
+                .into_iter()
+                .filter(|key| admission.admits(key))
+                .collect::<Vec<_>>();
+            policy_candidates = Some((definition.entity_type_id(), admitted_keys));
             riffdb_columnar::query_snapshot_with_policy_admission(
                 &definition,
                 snapshot_arc.as_ref(),
@@ -4922,6 +4959,7 @@ async fn fetch_columnar_projection_candidate_rows(
         application_head,
         format!("columnar.{projection_name}"),
         application_head,
+        policy_candidates,
     ))
 }
 

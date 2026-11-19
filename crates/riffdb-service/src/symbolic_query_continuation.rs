@@ -412,6 +412,7 @@ pub(crate) fn execute_projected_table_page<'a>(
     application_head: u64,
     epoch_key: String,
     epoch: u64,
+    policy_candidates: Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
     cursor_lookup: QueryCursorLookup,
     prior: Option<&TokenizedTextCursorState>,
     plan_hash: QueryPlanHash,
@@ -429,52 +430,21 @@ pub(crate) fn execute_projected_table_page<'a>(
         .steps()
         .first()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let (page_limit, limit_param_name, result_ceiling) = match step.row_limit() {
-        QueryRowLimit::Literal(value) => (
-            u32::try_from(*value).unwrap_or(u32::MAX),
-            None,
-            u32::try_from(*value).unwrap_or(u32::MAX),
+    let validated_limit = riffdb_query_executor::validate_row_limit(step, parameters)
+        .map_err(|error| execution_failure(service, OPERATION, error))?;
+    let page_limit = u32::try_from(validated_limit)
+        .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    let (limit_param_name, result_ceiling) = match step.row_limit() {
+        QueryRowLimit::Literal(value) => (None, u32::try_from(*value).unwrap_or(u32::MAX)),
+        QueryRowLimit::Parameter { name, .. } => (
+            Some(name.as_str()),
+            u32::try_from(step.maximum_rows().min(MAX_QUERY_SCANNED_ROWS)).unwrap_or(65_534),
         ),
-        QueryRowLimit::Parameter { name, default } => {
-            let val = parameters
-                .get(name)
-                .and_then(|v| match v {
-                    CanonicalValue::U64(n) => Some(*n),
-                    _ => None,
-                })
-                .or(*default)
-                .unwrap_or(1);
-            let ceiling = u32::try_from(MAX_QUERY_SCANNED_ROWS).unwrap_or(65_534);
-            (
-                u32::try_from(val).unwrap_or(ceiling),
-                Some(name.as_str()),
-                ceiling,
-            )
-        }
-        QueryRowLimit::BoundedParameter {
-            name,
-            maximum,
-            default,
-        } => {
-            let val = parameters
-                .get(name)
-                .and_then(|v| match v {
-                    CanonicalValue::U64(n) => Some(*n),
-                    _ => None,
-                })
-                .or(*default)
-                .unwrap_or(1);
-            let ceiling = u32::try_from(*maximum).unwrap_or(65_534);
-            (
-                u32::try_from(val).unwrap_or(ceiling),
-                Some(name.as_str()),
-                ceiling,
-            )
-        }
-        QueryRowLimit::CandidateComplete { maximum } => {
-            let ceiling = u32::from(*maximum);
-            (ceiling, None, ceiling)
-        }
+        QueryRowLimit::BoundedParameter { name, maximum, .. } => (
+            Some(name.as_str()),
+            u32::try_from((*maximum).min(step.maximum_rows())).unwrap_or(65_534),
+        ),
+        QueryRowLimit::CandidateComplete { maximum } => (None, u32::from(*maximum)),
     };
     let (candidate_rows, application_head, epoch_key, epoch, retained_snapshot) =
         if let Some(retained) = prior.and_then(TokenizedTextCursorState::projected_snapshot) {
@@ -491,6 +461,7 @@ pub(crate) fn execute_projected_table_page<'a>(
                 application_head,
                 epoch_key: epoch_key.clone(),
                 epoch,
+                policy_candidates,
             });
             (
                 candidate_rows,
@@ -1308,6 +1279,43 @@ query ListCategoryDocs(
                 );
             }
             let live_epoch = 42 + expected_page as u64;
+            if expected_page == 0 {
+                // M-3: zero or over-maximum limits must fail closed before probe rewriting.
+                for bad_limit in [0_u64, 999_999_u64] {
+                    let bad_params = QueryParameters::checked(BTreeMap::from([
+                        (
+                            "org_id".to_owned(),
+                            CanonicalValue::string("org-1").expect("org"),
+                        ),
+                        (
+                            "category".to_owned(),
+                            CanonicalValue::string("guide").expect("cat"),
+                        ),
+                        ("limit".to_owned(), CanonicalValue::U64(bad_limit)),
+                    ]))
+                    .expect("bad params");
+                    let Err(err) = execute_projected_table_page(
+                        inner,
+                        &context,
+                        program,
+                        &bad_params,
+                        live_candidates.clone(),
+                        live_epoch,
+                        "CategoryDocs".to_owned(),
+                        live_epoch,
+                        None,
+                        lookup.clone(),
+                        None,
+                        plan_hash,
+                    ) else {
+                        panic!("invalid projected table limit {bad_limit} must fail closed");
+                    };
+                    assert_eq!(
+                        err.public_error().expect("public error").kind(),
+                        riffdb_errors::PublicErrorKind::Validation
+                    );
+                }
+            }
             let (snapshot, prior_offset, page_limit, guard) = execute_projected_table_page(
                 inner,
                 &context,
@@ -1317,6 +1325,7 @@ query ListCategoryDocs(
                 live_epoch,
                 "CategoryDocs".to_owned(),
                 live_epoch,
+                None,
                 lookup,
                 prior.as_deref(),
                 plan_hash,

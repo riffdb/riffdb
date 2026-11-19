@@ -47,7 +47,26 @@ struct ActiveFollowerMigrationStage {
 enum BackfillAdvanceOutcome {
     InProgress,
     ReadyForCatchUp,
-    NonIntegrityFailed,
+    NonIntegrityFailed(&'static str),
+}
+
+fn classify_follower_migration_finding(code: &'static str) -> StorageError {
+    match code {
+        migration_finding_code::RESOURCE_LIMIT => {
+            StorageError::new(StorageErrorKind::LimitExceeded, None)
+        }
+        migration_finding_code::ROW_CHANGED => {
+            StorageError::new(StorageErrorKind::Unavailable, None)
+        }
+        _ => corrupt(),
+    }
+}
+
+fn is_transient_or_resource_finding(code: &'static str) -> bool {
+    matches!(
+        code,
+        migration_finding_code::RESOURCE_LIMIT | migration_finding_code::ROW_CHANGED
+    )
 }
 
 /// Tracks at most one active parallel online contract migration stage on an
@@ -98,7 +117,10 @@ impl FollowerOnlineMigrationTracker {
                 }
                 Ok(true)
             }
-            BackfillAdvanceOutcome::NonIntegrityFailed => {
+            BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
+                if is_transient_or_resource_finding(code) {
+                    return Err(classify_follower_migration_finding(code));
+                }
                 let op_id = active.prepare.operation_id();
                 self.active = None;
                 discard_follower_online_migration_stage(applier.database_path(), op_id)?;
@@ -179,7 +201,11 @@ impl FollowerOnlineMigrationTracker {
                                 self.active = None;
                             }
                         }
-                        BackfillAdvanceOutcome::NonIntegrityFailed => {
+                        BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
+                            if is_transient_or_resource_finding(code) {
+                                self.active = Some(stage);
+                                return Err(classify_follower_migration_finding(code));
+                            }
                             let op_id = stage.prepare.operation_id();
                             discard_follower_online_migration_stage(
                                 applier.database_path(),
@@ -224,7 +250,10 @@ impl FollowerOnlineMigrationTracker {
                                 )?;
                             }
                         }
-                        BackfillAdvanceOutcome::NonIntegrityFailed => {
+                        BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
+                            if is_transient_or_resource_finding(code) {
+                                return Err(classify_follower_migration_finding(code));
+                            }
                             let op_id = active.prepare.operation_id();
                             self.active = None;
                             discard_follower_online_migration_stage(
@@ -278,10 +307,12 @@ impl FollowerOnlineMigrationTracker {
             match advance_follower_backfill(&mut active_stage, cancellation, None)? {
                 BackfillAdvanceOutcome::ReadyForCatchUp => {}
                 BackfillAdvanceOutcome::InProgress => return Err(corrupt()),
-                BackfillAdvanceOutcome::NonIntegrityFailed => {
-                    let op_id = active_stage.prepare.operation_id();
-                    let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
-                    return Err(corrupt());
+                BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
+                    if !is_transient_or_resource_finding(code) {
+                        let op_id = active_stage.prepare.operation_id();
+                        let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
+                    }
+                    return Err(classify_follower_migration_finding(code));
                 }
             }
             if !catch_up_follower_stage_from_applier(
@@ -304,11 +335,14 @@ impl FollowerOnlineMigrationTracker {
                 match advance_follower_backfill(active, cancellation, None)? {
                     BackfillAdvanceOutcome::ReadyForCatchUp => {}
                     BackfillAdvanceOutcome::InProgress => return Err(corrupt()),
-                    BackfillAdvanceOutcome::NonIntegrityFailed => {
-                        let op_id = active.prepare.operation_id();
-                        self.active = None;
-                        let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
-                        return Err(corrupt());
+                    BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
+                        if !is_transient_or_resource_finding(code) {
+                            let op_id = active.prepare.operation_id();
+                            self.active = None;
+                            let _ =
+                                discard_follower_online_migration_stage(&follower_db_path, op_id);
+                        }
+                        return Err(classify_follower_migration_finding(code));
                     }
                 }
                 let applier_point = applier.durable_position()?;
@@ -483,7 +517,7 @@ fn advance_follower_backfill(
                 if finding.code() == migration_finding_code::INTEGRITY {
                     return Err(corrupt());
                 }
-                return Ok(BackfillAdvanceOutcome::NonIntegrityFailed);
+                return Ok(BackfillAdvanceOutcome::NonIntegrityFailed(finding.code()));
             }
         }
     }

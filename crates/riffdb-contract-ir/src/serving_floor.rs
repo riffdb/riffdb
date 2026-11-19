@@ -156,7 +156,9 @@ pub fn contract_transition_preserves_serving_floor(
         let Some(next_event) = candidate_schema.event(old_event.id()) else {
             return false;
         };
-        if !event_partition_compatible(old_event.partition(), next_event.partition()) {
+        if !event_partition_compatible(old_event.partition(), next_event.partition())
+            || old_event.policy_anchor() != next_event.policy_anchor()
+        {
             return false;
         }
         for old_field in old_event.payload().fields() {

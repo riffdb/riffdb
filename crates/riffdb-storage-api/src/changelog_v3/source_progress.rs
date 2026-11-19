@@ -128,6 +128,18 @@ impl ReplicationSourceProgressV3 {
             .and_then(|point| point.frontier().application())
             .is_some_and(|acknowledged| acknowledged >= commit_sequence)
     }
+    /// Returns whether at least `required_followers` durable follower holds have
+    /// acknowledged changelog sequence `sequence` or later (covering both
+    /// application and administration/saga commits, M-5).
+    #[must_use]
+    pub fn has_quorum_acknowledged_changelog_sequence(
+        &self,
+        sequence: crate::ChangelogTransactionSequence,
+        required_followers: NonZeroU32,
+    ) -> bool {
+        self.kth_follower_acknowledged(required_followers)
+            .is_some_and(|point| point.sequence() >= sequence)
+    }
     /// Published source history; never a private writer frontier.
     #[must_use]
     pub const fn history(self) -> ChangelogHistoryStateV3 {

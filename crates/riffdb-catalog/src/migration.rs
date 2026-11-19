@@ -487,6 +487,7 @@ impl ValidatedMigrationPlan {
             candidate.bundle().projections(),
             candidate.bundle().mcp_command_names(),
         )
+        .map(|direct| direct.with_workflows(candidate.bundle().workflows().workflows()))
         .and_then(|candidate| compare_successor(parent.bundle(), candidate))
         .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
         if direct.entries().is_empty()

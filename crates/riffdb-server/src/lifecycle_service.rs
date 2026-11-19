@@ -15,14 +15,18 @@ use riffdb_idempotency::{
     CommandIdempotencyScopeV1, IdempotencyDigestProvider, prepare_idempotency_lookup,
 };
 use riffdb_service::{
-    AdministrationApplication, ApplicationCatalogRequest, ApplicationCatalogResult,
-    ApplicationInstallationApplication, ApplicationInstallationOperationResult,
-    CheckSymbolicQueryResult, CommandApplication, CommitApplication, CompileSymbolicQueryRequest,
-    ConsumeContextualSubscriptionRequest, ConsumeContextualSubscriptionResult,
-    ConsumeEventStreamRequest, ConsumeEventStreamResult, ContextualSubscriptionApplication,
-    ContractApplication, ContractValidationResult, CreateCapabilityInvocation,
-    CreateCapabilityResult, CreateOfflineBackupRequest, DeployContractRequest,
-    DeployContractResult, DeployQueryModuleRequest, DeployQueryModuleResult,
+    AbortContractMigrationRequest, AdministrationApplication, ApplicationCatalogRequest,
+    ApplicationCatalogResult, ApplicationInstallationApplication,
+    ApplicationInstallationOperationResult, ApplicationReimportApplication,
+    ApplicationReimportOperationRequestV1, ApplicationReimportOperationResultV1,
+    ApplyApplicationReimportPageRequestV1, ApplyContractMigrationRequest,
+    CheckContractMigrationRequest, CheckSymbolicQueryResult, CommandApplication, CommitApplication,
+    CompileSymbolicQueryRequest, ConsumeContextualSubscriptionRequest,
+    ConsumeContextualSubscriptionResult, ConsumeEventStreamRequest, ConsumeEventStreamResult,
+    ContextualSubscriptionApplication, ContractApplication, ContractMigrationApplication,
+    ContractMigrationStartResult, ContractValidationResult, ControlContractMigrationResult,
+    CreateCapabilityInvocation, CreateCapabilityResult, CreateOfflineBackupRequest,
+    DeployContractRequest, DeployContractResult, DeployQueryModuleRequest, DeployQueryModuleResult,
     DeployReactiveModuleRequest, DeployReactiveModuleResult, DescribeEventRequest,
     DescribeEventResult, DescribeSymbolicContractResult, DiscoverCommandToolsRequest,
     DiscoverCommandToolsResult, DiscoverResourcesRequest, DiscoverResourcesResult,
@@ -33,20 +37,23 @@ use riffdb_service::{
     ExecuteSymbolicQueryRequest, ExecuteSymbolicQueryResult, ExplainCommandRequest,
     ExplainCommandResult, ExplainSymbolicQueryResult, GetActiveContractRequest,
     GetActiveContractResult, GetApplicationInstallationRequest, GetApplicationInstallationResult,
-    GetCommitRequest, GetCommitResult, GetContractVersionRequest, GetContractVersionResult,
-    GetEntityRequest, GetEntityResult, GetOfflineMaintenanceOperationRequest,
-    GetOfflineMaintenanceOperationResult, GetProjectionStatusRequest, GetProjectionStatusResult,
-    GetQueryModuleRequest, GetReactiveWakeupResult, HealthContext, HealthRequest, HealthResult,
-    InspectVectorStateRequest, InspectVectorStateResult, ListPendingOutboxDeliveriesRequest,
+    GetApplicationReimportResultV1, GetCommitRequest, GetCommitResult,
+    GetContractMigrationOperationRequest, GetContractMigrationOperationResult,
+    GetContractVersionRequest, GetContractVersionResult, GetEntityRequest, GetEntityResult,
+    GetOfflineMaintenanceOperationRequest, GetOfflineMaintenanceOperationResult,
+    GetProjectionStatusRequest, GetProjectionStatusResult, GetQueryModuleRequest,
+    GetReactiveWakeupResult, HealthContext, HealthRequest, HealthResult, InspectVectorStateRequest,
+    InspectVectorStateResult, ListPendingOutboxDeliveriesRequest,
     ListPendingOutboxDeliveriesResult, LiveNamedQueryApplication, NamedSymbolicQueryRequest,
     NegativeAcknowledgeEventStreamRequest, OfflineMaintenanceApplication,
-    OfflineMaintenanceStartResult, ProjectedQueryApplication, QueryApplication,
-    QueryModuleInspection, QueryProjectionRequest, QueryProjectionResult, ReplayEventsRequest,
-    ReplayEventsResult, RequestContext, ResolveCommandOutcomeRequest, ResolveCommandOutcomeResult,
-    RestoreOfflineBackupInvocation, RevokeCapabilityRequest, RevokeCapabilityResult,
-    ScanCommitsRequest, ScanCommitsResult, ScanIndexRequest, ScanIndexResult,
-    SeekEventStreamConsumerRequest, ServiceFuture, StartApplicationInstallationRequest,
-    StatisticsRequest, StatisticsResult, SubmittedFieldIdentity, SubmittedRecord, SubmittedValue,
+    OfflineMaintenanceStartResult, PauseContractMigrationRequest, ProjectedQueryApplication,
+    QueryApplication, QueryModuleInspection, QueryProjectionRequest, QueryProjectionResult,
+    ReplayEventsRequest, ReplayEventsResult, RequestContext, ResolveCommandOutcomeRequest,
+    ResolveCommandOutcomeResult, RestoreOfflineBackupInvocation, ResumeContractMigrationRequest,
+    RevokeCapabilityRequest, RevokeCapabilityResult, ScanCommitsRequest, ScanCommitsResult,
+    ScanIndexRequest, ScanIndexResult, SeekEventStreamConsumerRequest, ServiceFuture,
+    StartApplicationInstallationRequest, StartApplicationReimportRequestV1, StatisticsRequest,
+    StatisticsResult, SubmittedFieldIdentity, SubmittedRecord, SubmittedValue,
     SubscribeToCommitsRequest, SubscribeToCommitsResult, SymbolicContractSelector,
     SymbolicQueryApplication, TailEventsRequest, TailEventsResult, TraceProvenanceRequest,
     TraceProvenanceResult, ValidateContractRequest, WatchLiveNamedQueryRequest,
@@ -974,6 +981,8 @@ pub(crate) struct ProductionApplicationService {
     follower_ack_receiver: Option<tokio::sync::watch::Receiver<u64>>,
     quorum_voters: Option<Vec<riffdb_storage_api::ReplicationSourceHoldIdV1>>,
     primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
+    migration: Option<Arc<dyn ContractMigrationApplication>>,
+    reimport: Option<Arc<dyn ApplicationReimportApplication>>,
 }
 
 impl ProductionApplicationService {
@@ -994,7 +1003,25 @@ impl ProductionApplicationService {
             follower_ack_receiver: None,
             quorum_voters: None,
             primary_lease: None,
+            migration: None,
+            reimport: None,
         }
+    }
+
+    pub(crate) fn with_migration(
+        mut self,
+        migration: Arc<dyn ContractMigrationApplication>,
+    ) -> Self {
+        self.migration = Some(migration);
+        self
+    }
+
+    pub(crate) fn with_reimport(
+        mut self,
+        reimport: Arc<dyn ApplicationReimportApplication>,
+    ) -> Self {
+        self.reimport = Some(reimport);
+        self
     }
 
     pub(crate) fn with_commit_quorum(
@@ -1069,6 +1096,62 @@ impl ProductionApplicationService {
                     .map_err(|_| PublicError::outcome_unknown())?;
                 if progress
                     .has_quorum_acknowledged_application_commit(commit_sequence, required_followers)
+                {
+                    return Ok(());
+                }
+                rx.changed()
+                    .await
+                    .map_err(|_| PublicError::outcome_unknown())?;
+            }
+        })
+        .await
+        .map_err(|_| PublicError::outcome_unknown())?
+    }
+
+    /// Waits for quorum acknowledgement of the store's current durable changelog
+    /// tail sequence (covering administration, saga, deployment, migration,
+    /// reimport, and consumer mutations under `CommitAcknowledgementMode::Quorum`, M-5).
+    async fn wait_for_current_changelog_quorum(&self) -> Result<(), PublicError> {
+        if !self.ensure_primary_lease_valid() {
+            return Err(PublicError::outcome_unknown());
+        }
+        let crate::config::CommitAcknowledgementMode::Quorum {
+            required_followers,
+            timeout,
+        } = self.commit_acknowledgement
+        else {
+            return Ok(());
+        };
+        let Some(ref ack_receiver) = self.follower_ack_receiver else {
+            return Err(PublicError::outcome_unknown());
+        };
+        let shared = self.storage.shared_read_ports();
+        let quorum_voters = self.quorum_voters.clone();
+        let initial_progress = shared
+            .observe_replication_source_progress_for_voters_v3(quorum_voters.as_deref())
+            .map_err(|_| PublicError::outcome_unknown())?;
+        let target_sequence = initial_progress.history().tail().sequence();
+        if initial_progress
+            .has_quorum_acknowledged_changelog_sequence(target_sequence, required_followers)
+        {
+            return Ok(());
+        }
+        let mut rx = ack_receiver.clone();
+        let primary_lease = self.primary_lease.clone();
+        tokio::time::timeout(timeout, async move {
+            loop {
+                if primary_lease
+                    .as_ref()
+                    .is_some_and(|lease| !lease.check_or_fence(std::time::Instant::now()))
+                {
+                    return Err(PublicError::outcome_unknown());
+                }
+                let _ = rx.borrow_and_update();
+                let progress = shared
+                    .observe_replication_source_progress_for_voters_v3(quorum_voters.as_deref())
+                    .map_err(|_| PublicError::outcome_unknown())?;
+                if progress
+                    .has_quorum_acknowledged_changelog_sequence(target_sequence, required_followers)
                 {
                     return Ok(());
                 }
@@ -1263,41 +1346,95 @@ macro_rules! delegate_direct_operation {
     };
 }
 
-delegate_direct_operation! {
-    ContractApplication {
-        validate_contract(
-            context: RequestContext,
-            request: ValidateContractRequest
-        ) -> ContractValidationResult;
-        explain_command(
-            context: RequestContext,
-            request: ExplainCommandRequest
-        ) -> ExplainCommandResult;
-        deploy_contract(
-            context: RequestContext,
-            request: DeployContractRequest
-        ) -> DeployContractResult;
-        get_active_contract(
-            context: RequestContext,
-            request: GetActiveContractRequest
-        ) -> GetActiveContractResult;
-        get_contract_version(
-            context: RequestContext,
-            request: GetContractVersionRequest
-        ) -> GetContractVersionResult;
+impl ContractApplication for ProductionApplicationService {
+    fn validate_contract(
+        &self,
+        context: RequestContext,
+        request: ValidateContractRequest,
+    ) -> ServiceFuture<'_, ContractValidationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.validate_contract(context, request)
+    }
+
+    fn explain_command(
+        &self,
+        context: RequestContext,
+        request: ExplainCommandRequest,
+    ) -> ServiceFuture<'_, ExplainCommandResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.explain_command(context, request)
+    }
+
+    fn deploy_contract(
+        &self,
+        context: RequestContext,
+        request: DeployContractRequest,
+    ) -> ServiceFuture<'_, DeployContractResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self.service.deploy_contract(context, request).await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn get_active_contract(
+        &self,
+        context: RequestContext,
+        request: GetActiveContractRequest,
+    ) -> ServiceFuture<'_, GetActiveContractResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.get_active_contract(context, request)
+    }
+
+    fn get_contract_version(
+        &self,
+        context: RequestContext,
+        request: GetContractVersionRequest,
+    ) -> ServiceFuture<'_, GetContractVersionResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.get_contract_version(context, request)
     }
 }
 
-delegate_direct_operation! {
-    ApplicationInstallationApplication {
-        start_application_installation(
-            context: RequestContext,
-            request: StartApplicationInstallationRequest
-        ) -> ApplicationInstallationOperationResult;
-        get_application_installation(
-            context: RequestContext,
-            request: GetApplicationInstallationRequest
-        ) -> GetApplicationInstallationResult;
+impl ApplicationInstallationApplication for ProductionApplicationService {
+    fn start_application_installation(
+        &self,
+        context: RequestContext,
+        request: StartApplicationInstallationRequest,
+    ) -> ServiceFuture<'_, ApplicationInstallationOperationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .start_application_installation(context, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn get_application_installation(
+        &self,
+        context: RequestContext,
+        request: GetApplicationInstallationRequest,
+    ) -> ServiceFuture<'_, GetApplicationInstallationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.get_application_installation(context, request)
     }
 }
 
@@ -1313,9 +1450,16 @@ impl CommandApplication for ProductionApplicationService {
         let request = self.normalize_historical_replay_request(&context, request);
         Box::pin(async move {
             let result = self.service.execute_command(context, request).await?;
-            if let ExecuteCommandResult::Journaled(ref journaled) = result {
-                self.wait_for_commit_quorum(journaled.commit_sequence())
-                    .await?;
+            match result {
+                ExecuteCommandResult::Journaled(ref journaled) => {
+                    self.wait_for_commit_quorum(journaled.commit_sequence())
+                        .await?;
+                }
+                ExecuteCommandResult::ReadOnlyExecuted(_) => {
+                    // Inline sagas return `ReadOnlyExecuted` after mutating
+                    // authoritative saga state and child steps (M-5).
+                    self.wait_for_current_changelog_quorum().await?;
+                }
             }
             Ok(result)
         })
@@ -1406,32 +1550,104 @@ delegate_direct_operation! {
     }
 }
 
-delegate_direct_operation! {
-    EventConsumerServiceApplication {
-        consume_event_stream(
-            context: RequestContext,
-            request: ConsumeEventStreamRequest
-        ) -> ConsumeEventStreamResult;
-        acknowledge_event_stream(
-            context: RequestContext,
-            request: EventConsumerLeaseSelection
-        ) -> EventConsumerMutationResult;
-        negative_acknowledge_event_stream(
-            context: RequestContext,
-            request: NegativeAcknowledgeEventStreamRequest
-        ) -> EventConsumerMutationResult;
-        seek_event_stream_consumer(
-            context: RequestContext,
-            request: SeekEventStreamConsumerRequest
-        ) -> EventConsumerMutationResult;
-        retire_event_stream_consumer(
-            context: RequestContext,
-            request: EventConsumerSelection
-        ) -> EventConsumerMutationResult;
-        get_event_stream_consumer_status(
-            context: RequestContext,
-            request: EventConsumerSelection
-        ) -> Option<EventConsumerPublicStatus>;
+impl EventConsumerServiceApplication for ProductionApplicationService {
+    fn consume_event_stream(
+        &self,
+        context: RequestContext,
+        request: ConsumeEventStreamRequest,
+    ) -> ServiceFuture<'_, ConsumeEventStreamResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self.service.consume_event_stream(context, request).await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn acknowledge_event_stream(
+        &self,
+        context: RequestContext,
+        request: EventConsumerLeaseSelection,
+    ) -> ServiceFuture<'_, EventConsumerMutationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .acknowledge_event_stream(context, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn negative_acknowledge_event_stream(
+        &self,
+        context: RequestContext,
+        request: NegativeAcknowledgeEventStreamRequest,
+    ) -> ServiceFuture<'_, EventConsumerMutationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .negative_acknowledge_event_stream(context, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn seek_event_stream_consumer(
+        &self,
+        context: RequestContext,
+        request: SeekEventStreamConsumerRequest,
+    ) -> ServiceFuture<'_, EventConsumerMutationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .seek_event_stream_consumer(context, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn retire_event_stream_consumer(
+        &self,
+        context: RequestContext,
+        request: EventConsumerSelection,
+    ) -> ServiceFuture<'_, EventConsumerMutationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .retire_event_stream_consumer(context, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn get_event_stream_consumer_status(
+        &self,
+        context: RequestContext,
+        request: EventConsumerSelection,
+    ) -> ServiceFuture<'_, Option<EventConsumerPublicStatus>> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service
+            .get_event_stream_consumer_status(context, request)
     }
 }
 
@@ -1441,8 +1657,17 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
         context: RequestContext,
         request: ConsumeContextualSubscriptionRequest,
     ) -> ServiceFuture<'_, ConsumeContextualSubscriptionResult> {
-        self.service
-            .consume_contextual_subscription(context, request)
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .consume_contextual_subscription(context, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
     }
 
     fn acknowledge_contextual_subscription(
@@ -1450,8 +1675,17 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
         context: RequestContext,
         lease: EventConsumerLeaseSelection,
     ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        self.service
-            .acknowledge_contextual_subscription(context, lease)
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .acknowledge_contextual_subscription(context, lease)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
     }
 
     fn negative_acknowledge_contextual_subscription(
@@ -1460,8 +1694,17 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
         lease: EventConsumerLeaseSelection,
         retry_delay: Duration,
     ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        self.service
-            .negative_acknowledge_contextual_subscription(context, lease, retry_delay)
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .negative_acknowledge_contextual_subscription(context, lease, retry_delay)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
     }
 
     fn get_contextual_subscription_status(
@@ -1574,15 +1817,9 @@ impl AdministrationApplication for ProductionApplicationService {
         if !self.ensure_primary_lease_valid() {
             return unavailable();
         }
-        let future = self.service.revoke_capability(context, request);
-        if self.primary_lease.is_none() {
-            return future;
-        }
         Box::pin(async move {
-            let result = future.await?;
-            if !self.ensure_primary_lease_valid() {
-                return Err(PublicError::storage_unavailable().into());
-            }
+            let result = self.service.revoke_capability(context, request).await?;
+            self.wait_for_current_changelog_quorum().await?;
             Ok(result)
         })
     }
@@ -1654,48 +1891,310 @@ delegate_direct_operation! {
     }
 }
 
-delegate_direct_operation! {
-    SymbolicQueryApplication {
-        describe_symbolic_contract(
-            context: RequestContext,
-            request: SymbolicContractSelector
-        ) -> DescribeSymbolicContractResult;
-        get_application_catalog(
-            context: RequestContext,
-            request: ApplicationCatalogRequest
-        ) -> ApplicationCatalogResult;
-        check_symbolic_query(
-            context: RequestContext,
-            request: CompileSymbolicQueryRequest
-        ) -> CheckSymbolicQueryResult;
-        explain_symbolic_query(
-            context: RequestContext,
-            request: CompileSymbolicQueryRequest
-        ) -> ExplainSymbolicQueryResult;
-        execute_symbolic_query(
-            context: RequestContext,
-            request: ExecuteSymbolicQueryRequest
-        ) -> ExecuteSymbolicQueryResult;
-        deploy_query_module(
-            context: RequestContext,
-            request: DeployQueryModuleRequest
-        ) -> DeployQueryModuleResult;
-        deploy_reactive_module(
-            context: RequestContext,
-            request: DeployReactiveModuleRequest
-        ) -> DeployReactiveModuleResult;
-        get_query_module(
-            context: RequestContext,
-            request: GetQueryModuleRequest
-        ) -> Option<QueryModuleInspection>;
-        explain_named_symbolic_query(
-            context: RequestContext,
-            request: NamedSymbolicQueryRequest
-        ) -> ExplainSymbolicQueryResult;
-        execute_named_symbolic_query(
-            context: RequestContext,
-            request: NamedSymbolicQueryRequest
-        ) -> ExecuteSymbolicQueryResult;
+impl SymbolicQueryApplication for ProductionApplicationService {
+    fn describe_symbolic_contract(
+        &self,
+        context: RequestContext,
+        request: SymbolicContractSelector,
+    ) -> ServiceFuture<'_, DescribeSymbolicContractResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.describe_symbolic_contract(context, request)
+    }
+
+    fn get_application_catalog(
+        &self,
+        context: RequestContext,
+        request: ApplicationCatalogRequest,
+    ) -> ServiceFuture<'_, ApplicationCatalogResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.get_application_catalog(context, request)
+    }
+
+    fn check_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: CompileSymbolicQueryRequest,
+    ) -> ServiceFuture<'_, CheckSymbolicQueryResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.check_symbolic_query(context, request)
+    }
+
+    fn explain_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: CompileSymbolicQueryRequest,
+    ) -> ServiceFuture<'_, ExplainSymbolicQueryResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.explain_symbolic_query(context, request)
+    }
+
+    fn execute_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: ExecuteSymbolicQueryRequest,
+    ) -> ServiceFuture<'_, ExecuteSymbolicQueryResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.execute_symbolic_query(context, request)
+    }
+
+    fn deploy_query_module(
+        &self,
+        context: RequestContext,
+        request: DeployQueryModuleRequest,
+    ) -> ServiceFuture<'_, DeployQueryModuleResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self.service.deploy_query_module(context, request).await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn deploy_reactive_module(
+        &self,
+        context: RequestContext,
+        request: DeployReactiveModuleRequest,
+    ) -> ServiceFuture<'_, DeployReactiveModuleResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .deploy_reactive_module(context, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn get_query_module(
+        &self,
+        context: RequestContext,
+        request: GetQueryModuleRequest,
+    ) -> ServiceFuture<'_, Option<QueryModuleInspection>> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.get_query_module(context, request)
+    }
+
+    fn explain_named_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: NamedSymbolicQueryRequest,
+    ) -> ServiceFuture<'_, ExplainSymbolicQueryResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.explain_named_symbolic_query(context, request)
+    }
+
+    fn execute_named_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: NamedSymbolicQueryRequest,
+    ) -> ServiceFuture<'_, ExecuteSymbolicQueryResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        self.service.execute_named_symbolic_query(context, request)
+    }
+}
+
+impl ContractMigrationApplication for ProductionApplicationService {
+    fn check_contract_migration(
+        &self,
+        context: RequestContext,
+        request: CheckContractMigrationRequest,
+    ) -> ServiceFuture<'_, ContractMigrationStartResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(ref migration) = self.migration else {
+            return unavailable();
+        };
+        migration.check_contract_migration(context, request)
+    }
+
+    fn apply_contract_migration(
+        &self,
+        context: RequestContext,
+        request: ApplyContractMigrationRequest,
+    ) -> ServiceFuture<'_, ContractMigrationStartResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(migration) = self.migration.clone() else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let result = migration.apply_contract_migration(context, request).await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn get_contract_migration_operation(
+        &self,
+        context: RequestContext,
+        request: GetContractMigrationOperationRequest,
+    ) -> ServiceFuture<'_, GetContractMigrationOperationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(ref migration) = self.migration else {
+            return unavailable();
+        };
+        migration.get_contract_migration_operation(context, request)
+    }
+
+    fn pause_contract_migration(
+        &self,
+        context: RequestContext,
+        request: PauseContractMigrationRequest,
+    ) -> ServiceFuture<'_, ControlContractMigrationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(migration) = self.migration.clone() else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let result = migration.pause_contract_migration(context, request).await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn resume_contract_migration(
+        &self,
+        context: RequestContext,
+        request: ResumeContractMigrationRequest,
+    ) -> ServiceFuture<'_, ControlContractMigrationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(migration) = self.migration.clone() else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let result = migration
+                .resume_contract_migration(context, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn abort_contract_migration(
+        &self,
+        context: RequestContext,
+        request: AbortContractMigrationRequest,
+    ) -> ServiceFuture<'_, ControlContractMigrationResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(migration) = self.migration.clone() else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let result = migration.abort_contract_migration(context, request).await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+}
+
+impl ApplicationReimportApplication for ProductionApplicationService {
+    fn start_application_reimport(
+        &self,
+        context: RequestContext,
+        request_id: riffdb_types::RequestId,
+        request: StartApplicationReimportRequestV1,
+    ) -> ServiceFuture<'_, ApplicationReimportOperationResultV1> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(reimport) = self.reimport.clone() else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let result = reimport
+                .start_application_reimport(context, request_id, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn apply_application_reimport_page(
+        &self,
+        context: RequestContext,
+        request_id: riffdb_types::RequestId,
+        request: ApplyApplicationReimportPageRequestV1,
+    ) -> ServiceFuture<'_, ApplicationReimportOperationResultV1> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(reimport) = self.reimport.clone() else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let result = reimport
+                .apply_application_reimport_page(context, request_id, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
+    fn get_application_reimport(
+        &self,
+        context: RequestContext,
+        request_id: riffdb_types::RequestId,
+        request: ApplicationReimportOperationRequestV1,
+    ) -> ServiceFuture<'_, GetApplicationReimportResultV1> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(ref reimport) = self.reimport else {
+            return unavailable();
+        };
+        reimport.get_application_reimport(context, request_id, request)
+    }
+
+    fn cancel_application_reimport(
+        &self,
+        context: RequestContext,
+        request_id: riffdb_types::RequestId,
+        request: ApplicationReimportOperationRequestV1,
+    ) -> ServiceFuture<'_, GetApplicationReimportResultV1> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        let Some(reimport) = self.reimport.clone() else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let result = reimport
+                .cancel_application_reimport(context, request_id, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
     }
 }
 

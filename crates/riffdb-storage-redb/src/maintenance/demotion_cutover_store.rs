@@ -611,6 +611,48 @@ impl RedbMaintenanceStorage {
             {
                 return Err(corrupt());
             }
+            // M-1: When local `HISTORY` retains the tail receipts, prove exact
+            // cryptographic hash-chain ancestry back to `handoff_point` before
+            // rewinding source-only audit entries.
+            if table_inventory(&transaction)?.contains(redb::TableHandle::name(&HISTORY)) {
+                let history_tbl = transaction.open_table(HISTORY).map_err(table_error)?;
+                let mut cursor_point = before.tail();
+                let mut seq = before.tail().sequence().get();
+                let mut walked_any = false;
+                while seq > handoff_seq.get() {
+                    let Some(row) = history_tbl
+                        .get(seq.to_be_bytes().as_slice())
+                        .map_err(precommit_storage_error)?
+                    else {
+                        if walked_any {
+                            return Err(corrupt());
+                        }
+                        break;
+                    };
+                    walked_any = true;
+                    let resolved = crate::history_stub::resolve_history_value(row.value())?;
+                    let rec =
+                        AuthoritativeTransactionV3::decode(&resolved).map_err(|_| corrupt())?;
+                    let rec_point =
+                        ChangelogHistoryPointV3::from_receipt(&rec).map_err(|_| corrupt())?;
+                    if rec_point != cursor_point
+                        || rec_point.frontier().application()
+                            != handoff_point.frontier().application()
+                    {
+                        return Err(corrupt());
+                    }
+                    let pred_seq = rec.binding().predecessor.ok_or_else(corrupt)?;
+                    cursor_point = ChangelogHistoryPointV3::new(
+                        pred_seq,
+                        rec.binding().prior_history_hash,
+                        rec.binding().predecessor_frontier,
+                    );
+                    seq = pred_seq.get();
+                }
+                if walked_any && cursor_point != handoff_point {
+                    return Err(corrupt());
+                }
+            }
             let start_key = match handoff_point.frontier().administration() {
                 None => crate::keys::encode_audit_key(
                     riffdb_types::AdministrationSequence::new(1).ok_or_else(corrupt)?,
@@ -681,6 +723,18 @@ impl RedbMaintenanceStorage {
                     let _ = audit_by_req
                         .remove(k.as_slice())
                         .map_err(precommit_storage_error)?;
+                }
+                if table_inventory(&transaction)?
+                    .contains(redb::TableHandle::name(&AUDIT_BY_REQUEST_LOCATORS))
+                {
+                    let mut audit_loc = transaction
+                        .open_table(AUDIT_BY_REQUEST_LOCATORS)
+                        .map_err(table_error)?;
+                    for k in &audit_req_keys {
+                        let _ = audit_loc
+                            .remove(k.as_slice())
+                            .map_err(precommit_storage_error)?;
+                    }
                 }
             }
             let handoff_alloc = match handoff_point.frontier().administration() {

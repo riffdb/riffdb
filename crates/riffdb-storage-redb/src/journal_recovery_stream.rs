@@ -113,12 +113,12 @@ fn replay(
         && let Ok(derived_db) = redb::Database::open(&derived_path)
         && let Ok(derived_read) = derived_db.begin_read()
     {
-        let _ = crate::derived::checkpoint::flush_derived_to_primary_write(
+        crate::derived::checkpoint::flush_optional_derived_for_recovery(
             &derived_read,
             &tx,
             max_seq,
-            false,
-        );
+        )
+        .map_err(|_| JournalIoError::Io)?;
     }
     #[cfg(test)]
     crate::changelog_v3_journal::recovery_crash_edge("staged");

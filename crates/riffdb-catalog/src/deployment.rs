@@ -216,6 +216,7 @@ pub(crate) fn validate_successor_compatibility(
         bundle.projections(),
         bundle.mcp_command_names(),
     )
+    .map(|candidate| candidate.with_workflows(bundle.workflows().workflows()))
     .map_err(|error| CatalogError::from_ir(&error))?;
     let recomputed = compare_successor(parent.bundle(), checked_candidate)
         .map_err(|error| CatalogError::from_ir(&error))?;

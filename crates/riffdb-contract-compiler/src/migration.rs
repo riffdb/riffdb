@@ -83,6 +83,7 @@ pub fn compile_migration_source(
         candidate.projections(),
         candidate.mcp_command_names(),
     )
+    .map(|direct| direct.with_workflows(candidate.workflows().workflows()))
     .and_then(|direct| compare_successor(parent, direct))
     .map_err(|_| semantic_error(CompilerDiagnosticCode::InvalidIr, document.migration.span))?;
     if !supported_gate_c_schema_diff(parent, candidate)
@@ -146,15 +147,19 @@ pub fn compile_migration_source(
                         ));
                         continue;
                     }
+                    let owner_kind = rename_identity.to().namespace().owner_kind();
+                    let owner_ids = rename_identity.to().namespace().owner_ids().to_vec();
                     declaration_steps.push((
                         format!(
-                            "01:{:02x}:{stable_id:010}",
-                            rename_identity.to().namespace().tag() as u8
+                            "01:{:02x}:{stable_id:010}:{:02x}:{}",
+                            rename_identity.to().namespace().tag() as u8,
+                            owner_kind,
+                            format_owner_ids_key(&owner_ids),
                         ),
                         MigrationStepKindV1::RenameIdentity {
                             namespace: rename_identity.to().namespace().tag(),
-                            owner_kind: rename_identity.to().namespace().owner_kind(),
-                            owner_ids: rename_identity.to().namespace().owner_ids().to_vec(),
+                            owner_kind,
+                            owner_ids,
                             stable_id,
                             new_name: rename.new_name.value.clone(),
                         },
@@ -197,15 +202,19 @@ pub fn compile_migration_source(
                 continue;
             }
             covered_removed.extend(retirement_identity_closure(parent, &identity, stable_id));
+            let owner_kind = identity.namespace().owner_kind();
+            let owner_ids = identity.namespace().owner_ids().to_vec();
             declaration_steps.push((
                 format!(
-                    "02:{:02x}:{stable_id:010}",
-                    identity.namespace().tag() as u8
+                    "02:{:02x}:{stable_id:010}:{:02x}:{}",
+                    identity.namespace().tag() as u8,
+                    owner_kind,
+                    format_owner_ids_key(&owner_ids),
                 ),
                 MigrationStepKindV1::RetireIdentity {
                     namespace: identity.namespace().tag(),
-                    owner_kind: identity.namespace().owner_kind(),
-                    owner_ids: identity.namespace().owner_ids().to_vec(),
+                    owner_kind,
+                    owner_ids,
                     stable_id,
                 },
             ));
@@ -388,13 +397,16 @@ pub fn compile_migration_source(
             }
             if let MigrationTransformClause::Require(expression) = &clause.value {
                 match lower_required_expression(expression, parent_entity, &symbols) {
-                    Ok(predicate) => declaration_steps.push((
-                        format!("12:{:010}", parent_entity.id().get()),
-                        MigrationStepKindV1::RequireEntity {
-                            entity: parent_entity.id(),
-                            predicate,
-                        },
-                    )),
+                    Ok(predicate) => {
+                        let ordinal = declaration_steps.len();
+                        declaration_steps.push((
+                            format!("12:{:010}:{ordinal:010}", parent_entity.id().get()),
+                            MigrationStepKindV1::RequireEntity {
+                                entity: parent_entity.id(),
+                                predicate,
+                            },
+                        ));
+                    }
                     Err(diagnostic) => diagnostics.push(diagnostic),
                 }
                 continue;
@@ -549,7 +561,7 @@ pub fn compile_migration_source(
         .collect::<Vec<_>>();
     ordered.extend(declaration_steps);
     derive_successor_steps(parent, candidate, &mut ordered);
-    ordered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    ordered.sort_by(|left, right| left.0.cmp(&right.0));
 
     if ordered.is_empty() {
         return Err(semantic_error(
@@ -1571,6 +1583,14 @@ fn migration_symbols(candidate: &ContractBundle) -> GenesisSymbols {
         aggregate_invariants: BTreeMap::new(),
         renames: Vec::new(),
     }
+}
+
+fn format_owner_ids_key(owner_ids: &[u32]) -> String {
+    owner_ids
+        .iter()
+        .map(|id| format!("{id:010}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn semantic_error(code: CompilerDiagnosticCode, span: Span) -> CompilationError {

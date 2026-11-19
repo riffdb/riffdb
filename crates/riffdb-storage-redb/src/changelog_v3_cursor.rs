@@ -971,6 +971,55 @@ pub(crate) fn history_admitted_v1(
     }
 }
 
+/// Opens a changelog cursor strictly requiring an exact cryptographic history
+/// point in this store's retained `[minimum_resume..=tail]` window. Never falls
+/// back to switchover-anchor heuristic matching (M-1).
+pub(crate) fn open_exact(
+    access: &RedbReadAccess,
+    lineage: ChangelogLineageV3,
+    after: ChangelogHistoryPointV3,
+) -> Result<Box<dyn ChangelogReceiptCursorV3>, ChangelogCursorErrorV3> {
+    let history = history(access)?;
+    if lineage.database_id() != history.lineage().database_id()
+        || lineage.history_incarnation() != history.lineage().history_incarnation()
+    {
+        return Err(ChangelogCursorErrorV3::ForeignLineage);
+    }
+    if lineage.leadership_epoch() != history.lineage().leadership_epoch() {
+        return Err(ChangelogCursorErrorV3::StaleEpoch);
+    }
+    if after.sequence() < history.minimum_resume().sequence() {
+        return Err(storage_error(StorageErrorKind::HistoryPruned).into());
+    }
+    if after.sequence() > history.tail().sequence() {
+        return Err(ChangelogCursorErrorV3::InvalidPosition);
+    }
+    let (root, sources) = match access {
+        RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => {
+            ((root).clone(), Vec::new())
+        }
+        RedbReadAccess::Composite(view) => (
+            view.checkpoint_root_shared(),
+            view.changelog_suffix().sources_from(after.sequence())?,
+        ),
+    };
+    let cursor = ReceiptCursor {
+        root,
+        history,
+        sources,
+        current: after,
+        switchover_handoff: None,
+        emit_anchor_first: false,
+        failure: None,
+        _provider_metadata: None,
+    };
+    let summary = cursor.read_summary(after.sequence())?;
+    if summary.point() != after {
+        return Err(ChangelogCursorErrorV3::InvalidPosition);
+    }
+    Ok(Box::new(cursor))
+}
+
 pub(crate) fn open(
     access: &RedbReadAccess,
     lineage: ChangelogLineageV3,

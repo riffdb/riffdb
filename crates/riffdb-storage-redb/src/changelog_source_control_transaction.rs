@@ -270,7 +270,7 @@ impl Barrier {
         if !self.paged_validation || hold.kind() != Kind::FollowerAcknowledgement {
             return Err(Refusal::InvalidPosition);
         }
-        drop(crate::changelog_v3_cursor::open(
+        drop(crate::changelog_v3_cursor::open_exact(
             &RedbReadAccess::Durable((self.root).clone()),
             hold.lineage(),
             hold.fence(),

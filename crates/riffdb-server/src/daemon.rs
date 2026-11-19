@@ -5610,11 +5610,14 @@ impl HostedGrpc {
                     .map_err(DaemonError::Listener)?
                     .with_nodelay(Some(true));
                 let local_address = incoming.local_addr().map_err(DaemonError::Listener)?;
+                let bounds = ListenerBounds::alpha_default();
+                let incoming =
+                    BoundedIncoming::new(incoming, bounds.max_connections(), bounds.idle_timeout());
                 let rebind_config = ApplicationListenerConfig::LoopbackCleartext(
                     LoopbackCleartextListener::new(local_address)
                         .map_err(|_| DaemonError::GrpcConfiguration)?,
                 );
-                let router = application_router(Server::builder(), application, None);
+                let router = application_router(Server::builder(), application, Some(bounds));
                 let task = tokio::spawn(
                     router.serve_with_incoming_shutdown(incoming, shutdown_signal(stopped)),
                 );

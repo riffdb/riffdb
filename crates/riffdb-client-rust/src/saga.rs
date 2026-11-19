@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::{
     ApplicationClientError, ApplicationCommand, ApplicationCommandResult, ApplicationValue,
-    AttemptBudget, CallMetadata, RiffDbClient, StableApplicationClient,
-    application::raise_application_command_result,
+    AttemptBudget, CallMetadata, ClientError, OutcomeUnknown, RiffDbClient,
+    StableApplicationClient, application::raise_application_command_result,
 };
 
 /// Durable lifecycle status of a compiled saga instance (`ADR-0334`).
@@ -240,7 +240,10 @@ pub fn decode_saga_command_result(
     let diagnostic_reason = get_opt_str("diagnostic_reason")?;
     let step_ledger_json = get_str("step_ledger_json")?;
     let terminal_outcome_json = get_str("terminal_outcome_json")?;
-    let step_ledger = parse_step_ledger_json(&step_ledger_json);
+    let step_ledger = parse_step_ledger_json(&step_ledger_json)?;
+    if u64::try_from(step_ledger.len()).ok() != Some(step_count) {
+        return Err(ApplicationClientError::InvalidResponse);
+    }
 
     Ok(Some(ClientSagaInstanceView {
         saga_id,
@@ -262,90 +265,348 @@ pub fn decode_saga_command_result(
     }))
 }
 
-fn parse_step_ledger_json(json_str: &str) -> Vec<ClientCommittedSagaStep> {
-    let trimmed = json_str.trim();
-    if !trimmed.starts_with('[') || !trimmed.ends_with(']') || trimmed.len() <= 2 {
-        return Vec::new();
-    }
-    let inner = &trimmed[1..trimmed.len() - 1];
-    let mut entries = Vec::new();
-    let mut depth = 0_usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut obj_start: Option<usize> = None;
-    for (idx, ch) in inner.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_quotes = true,
-            '{' => {
-                if depth == 0 {
-                    obj_start = Some(idx);
-                }
-                depth += 1;
-            }
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0
-                    && let Some(start) = obj_start.take()
-                    && let Some(step) = parse_single_step_object(&inner[start..=idx])
-                {
-                    entries.push(step);
-                }
-            }
-            _ => {}
-        }
-    }
-    entries
+struct StrictJsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
 }
 
-fn parse_single_step_object(obj_str: &str) -> Option<ClientCommittedSagaStep> {
-    let extract_str = |key: &str| -> Option<String> {
-        let pattern = format!("\"{key}\":\"");
-        let start = obj_str.find(&pattern)? + pattern.len();
-        let rest = &obj_str[start..];
+impl<'a> StrictJsonCursor<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), ApplicationClientError> {
+        self.skip_ws();
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(ApplicationClientError::InvalidResponse)
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ApplicationClientError> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(ApplicationClientError::InvalidResponse);
+        }
+        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| ApplicationClientError::InvalidResponse)?;
+        let value =
+            u16::from_str_radix(hex, 16).map_err(|_| ApplicationClientError::InvalidResponse)?;
+        self.pos += 4;
+        Ok(value)
+    }
+
+    fn parse_string(&mut self) -> Result<String, ApplicationClientError> {
+        self.expect_byte(b'"')?;
         let mut out = String::new();
-        let mut escaped = false;
-        for ch in rest.chars() {
-            if escaped {
-                out.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                return Some(out);
-            } else {
-                out.push(ch);
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() {
+                        return Err(ApplicationClientError::InvalidResponse);
+                    }
+                    let esc = self.bytes[self.pos];
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let first = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&first) {
+                                if self.pos + 2 > self.bytes.len()
+                                    || self.bytes[self.pos] != b'\\'
+                                    || self.bytes[self.pos + 1] != b'u'
+                                {
+                                    return Err(ApplicationClientError::InvalidResponse);
+                                }
+                                self.pos += 2;
+                                let second = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&second) {
+                                    return Err(ApplicationClientError::InvalidResponse);
+                                }
+                                let codepoint = 0x10000
+                                    + (((u32::from(first) - 0xD800) << 10)
+                                        | (u32::from(second) - 0xDC00));
+                                let ch = char::from_u32(codepoint)
+                                    .ok_or(ApplicationClientError::InvalidResponse)?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&first) {
+                                return Err(ApplicationClientError::InvalidResponse);
+                            } else {
+                                let ch = char::from_u32(u32::from(first))
+                                    .ok_or(ApplicationClientError::InvalidResponse)?;
+                                out.push(ch);
+                            }
+                        }
+                        _ => return Err(ApplicationClientError::InvalidResponse),
+                    }
+                }
+                0x00..=0x1F => return Err(ApplicationClientError::InvalidResponse),
+                _ => {
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| ApplicationClientError::InvalidResponse)?;
+                    let ch = rest
+                        .chars()
+                        .next()
+                        .ok_or(ApplicationClientError::InvalidResponse)?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
             }
         }
-        None
-    };
-    let extract_u64 = |key: &str| -> Option<u64> {
-        let pattern = format!("\"{key}\":");
-        let start = obj_str.find(&pattern)? + pattern.len();
-        let rest = obj_str[start..].trim_start();
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
-    };
+        Err(ApplicationClientError::InvalidResponse)
+    }
 
-    Some(ClientCommittedSagaStep {
-        step_index: u16::try_from(extract_u64("step_index")?).ok()?,
-        step_name: extract_str("step_name")?,
-        direction: extract_str("direction")?,
-        command_name: extract_str("command_name")?,
-        outcome_id: u32::try_from(extract_u64("outcome_id")?).ok()?,
-        outcome_name: extract_str("outcome_name")?,
-        effect_disposition: extract_str("effect_disposition")?,
-        step_idempotency_key: extract_str("step_idempotency_key")?,
-    })
+    fn parse_u64(&mut self) -> Result<u64, ApplicationClientError> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(ApplicationClientError::InvalidResponse);
+        }
+        let digits = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| ApplicationClientError::InvalidResponse)?;
+        if digits.len() > 1 && digits.starts_with('0') {
+            return Err(ApplicationClientError::InvalidResponse);
+        }
+        digits
+            .parse::<u64>()
+            .map_err(|_| ApplicationClientError::InvalidResponse)
+    }
+
+    fn skip_json_value(&mut self, depth: usize) -> Result<(), ApplicationClientError> {
+        if depth > 16 {
+            return Err(ApplicationClientError::InvalidResponse);
+        }
+        self.skip_ws();
+        match self.peek().ok_or(ApplicationClientError::InvalidResponse)? {
+            b'"' => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    let _ = self.parse_string()?;
+                    self.expect_byte(b':')?;
+                    self.skip_json_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(ApplicationClientError::InvalidResponse),
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_json_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(ApplicationClientError::InvalidResponse),
+                    }
+                }
+            }
+            b't' if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(())
+            }
+            b'f' if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(())
+            }
+            b'n' if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(())
+            }
+            b'-' | b'0'..=b'9' => {
+                if self.peek() == Some(b'-') {
+                    self.pos += 1;
+                }
+                let start = self.pos;
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return Err(ApplicationClientError::InvalidResponse);
+                }
+                if self.peek() == Some(b'.') {
+                    self.pos += 1;
+                    let frac = self.pos;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                    if self.pos == frac {
+                        return Err(ApplicationClientError::InvalidResponse);
+                    }
+                }
+                if matches!(self.peek(), Some(b'e' | b'E')) {
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(b'+' | b'-')) {
+                        self.pos += 1;
+                    }
+                    let exp = self.pos;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                    if self.pos == exp {
+                        return Err(ApplicationClientError::InvalidResponse);
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(ApplicationClientError::InvalidResponse),
+        }
+    }
+
+    fn parse_step_object(&mut self) -> Result<ClientCommittedSagaStep, ApplicationClientError> {
+        self.expect_byte(b'{')?;
+        let mut step_index = None;
+        let mut step_name = None;
+        let mut direction = None;
+        let mut command_name = None;
+        let mut outcome_id = None;
+        let mut outcome_name = None;
+        let mut effect_disposition = None;
+        let mut step_idempotency_key = None;
+
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            return Err(ApplicationClientError::InvalidResponse);
+        }
+        loop {
+            let key = self.parse_string()?;
+            self.expect_byte(b':')?;
+            match key.as_str() {
+                "step_index" => {
+                    step_index = Some(
+                        u16::try_from(self.parse_u64()?)
+                            .map_err(|_| ApplicationClientError::InvalidResponse)?,
+                    );
+                }
+                "step_name" => step_name = Some(self.parse_string()?),
+                "direction" => direction = Some(self.parse_string()?),
+                "command_name" => command_name = Some(self.parse_string()?),
+                "outcome_id" => {
+                    outcome_id = Some(
+                        u32::try_from(self.parse_u64()?)
+                            .map_err(|_| ApplicationClientError::InvalidResponse)?,
+                    );
+                }
+                "outcome_name" => outcome_name = Some(self.parse_string()?),
+                "effect_disposition" => effect_disposition = Some(self.parse_string()?),
+                "step_idempotency_key" => step_idempotency_key = Some(self.parse_string()?),
+                _ => self.skip_json_value(0)?,
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(ApplicationClientError::InvalidResponse),
+            }
+        }
+        Ok(ClientCommittedSagaStep {
+            step_index: step_index.ok_or(ApplicationClientError::InvalidResponse)?,
+            step_name: step_name.ok_or(ApplicationClientError::InvalidResponse)?,
+            direction: direction.ok_or(ApplicationClientError::InvalidResponse)?,
+            command_name: command_name.ok_or(ApplicationClientError::InvalidResponse)?,
+            outcome_id: outcome_id.ok_or(ApplicationClientError::InvalidResponse)?,
+            outcome_name: outcome_name.ok_or(ApplicationClientError::InvalidResponse)?,
+            effect_disposition: effect_disposition
+                .ok_or(ApplicationClientError::InvalidResponse)?,
+            step_idempotency_key: step_idempotency_key
+                .ok_or(ApplicationClientError::InvalidResponse)?,
+        })
+    }
+}
+
+fn parse_step_ledger_json(
+    json_str: &str,
+) -> Result<Vec<ClientCommittedSagaStep>, ApplicationClientError> {
+    let mut cursor = StrictJsonCursor::new(json_str);
+    cursor.expect_byte(b'[')?;
+    cursor.skip_ws();
+    let mut entries = Vec::new();
+    if cursor.peek() == Some(b']') {
+        cursor.pos += 1;
+    } else {
+        loop {
+            entries.push(cursor.parse_step_object()?);
+            cursor.skip_ws();
+            match cursor.peek() {
+                Some(b',') => cursor.pos += 1,
+                Some(b']') => {
+                    cursor.pos += 1;
+                    break;
+                }
+                _ => return Err(ApplicationClientError::InvalidResponse),
+            }
+        }
+    }
+    cursor.skip_ws();
+    if cursor.pos != cursor.bytes.len() {
+        return Err(ApplicationClientError::InvalidResponse);
+    }
+    Ok(entries)
+}
+
+fn decode_mutating_saga_result(
+    result: &ApplicationCommandResult,
+) -> Result<Option<ClientSagaInstanceView>, ApplicationClientError> {
+    decode_saga_command_result(result)
+        .map_err(|_| ApplicationClientError::Client(ClientError::OutcomeUnknown(OutcomeUnknown)))
 }
 
 impl StableApplicationClient {
@@ -376,8 +637,9 @@ impl StableApplicationClient {
         }
         let cmd = ApplicationCommand::new(saga_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
-        let view =
-            decode_saga_command_result(&res)?.ok_or(ApplicationClientError::InvalidResponse)?;
+        let view = decode_mutating_saga_result(&res)?.ok_or(ApplicationClientError::Client(
+            ClientError::OutcomeUnknown(OutcomeUnknown),
+        ))?;
         Ok(ClientStartSagaResult {
             disposition: view.disposition,
             instance: view,
@@ -454,7 +716,7 @@ impl StableApplicationClient {
         let cmd_name = saga_name.map_or_else(|| "__saga_cancel__".to_owned(), str::to_owned);
         let cmd = ApplicationCommand::new(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
-        decode_saga_command_result(&res)
+        decode_mutating_saga_result(&res)
     }
 
     /// Resumes a blocked or failed saga instance with fresh capability authority.
@@ -477,7 +739,7 @@ impl StableApplicationClient {
         let cmd_name = saga_name.map_or_else(|| "__saga_resume__".to_owned(), str::to_owned);
         let cmd = ApplicationCommand::new(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
-        decode_saga_command_result(&res)
+        decode_mutating_saga_result(&res)
     }
 }
 
@@ -509,9 +771,12 @@ impl RiffDbClient {
             .execute_with_retry(&idempotent, attempts, metadata)
             .await
             .map_err(ApplicationClientError::Client)?;
-        let raised = raise_application_command_result(response)?;
-        let view =
-            decode_saga_command_result(&raised)?.ok_or(ApplicationClientError::InvalidResponse)?;
+        let raised = raise_application_command_result(response).map_err(|_| {
+            ApplicationClientError::Client(ClientError::OutcomeUnknown(OutcomeUnknown))
+        })?;
+        let view = decode_mutating_saga_result(&raised)?.ok_or(ApplicationClientError::Client(
+            ClientError::OutcomeUnknown(OutcomeUnknown),
+        ))?;
         Ok(ClientStartSagaResult {
             disposition: view.disposition,
             instance: view,
@@ -584,8 +849,10 @@ impl RiffDbClient {
             .execute_with_retry(&idempotent, attempts, metadata)
             .await
             .map_err(ApplicationClientError::Client)?;
-        let raised = raise_application_command_result(response)?;
-        decode_saga_command_result(&raised)
+        let raised = raise_application_command_result(response).map_err(|_| {
+            ApplicationClientError::Client(ClientError::OutcomeUnknown(OutcomeUnknown))
+        })?;
+        decode_mutating_saga_result(&raised)
     }
 
     /// Resumes a blocked or failed saga instance with fresh capability authority.
@@ -606,8 +873,10 @@ impl RiffDbClient {
             .execute_with_retry(&idempotent, attempts, metadata)
             .await
             .map_err(ApplicationClientError::Client)?;
-        let raised = raise_application_command_result(response)?;
-        decode_saga_command_result(&raised)
+        let raised = raise_application_command_result(response).map_err(|_| {
+            ApplicationClientError::Client(ClientError::OutcomeUnknown(OutcomeUnknown))
+        })?;
+        decode_mutating_saga_result(&raised)
     }
 }
 
@@ -683,5 +952,36 @@ mod tests {
         assert_eq!(view.step_ledger.len(), 2);
         assert_eq!(view.step_ledger[0].direction, "forward");
         assert_eq!(view.step_ledger[1].direction, "compensating");
+    }
+
+    #[test]
+    fn step_ledger_json_parser_decodes_rfc8259_escapes_and_mutating_decode_failure_is_uncertain() {
+        let escaped = r#"[ { "step_index" : 0 , "step_name" : "line1\nline2\t\u0041\uD83D\uDE00" , "direction" : "forward" , "command_name" : "Reserve\"Item" , "outcome_id" : 7 , "outcome_name" : "Ok" , "effect_disposition" : "effectful" , "step_idempotency_key" : "k\\1" } ]"#;
+        let parsed = parse_step_ledger_json(escaped).expect("strict RFC 8259 parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].step_name, "line1\nline2\tA😀");
+        assert_eq!(parsed[0].command_name, "Reserve\"Item");
+        assert_eq!(parsed[0].step_idempotency_key, "k\\1");
+
+        // Malformed entry must fail closed instead of silently dropping entries.
+        assert!(parse_step_ledger_json("[{\"step_index\":0}]").is_err());
+        assert!(parse_step_ledger_json("not-json").is_err());
+
+        // Mutating saga decode failure maps to OutcomeUnknown, not InvalidResponse.
+        let bad_result = ApplicationCommandResult {
+            outcome: Some("SagaStatus".to_owned()),
+            outcome_value: None,
+            commit_sequence: None,
+            contract_version: 1,
+            plan_hash: [0u8; 32],
+            replayed: false,
+            outcome_uri: None,
+        };
+        assert!(matches!(
+            decode_mutating_saga_result(&bad_result),
+            Err(ApplicationClientError::Client(ClientError::OutcomeUnknown(
+                _
+            )))
+        ));
     }
 }

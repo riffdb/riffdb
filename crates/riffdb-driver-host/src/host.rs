@@ -948,6 +948,28 @@ impl DriverHost {
                 completed.insert(index, response);
             }
         }
+        let checkpoint_usize = usize::try_from(checkpoint).unwrap_or(0);
+        let total_usize = usize::try_from(total).unwrap_or(0);
+        for index in checkpoint_usize..total_usize {
+            completed
+                .entry(index)
+                .or_insert_with(|| DriverResponse::Error {
+                    request_id: Some(format!("{prefix}.{index}")),
+                    code: "RDB-UNCERTAIN-0101".to_owned(),
+                    category: "uncertain".to_owned(),
+                    operation: Some(operation.clone()),
+                    symbol_path: Vec::new(),
+                    authorization_diagnostic: None,
+                    contract_lineage: None,
+                    contract_version: None,
+                    trace_id: None,
+                    incident_id: None,
+                    message: "the RiffDB driver batch item terminated unexpectedly".to_owned(),
+                    retryability: "not_retryable".to_owned(),
+                    recovery_action: "resolve_with_same_idempotency_key".to_owned(),
+                    outcome_uncertain: true,
+                });
+        }
         let mut next = usize::try_from(checkpoint).unwrap_or(0);
         while completed
             .get(&next)
