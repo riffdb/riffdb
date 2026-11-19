@@ -359,6 +359,7 @@ pub struct Observability {
     online_retention_watermark_sequence: AtomicU64,
     metrics: MetricRegistry,
     traces: TraceCollector,
+    retain_traces: bool,
     health: HealthRegistry,
     defect_budget: Mutex<DefectBudget>,
     defect_clock: Arc<dyn DefectClock>,
@@ -371,6 +372,17 @@ impl Observability {
         trace_capacity: usize,
     ) -> Result<Self, ObservabilityBuildError> {
         Self::with_defect_clock(incident_ids, trace_capacity, Arc::new(SystemDefectClock))
+    }
+
+    /// Creates a production observability hub that emits redacted tracing
+    /// events directly to the global subscriber without retaining them in an
+    /// undrained in-memory `TraceCollector` buffer (F-190).
+    pub fn new_production(
+        incident_ids: Arc<dyn IncidentIdSource>,
+    ) -> Result<Self, ObservabilityBuildError> {
+        let mut hub = Self::with_defect_clock(incident_ids, 1, Arc::new(SystemDefectClock))?;
+        hub.retain_traces = false;
+        Ok(hub)
     }
 
     /// Creates the integration against an injected defect clock, so a test can
@@ -413,6 +425,7 @@ impl Observability {
             online_retention_watermark_sequence: AtomicU64::new(0),
             metrics: MetricRegistry::new(),
             traces,
+            retain_traces: true,
             health: HealthRegistry::new(),
             defect_budget: Mutex::new(DefectBudget::new(defect_clock.now())),
             defect_clock,
@@ -665,7 +678,7 @@ impl Observability {
     }
 
     fn record_trace(&self, record: TraceRecord) {
-        if !self.traces.record(record) {
+        if self.retain_traces && !self.traces.record(record) {
             self.metrics.increment(MetricKey::TelemetryDropped);
         }
         crate::tracing_layer::emit(record);

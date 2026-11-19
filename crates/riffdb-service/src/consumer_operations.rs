@@ -890,6 +890,8 @@ pub enum EventConsumerLeaseValidation {
 pub enum EventConsumerPortError {
     /// Bounded durable operation was unavailable.
     Unavailable,
+    /// Durable commit status could not be distinguished from rollback.
+    OutcomeUnknown,
     /// Exact identity or durable semantic evidence disagreed.
     Integrity,
 }
@@ -1445,6 +1447,9 @@ async fn inspect_consumer(
             begun.initial_authorization().operation(),
             InternalDefect::ProofMismatch,
         )),
+        Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
+            Err(PublicError::outcome_unknown().into())
+        }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
@@ -1711,6 +1716,9 @@ async fn submit_consumer_mutation(
     let receipt = permit.submit(request).map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(response)) => Ok(response),
+        Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
+            Err(PublicError::outcome_unknown().into())
+        }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
@@ -1774,6 +1782,9 @@ async fn submit_protected_consumer_lease(
         .map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(response)) => Ok(response),
+        Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
+            Err(PublicError::outcome_unknown().into())
+        }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
@@ -1843,6 +1854,9 @@ async fn submit_protected_consumer_resolution(
     let receipt = permit.submit(request).map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(response)) => Ok(response),
+        Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
+            Err(PublicError::outcome_unknown().into())
+        }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }

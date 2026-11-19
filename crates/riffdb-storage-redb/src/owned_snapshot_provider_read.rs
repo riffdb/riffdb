@@ -153,6 +153,7 @@ impl RedbOwnedSnapshot {
         records
             .try_reserve_exact(wanted)
             .map_err(|_| super::storage_error(riffdb_storage_api::StorageErrorKind::Unavailable))?;
+        let mut encoded_bytes = 0usize;
         let mut has_more = false;
         for row in bytes.iter() {
             let (physical_key, encoded) = &**row;
@@ -173,6 +174,19 @@ impl RedbOwnedSnapshot {
                 return Err(super::corrupt());
             }
             let charge = EncodedContentCharge::new(encoded.len()).ok_or_else(super::corrupt)?;
+            let next_bytes = encoded_bytes
+                .checked_add(charge.get())
+                .ok_or_else(super::corrupt)?;
+            if next_bytes > riffdb_storage_api::MAX_SCAN_PAGE_BYTES {
+                if records.is_empty() {
+                    return Err(super::storage_error(
+                        riffdb_storage_api::StorageErrorKind::LimitExceeded,
+                    ));
+                }
+                has_more = true;
+                break;
+            }
+            encoded_bytes = next_bytes;
             records.push(EncodedPageItem::new((*record).clone(), charge));
         }
         drop(bytes);

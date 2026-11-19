@@ -99,7 +99,7 @@ fn query_projection<S: CatalogRepository + ProjectionQueryReader + Clone>(
     let schema = registry
         .get(request.identity())
         .cloned()
-        .ok_or(ProjectionPortError::Integrity)?;
+        .ok_or(ProjectionPortError::NotFound)?;
     let continuation = request
         .continuation()
         .map(|continuation| lower_continuation(&schema, &request, continuation))
@@ -355,10 +355,11 @@ const fn map_projection_error(error: ProjectionCoreError) -> ProjectionPortError
     match error.kind() {
         ProjectionCoreErrorKind::StorageUnavailable
         | ProjectionCoreErrorKind::CommitStatusUnknown
-        | ProjectionCoreErrorKind::WaiterCapacityExceeded => ProjectionPortError::Unavailable,
-        ProjectionCoreErrorKind::Integrity
-        | ProjectionCoreErrorKind::LimitExceeded
-        | ProjectionCoreErrorKind::GenerationExhausted => ProjectionPortError::Integrity,
+        | ProjectionCoreErrorKind::WaiterCapacityExceeded
+        | ProjectionCoreErrorKind::LimitExceeded => ProjectionPortError::Unavailable,
+        ProjectionCoreErrorKind::Integrity | ProjectionCoreErrorKind::GenerationExhausted => {
+            ProjectionPortError::Integrity
+        }
     }
 }
 

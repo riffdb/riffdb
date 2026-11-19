@@ -361,7 +361,10 @@ impl OutcomeSchema {
                 command_id,
                 outcome_id: id,
             })
-            || payload.fields().iter().any(|field| field.name() == "type")
+            || payload
+                .fields()
+                .iter()
+                .any(|field| matches!(field.name(), "type" | "outcome"))
         {
             return Err(IrValidationError::InvalidName { kind: "outcome" });
         }
@@ -2877,14 +2880,19 @@ fn validate_command_decisions(
                                 });
                             }
                         }
-                        if let Some(target) = instruction_target_binding(instruction)
-                            && bindings[target.get() as usize].mode()
-                                == BindingMode::ObserveOrInitialize
-                            && target != decision.binding()
-                        {
-                            return Err(IrValidationError::InvalidDependency {
-                                reason: "decision apply arm finalizes another decision binding",
-                            });
+                        if let Some(target) = instruction_target_binding(instruction) {
+                            let target_binding = bindings.get(target.get() as usize).ok_or(
+                                IrValidationError::InvalidReference {
+                                    kind: "decision apply target binding",
+                                },
+                            )?;
+                            if target_binding.mode() == BindingMode::ObserveOrInitialize
+                                && target != decision.binding()
+                            {
+                                return Err(IrValidationError::InvalidDependency {
+                                    reason: "decision apply arm finalizes another decision binding",
+                                });
+                            }
                         }
                     }
                     let mut stream = instructions.clone();
@@ -5736,7 +5744,14 @@ fn validate_declared_constructions(
         Ok(())
     };
     for binding in bindings {
-        if let Some(failure) = &binding.failure {
+        for failure in [
+            binding.failure.as_ref(),
+            binding.restriction_failure.as_ref(),
+            binding.cascade_failure.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             validate_outcome(failure, false)?;
         }
     }
@@ -5964,7 +5979,14 @@ fn validate_collection_expression_uses(
         for expression in binding.key_expressions() {
             reject(*expression)?;
         }
-        if let Some(failure) = binding.failure() {
+        for failure in [
+            binding.failure(),
+            binding.restriction_failure(),
+            binding.cascade_failure(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             reject_outcome(failure)?;
         }
     }
@@ -7211,7 +7233,14 @@ fn validate_read_dependencies(
         for initialized in binding.initializer() {
             include(initialized.expression())?;
         }
-        if let Some(failure) = &binding.failure {
+        for failure in [
+            binding.failure.as_ref(),
+            binding.restriction_failure.as_ref(),
+            binding.cascade_failure.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             for field in &failure.payload.fields {
                 include(field.expression)?;
             }
@@ -7480,7 +7509,14 @@ fn validate_command_expression_reachability(
             roots.extend(selection.prefix_expressions().iter().copied());
         }
         roots.extend(binding.initializer.iter().map(|field| field.expression()));
-        if let Some(failure) = &binding.failure {
+        for failure in [
+            binding.failure.as_ref(),
+            binding.restriction_failure.as_ref(),
+            binding.cascade_failure.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             roots.extend(failure.payload.fields.iter().map(|field| field.expression));
         }
     }
@@ -7700,7 +7736,14 @@ fn validate_idempotency(
         for initialized in binding.initializer() {
             collect(initialized.expression())?;
         }
-        if let Some(failure) = &binding.failure {
+        for failure in [
+            binding.failure.as_ref(),
+            binding.restriction_failure.as_ref(),
+            binding.cascade_failure.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             for field in &failure.payload.fields {
                 collect(field.expression)?;
             }

@@ -268,9 +268,10 @@ pub(crate) async fn reconcile_multi_database_inventory(
     }
 
     let mut added_aliases = Vec::with_capacity(prepared_additions.len());
-    for graph in prepared_additions {
+    let mut pending_additions = prepared_additions.into_iter();
+    while let Some(graph) = pending_additions.next() {
         let alias = graph.alias.clone();
-        install_provisioned_database_graph(
+        if let Err(err) = install_provisioned_database_graph(
             graph,
             routes,
             hosted_mcp,
@@ -278,7 +279,15 @@ pub(crate) async fn reconcile_multi_database_inventory(
             graphs,
             monitors,
             event_sender,
-        )?;
+        ) {
+            for remaining in pending_additions {
+                if let Some(remaining_graph) = remaining.graph {
+                    let _ = remaining_graph.begin_transport_shutdown();
+                    let _ = remaining_graph.shutdown().await;
+                }
+            }
+            return Err(err);
+        }
         added_aliases.push(alias);
     }
 
@@ -615,18 +624,19 @@ async fn deprovision_database_alias(
         return Err(InventoryReloadError::RouteMutationFailed);
     };
 
-    routes
-        .remove(alias)
-        .map_err(|_| InventoryReloadError::RouteMutationFailed)?;
-    if let Some(hosted) = hosted_mcp.as_ref() {
-        hosted
-            .remove(alias)
-            .map_err(|_| InventoryReloadError::RouteMutationFailed)?;
+    let mut route_error = Ok(());
+    if routes.remove(alias).is_err() {
+        route_error = Err(InventoryReloadError::RouteMutationFailed);
     }
-    if let Some(hosted) = hosted_http.as_ref() {
-        hosted
-            .remove(alias)
-            .map_err(|_| InventoryReloadError::RouteMutationFailed)?;
+    if let Some(hosted) = hosted_mcp.as_ref()
+        && hosted.remove(alias).is_err()
+    {
+        route_error = Err(InventoryReloadError::RouteMutationFailed);
+    }
+    if let Some(hosted) = hosted_http.as_ref()
+        && hosted.remove(alias).is_err()
+    {
+        route_error = Err(InventoryReloadError::RouteMutationFailed);
     }
 
     crate::hibernation::prepare_for_offline_or_shutdown(generation);
@@ -658,7 +668,7 @@ async fn deprovision_database_alias(
             clean_close = Err(InventoryReloadError::DeprovisionFailed);
         }
     }
-    clean_close
+    route_error.and(clean_close)
 }
 
 async fn stop_and_shutdown_graph(mut generation: MultiDatabaseGraph) {

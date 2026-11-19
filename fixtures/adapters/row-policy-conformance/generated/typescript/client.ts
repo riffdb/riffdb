@@ -1080,10 +1080,32 @@ function applyLivePatch<T>(current: T | undefined, update: Extract<LiveQueryUpda
   }
   return { ...root, [update.resultField]: records } as T;
 }
+function liveValueEquals(actual: unknown, expected: unknown): boolean {
+  if (Object.is(actual, expected)) return true;
+  if (actual instanceof Uint8Array && expected instanceof Uint8Array) {
+    if (actual.length !== expected.length) return false;
+    for (let index = 0; index < actual.length; index += 1) {
+      if (actual[index] !== expected[index]) return false;
+    }
+    return true;
+  }
+  if (actual instanceof Date && expected instanceof Date) {
+    return Object.is(actual.getTime(), expected.getTime());
+  }
+  if (typeof actual === "object" && actual !== null && typeof expected === "object" && expected !== null && !Array.isArray(actual) && !Array.isArray(expected)) {
+    const actualRecord = actual as Record<string, unknown>;
+    const expectedRecord = expected as Record<string, unknown>;
+    const actualKeys = Object.keys(actualRecord);
+    const expectedKeys = Object.keys(expectedRecord);
+    if (actualKeys.length !== expectedKeys.length) return false;
+    return actualKeys.every((k) => Object.prototype.hasOwnProperty.call(expectedRecord, k) && liveValueEquals(actualRecord[k], expectedRecord[k]));
+  }
+  return false;
+}
 function liveKeyMatches(value: unknown, key: Readonly<Record<string, unknown>>): boolean {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  return Object.entries(key).every(([name, expected]) => Object.is(record[name], expected));
+  return Object.entries(key).every(([name, expected]) => liveValueEquals(record[name], expected));
 }
 async function* applicationSseRelay<T>(authorized: () => Promise<boolean>, updates: AsyncIterable<LiveQueryUpdate<T>>): AsyncIterable<string> {
   try {

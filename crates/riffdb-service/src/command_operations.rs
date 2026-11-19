@@ -3039,9 +3039,15 @@ async fn finish_failure_with_link(
         // ADR-0205 Decision 7: preserve the terminal-audit append's exact cause
         // instead of replacing it with an unconditional subsystem cause.
         service.note_audit_failure_with_cause(begun.operation(), audit_failure.cause());
-        // Never rewrite a typed capacity rejection into storage_unavailable:
-        // the audit append failed because the same saturated channel is full.
-        if is_capacity_overload(&failure) {
+        // Never rewrite a typed capacity rejection or non-retryable internal
+        // defect into retryable storage_unavailable: when a command triggers a
+        // coordinator stop, the terminal audit append fails for the same reason
+        // and rewriting it to Retry creates deterministic client crash loops.
+        if is_capacity_overload(&failure)
+            || failure
+                .public_error()
+                .is_some_and(|error| error.kind() == PublicErrorKind::InternalDefect)
+        {
             return failure;
         }
         return if terminal.audit_failure_is_outcome_unknown() {
@@ -3097,6 +3103,7 @@ fn evaluation_error(
 ) -> ServiceFailure {
     match error {
         EvaluationError::Arithmetic => invalid_root(ValidationCode::OutOfRange).into(),
+        EvaluationError::InvalidInput => invalid_root(ValidationCode::InvalidValue).into(),
         EvaluationError::Integrity => {
             service.internal_failure(operation, InternalDefect::ProofMismatch)
         }
@@ -3146,6 +3153,7 @@ fn map_authoritative_error(
         AuthoritativeReadError::ContractMismatch {
             active_contract_version,
         } => PublicError::contract_mismatch(active_contract_version).into(),
+        AuthoritativeReadError::InvalidInput => invalid_root(ValidationCode::InvalidValue).into(),
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             service.internal_failure(operation, InternalDefect::LowerIntegrity)
         }

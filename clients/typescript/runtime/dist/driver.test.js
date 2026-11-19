@@ -490,7 +490,7 @@ test("generated reactive facade retains cursors and lease evidence on one sessio
             consumerName: "ticket-worker",
         };
         const controller = new AbortController();
-        const iterator = transport.consumeEventStream(request, { batchLimit: 4, inFlightLimit: 8, leaseSeconds: 90, maximumWaitMs: 1, signal: controller.signal })[Symbol.asyncIterator]();
+        const iterator = transport.consumeEventStream(request, { batchLimit: 4, inFlightLimit: 8, leaseSeconds: 90, maximumWaitMs: 5_000, signal: controller.signal })[Symbol.asyncIterator]();
         const first = await iterator.next();
         assert.equal(first.value?.events[0]?.event.title, "Cannot sign in");
         const delivery = first.value?.events[0];

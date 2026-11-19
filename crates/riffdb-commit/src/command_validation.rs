@@ -1435,7 +1435,7 @@ pub(super) fn validate_transaction_current_command_parts(
                     CandidateValidationRejection::CommitCheckArithmeticFault,
                 ));
             }
-            Err(EvaluationError::Integrity) => {
+            Err(EvaluationError::Integrity | EvaluationError::InvalidInput) => {
                 return Err(CommandValidationError::integrity());
             }
         }
@@ -2570,7 +2570,7 @@ fn evaluate_active_invariants(
             Ok(CanonicalValue::Bool(false)) => {
                 return Ok(Some(CandidateValidationRejection::CommitCheckRejected));
             }
-            Ok(_) | Err(EvaluationError::Integrity) => {
+            Ok(_) | Err(EvaluationError::Integrity | EvaluationError::InvalidInput) => {
                 return Err(CommandValidationError::integrity());
             }
             Err(EvaluationError::Arithmetic) => {

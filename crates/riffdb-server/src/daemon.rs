@@ -917,19 +917,43 @@ async fn run_server(
                 let operation_id = request.operation_id();
                 let mut retained_target_history_incarnation = None;
                 if validate_current_source {
-                    let current = promoted_startup
-                        .take()
-                        .map(Ok)
-                        .unwrap_or_else(|| {
-                            open_redb_startup_with_extent_profile(
-                                config.database_path(),
-                                startup_inputs.clone(),
-                                &database_ids,
-                                config.redb_commit_profile(),
-                                config.limits().extent_profile(),
+                    let current = match promoted_startup.take().map(Ok).unwrap_or_else(|| {
+                        open_redb_startup_with_extent_profile(
+                            config.database_path(),
+                            startup_inputs.clone(),
+                            &database_ids,
+                            config.redb_commit_profile(),
+                            config.limits().extent_profile(),
+                        )
+                    }) {
+                        Ok(current) => current,
+                        Err(source)
+                            if recovery_backup_available
+                                && startup_failure_allows_recovery(&source) =>
+                        {
+                            maintenance_lifecycle
+                                .enter_recovery_mode()
+                                .map_err(|_| DaemonError::MaintenanceDriver)?;
+                            return run_recovery_until_ready(
+                                &config,
+                                started_at,
+                                transport,
+                                lifecycle,
+                                Arc::clone(&maintenance_lifecycle),
+                                maintenance,
+                                &mut maintenance_receiver,
+                                &mut process_signal,
+                                &identifiers,
+                                &recovery,
                             )
-                        })
-                        .map_err(DaemonError::Startup)?;
+                            .await;
+                        }
+                        Err(source) => {
+                            lifecycle.stop();
+                            transport.drain_after_signal().await?;
+                            return Err(DaemonError::Startup(source));
+                        }
+                    };
                     if receipt.source_database_id() != Some(current.database_id()) {
                         drop(current);
                         lifecycle.stop();
@@ -6354,7 +6378,8 @@ pub(crate) fn ensure_auto_issued_tls_files(
         && ca_cert_path.exists()
         && ca_key_path.exists()
         && client_ca_path.is_none_or(Path::exists)
-        && load_tls_snapshot(cert_path, key_path, client_ca_path, expected_identity).is_ok();
+        && load_tls_snapshot(cert_path, key_path, client_ca_path, expected_identity).is_ok()
+        && verify_auto_issued_cert_not_expired(cert_path, ca_cert_path).is_ok();
     if existing_valid {
         return Ok(());
     }
@@ -6611,6 +6636,41 @@ pub(crate) fn transport_file_identity(
         #[cfg(unix)]
         inode: metadata.ino(),
     })
+}
+
+fn verify_auto_issued_cert_not_expired(
+    cert_path: &Path,
+    ca_cert_path: &Path,
+) -> Result<(), DaemonError> {
+    let (cert_bytes, _) = read_transport_file(cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)?;
+    let (ca_bytes, _) = read_transport_file(ca_cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)?;
+    let mut cert_reader = io::Cursor::new(&cert_bytes);
+    let cert_der = CertificateDer::pem_reader_iter(&mut cert_reader)
+        .next()
+        .ok_or(DaemonError::TlsConfiguration)?
+        .map_err(|_| DaemonError::TlsConfiguration)?;
+    let mut ca_reader = io::Cursor::new(&ca_bytes);
+    let ca_der = CertificateDer::pem_reader_iter(&mut ca_reader)
+        .next()
+        .ok_or(DaemonError::TlsConfiguration)?
+        .map_err(|_| DaemonError::TlsConfiguration)?;
+    let end_entity =
+        webpki::EndEntityCert::try_from(&cert_der).map_err(|_| DaemonError::TlsConfiguration)?;
+    let anchor =
+        webpki::anchor_from_trusted_cert(&ca_der).map_err(|_| DaemonError::TlsConfiguration)?;
+    let now = tokio_rustls::rustls::pki_types::UnixTime::now();
+    end_entity
+        .verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &[anchor],
+            &[],
+            now,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|_| DaemonError::TlsConfiguration)
 }
 
 fn verify_certificate_identity(

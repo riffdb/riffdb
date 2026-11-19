@@ -382,6 +382,14 @@ pub(super) fn push_exact_index_prefix_value(
         (
             riffdb_contract_ir::IndexFieldEncodingV1::Canonical,
             KeyComponentCodecV1::Canonical,
+            CanonicalValue::U64(raw),
+        ) if component.value_type().tag() == riffdb_contract_ir::ValueTypeTag::I64 => {
+            let signed = i64::try_from(*raw).map_err(|_| QueryExecutionError::InvalidProgram)?;
+            CanonicalValue::I64(signed)
+        }
+        (
+            riffdb_contract_ir::IndexFieldEncodingV1::Canonical,
+            KeyComponentCodecV1::Canonical,
             value,
         ) => value.clone(),
         (

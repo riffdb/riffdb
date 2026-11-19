@@ -101,7 +101,9 @@ impl ForwardEntityShimV1 {
                     Err(EvaluationError::Arithmetic) => {
                         return Err(ForwardShimError::Arithmetic);
                     }
-                    Err(EvaluationError::Integrity) => return Err(ForwardShimError::Integrity),
+                    Err(EvaluationError::Integrity | EvaluationError::InvalidInput) => {
+                        return Err(ForwardShimError::Integrity);
+                    }
                 }
             }
         }
@@ -114,7 +116,9 @@ impl ForwardEntityShimV1 {
                     Err(EvaluationError::Arithmetic) => {
                         return Err(ForwardShimError::Arithmetic);
                     }
-                    Err(EvaluationError::Integrity) => return Err(ForwardShimError::Integrity),
+                    Err(EvaluationError::Integrity | EvaluationError::InvalidInput) => {
+                        return Err(ForwardShimError::Integrity);
+                    }
                 };
                 fields.insert(*field_id, value);
             }

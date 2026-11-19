@@ -508,15 +508,37 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         let target_format_marker = crate::durable_format_marker_path(&self.database_file);
+        let target_journal = crate::journal::journal_path(&self.database_file);
+        let stage_journal = crate::journal::journal_path(&stage);
+        let stage_has_journal = stage_journal.try_exists().map_err(io_unavailable)?;
         self.hit(RedbMaintenanceFailpoint::BeforeTargetPublication, false)?;
-        remove_regular_file_if_present(&target_format_marker)?;
-        remove_regular_file_if_present(&crate::journal::journal_path(&self.database_file))?;
+        // Remove predecessor journal extents (including sealed/sealing/recycled
+        // extents so the successor's generation-1 journal can never collide with
+        // leftover sealed extents, F-130) and replace the database + marker
+        // atomically without unlinking the marker first (F-131).
+        remove_regular_file_if_present(&target_journal)?;
         remove_regular_file_if_present(&crate::journal::checkpoint_journal_path(
             &self.database_file,
         ))?;
+        remove_regular_file_if_present(&crate::journal::sealing_journal_path(&self.database_file))?;
+        remove_regular_file_if_present(&crate::journal::recycled_journal_path(
+            &self.database_file,
+        ))?;
         remove_regular_file_if_present(&crate::journal::spare_journal_path(&self.database_file))?;
+        crate::backup::remove_sealed_extents_beside(&self.database_file)?;
+        remove_regular_file_if_present(&crate::journal::checkpoint_journal_path(&stage))?;
+        remove_regular_file_if_present(&crate::journal::sealing_journal_path(&stage))?;
+        remove_regular_file_if_present(&crate::journal::recycled_journal_path(&stage))?;
+        remove_regular_file_if_present(&crate::journal::spare_journal_path(&stage))?;
+        crate::backup::remove_sealed_extents_beside(&stage)?;
         self.database_parent_guard.sync()?;
         fs::rename(&stage, &self.database_file).map_err(io_unavailable)?;
+        // Move the stage's clean-close journal into place (F-142) so no 320 MiB
+        // stage journal leaks and the post-cutover open can verify the clean-close
+        // journal boundary.
+        if stage_has_journal {
+            fs::rename(&stage_journal, &target_journal).map_err(io_unavailable)?;
+        }
         fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
         let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
         let stage_has_locator = stage_locator.try_exists().map_err(io_unavailable)?;
@@ -557,6 +579,7 @@ impl RedbMaintenanceStorage {
         remove_regular_file_if_present(&stage_copying)?;
         crate::store::discard_replaced_derived_sidecar(&stage)?;
         crate::locator_snapshot::discard_locator_snapshot_files(&stage);
+        crate::backup::remove_sealed_extents_beside(&stage)?;
         for owned in crate::store::owned_store_files(&stage) {
             remove_regular_file_if_present(&owned)?;
         }

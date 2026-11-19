@@ -461,12 +461,7 @@ impl FollowerReceiver {
                     })
                     .await
                 {
-                    Some(Ok(Ok(source))) => {
-                        if let Some(coord) = self.auto_failover.as_mut() {
-                            coord.record_primary_activity(Instant::now().into());
-                        }
-                        source
-                    }
+                    Some(Ok(Ok(source))) => source,
                     Some(Ok(Err(error))) => {
                         if transient(error) {
                             self.owner = Some(owner);

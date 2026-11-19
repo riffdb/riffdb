@@ -131,7 +131,9 @@ Any `direct_tls` listener (`[server.application_listener]`,
 `[server.mcp_listener]`, or `[server.http_listener]`) may enable native mutual
 TLS by setting `client_ca_certificate = "/etc/riffdb/client-ca.pem"` and/or
 automatic X.509 v3 certificate provisioning by setting `auto_issue = true` (with
-optional `ca_certificate`, `ca_private_key`, and `validity_days`). Operators can
+optional `ca_certificate`, `ca_private_key`, and `validity_days`; startup verifies
+existing auto-issued certificates against the current wall clock and reissues
+expired certificates automatically). Operators can
 also generate complete CA, SAN-bound server, and client mTLS bundles offline
 with `riffdb tls issue --out-dir <DIR> --endpoint https://<host>:<port> --issue-client`.
 When `client_ca_certificate` names a separate file from `ca_certificate`,

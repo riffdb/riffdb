@@ -1360,7 +1360,9 @@ pub(crate) fn derive_historical_partition(
         &values,
     )
     .map_err(|error| match error {
-        EvaluationError::Arithmetic | EvaluationError::Integrity => {
+        EvaluationError::Arithmetic
+        | EvaluationError::InvalidInput
+        | EvaluationError::Integrity => {
             CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence)
         }
     })?;

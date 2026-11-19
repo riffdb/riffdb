@@ -1554,6 +1554,8 @@ impl ContractBundle {
             .into());
         }
         validate_commands_against_workflows(&commands, &workflows)?;
+        validate_saga_plans_against_commands(&schema, &commands)?;
+        validate_operational_index_layouts(&schema)?;
         if commands.iter().any(|command| {
             command.required_capability().lineage() != &lineage
                 || command.required_capability().command_id() != command.command_id()
@@ -1792,6 +1794,67 @@ impl ContractBundle {
                 .bind_checked(self.lineage.clone(), projection.plan_hash())
         })
     }
+}
+
+fn validate_saga_plans_against_commands(
+    schema: &SchemaIr,
+    commands: &[CommandPlan],
+) -> Result<(), IrValidationError> {
+    for saga in schema.saga_plans() {
+        for step in saga.steps() {
+            let forward = commands
+                .binary_search_by_key(
+                    &step.forward_command().command_id(),
+                    CommandPlan::command_id,
+                )
+                .ok()
+                .map(|idx| &commands[idx])
+                .ok_or(IrValidationError::InvalidReference {
+                    kind: "saga step forward command",
+                })?;
+            if let Some(compensation) = step.compensation()
+                && commands
+                    .binary_search_by_key(&compensation.command_id(), CommandPlan::command_id)
+                    .is_err()
+            {
+                return Err(IrValidationError::InvalidReference {
+                    kind: "saga step compensation command",
+                });
+            }
+            for branch in step.branches() {
+                if forward
+                    .outcomes()
+                    .iter()
+                    .all(|outcome| outcome.id() != branch.outcome_id())
+                {
+                    return Err(IrValidationError::InvalidReference {
+                        kind: "saga step outcome branch",
+                    });
+                }
+            }
+            for outcome in forward.outcomes() {
+                if step
+                    .branches()
+                    .binary_search_by_key(&outcome.id(), |branch| branch.outcome_id())
+                    .is_err()
+                {
+                    return Err(IrValidationError::InvalidReference {
+                        kind: "saga step missing outcome branch",
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_operational_index_layouts(schema: &SchemaIr) -> Result<(), IrValidationError> {
+    for entity in schema.entities() {
+        for index in entity.indexes() {
+            let _ = crate::compute_index_layout_epoch_v1(schema, entity, index)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_commands_against_workflows(

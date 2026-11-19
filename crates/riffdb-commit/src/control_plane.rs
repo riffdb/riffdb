@@ -1709,10 +1709,12 @@ fn classify_write_error(
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> ControlPlaneExecutionError {
     match error.kind() {
-        StorageErrorKind::Unavailable => ControlPlaneExecutionError {
-            kind: ControlPlaneExecutionErrorKind::StorageUnavailable,
-            detail: ControlPlaneExecutionErrorDetail::Storage(error),
-        },
+        StorageErrorKind::Unavailable | StorageErrorKind::LimitExceeded => {
+            ControlPlaneExecutionError {
+                kind: ControlPlaneExecutionErrorKind::StorageUnavailable,
+                detail: ControlPlaneExecutionErrorDetail::Storage(error),
+            }
+        }
         StorageErrorKind::CommitStatusUnknown => {
             lifecycle.fence();
             ControlPlaneExecutionError {
@@ -1722,7 +1724,6 @@ fn classify_write_error(
         }
         StorageErrorKind::CorruptData
         | StorageErrorKind::IncompatibleFormat
-        | StorageErrorKind::LimitExceeded
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned => {

@@ -826,6 +826,8 @@ pub enum AuthoritativeReadError {
     },
     /// A lower continuation or frozen fence no longer denotes a valid page.
     InvalidContinuation,
+    /// Request parameters or partition scope cannot be satisfied by this read.
+    InvalidInput,
     /// Cancellation was observed while waiting for read-path admission.
     Cancelled,
     /// The absolute request deadline elapsed before the read completed admission.
@@ -1298,6 +1300,8 @@ pub trait AuthoritativeReadPort: Send + Sync {
 pub enum ProjectionPortError {
     /// Projection state could not complete a bounded read or wait.
     Unavailable,
+    /// Requested projection identity is not present in the active catalog.
+    NotFound,
     /// Checked projection identity or state failed integrity.
     Integrity,
 }

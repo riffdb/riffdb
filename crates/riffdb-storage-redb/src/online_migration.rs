@@ -329,7 +329,10 @@ impl RedbOnlineMigrationController {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let stage_path = maintenance.online_contract_migration_stage_path(operation_id)?;
-        let target_phase = if current.backup_name().is_none() || !stage_path.is_file() {
+        let target_phase = if current.backup_name().is_none()
+            || current.stage_identity().is_none()
+            || !stage_path.is_file()
+        {
             OnlineMigrationPhaseV1::Snapshotting
         } else {
             let store =

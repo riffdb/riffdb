@@ -175,6 +175,7 @@ async fn resolve_admission_head_floor(
         Ok(Ok(Err(
             AuthoritativeReadError::HistoryPruned
             | AuthoritativeReadError::Integrity
+            | AuthoritativeReadError::InvalidInput
             | AuthoritativeReadError::InvalidContinuation,
         )))
         | Ok(Err(PortDriverStopped)) => {

@@ -2503,6 +2503,7 @@ impl<'a> Planner<'a> {
                 .enumerate()
             {
                 let entity = self.catalog.entity(source.entity()).ok_or_else(internal)?;
+                validate_supported_predicate_expression(&source_ast.predicate)?;
                 let comparisons = comparisons(&source_ast.predicate.value);
                 let ordinary_comparisons = comparisons
                     .iter()
@@ -2693,6 +2694,7 @@ impl<'a> Planner<'a> {
                     .entity(binding.entity.value.as_str())
                     .ok_or_else(internal)?,
             };
+            validate_supported_predicate_expression(&binding.predicate)?;
             let comparisons = comparisons(&binding.predicate.value);
             let per_binding_maximum = maximum_rows(binding, self.document)?;
             let expansion_bounds = binding
@@ -4253,30 +4255,47 @@ fn compile_projected_table_access(
                     None,
                 ));
             }
-            for (idx, term) in binding.order.iter().enumerate() {
-                let Some(field) = path_field(&term.path.value) else {
-                    return Err(one(
-                        PlannerDiagnosticCode::Unordered,
-                        term.path.span,
-                        vec![projection_name.clone()],
-                        "invalid event projection order field",
-                        None,
-                    ));
-                };
-                let valid_prefix = group_keys.get(idx).map(String::as_str) == Some(field)
-                    || group_keys
-                        .get(eq_prefix_len.saturating_add(idx))
+            if !binding.order.is_empty() {
+                let mut order_fields = Vec::with_capacity(binding.order.len());
+                for term in &binding.order {
+                    let Some(field) = path_field(&term.path.value) else {
+                        return Err(one(
+                            PlannerDiagnosticCode::Unordered,
+                            term.path.span,
+                            vec![projection_name.clone()],
+                            "invalid event projection order field",
+                            None,
+                        ));
+                    };
+                    if term.direction.value != Direction::Ascending || term.null_placement.is_some()
+                    {
+                        return Err(one(
+                            PlannerDiagnosticCode::Unordered,
+                            term.path.span,
+                            vec![projection_name.clone(), field.to_owned()],
+                            "event projection order by must match group_by prefix in ascending order",
+                            None,
+                        ));
+                    }
+                    order_fields.push(field);
+                }
+                let matches_full_prefix = group_keys.len() >= order_fields.len()
+                    && group_keys[..order_fields.len()]
+                        .iter()
                         .map(String::as_str)
-                        == Some(field);
-                if !valid_prefix
-                    || term.direction.value != Direction::Ascending
-                    || term.null_placement.is_some()
-                {
+                        .eq(order_fields.iter().copied());
+                let matches_post_eq_prefix = group_keys.len()
+                    >= eq_prefix_len.saturating_add(order_fields.len())
+                    && group_keys[eq_prefix_len..eq_prefix_len.saturating_add(order_fields.len())]
+                        .iter()
+                        .map(String::as_str)
+                        .eq(order_fields.iter().copied());
+                if !matches_full_prefix && !matches_post_eq_prefix {
                     return Err(one(
                         PlannerDiagnosticCode::Unordered,
-                        term.path.span,
-                        vec![projection_name.clone(), field.to_owned()],
-                        "event projection order by must match group_by prefix in ascending order",
+                        binding.order[0].path.span,
+                        vec![projection_name.clone(), order_fields[0].to_owned()],
+                        "event projection order by must match a contiguous group_by prefix in ascending order",
                         None,
                     ));
                 }
@@ -4981,7 +5000,11 @@ fn predicate_operator(
 
 fn literal_compatible(value_type: &ValueType, literal: &Literal) -> bool {
     match literal {
-        Literal::Unsigned(_) => matches!(value_type.tag(), ValueTypeTag::U64 | ValueTypeTag::I64),
+        Literal::Unsigned(raw) => match value_type.tag() {
+            ValueTypeTag::U64 => raw.parse::<u64>().is_ok(),
+            ValueTypeTag::I64 => raw.parse::<i64>().is_ok(),
+            _ => false,
+        },
         Literal::String(_) => value_type.tag() == ValueTypeTag::String,
         Literal::Boolean(_) => value_type.tag() == ValueTypeTag::Bool,
         Literal::Null => value_type.is_optional(),
@@ -5238,6 +5261,65 @@ fn candidate_index_is_complete_prefix(
         return false;
     };
     has_terminal || order_start < index.fields().len()
+}
+
+fn validate_supported_predicate_expression(
+    expression: &riffdb_riffql_syntax::Spanned<Expression>,
+) -> Result<(), PlannerDiagnostics> {
+    match &expression.value {
+        Expression::Binary {
+            operator,
+            left,
+            right,
+        } => {
+            if operator.value == BinaryOperator::And {
+                validate_supported_predicate_expression(left)?;
+                validate_supported_predicate_expression(right)?;
+                Ok(())
+            } else if operator.value == BinaryOperator::Or {
+                Err(one(
+                    PlannerDiagnosticCode::Unindexed,
+                    operator.span,
+                    vec!["||".to_owned()],
+                    "logical disjunction (||) is not supported in query predicates",
+                    Some("split into separate queries or use `in` for equality sets".to_owned()),
+                ))
+            } else if matches!(&left.value, Expression::Path(path) if path_field(path).is_some()) {
+                Ok(())
+            } else {
+                Err(one(
+                    PlannerDiagnosticCode::Unindexed,
+                    left.span,
+                    Vec::new(),
+                    "predicate comparison left-hand side must be an entity field path",
+                    Some("write `field == $param` with the entity field on the left".to_owned()),
+                ))
+            }
+        }
+        Expression::Unary { operand, .. } => {
+            if matches!(&operand.value, Expression::Path(path) if path_field(path).is_some()) {
+                Ok(())
+            } else {
+                Err(one(
+                    PlannerDiagnosticCode::Unindexed,
+                    operand.span,
+                    Vec::new(),
+                    "unary predicate operand must be an entity field path",
+                    None,
+                ))
+            }
+        }
+        Expression::PresenceGuard { predicate, .. } => {
+            validate_supported_predicate_expression(predicate)
+        }
+        Expression::Parameter(_) | Expression::Path(_) | Expression::Literal(_) => Err(one(
+            PlannerDiagnosticCode::Unindexed,
+            expression.span,
+            Vec::new(),
+            "predicate term must be a comparison or unary field check",
+            None,
+        )),
+    }
 }
 
 fn collect_comparisons<'a>(expression: &'a Expression, output: &mut Vec<Comparison<'a>>) {

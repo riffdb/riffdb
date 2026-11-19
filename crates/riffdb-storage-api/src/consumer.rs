@@ -1061,14 +1061,11 @@ pub fn evaluate_event_consumer_transition(
             if current.consumer().revision() != expected_revision {
                 return Ok(NoChange(EventConsumerTransitionResultV1::StateChanged));
             }
-            if current.consumer().checkpoint() != replacement_consumer.checkpoint() {
-                return Err(ConsumerStateError::InvalidShape);
-            }
             validate_consumer_replacement(
                 current.consumer(),
                 &replacement_consumer,
                 true,
-                false,
+                true,
                 true,
             )?;
             validate_recovery_replacement(
@@ -1332,10 +1329,55 @@ fn validate_recovery_replacement(
             _ => return Err(ConsumerStateError::InvalidShape),
         }
     }
-    if replacement_consumer.sparse_resolutions() != expected_sparse {
+    let mut expected_checkpoint = current.consumer().checkpoint();
+    compact_overflow_recovery_checkpoint(
+        &mut expected_checkpoint,
+        &mut expected_sparse,
+        replacement_deliveries,
+    );
+    if replacement_consumer.checkpoint() != expected_checkpoint
+        || replacement_consumer.sparse_resolutions() != expected_sparse
+    {
         return Err(ConsumerStateError::InvalidShape);
     }
     Ok(())
+}
+
+/// When recovery dead-letters an expired head lease while the sparse-resolution
+/// set is already at capacity (F-121), advance the checkpoint over the resolved
+/// prefix strictly preceding the oldest remaining unresolved delivery row so
+/// startup recovery never exceeds `MAX_CONSUMER_SPARSE_RESOLUTIONS`.
+fn compact_overflow_recovery_checkpoint(
+    checkpoint: &mut ConsumerCheckpointV1,
+    sparse: &mut Vec<SparseConsumerResolutionV1>,
+    deliveries: &[StoredEventConsumerDeliveryV1],
+) {
+    if sparse.len() <= MAX_CONSUMER_SPARSE_RESOLUTIONS {
+        return;
+    }
+    let first_unresolved = deliveries
+        .iter()
+        .filter(|delivery| {
+            matches!(
+                delivery.state(),
+                ConsumerDeliveryStateV1::Leased { .. } | ConsumerDeliveryStateV1::Retry { .. }
+            )
+        })
+        .map(|delivery| delivery.event_id())
+        .min();
+    let mut advance_count = 0usize;
+    let mut advanced_through = None;
+    for item in sparse.iter() {
+        if first_unresolved.is_some_and(|unresolved| item.event_id() >= unresolved) {
+            break;
+        }
+        advanced_through = Some(item.event_id());
+        advance_count += 1;
+    }
+    if let Some(event_id) = advanced_through {
+        *checkpoint = ConsumerCheckpointV1::After(event_id);
+        sparse.drain(0..advance_count);
+    }
 }
 
 #[doc(hidden)]
@@ -1388,6 +1430,8 @@ pub fn normalize_consumer_recovery(
             .map_err(|_| invariant_error("invalid recovered delivery"))?,
         );
     }
+    let mut checkpoint = snapshot.consumer().checkpoint();
+    compact_overflow_recovery_checkpoint(&mut checkpoint, &mut sparse, &deliveries);
     let replacement = if invalidate_all_leases {
         StoredEventConsumerV1::checked(
             snapshot.consumer().identity().clone(),
@@ -1398,13 +1442,11 @@ pub fn normalize_consumer_recovery(
                 .revision()
                 .checked_next()
                 .ok_or_else(|| invariant_error("consumer recovery revision exhausted"))?,
-            snapshot.consumer().checkpoint(),
+            checkpoint,
             sparse,
         )
     } else {
-        snapshot
-            .consumer()
-            .advance(snapshot.consumer().checkpoint(), sparse)
+        snapshot.consumer().advance(checkpoint, sparse)
     }
     .map_err(|_| invariant_error("invalid recovered consumer"))?;
     Ok((replacement, deliveries))
@@ -2693,6 +2735,63 @@ mod tests {
         assert_eq!(
             EventConsumerSnapshotV1::new(consumer, leases),
             Err(ConsumerStateError::LimitExceeded)
+        );
+    }
+
+    #[test]
+    fn recovery_dead_letter_at_full_sparse_window_advances_checkpoint_f121() {
+        // Poison head event e1 expires on attempt 10 while e2..=e65 occupy all
+        // 64 sparse-resolution slots (F-121). Recovery must compact the
+        // contiguous resolved prefix into the checkpoint rather than failing.
+        let sparse = (2_u64..=65)
+            .map(|seq| {
+                SparseConsumerResolutionV1::new(event(seq, 0), SparseResolutionKindV1::Acknowledged)
+            })
+            .collect::<Vec<_>>();
+        let consumer = StoredEventConsumerV1::checked(
+            identity(),
+            initial_consumer().partition_hash(),
+            1,
+            EventConsumerRevision::first(),
+            ConsumerCheckpointV1::BeforeFirst,
+            sparse,
+        )
+        .expect("consumer with 64 sparse resolutions");
+        let attempt = EventDeliveryAttempt::new(MAX_EVENT_DELIVERY_ATTEMPTS).expect("attempt");
+        let head_lease = StoredEventConsumerDeliveryV1::new(
+            identity().identity_hash(),
+            event(1, 0),
+            1,
+            ConsumerDeliveryStateV1::Leased {
+                attempt,
+                token: EventLeaseToken::from_bytes([0x55; 32]),
+                expires_at: Timestamp::new(5, 0).expect("expires"),
+            },
+        )
+        .expect("head lease");
+        let snapshot = EventConsumerSnapshotV1::new(consumer, vec![head_lease]).expect("snapshot");
+        let mut repository = TestRepository {
+            snapshots: vec![snapshot],
+            transitions: 0,
+        };
+        let observed_at = Timestamp::new(10, 0).expect("observed");
+
+        recover_event_consumers(&mut repository, observed_at, 1)
+            .expect("recovery must compact full sparse window instead of wedging startup");
+
+        let recovered = &repository.snapshots[0];
+        assert_eq!(
+            recovered.consumer().checkpoint(),
+            ConsumerCheckpointV1::After(event(65, 0))
+        );
+        assert!(recovered.consumer().sparse_resolutions().is_empty());
+        assert_eq!(
+            recovered.deliveries()[0].state(),
+            ConsumerDeliveryStateV1::DeadLettered {
+                failed_attempts: attempt,
+                dead_lettered_at: observed_at,
+                reason: ConsumerDeadLetterReasonV1::LeaseExpired,
+            }
         );
     }
 }

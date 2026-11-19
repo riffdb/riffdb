@@ -697,14 +697,13 @@ fn run_retirement(
             )
         })?;
     if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Offline {
-        storage
-            .publish_backup_retirement(operation_id)
-            .map_err(|_| {
-                MaintenanceDriverFailure::without_receipt(
-                    operation_id,
-                    OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
-                )
-            })?;
+        if storage.publish_backup_retirement(operation_id).is_err() {
+            return Err(fail_retire_receipt(
+                storage,
+                receipt,
+                OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
+            ));
+        }
         advance_retire_receipt(
             storage,
             &mut receipt,
@@ -719,29 +718,37 @@ fn run_retirement(
         )?;
     }
     if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Validating {
-        storage
+        if storage
             .delete_published_backup_retirement(operation_id)
-            .map_err(|_| {
-                MaintenanceDriverFailure::without_receipt(
-                    operation_id,
-                    OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
-                )
-            })?;
-        mark_lifecycle_validating(lifecycle, operation_id).map_err(|_| {
-            MaintenanceDriverFailure::without_receipt(
-                operation_id,
+            .is_err()
+        {
+            return Err(fail_retire_receipt(
+                storage,
+                receipt,
+                OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
+            ));
+        }
+        if mark_lifecycle_validating(lifecycle, operation_id).is_err() {
+            return Err(fail_retire_receipt(
+                storage,
+                receipt,
                 OfflineMaintenanceReceiptFailureV1::InternalFailure,
-            )
-        })?;
-        let startup = reopen_current_source(storage, dependencies).map_err(|_| {
-            MaintenanceDriverFailure::without_receipt(
-                operation_id,
-                OfflineMaintenanceReceiptFailureV1::ValidationFailed,
-            )
-        })?;
+            ));
+        }
+        let startup = match reopen_current_source(storage, dependencies) {
+            Ok(startup) => startup,
+            Err(_) => {
+                return Err(fail_retire_receipt(
+                    storage,
+                    receipt,
+                    OfflineMaintenanceReceiptFailureV1::ValidationFailed,
+                ));
+            }
+        };
         if startup.database_id() != receipt.retirement().manifest_identity().database_id() {
-            return Err(MaintenanceDriverFailure::without_receipt(
-                operation_id,
+            return Err(fail_retire_receipt(
+                storage,
+                receipt,
                 OfflineMaintenanceReceiptFailureV1::ValidationFailed,
             ));
         }
@@ -755,10 +762,32 @@ fn run_retirement(
             startup,
         });
     }
-    Err(MaintenanceDriverFailure::without_receipt(
-        operation_id,
+    Err(fail_retire_receipt(
+        storage,
+        receipt,
         OfflineMaintenanceReceiptFailureV1::InternalFailure,
     ))
+}
+
+fn fail_retire_receipt(
+    storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
+    receipt: OfflineMaintenanceReceiptV2,
+    failure: OfflineMaintenanceReceiptFailureV1,
+) -> MaintenanceDriverFailure {
+    let operation_id = receipt.operation_id();
+    if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::FailedClosed
+        || receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Succeeded
+    {
+        return MaintenanceDriverFailure::without_receipt(operation_id, failure);
+    }
+    let mut candidate = receipt;
+    if candidate
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(failure))
+        .is_ok()
+    {
+        let _ = storage.replace_retire_receipt(&candidate);
+    }
+    MaintenanceDriverFailure::without_receipt(operation_id, failure)
 }
 
 fn advance_retire_receipt(

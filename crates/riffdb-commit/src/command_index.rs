@@ -4521,11 +4521,9 @@ contract ReimportEraRows version 1 {
         prefix_builder.push_u64(42).expect("u64");
         let prefix = IndexRangeTarget::new(partition, prefix_builder.finish());
 
-        let mut entity_a =
-            riffdb_types::EntityKeyBuilder::new(riffdb_types::EntityTypeId::first());
+        let mut entity_a = riffdb_types::EntityKeyBuilder::new(riffdb_types::EntityTypeId::first());
         entity_a.push_u64(1).expect("id a");
-        let mut entity_b =
-            riffdb_types::EntityKeyBuilder::new(riffdb_types::EntityTypeId::first());
+        let mut entity_b = riffdb_types::EntityKeyBuilder::new(riffdb_types::EntityTypeId::first());
         entity_b.push_u64(2).expect("id b");
 
         let mut entry_a = IndexEntryKeyBuilder::new(index_id);

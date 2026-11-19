@@ -717,7 +717,9 @@ fn transaction_date(logical_time: LogicalTime) -> Result<Date, ProjectionEvaluat
 fn map_evaluation_error(error: EvaluationError) -> ProjectionEvaluationError {
     ProjectionEvaluationError::new(match error {
         EvaluationError::Arithmetic => ProjectionEvaluationErrorKind::ArithmeticOverflow,
-        EvaluationError::Integrity => ProjectionEvaluationErrorKind::PlanOrSchemaUnavailable,
+        EvaluationError::InvalidInput | EvaluationError::Integrity => {
+            ProjectionEvaluationErrorKind::PlanOrSchemaUnavailable
+        }
     })
 }
 

@@ -2081,15 +2081,28 @@ impl VectorProjectionPort for ServerColumnarProjectionPort {
         if !binding.is_vector {
             return Err(VectorProjectionPortError::Integrity);
         }
-        let head_position = self
+        let mut head_position = self
             .runtime
             .read_application_head()
             .map_err(map_vector_port_error)?;
-        let head = ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
-        let captured = slot
+        let mut head = ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
+        let mut captured = slot
             .capture_active(head)
             .map_err(map_vector_port_error)?
             .ok_or(VectorProjectionPortError::Building)?;
+        if captured.observation.published_frontier().position()
+            > captured.observation.head().position()
+        {
+            head_position = self
+                .runtime
+                .read_application_head()
+                .map_err(map_vector_port_error)?;
+            head = ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
+            captured = slot
+                .capture_active(head)
+                .map_err(map_vector_port_error)?
+                .ok_or(VectorProjectionPortError::Building)?;
+        }
         let installed_generation = captured
             .generation
             .ok_or(VectorProjectionPortError::Integrity)?;

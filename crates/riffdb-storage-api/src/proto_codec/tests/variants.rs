@@ -776,15 +776,30 @@ fn every_service_phase_and_ingress_round_trips() {
         );
     }
     for ingress in ServiceIngressKindV1::ALL {
-        assert_round_trip(
-            service_audit_with(
-                ServiceOperationV1::GetEntity,
-                ServiceAuditPhaseV1::Started,
-                ingress,
-            ),
-            encode_service_audit_record_v2,
-            decode_service_audit_record_v2,
+        let sample = service_audit_with(
+            ServiceOperationV1::GetEntity,
+            ServiceAuditPhaseV1::Started,
+            ingress,
         );
+        if ingress == ServiceIngressKindV1::RestHttp {
+            assert_eq!(
+                encode_service_audit_record_v2(&sample)
+                    .expect_err("v2 audit codec must refuse RestHttp")
+                    .kind(),
+                DurableCodecErrorKind::InvariantViolation
+            );
+            assert_round_trip(
+                sample,
+                encode_service_audit_record_v4,
+                decode_service_audit_record_v4,
+            );
+        } else {
+            assert_round_trip(
+                sample,
+                encode_service_audit_record_v2,
+                decode_service_audit_record_v2,
+            );
+        }
     }
 }
 

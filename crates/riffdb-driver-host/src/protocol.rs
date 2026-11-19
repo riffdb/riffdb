@@ -348,6 +348,22 @@ pub enum DriverResponse {
     },
 }
 
+impl DriverResponse {
+    /// Returns the matching request identifier when present.
+    #[must_use]
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::Handshake { request_id, .. }
+            | Self::Result { request_id, .. }
+            | Self::CompactQueryResult { request_id, .. }
+            | Self::PackedQueryResult { request_id, .. }
+            | Self::BatchResult { request_id, .. }
+            | Self::Cancelled { request_id, .. } => Some(request_id.as_str()),
+            Self::Error { request_id, .. } => request_id.as_deref(),
+        }
+    }
+}
+
 /// One canonical packed result column carried by the language-driver protocol.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

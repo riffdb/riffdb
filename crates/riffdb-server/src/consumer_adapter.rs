@@ -446,9 +446,10 @@ const fn mutation_result(result: EventConsumerTransitionResultV1) -> EventConsum
 
 fn map_storage(error: riffdb_storage_api::StorageError) -> EventConsumerPortError {
     match error.kind() {
-        StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown => {
+        StorageErrorKind::Unavailable | StorageErrorKind::LimitExceeded => {
             EventConsumerPortError::Unavailable
         }
+        StorageErrorKind::CommitStatusUnknown => EventConsumerPortError::OutcomeUnknown,
         _ => EventConsumerPortError::Integrity,
     }
 }

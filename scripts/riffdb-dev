@@ -530,7 +530,7 @@ jq -e '.ok == true and .command == "capability.bootstrap"' "$work_root/bootstrap
 
 operator=("$riffdb" --endpoint "$endpoint" --output json --credential-file "$work_root/operator.credential")
 "${operator[@]}" contract deploy "$contract" >"$work_root/contract.json"
-jq -e '.ok == true and .command == "contract.deploy"' "$work_root/contract.json" >/dev/null
+jq -e '.ok == true and .command == "contract.deploy" and (.result.status == "activated" or .result.status == "already_active")' "$work_root/contract.json" >/dev/null
 if ! "${operator[@]}" query deploy "$queries" \
     --module-name "$module_name" \
     --module-version "$module_version" \
@@ -1089,7 +1089,10 @@ while kill -0 "$server_pid" 2>/dev/null; do
             "$repo_root/scripts/check-application-boundary" "$application_root"
             stage_application_queries
         fi
-        "${operator[@]}" contract deploy "$contract" >/dev/null
+        "${operator[@]}" contract deploy "$contract" >"$work_root/watch-contract.json"
+        if ! jq -e '.ok == true and .command == "contract.deploy" and (.result.status == "activated" or .result.status == "already_active")' "$work_root/watch-contract.json" >/dev/null; then
+            cat "$work_root/watch-contract.json" >&2
+        fi
         contract_stamp="$next_contract_stamp"
     fi
     if [[ "$next_query_stamp" != "$query_stamp" ]]; then

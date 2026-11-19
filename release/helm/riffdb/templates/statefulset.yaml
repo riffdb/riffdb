@@ -11,10 +11,12 @@ spec:
   selector:
     matchLabels:
       {{- include "riffdb.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
   template:
     metadata:
       labels:
         {{- include "riffdb.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: server
       {{- if .Values.server.rollOnConfigChange }}
       annotations:
         # Roll the pod when the rendered configuration changes, so a values edit

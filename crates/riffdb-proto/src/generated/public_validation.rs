@@ -6263,9 +6263,29 @@ fn preflight_nested_message(
     nested_rules: &[NestedRule],
     repeated_rules: &[RepeatedRule],
 ) -> Result<(), PublicWireError> {
-    preflight_root(
+    preflight_nested_message_with_limit(
         input,
         MAX_PUBLIC_RESPONSE_BYTES,
+        maximum_known_field,
+        repeated_fields,
+        oneof_groups,
+        nested_rules,
+        repeated_rules,
+    )
+}
+
+fn preflight_nested_message_with_limit(
+    input: &[u8],
+    maximum_bytes: usize,
+    maximum_known_field: u32,
+    repeated_fields: &[u32],
+    oneof_groups: &[&[u32]],
+    nested_rules: &[NestedRule],
+    repeated_rules: &[RepeatedRule],
+) -> Result<(), PublicWireError> {
+    preflight_root(
+        input,
+        maximum_bytes,
         maximum_known_field,
         repeated_fields,
         oneof_groups,
@@ -6774,8 +6794,9 @@ fn preflight_execute_response(input: &[u8]) -> Result<(), PublicWireError> {
 }
 
 fn preflight_execute_batch_request(input: &[u8]) -> Result<(), PublicWireError> {
-    preflight_nested_message(
+    preflight_nested_message_with_limit(
         input,
+        <crate::v1::ExecuteCommandBatchRequest as PublicMessage>::MAX_ENCODED_BYTES,
         1,
         &[1],
         &[],
@@ -8476,8 +8497,9 @@ fn preflight_application_installation_external_completion(
 }
 
 fn preflight_start_application_installation_request(input: &[u8]) -> Result<(), PublicWireError> {
-    preflight_nested_message(
+    preflight_nested_message_with_limit(
         input,
+        <crate::v1::StartApplicationInstallationRequest as PublicMessage>::MAX_ENCODED_BYTES,
         4,
         &[],
         &[],
@@ -8689,8 +8711,9 @@ fn preflight_start_application_reimport_response(input: &[u8]) -> Result<(), Pub
 }
 
 fn preflight_apply_application_reimport_page_request(input: &[u8]) -> Result<(), PublicWireError> {
-    preflight_nested_message(
+    preflight_nested_message_with_limit(
         input,
+        <crate::v1::ApplyApplicationReimportPageRequest as PublicMessage>::MAX_ENCODED_BYTES,
         3,
         &[],
         &[],
@@ -11486,8 +11509,9 @@ fn preflight_application_query_response(input: &[u8]) -> Result<(), PublicWireEr
 }
 
 fn preflight_application_session_request(input: &[u8]) -> Result<(), PublicWireError> {
-    preflight_nested_message(
+    preflight_nested_message_with_limit(
         input,
+        <crate::v1::ApplicationSessionRequest as PublicMessage>::MAX_ENCODED_BYTES,
         5,
         &[],
         &[&[2, 3, 4, 5]],

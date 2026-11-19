@@ -698,6 +698,7 @@ pub(super) async fn run_multi(
         }
     };
     generation.lifecycle.stop();
+    generation.hibernatable = None;
     let (initializing, _unused_activator, issuer) = RiffDbService::begin_initialization();
     let offline = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
         initializing,

@@ -1553,7 +1553,10 @@ fn compile_role_policies<'a>(
     contract: &'a ContractBundle,
 ) -> Result<CompiledRolePolicies<'a>, ApplicationRoleError> {
     let catalog = contract.row_policies();
-    if manifest.schema() != crate::APPLICATION_MANIFEST_SCHEMA_V4 {
+    if !matches!(
+        manifest.schema(),
+        crate::APPLICATION_MANIFEST_SCHEMA_V4 | crate::APPLICATION_MANIFEST_SCHEMA_V5
+    ) {
         if !catalog.is_empty() {
             return Err(ApplicationRoleError::new(
                 ApplicationRoleErrorKind::ContractMismatch,
@@ -1917,7 +1920,10 @@ fn encode_role(
             ROLE_FORMAT_VERSION_V5
         } else if !secret_outputs.is_empty() {
             ROLE_FORMAT_VERSION_V4
-        } else if manifest.schema() == crate::APPLICATION_MANIFEST_SCHEMA_V4 {
+        } else if matches!(
+            manifest.schema(),
+            crate::APPLICATION_MANIFEST_SCHEMA_V4 | crate::APPLICATION_MANIFEST_SCHEMA_V5
+        ) {
             ROLE_FORMAT_VERSION_V3
         } else if reactive_module_hashes.is_empty() {
             ROLE_FORMAT_VERSION_V1
@@ -1949,7 +1955,10 @@ fn encode_role(
         bytes.push(operation_kind_tag(operation.kind));
         write_text(&mut bytes, operation.name())?;
     }
-    if manifest.schema() == crate::APPLICATION_MANIFEST_SCHEMA_V4 {
+    if matches!(
+        manifest.schema(),
+        crate::APPLICATION_MANIFEST_SCHEMA_V4 | crate::APPLICATION_MANIFEST_SCHEMA_V5
+    ) {
         write_count(&mut bytes, row_policies.len())?;
         for policy in row_policies {
             write_text(&mut bytes, policy.name())?;

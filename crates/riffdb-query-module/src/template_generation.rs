@@ -138,11 +138,11 @@ var {{ saga.name }}SagaOperation = riffdb.Operation{Name: {{ saga.operation }}, 
 func encode{{ saga.name }}SagaInput(input {{ saga.name }}Input) map[string]riffdb.Value { return map[string]riffdb.Value{
 {% for field in saga.inputs %}	{{ field.wire_name }}: {{ field.encode }},
 {% endfor %}} }
-func (client *Client) Start{{ saga.name }}(ctx context.Context, input {{ saga.name }}Input) (riffdb.Response, error) { {% if saga.idempotency_field %}if input.{{ saga.idempotency_field }} == "" { return riffdb.Response{}, errors.New("saga start requires an idempotency key") }; {% endif %}return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, encode{{ saga.name }}SagaInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}) }
-func (client *Client) Get{{ saga.name }}(ctx context.Context, sagaID string) (riffdb.Response, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("get"), "saga_id": riffdb.String(sagaID)}, riffdb.Options{}) }
-func (client *Client) Await{{ saga.name }}(ctx context.Context, sagaID string, awaitMillis uint64) (riffdb.Response, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("await"), "saga_id": riffdb.String(sagaID), "await_millis": riffdb.U64(awaitMillis)}, riffdb.Options{}) }
-func (client *Client) Cancel{{ saga.name }}(ctx context.Context, sagaID string, cancelIdempotencyKey string) (riffdb.Response, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("cancel"), "saga_id": riffdb.String(sagaID), "idempotency_key": riffdb.DefaultIdempotencyKey(cancelIdempotencyKey)}, riffdb.Options{MaximumAttempts: client.commandAttempts}) }
-func (client *Client) Resume{{ saga.name }}(ctx context.Context, sagaID string) (riffdb.Response, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("resume"), "saga_id": riffdb.String(sagaID)}, riffdb.Options{}) }
+func (client *Client) Start{{ saga.name }}(ctx context.Context, input {{ saga.name }}Input) (riffdb.Result, error) { {% if saga.idempotency_field %}if input.{{ saga.idempotency_field }} == "" { return riffdb.Result{}, errors.New("saga start requires an idempotency key") }; {% endif %}return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, encode{{ saga.name }}SagaInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}) }
+func (client *Client) Get{{ saga.name }}(ctx context.Context, sagaID string) (riffdb.Result, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("get"), "saga_id": riffdb.String(sagaID)}, riffdb.Options{}) }
+func (client *Client) Await{{ saga.name }}(ctx context.Context, sagaID string, awaitMillis uint64) (riffdb.Result, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("await"), "saga_id": riffdb.String(sagaID), "await_millis": riffdb.U64(awaitMillis)}, riffdb.Options{}) }
+func (client *Client) Cancel{{ saga.name }}(ctx context.Context, sagaID string, cancelIdempotencyKey string) (riffdb.Result, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("cancel"), "saga_id": riffdb.String(sagaID), "idempotency_key": riffdb.String(riffdb.DefaultIdempotencyKey(cancelIdempotencyKey))}, riffdb.Options{MaximumAttempts: client.commandAttempts}) }
+func (client *Client) Resume{{ saga.name }}(ctx context.Context, sagaID string) (riffdb.Result, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("resume"), "saga_id": riffdb.String(sagaID)}, riffdb.Options{}) }
 {% endfor %}
 "#;
 
@@ -1244,5 +1244,11 @@ mod tests {
         assert!(go.contains("func (client *Client) AwaitCheckoutOrder("));
         assert!(go.contains("func (client *Client) CancelCheckoutOrder("));
         assert!(go.contains("func (client *Client) ResumeCheckoutOrder("));
+        assert!(
+            !go.contains("riffdb.Response"),
+            "Go saga methods must return riffdb.Result, not nonexistent riffdb.Response (F-177)"
+        );
+        assert!(go.contains("(riffdb.Result, error)"));
+        assert!(go.contains("riffdb.String(riffdb.DefaultIdempotencyKey(cancelIdempotencyKey))"));
     }
 }

@@ -787,6 +787,15 @@ impl OnlineContractMigrationReceiptV1 {
         if !valid {
             return Err(StorageValueError::InvalidShape);
         }
+        if matches!(
+            next,
+            OnlineMigrationPhaseV1::Backfilling
+                | OnlineMigrationPhaseV1::CatchingUp
+                | OnlineMigrationPhaseV1::CuttingOver
+        ) && self.stage_identity.is_none()
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
         self.phase = next;
         Ok(self)
     }
@@ -1155,6 +1164,15 @@ impl OnlineContractMigrationReceiptV1 {
             _ => return Err(StorageValueError::InvalidShape),
         };
         reader.finish()?;
+        if matches!(
+            phase,
+            OnlineMigrationPhaseV1::Backfilling
+                | OnlineMigrationPhaseV1::CatchingUp
+                | OnlineMigrationPhaseV1::CuttingOver
+        ) && stage_identity.is_none()
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
         Ok(Self {
             database_id,
             operation_id,

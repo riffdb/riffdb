@@ -37,6 +37,9 @@ type EvaluationCacheCell = Option<Result<Rc<CanonicalValue>, EvaluationError>>;
 pub enum EvaluationError {
     /// Checked arithmetic overflow, underflow, or invalid division.
     Arithmetic,
+    /// Caller-supplied input violates a checked structural precondition (such
+    /// as duplicate or cross-partition collection elements).
+    InvalidInput,
     /// A checked plan and supplied value context are structurally inconsistent.
     Integrity,
 }
@@ -45,6 +48,7 @@ impl fmt::Display for EvaluationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Arithmetic => "checked arithmetic failed",
+            Self::InvalidInput => "input violates checked structural preconditions",
             Self::Integrity => "expression context is inconsistent with the checked plan",
         })
     }

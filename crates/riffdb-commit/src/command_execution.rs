@@ -2235,8 +2235,23 @@ where
     let staged = match empty.stage_detached_group(storage_commands) {
         Ok(staged) => staged,
         Err(error) => {
-            let first = indices.first().copied().unwrap_or(0);
             drop(entries);
+            if error.kind() == StorageErrorKind::Unavailable {
+                return indices
+                    .into_iter()
+                    .map(|index| {
+                        (
+                            index,
+                            Err(CommandExecutionError::with_storage(
+                                CommandExecutionErrorKind::StorageUnavailable,
+                                error.clone(),
+                            )),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+            let first = indices.first().copied().unwrap_or(0);
             lifecycle.stop();
             return indices
                 .into_iter()
@@ -3082,8 +3097,27 @@ where
         let staged = match empty.stage_detached_group(storage_commands) {
             Ok(staged) => staged,
             Err(error) => {
-                let first = indices.first().copied().unwrap_or(0);
                 drop(entries);
+                if error.kind() == StorageErrorKind::Unavailable {
+                    return indices
+                        .into_iter()
+                        .chain(acquired.into_iter().map(|(index, attempt)| {
+                            drop(attempt);
+                            index
+                        }))
+                        .map(|index| {
+                            (
+                                index,
+                                Err(CommandExecutionError::with_storage(
+                                    CommandExecutionErrorKind::StorageUnavailable,
+                                    error.clone(),
+                                )),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .into();
+                }
+                let first = indices.first().copied().unwrap_or(0);
                 lifecycle.stop();
                 return indices
                     .into_iter()

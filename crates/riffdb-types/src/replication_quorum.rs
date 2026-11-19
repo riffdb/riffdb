@@ -216,10 +216,10 @@ impl ReplicationEpochVoteRequestV1 {
         self.candidate_applied
     }
 
-    /// Encodes the request into a canonical, checksummed 161-byte payload.
+    /// Encodes the request into a canonical, checksummed 169-byte payload.
     #[must_use]
     pub fn encode_v1(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(161);
+        let mut out = Vec::with_capacity(169);
         out.extend_from_slice(VOTE_REQUEST_MAGIC_V1);
         out.extend_from_slice(&self.request_id.into_bytes());
         out.extend_from_slice(&self.candidate_target.database_id().into_bytes());
@@ -233,13 +233,13 @@ impl ReplicationEpochVoteRequestV1 {
         out
     }
 
-    /// Decodes and validates a canonical 161-byte request payload.
+    /// Decodes and validates a canonical 169-byte request payload.
     pub fn decode_v1(bytes: &[u8]) -> Result<Self, QuorumFenceCertificateError> {
-        if bytes.len() != 161 || &bytes[0..9] != VOTE_REQUEST_MAGIC_V1 {
+        if bytes.len() != 169 || &bytes[0..9] != VOTE_REQUEST_MAGIC_V1 {
             return Err(QuorumFenceCertificateError::InvalidEncoding);
         }
-        let expected_checksum: [u8; 32] = Sha256::digest(&bytes[0..129]).into();
-        if bytes[129..161] != expected_checksum {
+        let expected_checksum: [u8; 32] = Sha256::digest(&bytes[0..137]).into();
+        if bytes[137..169] != expected_checksum {
             return Err(QuorumFenceCertificateError::InvalidEncoding);
         }
         let request_id = RequestId::from_bytes(
@@ -627,5 +627,53 @@ impl QuorumFenceCertificateV1 {
 impl std::fmt::Debug for QuorumFenceCertificateV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("QuorumFenceCertificateV1([REDACTED])")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_vote_request_encode_decode_v1_round_trips_and_rejects_tamper() {
+        let request_id =
+            RequestId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x11; 10])
+                .expect("request id");
+        let database_id =
+            DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_001, [0x22; 10])
+                .expect("database id");
+        let hold_id = ReplicationSourceHoldIdV1::new([0x33; 16]).expect("hold id");
+        let target = ReplicationFollowerAuditTargetV1::new(
+            database_id,
+            1,
+            LeadershipEpochV1::new(2).expect("epoch"),
+            hold_id,
+        )
+        .expect("target");
+        let position = ReplicationEpochVotePositionV1::new(
+            NonZeroU64::new(42).expect("tx seq"),
+            [0x44; 32],
+            DualFrontier::new(CommitSequence::new(40), AdministrationSequence::new(2)),
+        );
+        let request = ReplicationEpochVoteRequestV1::new(
+            request_id,
+            target,
+            LeadershipEpochV1::new(3).expect("proposed epoch"),
+            position,
+        )
+        .expect("vote request");
+
+        let encoded = request.encode_v1();
+        assert_eq!(encoded.len(), 169);
+        let decoded = ReplicationEpochVoteRequestV1::decode_v1(&encoded)
+            .expect("169-byte vote request must decode cleanly (F-120)");
+        assert_eq!(decoded, request);
+
+        let mut tampered = encoded;
+        tampered[100] ^= 0x01;
+        assert_eq!(
+            ReplicationEpochVoteRequestV1::decode_v1(&tampered),
+            Err(QuorumFenceCertificateError::InvalidEncoding)
+        );
     }
 }

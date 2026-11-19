@@ -1198,6 +1198,7 @@ fn map_live_read(error: AuthoritativeReadError) -> LiveQueryTerminalReason {
         }
         AuthoritativeReadError::Integrity
         | AuthoritativeReadError::InvalidContinuation
+        | AuthoritativeReadError::InvalidInput
         | AuthoritativeReadError::HistoryPruned => LiveQueryTerminalReason::IntegrityFailure,
         AuthoritativeReadError::Unavailable
         | AuthoritativeReadError::Cancelled

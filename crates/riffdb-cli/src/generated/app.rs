@@ -11718,16 +11718,28 @@ async fn create_compiled_role_binding(
         ));
     };
     match (&disposition, token) {
-        (NormalCreateDisposition::Created(_), Some(token)) => {
+        (NormalCreateDisposition::Created(transition), Some(token)) => {
             interrupt_application_deployment_after(
                 environment,
                 "rotation_successor_created_remote",
             );
             if retain_normal_token(&credential_output, token).is_err() {
-                return Err(local_error(
+                let id = transition
+                    .identity
+                    .as_ref()
+                    .and_then(|ident| <[u8; 16]>::try_from(ident.capability_id.as_slice()).ok())
+                    .and_then(|bytes| CapabilityId::from_bytes(bytes).ok())
+                    .map(|id| id.to_string());
+                return Err(crate::output::local_error_with(
                     identity,
+                    &serde_json::json!({
+                        "code": "credential_retention_failed",
+                        "message": "credential retention failed",
+                        "created_capability_id": id,
+                    }),
                     "credential_retention_failed",
                     "credential retention failed",
+                    2,
                 ));
             }
         }
@@ -13095,6 +13107,12 @@ struct OperatorCapabilityInventoryEntry {
     export_application_count: usize,
     reimport_granted: bool,
     vector_inspection_target_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant_scope_global: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partition_scope_all: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_scan_rows: Option<u32>,
     created_administration_sequence: String,
     updated_administration_sequence: String,
 }
@@ -13239,6 +13257,18 @@ fn record_created_capability_in_inventory(
             .vector_inspection
             .as_ref()
             .map_or(0, |inspection| inspection.targets.len()),
+        tenant_scope_global: Some(matches!(
+            grant.tenant_scope.as_ref().and_then(|s| s.scope.as_ref()),
+            Some(v1::tenant_scope::Scope::Global(_))
+        )),
+        partition_scope_all: Some(matches!(
+            grant
+                .partition_scope
+                .as_ref()
+                .and_then(|s| s.scope.as_ref()),
+            Some(v1::partition_scope::Scope::All(_))
+        )),
+        max_scan_rows: Some(grant.max_scan_rows),
         created_administration_sequence: transition.administration_sequence.to_string(),
         updated_administration_sequence: transition.administration_sequence.to_string(),
     };
@@ -13596,10 +13626,24 @@ async fn capability_command(
             match (&disposition, token) {
                 (NormalCreateDisposition::Created(transition), Some(token)) => {
                     if retain_normal_token(&credential_output, token).is_err() {
-                        return local_error(
+                        let id = transition
+                            .identity
+                            .as_ref()
+                            .and_then(|ident| {
+                                <[u8; 16]>::try_from(ident.capability_id.as_slice()).ok()
+                            })
+                            .and_then(|bytes| CapabilityId::from_bytes(bytes).ok())
+                            .map(|id| id.to_string());
+                        return crate::output::local_error_with(
                             CommandIdentity::CapabilityCreate,
+                            &serde_json::json!({
+                                "code": "credential_retention_failed",
+                                "message": "credential retention failed",
+                                "created_capability_id": id,
+                            }),
                             "credential_retention_failed",
                             "credential retention failed",
+                            2,
                         );
                     }
                     let inventory_path = default_create_inventory_path(
@@ -14222,6 +14266,17 @@ async fn capability_command(
                         };
                         match client.revoke_capability(revoke_request, &metadata).await {
                             Ok(revoke_response) => {
+                                use v1::revoke_capability_response::Result as RevokeResult;
+                                if !matches!(
+                                    revoke_response.result.as_ref(),
+                                    Some(RevokeResult::Revoked(_) | RevokeResult::AlreadyRevoked(_))
+                                ) {
+                                    return local_error(
+                                        CommandIdentity::CapabilityRotate,
+                                        "old_capability_revoke_failed",
+                                        "old capability was not revoked; revoke it explicitly",
+                                    );
+                                }
                                 if record_revoked_capability_in_inventory(
                                     &inventory_path,
                                     RevocationReason::Replaced,
@@ -14306,12 +14361,17 @@ fn inventory_entry_to_create_request(
     entry: &OperatorCapabilityInventoryEntry,
     capability_id: Vec<u8>,
 ) -> Result<v1::CreateCapabilityRequest, ()> {
+    // Refuse inventory-only rotation unless the inventory explicitly proved
+    // global tenant scope and all-partition scope (F-181), so scoped
+    // capabilities are never silently widened.
     if entry.field_visibility_count > 0
         || entry.approval_required_count > 0
         || entry.row_policy_count > 0
         || entry.export_application_count > 0
         || entry.reimport_granted
         || entry.vector_inspection_target_count > 0
+        || entry.tenant_scope_global != Some(true)
+        || entry.partition_scope_all != Some(true)
     {
         return Err(());
     }
@@ -14367,7 +14427,7 @@ fn inventory_entry_to_create_request(
             }),
             permissions,
             field_visibility: Vec::new(),
-            max_scan_rows: 50,
+            max_scan_rows: entry.max_scan_rows.unwrap_or(50),
             approval_required: Vec::new(),
             row_policy: None,
             export: None,
@@ -17185,14 +17245,13 @@ async fn follower_command(
             };
             let mut follower_client = match connect(config).await {
                 Ok(client) => client,
-                Err(error) if is_failover_uncertain_error(&error) => {
+                Err(_) => {
                     return follower_failover_uncertain(
                         "promote_follower",
                         &fence_operation_id,
                         &operation_id,
                     );
                 }
-                Err(error) => return client_error(identity, &error),
             };
             let promote_request = v1::PromoteFollowerRequest {
                 request_id: promote_request_id,
@@ -17213,12 +17272,11 @@ async fn follower_command(
                     fence_receipt,
                     response,
                 ),
-                Err(error) if is_failover_uncertain_error(&error) => follower_failover_uncertain(
+                Err(_) => follower_failover_uncertain(
                     "promote_follower",
                     &fence_operation_id,
                     &operation_id,
                 ),
-                Err(error) => client_error(identity, &error),
             };
         }
         FollowerCommand::Promote {
@@ -21833,6 +21891,9 @@ query GetDocument(
                 export_application_count: 0,
                 reimport_granted: false,
                 vector_inspection_target_count: 0,
+                tenant_scope_global: Some(true),
+                partition_scope_all: Some(true),
+                max_scan_rows: Some(50),
                 created_administration_sequence: "1".to_owned(),
                 updated_administration_sequence: "1".to_owned(),
             }],

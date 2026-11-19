@@ -585,7 +585,9 @@ impl RunningFollowerColumnarWorker {
                         {
                             return worker.drained_result();
                         }
-                        Err(_) => return Err(ColumnarWorkerShutdownError),
+                        Err(_) => {
+                            worker.runtime.wake.wait(epoch, Duration::from_millis(250));
+                        }
                     }
                 }
             })

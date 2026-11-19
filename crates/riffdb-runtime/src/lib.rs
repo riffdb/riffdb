@@ -4377,7 +4377,7 @@ impl From<EvaluationError> for ExecutionFault {
     fn from(error: EvaluationError) -> Self {
         match error {
             EvaluationError::Arithmetic => Self::Arithmetic,
-            EvaluationError::Integrity => Self::Integrity,
+            EvaluationError::InvalidInput | EvaluationError::Integrity => Self::Integrity,
         }
     }
 }

@@ -582,6 +582,11 @@ fn parse_wildcard_runs(source: &str) -> Result<Vec<PatternRunV1>, LongPatternErr
 
 fn wildcard_matches(atoms: &[PatternAtomV1], matched: &str) -> bool {
     let value = matched.chars().collect::<Vec<_>>();
+    // Fast linear-time KMP path when the pattern contains no single-char `_`
+    // wildcards, avoiding quadratic backtracking on repeated `%` literals (F-160).
+    if !atoms.iter().any(|atom| matches!(atom, PatternAtomV1::One)) {
+        return wildcard_matches_literal_segments(atoms, &value);
+    }
     let (mut atom, mut scalar) = (0_usize, 0_usize);
     let (mut star, mut star_scalar) = (None, 0_usize);
     while scalar < value.len() {
@@ -613,6 +618,85 @@ fn wildcard_matches(atoms: &[PatternAtomV1], matched: &str) -> bool {
         atom += 1;
     }
     atom == atoms.len()
+}
+
+fn wildcard_matches_literal_segments(atoms: &[PatternAtomV1], value: &[char]) -> bool {
+    let mut segments: Vec<Vec<char>> = Vec::new();
+    let mut current: Vec<char> = Vec::new();
+    let mut has_star = false;
+    for atom in atoms {
+        match atom {
+            PatternAtomV1::Many => {
+                has_star = true;
+                segments.push(std::mem::take(&mut current));
+            }
+            PatternAtomV1::Literal(ch) => current.push(*ch),
+            PatternAtomV1::One => unreachable!("checked above"),
+        }
+    }
+    segments.push(current);
+    if !has_star {
+        return value == segments[0].as_slice();
+    }
+    let first = &segments[0];
+    let last = &segments[segments.len() - 1];
+    if value.len() < first.len().saturating_add(last.len()) {
+        return false;
+    }
+    if !value.starts_with(first.as_slice()) || !value.ends_with(last.as_slice()) {
+        return false;
+    }
+    let mut pos = first.len();
+    let end = value.len() - last.len();
+    for seg in &segments[1..segments.len() - 1] {
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(offset) = find_chars_kmp(&value[pos..end], seg) else {
+            return false;
+        };
+        pos += offset + seg.len();
+    }
+    true
+}
+
+fn find_chars_kmp(haystack: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let mut lps = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < needle.len() {
+        if needle[i] == needle[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    let (mut hi, mut ni) = (0usize, 0usize);
+    while hi < haystack.len() {
+        if haystack[hi] == needle[ni] {
+            hi += 1;
+            ni += 1;
+            if ni == needle.len() {
+                return Some(hi - ni);
+            }
+        } else if ni != 0 {
+            ni = lps[ni - 1];
+        } else {
+            hi += 1;
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -1283,5 +1367,31 @@ mod tests {
             pattern.find_first_match_span(&repeated_hit),
             Some((500, 3_501))
         );
+    }
+
+    #[test]
+    fn like_wildcard_executes_linearly_on_repeated_prefixes_f160() {
+        let mut needle = String::from("%");
+        needle.push_str(&"a".repeat(200));
+        needle.push('b');
+        needle.push('%');
+        let pattern = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::Like,
+            LongPatternProfileV1::BinaryUtf8V1,
+            &needle,
+        )
+        .expect("compile like pattern");
+        let repeated_miss = "a".repeat(4_000);
+        let started = std::time::Instant::now();
+        assert!(!pattern.matches_source(&repeated_miss));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "LIKE wildcard matcher should scan 4,000 bytes linearly, took {elapsed:?}",
+        );
+        let mut repeated_hit = "a".repeat(1_000);
+        repeated_hit.push('b');
+        repeated_hit.push_str("tail");
+        assert!(pattern.matches_source(&repeated_hit));
     }
 }

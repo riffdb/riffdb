@@ -193,6 +193,11 @@ impl ApplicationPortabilityValidation for ApplicationPortabilityManifest {
             if !selected_ids.contains(&relationship.target_entity()) {
                 return Err(error(ApplicationPortabilityErrorKind::InvalidShape));
             }
+            // Self-referential relationships do not induce an inter-entity
+            // ordering cycle in the entity-type schedule (F-175).
+            if relationship.source_entity() == relationship.target_entity() {
+                continue;
+            }
             if dependents
                 .get_mut(&relationship.target_entity())
                 .ok_or_else(|| error(ApplicationPortabilityErrorKind::InvalidShape))?

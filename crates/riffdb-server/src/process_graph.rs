@@ -637,7 +637,7 @@ impl ProductionGraphBuilder {
         let hosted_request_ids = identifiers.request_ids();
         let incident_ids: Arc<dyn IncidentIdSource> = Arc::new(identifiers.incident_ids());
         let observability = Arc::new(
-            Observability::new(Arc::clone(&incident_ids), MAX_TRACE_RECORDS)
+            Observability::new_production(Arc::clone(&incident_ids))
                 .map_err(ProductionGraphBuildError::Observability)?,
         );
         for component in [
@@ -1553,9 +1553,11 @@ impl RunningProductionGraph {
                     && self.storage.outbox_delivering_proven_absent()
             }
         };
+        let saga_idle = !self.storage.has_claimable_saga().unwrap_or(true);
         self.spawner.active_jobs() == 0
             && self.notifications.active_subscribers() == Ok(0)
             && outbox_idle
+            && saga_idle
     }
 
     /// Stops new RPC admission and terminalizes live commit streams.

@@ -131,7 +131,10 @@ pub(crate) fn register_exact_provider_cursor<'a>(
             || prior_state.history_incarnation() != history_incarnation
             || prior_state.statistics_identity() != provider_digest
     }) {
-        return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
+        return Err(application_validation_failure(
+            ValidationCode::InvalidValue,
+            ApplicationErrorCode::CursorInvalid,
+        ));
     }
     let returned = u32::try_from(returned_rows)
         .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;

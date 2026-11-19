@@ -179,11 +179,33 @@ async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch
     let (responses, mut outbound) = mpsc::channel::<DriverResponse>(RESPONSE_QUEUE);
     let writer_task = tokio::spawn(async move {
         while let Some(response) = outbound.recv().await {
-            if FrameCodec::write_response(&mut writer, &response)
-                .await
-                .is_err()
-            {
-                break;
+            match FrameCodec::write_response(&mut writer, &response).await {
+                Ok(()) => {}
+                Err(crate::protocol::ProtocolError::Io) => break,
+                Err(_) => {
+                    let fallback = DriverResponse::Error {
+                        request_id: response.request_id().map(ToOwned::to_owned),
+                        code: "RDB-LIMIT-0101".to_owned(),
+                        category: "limit_exceeded".to_owned(),
+                        operation: None,
+                        symbol_path: Vec::new(),
+                        authorization_diagnostic: None,
+                        contract_lineage: None,
+                        contract_version: None,
+                        trace_id: None,
+                        incident_id: None,
+                        message: "driver response exceeded protocol frame bounds".to_owned(),
+                        retryability: "not_retryable".to_owned(),
+                        recovery_action: "reduce_page_size_or_payload".to_owned(),
+                        outcome_uncertain: false,
+                    };
+                    if FrameCodec::write_response(&mut writer, &fallback)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
     });

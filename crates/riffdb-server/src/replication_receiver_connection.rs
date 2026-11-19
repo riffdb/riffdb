@@ -74,7 +74,7 @@ impl BootstrapReceiverJobs {
         let deadline = owner.deadline;
         let recovery_path = path.clone();
         let repository = self.repository.clone();
-        let owner = run_step(owner, move |(), _| match (repository, recovery_path) {
+        let mut owner = run_step(owner, move |(), _| match (repository, recovery_path) {
             (Some(repository), None) => repository.recover_transfer(),
             (None, Some(path)) if resume => RedbBootstrapStage::recover(&path).map(Some),
             (None, Some(_)) => Ok(None),
@@ -87,17 +87,36 @@ impl BootstrapReceiverJobs {
             .as_ref()
             .map(|stage| stage.progress().manifest());
         if let Some(manifest) = expected {
-            validate_manifest(&request, manifest)?;
-            request.phase = ReplicationPhase::Bootstrap {
-                hold_id: *manifest.fence().hold_id().as_bytes(),
-                resume_manifest: manifest.encode().map_err(|_| corrupt())?,
-                after_page: owner
-                    .value
-                    .as_ref()
-                    .ok_or_else(busy)?
-                    .progress()
-                    .page_count(),
-            };
+            match validate_manifest(&request, manifest) {
+                Ok(()) => {
+                    request.phase = ReplicationPhase::Bootstrap {
+                        hold_id: *manifest.fence().hold_id().as_bytes(),
+                        resume_manifest: manifest.encode().map_err(|_| corrupt())?,
+                        after_page: owner
+                            .value
+                            .as_ref()
+                            .ok_or_else(busy)?
+                            .progress()
+                            .page_count(),
+                    };
+                }
+                Err(Failure::Source(riffdb_errors::ReplicationStreamErrorV3::StaleEpoch))
+                    if self.repository.is_some() =>
+                {
+                    // F-196: a partial bootstrap from a superseded leadership
+                    // epoch can never complete; discard it and start fresh.
+                    let repo = self.repository.clone();
+                    owner = run_step(owner, move |stage, _| {
+                        if let (Some(repo), Some(stage)) = (repo, stage) {
+                            repo.discard_transfer(stage)?;
+                        }
+                        Ok(None)
+                    })
+                    .await
+                    .map_err(storage)?;
+                }
+                Err(err) => return Err(err),
+            }
         }
         let mut stream = tokio::time::timeout_at(deadline, peer.open(request.clone()))
             .await

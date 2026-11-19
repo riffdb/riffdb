@@ -1787,22 +1787,24 @@ impl ExactTextProjectionPort for ExactTextRuntime {
             return Err(ExactTextProjectionPortError::Building);
         };
         let slot = self.slot_for(&request)?;
-        let state = slot
-            .state
-            .lock()
-            .map_err(|_| ExactTextProjectionPortError::Integrity)?;
-        let provider = match &*state {
-            ExactTextSlotState::Building => return Err(ExactTextProjectionPortError::Building),
-            ExactTextSlotState::Rebuilding(_) => {
-                return Err(ExactTextProjectionPortError::Rebuilding);
+        let provider = {
+            let state = slot
+                .state
+                .lock()
+                .map_err(|_| ExactTextProjectionPortError::Integrity)?;
+            match &*state {
+                ExactTextSlotState::Building => return Err(ExactTextProjectionPortError::Building),
+                ExactTextSlotState::Rebuilding(_) => {
+                    return Err(ExactTextProjectionPortError::Rebuilding);
+                }
+                ExactTextSlotState::IntegrityFailure => {
+                    return Err(ExactTextProjectionPortError::Integrity);
+                }
+                ExactTextSlotState::Unavailable { .. } => {
+                    return Err(ExactTextProjectionPortError::Unavailable);
+                }
+                ExactTextSlotState::Ready(provider) => provider.clone(),
             }
-            ExactTextSlotState::IntegrityFailure => {
-                return Err(ExactTextProjectionPortError::Integrity);
-            }
-            ExactTextSlotState::Unavailable { .. } => {
-                return Err(ExactTextProjectionPortError::Unavailable);
-            }
-            ExactTextSlotState::Ready(provider) => provider,
         };
         if provider.frontier() != Some(head) {
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
@@ -1888,7 +1890,22 @@ impl ExactTextProjectionPort for ExactTextRuntime {
                 }
                 _ => return Err(ExactTextProjectionPortError::Integrity),
             }
-            .map_err(|_| ExactTextProjectionPortError::Integrity)?;
+            .map_err(|error| match error {
+                riffdb_query_executor::ExactTextResultSetErrorV1::WindowInvalid => {
+                    ExactTextProjectionPortError::InputInvalid
+                }
+                riffdb_query_executor::ExactTextResultSetErrorV1::SnapshotChanged => {
+                    ExactTextProjectionPortError::SnapshotRetired
+                }
+                riffdb_query_executor::ExactTextResultSetErrorV1::ProviderUnavailable => {
+                    ExactTextProjectionPortError::Unavailable
+                }
+                riffdb_query_executor::ExactTextResultSetErrorV1::PlanMismatch
+                | riffdb_query_executor::ExactTextResultSetErrorV1::MemberNotDeclared
+                | riffdb_query_executor::ExactTextResultSetErrorV1::EpochProofMismatch => {
+                    ExactTextProjectionPortError::Integrity
+                }
+            })?;
         let rows = result
             .rows()
             .iter()
@@ -1969,6 +1986,7 @@ impl LongPatternProjectionPort for ExactTextRuntime {
             .map(|retained| retained.state.capture())
             .or_else(|| epochs.select_shared(request.pinned_epoch()))
             .ok_or(ExactTextProjectionPortError::SnapshotRetired)?;
+        drop(state);
         if provider.frontier != head
             || request
                 .minimum_epoch()
@@ -2000,7 +2018,6 @@ impl LongPatternProjectionPort for ExactTextRuntime {
             observed.verification_bytes(),
         )
         .ok_or(ExactTextProjectionPortError::Integrity)?;
-        drop(state);
         // Every service attempt receives a fresh metadata admission, including
         // its contribution to a new immutable cursor participant collection.
         let collection_work = self
@@ -2101,6 +2118,7 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
                 .or_else(|| epochs.select_shared(request.pinned_snapshot()))
                 .ok_or(ExactTextProjectionPortError::SnapshotRetired)?,
         };
+        drop(state);
         if request.pinned_snapshot().is_none() && provider.frontier() != Some(head) {
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
         }
@@ -2178,7 +2196,6 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
             .collect();
         // The epoch must be retained before returning to cursor registration.
         // A continuation shares its existing charge and capture pin.
-        drop(state);
         let lease = match request.provider_lease() {
             Some(lease) => lease.clone(),
             None => {
@@ -2231,24 +2248,26 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
             return Err(ExactTextProjectionPortError::Building);
         };
         let slot = self.predicate_slot_for(&request)?;
-        let state = slot
-            .state
-            .lock()
-            .map_err(|_| ExactTextProjectionPortError::Integrity)?;
-        let provider = match &*state {
-            ExactPredicateSlotState::Building => {
-                return Err(ExactTextProjectionPortError::Building);
+        let provider = {
+            let state = slot
+                .state
+                .lock()
+                .map_err(|_| ExactTextProjectionPortError::Integrity)?;
+            match &*state {
+                ExactPredicateSlotState::Building => {
+                    return Err(ExactTextProjectionPortError::Building);
+                }
+                ExactPredicateSlotState::Rebuilding(_) => {
+                    return Err(ExactTextProjectionPortError::Rebuilding);
+                }
+                ExactPredicateSlotState::IntegrityFailure => {
+                    return Err(ExactTextProjectionPortError::Integrity);
+                }
+                ExactPredicateSlotState::Unavailable { .. } => {
+                    return Err(ExactTextProjectionPortError::Unavailable);
+                }
+                ExactPredicateSlotState::Ready(provider) => provider.clone(),
             }
-            ExactPredicateSlotState::Rebuilding(_) => {
-                return Err(ExactTextProjectionPortError::Rebuilding);
-            }
-            ExactPredicateSlotState::IntegrityFailure => {
-                return Err(ExactTextProjectionPortError::Integrity);
-            }
-            ExactPredicateSlotState::Unavailable { .. } => {
-                return Err(ExactTextProjectionPortError::Unavailable);
-            }
-            ExactPredicateSlotState::Ready(provider) => provider,
         };
         if provider.binding().frontier() != head {
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
@@ -2281,13 +2300,13 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
             request.query().identity(),
             request.query().program(),
             &proof,
-            provider,
+            &provider,
             request.parameters(),
             request.member(),
             request.offset(),
             request.limit(),
         )
-        .map_err(|_| ExactTextProjectionPortError::Integrity)?;
+        .map_err(map_predicate_result_set_error)?;
         let binding = result.binding();
         let rows = result
             .rows()
@@ -2325,24 +2344,26 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
             return Err(ExactTextProjectionPortError::Building);
         };
         let slot = self.nullable_predicate_slot_for(&request)?;
-        let state = slot
-            .state
-            .lock()
-            .map_err(|_| ExactTextProjectionPortError::Integrity)?;
-        let provider = match &*state {
-            NullableExactPredicateSlotState::Building => {
-                return Err(ExactTextProjectionPortError::Building);
+        let provider = {
+            let state = slot
+                .state
+                .lock()
+                .map_err(|_| ExactTextProjectionPortError::Integrity)?;
+            match &*state {
+                NullableExactPredicateSlotState::Building => {
+                    return Err(ExactTextProjectionPortError::Building);
+                }
+                NullableExactPredicateSlotState::Rebuilding(_) => {
+                    return Err(ExactTextProjectionPortError::Rebuilding);
+                }
+                NullableExactPredicateSlotState::IntegrityFailure => {
+                    return Err(ExactTextProjectionPortError::Integrity);
+                }
+                NullableExactPredicateSlotState::Unavailable { .. } => {
+                    return Err(ExactTextProjectionPortError::Unavailable);
+                }
+                NullableExactPredicateSlotState::Ready(provider) => provider.clone(),
             }
-            NullableExactPredicateSlotState::Rebuilding(_) => {
-                return Err(ExactTextProjectionPortError::Rebuilding);
-            }
-            NullableExactPredicateSlotState::IntegrityFailure => {
-                return Err(ExactTextProjectionPortError::Integrity);
-            }
-            NullableExactPredicateSlotState::Unavailable { .. } => {
-                return Err(ExactTextProjectionPortError::Unavailable);
-            }
-            NullableExactPredicateSlotState::Ready(provider) => provider,
         };
         if provider.binding().frontier() != head {
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
@@ -2370,13 +2391,13 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
             request.query().identity(),
             request.query().program(),
             &proof,
-            provider,
+            &provider,
             request.parameters(),
             request.member(),
             request.offset(),
             request.limit(),
         )
-        .map_err(|_| ExactTextProjectionPortError::Integrity)?;
+        .map_err(map_predicate_result_set_error)?;
         let binding = result.binding();
         let rows = result
             .rows()
@@ -3340,7 +3361,7 @@ fn rebuild_slot(
                     &rows,
                     &runtime.ownership_graph.budget,
                 )
-                .map_err(map_text_admission_failure)?,
+                .map_err(|error| map_text_admission_failure(error, generation))?,
             )
         }
         Some(filter) => {
@@ -3360,7 +3381,7 @@ fn rebuild_slot(
                     &rows,
                     &runtime.ownership_graph.budget,
                 )
-                .map_err(map_text_admission_failure)?,
+                .map_err(|error| map_text_admission_failure(error, generation))?,
             )
         }
     };
@@ -3401,7 +3422,7 @@ fn persist_checked_slot(
         runtime.history_incarnation,
     )?;
     if recover_provider(&slot.registration, bytes, &runtime.ownership_graph.budget)
-        .map_err(map_text_admission_failure)?
+        .map_err(|error| map_text_admission_failure(error, provider.generation()))?
         != *provider
     {
         return Err(RebuildFailure::Integrity);
@@ -4128,9 +4149,40 @@ fn read_complete_predicate_partition<R: ExactPredicateRegistrationView>(
     Ok((row_work.guard(rows.into_values().collect()), candidates))
 }
 
-fn map_text_admission_failure(error: ExactTextRebuildAdmissionErrorV1) -> RebuildFailure {
+fn map_predicate_result_set_error(
+    error: riffdb_query_executor::ExactPredicateResultSetErrorV1,
+) -> ExactTextProjectionPortError {
+    match error {
+        riffdb_query_executor::ExactPredicateResultSetErrorV1::WindowInvalid
+        | riffdb_query_executor::ExactPredicateResultSetErrorV1::ParameterInvalid => {
+            ExactTextProjectionPortError::InputInvalid
+        }
+        riffdb_query_executor::ExactPredicateResultSetErrorV1::BoundExceeded => {
+            ExactTextProjectionPortError::ResponseTooLarge
+        }
+        riffdb_query_executor::ExactPredicateResultSetErrorV1::ProviderUnavailable => {
+            ExactTextProjectionPortError::Unavailable
+        }
+        riffdb_query_executor::ExactPredicateResultSetErrorV1::PlanMismatch
+        | riffdb_query_executor::ExactPredicateResultSetErrorV1::MemberNotDeclared
+        | riffdb_query_executor::ExactPredicateResultSetErrorV1::EpochProofMismatch => {
+            ExactTextProjectionPortError::Integrity
+        }
+    }
+}
+
+fn map_text_admission_failure(
+    error: ExactTextRebuildAdmissionErrorV1,
+    generation: ProjectionGeneration,
+) -> RebuildFailure {
     match error {
         ExactTextRebuildAdmissionErrorV1::CapacityUnavailable => RebuildFailure::Transient,
+        ExactTextRebuildAdmissionErrorV1::Provider(
+            riffdb_projection::ExactTextProviderErrorV1::ValueTooLong
+            | riffdb_projection::ExactTextProviderErrorV1::PartitionRowLimit
+            | riffdb_projection::ExactTextProviderErrorV1::CheckpointTooLarge
+            | riffdb_projection::ExactTextProviderErrorV1::OutputTooLarge,
+        ) => RebuildFailure::Capacity(generation),
         ExactTextRebuildAdmissionErrorV1::Provider(_) => RebuildFailure::Integrity,
     }
 }

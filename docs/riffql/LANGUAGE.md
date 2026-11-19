@@ -99,7 +99,9 @@ bounded index to the contract rather than filtering or sorting in application
 code.
 
 The ordinary operational expression set is `==`, `!=`, `<`, `<=`, `>`, `>=`,
-bounded `in`, `&&`, and `||`. Exact-result language V6 additionally recognizes
+bounded `in`, and `&&` (comparisons must place the field path on the left-hand
+side; disjunction `||` is rejected by the compiler rather than silently dropped).
+Exact-result language V6 additionally recognizes
 bounded `not_in`, `starts_with`, `ends_with`, and `contains` while compiling a
 provider-independent semantic family. See
 [Exact Predicate and Order Families](EXACT-PREDICATES.md) for its stricter

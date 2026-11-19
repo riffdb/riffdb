@@ -203,8 +203,11 @@ fn read_active_catalog_cached<R: CatalogRepository>(
         Some(active) => repository.read_serving_floor_version(active.pointer().lineage())?,
         None => None,
     };
-    let published = snapshot.as_ref().map(|value| Arc::new(value.clone()));
-    cache.replace(published, observed_floor);
+    let pointer_after = repository.read_active_catalog()?;
+    if pointer_after.as_ref() == snapshot.as_ref().map(ActiveCatalogSnapshot::pointer) {
+        let published = snapshot.as_ref().map(|value| Arc::new(value.clone()));
+        cache.replace(published, observed_floor);
+    }
     Ok(snapshot)
 }
 
@@ -1227,10 +1230,14 @@ impl ServerAuthoritativeReadPort {
                 .map_err(|_| AuthoritativeReadError::Integrity)?;
                 let mut candidate_request = scan_request;
                 let mut candidate_events = Vec::new();
+                let mut candidate_upper_fence = None;
                 for _ in 0..usize::from(candidate_limit.get().get()) {
                     let page = event_storage
                         .scan_partition_event_routes(candidate_request)
                         .map_err(map_storage_error)?;
+                    if candidate_upper_fence.is_none() {
+                        candidate_upper_fence = Some(page.inclusive_upper());
+                    }
                     candidate_events.extend(
                         page.items()
                             .iter()
@@ -1273,6 +1280,7 @@ impl ServerAuthoritativeReadPort {
                         history_incarnation,
                         observed_at,
                         admission,
+                        candidate_upper_fence,
                     })
                     .map_err(map_storage_error)?
                 {
@@ -1751,8 +1759,17 @@ where
     })
 }
 
-fn map_query_module_storage(_: StorageError) -> QueryModuleReadError {
-    QueryModuleReadError::Unavailable
+fn map_query_module_storage(error: StorageError) -> QueryModuleReadError {
+    match error.kind() {
+        StorageErrorKind::CorruptData
+        | StorageErrorKind::IncompatibleFormat
+        | StorageErrorKind::InvariantViolation
+        | StorageErrorKind::SequenceExhausted => QueryModuleReadError::Integrity,
+        StorageErrorKind::Unavailable
+        | StorageErrorKind::CommitStatusUnknown
+        | StorageErrorKind::LimitExceeded
+        | StorageErrorKind::HistoryPruned => QueryModuleReadError::Unavailable,
+    }
 }
 
 fn map_query_module_catalog(_: QueryModuleCatalogError) -> QueryModuleReadError {
@@ -1978,7 +1995,7 @@ fn scan_index_filtered(
         IndexPartitionFilterScope::All
         | IndexPartitionFilterScope::None
         | IndexPartitionFilterScope::Explicit(_) => {
-            return Err(AuthoritativeReadError::Integrity);
+            return Err(AuthoritativeReadError::InvalidInput);
         }
     };
     let target = IndexRangeTarget::new(partition, prefix);

@@ -657,14 +657,16 @@ async fn execute_projected_query(
     // engine accumulates up to `max_group_cardinality` groups, sorts by the
     // requested group-key order, and truncates to the authorized row bound.
     let mut budget = request.body().budget();
+    let max_rows = usize::from(maximum_rows.get());
     if resolved.group_by.is_some() {
-        let max_rows = usize::from(maximum_rows.get());
         if resolved.order.is_empty() {
             budget.max_group_cardinality = budget.max_group_cardinality.min(max_rows);
             resolved.limit = None;
         } else {
             resolved.limit = Some(resolved.limit.map_or(max_rows, |limit| limit.min(max_rows)));
         }
+    } else {
+        resolved.limit = Some(resolved.limit.map_or(max_rows, |limit| limit.min(max_rows)));
     }
     let engine_request = resolved.into_engine_request(org_scope, budget);
     let outcome = match request.freshness() {

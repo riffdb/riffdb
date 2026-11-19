@@ -190,6 +190,7 @@ pub(crate) fn read_snapshot_from_access(
             .ok_or_else(|| materialization_value(StorageValueError::IdentityMismatch))?;
         let mut retained = 0usize;
         let mut inspected = 0usize;
+        let mut completed_prefix = false;
         let mut start = prefix.to_vec();
         let scan_limit = MAX_INDEX_SCAN_INSPECTED_ENTRIES.saturating_add(1);
         'batches: while inspected < scan_limit {
@@ -211,6 +212,7 @@ pub(crate) fn read_snapshot_from_access(
                     continue;
                 }
                 if retained == entry_limit {
+                    completed_prefix = true;
                     break 'batches;
                 }
                 let row = IndexRangeEntry::new(
@@ -223,10 +225,16 @@ pub(crate) fn read_snapshot_from_access(
                 retained += 1;
             }
             if count < read_limit {
+                completed_prefix = true;
                 break;
             }
             start = last_key.ok_or_else(corrupt)?;
             start.push(0);
+        }
+        // Fail closed rather than silently returning a truncated index range
+        // when foreign-partition entries exhaust the inspection bound (F-135).
+        if !completed_prefix {
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
         range.finish().map_err(materialization_value)?;
     }
@@ -474,6 +482,7 @@ impl AuthoritativeScanReader for RedbOperationalPorts {
         )?;
         let wanted = usize::from(request.limit().get());
         let mut records = Vec::with_capacity(wanted);
+        let mut encoded_bytes = 0usize;
         let mut has_more = false;
         for (physical_key, encoded) in scan {
             if request
@@ -490,6 +499,19 @@ impl AuthoritativeScanReader for RedbOperationalPorts {
             if record.value().target().key().as_bytes() != physical_key.as_ref() {
                 return Err(corrupt());
             }
+            // Cut off cleanly before exceeding MAX_SCAN_PAGE_BYTES so large
+            // entities page instead of failing page construction (F-136).
+            let next_bytes = encoded_bytes
+                .checked_add(record.encoded_content_charge().get())
+                .ok_or_else(corrupt)?;
+            if next_bytes > riffdb_storage_api::MAX_SCAN_PAGE_BYTES {
+                if records.is_empty() {
+                    return Err(storage_error(StorageErrorKind::LimitExceeded));
+                }
+                has_more = true;
+                break;
+            }
+            encoded_bytes = next_bytes;
             records.push(record);
         }
         AuthoritativeEntityPartitionScanPage::new(&request, application_head, records, has_more)
@@ -619,11 +641,18 @@ impl AuthoritativeScanReader for RedbOperationalPorts {
         let mut expected_physical = None;
 
         'rows: for (row_index, (physical_key, encoded)) in scan.into_iter().enumerate() {
-            if row_index == MAX_INDEX_SCAN_INSPECTED_ENTRIES {
-                return Err(storage_error(StorageErrorKind::LimitExceeded));
-            }
             let physical_sequence =
                 decode_application_sequence_key(&physical_key).map_err(|_| corrupt())?;
+            if row_index == MAX_INDEX_SCAN_INSPECTED_ENTRIES {
+                // Allow an exact full page of MAX_INDEX_SCAN_INSPECTED_ENTRIES
+                // single-commit rows to return `has_more` instead of failing
+                // LimitExceeded on the 501st probe row (F-141).
+                if records.len() == wanted {
+                    has_more = physical_sequence <= upper;
+                    break 'rows;
+                }
+                return Err(storage_error(StorageErrorKind::LimitExceeded));
+            }
             if expected_physical.is_some_and(|value| value != physical_sequence) {
                 return Err(corrupt());
             }

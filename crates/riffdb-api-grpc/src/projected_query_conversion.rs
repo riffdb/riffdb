@@ -457,9 +457,23 @@ fn aggregate_field(field: String) -> Result<String, Status> {
     Ok(field)
 }
 
+const MAX_PROJECTED_QUERY_PREDICATES: usize = 64;
+const MAX_PROJECTED_QUERY_ORDER_TERMS: usize = 16;
+const MAX_PROJECTED_QUERY_SELECT_FIELDS: usize = 64;
+const MAX_PROJECTED_QUERY_AGGREGATES: usize = 32;
+const MAX_PROJECTED_QUERY_GROUP_BY: usize = 16;
+
 fn projected_query_body_from_proto(
     body: app_v1::ProjectedQueryBody,
 ) -> Result<ProjectedQueryBody, Status> {
+    if body.predicates.len() > MAX_PROJECTED_QUERY_PREDICATES
+        || body.order.len() > MAX_PROJECTED_QUERY_ORDER_TERMS
+        || body.select.len() > MAX_PROJECTED_QUERY_SELECT_FIELDS
+        || body.aggregates.len() > MAX_PROJECTED_QUERY_AGGREGATES
+        || body.group_by.len() > MAX_PROJECTED_QUERY_GROUP_BY
+    {
+        return Err(invalid_request());
+    }
     let org_scope = body
         .org_scope
         .ok_or_else(invalid_request)

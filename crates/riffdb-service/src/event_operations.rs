@@ -1662,6 +1662,9 @@ fn map_authoritative(
         AuthoritativeReadError::ContractMismatch {
             active_contract_version,
         } => PublicError::contract_mismatch(active_contract_version).into(),
+        AuthoritativeReadError::InvalidInput => {
+            crate::validation_failure(ValidationCode::InvalidValue)
+        }
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             service
                 .providers

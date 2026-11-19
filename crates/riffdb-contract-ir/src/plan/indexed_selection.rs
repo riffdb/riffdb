@@ -366,7 +366,14 @@ pub(super) fn validate_binding_plans(
                 });
             }
         }
-        if let Some(failure) = &binding.failure {
+        for failure in [
+            binding.failure.as_ref(),
+            binding.restriction_failure.as_ref(),
+            binding.cascade_failure.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             for field in &failure.payload.fields {
                 let dependencies = arena.dependencies(field.expression)?;
                 if !dependencies.is_input_computable() || dependencies.uses_transaction_time() {

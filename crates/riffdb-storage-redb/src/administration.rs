@@ -1762,6 +1762,9 @@ impl QueryModuleAdministrationRepository for RedbOperationalPorts {
         if existing.is_none() {
             let key = encode_query_module_key(intent.module().module_hash());
             let mut table = transaction.open_table(QUERY_MODULES).map_err(table_error)?;
+            if table.len().map_err(precommit_storage_error)? >= MAX_RETAINED_QUERY_MODULES as u64 {
+                return Err(StorageError::new(StorageErrorKind::LimitExceeded, None));
+            }
             if table
                 .insert(key.as_slice(), encoded_module.as_bytes())
                 .map_err(precommit_storage_error)?

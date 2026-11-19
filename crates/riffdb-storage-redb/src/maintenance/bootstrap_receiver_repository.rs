@@ -101,6 +101,25 @@ impl RedbBootstrapReceiverRepository {
         self.inner.open_stage(None).map(Some)
     }
 
+    /// Discards an incomplete staged transfer (for example after a leadership
+    /// epoch advance invalidates a partial bootstrap, F-196) so the follower can
+    /// start a fresh bootstrap without manual filesystem cleanup.
+    pub fn discard_transfer(&self, stage: RedbBootstrapStage) -> Result<(), StorageError> {
+        let _guard = self.inner.admission.lock().map_err(|_| unavailable())?;
+        self.inner.verify()?;
+        drop(stage);
+        let Some(directory) = self.inner.directory.child_directory(OsStr::new(TRANSFER))? else {
+            return Ok(());
+        };
+        for name in TRANSFER_FILES {
+            directory.remove_file_if_present(OsStr::new(name))?;
+        }
+        directory.sync()?;
+        directory.remove_self_empty()?;
+        self.inner.directory.sync()?;
+        self.inner.verify()
+    }
+
     /// Creates and publishes initial progress before any page acknowledgement.
     /// An exact retry reopens the original manifest; replacement is refused.
     pub fn begin_transfer(&self, manifest: Manifest) -> Result<RedbBootstrapStage, StorageError> {

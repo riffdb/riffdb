@@ -464,6 +464,7 @@ struct TopologyState {
     promoted_active: Option<PeerClient>,
     standby: Vec<PeerClient>,
     pinned_contract: Option<PinnedContractIdentity>,
+    cursor_affinity: std::collections::VecDeque<(String, usize)>,
 }
 
 struct ClientTopology {
@@ -812,6 +813,7 @@ impl StableApplicationClient {
                     promoted_active,
                     standby: standby_peers,
                     pinned_contract,
+                    cursor_affinity: std::collections::VecDeque::new(),
                 }),
                 read_replicas,
                 next_replica: AtomicUsize::new(0),
@@ -859,6 +861,7 @@ impl StableApplicationClient {
                     promoted_active,
                     standby,
                     pinned_contract,
+                    cursor_affinity: std::collections::VecDeque::new(),
                 }),
                 read_replicas,
                 next_replica: AtomicUsize::new(0),
@@ -1150,14 +1153,25 @@ impl StableApplicationClient {
             && !topology.read_replicas.is_empty()
         {
             let replicas = &topology.read_replicas;
-            let start = topology.next_replica.fetch_add(1, Ordering::Relaxed);
+            let affinity = query.cursor.as_deref().and_then(|cursor| {
+                topology
+                    .lock_state()
+                    .cursor_affinity
+                    .iter()
+                    .rev()
+                    .find_map(|(stored, idx)| (stored == cursor).then_some(*idx))
+            });
+            let start = affinity.unwrap_or_else(|| {
+                topology.next_replica.fetch_add(1, Ordering::Relaxed) % replicas.len()
+            });
             let pinned = topology
                 .lock_state()
                 .pinned_contract
                 .clone()
                 .or_else(|| self.pinned_contract.clone());
             for offset in 0..replicas.len() {
-                let mut replica = replicas[(start + offset) % replicas.len()].clone();
+                let replica_idx = (start + offset) % replicas.len();
+                let mut replica = replicas[replica_idx].clone();
                 match replica
                     .execute_named_application_query_wire(query.clone(), metadata)
                     .await
@@ -1165,6 +1179,17 @@ impl StableApplicationClient {
                     Ok(response) => {
                         if let Some(pinned) = &pinned {
                             validate_pinned_query_response(&response, pinned)?;
+                        }
+                        if let Some(next_cursor) = response.next_cursor.as_deref()
+                            && !next_cursor.is_empty()
+                        {
+                            let mut state = topology.lock_state();
+                            if state.cursor_affinity.len() >= 1_024 {
+                                state.cursor_affinity.pop_front();
+                            }
+                            state
+                                .cursor_affinity
+                                .push_back((next_cursor.to_owned(), replica_idx));
                         }
                         return Ok(response);
                     }

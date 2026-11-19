@@ -1,6 +1,6 @@
 //! Durable redb persistence for backend-neutral event-consumer transitions.
 
-use redb::ReadableTable;
+use redb::{ReadableTable, ReadableTableMetadata};
 use riffdb_storage_api::{
     AuthoritativePointReader, CapabilityLifecycleV1, ConsumerDeliveryStateV1,
     ConsumerLeaseCandidateV1, ConsumerStateError, CoordinateConsumerAcknowledgementV1,
@@ -63,6 +63,9 @@ pub struct ProtectedEventReplayV1 {
     pub observed_at: Timestamp,
     /// Executor-produced neutral observations rechecked at the release safe point.
     pub admission: EventPolicyAdmissionFenceV1,
+    /// Optional upper fence captured during the initial candidate scan so
+    /// concurrent appends cannot cause a false integrity failure.
+    pub candidate_upper_fence: Option<EventRouteUpperFenceV1>,
 }
 
 /// Closed result class for one protected replay scan.
@@ -238,6 +241,21 @@ impl RedbOperationalPorts {
         let mut continuation = None;
         let mut inclusive_upper = None;
         let mut disposition = ProtectedEventReplayDispositionV1::Page;
+        if let Some(EventRouteUpperFenceV1::BeforeFirst) = request.candidate_upper_fence {
+            access.abort()?;
+            return Ok(ProtectedEventReplayResultV1::Page(
+                ProtectedEventReplayPageV1 {
+                    items: visible,
+                    continuation: None,
+                    inclusive_upper: EventRouteUpperFenceV1::BeforeFirst,
+                    disposition: ProtectedEventReplayDispositionV1::Page,
+                },
+            ));
+        }
+        let candidate_upper = match request.candidate_upper_fence {
+            Some(EventRouteUpperFenceV1::Inclusive(upper)) => Some(upper),
+            _ => None,
+        };
 
         for examined in 0..maximum_candidates {
             let page = reader.scan_partition_event_routes(scan_request)?;
@@ -248,8 +266,14 @@ impl RedbOperationalPorts {
                 return Err(corrupt());
             }
             continuation = page.continuation();
+            let mut reached_candidate_upper = false;
             for encoded_route in page.items() {
                 let route = *encoded_route.value();
+                if candidate_upper.is_some_and(|upper| route.event_id() > upper) {
+                    reached_candidate_upper = true;
+                    continuation = None;
+                    break;
+                }
                 if route.event_type_id() != request.event_type_id {
                     continue;
                 }
@@ -276,7 +300,8 @@ impl RedbOperationalPorts {
                     .map_err(|_| corrupt())?,
                 );
             }
-            if visible.len() == maximum_visible || continuation.is_none() {
+            if reached_candidate_upper || visible.len() == maximum_visible || continuation.is_none()
+            {
                 break;
             }
             scan_request =
@@ -286,7 +311,11 @@ impl RedbOperationalPorts {
             }
         }
 
-        let inclusive_upper = inclusive_upper.unwrap_or(EventRouteUpperFenceV1::BeforeFirst);
+        let inclusive_upper = match (candidate_upper, inclusive_upper) {
+            (Some(upper), _) => EventRouteUpperFenceV1::Inclusive(upper),
+            (None, Some(upper)) => upper,
+            (None, None) => EventRouteUpperFenceV1::BeforeFirst,
+        };
         access.abort()?;
         Ok(ProtectedEventReplayResultV1::Page(
             ProtectedEventReplayPageV1 {
@@ -1192,6 +1221,11 @@ fn replace_snapshot(
     let mut consumers = transaction
         .open_table(EVENT_CONSUMERS)
         .map_err(table_error)?;
+    if current.is_none()
+        && consumers.len().map_err(precommit_storage_error)? >= MAX_EVENT_CONSUMERS as u64
+    {
+        return Err(storage_error(StorageErrorKind::LimitExceeded));
+    }
     if consumers
         .insert(consumer_key.as_slice(), consumer_value.as_bytes())
         .map_err(precommit_storage_error)?

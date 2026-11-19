@@ -197,7 +197,7 @@ pub fn derive_input_command_facts(
                 let partition = evaluate_partition(&mut evaluator, Some(first))?;
                 for element in &elements[1..] {
                     if evaluate_partition(&mut evaluator, Some(element))? != partition {
-                        return Err(EvaluationError::Integrity);
+                        return Err(EvaluationError::InvalidInput);
                     }
                 }
                 partition
@@ -403,7 +403,7 @@ fn collection_elements<'a>(
             .map_err(|_| EvaluationError::Integrity)?;
         let encoded = encode_canonical_value(element).map_err(|_| EvaluationError::Integrity)?;
         if !canonical.insert(encoded) {
-            return Err(EvaluationError::Integrity);
+            return Err(EvaluationError::InvalidInput);
         }
     }
     Ok(Some(list.values()))

@@ -1408,6 +1408,11 @@ fn control_contract_migration(
                 .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
             let _ = RedbOnlineMigrationController::resume(maintenance, operation_id)
                 .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
+            let compat = read_any_contract_migration_receipt(maintenance, operation_id)
+                .map_err(|_| ContractMigrationControlPortError::Unavailable)?
+                .ok_or(ContractMigrationControlPortError::Integrity)?;
+            let obs = contract_migration_observation(maintenance, &compat)
+                .map_err(|_| ContractMigrationControlPortError::Integrity)?;
             let (start_ready, ready) = oneshot::channel();
             let trigger = MaintenanceTrigger::OnlineContractMigrationApply {
                 operation_id,
@@ -1417,11 +1422,6 @@ fn control_contract_migration(
                 drop(err.into_inner());
                 return Err(ContractMigrationControlPortError::Unavailable);
             }
-            let compat = read_any_contract_migration_receipt(maintenance, operation_id)
-                .map_err(|_| ContractMigrationControlPortError::Unavailable)?
-                .ok_or(ContractMigrationControlPortError::Integrity)?;
-            let obs = contract_migration_observation(maintenance, &compat)
-                .map_err(|_| ContractMigrationControlPortError::Integrity)?;
             drop(maintenance_slot);
             let _ = start_ready.send(());
             return Ok(Some(obs));

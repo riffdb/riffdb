@@ -1184,6 +1184,9 @@ fn authoritative_read_failure(
         AuthoritativeReadError::ContractMismatch {
             active_contract_version,
         } => PublicError::contract_mismatch(active_contract_version).into(),
+        AuthoritativeReadError::InvalidInput => {
+            crate::validation_failure(ValidationCode::InvalidValue)
+        }
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             lower_integrity_failure(service, operation)
         }
@@ -1254,6 +1257,7 @@ impl CommitSubscription for ServiceCommitSubscription {
                             // commit can never be pruned under this handle.
                             AuthoritativeReadError::Integrity
                             | AuthoritativeReadError::InvalidContinuation
+                            | AuthoritativeReadError::InvalidInput
                             | AuthoritativeReadError::ContractMismatch { .. }
                             | AuthoritativeReadError::HistoryPruned => self.end_integrity(),
                         };
@@ -1336,6 +1340,7 @@ impl ServiceCommitSubscription {
                 }
                 Ok(Err(
                     AuthoritativeReadError::Integrity
+                    | AuthoritativeReadError::InvalidInput
                     | AuthoritativeReadError::ContractMismatch { .. },
                 )) => {
                     return self.end_integrity();
@@ -1413,6 +1418,7 @@ impl ServiceCommitSubscription {
             | Ok(Ok(Err(
                 AuthoritativeReadError::Integrity
                 | AuthoritativeReadError::InvalidContinuation
+                | AuthoritativeReadError::InvalidInput
                 | AuthoritativeReadError::ContractMismatch { .. }
                 | AuthoritativeReadError::HistoryPruned,
             )))

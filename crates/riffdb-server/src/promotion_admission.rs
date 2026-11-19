@@ -148,9 +148,12 @@ impl PromotionTrigger {
                 .iter()
                 .any(|row| row.request_id() == request_id)
             {
-                return Err(StorageError::new(
-                    StorageErrorKind::InvariantViolation,
+                return Ok((
                     None,
+                    Some((
+                        Step::Denied(Failure::SelectionConflict),
+                        FollowerPromotionPortError::SelectionConflict,
+                    )),
                 ));
             }
             let (authorization, terminal) = match admission {

@@ -11,6 +11,7 @@ spec:
   publishNotReadyAddresses: true
   selector:
     {{- include "riffdb.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: server
   ports:
     - name: grpc-tls
       port: {{ .Values.server.listener.port }}

@@ -1040,11 +1040,10 @@ impl ValidatedMigrationPlan {
                 changed = true;
             }
         }
-        if changed {
-            for field in candidate_entity.record().fields() {
-                if !output.contains_key(&field.id()) && field.value_type().is_optional() {
-                    output.insert(field.id(), CanonicalValue::Null);
-                }
+        for field in candidate_entity.record().fields() {
+            if !output.contains_key(&field.id()) && field.value_type().is_optional() {
+                output.insert(field.id(), CanonicalValue::Null);
+                changed = true;
             }
         }
         let effective = if changed {
@@ -2839,7 +2838,9 @@ fn expression_finding(
 ) -> MigrationFinding {
     let code = match error {
         EvaluationError::Arithmetic => migration_finding_code::TRANSFORM_ARITHMETIC,
-        EvaluationError::Integrity => migration_finding_code::INVALID_ROW,
+        EvaluationError::InvalidInput | EvaluationError::Integrity => {
+            migration_finding_code::INVALID_ROW
+        }
     };
     MigrationFinding::new(code).entity(entity).with_field(field)
 }

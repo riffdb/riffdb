@@ -3294,7 +3294,7 @@ fn derive_entity_partition(
     )
     .map_err(|error| match error {
         EvaluationError::Arithmetic => PreparationError::Arithmetic,
-        EvaluationError::Integrity => PreparationError::Integrity,
+        EvaluationError::InvalidInput | EvaluationError::Integrity => PreparationError::Integrity,
     })?;
     aggregate
         .keys()
@@ -4231,6 +4231,7 @@ fn authoritative_read_failure(
         AuthoritativeReadError::ContractMismatch {
             active_contract_version,
         } => PublicError::contract_mismatch(active_contract_version).into(),
+        AuthoritativeReadError::InvalidInput => validation_failure(ValidationCode::InvalidValue),
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             lower_integrity_failure(service, operation)
         }
@@ -4244,6 +4245,7 @@ fn projection_failure(
 ) -> ServiceFailure {
     match error {
         ProjectionPortError::Unavailable => PublicError::storage_unavailable().into(),
+        ProjectionPortError::NotFound => validation_failure(ValidationCode::InvalidValue),
         ProjectionPortError::Integrity => lower_integrity_failure(service, operation),
     }
 }

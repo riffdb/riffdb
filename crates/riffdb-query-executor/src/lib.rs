@@ -9707,12 +9707,12 @@ fn predicates_match_at_positions(
             };
             match predicate.operator {
                 QueryPredicateOperator::Equal => {
-                    if actual != &predicate.value {
+                    if !scalar_values_equal(actual, &predicate.value) {
                         return Ok(false);
                     }
                 }
                 QueryPredicateOperator::NotEqual => {
-                    if actual == &predicate.value {
+                    if scalar_values_equal(actual, &predicate.value) {
                         return Ok(false);
                     }
                 }
@@ -9811,10 +9811,13 @@ fn predicate_values_match<'a>(
             field: predicate.field.clone(),
         })?;
         let matches = match predicate.operator {
-            QueryPredicateOperator::Equal => actual == &predicate.value,
-            QueryPredicateOperator::NotEqual => actual != &predicate.value,
+            QueryPredicateOperator::Equal => scalar_values_equal(actual, &predicate.value),
+            QueryPredicateOperator::NotEqual => !scalar_values_equal(actual, &predicate.value),
             QueryPredicateOperator::In => match &predicate.value {
-                CanonicalValue::List(values) => values.values().iter().any(|value| value == actual),
+                CanonicalValue::List(values) => values
+                    .values()
+                    .iter()
+                    .any(|value| scalar_values_equal(value, actual)),
                 _ => return Err(QueryExecutionError::InvalidProgram),
             },
             QueryPredicateOperator::Prefix => match (actual, &predicate.value) {
@@ -9848,8 +9851,22 @@ fn predicate_values_match<'a>(
     Ok(true)
 }
 
+fn scalar_values_equal(left: &CanonicalValue, right: &CanonicalValue) -> bool {
+    match (left, right) {
+        (CanonicalValue::I64(l), CanonicalValue::U64(r)) => i128::from(*l) == i128::from(*r),
+        (CanonicalValue::U64(l), CanonicalValue::I64(r)) => i128::from(*l) == i128::from(*r),
+        _ => left == right,
+    }
+}
+
 fn scalar_order(left: &CanonicalValue, right: &CanonicalValue) -> Option<Ordering> {
     match (left, right) {
+        (CanonicalValue::I64(left), CanonicalValue::U64(right)) => {
+            Some(i128::from(*left).cmp(&i128::from(*right)))
+        }
+        (CanonicalValue::U64(left), CanonicalValue::I64(right)) => {
+            Some(i128::from(*left).cmp(&i128::from(*right)))
+        }
         (CanonicalValue::Bool(left), CanonicalValue::Bool(right)) => Some(left.cmp(right)),
         (CanonicalValue::Bytes(left), CanonicalValue::Bytes(right)) => {
             Some(left.as_bytes().cmp(right.as_bytes()))
