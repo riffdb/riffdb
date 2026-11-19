@@ -4384,6 +4384,7 @@ async fn execute_projected_table_named_query(
     );
     crate::symbolic_query_continuation::apply_projected_table_page_window(
         &mut result,
+        &program,
         prior_offset,
         page_limit,
     );
@@ -4529,108 +4530,168 @@ async fn fetch_event_projection_candidate_rows(
     };
     let wait_deadline = (Instant::now() + max_wait).min(context.control().deadline());
     let limit = crate::PageLimit::new(256).expect("256 is within PageLimit::MAX");
+    let max_candidates =
+        usize::try_from(riffdb_query_executor::MAX_QUERY_SCANNED_ROWS).unwrap_or(65_535);
+    let max_pages = (max_candidates / 256).saturating_add(2);
 
-    let mut observation_count = 0usize;
-    let ready = loop {
-        let permit = match wait_with_control(
-            context.control(),
-            service.providers.deadline_scheduler.as_ref(),
-            service
-                .providers
-                .projection
-                .reserve_query_projection(context.control()),
-        )
-        .await
-        {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => return Err(PublicError::storage_unavailable().into()),
-            Err(err) => return Err(controlled_failure(err)),
-        };
-        begun.reauthorize_read(service, context).await?;
-        let lower_request = crate::ProjectionPortRequest::new(
-            bound_schema.identity().clone(),
-            leading_components.clone(),
-            required_sequence,
-            wait_deadline,
-            limit,
-            None,
-        )
-        .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-        let receipt = permit
-            .submit(lower_request)
-            .map_err(|_| PublicError::storage_unavailable())?;
-        let observed = match wait_with_control(
-            context.control(),
-            service.providers.deadline_scheduler.as_ref(),
-            receipt,
-        )
-        .await
-        {
-            Ok(Ok(Ok(result))) => result,
-            Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) => {
-                return Err(PublicError::storage_unavailable().into());
-            }
-            Err(err) => return Err(controlled_failure(err)),
-        };
-        observation_count += 1;
-        match observed {
-            crate::ProjectionPortResult::Ready(ready) => break ready,
-            crate::ProjectionPortResult::PendingObservation { .. } => {
-                begun.reauthorize_read(service, context).await?;
-                if observation_count >= MAX_OBSERVATIONS {
-                    return Err(application_validation_failure(
-                        ValidationCode::InvalidValue,
-                        ApplicationErrorCode::FreshnessUnsatisfied,
-                    ));
-                }
-            }
-            crate::ProjectionPortResult::WaitTimedOut { .. } => {
-                return Err(application_validation_failure(
-                    ValidationCode::InvalidValue,
-                    ApplicationErrorCode::FreshnessUnsatisfied,
-                ));
-            }
-            crate::ProjectionPortResult::Degraded { .. }
-            | crate::ProjectionPortResult::Invalid { .. }
-            | crate::ProjectionPortResult::ContinuationInvalidated => {
-                return Err(application_validation_failure(
-                    ValidationCode::InvalidValue,
-                    ApplicationErrorCode::QueryUnavailable,
-                ));
-            }
-        }
-    };
-
-    let application_head = match ready.frontier() {
-        FrontierPosition::BeforeFirst => 0,
-        FrontierPosition::AppliedThrough(seq) => seq.get(),
-    };
-    if required_sequence.is_some_and(|req| application_head < req.get()) {
-        return Err(application_validation_failure(
-            ValidationCode::InvalidValue,
-            ApplicationErrorCode::FreshnessUnsatisfied,
-        ));
-    }
     let measure_fields = projection.measures().fields();
     let mut measure_names = BTreeMap::new();
     for measure in measure_fields {
         measure_names.insert(measure.id(), measure.name().to_owned());
     }
-    let mut candidate_rows = Vec::with_capacity(ready.rows().len());
-    for row in ready.rows() {
-        let mut fields = BTreeMap::new();
-        for (comp_name, value) in group_key_names.iter().zip(row.group().iter()) {
-            fields.insert(comp_name.clone(), value.clone());
+
+    let mut candidate_rows = Vec::new();
+    let mut continuation: Option<crate::ProjectionContinuation> = None;
+    let mut pinned_generation: Option<riffdb_types::ProjectionGeneration> = None;
+    let mut pinned_frontier: Option<FrontierPosition> = None;
+    let mut pages_fetched = 0usize;
+
+    loop {
+        pages_fetched += 1;
+        if pages_fetched > max_pages {
+            return Err(ServiceFailure::ResponseTooLarge);
         }
-        for (field_id, value) in row.values().clone().into_fields() {
-            if let Some(name) = measure_names.get(&field_id) {
-                fields.insert(name.clone(), value);
+        let mut observation_count = 0usize;
+        let ready = loop {
+            let permit = match wait_with_control(
+                context.control(),
+                service.providers.deadline_scheduler.as_ref(),
+                service
+                    .providers
+                    .projection
+                    .reserve_query_projection(context.control()),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err(PublicError::storage_unavailable().into()),
+                Err(err) => return Err(controlled_failure(err)),
+            };
+            begun.reauthorize_read(service, context).await?;
+            let page_required_sequence = if continuation.is_none() {
+                required_sequence
+            } else {
+                None
+            };
+            let lower_request = crate::ProjectionPortRequest::new(
+                bound_schema.identity().clone(),
+                leading_components.clone(),
+                page_required_sequence,
+                wait_deadline,
+                limit,
+                continuation.clone(),
+            )
+            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+            let receipt = permit
+                .submit(lower_request)
+                .map_err(|_| PublicError::storage_unavailable())?;
+            let observed = match wait_with_control(
+                context.control(),
+                service.providers.deadline_scheduler.as_ref(),
+                receipt,
+            )
+            .await
+            {
+                Ok(Ok(Ok(result))) => result,
+                Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) => {
+                    return Err(PublicError::storage_unavailable().into());
+                }
+                Err(err) => return Err(controlled_failure(err)),
+            };
+            observation_count += 1;
+            match observed {
+                crate::ProjectionPortResult::Ready(ready) => break ready,
+                crate::ProjectionPortResult::PendingObservation { .. } => {
+                    begun.reauthorize_read(service, context).await?;
+                    if observation_count >= MAX_OBSERVATIONS {
+                        return Err(application_validation_failure(
+                            ValidationCode::InvalidValue,
+                            ApplicationErrorCode::FreshnessUnsatisfied,
+                        ));
+                    }
+                }
+                crate::ProjectionPortResult::WaitTimedOut { .. } => {
+                    return Err(application_validation_failure(
+                        ValidationCode::InvalidValue,
+                        ApplicationErrorCode::FreshnessUnsatisfied,
+                    ));
+                }
+                crate::ProjectionPortResult::Degraded { .. }
+                | crate::ProjectionPortResult::Invalid { .. }
+                | crate::ProjectionPortResult::ContinuationInvalidated => {
+                    return Err(application_validation_failure(
+                        ValidationCode::InvalidValue,
+                        ApplicationErrorCode::QueryUnavailable,
+                    ));
+                }
             }
+        };
+
+        if let (Some(expected_gen), Some(expected_frontier)) = (pinned_generation, pinned_frontier)
+        {
+            if ready.generation() != expected_gen || ready.frontier() != expected_frontier {
+                return Err(application_validation_failure(
+                    ValidationCode::InvalidValue,
+                    ApplicationErrorCode::QueryUnavailable,
+                ));
+            }
+        } else {
+            let head = match ready.frontier() {
+                FrontierPosition::BeforeFirst => 0,
+                FrontierPosition::AppliedThrough(seq) => seq.get(),
+            };
+            if required_sequence.is_some_and(|req| head < req.get()) {
+                return Err(application_validation_failure(
+                    ValidationCode::InvalidValue,
+                    ApplicationErrorCode::FreshnessUnsatisfied,
+                ));
+            }
+            pinned_generation = Some(ready.generation());
+            pinned_frontier = Some(ready.frontier());
         }
-        let qrow = QueryRow::checked(step.entity().to_owned(), fields)
-            .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-        candidate_rows.push(qrow);
+
+        if candidate_rows
+            .len()
+            .checked_add(ready.rows().len())
+            .is_none_or(|total| total > max_candidates)
+        {
+            return Err(ServiceFailure::ResponseTooLarge);
+        }
+        for row in ready.rows() {
+            let mut fields = BTreeMap::new();
+            for (comp_name, value) in group_key_names.iter().zip(row.group().iter()) {
+                fields.insert(comp_name.clone(), value.clone());
+            }
+            for (field_id, value) in row.values().clone().into_fields() {
+                if let Some(name) = measure_names.get(&field_id) {
+                    fields.insert(name.clone(), value);
+                }
+            }
+            let qrow = QueryRow::checked(step.entity().to_owned(), fields).ok_or_else(|| {
+                service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
+            })?;
+            candidate_rows.push(qrow);
+        }
+
+        let Some(next_continuation) = ready.continuation().cloned() else {
+            break;
+        };
+        if candidate_rows.len() >= max_candidates {
+            return Err(ServiceFailure::ResponseTooLarge);
+        }
+        if continuation
+            .as_ref()
+            .is_some_and(|prev| prev == &next_continuation)
+        {
+            return Err(service.internal_failure(OPERATION, InternalDefect::LowerIntegrity));
+        }
+        continuation = Some(next_continuation);
     }
+
+    let application_head = match pinned_frontier.unwrap_or(FrontierPosition::BeforeFirst) {
+        FrontierPosition::BeforeFirst => 0,
+        FrontierPosition::AppliedThrough(seq) => seq.get(),
+    };
     Ok((
         candidate_rows,
         application_head,
@@ -4802,10 +4863,14 @@ async fn fetch_columnar_projection_candidate_rows(
         ));
     }
     if let ProjectedVectorFreshnessV1::Bounded { max_lag_ms } = freshness {
-        let lag = observation
-            .published_frontier()
-            .lag_sequences(observation.head());
-        if lag.is_none_or(|dist| dist > *max_lag_ms) {
+        let lag_ms = trusted_columnar_commit_lag_ms(
+            service,
+            context,
+            observation.published_frontier(),
+            observation.head(),
+        )
+        .await?;
+        if lag_ms.is_none_or(|ms| ms > *max_lag_ms) {
             return Err(application_validation_failure(
                 ValidationCode::InvalidValue,
                 ApplicationErrorCode::FreshnessUnsatisfied,
@@ -4841,14 +4906,14 @@ async fn fetch_columnar_projection_candidate_rows(
             });
         }
     }
+    let max_candidates =
+        usize::try_from(riffdb_query_executor::MAX_QUERY_SCANNED_ROWS).unwrap_or(1_024);
     let engine_request = riffdb_columnar::ColumnarQueryRequest {
         org_scope: partition_value.clone(),
         select: definition.projected_fields().to_vec(),
         predicates: pushed_predicates,
         order: Vec::new(),
-        limit: Some(
-            usize::try_from(riffdb_query_executor::MAX_QUERY_SCANNED_ROWS).unwrap_or(1_024),
-        ),
+        limit: Some(max_candidates.saturating_add(1)),
         group_by: None,
         aggregate: None,
         budget: riffdb_columnar::QueryBudget::default(),
@@ -4916,6 +4981,9 @@ async fn fetch_columnar_projection_candidate_rows(
     else {
         return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
     };
+    if rows.len() > max_candidates {
+        return Err(ServiceFailure::ResponseTooLarge);
+    }
     let field_names = fields
         .iter()
         .map(|fid| {
@@ -4961,6 +5029,101 @@ async fn fetch_columnar_projection_candidate_rows(
         application_head,
         policy_candidates,
     ))
+}
+
+async fn trusted_columnar_commit_lag_ms(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    published: &riffdb_types::ProjectionFrontier,
+    head: &riffdb_types::ProjectionFrontier,
+) -> ServiceResult<Option<u64>> {
+    if published.history_incarnation() != head.history_incarnation()
+        || (published.database_id().is_some()
+            && head.database_id().is_some()
+            && published.database_id() != head.database_id())
+    {
+        return Ok(None);
+    }
+    match (published.position(), head.position()) {
+        (FrontierPosition::BeforeFirst, FrontierPosition::BeforeFirst) => Ok(Some(0)),
+        (FrontierPosition::BeforeFirst, FrontierPosition::AppliedThrough(_))
+        | (FrontierPosition::AppliedThrough(_), FrontierPosition::BeforeFirst) => Ok(None),
+        (
+            FrontierPosition::AppliedThrough(frontier_seq),
+            FrontierPosition::AppliedThrough(head_seq),
+        ) => {
+            if head_seq == frontier_seq {
+                return Ok(Some(0));
+            }
+            if head_seq < frontier_seq {
+                return Ok(None);
+            }
+            let Some(frontier_time) =
+                read_trusted_commit_timestamp(service, context, frontier_seq).await?
+            else {
+                return Ok(None);
+            };
+            let Some(head_time) = read_trusted_commit_timestamp(service, context, head_seq).await?
+            else {
+                return Ok(None);
+            };
+            if head_time < frontier_time {
+                return Ok(None);
+            }
+            let to_nanos = |timestamp: riffdb_types::Timestamp| {
+                i128::from(timestamp.seconds())
+                    .checked_mul(1_000_000_000)
+                    .and_then(|value| value.checked_add(i128::from(timestamp.nanoseconds())))
+            };
+            let Some(total_nanos) = to_nanos(head_time)
+                .and_then(|head_ns| {
+                    to_nanos(frontier_time).and_then(|frontier_ns| head_ns.checked_sub(frontier_ns))
+                })
+                .and_then(|delta| u64::try_from(delta).ok())
+            else {
+                return Ok(None);
+            };
+            Ok(Some(total_nanos.div_ceil(1_000_000)))
+        }
+    }
+}
+
+async fn read_trusted_commit_timestamp(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    sequence: CommitSequence,
+) -> ServiceResult<Option<riffdb_types::Timestamp>> {
+    let permit = match wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .authoritative
+            .reserve_read_commit(context.control()),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return Err(PublicError::storage_unavailable().into()),
+        Err(err) => return Err(controlled_failure(err)),
+    };
+    let receipt = permit
+        .submit(sequence)
+        .map_err(|_| PublicError::storage_unavailable())?;
+    let snapshot = match wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        receipt,
+    )
+    .await
+    {
+        Ok(Ok(Ok(snapshot))) => snapshot,
+        Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) => {
+            return Err(PublicError::storage_unavailable().into());
+        }
+        Err(err) => return Err(controlled_failure(err)),
+    };
+    Ok(snapshot.map(|commit| commit.logical_time().timestamp()))
 }
 
 fn vector_projection_response(

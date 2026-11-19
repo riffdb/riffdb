@@ -567,10 +567,22 @@ fn index_components_match<'a>(
                         .is_some_and(|inner| inner == component.value_type())
                 })
         }
-        IndexFieldEncodingV1::TextKey(_) => {
+        IndexFieldEncodingV1::TextKey(profile) => {
             logical.tag() == crate::ValueTypeTag::String
-                && physical.next().is_some_and(|component| {
-                    component.value_type().tag() == crate::ValueTypeTag::Bytes
+                && logical.byte_bound().is_some_and(|source_max| {
+                    let expected_max = match profile {
+                        crate::TextKeyProfileV1::BinaryUtf8 => Some(source_max),
+                        crate::TextKeyProfileV1::UnicodeFold => {
+                            source_max.checked_mul(riffdb_types::UNICODE_FOLD_V1_MAXIMUM_EXPANSION)
+                        }
+                    };
+                    expected_max.is_some_and(|expected_max| {
+                        physical.next().is_some_and(|component| {
+                            component.value_type().tag() == crate::ValueTypeTag::Bytes
+                                && component.value_type().byte_bound() == Some(expected_max)
+                                && component.codec() == crate::KeyComponentCodecV1::OrderedBytes
+                        })
+                    })
                 })
         }
     }

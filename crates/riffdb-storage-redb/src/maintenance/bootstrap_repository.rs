@@ -196,11 +196,25 @@ impl RedbBootstrapRepository {
         let mut ids = self.inner.inventory()?;
         if ids.contains(&id) {
             if !self.inner.reap_unheld(id)? {
-                return self
+                match self
                     .inner
                     .ports
                     .begin_replication_bootstrap_resume_v3(&self.inner.path(id), id)
-                    .map(|build| build.with_repository(Arc::clone(&self.inner)));
+                {
+                    Ok(build) => return Ok(build.with_repository(Arc::clone(&self.inner))),
+                    Err(Refusal::Storage(err))
+                        if err.kind() == StorageErrorKind::CorruptData
+                            && !self.inner.ports.bootstrap_id_blocks_new_artifact(id)? =>
+                    {
+                        // An AwaitingBootstrap registration's first source build was
+                        // interrupted before producing a valid artifact (F-86). Discard
+                        // the incomplete file and start a fresh build.
+                        if let Some(artifact) = self.inner.artifact(id)? {
+                            self.inner.remove(artifact)?;
+                        }
+                    }
+                    Err(other) => return Err(other),
+                }
             }
             ids.retain(|existing| *existing != id);
         }

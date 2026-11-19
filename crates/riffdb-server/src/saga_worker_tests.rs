@@ -414,6 +414,23 @@ impl SagaTestServer {
         lifetime_seconds: u32,
         seed: u8,
     ) -> AuthenticatedPrincipal {
+        self.issue_principal_with_scope(
+            actor_name,
+            lifetime_seconds,
+            seed,
+            PartitionScopeV1::All,
+            true,
+        )
+    }
+
+    fn issue_principal_with_scope(
+        &self,
+        actor_name: &str,
+        lifetime_seconds: u32,
+        seed: u8,
+        partition_scope: PartitionScopeV1,
+        include_commands: bool,
+    ) -> AuthenticatedPrincipal {
         let storage = self.real.storage.clone();
         let issued =
             riffdb_auth::issue_capability_token(&SystemEntropy, self.capability_keys.as_ref())
@@ -438,11 +455,13 @@ impl SagaTestServer {
             CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::ReadContract)
                 .expect("read contract permission"),
         ];
-        for command in self.bundle.bundle().commands() {
-            perms.push(CapabilityPermissionV1::InvokeCommand(
-                self.lineage.clone(),
-                command.command_id(),
-            ));
+        if include_commands {
+            for command in self.bundle.bundle().commands() {
+                perms.push(CapabilityPermissionV1::InvokeCommand(
+                    self.lineage.clone(),
+                    command.command_id(),
+                ));
+            }
         }
         for entity in self.bundle.bundle().schema().entities() {
             perms.push(CapabilityPermissionV1::ReadEntity(
@@ -452,7 +471,7 @@ impl SagaTestServer {
         }
         let grant = CapabilityGrantV1::new(
             TenantScope::Global,
-            PartitionScopeV1::All,
+            partition_scope,
             CapabilityPermissionsV1::new(perms).expect("permissions"),
             Vec::new(),
             NonZeroU16::new(100).expect("row limit"),
@@ -1920,4 +1939,157 @@ async fn run_saga_worker_recovers_unexpired_lease_without_external_notification(
     assert_eq!(view.lifecycle_status(), SagaLifecycleStatusV1::Completed);
     worker_b.shutdown();
     server.spawner.wait_for_idle().await;
+}
+
+#[tokio::test]
+async fn partition_scoped_principal_cannot_access_other_principals_saga_and_unauthorized_caller_has_no_oracle()
+ {
+    let server = SagaTestServer::new("f76-saga-isolation");
+    let unscoped = server.issue_principal("unscoped-operator", 300, 1);
+    let schema = server.bundle.bundle().schema();
+    let order_agg = schema.aggregates()[0].id();
+    let mut part_a_builder = riffdb_types::PartitionKeyBuilder::new(order_agg);
+    part_a_builder.push_u64(1).expect("part a");
+    let part_a = part_a_builder.finish().expect("part a");
+    let mut part_b_builder = riffdb_types::PartitionKeyBuilder::new(order_agg);
+    part_b_builder.push_u64(2).expect("part b");
+    let part_b = part_b_builder.finish().expect("part b");
+    let scoped_a = server.issue_principal_with_scope(
+        "scoped-a",
+        300,
+        2,
+        PartitionScopeV1::Explicit(vec![riffdb_types::ScopedPartitionV1::new(
+            server.lineage.clone(),
+            part_a,
+        )]),
+        true,
+    );
+    let scoped_b = server.issue_principal_with_scope(
+        "scoped-b",
+        300,
+        3,
+        PartitionScopeV1::Explicit(vec![riffdb_types::ScopedPartitionV1::new(
+            server.lineage.clone(),
+            part_b,
+        )]),
+        true,
+    );
+    let unprivileged = server.issue_principal_with_scope(
+        "unprivileged-no-commands",
+        300,
+        4,
+        PartitionScopeV1::All,
+        false,
+    );
+
+    let saga_id = SagaId::from_unix_milliseconds_and_random(700, [0x92; 10]).expect("saga id");
+    let input = submitted_record(vec![
+        (
+            "idempotency_key",
+            SubmittedValue::string("checkout-f76-iso").unwrap(),
+        ),
+        ("order_id", SubmittedValue::U64(707)),
+        ("sku", SubmittedValue::U64(101)),
+        ("user_id", SubmittedValue::U64(202)),
+        ("quantity", SubmittedValue::U64(1)),
+        ("amount", SubmittedValue::U64(10)),
+        ("reject_order", SubmittedValue::Bool(false)),
+    ]);
+    server
+        .service
+        .start_saga(
+            server.request_context(&scoped_a, 1),
+            StartSagaRequest::new(
+                saga_id,
+                server.lineage.clone(),
+                SourceName::new("CheckoutOrder").unwrap(),
+                input,
+            ),
+        )
+        .await
+        .expect("scoped_a starts saga");
+
+    // F-76: Partition-scoped principal B cannot get/await/cancel/resume A's saga.
+    for failure in [
+        server
+            .service
+            .get_saga(
+                server.request_context(&scoped_b, 2),
+                GetSagaRequest::new(saga_id),
+            )
+            .await
+            .expect_err("scoped_b get_saga denied"),
+        server
+            .service
+            .await_saga(
+                server.request_context(&scoped_b, 3),
+                AwaitSagaRequest::new(saga_id, Duration::from_secs(1)).unwrap(),
+            )
+            .await
+            .expect_err("scoped_b await_saga denied"),
+        server
+            .service
+            .cancel_saga(
+                server.request_context(&scoped_b, 4),
+                CancelSagaRequest::new(saga_id),
+            )
+            .await
+            .expect_err("scoped_b cancel_saga denied"),
+        server
+            .service
+            .resume_saga(
+                server.request_context(&scoped_b, 5),
+                ResumeSagaRequest::new(saga_id),
+            )
+            .await
+            .expect_err("scoped_b resume_saga denied"),
+    ] {
+        assert_eq!(
+            failure.public_error().map(riffdb_errors::PublicError::kind),
+            Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+            "expected AuthorizationDenied, got {failure:?}"
+        );
+    }
+
+    // F-76: Principal without any saga role gets AuthorizationDenied even for a
+    // nonexistent saga ID (no existence oracle).
+    let missing_id = SagaId::from_unix_milliseconds_and_random(701, [0x93; 10]).expect("saga id");
+    let unpriv_err = server
+        .service
+        .get_saga(
+            server.request_context(&unprivileged, 6),
+            GetSagaRequest::new(missing_id),
+        )
+        .await
+        .expect_err("unprivileged caller denied before lookup");
+    assert_eq!(
+        unpriv_err
+            .public_error()
+            .map(riffdb_errors::PublicError::kind),
+        Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+    );
+
+    // Owner and unscoped operator can still inspect the saga.
+    assert!(matches!(
+        server
+            .service
+            .get_saga(
+                server.request_context(&scoped_a, 7),
+                GetSagaRequest::new(saga_id),
+            )
+            .await
+            .expect("owner get_saga"),
+        GetSagaResult::Found(_)
+    ));
+    assert!(matches!(
+        server
+            .service
+            .get_saga(
+                server.request_context(&unscoped, 8),
+                GetSagaRequest::new(saga_id),
+            )
+            .await
+            .expect("unscoped operator get_saga"),
+        GetSagaResult::Found(_)
+    ));
 }

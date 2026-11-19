@@ -3341,6 +3341,7 @@ where
         (staged, vec![first_index])
     };
 
+    let mut carry_over: Vec<(usize, PendingCommandAttempts)> = Vec::new();
     loop {
         if pre_evaluated.is_empty()
             && acquired.len() >= 2
@@ -3747,10 +3748,28 @@ where
         );
         crate::writer_census::charge(crate::writer_census::EXEC_STAGE_SERIAL, append_started);
         match appended {
-            Ok((storage, entry)) => {
+            Ok(AppendEvaluatedOutcome::Appended(storage, entry)) => {
                 staged =
-                    CheckedStagedCommand::from_appended(storage, entries, entry, durability_mode);
+                    CheckedStagedCommand::from_appended(storage, entries, *entry, durability_mode);
                 staged_indices.push(index);
+            }
+            Ok(AppendEvaluatedOutcome::BatchFull { prior, retry }) => {
+                // Commit the already-staged prefix and carry over this command
+                // plus remaining items into the next batch instead of stopping
+                // the coordinator (F-71).
+                staged = CheckedStagedCommand::from_parts(prior, entries, durability_mode);
+                carry_over.push((index, *retry));
+                carry_over.extend(
+                    pre_evaluated
+                        .into_iter()
+                        .map(|(index, attempt)| (index, attempt.into_pending_without_commit())),
+                );
+                carry_over.extend(
+                    acquired
+                        .into_iter()
+                        .map(|(index, attempt)| (index, attempt.into_pending_without_evaluation())),
+                );
+                break;
             }
             Err(CommandDriverContinuation::Retry(retry)) => {
                 let previous = entries
@@ -3858,15 +3877,36 @@ where
         serial_started.elapsed(),
     );
 
-    commit_transaction_local_serial_group(
+    let group_result = commit_transaction_local_serial_group(
         port,
         administration_clock,
         lifecycle,
         telemetry,
-        use_deferred_tail,
+        use_deferred_tail && carry_over.is_empty(),
         staged,
         staged_indices,
-    )
+    );
+    if carry_over.is_empty() {
+        return group_result;
+    }
+    let mut completed = match group_result {
+        IndexedCommandGroupDriveResult::Complete(completed) => completed,
+        IndexedCommandGroupDriveResult::Submitted { completed, .. } => completed,
+    };
+    completed.extend(
+        drive_pending_items(
+            port,
+            conflicts,
+            administration_clock,
+            provenance,
+            durability,
+            lifecycle,
+            telemetry,
+            carry_over,
+        )
+        .await,
+    );
+    completed.into()
 }
 
 fn record_transaction_local_serial_pipeline_stages(
@@ -4056,15 +4096,18 @@ where
             .collect(),
         CheckedCommandGroupCommitResult::ProvenAbort { cause, retries } => {
             drop(retries);
+            let kind = if cause.kind() == StorageErrorKind::Unavailable {
+                CommandExecutionErrorKind::StorageUnavailable
+            } else {
+                lifecycle.stop();
+                CommandExecutionErrorKind::InternalDefect
+            };
             staged_indices
                 .into_iter()
                 .map(|index| {
                     (
                         index,
-                        Err(CommandExecutionError::with_storage(
-                            CommandExecutionErrorKind::StorageUnavailable,
-                            cause.clone(),
-                        )),
+                        Err(CommandExecutionError::with_storage(kind, cause.clone())),
                     )
                 })
                 .collect()
@@ -4541,6 +4584,7 @@ where
         }
     };
     let mut staged_indices = vec![first_index];
+    let mut carry_over: Vec<(usize, PendingCommandAttempts)> = Vec::new();
 
     while let Some((index, attempt)) = evaluated.pop_front() {
         let (prior, entries, durability_mode) = staged.into_storage_and_entries();
@@ -4554,10 +4598,20 @@ where
             telemetry,
             attempt,
         ) {
-            Ok((storage, entry)) => {
+            Ok(AppendEvaluatedOutcome::Appended(storage, entry)) => {
                 staged =
-                    CheckedStagedCommand::from_appended(storage, entries, entry, durability_mode);
+                    CheckedStagedCommand::from_appended(storage, entries, *entry, durability_mode);
                 staged_indices.push(index);
+            }
+            Ok(AppendEvaluatedOutcome::BatchFull { prior, retry }) => {
+                staged = CheckedStagedCommand::from_parts(prior, entries, durability_mode);
+                carry_over.push((index, *retry));
+                carry_over.extend(
+                    evaluated
+                        .into_iter()
+                        .map(|(index, attempt)| (index, attempt.into_pending_without_commit())),
+                );
+                break;
             }
             Err(CommandDriverContinuation::Retry(retry)) => {
                 let previous = entries
@@ -4714,7 +4768,7 @@ where
         elapsed: staging_started.elapsed(),
     });
     let commit_started_at = Instant::now();
-    let commit_result = if use_deferred_tail {
+    let commit_result = if use_deferred_tail && carry_over.is_empty() {
         match audits {
             Some(audits) => {
                 let apply_started_at = Instant::now();
@@ -4775,6 +4829,21 @@ where
         staged_indices,
         commit_result,
     ));
+    if !carry_over.is_empty() {
+        completed.extend(
+            drive_pending_items(
+                port,
+                conflicts,
+                administration_clock,
+                provenance,
+                durability,
+                lifecycle,
+                telemetry,
+                carry_over,
+            )
+            .await,
+        );
+    }
     completed.into()
 }
 
@@ -5616,6 +5685,14 @@ where
     })
 }
 
+enum AppendEvaluatedOutcome<B> {
+    Appended(B, Box<CheckedStagedCommandEntry>),
+    BatchFull {
+        prior: B,
+        retry: Box<PendingCommandAttempts>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_evaluated_command<P, B>(
     port: &P,
@@ -5626,7 +5703,7 @@ fn append_evaluated_command<P, B>(
     lifecycle: &dyn CommandExecutionLifecycle,
     telemetry: &dyn CommitTelemetry,
     attempt: EvaluatedCommandAttempt,
-) -> Result<(B, CheckedStagedCommandEntry), CommandDriverContinuation>
+) -> Result<AppendEvaluatedOutcome<B>, CommandDriverContinuation>
 where
     P: ExecutionFailureTransitionPort + riffdb_storage_api::AdmissionRepository,
     B: NonEmptyCommandBatch,
@@ -5762,7 +5839,12 @@ where
     };
     crate::writer_census::charge(crate::writer_census::EPOCH_READ_AFFECTED, append_phase);
     let append_phase = crate::writer_census::stage_start();
-    let reserved = resolve_checked_reserve_decision(indexed.reserve_capacity(), lifecycle)?;
+    let reserved = match indexed.reserve_capacity() {
+        CheckedReserveDecision::BatchFull { prior, retry } => {
+            return Ok(AppendEvaluatedOutcome::BatchFull { prior, retry });
+        }
+        other => resolve_checked_reserve_decision(other, lifecycle)?,
+    };
     let assigned = match reserved.assign_sequence() {
         CheckedAssignDecision::Assigned(assigned) => assigned,
         CheckedAssignDecision::StorageFailure(error) => {
@@ -5773,30 +5855,31 @@ where
     crate::writer_census::charge(crate::writer_census::EPOCH_RESERVE_ASSIGN, append_phase);
     crate::writer_census::charge(crate::writer_census::APPEND_EPOCH, append_epoch_parent);
     let append_phase = crate::writer_census::stage_start();
-    let staged_result = build_and_stage_checked_candidate_on_prior(
-        assigned,
-        durability.storage_mode(),
-    )
-    .map_err(|error| match error {
-        CheckedCommandStageError::Storage(error) => proven_storage_failure(error, lifecycle),
-        CheckedCommandStageError::InternalDefect(_) => internal_defect(lifecycle),
-    });
+    let staged_result =
+        build_and_stage_checked_candidate_on_prior(assigned, durability.storage_mode())
+            .map(|(storage, entry)| AppendEvaluatedOutcome::Appended(storage, Box::new(entry)))
+            .map_err(|error| match error {
+                CheckedCommandStageError::Storage(error) => {
+                    proven_storage_failure(error, lifecycle)
+                }
+                CheckedCommandStageError::InternalDefect(_) => internal_defect(lifecycle),
+            });
     crate::writer_census::charge(crate::writer_census::APPEND_BUILD_STAGE, append_phase);
     staged_result
 }
 
-fn resolve_checked_reserve_decision<C>(
-    decision: CheckedReserveDecision<C>,
+fn resolve_checked_reserve_decision<P, C>(
+    decision: CheckedReserveDecision<P, C>,
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> Result<CheckedCommitCandidate<C>, CommandDriverContinuation> {
     match decision {
         CheckedReserveDecision::Reserved(reserved) => Ok(reserved),
         CheckedReserveDecision::CapacityUnavailable => Err(capacity_unavailable()),
+        CheckedReserveDecision::BatchFull { .. } => Err(capacity_unavailable()),
         CheckedReserveDecision::StorageFailure(error) => {
             Err(proven_storage_failure(error, lifecycle))
         }
-        CheckedReserveDecision::BatchFull
-        | CheckedReserveDecision::ProvenanceIdCollision
+        CheckedReserveDecision::ProvenanceIdCollision
         | CheckedReserveDecision::EpochExhausted
         | CheckedReserveDecision::Integrity => Err(internal_defect(lifecycle)),
     }
@@ -6426,10 +6509,12 @@ mod tests {
     #[test]
     fn accepted_aggregate_capacity_refusal_is_redacted_and_keeps_readiness_live() {
         let lifecycle = RecordingLifecycle::default();
-        let Err(CommandDriverContinuation::Failed(error)) = resolve_checked_reserve_decision::<()>(
-            CheckedReserveDecision::CapacityUnavailable,
-            &lifecycle,
-        ) else {
+        let Err(CommandDriverContinuation::Failed(error)) =
+            resolve_checked_reserve_decision::<(), ()>(
+                CheckedReserveDecision::CapacityUnavailable,
+                &lifecycle,
+            )
+        else {
             panic!("aggregate capacity refusal must fail the current attempt")
         };
 
@@ -6443,7 +6528,10 @@ mod tests {
     fn semantic_write_shape_integrity_stops_readiness_as_an_internal_defect() {
         let lifecycle = RecordingLifecycle::default();
         let Err(CommandDriverContinuation::Failed(error)) =
-            resolve_checked_reserve_decision::<()>(CheckedReserveDecision::Integrity, &lifecycle)
+            resolve_checked_reserve_decision::<(), ()>(
+                CheckedReserveDecision::Integrity,
+                &lifecycle,
+            )
         else {
             panic!("semantic write-shape failure must fail the current attempt")
         };

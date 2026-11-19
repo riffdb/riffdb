@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { OperatorTransport } from "./operator.js";
+import { OperatorError, OperatorTransport } from "./operator.js";
 const CAMPAIGN = "018f2f85-3c20-7a31-8f11-112233445566";
 const SOURCE = "018f2f85-3c20-7a31-8f11-112233445577";
 const TARGET = "018f2f85-3c20-7a31-8f11-112233445588";
@@ -58,6 +58,54 @@ test("operator transport is campaign-bound and has no application dispatch", asy
         await assert.rejects(transport.applyPage(newPage({ operationComplete: true, nextCursorBase64: "cursor" })), /invalid RiffDB operator page/u);
         assert.deepEqual(seen.map((request) => request.type), ["handshake", "start", "status"]);
         await transport.shutdown();
+    }
+    finally {
+        await new Promise((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+    }
+});
+test("operator transport times out silent mutating requests with typed uncertainty and closes the socket (F-105)", async () => {
+    const scratch = process.env.TMPDIR;
+    assert.ok(scratch !== undefined && scratch.length > 0, "TMPDIR must name the protected test scratch root");
+    const directory = await mkdtemp(join(scratch, "op-to-"));
+    const socketPath = join(directory, "op.sock");
+    let count = 0;
+    const server = createServer((socket) => {
+        let input = Buffer.alloc(0);
+        socket.on("data", (chunk) => {
+            input = Buffer.concat([input, chunk]);
+            while (input.length >= 4) {
+                const length = input.readUInt32BE(0);
+                if (input.length < length + 4)
+                    return;
+                const request = JSON.parse(input.subarray(4, length + 4).toString("utf8"));
+                input = input.subarray(length + 4);
+                const requestId = String(request.request_id);
+                if (count === 0) {
+                    count += 1;
+                    socket.write(frame({
+                        type: "handshake", request_id: requestId, protocol_version: 1,
+                        driver_identity: "riffdb-driver-host/v1", database: "restored",
+                        campaign_id: CAMPAIGN, portability_manifest_hash: HASH,
+                    }));
+                }
+                // Leave mutating apply_page unanswered so the client deadline fires.
+            }
+        });
+    });
+    await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, resolve);
+    });
+    try {
+        const transport = await OperatorTransport.connect(socketPath, { database: "restored", campaignId: CAMPAIGN, portabilityManifestHash: HASH }, 50);
+        await assert.rejects(transport.applyPage(newPage()), (error) => {
+            assert.ok(error instanceof OperatorError);
+            assert.equal(error.details.code, "RDB-UNCERTAIN-0101");
+            assert.equal(error.details.outcomeUncertain, true);
+            return true;
+        });
+        await assert.rejects(transport.status(), /operator session closed/u);
     }
     finally {
         await new Promise((resolve) => server.close(() => resolve()));

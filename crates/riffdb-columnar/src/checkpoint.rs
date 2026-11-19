@@ -580,14 +580,27 @@ impl CheckpointDir {
         self.next_generation = self.next_generation.saturating_add(1);
 
         let delta = std::mem::take(&mut working.delta);
-        let touched: BTreeSet<OrgKey> = delta.keys().cloned().collect();
+        let masked = std::mem::take(&mut working.segment_masked);
+        let mut touched: BTreeSet<OrgKey> = delta.keys().cloned().collect();
+        if !masked.is_empty() {
+            for segment in &working.segments {
+                if segment.rows.keys().any(|key| masked.contains(key)) {
+                    touched.insert(segment.org.clone());
+                }
+            }
+        }
 
         let mut new_segments: Vec<std::sync::Arc<Segment>> = Vec::new();
-        if !delta.is_empty() {
+        if !touched.is_empty() {
             self.amplification.checkpoints = self.amplification.checkpoints.saturating_add(1);
         }
-        for (ordinal, (org, org_delta)) in delta.into_iter().enumerate() {
-            let rows = materialize_org_rows(&working.segments, &org, &org_delta);
+        let empty_delta = OrgDelta::new();
+        for (ordinal, org) in touched.iter().enumerate() {
+            let org_delta = delta.get(org).unwrap_or(&empty_delta);
+            let rows = materialize_org_rows(&working.segments, org, org_delta, &masked);
+            if rows.is_empty() {
+                continue;
+            }
             let file_name = format!("seg-{generation:08}-{ordinal:04}.col");
             let bytes = encode_segment_rows(&rows)?;
             let checksum = checksum_bytes(&bytes);
@@ -622,7 +635,7 @@ impl CheckpointDir {
 
             new_segments.push(std::sync::Arc::new(Segment {
                 id: SegmentId(file_name),
-                org,
+                org: org.clone(),
                 rows,
                 checksum,
                 pruning: None,
@@ -730,11 +743,13 @@ fn parse_segment_generation(name: &str) -> Option<u64> {
     generation.parse::<u64>().ok()
 }
 
-/// Materializes full org state: merge prior segments with delta, emit live rows.
+/// Materializes full org state: merge prior segments (excluding deleted keys)
+/// with delta, emit live rows.
 fn materialize_org_rows(
     segments: &[std::sync::Arc<Segment>],
     org: &OrgKey,
     delta: &OrgDelta,
+    masked: &BTreeSet<PrimaryKeyBytes>,
 ) -> BTreeMap<PrimaryKeyBytes, LiveRow> {
     let mut merged: BTreeMap<PrimaryKeyBytes, LiveRow> = BTreeMap::new();
     for segment in segments {
@@ -742,6 +757,9 @@ fn materialize_org_rows(
             continue;
         }
         for (key, row) in &segment.rows {
+            if masked.contains(key) {
+                continue;
+            }
             merged.insert(key.clone(), row.clone());
         }
     }

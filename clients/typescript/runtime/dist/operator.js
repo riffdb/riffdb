@@ -20,27 +20,43 @@ export class OperatorError extends Error {
  * This surface has no application invocation, remote endpoint, TLS, bearer
  * credential, manifest selection, or raw import method.
  */
+const DEFAULT_OPERATOR_TIMEOUT_MS = 300_000;
+function uncertainOperatorError() {
+    return new OperatorError({
+        code: "RDB-UNCERTAIN-0101",
+        category: "uncertainty",
+        message: "reimport operation outcome is not yet known",
+        retryability: "not_retryable",
+        recoveryAction: "inspect_status_before_retrying",
+        outcomeUncertain: true,
+    });
+}
 export class OperatorTransport {
     #socket;
+    #timeoutMs;
     #input = Buffer.alloc(0);
     #pending;
     #nextRequest = 1;
     #closed = false;
-    constructor(socket) {
+    constructor(socket, timeoutMs) {
         this.#socket = socket;
+        this.#timeoutMs = timeoutMs;
         socket.on("data", (chunk) => this.#receive(chunk));
         socket.on("error", () => this.#fail(new Error("RiffDB operator session failed")));
         socket.on("close", () => this.#fail(new Error("RiffDB operator session closed")));
     }
-    static async connect(socketPath, identity) {
+    static async connect(socketPath, identity, timeoutMs = DEFAULT_OPERATOR_TIMEOUT_MS) {
         validateIdentity(socketPath, identity);
+        if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > DEFAULT_OPERATOR_TIMEOUT_MS) {
+            throw new Error("invalid RiffDB operator configuration");
+        }
         const socket = createConnection({ path: socketPath });
         await new Promise((resolve, reject) => {
             const onError = () => reject(new Error("RiffDB operator session failed"));
             socket.once("connect", () => { socket.off("error", onError); resolve(); });
             socket.once("error", onError);
         });
-        const transport = new OperatorTransport(socket);
+        const transport = new OperatorTransport(socket, timeoutMs);
         try {
             const requestId = transport.#requestId("handshake");
             const response = await transport.#request({
@@ -125,13 +141,21 @@ export class OperatorTransport {
         if (this.#pending !== undefined)
             throw new Error("RiffDB operator session is busy");
         const frame = encodeFrame(request);
+        const mutating = request.type === "start" || request.type === "apply_page" || request.type === "cancel";
         const response = new Promise((resolve, reject) => {
-            this.#pending = { id: requestId, resolve, reject };
+            const timer = setTimeout(() => {
+                this.#fail(new Error("RiffDB operator request timed out"));
+                this.#socket.destroy();
+            }, this.#timeoutMs);
+            this.#pending = { id: requestId, mutating, timer, resolve, reject };
             this.#socket.write(frame, (error) => {
                 if (error === null || error === undefined)
                     return;
+                const pending = this.#pending;
                 this.#pending = undefined;
-                reject(new Error("RiffDB operator session failed"));
+                if (pending !== undefined)
+                    clearTimeout(pending.timer);
+                reject(mutating ? uncertainOperatorError() : new Error("RiffDB operator session failed"));
             });
         });
         const value = await response;
@@ -171,13 +195,17 @@ export class OperatorTransport {
                 return;
             }
             this.#pending = undefined;
+            clearTimeout(pending.timer);
             pending.resolve(response);
         }
     }
     #fail(error) {
         const pending = this.#pending;
         this.#pending = undefined;
-        pending?.reject(error);
+        if (pending === undefined)
+            return;
+        clearTimeout(pending.timer);
+        pending.reject(pending.mutating ? uncertainOperatorError() : error);
     }
     #requestId(kind) {
         const value = `ts.operator.${kind}.${this.#nextRequest}`;

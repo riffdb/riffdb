@@ -249,6 +249,65 @@ fn capability_revision_change_closes_the_campaign_without_progress() {
 }
 
 #[test]
+fn verify_authority_never_overwrites_reconciled_terminal_phase_or_receipt() {
+    let (manifest, receipt) = fixtures();
+    let page = ApplicationExportPageHash::from_bytes(hash32(43));
+    let expected = &receipt.input().mappings[0];
+    let mut campaign = ApplicationReimportCampaignV1::start(
+        source(&manifest, &receipt, vec![page]),
+        authority(1),
+        CapabilityApplicationReimportScopeV1::WholeApplication,
+        &manifest,
+    )
+    .expect("campaign");
+    campaign
+        .complete_page(
+            NonZeroU64::MIN,
+            page,
+            vec![
+                ReimportPageMappingOutcomeV1::new(
+                    expected.class(),
+                    expected.symbol().clone(),
+                    2,
+                    false,
+                    expected.outcome_hash(),
+                )
+                .expect("outcome"),
+            ],
+        )
+        .expect("complete page");
+    let reconciled = campaign
+        .reconcile(&manifest, receipt.input().observations.clone())
+        .expect("reconcile");
+    assert_eq!(reconciled.identity(), receipt.identity());
+    assert_eq!(
+        campaign.phase(),
+        ApplicationReimportCampaignPhaseV1::Reconciled
+    );
+    let saved_hash = campaign.receipt_hash();
+    let saved_document = campaign.receipt_document().map(<[u8]>::to_vec);
+    assert!(saved_hash.is_some());
+    assert!(saved_document.is_some());
+
+    // F-101: A capability revision change after reaching a terminal phase must
+    // refuse the stale caller without clobbering `Reconciled` or dropping the receipt.
+    assert_eq!(
+        campaign
+            .verify_authority(authority(2))
+            .expect_err("authority rotation refused")
+            .kind(),
+        ApplicationReimportCampaignErrorKind::AuthorityChanged
+    );
+    assert_eq!(
+        campaign.phase(),
+        ApplicationReimportCampaignPhaseV1::Reconciled
+    );
+    assert_eq!(campaign.failure(), None);
+    assert_eq!(campaign.receipt_hash(), saved_hash);
+    assert_eq!(campaign.receipt_document(), saved_document.as_deref());
+}
+
+#[test]
 fn four_alpha_domains_resume_and_reconcile_from_canonical_v3_evidence() {
     for (ordinal, domain) in ["openfga", "mlflow", "better-auth", "woodpecker"]
         .into_iter()

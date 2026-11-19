@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use riffdb_application::{
     ApplicationPortabilityManifest, ApplicationPortabilityValidation, PortableRecordClass,
 };
-use riffdb_catalog::ValidatedContractBundle;
+use riffdb_catalog::{ValidatedContractBundle, derive_entity_partition_key};
 use riffdb_contract_ir::{RecordSchema, RecordTypeRef, ValueType};
 use riffdb_policy::{
     AuthorizedApplicationExportV1, AuthorizedQueryRowPolicyContextV1, EventPolicyCandidateV1,
@@ -39,8 +39,8 @@ use riffdb_types::{
     ApplicationExportSelectionV1, ApplicationExportSnapshotBindingV1,
     ApplicationPortabilityManifestHash, ApplicationRoleHash, CanonicalValue,
     CapabilityApplicationExportScopeV1, CapabilityId, CommitSequence, ContractBundleHash,
-    ContractLineage, ContractVersion, DatabaseId, HashDomain, QueryModuleHash, ReactiveModuleHash,
-    Timestamp, hash,
+    ContractLineage, ContractVersion, DatabaseId, EntityTypeId, HashDomain, PartitionScopeV1,
+    QueryModuleHash, ReactiveModuleHash, ScopedPartitionV1, Timestamp, hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -574,6 +574,12 @@ fn release_page(
         .max_rows()
         .min(authorization.internal_max_scan_rows().get())
         .min(MAX_EXPORT_LINES_PER_STORAGE_CHUNK);
+    let partition_scope =
+        if state.selection.scope() == CapabilityApplicationExportScopeV1::PrincipalFiltered {
+            authorization.internal_partition_scope()
+        } else {
+            &PartitionScopeV1::All
+        };
     let field_visibility = (state.selection.scope()
         == CapabilityApplicationExportScopeV1::PrincipalFiltered)
         .then_some(authorization.internal_field_visibility());
@@ -647,7 +653,13 @@ fn release_page(
         }
         inspected_work = next_work;
         for record in source.records() {
-            if record_visible(record, row_policy.as_ref(), snapshot.as_ref())? {
+            if record_visible(
+                record,
+                &bundle,
+                partition_scope,
+                row_policy.as_ref(),
+                snapshot.as_ref(),
+            )? {
                 if !record_workflow_quiescence(record, &mut state.workflow_quiescence)? {
                     terminalize(
                         &mut storage,
@@ -1899,7 +1911,10 @@ fn serialize_record(
             let visible = field_visibility.map(|entries| {
                 entries
                     .iter()
-                    .find(|entry| entry.entity_type() == entity.id())
+                    .find(|entry| {
+                        entry.lineage() == bundle.bundle().lineage()
+                            && entry.entity_type() == entity.id()
+                    })
                     .map_or(&[][..], riffdb_types::EntityFieldVisibilityV1::fields)
             });
             let fields = symbolic_entity_record(record.fields(), entity, bundle, visible)?;
@@ -1989,21 +2004,52 @@ fn serialize_record(
         .map_err(|_| ApplicationExportMutationPortErrorV1::LimitExceeded)
 }
 
+fn partition_allows_row(
+    partition_scope: &PartitionScopeV1,
+    bundle: &ValidatedContractBundle,
+    entity: EntityTypeId,
+    row: &riffdb_types::CanonicalRecord,
+) -> Result<bool, ApplicationExportMutationPortErrorV1> {
+    let PartitionScopeV1::Explicit(entries) = partition_scope else {
+        return Ok(true);
+    };
+    let partition_key = derive_entity_partition_key(bundle, entity, row)
+        .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
+    let scoped = ScopedPartitionV1::new(bundle.bundle().lineage().clone(), partition_key);
+    Ok(entries.contains(&scoped))
+}
+
 fn record_visible(
     record: &ApplicationExportSourceRecordV1,
+    bundle: &ValidatedContractBundle,
+    partition_scope: &PartitionScopeV1,
     policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     snapshot: &dyn ApplicationExportSnapshotReader,
 ) -> Result<bool, ApplicationExportMutationPortErrorV1> {
-    let Some(policy) = policy else {
+    let explicit_partition = matches!(partition_scope, PartitionScopeV1::Explicit(_));
+    if !explicit_partition && policy.is_none() {
         return Ok(true);
-    };
+    }
     match record {
-        ApplicationExportSourceRecordV1::Entity(record) => policy_allows_row(
-            policy,
-            record.target().entity_type_id(),
-            record.fields(),
-            snapshot,
-        ),
+        ApplicationExportSourceRecordV1::Entity(record) => {
+            if !partition_allows_row(
+                partition_scope,
+                bundle,
+                record.target().entity_type_id(),
+                record.fields(),
+            )? {
+                return Ok(false);
+            }
+            match policy {
+                Some(policy) => policy_allows_row(
+                    policy,
+                    record.target().entity_type_id(),
+                    record.fields(),
+                    snapshot,
+                ),
+                None => Ok(true),
+            }
+        }
         ApplicationExportSourceRecordV1::Event(event) => {
             let ApplicationExportEventRecordV1::V2(event) = event.as_ref() else {
                 // Frozen V1 events have no policy anchor and are therefore
@@ -2015,6 +2061,17 @@ fn record_visible(
                 .map_err(map_mutation_storage)?
             else {
                 return Ok(false);
+            };
+            if !partition_allows_row(
+                partition_scope,
+                bundle,
+                row.target().entity_type_id(),
+                row.fields(),
+            )? {
+                return Ok(false);
+            }
+            let Some(policy) = policy else {
+                return Ok(true);
             };
             let lookups = policy
                 .relationship_lookups(row.target().entity_type_id(), row.fields())
@@ -2040,12 +2097,22 @@ fn record_visible(
                 else {
                     return Ok(false);
                 };
-                if !policy_allows_row(
-                    policy,
+                if !partition_allows_row(
+                    partition_scope,
+                    bundle,
                     row.target().entity_type_id(),
                     row.fields(),
-                    snapshot,
                 )? {
+                    return Ok(false);
+                }
+                if let Some(policy) = policy
+                    && !policy_allows_row(
+                        policy,
+                        row.target().entity_type_id(),
+                        row.fields(),
+                        snapshot,
+                    )?
+                {
                     return Ok(false);
                 }
             }

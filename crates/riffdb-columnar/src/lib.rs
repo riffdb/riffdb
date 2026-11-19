@@ -43,13 +43,14 @@
 //!
 //! # Deletes and tombstones
 //!
-//! Deletes do not exist today: `EntityMutation` is Create | Replace only
-//! (riffdb-storage-api), so a projected row can only ever be superseded by a
-//! newer version of the same entity. Superseded-row masking therefore rests
-//! entirely on the entity-version comparison in the merge path. When a delete
-//! mutation lands in the storage API, tombstone masking must be reintroduced
-//! here: segments are immutable, so deletes require masking rows at read/merge
-//! time (a tombstone row state layered above segments), not physical removal.
+//! Entity deletes are observed from commit provenance (`affected_entities` minus
+//! live `entity_references`), masked from in-memory delta and immutable segments
+//! via `segment_masked` in V1 (and physically compacted out of touched org
+//! segments on checkpoint), and propagated through V2 streaming tail collapse
+//! so deleted rows are removed from snapshot merges without altering segment
+//! file formats. Forward-race deletes (entity created/updated at commit N and
+//! deleted at N+1 before the worker reaches N) open a holdback resolved by the
+//! later delete commit.
 //!
 //! # What this crate is not
 //!

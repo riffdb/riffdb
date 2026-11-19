@@ -203,13 +203,25 @@ pub(crate) fn ordered_steps_for_paged_budget(
                     .is_some_and(|p| dep_bindings.contains(p))
         });
     let post_paged_worst_case_bytes = if has_post_paged_work {
-        let binary_budget = steps[paged_idx]
+        let step = &steps[paged_idx];
+        let binary_budget = step
             .internal_page_byte_budget()
             .and_then(|b| usize::try_from(b).ok())
             .unwrap_or(0);
+        let fields_overhead = step.selected_fields().iter().fold(0usize, |acc, field| {
+            acc.saturating_add(field.len()).saturating_add(32)
+        });
+        let result_names_overhead = step.result_names().iter().fold(128usize, |acc, name| {
+            acc.saturating_add(name.len()).saturating_add(32)
+        });
+        let own_framing = fields_overhead.saturating_add(result_names_overhead);
+        // Reserve dual-JSON expansion (2x) for dependent post-paged work without
+        // applying the 13x control-char worst case to `own_framing` or
+        // already-measured independent siblings (F-98).
         MCP_OUTBOUND_FRAME_MAX_BYTES
             .saturating_sub(binary_budget)
-            .saturating_mul(WORST_CASE_CONTROL_CHAR_MCP_MULTIPLIER)
+            .saturating_sub(own_framing)
+            .saturating_mul(2)
     } else {
         0
     };

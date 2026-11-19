@@ -1024,6 +1024,11 @@ impl ValidatedMigrationPlan {
                 changed = true;
             }
         }
+        for value in output.values_mut() {
+            if apply_enum_maps(value, &self.enum_maps)? {
+                changed = true;
+            }
+        }
         if let Some(fields) = self.set_fields.get(&entity_id) {
             let values = SchemaRowValues {
                 row: &parent_fields,
@@ -1032,11 +1037,6 @@ impl ValidatedMigrationPlan {
                 let value = evaluate_expression(expression.arena(), expression.result(), &values)
                     .map_err(|error| expression_finding(error, entity_id, *field))?;
                 output.insert(*field, value);
-                changed = true;
-            }
-        }
-        for value in output.values_mut() {
-            if apply_enum_maps(value, &self.enum_maps)? {
                 changed = true;
             }
         }
@@ -1059,7 +1059,11 @@ impl ValidatedMigrationPlan {
             candidate_entity,
             &effective,
         )?;
-        validate_added_invariants(self, candidate_entity, &effective)?;
+        if changed {
+            validate_all_invariants(candidate_entity, &effective)?;
+        } else {
+            validate_added_invariants(self, candidate_entity, &effective)?;
+        }
 
         let target = if let Some(components) = self.rekeys.get(&entity_id) {
             let values = SchemaRowValues {
@@ -1335,6 +1339,56 @@ impl ValidatedMigrationPlan {
             }
         }
         Ok(())
+    }
+
+    /// Builds pre-commit relationship and unique checks for an online migration
+    /// delta slice so storage verifies them inside the same write transaction
+    /// before committing (F-73).
+    pub fn build_delta_post_checks(
+        &self,
+        deleted_targets: &[EntityTarget],
+        prepared_rows: &[PreparedMigrationRow],
+    ) -> Result<riffdb_storage_api::OnlineMigrationDeltaPostChecksV1, MigrationFinding> {
+        let mut checks = riffdb_storage_api::OnlineMigrationDeltaPostChecksV1::default();
+        for deleted in deleted_targets {
+            let prefixes = self.inbound_relationship_prefixes_for_deleted_target(deleted)?;
+            if !prefixes.is_empty() {
+                checks
+                    .inbound_delete_checks
+                    .push((deleted.clone(), prefixes));
+            }
+        }
+        for prepared in prepared_rows {
+            if prepared.is_retired() {
+                continue;
+            }
+            for relationship in prepared.relationships() {
+                checks.outbound_relationship_checks.push((
+                    prepared.effective_target().clone(),
+                    relationship.source().entity_type_id(),
+                    relationship.target().clone(),
+                ));
+            }
+            for unique in prepared.unique_keys() {
+                let expected = prepared
+                    .rebuilt_indexes()
+                    .iter()
+                    .find(|entry| entry.key().index_id() == unique.index())
+                    .ok_or_else(artifact_mismatch)?;
+                let prefix = riffdb_storage_api::StructurallyDecodedIndexRangePrefixV1::new(
+                    unique.index(),
+                    unique.prefix().to_vec(),
+                )
+                .map_err(|_| artifact_mismatch())?;
+                checks.unique_checks.push((
+                    prepared.effective_target().clone(),
+                    unique.entity_type(),
+                    prefix,
+                    expected.key().clone(),
+                ));
+            }
+        }
+        Ok(checks)
     }
 
     /// Derives reverse-index prefixes (`(source_entity, prefix)`) for all successor
@@ -2475,6 +2529,33 @@ fn validate_all_invariants(
         }
     }
     Ok(())
+}
+
+/// Derives the authoritative partition key for an entity row against its owning
+/// aggregate in `bundle`.
+pub fn derive_entity_partition_key(
+    bundle: &ValidatedContractBundle,
+    entity: EntityTypeId,
+    record: &CanonicalRecord,
+) -> Option<riffdb_types::PartitionKey> {
+    let aggregate = bundle
+        .bundle()
+        .schema()
+        .aggregates()
+        .iter()
+        .find(|aggregate| aggregate.owns(entity))?;
+    let values = SchemaRowValues { row: record };
+    let value = evaluate_expression(
+        aggregate.keys().expressions(),
+        aggregate.keys().partition_expression(),
+        &values,
+    )
+    .ok()?;
+    aggregate
+        .keys()
+        .partition_schema()
+        .encode_partition(&[value])
+        .ok()
 }
 
 fn derive_partition(

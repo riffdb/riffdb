@@ -251,17 +251,36 @@ class OperatorTransport:
         body = _canonical_json(request)
         if not 1 < len(body) <= _MAX_FRAME_BYTES:
             raise ValueError("invalid RiffDB operator request")
+        mutating = request.get("type") in {"start", "apply_page", "cancel"}
+        sent = False
         try:
             self._socket.sendall(struct.pack(">I", len(body)) + body)
+            sent = True
             header = _read_exact(self._socket, 4)
             length = struct.unpack(">I", header)[0]
             if not 1 < length <= _MAX_FRAME_BYTES:
+                self.close()
                 raise RuntimeError("RiffDB operator returned an invalid frame")
             raw = _read_exact(self._socket, length)
             response = json.loads(raw)
         except (OSError, UnicodeError, json.JSONDecodeError, struct.error, EOFError):
+            # Close the socket on any timeout or framing/IO failure so a late
+            # response cannot desynchronize subsequent requests (F-105).
+            self.close()
+            if mutating and sent:
+                raise OperatorError(
+                    OperatorErrorDetails(
+                        code="RDB-UNCERTAIN-0101",
+                        category="uncertainty",
+                        message="reimport operation outcome is not yet known",
+                        retryability="not_retryable",
+                        recovery_action="inspect_status_before_retrying",
+                        outcome_uncertain=True,
+                    )
+                ) from None
             raise RuntimeError("RiffDB operator session failed") from None
         if not isinstance(response, dict) or response.get("request_id") != request_id:
+            self.close()
             raise RuntimeError("RiffDB operator returned an invalid request identity")
         if response.get("type") == "error":
             raise _decode_error(response)

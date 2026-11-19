@@ -1,6 +1,6 @@
 //! In-memory delta, immutable segments, and merged read view (D3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use riffdb_types::{
@@ -124,6 +124,9 @@ pub struct ColumnarSnapshot {
     pub segments: Vec<Arc<Segment>>,
     /// In-memory delta layered above all segments.
     pub delta: BTreeMap<OrgKey, OrgDelta>,
+    /// Primary keys deleted (or deleted and recreated) since the segments were
+    /// materialized; masked when reading segments until checkpoint compaction.
+    pub(crate) segment_masked: BTreeSet<PrimaryKeyBytes>,
     /// Visible frontier guaranteed by this snapshot.
     pub visible_frontier: FrontierPosition,
 }
@@ -135,6 +138,7 @@ impl ColumnarSnapshot {
         Self {
             segments: Vec::new(),
             delta: BTreeMap::new(),
+            segment_masked: BTreeSet::new(),
             visible_frontier: FrontierPosition::BeforeFirst,
         }
     }
@@ -174,6 +178,9 @@ impl ColumnarSnapshot {
                 continue;
             }
             for (key, row) in &segment.rows {
+                if self.segment_masked.contains(key) {
+                    continue;
+                }
                 merged.insert(
                     key.clone(),
                     MergedRow {
@@ -242,6 +249,9 @@ impl ColumnarSnapshot {
                 continue;
             }
             for (key, row) in &segment.rows {
+                if self.segment_masked.contains(key) {
+                    continue;
+                }
                 merged.insert(key, MergedRowRef::from_live(row));
                 if merged.len() > maximum {
                     return None;
@@ -320,6 +330,8 @@ pub(crate) struct WorkingState {
     pub segments: Vec<Arc<Segment>>,
     /// Working delta including unpublished commit effects.
     pub delta: BTreeMap<OrgKey, OrgDelta>,
+    /// Keys deleted since existing segments were materialized; cleared on checkpoint compaction.
+    pub segment_masked: BTreeSet<PrimaryKeyBytes>,
     /// Processed commit position (may lead published).
     pub processed: FrontierPosition,
 }
@@ -329,6 +341,7 @@ impl Default for WorkingState {
         Self {
             segments: Vec::new(),
             delta: BTreeMap::new(),
+            segment_masked: BTreeSet::new(),
             processed: FrontierPosition::BeforeFirst,
         }
     }
@@ -337,10 +350,21 @@ impl Default for WorkingState {
 impl WorkingState {
     /// Upserts a live row into the delta. Superseded older images for the same
     /// key are masked at read time by the version comparison in
-    /// [`supersession_should_replace`]; no tombstone state exists (deletes do
-    /// not exist in CP1 — see the crate root docs).
+    /// [`supersession_should_replace`] or `segment_masked` after a delete.
     pub(crate) fn upsert_live(&mut self, org: OrgKey, key: PrimaryKeyBytes, row: LiveRow) {
         self.delta.entry(org).or_default().insert(key, row);
+    }
+
+    /// Retracts a deleted entity from the working delta and masks any copy held
+    /// in immutable segments until checkpoint compaction rewrites that org.
+    pub(crate) fn delete(&mut self, key: &PrimaryKeyBytes) {
+        self.delta.retain(|_, org_delta| {
+            org_delta.remove(key);
+            !org_delta.is_empty()
+        });
+        if !self.segments.is_empty() {
+            self.segment_masked.insert(key.clone());
+        }
     }
 
     /// Snapshot clone of segments + delta at a frontier (for publication).
@@ -349,6 +373,7 @@ impl WorkingState {
         ColumnarSnapshot {
             segments: self.segments.clone(),
             delta: self.delta.clone(),
+            segment_masked: self.segment_masked.clone(),
             visible_frontier,
         }
     }

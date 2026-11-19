@@ -15,19 +15,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_contract_ir::ContractBundle;
 use riffdb_storage_api::{
-    AuthoritativeIndexScanPage, AuthoritativeIndexScanRequest, AuthoritativePointReader,
-    AuthoritativeScanReader, CommitScanPageV1, CommitScanRequest, CommittedEntityReferenceV2,
-    DeclaredOutcome, DurabilityMode, DurableKeySchemaBindingV1, EncodedContentCharge,
-    EncodedPageItem, EntityTarget, ExecutablePlanRef, IdempotencyIdentity, StorageError,
-    StorageErrorKind, StoredCommitRecordV1, StoredDurableEventV1, StoredEntityRecordV1,
-    StoredOutcomeV1, StoredProvenanceRecordV1, StoredReadDependenciesV1,
+    AffectedEntityV1, AuthoritativeIndexScanPage, AuthoritativeIndexScanRequest,
+    AuthoritativePointReader, AuthoritativeScanReader, CommitScanPageV1, CommitScanRequest,
+    CommittedEntityReferenceV2, DeclaredOutcome, DurabilityMode, DurableKeySchemaBindingV1,
+    EncodedContentCharge, EncodedPageItem, EntityTarget, ExecutablePlanRef, IdempotencyIdentity,
+    IdempotencyKeyDigest, StorageError, StorageErrorKind, StoredAdmittedProvenanceClaimsV1,
+    StoredCommitRecordV1, StoredDurableEventV1, StoredEntityRecordV1, StoredOutcomeV1,
+    StoredProvenanceRecordV1, StoredReadDependenciesV1,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdmittedActorContext, CanonicalInputHash, CanonicalRecord, CanonicalValue,
-    CommandId, CommitSequence, ContractBundleHash, ContractLineage, ContractVersion,
-    EntityKeyBuilder, EntityTypeId, EntityVersion, EventId, FieldId, FrontierPosition, LogicalTime,
-    OutcomeId, PartitionKeyHash, PlanHash, ProvenanceId, RequestId, TenantId, TenantScope,
-    Timestamp,
+    CommandId, CommitSequence, ContractBundleHash, ContractLineage, ContractVersion, DatabaseId,
+    DigestKeyId, EntityKeyBuilder, EntityTypeId, EntityVersion, Environment, EventId, FieldId,
+    FrontierPosition, LogicalTime, OutcomeId, PartitionKeyHash, PlanHash, ProvenanceId, RequestId,
+    TenantId, TenantScope, Timestamp,
 };
 
 use riffdb_columnar::{
@@ -734,6 +735,8 @@ pub(crate) struct HistorySource {
     pub entities: BTreeMap<Vec<u8>, StoredEntityRecordV1>,
     /// Ordered commits.
     pub commits: Vec<StoredCommitRecordV1>,
+    /// Optional provenance records keyed by provenance ID (populated for delete commits).
+    pub provenances: BTreeMap<ProvenanceId, StoredProvenanceRecordV1>,
     scan_calls: Arc<AtomicU64>,
 }
 
@@ -770,6 +773,77 @@ impl HistorySource {
     pub(crate) fn put_entity(&mut self, record: StoredEntityRecordV1) {
         let key = Self::target_key(record.target());
         self.entities.insert(key, record);
+    }
+
+    pub(crate) fn remove_entity(&mut self, target: &EntityTarget) {
+        let key = Self::target_key(target);
+        self.entities.remove(&key);
+    }
+
+    pub(crate) fn append_delete_commit(
+        &mut self,
+        sequence: CommitSequence,
+        target: EntityTarget,
+        prior_version: EntityVersion,
+    ) {
+        let plan = plan_ref();
+        let request_id =
+            RequestId::from_bytes(uuid((sequence.get() % 200) as u8 + 1)).expect("req");
+        let provenance_id =
+            ProvenanceId::from_bytes(uuid((sequence.get() % 200) as u8 + 40)).expect("prov");
+        let logical_time = LogicalTime::new(Timestamp::new(1_700_000_000, 0).expect("ts"));
+        let deps = build_read_deps(vec![(
+            target.clone(),
+            riffdb_storage_api::ExpectedEntityState::Present(prior_version),
+        )]);
+        let commit = StoredCommitRecordV1::new(
+            sequence,
+            request_id,
+            plan.clone(),
+            CanonicalInputHash::from_bytes([0x32; 32]),
+            actor(),
+            logical_time,
+            PartitionKeyHash::from_bytes([0x41; 32]),
+            Vec::new(),
+            deps,
+            Vec::new(),
+            Vec::new(),
+            DeclaredOutcome::new(OutcomeId::new(1).expect("outcome"), empty_record())
+                .expect("outcome"),
+            provenance_id,
+            Vec::new(),
+            DurabilityMode::Memory,
+        )
+        .expect("commit");
+        let actor_ctx = actor();
+        let identity = IdempotencyIdentity::new(
+            DatabaseId::from_bytes(uuid(0x11)).expect("database"),
+            Environment::new("test").expect("environment"),
+            actor_ctx.tenant_scope().clone(),
+            actor_ctx.principal_id().clone(),
+            plan.contract_lineage().clone(),
+            plan.command_id(),
+            IdempotencyKeyDigest::from_hmac_bytes(DigestKeyId::new(1).expect("key"), [0x31; 32]),
+        );
+        let provenance = StoredProvenanceRecordV1::new(
+            provenance_id,
+            sequence,
+            identity,
+            request_id,
+            plan,
+            CanonicalInputHash::from_bytes([0x32; 32]),
+            actor_ctx,
+            logical_time,
+            PartitionKeyHash::from_bytes([0x41; 32]),
+            Vec::new(),
+            OutcomeId::new(1).expect("outcome"),
+            vec![AffectedEntityV1::from_stored_parts(target, prior_version)],
+            Vec::new(),
+            StoredAdmittedProvenanceClaimsV1::default(),
+        )
+        .expect("provenance");
+        self.provenances.insert(provenance_id, provenance);
+        self.commits.push(commit);
     }
 
     pub(crate) fn scan_calls(&self) -> u64 {
@@ -871,9 +945,9 @@ impl AuthoritativePointReader for HistorySource {
 
     fn read_provenance(
         &self,
-        _provenance_id: ProvenanceId,
+        provenance_id: ProvenanceId,
     ) -> Result<Option<StoredProvenanceRecordV1>, StorageError> {
-        Ok(None)
+        Ok(self.provenances.get(&provenance_id).cloned())
     }
 
     fn read_durable_event(

@@ -911,6 +911,7 @@ impl ValidatedColumnarV2Generation {
         let snapshot = Arc::new(ColumnarSnapshot {
             segments,
             delta: BTreeMap::new(),
+            segment_masked: std::collections::BTreeSet::new(),
             visible_frontier: frontier,
         });
         Ok(Self {

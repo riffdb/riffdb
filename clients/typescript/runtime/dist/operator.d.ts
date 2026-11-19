@@ -47,16 +47,10 @@ export declare class OperatorError extends Error {
     readonly name = "OperatorError";
     constructor(details: OperatorErrorDetails);
 }
-/**
- * One serial connection to a Rust-configured reimport campaign.
- *
- * This surface has no application invocation, remote endpoint, TLS, bearer
- * credential, manifest selection, or raw import method.
- */
 export declare class OperatorTransport {
     #private;
     private constructor();
-    static connect(socketPath: string, identity: OperatorIdentity): Promise<OperatorTransport>;
+    static connect(socketPath: string, identity: OperatorIdentity, timeoutMs?: number): Promise<OperatorTransport>;
     start(canonicalExportManifestJson: string, canonicalExportReceiptJson: string, maximumAttempts?: number): Promise<ReimportOperation>;
     applyPage(page: ReimportPage): Promise<ReimportOperation>;
     status(): Promise<ReimportOperation | undefined>;

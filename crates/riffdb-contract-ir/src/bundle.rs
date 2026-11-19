@@ -1553,6 +1553,7 @@ impl ContractBundle {
             })
             .into());
         }
+        validate_commands_against_workflows(&commands, &workflows)?;
         if commands.iter().any(|command| {
             command.required_capability().lineage() != &lineage
                 || command.required_capability().command_id() != command.command_id()
@@ -1791,6 +1792,128 @@ impl ContractBundle {
                 .bind_checked(self.lineage.clone(), projection.plan_hash())
         })
     }
+}
+
+fn validate_commands_against_workflows(
+    commands: &[CommandPlan],
+    workflows: &WorkflowCatalog,
+) -> Result<(), IrValidationError> {
+    if workflows.workflows().is_empty() {
+        return Ok(());
+    }
+    for command in commands {
+        if command.is_reimport() {
+            continue;
+        }
+        let bindings = command.bindings();
+        validate_workflow_instructions(command.instructions(), bindings, workflows)?;
+        for decision in command.decisions() {
+            for arm in decision.when_arms() {
+                validate_workflow_instructions(arm.action().instructions(), bindings, workflows)?;
+            }
+            validate_workflow_instructions(
+                decision.else_action().instructions(),
+                bindings,
+                workflows,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_workflow_instructions(
+    instructions: &[crate::Instruction],
+    bindings: &[crate::BindingPlan],
+    workflows: &WorkflowCatalog,
+) -> Result<(), IrValidationError> {
+    for instruction in instructions {
+        match instruction {
+            crate::Instruction::SetField { binding, field, .. } => {
+                let Some(binding_plan) = bindings.get(binding.get() as usize) else {
+                    return Err(IrValidationError::InvalidReference {
+                        kind: "workflow set binding",
+                    });
+                };
+                if binding_plan.mode() == crate::BindingMode::Create {
+                    continue;
+                }
+                if let Some(workflow) = workflows.for_entity(binding_plan.entity_type()) {
+                    let is_workflow_field = *field == workflow.state_field()
+                        || workflow.lease().is_some_and(|lease| {
+                            *field == lease.owner_field()
+                                || *field == lease.expiry_field()
+                                || *field == lease.fencing_token_field()
+                                || lease.attempt_field() == Some(*field)
+                        });
+                    if is_workflow_field {
+                        return Err(IrValidationError::InvalidInstructionStream {
+                            reason: "workflow state or lease field cannot be mutated directly",
+                        });
+                    }
+                }
+            }
+            crate::Instruction::WorkflowTransition {
+                binding,
+                state_field,
+                source_states,
+                destination,
+                ..
+            } => {
+                let Some(binding_plan) = bindings.get(binding.get() as usize) else {
+                    return Err(IrValidationError::InvalidReference {
+                        kind: "workflow transition binding",
+                    });
+                };
+                let Some(workflow) = workflows.for_entity(binding_plan.entity_type()) else {
+                    return Err(IrValidationError::InvalidInstructionStream {
+                        reason: "workflow transition targets entity without declared workflow",
+                    });
+                };
+                if workflow.state_field() != *state_field
+                    || !workflow.transitions().iter().any(|transition| {
+                        transition.source_states() == source_states.as_slice()
+                            && transition.destination() == *destination
+                    })
+                {
+                    return Err(IrValidationError::InvalidInstructionStream {
+                        reason: "workflow transition does not match workflow catalog",
+                    });
+                }
+            }
+            crate::Instruction::WorkflowLease {
+                binding, fields, ..
+            } => {
+                let Some(binding_plan) = bindings.get(binding.get() as usize) else {
+                    return Err(IrValidationError::InvalidReference {
+                        kind: "workflow lease binding",
+                    });
+                };
+                let Some(workflow) = workflows.for_entity(binding_plan.entity_type()) else {
+                    return Err(IrValidationError::InvalidInstructionStream {
+                        reason: "workflow lease targets entity without declared workflow",
+                    });
+                };
+                let Some(declared) = workflow.lease() else {
+                    return Err(IrValidationError::InvalidInstructionStream {
+                        reason: "workflow lease targets workflow without declared lease",
+                    });
+                };
+                if declared.owner_field() != fields.owner_field
+                    || declared.expiry_field() != fields.expiry_field
+                    || declared.fencing_token_field() != fields.fencing_token_field
+                    || declared.attempt_field() != fields.attempt_field
+                    || declared.minimum_duration_seconds() != fields.minimum_duration_seconds
+                    || declared.maximum_duration_seconds() != fields.maximum_duration_seconds
+                {
+                    return Err(IrValidationError::InvalidInstructionStream {
+                        reason: "workflow lease does not match workflow catalog",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn validate_event_policy_anchors(

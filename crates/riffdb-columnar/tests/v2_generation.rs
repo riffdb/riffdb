@@ -1590,3 +1590,88 @@ fn validated_streaming_v2_snapshot_queries_survive_disposal_of_all_build_files()
         FrontierPosition::AppliedThrough(riffdb_types::CommitSequence::first())
     );
 }
+
+#[test]
+fn streaming_v2_rebuild_drops_tail_deleted_and_forward_race_deleted_entities() {
+    let bundle = compile_bundle();
+    let definition = register_ticket_board(&bundle);
+    let org = common::uuid(0xe2);
+    let ticket_type = entity_type_id(&bundle, "Ticket");
+    let mut source = HistorySource::default();
+    let mut oracle = Oracle::default();
+
+    // Commits 1 and 2 exist in the captured snapshot at frontier 2.
+    push_ticket_create(&mut source, &mut oracle, &bundle, 1, org, 1, 10, "keep", 1);
+    push_ticket_create(
+        &mut source,
+        &mut oracle,
+        &bundle,
+        2,
+        org,
+        2,
+        20,
+        "delete-in-tail",
+        2,
+    );
+    let snapshot_records: Vec<StoredEntityRecordV1> = source.entities.values().cloned().collect();
+    let snapshot = CapturedEntitySnapshot::new(2, snapshot_records);
+
+    // Tail commit 3 deletes ticket 2 (which was in the captured snapshot).
+    let target2 = HistorySource::ticket_target(ticket_type, org, 2);
+    source.remove_entity(&target2);
+    source.append_delete_commit(
+        riffdb_types::CommitSequence::new(3).expect("seq 3"),
+        target2,
+        EntityVersion::first(),
+    );
+
+    // Tail commit 4 creates ticket 3, and tail commit 5 deletes it (forward-race
+    // delete during V2 tail replay: ticket 3 is already absent from live storage).
+    let target3 = HistorySource::ticket_target(ticket_type, org, 3);
+    push_ticket_create(
+        &mut source,
+        &mut oracle,
+        &bundle,
+        4,
+        org,
+        3,
+        30,
+        "raced-tail",
+        3,
+    );
+    source.remove_entity(&target3);
+    source.append_delete_commit(
+        riffdb_types::CommitSequence::new(5).expect("seq 5"),
+        target3,
+        EntityVersion::first(),
+    );
+
+    let directory = temp_dir("v2-streaming-tail-deletes");
+    let generation = ValidatedColumnarV2Generation::prepare_streaming(
+        &directory,
+        definition.clone(),
+        1,
+        ProjectionGeneration::first(),
+        FrontierPosition::AppliedThrough(riffdb_types::CommitSequence::new(2).expect("seq 2")),
+        &snapshot,
+        &source,
+        ColumnarSpecReplayLimitsV1::new(60, 65_536, 10).unwrap(),
+        replay_sample,
+        || false,
+    )
+    .expect("streaming V2 rebuild must handle snapshot-row deletes and forward-race tail deletes (F-93)");
+    assert_eq!(
+        generation.snapshot().visible_frontier,
+        FrontierPosition::AppliedThrough(riffdb_types::CommitSequence::new(5).expect("seq 5"))
+    );
+    let rows = common::rows_of(
+        query_snapshot(
+            &definition,
+            generation.snapshot(),
+            &common::board_query(CanonicalValue::Uuid(org)),
+        )
+        .expect("query V2 generation"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][1], CanonicalValue::string("keep").unwrap());
+}

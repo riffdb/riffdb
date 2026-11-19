@@ -5,10 +5,15 @@
 mod event_candidate_prefix;
 mod exact_result_set;
 mod page_budget;
+mod stddev_u256;
 mod storage_executor;
 #[doc(hidden)]
 pub use storage_executor::authorize_provider_projected_candidates_admitted_v1;
 mod tokenized_text;
+
+use stddev_u256::{
+    u128_widening_mul, u256_checked_add, u256_checked_mul_u128, u256_isqrt, u256_saturating_sub,
+};
 
 pub use exact_result_set::*;
 pub use page_budget::*;
@@ -5182,8 +5187,12 @@ fn evaluate_aggregate_measure<'a>(
                 Some(scale) => scale,
                 None => aggregate_sum_scale(measure.result_type())?,
             };
-            let mut sum = 0_i128;
-            let mut sum_sq = 0_u128;
+            // Exact shifted 256-bit unsigned variance arithmetic so high-scale
+            // decimals (e.g. scale 18) never overflow intermediate u128 squares
+            // while remaining 100% integer/float-free (F-99).
+            let mut anchor: Option<i128> = None;
+            let mut sum_delta = 0_i128;
+            let mut sum_delta_sq = (0_u128, 0_u128);
             let mut count = 0_u128;
             for row in active_rows(all_rows, active_indices) {
                 let value = aggregate_input_value(aggregate, row, input_field_pos, field)?;
@@ -5199,15 +5208,16 @@ fn evaluate_aggregate_measure<'a>(
                     }
                     _ => return Err(QueryExecutionError::InvalidProgram),
                 };
-                sum = sum
-                    .checked_add(contribution)
+                let base = *anchor.get_or_insert(contribution);
+                let delta = contribution
+                    .checked_sub(base)
                     .ok_or(QueryExecutionError::AggregateOverflow)?;
-                let abs = contribution.unsigned_abs();
-                let sq = abs
-                    .checked_mul(abs)
+                sum_delta = sum_delta
+                    .checked_add(delta)
                     .ok_or(QueryExecutionError::AggregateOverflow)?;
-                sum_sq = sum_sq
-                    .checked_add(sq)
+                let abs_delta = delta.unsigned_abs();
+                let sq = u128_widening_mul(abs_delta, abs_delta);
+                sum_delta_sq = u256_checked_add(sum_delta_sq, sq)
                     .ok_or(QueryExecutionError::AggregateOverflow)?;
                 count = count
                     .checked_add(1)
@@ -5217,15 +5227,13 @@ fn evaluate_aggregate_measure<'a>(
             let coefficient = if count <= 1 {
                 0_i128
             } else {
-                let n_sum_sq = count
-                    .checked_mul(sum_sq)
+                let n_sum_sq = u256_checked_mul_u128(sum_delta_sq, count)
                     .ok_or(QueryExecutionError::AggregateOverflow)?;
-                let sum_abs = sum.unsigned_abs();
-                let sum_sq_total = sum_abs
-                    .checked_mul(sum_abs)
-                    .ok_or(QueryExecutionError::AggregateOverflow)?;
-                let numerator = n_sum_sq.saturating_sub(sum_sq_total);
-                let std_coeff = numerator.isqrt() / count;
+                let sum_abs = sum_delta.unsigned_abs();
+                let sum_sq_total = u128_widening_mul(sum_abs, sum_abs);
+                let numerator = u256_saturating_sub(n_sum_sq, sum_sq_total);
+                let root = u256_isqrt(numerator);
+                let std_coeff = root / count;
                 i128::try_from(std_coeff).map_err(|_| QueryExecutionError::AggregateOverflow)?
             };
             return Ok(Some(QueryAggregateCell::ExactDecimal {

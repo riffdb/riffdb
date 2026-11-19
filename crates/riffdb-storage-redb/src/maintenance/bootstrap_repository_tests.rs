@@ -259,3 +259,32 @@ fn bootstrap_repository_repeated_cleanup_crashes_preserve_the_follower_fence() {
         );
     }
 }
+
+#[test]
+fn interrupted_awaiting_bootstrap_first_build_is_reaped_and_rebuilt() {
+    let (scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+    let root = scope.join("source-artifacts");
+    let repository = ports.bootstrap_repository(&root).unwrap();
+    let id = HoldId::new([0x86; 16]).unwrap();
+    // Register a partial/interrupted first build artifact on disk while the
+    // hold is still unregistered / AwaitingBootstrap (not yet Attached or holding
+    // a finished Bootstrap receipt).
+    let partial_path = root.join(encode_name(id));
+    let mut build = repository.begin(id).unwrap();
+    assert!(!build.advance().unwrap());
+    drop(build);
+    assert!(partial_path.exists());
+    // Truncate the partial artifact to simulate a crash mid-creation before the
+    // bootstrap receipt table was written (F-86).
+    std::fs::write(
+        partial_path.join("transfer.redb"),
+        b"corrupt-partial-bootstrap",
+    )
+    .unwrap();
+    let mut rebuilt = repository
+        .begin(id)
+        .expect("interrupted first build must be reaped and rebuilt cleanly (F-86)");
+    while !rebuilt.advance().unwrap() {}
+    let finished = rebuilt.finish().unwrap();
+    assert_eq!(finished.manifest().fence().hold_id(), id);
+}

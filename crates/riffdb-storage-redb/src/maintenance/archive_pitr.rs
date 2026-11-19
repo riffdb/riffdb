@@ -46,9 +46,14 @@ impl ArchiveFrameSummaryV1 {
                 if mutation.namespace() != AuthoritativeNamespaceV1::Commits {
                     continue;
                 }
-                let value = mutation
-                    .value()
-                    .ok_or(ArchiveConsumerErrorV1::InvalidFrame)?;
+                let Some(value) = mutation.value() else {
+                    if receipt.attribution()
+                        == riffdb_storage_api::ChangelogAttributionV3::RetentionPrune
+                    {
+                        continue;
+                    }
+                    return Err(ArchiveConsumerErrorV1::InvalidFrame);
+                };
                 for (sequence, timestamp) in decode_commit_mutation_commands(value)? {
                     if last_application_sequence.is_some_and(|previous| sequence <= previous) {
                         return Err(ArchiveConsumerErrorV1::InvalidFrame);
@@ -331,9 +336,16 @@ impl RedbVerifiedArchiveBackup {
                     if mutation.namespace() != AuthoritativeNamespaceV1::Commits {
                         continue;
                     }
-                    let value = mutation.value().ok_or(ArchivePitrResolutionError::Archive(
-                        ArchiveConsumerErrorV1::InvalidFrame,
-                    ))?;
+                    let Some(value) = mutation.value() else {
+                        if receipt.attribution()
+                            == riffdb_storage_api::ChangelogAttributionV3::RetentionPrune
+                        {
+                            continue;
+                        }
+                        return Err(ArchivePitrResolutionError::Archive(
+                            ArchiveConsumerErrorV1::InvalidFrame,
+                        ));
+                    };
                     for (sequence, timestamp) in decode_commit_mutation_commands(value)
                         .map_err(ArchivePitrResolutionError::Archive)?
                     {
@@ -529,5 +541,69 @@ mod tests {
         assert_eq!(summaries[0].first_commit_timestamp(), None);
         assert_eq!(summaries[0].last_commit_timestamp(), None);
         assert_eq!(*observed.lock().unwrap(), summaries);
+    }
+
+    #[test]
+    fn archive_pitr_skips_valueless_commits_deletes_from_retention_prune_receipts() {
+        use riffdb_storage_api::{
+            AuthoritativeMutationV3, AuthoritativeNamespaceV1, AuthoritativeTransactionBindingV3,
+            AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogFrameBindingV3,
+            ChangelogFrameV3,
+        };
+        let scope = crate::test_path::ScopedDirectory::new("archive-pitr-prune");
+        let (backup_path, history) =
+            crate::maintenance::archive_backup_tests::backup_current_source(&scope);
+        let binding = RedbVerifiedArchiveBackup::open(&backup_path).unwrap();
+        let repository = binding
+            .open_archive(
+                &scope.join("archive"),
+                ArchiveEncryptionPostureV1::Unencrypted,
+            )
+            .unwrap();
+        let mut consumer = ArchiveConsumerV1::new(repository, history.lineage(), history.tail());
+        let prune_receipt = AuthoritativeTransactionV3::new(
+            AuthoritativeTransactionBindingV3 {
+                database_id: history.lineage().database_id(),
+                history_incarnation: history.lineage().history_incarnation(),
+                predecessor: Some(history.tail().sequence()),
+                sequence: history.tail().sequence().checked_next().unwrap(),
+                predecessor_frontier: history.tail().frontier(),
+                prior_history_hash: history.tail().history_hash(),
+                covered_frontier: history.tail().frontier(),
+            },
+            ChangelogAttributionV3::RetentionPrune,
+            vec![
+                AuthoritativeMutationV3::delete(
+                    AuthoritativeNamespaceV1::Commits,
+                    b"pruned-commit-key",
+                    [0x55; 32],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let prune_frame = ChangelogFrameV3::new(
+            ChangelogFrameBindingV3::new(
+                history.lineage().database_id(),
+                history.lineage().history_incarnation(),
+                history.lineage().leadership_epoch().get(),
+                history.lineage().catalog_digest(),
+                history.tail().history_hash(),
+            )
+            .unwrap(),
+            vec![prune_receipt],
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        consumer.begin_stream().unwrap();
+        let after_prune = consumer.append(prune_frame).unwrap();
+        let repository = consumer.into_sink();
+        // F-107: Retention prune frames carry valueless Commits deletes and must
+        // not fail PITR summary/timestamp resolution.
+        let summaries = repository.frame_summaries(&AtomicBool::new(false)).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].manifest().covered(), after_prune);
+        assert_eq!(summaries[0].command_count(), 0);
     }
 }

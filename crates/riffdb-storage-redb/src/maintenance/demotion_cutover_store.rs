@@ -566,7 +566,8 @@ impl RedbMaintenanceStorage {
             .ok_or_else(corrupt)?;
         if before.lineage().database_id() != new_lineage.database_id()
             || before.lineage().history_incarnation() != new_lineage.history_incarnation()
-            || before.lineage().leadership_epoch() >= new_lineage.leadership_epoch()
+            || before.lineage().leadership_epoch().checked_next()
+                != Some(new_lineage.leadership_epoch())
             || before.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest()
             || new_lineage.catalog_digest() != AuthoritativeStateCatalogV2.digest()
         {

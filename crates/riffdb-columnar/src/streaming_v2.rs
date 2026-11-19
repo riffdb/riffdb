@@ -21,6 +21,7 @@ use riffdb_types::{
     NANOS_PER_SECOND, Timestamp, decode_canonical_value, encode_canonical_value,
 };
 
+use crate::apply::detect_deleted_targets;
 use crate::checkpoint::checksum_bytes;
 use crate::store::{LiveRow, OrgKey, PrimaryKeyBytes, project_cells};
 use crate::{
@@ -31,6 +32,7 @@ use crate::{
 const SCRATCH_DIRECTORY: &str = ".rebuild-scratch-v1";
 const OBSERVATION_MAGIC: &[u8; 8] = b"RDBV2OB\0";
 const COLLAPSED_MAGIC: &[u8; 8] = b"RDBV2RW\0";
+const TAIL_COLLAPSED_MAGIC: &[u8; 8] = b"RDBV2TC\0";
 const EVENT_MAGIC: &[u8; 8] = b"RDBV2EV\0";
 const MAX_RUN_ROWS: usize = 256;
 const MAX_RUN_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
@@ -260,6 +262,23 @@ impl ProjectedRow {
 enum TailObservationKind {
     Matched(ProjectedRow),
     ForwardRace(EntityVersion),
+    ForwardRaceDeleted,
+    Deleted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CollapsedTailEntry {
+    Live(ProjectedRow),
+    Deleted(PrimaryKeyBytes),
+}
+
+impl CollapsedTailEntry {
+    fn key(&self) -> &PrimaryKeyBytes {
+        match self {
+            Self::Live(row) => &row.key,
+            Self::Deleted(key) => key,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -527,8 +546,8 @@ impl ColumnarV2StreamingRows {
         self.frontier
     }
 
-    pub(crate) fn reader(&self) -> Result<ProjectedRowReader, ColumnarV2StreamingError> {
-        ProjectedRowReader::open(&self.collapsed_path, COLLAPSED_MAGIC)
+    fn reader(&self) -> Result<CollapsedTailReader, ColumnarV2StreamingError> {
+        CollapsedTailReader::open(&self.collapsed_path)
     }
 
     /// Rewinds the pinned authoritative snapshot and merges it with the one
@@ -567,16 +586,24 @@ impl ColumnarV2StreamingRows {
                 previous_snapshot_key = Some(snapshot_row.key.clone());
                 while next_tail
                     .as_ref()
-                    .is_some_and(|row| row.key < snapshot_row.key)
+                    .is_some_and(|entry| entry.key() < &snapshot_row.key)
                 {
-                    visit(next_tail.take().ok_or(ColumnarV2StreamingError::Invalid)?)?;
+                    if let CollapsedTailEntry::Live(row) =
+                        next_tail.take().ok_or(ColumnarV2StreamingError::Invalid)?
+                    {
+                        visit(row)?;
+                    }
                     next_tail = tail.next()?;
                 }
                 if next_tail
                     .as_ref()
-                    .is_some_and(|row| row.key == snapshot_row.key)
+                    .is_some_and(|entry| entry.key() == &snapshot_row.key)
                 {
-                    visit(next_tail.take().ok_or(ColumnarV2StreamingError::Invalid)?)?;
+                    if let CollapsedTailEntry::Live(row) =
+                        next_tail.take().ok_or(ColumnarV2StreamingError::Invalid)?
+                    {
+                        visit(row)?;
+                    }
                     next_tail = tail.next()?;
                 } else {
                     visit(snapshot_row)?;
@@ -590,8 +617,10 @@ impl ColumnarV2StreamingRows {
             }
             continuation = page.continuation().map(Into::into);
         }
-        while let Some(row) = next_tail {
-            visit(row)?;
+        while let Some(entry) = next_tail {
+            if let CollapsedTailEntry::Live(row) = entry {
+                visit(row)?;
+            }
             next_tail = tail.next()?;
         }
         Ok(())
@@ -716,57 +745,74 @@ where
             if replay_bytes_exceeded || replay_backlog_exceeded {
                 continue;
             }
+            let mut push_tail_observation =
+                |observation: TailObservation| -> Result<(), ColumnarV2StreamingError> {
+                    let encoded = encode_observation(&observation)?;
+                    if !buffer.is_empty()
+                        && (buffer.len() == MAX_RUN_ROWS
+                            || buffer_bytes
+                                .checked_add(encoded.len())
+                                .is_none_or(|bytes| bytes > MAX_RUN_PAYLOAD_BYTES))
+                    {
+                        paths.push(write_observation_run(
+                            scratch,
+                            paths.len(),
+                            &mut buffer,
+                            budget,
+                        )?);
+                        if hit(controller, ColumnarTestBoundary::AfterV2ScratchRun) {
+                            return Err(ColumnarV2StreamingError::Io);
+                        }
+                        buffer_bytes = 0;
+                    }
+                    buffer_bytes = buffer_bytes
+                        .checked_add(encoded.len())
+                        .ok_or(ColumnarV2StreamingError::BoundExceeded)?;
+                    buffer.push(observation);
+                    stats.tail_observations = stats
+                        .tail_observations
+                        .checked_add(1)
+                        .ok_or(ColumnarV2StreamingError::BoundExceeded)?;
+                    stats.peak_buffered_rows = stats.peak_buffered_rows.max(buffer.len());
+                    stats.peak_buffered_bytes = stats.peak_buffered_bytes.max(buffer_bytes);
+                    stats.peak_live_row_bytes = stats.peak_live_row_bytes.max(buffer_bytes);
+                    Ok(())
+                };
             for reference in commit.entity_references() {
                 if reference.target().entity_type_id() != definition.entity_type_id() {
                     continue;
                 }
-                let record = reader
+                let kind = match reader
                     .read_entity(reference.target())
                     .map_err(|_| ColumnarV2StreamingError::Io)?
-                    .ok_or(ColumnarV2StreamingError::Invalid)?;
-                let kind = if reference.matches(&record) {
-                    TailObservationKind::Matched(ProjectedRow::from_record(definition, &record)?)
-                } else if record.entity_version().get() > reference.entity_version().get() {
-                    TailObservationKind::ForwardRace(record.entity_version())
-                } else {
-                    return Err(ColumnarV2StreamingError::Invalid);
+                {
+                    Some(record) if reference.matches(&record) => TailObservationKind::Matched(
+                        ProjectedRow::from_record(definition, &record)?,
+                    ),
+                    Some(record)
+                        if record.entity_version().get() > reference.entity_version().get() =>
+                    {
+                        TailObservationKind::ForwardRace(record.entity_version())
+                    }
+                    None => TailObservationKind::ForwardRaceDeleted,
+                    Some(_) => return Err(ColumnarV2StreamingError::Invalid),
                 };
-                let observation = TailObservation {
+                push_tail_observation(TailObservation {
                     key: PrimaryKeyBytes::from_entity_key_bytes(
                         reference.target().key().as_bytes().to_vec(),
                     ),
                     sequence: commit.commit_sequence(),
                     kind,
-                };
-                let encoded = encode_observation(&observation)?;
-                if !buffer.is_empty()
-                    && (buffer.len() == MAX_RUN_ROWS
-                        || buffer_bytes
-                            .checked_add(encoded.len())
-                            .is_none_or(|bytes| bytes > MAX_RUN_PAYLOAD_BYTES))
-                {
-                    paths.push(write_observation_run(
-                        scratch,
-                        paths.len(),
-                        &mut buffer,
-                        budget,
-                    )?);
-                    if hit(controller, ColumnarTestBoundary::AfterV2ScratchRun) {
-                        return Err(ColumnarV2StreamingError::Io);
-                    }
-                    buffer_bytes = 0;
-                }
-                buffer_bytes = buffer_bytes
-                    .checked_add(encoded.len())
-                    .ok_or(ColumnarV2StreamingError::BoundExceeded)?;
-                buffer.push(observation);
-                stats.tail_observations = stats
-                    .tail_observations
-                    .checked_add(1)
-                    .ok_or(ColumnarV2StreamingError::BoundExceeded)?;
-                stats.peak_buffered_rows = stats.peak_buffered_rows.max(buffer.len());
-                stats.peak_buffered_bytes = stats.peak_buffered_bytes.max(buffer_bytes);
-                stats.peak_live_row_bytes = stats.peak_live_row_bytes.max(buffer_bytes);
+                })?;
+            }
+            for target in detect_deleted_targets(reader, commit, definition.entity_type_id())
+                .map_err(|_| ColumnarV2StreamingError::Io)?
+            {
+                push_tail_observation(TailObservation {
+                    key: PrimaryKeyBytes::from_entity_key_bytes(target.key().as_bytes().to_vec()),
+                    sequence: commit.commit_sequence(),
+                    kind: TailObservationKind::Deleted,
+                })?;
             }
         }
         match page {
@@ -1017,6 +1063,12 @@ fn merge_observation_group(
     writer.finish()
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DeferredV2Target {
+    Version(EntityVersion),
+    UntilDeleted,
+}
+
 fn build_deferral_event_runs(
     scratch: &Path,
     observations: &Path,
@@ -1027,7 +1079,7 @@ fn build_deferral_event_runs(
     let mut paths = Vec::new();
     let mut events = Vec::new();
     let mut current_key: Option<PrimaryKeyBytes> = None;
-    let mut deferred: Option<EntityVersion> = None;
+    let mut deferred: Option<DeferredV2Target> = None;
     while let Some(observation) = reader.next()? {
         if current_key.as_ref() != Some(&observation.key) {
             current_key = Some(observation.key.clone());
@@ -1048,11 +1100,43 @@ fn build_deferral_event_runs(
                         stats,
                     )?;
                 }
-                deferred = Some(version);
+                deferred = Some(DeferredV2Target::Version(version));
+            }
+            TailObservationKind::ForwardRaceDeleted => {
+                if deferred.is_none() {
+                    push_event_run(
+                        scratch,
+                        DeferralEvent {
+                            sequence: observation.sequence,
+                            delta: 1,
+                        },
+                        &mut events,
+                        &mut paths,
+                        budget,
+                        stats,
+                    )?;
+                }
+                deferred = Some(DeferredV2Target::UntilDeleted);
             }
             TailObservationKind::Matched(row) => {
-                if deferred.is_some_and(|version| row.version >= version) {
+                if matches!(deferred, Some(DeferredV2Target::Version(version)) if row.version >= version)
+                {
                     deferred = None;
+                    push_event_run(
+                        scratch,
+                        DeferralEvent {
+                            sequence: observation.sequence,
+                            delta: -1,
+                        },
+                        &mut events,
+                        &mut paths,
+                        budget,
+                        stats,
+                    )?;
+                }
+            }
+            TailObservationKind::Deleted => {
+                if deferred.take().is_some() {
                     push_event_run(
                         scratch,
                         DeferralEvent {
@@ -1262,28 +1346,60 @@ fn collapse_latest_rows(
             .len(),
     )?;
     let mut reader = ObservationReader::open(observations)?;
-    let mut writer = FramedWriter::create(&path, COLLAPSED_MAGIC)?;
-    let mut pending: Option<ProjectedRow> = None;
+    let mut writer = FramedWriter::create(&path, TAIL_COLLAPSED_MAGIC)?;
+    let mut pending: Option<CollapsedTailEntry> = None;
     let mut current_key: Option<PrimaryKeyBytes> = None;
     while let Some(observation) = reader.next()? {
         if current_key.as_ref() != Some(&observation.key) {
-            if let Some(row) = pending.take() {
-                writer.write(&encode_projected_row(&row)?)?;
+            if let Some(entry) = pending.take() {
+                writer.write(&encode_collapsed_tail_entry(&entry)?)?;
             }
             current_key = Some(observation.key.clone());
         }
-        if FrontierPosition::AppliedThrough(observation.sequence) <= safe
-            && let TailObservationKind::Matched(row) = observation.kind
-        {
-            pending = Some(row);
+        if FrontierPosition::AppliedThrough(observation.sequence) <= safe {
+            match observation.kind {
+                TailObservationKind::Matched(row) => {
+                    pending = Some(CollapsedTailEntry::Live(row));
+                }
+                TailObservationKind::Deleted => {
+                    pending = Some(CollapsedTailEntry::Deleted(observation.key.clone()));
+                }
+                TailObservationKind::ForwardRace(_) | TailObservationKind::ForwardRaceDeleted => {}
+            }
         }
     }
-    if let Some(row) = pending {
-        writer.write(&encode_projected_row(&row)?)?;
+    if let Some(entry) = pending {
+        writer.write(&encode_collapsed_tail_entry(&entry)?)?;
     }
     let bytes = writer.finish()?;
     budget.add(bytes)?;
     Ok(path)
+}
+
+struct CollapsedTailReader {
+    reader: FramedReader,
+    previous: Option<PrimaryKeyBytes>,
+}
+
+impl CollapsedTailReader {
+    fn open(path: &Path) -> Result<Self, ColumnarV2StreamingError> {
+        Ok(Self {
+            reader: FramedReader::open(path, TAIL_COLLAPSED_MAGIC)?,
+            previous: None,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<CollapsedTailEntry>, ColumnarV2StreamingError> {
+        let Some(payload) = self.reader.next()? else {
+            return Ok(None);
+        };
+        let entry = decode_collapsed_tail_entry(&payload)?;
+        if self.previous.as_ref().is_some_and(|key| key >= entry.key()) {
+            return Err(ColumnarV2StreamingError::Invalid);
+        }
+        self.previous = Some(entry.key().clone());
+        Ok(Some(entry))
+    }
 }
 
 pub(crate) struct ProjectedRowReader {
@@ -1533,6 +1649,12 @@ fn encode_observation(value: &TailObservation) -> Result<Vec<u8>, ColumnarV2Stre
             bytes.push(2);
             bytes.extend_from_slice(&version.to_be_bytes());
         }
+        TailObservationKind::ForwardRaceDeleted => {
+            bytes.push(3);
+        }
+        TailObservationKind::Deleted => {
+            bytes.push(4);
+        }
     }
     if bytes.len() > MAX_OBSERVATION_PAYLOAD {
         return Err(ColumnarV2StreamingError::BoundExceeded);
@@ -1556,6 +1678,8 @@ fn decode_observation(bytes: &[u8]) -> Result<TailObservation, ColumnarV2Streami
         2 => TailObservationKind::ForwardRace(
             EntityVersion::new(cursor.read_u64()?).ok_or(ColumnarV2StreamingError::Invalid)?,
         ),
+        3 => TailObservationKind::ForwardRaceDeleted,
+        4 => TailObservationKind::Deleted,
         _ => return Err(ColumnarV2StreamingError::Invalid),
     };
     cursor.finish()?;
@@ -1564,6 +1688,44 @@ fn decode_observation(bytes: &[u8]) -> Result<TailObservation, ColumnarV2Streami
         sequence,
         kind,
     })
+}
+
+fn encode_collapsed_tail_entry(
+    entry: &CollapsedTailEntry,
+) -> Result<Vec<u8>, ColumnarV2StreamingError> {
+    let mut bytes = Vec::new();
+    match entry {
+        CollapsedTailEntry::Live(row) => {
+            bytes.push(1);
+            let encoded = encode_projected_row(row)?;
+            push_bytes(&mut bytes, &encoded)?;
+        }
+        CollapsedTailEntry::Deleted(key) => {
+            bytes.push(2);
+            push_bytes(&mut bytes, key.as_bytes())?;
+        }
+    }
+    if bytes.len() > MAX_OBSERVATION_PAYLOAD {
+        return Err(ColumnarV2StreamingError::BoundExceeded);
+    }
+    Ok(bytes)
+}
+
+fn decode_collapsed_tail_entry(
+    bytes: &[u8],
+) -> Result<CollapsedTailEntry, ColumnarV2StreamingError> {
+    let mut cursor = Cursor::new(bytes);
+    let entry = match cursor.read_u8()? {
+        1 => CollapsedTailEntry::Live(decode_projected_row(
+            cursor.read_bytes(MAX_PROJECTED_ROW_PAYLOAD)?,
+        )?),
+        2 => CollapsedTailEntry::Deleted(PrimaryKeyBytes::from_entity_key_bytes(
+            cursor.read_bytes(MAX_KEY_BYTES)?.to_vec(),
+        )),
+        _ => return Err(ColumnarV2StreamingError::Invalid),
+    };
+    cursor.finish()?;
+    Ok(entry)
 }
 
 fn encode_projected_row(row: &ProjectedRow) -> Result<Vec<u8>, ColumnarV2StreamingError> {
@@ -2207,8 +2369,11 @@ mod tests {
         );
         let collapsed =
             collapse_latest_rows(&directory, &observations, safe, &mut budget).expect("collapsed");
-        let mut reader = ProjectedRowReader::open(&collapsed, COLLAPSED_MAGIC).expect("reader");
-        let resolved = reader.next().expect("row").expect("resolved row");
+        let mut reader = CollapsedTailReader::open(&collapsed).expect("reader");
+        let CollapsedTailEntry::Live(resolved) = reader.next().expect("row").expect("resolved row")
+        else {
+            panic!("expected live row");
+        };
         assert_eq!(resolved.organization, row(7, 3, 30).organization);
         assert!(reader.next().expect("end").is_none());
         fs::remove_dir_all(directory).expect("cleanup");

@@ -10,7 +10,12 @@ import threading
 import unittest
 from pathlib import Path
 
-from riffdb_application.operator import OperatorIdentity, OperatorTransport, ReimportPage
+from riffdb_application.operator import (
+    OperatorError,
+    OperatorIdentity,
+    OperatorTransport,
+    ReimportPage,
+)
 
 CAMPAIGN = "018f2f85-3c20-7a31-8f11-112233445566"
 SOURCE = "018f2f85-3c20-7a31-8f11-112233445577"
@@ -86,6 +91,68 @@ class OperatorTests(unittest.TestCase):
             self.assertEqual(failures, [])
             self.assertEqual(seen, ["handshake", "start", "status"])
         finally:
+            listener.close()
+            shutil.rmtree(directory)
+
+    def test_timeout_closes_socket_and_reports_mutating_uncertainty(self) -> None:
+        scratch = os.environ.get("TMPDIR")
+        self.assertIsNotNone(scratch, "TMPDIR must name the protected test scratch root")
+        directory = Path(tempfile.mkdtemp(prefix="op-to-", dir=scratch))
+        path = directory / "op.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(path))
+        listener.listen(1)
+        release = threading.Event()
+        failures: list[BaseException] = []
+
+        def serve() -> None:
+            try:
+                connection, _ = listener.accept()
+                with connection:
+                    handshake = _read(connection)
+                    _write(
+                        connection,
+                        {
+                            "type": "handshake",
+                            "request_id": str(handshake["request_id"]),
+                            "protocol_version": 1,
+                            "driver_identity": "riffdb-driver-host/v1",
+                            "database": "restored",
+                            "campaign_id": CAMPAIGN,
+                            "portability_manifest_hash": HASH,
+                        },
+                    )
+                    _ = _read(connection)
+                    release.wait(timeout=5)
+            except BaseException as error:
+                failures.append(error)
+
+        thread = threading.Thread(target=serve, name="riffdb-python-operator-timeout")
+        thread.start()
+        try:
+            identity = OperatorIdentity("restored", CAMPAIGN, HASH)
+            transport = OperatorTransport.connect(path, identity, timeout_seconds=0.05)
+            page = ReimportPage(
+                export_operation_id=SOURCE,
+                page_number=1,
+                canonical_json_lines=("{\"entity\":\"Ticket\"}",),
+                next_cursor_base64=None,
+                class_complete=True,
+                operation_complete=True,
+                page_hash_hex=HASH,
+            )
+            with self.assertRaises(OperatorError) as raised:
+                transport.apply_page(page)
+            self.assertTrue(raised.exception.details.outcome_uncertain)
+            self.assertEqual(raised.exception.details.code, "RDB-UNCERTAIN-0101")
+            with self.assertRaises(RuntimeError):
+                transport.status()
+            release.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(failures, [])
+        finally:
+            release.set()
             listener.close()
             shutil.rmtree(directory)
 

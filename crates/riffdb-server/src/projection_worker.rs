@@ -299,11 +299,22 @@ fn run_projection_pass(
         .validated
         .retain(|identity| registry.get(identity).is_some());
 
+    let mut first_error = None;
     for schema in registry.iter().cloned() {
-        let resolved = active
+        let result = active
             .resolve_projection(schema.identity())
-            .map_err(ProjectionWorkerError::Catalog)?;
-        drive_projection(storage.clone(), notifier.clone(), &resolved, schema, state)?;
+            .map_err(ProjectionWorkerError::Catalog)
+            .and_then(|resolved| {
+                drive_projection(storage.clone(), notifier.clone(), &resolved, schema, state)
+            });
+        if let Err(err) = result
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
     }
     Ok(())
 }

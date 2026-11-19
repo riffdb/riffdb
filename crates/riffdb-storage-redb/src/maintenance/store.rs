@@ -862,11 +862,22 @@ impl RedbMaintenanceStorage {
             .join(crate::backup::FORMAT_MARKER_ARTIFACT_FILE_NAME);
         let stage = self.contract_migration_stage_path(operation_id)?;
         let stage_format_marker = crate::durable_format_marker_path(&stage);
+        let stage_tmp = stage.with_extension("stage.tmp");
+        let stage_format_marker_tmp = stage_format_marker.with_extension("stage.tmp");
         let materialized_now = match fs::symlink_metadata(&stage) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Remove any partial temp files left by an interrupted copy so
+                // stage materialization is crash-idempotent (F-90).
+                remove_regular_file_if_present(&stage_tmp)?;
+                remove_regular_file_if_present(&stage_format_marker_tmp)?;
+                remove_regular_file_if_present(&stage_format_marker)?;
                 crate::store::discard_replaced_derived_sidecar(&stage)?;
-                copy_new_synced(&source, &stage)?;
-                copy_new_synced(&source_format_marker, &stage_format_marker)?;
+                copy_new_synced(&source, &stage_tmp)?;
+                copy_new_synced(&source_format_marker, &stage_format_marker_tmp)?;
+                self.database_parent_guard.sync()?;
+                fs::rename(&stage_format_marker_tmp, &stage_format_marker)
+                    .map_err(io_unavailable)?;
+                fs::rename(&stage_tmp, &stage).map_err(io_unavailable)?;
                 self.database_parent_guard.sync()?;
                 true
             }
@@ -874,6 +885,8 @@ impl RedbMaintenanceStorage {
             Ok(metadata)
                 if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
             {
+                remove_regular_file_if_present(&stage_tmp)?;
+                remove_regular_file_if_present(&stage_format_marker_tmp)?;
                 false
             }
             Ok(_) => return Err(corrupt()),
@@ -998,12 +1011,21 @@ impl RedbMaintenanceStorage {
         let source_format_marker = self
             .named_backup_directory(backup_name)
             .join(crate::backup::FORMAT_MARKER_ARTIFACT_FILE_NAME);
+        let source_journal = self
+            .named_backup_directory(backup_name)
+            .join(crate::backup::JOURNAL_ARTIFACT_FILE_NAME);
         let rollback = self.contract_migration_rollback_path(operation_id)?;
         let rollback_format_marker = crate::durable_format_marker_path(&rollback);
+        let rollback_journal = crate::journal::journal_path(&rollback);
         remove_regular_file_if_present(&rollback)?;
         remove_regular_file_if_present(&rollback_format_marker)?;
+        remove_regular_file_if_present(&rollback_journal)?;
         copy_new_synced(&source, &rollback)?;
         copy_new_synced(&source_format_marker, &rollback_format_marker)?;
+        let has_backup_journal = source_journal.try_exists().map_err(io_unavailable)?;
+        if has_backup_journal {
+            copy_new_synced(&source_journal, &rollback_journal)?;
+        }
         {
             let _history = crate::history_stub::HistoryResolver::register_backup(
                 manifest.database_id(),
@@ -1014,8 +1036,24 @@ impl RedbMaintenanceStorage {
         }
         crate::backup::stamp_history_incarnation(&rollback, new_history_incarnation)?;
         let target_format_marker = crate::durable_format_marker_path(&self.database_file);
+        let target_journal = crate::journal::journal_path(&self.database_file);
+        let target_checkpoint_journal =
+            crate::journal::checkpoint_journal_path(&self.database_file);
+        let target_spare_journal = crate::journal::spare_journal_path(&self.database_file);
+        let target_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
         remove_regular_file_if_present(&target_format_marker)?;
+        remove_regular_file_if_present(&target_locator)?;
+        remove_regular_file_if_present(&target_checkpoint_journal)?;
+        remove_regular_file_if_present(&target_spare_journal)?;
         self.database_parent_guard.sync()?;
+        // Restore/rebase the journal to the backup's frontier before replacing
+        // the database file so a post-publish open that advanced the journal
+        // anchor to `(F, A+1)` cannot leave an unopenable rolled-back store (F-89).
+        if has_backup_journal {
+            fs::rename(&rollback_journal, &target_journal).map_err(io_unavailable)?;
+        } else {
+            remove_regular_file_if_present(&target_journal)?;
+        }
         fs::rename(&rollback, &self.database_file).map_err(io_unavailable)?;
         fs::rename(&rollback_format_marker, &target_format_marker).map_err(io_unavailable)?;
         crate::store::discard_replaced_derived_sidecar(&self.database_file)?;

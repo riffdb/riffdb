@@ -23,7 +23,7 @@ use http::{
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use riffdb_auth::{
-    AuthenticatedPrincipal, AuthenticationContext, CredentialAuthenticator,
+    AuthenticatedPrincipal, AuthenticationContext, AuthenticationFailure, CredentialAuthenticator,
     RetainedOpaqueCredential,
 };
 use riffdb_service::{DiscoveryCatalogFence, RequestContext, RequestControl};
@@ -519,32 +519,17 @@ where
                 return unauthenticated(allowed_origin);
             }
         };
-        if self
+        let suspended = self
             .shared
             .suspended
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            let request_id = if parts.method == Method::POST
-                && validate_declared_body_length(&parts.headers).is_ok()
-                && let Ok(collected) = collect_bounded(body).await
-            {
-                serde_json::from_slice::<Value>(&collected)
-                    .ok()
-                    .and_then(|value| value.get("id").cloned())
-                    .filter(|id| id.is_string() || id.is_number() || id.is_null())
-                    .unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            };
-            return suspended_storage_unavailable_response(request_id, allowed_origin);
-        }
+            .load(std::sync::atomic::Ordering::Acquire);
         let principal = match self
             .shared
             .authenticator
             .authenticate(retained.borrow(), &self.shared.authentication_context)
         {
             Ok(principal) => principal,
-            Err(_) => {
+            Err(error) => {
                 if self
                     .shared
                     .pre_authentication_admission
@@ -553,9 +538,42 @@ where
                 {
                     return rejection(StatusCode::TOO_MANY_REQUESTS, allowed_origin, None);
                 }
+                if suspended && matches!(error, AuthenticationFailure::Internal) {
+                    // Storage is unavailable during cutover/suspension; fail
+                    // closed with 503 without buffering or parsing the body (F-81).
+                    return suspended_storage_unavailable_response(Value::Null, allowed_origin);
+                }
                 return unauthenticated(allowed_origin);
             }
         };
+        if suspended {
+            // Caller is authenticated; preserve JSON-RPC id echoing for POST
+            // requests while enforcing declared-length and bounded-body limits.
+            match validate_declared_body_length(&parts.headers) {
+                Ok(()) => {}
+                Err(DeclaredBodyLengthError::TooLarge) => {
+                    return rejection(StatusCode::PAYLOAD_TOO_LARGE, allowed_origin, None);
+                }
+                Err(DeclaredBodyLengthError::Invalid) => {
+                    return rejection(StatusCode::BAD_REQUEST, allowed_origin, None);
+                }
+            }
+            let request_id = if parts.method == Method::POST {
+                match collect_bounded(body).await {
+                    Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|value| value.get("id").cloned())
+                        .unwrap_or(Value::Null),
+                    Err(BodyCollectionFailure::TooLarge) => {
+                        return rejection(StatusCode::PAYLOAD_TOO_LARGE, allowed_origin, None);
+                    }
+                    Err(BodyCollectionFailure::Unreadable) => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
+            return suspended_storage_unavailable_response(request_id, allowed_origin);
+        }
         let capability_id = principal.capability_id();
         let post_authentication_admission = McpPostAuthenticationAdmission::new_hosted(
             Arc::clone(&self.shared.post_authentication_limiter),

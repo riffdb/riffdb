@@ -416,8 +416,8 @@ impl ReplicationSourceControl {
 
     fn change_hold(&mut self, hold: Hold, advancing: bool) -> Result<bool, Refusal> {
         let barrier = Barrier::acquire(Arc::clone(&self.shared))?;
-        // Reuse the sole exact-position checker on the already drained pin.
-        drop(crate::changelog_v3_cursor::open(
+        // Reuse the sole exact-position checker (including hash validation) on the already drained pin.
+        drop(crate::changelog_v3_cursor::open_exact(
             &RedbReadAccess::Durable(barrier.root.clone()),
             hold.lineage(),
             hold.fence(),

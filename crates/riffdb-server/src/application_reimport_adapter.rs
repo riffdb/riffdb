@@ -352,7 +352,9 @@ fn apply_page(
         .verify_authority(authorization.authority())
         .is_err()
     {
-        persist(&mut storage, &retained, &campaign, &plan)?;
+        if progress.phase() == ApplicationReimportCampaignPhaseV1::Failed {
+            persist(&mut storage, &retained, &campaign, &plan)?;
+        }
         return Err(ApplicationReimportMutationPortErrorV1::AuthorityChanged);
     }
     if progress.phase() == ApplicationReimportCampaignPhaseV1::Applying {
@@ -406,7 +408,9 @@ fn reconcile(
         .verify_authority(authorization.authority())
         .is_err()
     {
-        persist(&mut storage, &retained, &campaign, &plan)?;
+        if progress.phase() == ApplicationReimportCampaignPhaseV1::Failed {
+            persist(&mut storage, &retained, &campaign, &plan)?;
+        }
         return Err(ApplicationReimportMutationPortErrorV1::AuthorityChanged);
     }
     if progress.phase() == ApplicationReimportCampaignPhaseV1::Reconciling {
@@ -476,7 +480,9 @@ fn cancel(
         .verify_authority(authorization.authority())
         .is_err()
     {
-        persist(&mut storage, &retained, &campaign, &plan)?;
+        if progress.phase() == ApplicationReimportCampaignPhaseV1::Failed {
+            persist(&mut storage, &retained, &campaign, &plan)?;
+        }
         return Err(ApplicationReimportMutationPortErrorV1::AuthorityChanged);
     }
     progress

@@ -3643,11 +3643,19 @@ impl QueryService for GrpcApplication {
     ) -> Result<Response<Self::WatchNamedQueryStream>, Status> {
         let (metadata, _peer, message) = split_request(request);
         let lifecycle = self.select_lifecycle(&metadata)?;
-        let (service, principal, deadline) = self.normal_batch_invocation_with(
+        let (service, principal, _unary_deadline) = self.normal_batch_invocation_with(
             lifecycle.as_ref(),
             ServiceOperationV1::WatchNamedQuery,
             &metadata,
         )?;
+        // F-104: Live-query watches are long-lived streams bounded by
+        // `MAX_LIVE_QUERY_LIFETIME` (15 minutes) rather than the 30 s unary
+        // request ceiling, while still honoring any shorter caller `grpc-timeout`.
+        let requested = grpc_timeout(&metadata)?.unwrap_or(riffdb_service::MAX_LIVE_QUERY_LIFETIME);
+        let stream_duration = requested.min(riffdb_service::MAX_LIVE_QUERY_LIFETIME);
+        let deadline = Instant::now()
+            .checked_add(stream_duration)
+            .ok_or_else(|| Status::internal(crate::EMERGENCY_INTERNAL_MESSAGE))?;
         let (request_id, request) = watch_named_query_request_from_proto(message)?;
         let (context, cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);

@@ -906,9 +906,12 @@ where
 }
 
 /// Closed result of capacity reservation with no detached storage state.
-pub(super) enum CheckedCapacityReservation<C> {
+pub(super) enum CheckedCapacityReservation<P, C> {
     Reserved(Box<CheckedValidatedCommand<C>>),
-    BatchFull,
+    BatchFull {
+        prior: P,
+        retry: Box<PendingCommandAttempts>,
+    },
     ProvenanceIdCollision,
     StorageFailure(StorageError),
     Integrity,
@@ -943,7 +946,7 @@ where
     pub(super) fn reserve_capacity(
         self,
         write_plan: CommandWriteSetPlanV1,
-    ) -> CheckedCapacityReservation<C::CapacityReserved> {
+    ) -> CheckedCapacityReservation<C::Prior, C::CapacityReserved> {
         let Self {
             seal,
             attempt,
@@ -977,14 +980,15 @@ where
             Ok(CandidateCapacityResult::BatchFull(abandoned)) => {
                 let (prior, intent) = abandoned.into_parts();
                 let exact_intent = *intent == *attempt.commit_intent();
-                drop(prior);
                 drop(intent);
                 drop(current);
                 drop(mutation_positions);
-                drop(attempt);
                 if exact_intent {
-                    CheckedCapacityReservation::BatchFull
+                    let retry = Box::new(attempt.into_pending_after_proven_noncommit());
+                    CheckedCapacityReservation::BatchFull { prior, retry }
                 } else {
+                    drop(prior);
+                    drop(attempt);
                     CheckedCapacityReservation::Integrity
                 }
             }

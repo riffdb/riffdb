@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use riffdb_storage_api::{
     AuthoritativePointReader, AuthoritativeScanReader, CommitScanPageV1, CommitScanRequest,
-    CommittedEntityReferenceV2, EntityTarget, StorageScanLimit, StoredEntityRecordV1,
+    CommittedEntityReferenceV2, EntityTarget, ExpectedEntityState, StorageError, StorageScanLimit,
+    StoredCommitRecordV1, StoredEntityRecordV1, StoredReadDependencyV1,
 };
-use riffdb_types::{CommitSequence, EntityVersion, FrontierPosition};
+use riffdb_types::{CommitSequence, EntityTypeId, EntityVersion, FrontierPosition};
 
 use crate::definition::RegisteredDefinition;
 use crate::error::ColumnarError;
@@ -46,12 +47,22 @@ pub enum WorkerApplyOutcome {
 #[cfg(test)]
 pub(crate) type PublishObserver = Box<dyn FnMut(&ColumnarSnapshot)>;
 
+/// Holdback condition for an entity whose live image raced ahead of the commit
+/// currently being applied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeferredTarget {
+    /// Waiting for a commit producing at least this live entity version.
+    Version(EntityVersion),
+    /// Waiting for a later delete commit (entity was deleted after this commit).
+    UntilDeleted,
+}
+
 /// Mutable apply machinery shared with the engine.
 pub(crate) struct ApplyState {
     pub definition: RegisteredDefinition,
     pub working: WorkingState,
     pub published: Arc<ColumnarSnapshot>,
-    pub deferred: BTreeMap<EntityTargetKey, EntityVersion>,
+    pub deferred: BTreeMap<EntityTargetKey, DeferredTarget>,
     /// Unit-test observer invoked with every snapshot at the moment it is
     /// published. Never compiled into non-test builds.
     #[cfg(test)]
@@ -71,6 +82,54 @@ enum ObservedEntityReference {
         key: EntityTargetKey,
         live_version: EntityVersion,
     },
+    ForwardRaceDeleted {
+        key: EntityTargetKey,
+    },
+    Deleted {
+        key: EntityTargetKey,
+    },
+}
+
+/// Identifies entities of `projected_type` deleted by `commit` via provenance
+/// (`affected_entities` minus live `entity_references`).
+pub(crate) fn detect_deleted_targets(
+    reader: &(impl AuthoritativePointReader + ?Sized),
+    commit: &StoredCommitRecordV1,
+    projected_type: EntityTypeId,
+) -> Result<Vec<EntityTarget>, StorageError> {
+    let maybe_deleted = commit
+        .read_dependencies()
+        .as_slice()
+        .iter()
+        .any(|dep| match dep {
+            StoredReadDependencyV1::IndexRangeEpoch { .. } => true,
+            StoredReadDependencyV1::EntityObservation { target, expected } => {
+                target.entity_type_id() == projected_type
+                    && matches!(expected, ExpectedEntityState::Present(_))
+                    && !commit
+                        .entity_references()
+                        .iter()
+                        .any(|reference| reference.target() == target)
+            }
+        });
+    if !maybe_deleted {
+        return Ok(Vec::new());
+    }
+    let Some(provenance) = reader.read_provenance(commit.provenance_id())? else {
+        return Ok(Vec::new());
+    };
+    Ok(provenance
+        .affected_entities()
+        .iter()
+        .filter(|affected| {
+            affected.target().entity_type_id() == projected_type
+                && !commit
+                    .entity_references()
+                    .iter()
+                    .any(|reference| reference.target() == affected.target())
+        })
+        .map(|affected| affected.target().clone())
+        .collect())
 }
 
 impl EntityTargetKey {
@@ -147,7 +206,14 @@ impl ApplyState {
                 if !is_exact_successor(self.working.processed, sequence) {
                     return Err(ColumnarError::Integrity("commit sequence gap"));
                 }
-                self.apply_commit_unpublished(reader, commit.entity_references(), sequence)?;
+                let deleted =
+                    detect_deleted_targets(reader, commit, self.definition.entity_type_id())?;
+                self.apply_commit_unpublished(
+                    reader,
+                    commit.entity_references(),
+                    &deleted,
+                    sequence,
+                )?;
             }
             match page {
                 CommitScanPageV1::Page {
@@ -204,22 +270,24 @@ impl ApplyState {
         references: &[CommittedEntityReferenceV2],
         sequence: CommitSequence,
     ) -> Result<(), ColumnarError> {
-        self.apply_commit_inner(reader, references, sequence, true)
+        self.apply_commit_inner(reader, references, &[], sequence, true)
     }
 
     fn apply_commit_unpublished(
         &mut self,
         reader: &impl AuthoritativePointReader,
         references: &[CommittedEntityReferenceV2],
+        deleted: &[EntityTarget],
         sequence: CommitSequence,
     ) -> Result<(), ColumnarError> {
-        self.apply_commit_inner(reader, references, sequence, false)
+        self.apply_commit_inner(reader, references, deleted, sequence, false)
     }
 
     fn apply_commit_inner(
         &mut self,
         reader: &impl AuthoritativePointReader,
         references: &[CommittedEntityReferenceV2],
+        deleted: &[EntityTarget],
         sequence: CommitSequence,
         publish_after_commit: bool,
     ) -> Result<(), ColumnarError> {
@@ -231,15 +299,27 @@ impl ApplyState {
             }
             observed.push(self.observe_entity_reference(reader, reference)?);
         }
+        for target in deleted {
+            if target.entity_type_id() != projected_type {
+                continue;
+            }
+            observed.push(ObservedEntityReference::Deleted {
+                key: EntityTargetKey::from_target(target),
+            });
+        }
 
         // If this commit opens a supersession holdback, publish the complete
         // safe prefix accumulated by this catch-up pass before mutating working
         // state with any part of the held commit. This is the only possible
         // intermediate publication while the engine lock is held.
         if self.deferred.is_empty()
-            && observed
-                .iter()
-                .any(|value| matches!(value, ObservedEntityReference::ForwardRace { .. }))
+            && observed.iter().any(|value| {
+                matches!(
+                    value,
+                    ObservedEntityReference::ForwardRace { .. }
+                        | ObservedEntityReference::ForwardRaceDeleted { .. }
+                )
+            })
             && self.published.visible_frontier != self.working.processed
         {
             self.publish(self.working.processed);
@@ -261,12 +341,17 @@ impl ApplyState {
         reader: &impl AuthoritativePointReader,
         reference: &CommittedEntityReferenceV2,
     ) -> Result<ObservedEntityReference, ColumnarError> {
-        let record = reader
+        let Some(record) = reader
             .read_entity(reference.target())
             .map_err(ColumnarError::from)?
-            .ok_or(ColumnarError::Integrity(
-                "entity absent for commit reference",
-            ))?;
+        else {
+            // Entity was deleted by a later commit before the worker reached
+            // this commit (F-93). Hold back publication until the later delete
+            // commit arrives and resolves the deferral.
+            return Ok(ObservedEntityReference::ForwardRaceDeleted {
+                key: EntityTargetKey::from_target(reference.target()),
+            });
+        };
 
         if reference.matches(&record) {
             return Ok(ObservedEntityReference::Matched(record));
@@ -296,14 +381,24 @@ impl ApplyState {
             ObservedEntityReference::Matched(record) => {
                 self.apply_matched_record(&record)?;
                 let key = EntityTargetKey::from_target(record.target());
-                if let Some(deferred_version) = self.deferred.get(&key).copied()
+                if let Some(DeferredTarget::Version(deferred_version)) =
+                    self.deferred.get(&key).copied()
                     && record.entity_version().get() >= deferred_version.get()
                 {
                     self.deferred.remove(&key);
                 }
             }
             ObservedEntityReference::ForwardRace { key, live_version } => {
-                self.deferred.insert(key, live_version);
+                self.deferred
+                    .insert(key, DeferredTarget::Version(live_version));
+            }
+            ObservedEntityReference::ForwardRaceDeleted { key } => {
+                self.deferred.insert(key, DeferredTarget::UntilDeleted);
+            }
+            ObservedEntityReference::Deleted { key } => {
+                let primary_key = PrimaryKeyBytes::from_entity_key_bytes(key.key.clone());
+                self.working.delete(&primary_key);
+                self.deferred.remove(&key);
             }
         }
         Ok(())

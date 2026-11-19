@@ -441,6 +441,7 @@ where
                     // exact same time clause without reloading the record.
                     current_validity(&current_facts),
                     unique_application_role_hash(&current_facts.grant),
+                    current_facts.grant.partition_scope() == &PartitionScopeV1::All,
                 );
                 let mut proof = if request.permission_requirement().is_none()
                     || request.operation() == ServiceOperationV1::DescribeContract
@@ -557,6 +558,7 @@ where
                     principal_facts.actor_kind,
                     current_validity(&current_facts),
                     unique_application_role_hash(&current_facts.grant),
+                    current_facts.grant.partition_scope() == &PartitionScopeV1::All,
                 );
                 let mut proof = AuthorizedOperation::new(
                     self.expected_database_id,
@@ -1093,12 +1095,22 @@ fn evaluate(
     ))
 }
 
-/// The singleton global wakeup has no stream, partition, or consumer identity
-/// against which current-row visibility could be evaluated. Protected roles
-/// therefore cannot observe it; targeted consumer pulls are the only safe
-/// wakeup authority until a subscription-bound successor exists.
+/// Surfaces that do not evaluate row-policy predicates must fail closed when
+/// invoked with a row-policy-bound capability (F-77):
+/// - `GetReactiveWakeup` has no stream, partition, or consumer identity.
+/// - Kernel/administrative reads (`GetEntity`, `ScanIndex`, `QueryProjection`,
+///   `GetCommit`, `ScanCommits`, `TraceProvenance`) bypass row-policy evaluation.
 const fn unanchored_event_policy_surface(operation: ServiceOperationV1) -> bool {
-    matches!(operation, ServiceOperationV1::GetReactiveWakeup)
+    matches!(
+        operation,
+        ServiceOperationV1::GetReactiveWakeup
+            | ServiceOperationV1::GetEntity
+            | ServiceOperationV1::ScanIndex
+            | ServiceOperationV1::QueryProjection
+            | ServiceOperationV1::GetCommit
+            | ServiceOperationV1::ScanCommits
+            | ServiceOperationV1::TraceProvenance
+    )
 }
 
 fn grant_covers_application_query_budget(
@@ -2326,7 +2338,15 @@ mod tests {
 
     #[test]
     fn unanchored_event_policy_surface_inventory_is_exact() {
-        let denied = [ServiceOperationV1::GetReactiveWakeup];
+        let denied = [
+            ServiceOperationV1::GetEntity,
+            ServiceOperationV1::ScanIndex,
+            ServiceOperationV1::QueryProjection,
+            ServiceOperationV1::GetCommit,
+            ServiceOperationV1::ScanCommits,
+            ServiceOperationV1::TraceProvenance,
+            ServiceOperationV1::GetReactiveWakeup,
+        ];
 
         for operation in ServiceOperationV1::ALL {
             assert_eq!(

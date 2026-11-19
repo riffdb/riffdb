@@ -658,6 +658,10 @@ impl AuthorizedApplicationQuery {
             principal.actor_kind(),
             CheckedCapabilityValidity::new(principal.issued_at(), principal.expires_at()),
             Some(authority.internal_grant().application_role_hash()),
+            matches!(
+                obligations.partition_constraint(),
+                None | Some(crate::PartitionConstraint::Filter(PartitionScopeV1::All))
+            ),
         );
         let exact_obligations = Obligations::new(
             obligations.effective_tenant_scope().clone(),
@@ -812,6 +816,7 @@ pub(crate) struct CurrentAuthorizationIdentity {
     actor_kind: ActorKind,
     validity: CheckedCapabilityValidity,
     application_role_hash: Option<ApplicationRoleHash>,
+    all_partition_scope: bool,
 }
 
 impl CurrentAuthorizationIdentity {
@@ -822,6 +827,7 @@ impl CurrentAuthorizationIdentity {
         actor_kind: ActorKind,
         validity: CheckedCapabilityValidity,
         application_role_hash: Option<ApplicationRoleHash>,
+        all_partition_scope: bool,
     ) -> Self {
         Self {
             capability_id,
@@ -830,6 +836,7 @@ impl CurrentAuthorizationIdentity {
             actor_kind,
             validity,
             application_role_hash,
+            all_partition_scope,
         }
     }
 }
@@ -936,6 +943,13 @@ impl AuthorizedOperation {
     #[must_use]
     pub const fn internal_application_role_hash(&self) -> Option<ApplicationRoleHash> {
         self.identity.application_role_hash
+    }
+
+    /// Whether the authorizing capability carries an unrestricted `PartitionScopeV1::All`.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn internal_has_all_partition_scope(&self) -> bool {
+        self.identity.all_partition_scope
     }
 
     /// Re-issues this allow proof only when live state proves it still holds.
@@ -1966,6 +1980,7 @@ mod tests {
                 riffdb_types::Timestamp::new(1_000, 0).expect("expires at"),
             ),
             None,
+            true,
         )
     }
 

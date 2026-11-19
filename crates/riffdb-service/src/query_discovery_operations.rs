@@ -835,25 +835,33 @@ async fn scan_index(
         page_request.limit(),
     )
     .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    // An index whose fields include a secret-classified field embeds that
-    // field's canonical bytes in every released IndexEntryKey, so scanning
-    // it IS a projection of the value (ADR-0118): the embedded secrets join
-    // the requested set and the authorizer denies the scan without the
-    // grant's dedicated secret naming. Uniqueness enforcement and exact
-    // probes run in the commit path and never consult visibility.
+    // Every non-key index component embeds its canonical bytes in each
+    // released IndexEntryKey, so scanning it IS a projection of every index
+    // component field (ADR-0118 & F-78): both secret and non-secret non-key
+    // index components join `policy_fields` and must be visible in the derived
+    // field mask before any index key bytes are released.
     let mut policy_fields = request.fields().as_slice().to_vec();
+    let mut required_non_secret_index_fields = Vec::new();
     for field in index.fields() {
-        if secret_fields.binary_search(field).is_ok() && !policy_fields.contains(field) {
-            policy_fields.push(*field);
+        if !entity.primary_key_fields().contains(field) {
+            if !policy_fields.contains(field) {
+                policy_fields.push(*field);
+            }
+            if secret_fields.binary_search(field).is_err()
+                && !required_non_secret_index_fields.contains(field)
+            {
+                required_non_secret_index_fields.push(*field);
+            }
         }
     }
+    policy_fields.sort_unstable();
     let policy_request = OperationRequest::scan_index(
         lineage.clone(),
         version,
         index.id(),
         entity.id(),
         OperationTenantScope::global_only(),
-        policy_fields,
+        policy_fields.clone(),
         page_request.limit().get(),
     )
     .and_then(|request| request.with_secret_classified_fields(secret_fields.clone()))
@@ -870,11 +878,20 @@ async fn scan_index(
         &lineage,
         &entity,
         page_request.limit(),
-        request.fields().as_slice(),
+        &policy_fields,
     ) else {
         let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
         return Err(finish_failure(&service, &context, &begun, failure).await);
     };
+    if !required_non_secret_index_fields.iter().all(|field| {
+        initial_policy
+            .visible_fields()
+            .as_slice()
+            .binary_search(field)
+            .is_ok()
+    }) {
+        return Err(begun.finish_authorization_denial(&service, &context).await);
+    }
     let cursor_state = match page_request.cursor() {
         Some(token) => match service.cursors.resolve_index_scan(
             token,
@@ -910,11 +927,20 @@ async fn scan_index(
         &lineage,
         &entity,
         page_request.limit(),
-        request.fields().as_slice(),
+        &policy_fields,
     ) else {
         let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
         return Err(finish_failure(&service, &context, &begun, failure).await);
     };
+    if !required_non_secret_index_fields.iter().all(|field| {
+        current_policy
+            .visible_fields()
+            .as_slice()
+            .binary_search(field)
+            .is_ok()
+    }) {
+        return Err(begun.finish_authorization_denial(&service, &context).await);
+    }
     let Some(effective_policy) = constrain_index_scan_policy(
         current_policy,
         cursor_state.as_deref().map(IndexScanCursorState::policy),
@@ -1036,11 +1062,20 @@ async fn scan_index(
         &lineage,
         &entity,
         page_request.limit(),
-        request.fields().as_slice(),
+        &policy_fields,
     ) else {
         let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
         return Err(finish_failure(&service, &context, &begun, failure).await);
     };
+    if !required_non_secret_index_fields.iter().all(|field| {
+        return_current_policy
+            .visible_fields()
+            .as_slice()
+            .binary_search(field)
+            .is_ok()
+    }) {
+        return Err(begun.finish_authorization_denial(&service, &context).await);
+    }
     let Some(return_policy) =
         constrain_index_scan_policy(return_current_policy, Some(&effective_policy))
     else {

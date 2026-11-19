@@ -1076,8 +1076,12 @@ fn index_scans_treat_embedded_secret_fields_as_projections() {
         "the scan policy request must derive from the index's embedded fields"
     );
     assert!(
-        scan.contains("secret_fields.binary_search(field).is_ok()"),
-        "embedded secret fields must join the requested set"
+        scan.contains("policy_fields.push(*field)"),
+        "every embedded non-key index field (secret and non-secret) must join the requested set (F-78)"
+    );
+    assert!(
+        QUERY_SOURCE.contains("required_non_secret_index_fields"),
+        "hidden non-secret index component fields must be denied on scan_index (F-78)"
     );
 }
 

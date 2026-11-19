@@ -3,7 +3,7 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CliApplicationTransport, InputBudgetError, exactDecimal, exactMoney } from "./index.js";
+import { CliApplicationTransport, DriverApplicationError, InputBudgetError, exactDecimal, exactMoney } from "./index.js";
 test("generated collection schemas reject counts before transport", async () => {
     const transport = new CliApplicationTransport({
         riffdbPath: "/does-not-exist/riffdb",
@@ -577,6 +577,49 @@ process.stdout.write(JSON.stringify({
                 decodeError: () => new Error("unexpected application error"),
             }, 1);
             assert.equal(result.commitSequence, 1n);
+        }
+    }
+    finally {
+        await rm(directory, { recursive: true, force: true });
+    }
+});
+test("CLI transport surfaces uncertain outcomes and silent process failures as typed uncertainty (F-103)", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "riffdb-ts-cli-uncertain-"));
+    const uncertainExec = join(directory, "riffdb-uncertain.sh");
+    await writeFile(uncertainExec, `#!/usr/bin/env sh
+printf '{"schema":"riffdb.cli.output/v1","ok":false,"error":{"type":"uncertain","code":"outcome_unknown","message":"command outcome is unknown"}}'
+exit 1
+`);
+    await chmod(uncertainExec, 0o700);
+    const silentCrashExec = join(directory, "riffdb-crash.sh");
+    await writeFile(silentCrashExec, `#!/usr/bin/env sh
+exit 137
+`);
+    await chmod(silentCrashExec, 0o700);
+    const commandRequest = {
+        contractLineage: "OrderContract",
+        contractVersion: 1,
+        commandName: "PlaceOrder",
+        planHash: "a".repeat(64),
+        input: {},
+        idempotencyKey: "01900000-0000-7000-8000-000000000001",
+        inputSchema: { kind: "record", fields: [] },
+        outcomeSchemas: { Placed: { kind: "record", fields: [] } },
+        decodeError: () => new Error("unexpected application error"),
+    };
+    try {
+        for (const executable of [uncertainExec, silentCrashExec]) {
+            const transport = new CliApplicationTransport({
+                riffdbPath: executable,
+                endpoint: "http://127.0.0.1:7443",
+                credentialFile: join(directory, "credential"),
+            });
+            await assert.rejects(transport.executeCommand(commandRequest, 1), (error) => {
+                assert.ok(error instanceof DriverApplicationError);
+                assert.equal(error.details.code, "RDB-UNCERTAIN-0101");
+                assert.equal(error.details.outcomeUncertain, true);
+                return true;
+            });
         }
     }
     finally {

@@ -58,7 +58,7 @@ const MIGRATION: &[u8] = include_bytes!(concat!(
     "/../../fixtures/migrations/bundle/v1/required-field.migration.bundle"
 ));
 const CANDIDATE_SHA256: &str = "d3ef04f8a5639e1aa48b2aea0a12176bda81e03dd5bc659f79e2452a4a57cd6e";
-const MIGRATION_SHA256: &str = "a38067913625a08eefd5bb3c4d029c19c3f4b51c63ccae8377a1e1c22801fecc";
+const MIGRATION_SHA256: &str = "c8e99cc980607bae9955f50742d8a1cea248a59e81ab3cdd3870a2318c62de73";
 const CAPABILITY_KEYS: &[u8] = b"riffdb-capability-digest-keys-v1\n7:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
 const IDEMPOTENCY_KEYS: &[u8] = b"riffdb-idempotency-digest-keys-v1\n9:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\n";
 const ENVIRONMENT: &str = "wp408-migration-recovery";
@@ -437,6 +437,130 @@ fn invalid_published_successor_rolls_back_before_readiness() -> TestResult<()> {
     {
         return Err(test_failure(
             "rollback did not restore the exact predecessor",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_after_post_publish_open_and_partial_stage_tmp_recovery() -> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let database = temporary.path().join("riffdb.redb");
+    let backup_root = temporary.path().join("backups");
+
+    let database_id = deterministic_database_id()?;
+    seed_predecessor(&database, database_id)
+        .map_err(|e| test_failure(format!("seed_predecessor: {e:?}")))?;
+    let parent = ValidatedContractBundle::decode(PARENT)?;
+    let candidate = ValidatedContractBundle::decode(CANDIDATE)?;
+    let migration = MigrationBundleV1::decode(MIGRATION)?;
+    let plan = ValidatedMigrationPlan::from_lineage_artifacts(
+        vec![parent.clone()],
+        candidate,
+        migration.clone(),
+    )
+    .map_err(|finding| test_failure(format!("migration plan failed: {}", finding.code())))?;
+    let operation_id =
+        riffdb_types::ContractMigrationOperationId::from_unix_milliseconds_and_random(
+            1_785_000_000_000,
+            [0x59; 10],
+        )?;
+    let mut receipt = accepted_receipt(
+        database_id,
+        operation_id,
+        &parent,
+        plan.candidate(),
+        &migration,
+    )?;
+    let (maintenance, _) = RedbMaintenanceStorage::open(&database, &backup_root)
+        .map_err(|e| test_failure(format!("open maintenance: {e:?}")))?;
+    maintenance
+        .accept_contract_migration(&receipt, CANDIDATE, MIGRATION)
+        .map_err(|e| test_failure(format!("accept_contract_migration: {e:?}")))?;
+    for phase in [
+        ContractMigrationReceiptPhaseV1::Draining,
+        ContractMigrationReceiptPhaseV1::Preflight,
+    ] {
+        let next = receipt.advance(phase)?;
+        maintenance.replace_contract_migration_receipt(&receipt, &next)?;
+        receipt = next;
+    }
+    let (backup_name, _, backup_identity) = maintenance
+        .create_contract_migration_backup(operation_id, &backup_build_metadata()?)
+        .map_err(|e| test_failure(format!("create_contract_migration_backup: {e:?}")))?;
+    let next = receipt.publish_backup(backup_name, backup_identity)?;
+    maintenance.replace_contract_migration_receipt(&receipt, &next)?;
+    receipt = next;
+    let next = receipt.advance(ContractMigrationReceiptPhaseV1::Staging)?;
+    maintenance.replace_contract_migration_receipt(&receipt, &next)?;
+    receipt = next;
+
+    // F-90: Simulate a crash mid-copy leaving partial `.stage.tmp` files; stage
+    // materialization must clean them up and atomically rename complete files.
+    let expected_stage =
+        database.with_file_name(format!(".riffdb.redb.migration-{operation_id}.stage"));
+    let partial_stage_tmp = expected_stage.with_extension("stage.tmp");
+    std::fs::write(&partial_stage_tmp, b"truncated-partial-stage")?;
+    let (stage_path, stage_identity) = maintenance
+        .materialize_contract_migration_stage(operation_id)
+        .map_err(|e| test_failure(format!("materialize_contract_migration_stage: {e:?}")))?;
+    assert!(!partial_stage_tmp.exists());
+
+    let next = receipt.begin_transforming(stage_identity)?;
+    maintenance.replace_contract_migration_receipt(&receipt, &next)?;
+    receipt = next;
+    let context = RedbContractMigrationContext::from_receipt(&receipt)?;
+    let ports = open_operational(
+        RedbStore::open(&stage_path)
+            .map_err(|e| test_failure(format!("open stage_path: {e:?}")))?,
+    )?;
+    let mut stage = RedbContractMigrationStage::new(ports, context)?;
+    MigrationCoordinator::apply(&plan, &mut stage)
+        .map_err(|finding| test_failure(format!("migration apply failed: {}", finding.code())))?;
+    drop(stage.into_ports());
+    for phase in [
+        ContractMigrationReceiptPhaseV1::RebuildingProjections,
+        ContractMigrationReceiptPhaseV1::ValidatingStage,
+        ContractMigrationReceiptPhaseV1::Publishing,
+    ] {
+        let next = receipt.advance(phase)?;
+        maintenance.replace_contract_migration_receipt(&receipt, &next)?;
+        receipt = next;
+    }
+    maintenance
+        .publish_contract_migration_stage(operation_id)
+        .map_err(|e| test_failure(format!("publish_contract_migration_stage: {e:?}")))?;
+    let next = receipt.advance(ContractMigrationReceiptPhaseV1::ValidatingPublished)?;
+    maintenance.replace_contract_migration_receipt(&receipt, &next)?;
+    receipt = next;
+
+    // F-89: Open the published store ONCE (running journal recovery and advancing
+    // the journal anchor to the migrated stage's `(F, A+1)` frontier), then close it.
+    {
+        let published_store = RedbStore::open(&database)
+            .map_err(|e| test_failure(format!("open published_store: {e:?}")))?;
+        drop(published_store);
+    }
+
+    // Now roll back: journal must be restored/rebased to the backup frontier so
+    // reopening the rolled-back database succeeds instead of failing CorruptData.
+    let next = receipt.advance(ContractMigrationReceiptPhaseV1::RollingBack)?;
+    maintenance
+        .replace_contract_migration_receipt(&receipt, &next)
+        .map_err(|e| test_failure(format!("replace receipt RollingBack: {e:?}")))?;
+    maintenance
+        .rollback_contract_migration(operation_id)
+        .map_err(|e| test_failure(format!("rollback_contract_migration: {e:?}")))?;
+    drop(maintenance);
+
+    let history = validated_history(&database)
+        .map_err(|e| test_failure(format!("validated_history after rollback: {e:?}")))?;
+    if history
+        .active()
+        .is_none_or(|active| active.bundle_hash() != parent.bundle_hash())
+    {
+        return Err(test_failure(
+            "F-89 rollback after post-publish open did not reopen exact predecessor",
         ));
     }
     Ok(())

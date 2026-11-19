@@ -870,6 +870,7 @@ async fn admit_and_authenticate_database_request(
                 );
             }
         }
+        const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
         let Ok(body_read_permit) = Arc::clone(&routes.body_read_permits).try_acquire_owned() else {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -877,19 +878,28 @@ async fn admit_and_authenticate_database_request(
                 "service is over capacity",
             );
         };
-        let collected =
-            match axum::body::to_bytes(body, riffdb_service::MAX_SERVICE_COMMAND_REQUEST_BYTES)
-                .await
-            {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    return json_error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "payload_too_large",
-                        "request body exceeds maximum size",
-                    );
-                }
-            };
+        let collected = match tokio::time::timeout(
+            HTTP_BODY_READ_TIMEOUT,
+            axum::body::to_bytes(body, riffdb_service::MAX_SERVICE_COMMAND_REQUEST_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => {
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    "request body exceeds maximum size",
+                );
+            }
+            Err(_) => {
+                return json_error(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request_timeout",
+                    "request body read timed out",
+                );
+            }
+        };
         drop(body_read_permit);
         parts.extensions.insert(CollectedHttpBody(collected));
     }

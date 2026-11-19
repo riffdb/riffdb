@@ -487,7 +487,12 @@ pub(crate) fn execute_projected_table_page<'a>(
     }
 
     let mut adjusted_params = parameters.clone();
-    if let Some(param_name) = limit_param_name {
+    // F-96: Do not widen the limit parameter with a +1 probe when the projected
+    // table query computes aggregates over the binding; otherwise aggregates
+    // would include the probe row.
+    if let Some(param_name) = limit_param_name
+        && program.surface().aggregates().is_empty()
+    {
         let probe_limit = u64::from(
             prior_offset
                 .saturating_add(page_limit)
@@ -567,13 +572,24 @@ pub(crate) fn execute_projected_table_page<'a>(
 
 pub(crate) fn apply_projected_table_page_window(
     result: &mut ExecuteSymbolicQueryResult,
+    program: &QueryAccessProgramV1,
     prior_offset: u32,
     page_limit: u32,
 ) {
     let offset_usize = usize::try_from(prior_offset).unwrap_or(usize::MAX);
     let limit_usize = usize::try_from(page_limit).unwrap_or(usize::MAX);
     let fields = Arc::make_mut(result.fields_mut());
-    for value in fields.values_mut() {
+    for (name, value) in fields.iter_mut() {
+        // F-96: Grouped aggregates map to `SymbolicResultField::Many` as well,
+        // and must not be sliced by the entity-binding pagination window.
+        if program
+            .surface()
+            .aggregates()
+            .iter()
+            .any(|aggregate| aggregate.name() == name.as_str())
+        {
+            continue;
+        }
         if let SymbolicResultField::Many(rows) = value {
             *rows = rows
                 .drain(..)
@@ -1338,7 +1354,7 @@ query ListCategoryDocs(
                 false,
                 false,
             );
-            apply_projected_table_page_window(&mut res, prior_offset, page_limit);
+            apply_projected_table_page_window(&mut res, program, prior_offset, page_limit);
             let SymbolicResultField::Many(rows) = &res.fields()["docs"] else {
                 panic!("expected docs");
             };

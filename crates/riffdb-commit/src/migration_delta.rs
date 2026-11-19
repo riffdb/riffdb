@@ -221,6 +221,10 @@ impl MigrationDeltaCatchUpApplier {
             ));
         }
 
+        let deleted_targets_vec = deleted_targets.iter().cloned().collect::<Vec<_>>();
+        let prepared_upserts = latest_prepared_by_source.into_values().collect::<Vec<_>>();
+        let post_checks = plan.build_delta_post_checks(&deleted_targets_vec, &prepared_upserts)?;
+
         let (stage_point, live_entity_count) = if resolved_txns.is_empty() {
             (
                 current_point,
@@ -233,6 +237,7 @@ impl MigrationDeltaCatchUpApplier {
             let mut cleanup_finding: Option<MigrationFinding> = None;
             let applied = stage.apply_resolved_delta_slice(
                 resolved_txns,
+                &post_checks,
                 |prior_v1_row: &StoredEntityRecordV1| match plan
                     .prepare_delta_row(prior_v1_row.clone())
                 {
@@ -276,31 +281,11 @@ impl MigrationDeltaCatchUpApplier {
             }
         };
 
-        // Verify inbound v2 relationships for any row that remains deleted after this slice.
-        for deleted in &deleted_targets {
-            if stage
-                .migration_target_exists(deleted)
-                .map_err(MigrationFinding::from_stage_error)?
-            {
-                continue;
-            }
-            for (source_entity, prefix) in
-                plan.inbound_relationship_prefixes_for_deleted_target(deleted)?
-            {
-                if stage
-                    .migration_index_prefix_has_any_entry(&prefix)
-                    .map_err(MigrationFinding::from_stage_error)?
-                {
-                    return Err(MigrationFinding::from_stage_error(
-                        MigrationStageError::RelationshipMissing(source_entity),
-                    ));
-                }
-            }
+        // Re-verify post-apply for empty-slice edge cases (non-empty slices are
+        // already atomically verified inside `apply_resolved_delta_slice` before commit).
+        if !prepared_upserts.is_empty() && stage_point == current_point {
+            plan.validate_delta_prepared_rows_post_apply(stage, &prepared_upserts)?;
         }
-
-        // Verify outbound v2 relationships and unique constraints for net surviving delta-upserted rows.
-        let prepared_upserts = latest_prepared_by_source.into_values().collect::<Vec<_>>();
-        plan.validate_delta_prepared_rows_post_apply(stage, &prepared_upserts)?;
 
         let delta_commits_applied = stage
             .delta_commits_applied()

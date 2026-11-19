@@ -14,14 +14,14 @@ use riffdb_storage_api::{
     ContractMigrationOperationArtifactsV1, EntityChainHeadV1, EntityChainStateV1, EntityTarget,
     IncrementalMigrationWitnessV1, MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH, MigrationStageError,
     OfflineBackupManifestIdentityV1, OnlineMigrationDeltaEntityChangeV1,
-    OnlineMigrationDeltaPriorCleanupV1, OnlineMigrationDeltaResolvedActionV1,
-    OnlineMigrationDeltaResolvedTransactionV1, OnlineMigrationDeltaSliceV1,
-    OnlineMigrationDeltaStagePort, OnlineMigrationDeltaTransactionV1, OnlineMigrationPhaseV1,
-    OnlineMigrationPrepareV1, OnlineMigrationReplicationEventV1, ReplicationFollowerStateV3,
-    ReplicationSourceHoldIdV1, StorageError, StorageErrorKind, StoredContractMigrationJournalV2,
-    StoredContractMigrationJournalV2Parts, StoredEntityRecordV1, StoredRetiredEntityRecordV1,
-    StructurallyDecodedIndexRangePrefixV1, decode_entity_chain_head_v1,
-    derive_entity_record_hash_v1, encode_entity_chain_head_v1,
+    OnlineMigrationDeltaPostChecksV1, OnlineMigrationDeltaPriorCleanupV1,
+    OnlineMigrationDeltaResolvedActionV1, OnlineMigrationDeltaResolvedTransactionV1,
+    OnlineMigrationDeltaSliceV1, OnlineMigrationDeltaStagePort, OnlineMigrationDeltaTransactionV1,
+    OnlineMigrationPhaseV1, OnlineMigrationPrepareV1, OnlineMigrationReplicationEventV1,
+    ReplicationFollowerStateV3, ReplicationSourceHoldIdV1, StorageError, StorageErrorKind,
+    StoredContractMigrationJournalV2, StoredContractMigrationJournalV2Parts, StoredEntityRecordV1,
+    StoredRetiredEntityRecordV1, StructurallyDecodedIndexRangePrefixV1,
+    decode_entity_chain_head_v1, derive_entity_record_hash_v1, encode_entity_chain_head_v1,
     proto_codec::{
         decode_replication_follower_state_v3, encode_changelog_history_state_v3,
         encode_changelog_transaction_allocator_v3, encode_replication_follower_state_v3,
@@ -430,6 +430,7 @@ impl OnlineMigrationDeltaStagePort for RedbContractMigrationStage {
     fn apply_resolved_delta_slice<F>(
         &mut self,
         transactions: Vec<OnlineMigrationDeltaResolvedTransactionV1>,
+        post_checks: &OnlineMigrationDeltaPostChecksV1,
         mut derive_cleanup: F,
     ) -> Result<(ChangelogHistoryPointV3, u64), MigrationStageError>
     where
@@ -865,6 +866,11 @@ impl OnlineMigrationDeltaStagePort for RedbContractMigrationStage {
             .map_err(|_| MigrationStageError::Integrity)?;
         write_journal_v2_raw(transaction, &next_journal).map_err(stage_error)?;
 
+        // F-73: Verify inbound/outbound relationships and successor unique keys
+        // inside the same uncommitted write transaction so an invalid delta
+        // slice is never durably committed on crash.
+        verify_delta_post_checks_in_write(transaction.raw_write(), post_checks)?;
+
         access
             .commit_for(RedbTestOperation::ContractMigrationBatch)
             .map_err(stage_error)?;
@@ -958,6 +964,104 @@ pub fn snapshot_follower_for_online_migration(
     std::fs::copy(&src_marker, &dst_marker)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     Ok(stage_path)
+}
+
+fn verify_delta_post_checks_in_write(
+    transaction: &redb::WriteTransaction,
+    post_checks: &OnlineMigrationDeltaPostChecksV1,
+) -> Result<(), MigrationStageError> {
+    if post_checks.inbound_delete_checks.is_empty()
+        && post_checks.outbound_relationship_checks.is_empty()
+        && post_checks.unique_checks.is_empty()
+    {
+        return Ok(());
+    }
+    let entities = transaction
+        .open_table(ENTITIES)
+        .map_err(|_| MigrationStageError::Integrity)?;
+    let indexes = transaction
+        .open_table(SECONDARY_INDEXES)
+        .map_err(|_| MigrationStageError::Integrity)?;
+
+    for (deleted, inbound_prefixes) in &post_checks.inbound_delete_checks {
+        let deleted_key = encode_entity_key(deleted.key());
+        if entities
+            .get(deleted_key)
+            .map_err(|_| MigrationStageError::Integrity)?
+            .is_some()
+        {
+            continue;
+        }
+        for (source_entity, prefix) in inbound_prefixes {
+            let upper = crate::reads::exclusive_prefix_end(prefix.as_bytes())
+                .ok_or(MigrationStageError::Integrity)?;
+            let mut range = indexes
+                .range(prefix.as_bytes()..upper.as_slice())
+                .map_err(|_| MigrationStageError::Integrity)?;
+            if range
+                .next()
+                .transpose()
+                .map_err(|_| MigrationStageError::Integrity)?
+                .is_some()
+            {
+                return Err(MigrationStageError::RelationshipMissing(*source_entity));
+            }
+        }
+    }
+
+    for (source_target, source_entity, required_target) in &post_checks.outbound_relationship_checks
+    {
+        let source_key = encode_entity_key(source_target.key());
+        if entities
+            .get(source_key)
+            .map_err(|_| MigrationStageError::Integrity)?
+            .is_none()
+        {
+            continue;
+        }
+        let target_key = encode_entity_key(required_target.key());
+        if entities
+            .get(target_key)
+            .map_err(|_| MigrationStageError::Integrity)?
+            .is_none()
+        {
+            return Err(MigrationStageError::RelationshipMissing(*source_entity));
+        }
+    }
+
+    for (owner_target, entity_id, prefix, expected_key) in &post_checks.unique_checks {
+        let owner_key = encode_entity_key(owner_target.key());
+        if entities
+            .get(owner_key)
+            .map_err(|_| MigrationStageError::Integrity)?
+            .is_none()
+        {
+            continue;
+        }
+        let upper = crate::reads::exclusive_prefix_end(prefix.as_bytes())
+            .ok_or(MigrationStageError::Integrity)?;
+        let expected_encoded = encode_index_entry_key(expected_key);
+        let mut range = indexes
+            .range(prefix.as_bytes()..upper.as_slice())
+            .map_err(|_| MigrationStageError::Integrity)?;
+        let first = range
+            .next()
+            .transpose()
+            .map_err(|_| MigrationStageError::Integrity)?;
+        let second = range
+            .next()
+            .transpose()
+            .map_err(|_| MigrationStageError::Integrity)?;
+        let exact_match =
+            matches!(first, Some((k, _)) if k.value() == expected_encoded) && second.is_none();
+        if !exact_match {
+            return Err(MigrationStageError::UniqueConflict {
+                entity: *entity_id,
+                index: prefix.index_id(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Attempts to resume an existing on-disk follower parallel migration stage for

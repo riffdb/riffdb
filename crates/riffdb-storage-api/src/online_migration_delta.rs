@@ -604,6 +604,33 @@ impl OnlineMigrationDeltaResolvedTransactionV1 {
     }
 }
 
+/// Pre-commit integrity checks executed inside the same stage write transaction
+/// as `apply_resolved_delta_slice` so an invalid delta slice is never durably
+/// committed on crash (F-73).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OnlineMigrationDeltaPostChecksV1 {
+    /// Deleted targets paired with inbound successor relationship index prefixes
+    /// that must be empty if the target remains deleted after the slice.
+    pub inbound_delete_checks: Vec<(
+        EntityTarget,
+        Vec<(
+            riffdb_types::EntityTypeId,
+            crate::StructurallyDecodedIndexRangePrefixV1,
+        )>,
+    )>,
+    /// Outbound successor relationship checks `(source_target, source_entity_type, required_target)`
+    /// that must exist if `source_target` remains live after the slice.
+    pub outbound_relationship_checks: Vec<(EntityTarget, riffdb_types::EntityTypeId, EntityTarget)>,
+    /// Successor unique-key checks `(owner_target, entity_type, prefix, expected_entry_key)`
+    /// that must have exactly `expected_entry_key` under `prefix` if `owner_target` remains live.
+    pub unique_checks: Vec<(
+        EntityTarget,
+        riffdb_types::EntityTypeId,
+        crate::StructurallyDecodedIndexRangePrefixV1,
+        riffdb_types::IndexEntryKey,
+    )>,
+}
+
 /// Sealed storage-port extension for `MigrationDeltaCatchUpApplier` (`ADR-0352`, `MIG-022`).
 pub trait OnlineMigrationDeltaStagePort: MigrationStagePort {
     /// Returns the stage's current `ChangelogHistoryPointV3`.
@@ -627,6 +654,7 @@ pub trait OnlineMigrationDeltaStagePort: MigrationStagePort {
     fn apply_resolved_delta_slice<F>(
         &mut self,
         transactions: Vec<OnlineMigrationDeltaResolvedTransactionV1>,
+        post_checks: &OnlineMigrationDeltaPostChecksV1,
         derive_cleanup: F,
     ) -> Result<(ChangelogHistoryPointV3, u64), MigrationStageError>
     where

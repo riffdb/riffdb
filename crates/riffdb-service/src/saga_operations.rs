@@ -242,16 +242,65 @@ fn authorize_saga_role(
     principal: &AuthenticatedPrincipal,
     lineage: &riffdb_types::ContractLineage,
     role: &RoleSchemaV1,
-) -> ServiceResult<()> {
+) -> ServiceResult<bool> {
+    if role.commands().is_empty() {
+        return Err(PublicError::authorization_denied().into());
+    }
+    let mut unscoped = true;
     for command_id in role.commands() {
         let op = OperationRequest::resolve_command_outcome_pre_lookup(lineage.clone(), *command_id);
         match service.providers.policy.authorize(principal, op) {
-            Ok(Decision::Allow(_)) => {}
+            Ok(Decision::Allow(proof)) => {
+                if !proof.internal_has_all_partition_scope()
+                    || proof.internal_row_policy_authority().is_some()
+                {
+                    unscoped = false;
+                }
+            }
             Ok(Decision::Deny(_)) | Ok(Decision::PrepareCapabilityMutation(_)) => {
                 return Err(PublicError::authorization_denied().into());
             }
             Err(_) => return Err(PublicError::storage_unavailable().into()),
         }
+    }
+    Ok(unscoped)
+}
+
+async fn ensure_caller_can_access_any_saga(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+) -> ServiceResult<()> {
+    let active = wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .catalog
+            .prepare_active_catalog(context.control()),
+    )
+    .await
+    .map_err(map_wait_error)?
+    .map_err(|_| PublicError::storage_unavailable())?;
+    let Some(active) = active else {
+        return Ok(());
+    };
+    let mut saw_any_saga = false;
+    let lineage = active.pointer().lineage();
+    for bundle in active.serving_window_bundles() {
+        for saga_plan in bundle.bundle().schema().saga_plans() {
+            saw_any_saga = true;
+            if let Some(role) = bundle
+                .bundle()
+                .schema()
+                .role_spec(saga_plan.execution_role())
+                && authorize_saga_role(service, context.principal(), lineage, role).is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    if saw_any_saga {
+        return Err(PublicError::authorization_denied().into());
     }
     Ok(())
 }
@@ -313,7 +362,7 @@ async fn start_saga_with_version_impl(
         ));
     };
 
-    authorize_saga_role(
+    let _caller_unscoped = authorize_saga_role(
         &service,
         context.principal(),
         request.lineage(),
@@ -500,6 +549,7 @@ async fn get_saga_impl(
     request: GetSagaRequest,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
+    ensure_caller_can_access_any_saga(&service, context).await?;
     let Some(instance) = wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -526,6 +576,7 @@ async fn await_saga_impl(
     request: AwaitSagaRequest,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
+    ensure_caller_can_access_any_saga(&service, context).await?;
     let Some(initial) = wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -567,6 +618,7 @@ async fn cancel_saga_impl(
     request: CancelSagaRequest,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
+    ensure_caller_can_access_any_saga(&service, context).await?;
     let mut current = match wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -693,6 +745,7 @@ async fn resume_saga_impl(
     request: ResumeSagaRequest,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
+    ensure_caller_can_access_any_saga(&service, context).await?;
     let mut current = match wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -837,12 +890,22 @@ async fn authorize_existing_saga(
     else {
         return Err(PublicError::authorization_denied().into());
     };
-    authorize_saga_role(
+    let caller_is_unscoped = authorize_saga_role(
         service,
         context.principal(),
         instance.contract_lineage(),
         role_schema,
-    )
+    )?;
+    // Enforce saga owner isolation (F-76): partition-scoped or row-policy-bound
+    // principals may only inspect, await, cancel, or resume their own sagas.
+    // Only unscoped (`PartitionScope::All`, no row policy) full-role
+    // orchestrators may perform cross-principal recovery.
+    if context.principal().principal_id() != instance.retained_authority().principal_id()
+        && !caller_is_unscoped
+    {
+        return Err(PublicError::authorization_denied().into());
+    }
+    Ok(())
 }
 
 async fn load_saga_bundle(

@@ -2469,3 +2469,98 @@ fn projected_group_by_honors_custom_order_and_top_n_limit() {
         "expected non-group order rejection, got {non_group_order:?}"
     );
 }
+
+#[test]
+fn columnar_v1_deletes_evict_rows_across_checkpoint_and_reopen_and_handle_forward_race() {
+    let bundle = compile_bundle();
+    let definition = register_ticket_board(&bundle);
+    let dir = temp_dir("v1-delete-compaction");
+    let mut engine = ColumnarEngine::open(definition.clone(), OpenOptions::new(dir.clone()))
+        .expect("open v1 engine");
+    let mut source = HistorySource::default();
+    let mut oracle = Oracle::default();
+    let org = uuid(0xe1);
+    let ticket_type = entity_type_id(&bundle, "Ticket");
+
+    // Create two tickets, catch up, and checkpoint into a sealed V1 segment.
+    push_ticket_create(&mut source, &mut oracle, &bundle, 1, org, 1, 10, "keep", 1);
+    push_ticket_create(&mut source, &mut oracle, &bundle, 2, org, 2, 20, "drop", 2);
+    engine.apply_available(&source).expect("apply creates");
+    engine.checkpoint().expect("checkpoint sealed segment");
+    assert_eq!(
+        rows_of(
+            engine
+                .query(&board_query(CanonicalValue::Uuid(org)))
+                .expect("query")
+        )
+        .len(),
+        2
+    );
+
+    // Delete ticket 2 (which lives in the sealed segment) and verify masking immediately.
+    let target2 = HistorySource::ticket_target(ticket_type, org, 2);
+    source.remove_entity(&target2);
+    source.append_delete_commit(
+        CommitSequence::new(3).expect("seq 3"),
+        target2,
+        EntityVersion::first(),
+    );
+    engine.apply_available(&source).expect("apply delete");
+    let after_delete = rows_of(
+        engine
+            .query(&board_query(CanonicalValue::Uuid(org)))
+            .expect("query after delete"),
+    );
+    assert_eq!(after_delete.len(), 1);
+    assert_eq!(after_delete[0][1], CanonicalValue::string("keep").unwrap());
+
+    // Compact via checkpoint and reopen from disk: deleted row must stay absent.
+    engine.checkpoint().expect("compact deleted row");
+    drop(engine);
+    let mut reopened = ColumnarEngine::open(definition, OpenOptions::new(dir))
+        .expect("reopen after delete compaction");
+    let after_reopen = rows_of(
+        reopened
+            .query(&board_query(CanonicalValue::Uuid(org)))
+            .expect("query after reopen"),
+    );
+    assert_eq!(after_reopen.len(), 1);
+    assert_eq!(after_reopen[0][1], CanonicalValue::string("keep").unwrap());
+
+    // Forward-race delete: commit 4 creates ticket 3, but live storage already
+    // deleted ticket 3 at commit 5 before the worker catches up to commit 4.
+    let target3 = HistorySource::ticket_target(ticket_type, org, 3);
+    push_ticket_create(&mut source, &mut oracle, &bundle, 4, org, 3, 30, "raced", 3);
+    source.remove_entity(&target3);
+    // Catch up through commit 4 alone: must defer cleanly instead of Integrity error.
+    let progress = reopened
+        .apply_available(&source)
+        .expect("forward-race delete at commit 4 must defer cleanly");
+    assert_eq!(progress.deferred_set_size, 1);
+    assert_eq!(
+        progress.published_frontier,
+        FrontierPosition::AppliedThrough(CommitSequence::new(3).expect("seq 3"))
+    );
+
+    // Commit 5 records the delete: holdback resolves and watermark advances to 5.
+    source.append_delete_commit(
+        CommitSequence::new(5).expect("seq 5"),
+        target3,
+        EntityVersion::first(),
+    );
+    let resolved = reopened
+        .apply_available(&source)
+        .expect("commit 5 resolves forward-race delete holdback");
+    assert_eq!(resolved.deferred_set_size, 0);
+    assert_eq!(
+        resolved.published_frontier,
+        FrontierPosition::AppliedThrough(CommitSequence::new(5).expect("seq 5"))
+    );
+    let final_rows = rows_of(
+        reopened
+            .query(&board_query(CanonicalValue::Uuid(org)))
+            .expect("final query"),
+    );
+    assert_eq!(final_rows.len(), 1);
+    assert_eq!(final_rows[0][1], CanonicalValue::string("keep").unwrap());
+}

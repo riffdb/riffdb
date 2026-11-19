@@ -234,10 +234,10 @@ pub(super) fn derive_delete_range_target(
     if prefix.as_bytes() != ir_prefix.as_bytes() {
         return Err(CommandIndexError::internal_defect());
     }
-    let owner = schema
-        .aggregate_for_entity(source_entity)
-        .ok_or_else(CommandIndexError::internal_defect)?;
-    let source_partition = owning_partition_key(schema, partition_key, owner)?;
+    let source_partition = match schema.aggregate_for_entity(source_entity) {
+        Some(owner) => owning_partition_key(schema, partition_key, owner)?,
+        None => partition_key.clone(),
+    };
     Ok(IndexRangeTarget::new(source_partition, prefix))
 }
 
@@ -338,6 +338,7 @@ pub(super) fn derive_delete_ranges(
 pub(super) struct DerivedCommandIndexes {
     entry_mutations: Vec<IndexEntryMutationV1>,
     affected_targets: AffectedIndexEpochTargets,
+    intra_command_unique_conflict: bool,
 }
 
 /// Move-only pure work produced from the exact normalized evaluation snapshot.
@@ -432,6 +433,7 @@ pub(super) fn prepare_command_body(
             entry_mutations: Vec::new(),
             affected_targets: AffectedIndexEpochTargets::new(Vec::new())
                 .map_err(|_| CommandIndexError::internal_defect())?,
+            intra_command_unique_conflict: false,
         }
     } else {
         derive_grammar_v1_indexes(
@@ -650,6 +652,7 @@ pub(super) struct CheckedCommitCandidate<S = ()> {
     entry_mutations: Vec<IndexEntryMutationV1>,
     affected_targets: AffectedIndexEpochTargets,
     vector_evidence: Vec<VectorEvidenceTransitionPlanV1>,
+    intra_command_unique_conflict: bool,
 }
 
 struct CheckedAttemptAuthority<S>(Box<CheckedValidatedCommand<S>>);
@@ -690,6 +693,7 @@ where
             entry_mutations: Vec::new(),
             affected_targets: AffectedIndexEpochTargets::new(Vec::new())
                 .map_err(|_| CommandIndexError::internal_defect())?,
+            intra_command_unique_conflict: false,
         }
     } else {
         derive_grammar_v1_indexes(
@@ -708,6 +712,7 @@ where
         entry_mutations: derived.entry_mutations,
         affected_targets: derived.affected_targets,
         vector_evidence,
+        intra_command_unique_conflict: derived.intra_command_unique_conflict,
     })
 }
 
@@ -730,16 +735,18 @@ where
             entry_mutations,
             affected_targets,
             vector_evidence,
+            intra_command_unique_conflict,
         } = self;
         let CheckedAttemptAuthority(checked) = authority;
         match checked.read_affected_epoch_current() {
             CheckedAffectedEpochRead::Ready(checked) => {
-                if checked
-                    .awaiting_capacity()
-                    .affected_current()
-                    .unique_occupancies()
-                    .iter()
-                    .any(|occupancy| occupancy.kind() == UniqueOccupancyKind::Conflict)
+                if intra_command_unique_conflict
+                    || checked
+                        .awaiting_capacity()
+                        .affected_current()
+                        .unique_occupancies()
+                        .iter()
+                        .any(|occupancy| occupancy.kind() == UniqueOccupancyKind::Conflict)
                 {
                     return CheckedAffectedEpochDecision::Rejected(
                         checked.reject_unique_conflict(),
@@ -750,6 +757,7 @@ where
                     entry_mutations,
                     affected_targets,
                     vector_evidence,
+                    intra_command_unique_conflict: false,
                 })
             }
             CheckedAffectedEpochRead::StorageFailure(error) => {
@@ -760,10 +768,13 @@ where
 }
 
 /// Closed result of deriving and reserving the exact sequence-free write plan.
-pub(super) enum CheckedReserveDecision<C> {
+pub(super) enum CheckedReserveDecision<P, C> {
     Reserved(CheckedCommitCandidate<C>),
     CapacityUnavailable,
-    BatchFull,
+    BatchFull {
+        prior: P,
+        retry: Box<PendingCommandAttempts>,
+    },
     ProvenanceIdCollision,
     EpochExhausted,
     StorageFailure(StorageError),
@@ -837,12 +848,13 @@ impl<S> CheckedCommitCandidate<S>
 where
     S: CommandCandidateAwaitingCapacity,
 {
-    pub(super) fn reserve_capacity(self) -> CheckedReserveDecision<S::CapacityReserved> {
+    pub(super) fn reserve_capacity(self) -> CheckedReserveDecision<S::Prior, S::CapacityReserved> {
         let Self {
             authority,
             entry_mutations,
             affected_targets,
             vector_evidence,
+            intra_command_unique_conflict: _,
         } = self;
         let CheckedAttemptAuthority(checked) = authority;
         let retained = checked.awaiting_capacity();
@@ -912,13 +924,16 @@ where
                     entry_mutations,
                     affected_targets,
                     vector_evidence,
+                    intra_command_unique_conflict: false,
                 })
             }
             CheckedCapacityReservation::Reserved(checked) => {
                 drop(checked);
                 CheckedReserveDecision::Integrity
             }
-            CheckedCapacityReservation::BatchFull => CheckedReserveDecision::BatchFull,
+            CheckedCapacityReservation::BatchFull { prior, retry } => {
+                CheckedReserveDecision::BatchFull { prior, retry }
+            }
             CheckedCapacityReservation::ProvenanceIdCollision => {
                 CheckedReserveDecision::ProvenanceIdCollision
             }
@@ -947,6 +962,7 @@ where
             entry_mutations,
             affected_targets,
             vector_evidence,
+            intra_command_unique_conflict: _,
         } = self;
         let CheckedAttemptAuthority(checked) = authority;
         let retained = checked.capacity_reserved();
@@ -968,6 +984,7 @@ where
                     entry_mutations,
                     affected_targets,
                     vector_evidence,
+                    intra_command_unique_conflict: false,
                 })
             }
             CheckedSequenceAssignment::Assigned(checked) => {
@@ -1235,6 +1252,7 @@ where
             entry_mutations,
             affected_targets,
             vector_evidence: _,
+            intra_command_unique_conflict: _,
         } = self;
         let CheckedAttemptAuthority(checked) = authority;
         match checked.detach() {
@@ -1275,6 +1293,7 @@ where
             entry_mutations,
             affected_targets,
             vector_evidence: _,
+            intra_command_unique_conflict: _,
         } = self;
         let CheckedAttemptAuthority(checked) = authority;
         match checked.stage(records) {
@@ -1299,6 +1318,8 @@ struct IndexDerivationBuilder {
     entry_keys: BTreeSet<IndexEntryKey>,
     affected_targets: BTreeSet<PartitionIndexTarget>,
     unique_targets: BTreeSet<UniqueIndexTarget>,
+    unique_prefixes: BTreeSet<IndexRangeTarget>,
+    intra_command_unique_conflict: bool,
     validation_positions: usize,
     index_work_units: usize,
     affected_current_semantic_bytes: usize,
@@ -1324,6 +1345,8 @@ impl IndexDerivationBuilder {
             entry_keys: BTreeSet::new(),
             affected_targets: BTreeSet::new(),
             unique_targets: BTreeSet::new(),
+            unique_prefixes: BTreeSet::new(),
+            intra_command_unique_conflict: false,
             validation_positions,
             index_work_units: validation_positions,
             affected_current_semantic_bytes: AFFECTED_CURRENT_STATE_FIXED_BYTES_V1,
@@ -1382,6 +1405,14 @@ impl IndexDerivationBuilder {
             || self.unique_targets.contains(&target)
         {
             return Err(CommandIndexError::internal_defect());
+        }
+        // Two distinct entities in one command writing the same unique value
+        // share `target.prefix()` with distinct `expected_entry()` keys (F-72).
+        // Record the collision so `read_affected_epoch_current` rejects cleanly
+        // with `UniqueConflict` instead of writing duplicate unique rows.
+        if !self.unique_prefixes.insert(target.prefix().clone()) {
+            self.intra_command_unique_conflict = true;
+            return Ok(());
         }
         let next_positions = self
             .validation_positions
@@ -1442,6 +1473,7 @@ impl IndexDerivationBuilder {
         Ok(DerivedCommandIndexes {
             entry_mutations: self.entry_mutations,
             affected_targets,
+            intra_command_unique_conflict: self.intra_command_unique_conflict,
         })
     }
 }
@@ -4476,5 +4508,44 @@ contract ReimportEraRows version 1 {
             index_values(index, &missing),
             Err(CommandIndexError::internal_defect())
         );
+    }
+
+    #[test]
+    fn intra_command_duplicate_unique_prefix_marks_unique_conflict() {
+        let mut builder = IndexDerivationBuilder::new(0, 0, 0).expect("builder");
+        let partition = PartitionKeyBuilder::new(AggregateTypeId::first())
+            .finish()
+            .expect("partition");
+        let index_id = IndexId::new(1).expect("index");
+        let mut prefix_builder = IndexRangePrefixBuilder::new(index_id);
+        prefix_builder.push_u64(42).expect("u64");
+        let prefix = IndexRangeTarget::new(partition, prefix_builder.finish());
+
+        let mut entity_a =
+            riffdb_types::EntityKeyBuilder::new(riffdb_types::EntityTypeId::first());
+        entity_a.push_u64(1).expect("id a");
+        let mut entity_b =
+            riffdb_types::EntityKeyBuilder::new(riffdb_types::EntityTypeId::first());
+        entity_b.push_u64(2).expect("id b");
+
+        let mut entry_a = IndexEntryKeyBuilder::new(index_id);
+        entry_a.push_u64(42).expect("u64");
+        let entry_a = entry_a
+            .finish(entity_a.finish().expect("entity a"))
+            .expect("entry a");
+        let mut entry_b = IndexEntryKeyBuilder::new(index_id);
+        entry_b.push_u64(42).expect("u64");
+        let entry_b = entry_b
+            .finish(entity_b.finish().expect("entity b"))
+            .expect("entry b");
+
+        let first = UniqueIndexTarget::new(prefix.clone(), entry_a).expect("first unique");
+        let second = UniqueIndexTarget::new(prefix, entry_b).expect("second unique");
+        builder.insert_unique(first).expect("insert first unique");
+        builder
+            .insert_unique(second)
+            .expect("duplicate unique prefix marks intra-command conflict (F-72)");
+        let derived = builder.finish().expect("finish");
+        assert!(derived.intra_command_unique_conflict);
     }
 }

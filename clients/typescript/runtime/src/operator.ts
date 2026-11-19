@@ -67,29 +67,59 @@ export class OperatorError extends Error {
  * This surface has no application invocation, remote endpoint, TLS, bearer
  * credential, manifest selection, or raw import method.
  */
+const DEFAULT_OPERATOR_TIMEOUT_MS = 300_000;
+
+function uncertainOperatorError(): OperatorError {
+  return new OperatorError({
+    code: "RDB-UNCERTAIN-0101",
+    category: "uncertainty",
+    message: "reimport operation outcome is not yet known",
+    retryability: "not_retryable",
+    recoveryAction: "inspect_status_before_retrying",
+    outcomeUncertain: true,
+  });
+}
+
 export class OperatorTransport {
   readonly #socket: Socket;
+  readonly #timeoutMs: number;
   #input = Buffer.alloc(0);
-  #pending: { readonly id: string; readonly resolve: (value: WireObject) => void; readonly reject: (error: Error) => void } | undefined;
+  #pending:
+    | {
+        readonly id: string;
+        readonly mutating: boolean;
+        readonly timer: ReturnType<typeof setTimeout>;
+        readonly resolve: (value: WireObject) => void;
+        readonly reject: (error: Error) => void;
+      }
+    | undefined;
   #nextRequest = 1;
   #closed = false;
 
-  private constructor(socket: Socket) {
+  private constructor(socket: Socket, timeoutMs: number) {
     this.#socket = socket;
+    this.#timeoutMs = timeoutMs;
     socket.on("data", (chunk: Buffer) => this.#receive(chunk));
     socket.on("error", () => this.#fail(new Error("RiffDB operator session failed")));
     socket.on("close", () => this.#fail(new Error("RiffDB operator session closed")));
   }
 
-  public static async connect(socketPath: string, identity: OperatorIdentity): Promise<OperatorTransport> {
+  public static async connect(
+    socketPath: string,
+    identity: OperatorIdentity,
+    timeoutMs = DEFAULT_OPERATOR_TIMEOUT_MS,
+  ): Promise<OperatorTransport> {
     validateIdentity(socketPath, identity);
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > DEFAULT_OPERATOR_TIMEOUT_MS) {
+      throw new Error("invalid RiffDB operator configuration");
+    }
     const socket = createConnection({ path: socketPath });
     await new Promise<void>((resolve, reject) => {
       const onError = (): void => reject(new Error("RiffDB operator session failed"));
       socket.once("connect", () => { socket.off("error", onError); resolve(); });
       socket.once("error", onError);
     });
-    const transport = new OperatorTransport(socket);
+    const transport = new OperatorTransport(socket, timeoutMs);
     try {
       const requestId = transport.#requestId("handshake");
       const response = await transport.#request({
@@ -173,12 +203,20 @@ export class OperatorTransport {
     if (this.#closed || this.#socket.destroyed) throw new Error("RiffDB operator session closed");
     if (this.#pending !== undefined) throw new Error("RiffDB operator session is busy");
     const frame = encodeFrame(request);
+    const mutating =
+      request.type === "start" || request.type === "apply_page" || request.type === "cancel";
     const response = new Promise<WireObject>((resolve, reject) => {
-      this.#pending = { id: requestId, resolve, reject };
+      const timer = setTimeout(() => {
+        this.#fail(new Error("RiffDB operator request timed out"));
+        this.#socket.destroy();
+      }, this.#timeoutMs);
+      this.#pending = { id: requestId, mutating, timer, resolve, reject };
       this.#socket.write(frame, (error) => {
         if (error === null || error === undefined) return;
+        const pending = this.#pending;
         this.#pending = undefined;
-        reject(new Error("RiffDB operator session failed"));
+        if (pending !== undefined) clearTimeout(pending.timer);
+        reject(mutating ? uncertainOperatorError() : new Error("RiffDB operator session failed"));
       });
     });
     const value = await response;
@@ -215,6 +253,7 @@ export class OperatorTransport {
         return;
       }
       this.#pending = undefined;
+      clearTimeout(pending.timer);
       pending.resolve(response);
     }
   }
@@ -222,7 +261,9 @@ export class OperatorTransport {
   #fail(error: Error): void {
     const pending = this.#pending;
     this.#pending = undefined;
-    pending?.reject(error);
+    if (pending === undefined) return;
+    clearTimeout(pending.timer);
+    pending.reject(pending.mutating ? uncertainOperatorError() : error);
   }
 
   #requestId(kind: string): string {

@@ -362,6 +362,18 @@ where
         (self.staged, self.entries, self.durability_mode)
     }
 
+    pub(super) fn from_parts(
+        staged: S,
+        entries: Vec<CheckedStagedCommandEntry>,
+        durability_mode: DurabilityMode,
+    ) -> Self {
+        Self {
+            staged,
+            entries,
+            durability_mode,
+        }
+    }
+
     pub(super) fn from_appended(
         staged: S,
         mut entries: Vec<CheckedStagedCommandEntry>,

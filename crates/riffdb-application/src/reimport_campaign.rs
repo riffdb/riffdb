@@ -414,6 +414,9 @@ impl ApplicationReimportCampaignV1 {
     }
 
     /// Fails closed if routine capability administration changed campaign authority.
+    ///
+    /// Terminal phases (`Reconciled`, `Completed`, `Cancelled`, `Failed`) are
+    /// immutable and are never overwritten to `Failed` (F-101).
     pub fn verify_authority(
         &mut self,
         authority: ApplicationReimportAuthorityV1,
@@ -421,7 +424,14 @@ impl ApplicationReimportCampaignV1 {
         if self.authority == authority {
             return Ok(());
         }
-        self.fail(ApplicationReimportFailureV1::AuthorityChanged);
+        if !matches!(
+            self.phase,
+            ApplicationReimportCampaignPhaseV1::Reconciled
+                | ApplicationReimportCampaignPhaseV1::Cancelled
+                | ApplicationReimportCampaignPhaseV1::Failed
+        ) {
+            self.fail(ApplicationReimportFailureV1::AuthorityChanged);
+        }
         Err(ApplicationReimportCampaignError::new(
             ApplicationReimportCampaignErrorKind::AuthorityChanged,
         ))
@@ -551,6 +561,14 @@ impl ApplicationReimportCampaignV1 {
     }
 
     fn fail(&mut self, failure: ApplicationReimportFailureV1) {
+        if matches!(
+            self.phase,
+            ApplicationReimportCampaignPhaseV1::Reconciled
+                | ApplicationReimportCampaignPhaseV1::Cancelled
+                | ApplicationReimportCampaignPhaseV1::Failed
+        ) {
+            return;
+        }
         self.phase = ApplicationReimportCampaignPhaseV1::Failed;
         self.failure = Some(failure);
         self.receipt_hash = None;

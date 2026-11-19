@@ -254,6 +254,7 @@ impl ColumnarEngine {
         let working = WorkingState {
             segments: snapshot.segments.clone(),
             delta: snapshot.delta.clone(),
+            segment_masked: snapshot.segment_masked.clone(),
             processed: durable_frontier,
         };
         let checkpoint = CheckpointDir::validated_read_only(generation.directory().to_path_buf());
@@ -538,6 +539,7 @@ impl ColumnarEngine {
         // exactly this state.
         if self.has_manifest
             && self.apply.working.delta.is_empty()
+            && self.apply.working.segment_masked.is_empty()
             && self.durable_frontier == durable
         {
             return Ok(self.checkpoint.unchanged_manifest(

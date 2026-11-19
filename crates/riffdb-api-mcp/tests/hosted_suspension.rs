@@ -105,6 +105,23 @@ async fn suspended_hosted_mcp_returns_503_storage_unavailable_and_preserves_sess
     let unauth_resp = connection.call(unauth_req).await.expect("infallible");
     assert_eq!(unauth_resp.status().as_u16(), 401);
 
+    // F-81: An invalid dummy bearer token while suspended MUST return 401
+    // (before any body buffering or JSON parsing), never 503.
+    let dummy_bearer_req = Request::builder()
+        .method("POST")
+        .uri(MCP_ROUTE)
+        .header("host", authority)
+        .header("origin", "http://127.0.0.1:3000")
+        .header("authorization", "Bearer invalid-dummy-token-0000000000")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session_id)
+        .header("content-length", "2")
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .expect("request");
+    let dummy_bearer_resp = connection.call(dummy_bearer_req).await.expect("infallible");
+    assert_eq!(dummy_bearer_resp.status().as_u16(), 401);
+
     let tools_list = br#"{"jsonrpc":"2.0","id":42,"method":"tools/list"}"#.to_vec();
     let suspended_req = Request::builder()
         .method("POST")

@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { DriverApplicationTransport, } from "./driver.js";
+import { DriverApplicationTransport, DriverApplicationError, } from "./driver.js";
 const executeFile = promisify(execFile);
 const MAX_OUTPUT_BYTES = 4_194_304;
 const HASH = /^[0-9a-f]{64}$/;
@@ -583,17 +583,33 @@ export class CliApplicationTransport {
             const commandArgs = [...args];
             const selectedInput = inputKind ?? (commandArgs.includes("command") ? "input" : "parameters");
             commandArgs.push(selectedInput === "input" ? "--input" : "--parameters", inputPath);
+            const isMutatingCommand = commandArgs.includes("command");
             let stdout;
             try {
                 ({ stdout } = await executeFile(this.options.riffdbPath, commandArgs, {
                     encoding: "utf8",
                     maxBuffer: MAX_OUTPUT_BYTES,
-                    timeout: 35_000,
+                    timeout: 330_000,
                 }));
             }
             catch (error) {
                 const candidate = exactObject(error);
                 stdout = typeof candidate.stdout === "string" ? candidate.stdout : "";
+            }
+            if (stdout.trim().length === 0) {
+                if (isMutatingCommand) {
+                    throw new DriverApplicationError({
+                        code: "RDB-UNCERTAIN-0101",
+                        category: "uncertainty",
+                        operation: "execute_command",
+                        symbolPath: [],
+                        message: "command outcome is not yet known",
+                        retryability: "not_retryable",
+                        recoveryAction: "resolve_with_same_idempotency_key",
+                        outcomeUncertain: true,
+                    });
+                }
+                throw new Error("RiffDB application transport failed");
             }
             const envelope = exactObject(JSON.parse(stdout));
             if (envelope.schema !== "riffdb.cli.output/v1")
@@ -602,6 +618,20 @@ export class CliApplicationTransport {
                 const raw = exactObject(envelope.error);
                 if (raw.type === "application")
                     throw decodeError(normalizeError(raw));
+                if (raw.type === "uncertain") {
+                    throw new DriverApplicationError({
+                        code: "RDB-UNCERTAIN-0101",
+                        category: "uncertainty",
+                        operation: isMutatingCommand ? "execute_command" : "execute_query",
+                        symbolPath: [],
+                        message: typeof raw.message === "string" ? raw.message : "command outcome is not yet known",
+                        retryability: "not_retryable",
+                        recoveryAction: typeof raw.recovery_action === "string"
+                            ? raw.recovery_action
+                            : "resolve_with_same_idempotency_key",
+                        outcomeUncertain: true,
+                    });
+                }
                 throw new Error("RiffDB application transport failed");
             }
             return envelope;
@@ -614,18 +644,37 @@ export class CliApplicationTransport {
         let stdout;
         try {
             ({ stdout } = await executeFile(this.options.riffdbPath, args, {
-                encoding: "utf8", maxBuffer: MAX_OUTPUT_BYTES, timeout: 35_000,
+                encoding: "utf8", maxBuffer: MAX_OUTPUT_BYTES, timeout: 330_000,
             }));
         }
         catch (error) {
             const candidate = exactObject(error);
             stdout = typeof candidate.stdout === "string" ? candidate.stdout : "";
         }
+        if (stdout.trim().length === 0) {
+            throw new Error("RiffDB reactive operation failed");
+        }
         const envelope = exactObject(JSON.parse(stdout));
         if (envelope.schema !== "riffdb.cli.output/v1")
             throw new Error("invalid RiffDB CLI envelope");
-        if (envelope.ok !== true)
+        if (envelope.ok !== true) {
+            const raw = exactObject(envelope.error);
+            if (raw.type === "uncertain") {
+                throw new DriverApplicationError({
+                    code: "RDB-UNCERTAIN-0101",
+                    category: "uncertainty",
+                    operation: "reactive_operation",
+                    symbolPath: [],
+                    message: typeof raw.message === "string" ? raw.message : "operation outcome is not yet known",
+                    retryability: "not_retryable",
+                    recoveryAction: typeof raw.recovery_action === "string"
+                        ? raw.recovery_action
+                        : "inspect_status_before_retrying",
+                    outcomeUncertain: true,
+                });
+            }
             throw new Error("RiffDB reactive operation failed");
+        }
         return envelope;
     }
 }

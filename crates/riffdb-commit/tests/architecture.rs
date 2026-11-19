@@ -1483,7 +1483,7 @@ fn command_driver_fences_every_late_unknown_and_owns_one_bounded_retry_loop() {
                 .expect("sequence assignment")
     );
     let reserve_resolution = production
-        .split_once("fn resolve_checked_reserve_decision<C>(")
+        .split_once("fn resolve_checked_reserve_decision<P, C>(")
         .and_then(|(_, remainder)| {
             remainder
                 .split_once("\n/// Revalidates and terminalizes one deterministic execution fault.")
@@ -1493,6 +1493,10 @@ fn command_driver_fences_every_late_unknown_and_owns_one_bounded_retry_loop() {
     assert!(
         reserve_resolution
             .contains("CheckedReserveDecision::CapacityUnavailable => Err(capacity_unavailable())")
+    );
+    assert!(
+        reserve_resolution
+            .contains("CheckedReserveDecision::BatchFull { .. } => Err(capacity_unavailable())")
     );
     assert!(
         reserve_resolution
@@ -1589,8 +1593,21 @@ fn command_driver_fences_every_late_unknown_and_owns_one_bounded_retry_loop() {
             .count(),
         1
     );
+    let resolution_helper = production
+        .split_once("fn continuation_from_attempt_resolution<P>(")
+        .and_then(|(_, remainder)| remainder.split_once("\nasync fn drive_pending_items<P>("))
+        .map(|(body, _)| body)
+        .expect("attempt-resolution helper");
     assert_eq!(
-        attempt_driver.matches("continue_execution_fault(").count(),
+        attempt_driver
+            .matches("continuation_from_attempt_resolution(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        resolution_helper
+            .matches("continue_execution_fault(")
+            .count(),
         1
     );
     assert!(attempt_driver.contains("CommandDriverContinuation::Retry(retry) => state = *retry"));
