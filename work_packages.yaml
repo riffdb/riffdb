@@ -36474,3 +36474,57 @@ work_packages:
     - "Added `AuthoritativeCommitNotification::CutoverDrain`, epoch-tracked `FirstCommitNotificationHub::{begin_cutover_idle_drain, end_cutover_idle_drain}`, and `fail_hold` cleanup on early cutover errors in `daemon_online_migration.rs` so idle long-poll event pulls wake in `<1ms` when `CutoverHoldGate` begins holding, `StreamEventConsumer` releases its retiring-generation permit and rebinds across `CutoverHoldGate` onto `v2` within the remaining `maximum_wait` budget, and updated `docs/contracts/MIGRATIONS.md` (`MIG-022`)."
     known_limitations: null
     follow_ups: []
+
+- id: WP-947
+  name: Restrict delete across aggregate namespaces
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0363 by deriving the checked reverse-index range in
+    its owning aggregate namespace while preserving existing bundles.
+  requirements: [TXN-001, TXN-042, ID-002]
+  required_adrs: [ADR-0363]
+  allowed_paths: [work_packages.yaml, adr/README.md, adr/0363-restrict-delete-policy-cross-aggregate.md,
+    crates/riffdb-contract-ir/src/schema.rs, crates/riffdb-commit/src/command_index.rs,
+    crates/riffdb-runtime/src/lib.rs, tests/grpc/p1_riffdbd_restart.rs,
+    docs/contracts/BOUNDED-COMMANDS.md]
+  deliverables:
+  - Shared partition route encoding used for restrict discovery and evidence.
+  - A process test for refusal and replay using the fleet contract.
+  acceptance_commands:
+  - cargo test --locked -p riffdb-server --features test-fixtures --test p1_riffdbd_restart restrict_delete_checks_the_referencing_aggregate_and_replays_its_refusal
+  - ./scripts/acceptance --wp WP-947
+  - ./scripts/ci-all
+  exit_gate: The daemon refuses a restricted delete of a referenced entity across
+    same-route aggregates, and retained bundles decode unchanged.
+  standing_design_tests:
+    interface_safety: The checked relationship chooses the exact reverse index and route.
+    scale: Partition routing and index lookup retain their existing bounds.
+  human_review_triggers:
+  - A reverse index can be read under an unchecked partition route.
+
+- id: WP-948
+  name: Lease and commit quorum intersection
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0366 by enforcing the election, lease and
+    acknowledgement thresholds over a checked follower voter set.
+  requirements: [REP-011]
+  required_adrs: [ADR-0366]
+  allowed_paths: [work_packages.yaml, adr/README.md, adr/0366-lease-and-commit-quorum-intersection.md,
+    crates/riffdb-server/src/config_follower.rs, crates/riffdb-server/src/process_graph.rs,
+    crates/riffdb-server/src/replication_lease.rs, crates/riffdb-types/src/replication_quorum.rs,
+    tests/server_configuration/server_configuration.rs, docs/operations/FOLLOWER-ADMINISTRATION.md]
+  deliverables:
+  - Shared checked voter membership for lease and commit acknowledgement admission.
+  - A daemon startup test for impossible or ambiguous quorum configuration.
+  acceptance_commands:
+  - cargo test --locked -p riffdb-server --features test-fixtures --test server_configuration
+  - ./scripts/acceptance --wp WP-948
+  - ./scripts/ci-all
+  exit_gate: The daemon refuses quorum configurations that can acknowledge commits
+    without an election voter or cannot reach the required count.
+  standing_design_tests:
+    interface_safety: Command callers cannot override the configured threshold.
+    scale: Voter identities remain bounded by the existing membership limit.
+  human_review_triggers:
+  - Lease or acknowledgement membership can diverge from configured election membership.
