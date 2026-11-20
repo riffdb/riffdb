@@ -880,6 +880,7 @@ fn archive_pitr_timestamp_resolution_restores_exact_fence_frame_and_interior_gro
     let command = database.prepare_allocation_for(&ports, [0x61; 16], 1000, 0x63);
     drop(ports);
     run_at_timestamp(&database, command, 0x63, ts(1030));
+    let _ = database.open().complete_graceful_close();
 
     let root = tempfile::tempdir().unwrap();
     let backups = root.path().join("backups");
@@ -1111,6 +1112,7 @@ fn archive_pitr_refuses_pre_fence_or_non_monotonic_timestamps_and_summarizes_con
     let command = database.prepare_allocation_for(&ports, [0x61; 16], 1000, 0x63);
     drop(ports);
     run_at_timestamp(&database, command, 0x63, ts(1030));
+    let _ = database.open().complete_graceful_close();
 
     let root = tempfile::tempdir().unwrap();
     let backups = root.path().join("backups");

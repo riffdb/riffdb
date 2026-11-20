@@ -342,7 +342,7 @@ fn bulk_command_recovery_child() {
     let database = BulkRowsDatabase::attach(Path::new(&path));
     let ports = database.open_with_controller(phase.controller());
     let preparation = preparation(&database, &ports, operation, 0xc1);
-    let coordinator = start_coordinator(
+    let coordinator = support::start_sync_coordinator(
         ports,
         Arc::new(FixedAdmissionClock::new(command_timestamp())),
         Arc::new(CountingProvenanceSource::new(0xd1)),
@@ -929,7 +929,7 @@ fn run_correlated_crash_child(path: &Path, rest: &str) {
     let database = IndexedMutationBulkDatabase::attach(path);
     let ports = database.open_with_controller(phase.controller());
     let preparation = database.prepare_apply(&ports, &rows, 0x42, 0x52, 0xc1);
-    let coordinator = start_coordinator(
+    let coordinator = support::start_sync_coordinator(
         ports,
         Arc::new(FixedAdmissionClock::new(command_timestamp())),
         Arc::new(CountingProvenanceSource::new(0xd1)),

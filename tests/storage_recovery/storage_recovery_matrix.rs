@@ -2961,6 +2961,87 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
     assert_eq!(controller.fresh_locator_history_fallback_scans(), 0);
 }
 
+// req: OUT-001, OUT-002, REC-004
+#[test]
+fn fresh_consumer_empty_prefix_pull_advances_checkpoint_without_integrity_error() {
+    let path = TestDatabasePath::new("fresh-consumer-empty-prefix-pull");
+    let controller = RedbTestController::observe_index_migration();
+    let (mut ports, capability) = prepare_protected_command_database(&path.0, controller);
+
+    let command = two_phase_command_fixture_at(1);
+    assert!(matches!(
+        admit_audited_command(&ports, &command).admission(),
+        AdmissionResultV1::Created(_)
+    ));
+    commit_two_phase_command_fixture(&ports, &command);
+    let event_id = command.records.events()[0].event_id();
+    let partition_hash = PartitionKeyHash::from_bytes([0x91; 32]);
+    let observed_at = Timestamp::new(1_700_000_010, 0).expect("selection time");
+    let expires_at = Timestamp::new(1_700_000_020, 0).expect("lease expiry");
+
+    // 1. Brand-new protected consumer pulling an empty prefix when events exist on the partition.
+    let protected_identity = protected_consumer_identity(0x95);
+    let protected_result = ports
+        .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
+            identity: protected_identity,
+            partition_hash,
+            history_incarnation: 1,
+            observed_at,
+            expires_at,
+            selected_events: Vec::new(),
+            scanned_upper: Some(event_id),
+            tokens: vec![EventLeaseToken::from_bytes([0x96; 32])],
+            batch_limit: 1,
+            in_flight_limit: 1,
+            admission: EventPolicyAdmissionFenceV1::new(capability, observed_at, Vec::new())
+                .expect("empty protected admission"),
+        })
+        .expect("fresh protected consumer empty-prefix pull must succeed without CorruptData");
+    assert_eq!(
+        protected_result.transition,
+        EventConsumerTransitionResultV1::Applied
+    );
+    assert!(protected_result.leases.is_empty());
+    assert_eq!(
+        protected_result
+            .status
+            .expect("created protected consumer status")
+            .checkpoint,
+        riffdb_storage_api::ConsumerCheckpointV1::After(event_id)
+    );
+
+    // 2. Brand-new unprotected consumer pulling an empty prefix when events exist on the partition.
+    let unprotected_identity = protected_consumer_identity(0x97);
+    let unprotected_result = riffdb_storage_api::coordinate_consumer_lease(
+        &mut ports,
+        riffdb_storage_api::CoordinateConsumerLeaseV1 {
+            identity: unprotected_identity,
+            partition_hash,
+            history_incarnation: 1,
+            observed_at,
+            expires_at,
+            selected_events: Vec::new(),
+            scanned_upper: Some(event_id),
+            tokens: vec![EventLeaseToken::from_bytes([0x98; 32])],
+            batch_limit: 1,
+            in_flight_limit: 1,
+        },
+    )
+    .expect("fresh unprotected consumer empty-prefix pull must succeed without CorruptData");
+    assert_eq!(
+        unprotected_result.transition,
+        EventConsumerTransitionResultV1::Applied
+    );
+    assert!(unprotected_result.leases.is_empty());
+    assert_eq!(
+        unprotected_result
+            .status
+            .expect("created unprotected consumer status")
+            .checkpoint,
+        riffdb_storage_api::ConsumerCheckpointV1::After(event_id)
+    );
+}
+
 // req: OUT-001, OUT-002, TXN-042, REC-004, PERF-019
 #[test]
 fn fresh_locator_before_and_after_publication_kills_drop_process_proof_and_fail_closed() {

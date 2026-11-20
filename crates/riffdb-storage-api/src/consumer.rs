@@ -770,7 +770,8 @@ pub fn evaluate_event_consumer_transition(
                 return Ok(NoChange(EventConsumerTransitionResultV1::StateChanged));
             }
             if consumer.revision() != EventConsumerRevision::first()
-                || consumer.checkpoint() != ConsumerCheckpointV1::BeforeFirst
+                || (!candidates.is_empty()
+                    && consumer.checkpoint() != ConsumerCheckpointV1::BeforeFirst)
                 || !consumer.sparse_resolutions().is_empty()
             {
                 return Err(ConsumerStateError::InvalidShape);
@@ -2505,6 +2506,50 @@ mod tests {
             EvaluatedEventConsumerTransitionV1::Replace(Box::new(
                 EventConsumerSnapshotV1::new(consumer, vec![delivery]).expect("snapshot")
             ))
+        );
+    }
+
+    #[test]
+    fn create_and_lease_empty_prefix_allows_after_checkpoint_but_refuses_non_empty_candidates() {
+        let base = initial_consumer();
+        let advanced = StoredEventConsumerV1::checked(
+            base.identity().clone(),
+            base.partition_hash(),
+            base.history_incarnation(),
+            base.revision(),
+            ConsumerCheckpointV1::After(event(3, 0)),
+            Vec::new(),
+        )
+        .expect("advanced initial consumer");
+        let empty_eval = evaluate_event_consumer_transition(
+            None,
+            EventConsumerTransitionV1::CreateAndLease {
+                consumer: advanced.clone(),
+                candidates: Vec::new(),
+            },
+        )
+        .expect("empty-prefix create_and_lease advances initial checkpoint");
+        assert_eq!(
+            empty_eval,
+            EvaluatedEventConsumerTransitionV1::Replace(Box::new(
+                EventConsumerSnapshotV1::new(advanced.clone(), Vec::new()).expect("snapshot")
+            ))
+        );
+
+        let candidate = ConsumerLeaseCandidateV1::new(
+            ExpectedConsumerDeliveryV1::Absent,
+            leased_delivery(event(4, 0)),
+        )
+        .expect("candidate");
+        assert_eq!(
+            evaluate_event_consumer_transition(
+                None,
+                EventConsumerTransitionV1::CreateAndLease {
+                    consumer: advanced,
+                    candidates: vec![candidate],
+                },
+            ),
+            Err(ConsumerStateError::InvalidShape)
         );
     }
 
