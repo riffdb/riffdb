@@ -52,11 +52,12 @@ pub use audit_executor::{
     CapabilityRevokeReceipt, CatalogDeploymentReceipt, CommandExecutionAdmissionError,
     CommandExecutionCapacityPermit, CommandExecutionReceipt, CommandExecutor,
     CommandIdempotencyInspector, ControlPlaneExecutionAdmissionError,
-    ControlPlaneExecutionCapacityPermit, ControlPlaneExecutor, CoordinatorLifecycleState,
-    CoordinatorShutdownError, CoordinatorStartError, CoordinatorWorkloadCapacity,
-    FollowerAcknowledgementReceipt, PrimaryFenceReceipt, QueryModuleDeploymentReceipt,
-    ReactiveModulePublicationReceipt, ReadOnlyExecutionReceipt, ReplicationAdministrationReceipt,
-    ReplicationRegistrationMaintenanceReceipt, RunningCommandCoordinator,
+    ControlPlaneExecutionCapacityPermit, ControlPlaneExecutor, CoordinatorFenceHandle,
+    CoordinatorLifecycleState, CoordinatorShutdownError, CoordinatorStartError,
+    CoordinatorWorkloadCapacity, FollowerAcknowledgementReceipt, PrimaryFenceReceipt,
+    QueryModuleDeploymentReceipt, ReactiveModulePublicationReceipt, ReadOnlyExecutionReceipt,
+    ReplicationAdministrationReceipt, ReplicationRegistrationMaintenanceReceipt,
+    RunningCommandCoordinator,
 };
 pub use clock::{
     AdministrationClock, AdministrationClockError, AdmissionClock, AdmissionClockError,

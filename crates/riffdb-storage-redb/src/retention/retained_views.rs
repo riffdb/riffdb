@@ -19,7 +19,7 @@ pub(super) trait RetainedViewAccess {
 type RetainedTable<'a> = crate::changelog_v3_capture::CapturedTable<'a, 'a, &'static [u8]>;
 
 pub(super) struct DirectRetainedViews<'a> {
-    tables: [(JournalTable, RetainedTable<'a>); 5],
+    tables: [(JournalTable, RetainedTable<'a>); 4],
 }
 
 impl<'a> DirectRetainedViews<'a> {
@@ -44,10 +44,6 @@ impl<'a> DirectRetainedViews<'a> {
                 (
                     JournalTable::AuditByRequest,
                     write.open_table(AUDIT_BY_REQUEST).map_err(table_error)?,
-                ),
-                (
-                    JournalTable::EventRoutes,
-                    write.open_table(EVENT_ROUTES).map_err(table_error)?,
                 ),
             ],
         })

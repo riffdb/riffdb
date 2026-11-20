@@ -334,6 +334,7 @@ impl PreparedPrune {
                 .map_err(|_| storage_error(StorageErrorKind::CorruptData))?
                 .as_bytes(),
         );
+        let mut route_keys_to_delete = Vec::new();
         for (_, value) in &commits {
             match online::decode_segment_row(value)? {
                 Some(segment) => {
@@ -343,6 +344,11 @@ impl PreparedPrune {
                             command.base(),
                             command.events(),
                         )?;
+                        let partition_hash = command.base().commit().partition_hash();
+                        for event in command.events() {
+                            route_keys_to_delete
+                                .push(encode_event_route_key(partition_hash, event.event_id()));
+                        }
                     }
                 }
                 None => {
@@ -355,15 +361,34 @@ impl PreparedPrune {
                         },
                         Err(error) => return Err(crate::error::codec_error(error)),
                     };
+                    let events = read.open_table(EVENTS).map_err(table_error)?;
                     if is_capsule {
-                        let events = read.open_table(EVENTS).map_err(table_error)?;
                         let capsule =
                             codec::decode_command_capsule_with_event_table(value, &events)?
                                 .into_parts()
                                 .0;
+                        let partition_hash = capsule.commit().partition_hash();
+                        for event in capsule.commit().events() {
+                            route_keys_to_delete
+                                .push(encode_event_route_key(partition_hash, event.event_id()));
+                        }
                         materialize_retained_capsule_views(&mut views, &capsule, &[])?;
+                    } else {
+                        let commit = codec::decode_commit_with_event_table(value, &events)?
+                            .into_parts()
+                            .0;
+                        let partition_hash = commit.partition_hash();
+                        for event in commit.events() {
+                            route_keys_to_delete
+                                .push(encode_event_route_key(partition_hash, event.event_id()));
+                        }
                     }
                 }
+            }
+        }
+        for route_key in route_keys_to_delete {
+            if views.get(JournalTable::EventRoutes, &route_key)?.is_some() {
+                views.remove(JournalTable::EventRoutes, &route_key)?;
             }
         }
         for (key, _) in commits {

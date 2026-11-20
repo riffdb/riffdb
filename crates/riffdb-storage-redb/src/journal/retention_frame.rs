@@ -15,10 +15,10 @@ pub(super) fn retention_prune_mutation_is_closed(mutation: &JournalMutation) -> 
         | JournalTable::Idempotency
         | JournalTable::Provenance
         | JournalTable::Audit
-        | JournalTable::AuditByRequest
-        | JournalTable::EventRoutes => mutation.value().is_some(),
+        | JournalTable::AuditByRequest => mutation.value().is_some(),
         JournalTable::Commits
         | JournalTable::Events
+        | JournalTable::EventRoutes
         | JournalTable::Outbox
         | JournalTable::OutboxStatus
         | JournalTable::IdempotencyLocators
@@ -85,6 +85,20 @@ impl RetentionPruneShape {
             JournalTable::Events | JournalTable::Outbox | JournalTable::OutboxStatus => {
                 match crate::keys::decode_event_key(mutation.key()) {
                     Ok(event) => {
+                        let sequence = event.commit_sequence().get();
+                        self.event_bounds = Some(
+                            self.event_bounds
+                                .map_or((sequence, sequence), |(low, high)| {
+                                    (low.min(sequence), high.max(sequence))
+                                }),
+                        );
+                    }
+                    Err(_) => self.invalid = true,
+                }
+            }
+            JournalTable::EventRoutes => {
+                match crate::keys::decode_event_route_key(mutation.key()) {
+                    Ok((_, event)) => {
                         let sequence = event.commit_sequence().get();
                         self.event_bounds = Some(
                             self.event_bounds

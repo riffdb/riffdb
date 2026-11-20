@@ -1510,6 +1510,9 @@ impl TransientIndexes {
                     .remove(segment.first_commit_sequence());
             }
         }
+        if let Some(routes) = self.event_routes.as_mut() {
+            routes.retain(|_, route| route.event_id().commit_sequence() > through);
+        }
         let Some(after) = through.checked_next() else {
             self.invalidate_outbox();
             return;

@@ -473,7 +473,7 @@ impl OutboxConnector for VerifiedWebhookConnector {
                 self.last_failed = false;
                 ConnectorDisposition::Accepted
             }
-            Some(code @ (408 | 429 | 500..=599)) => {
+            Some(code @ (401 | 403 | 408 | 429 | 500..=599)) => {
                 self.last_failed = true;
                 ConnectorDisposition::Retryable {
                     safe_error: OutboxSafeErrorV1::new(format!("webhook HTTP {code}")).ok(),

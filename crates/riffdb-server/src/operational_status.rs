@@ -53,6 +53,7 @@ pub(crate) struct ProductionOperationalStatusPort {
     columnar: ColumnarWorkerStatus,
     vector_storage: Option<SharedRedbOperationalPorts>,
     storage_scrub: Option<crate::scrub_worker::BackgroundScrubStatus>,
+    archive_status: Option<crate::archive_worker::ArchiveWorkersStatus>,
 }
 
 impl ProductionOperationalStatusPort {
@@ -74,6 +75,7 @@ impl ProductionOperationalStatusPort {
             columnar,
             vector_storage: Some(vector_storage),
             storage_scrub: None,
+            archive_status: None,
         }
     }
 
@@ -84,6 +86,15 @@ impl ProductionOperationalStatusPort {
         status: crate::scrub_worker::BackgroundScrubStatus,
     ) -> Self {
         self.storage_scrub = Some(status);
+        self
+    }
+
+    /// Surfaces degraded health when any background archive collector is failing (D-07).
+    pub(crate) fn with_archive_status(
+        mut self,
+        status: crate::archive_worker::ArchiveWorkersStatus,
+    ) -> Self {
+        self.archive_status = Some(status);
         self
     }
 
@@ -105,6 +116,7 @@ impl ProductionOperationalStatusPort {
             columnar,
             vector_storage: None,
             storage_scrub: None,
+            archive_status: None,
         }
     }
 }
@@ -127,6 +139,7 @@ impl OperationalStatusPort for ProductionOperationalStatusPort {
                 columnar: self.columnar.clone(),
                 vector_storage: self.vector_storage.clone(),
                 storage_scrub: self.storage_scrub.clone(),
+                archive_status: self.archive_status.clone(),
             })
                 as BoxPortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
         });
@@ -175,6 +188,7 @@ struct OperationalHealthPermit {
     columnar: ColumnarWorkerStatus,
     vector_storage: Option<SharedRedbOperationalPorts>,
     storage_scrub: Option<crate::scrub_worker::BackgroundScrubStatus>,
+    archive_status: Option<crate::archive_worker::ArchiveWorkersStatus>,
 }
 
 impl PortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
@@ -197,6 +211,27 @@ impl PortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
             ),
         );
         let result = result.and_then(|snapshot| {
+            let snapshot = if self
+                .archive_status
+                .as_ref()
+                .is_some_and(crate::archive_worker::ArchiveWorkersStatus::any_degraded)
+            {
+                let mut components = snapshot.into_components();
+                for component in &mut components {
+                    if component.component() == HealthComponentKind::AuthoritativeStorage
+                        && component.status() == HealthComponentStatus::Healthy
+                    {
+                        *component = ComponentHealth::new(
+                            HealthComponentKind::AuthoritativeStorage,
+                            HealthComponentStatus::Degraded,
+                        );
+                    }
+                }
+                OperationalHealthSnapshot::new(components)
+                    .map_err(|_| OperationalStatusError::Integrity)?
+            } else {
+                snapshot
+            };
             attach_storage_scrub(
                 snapshot,
                 self.storage_scrub

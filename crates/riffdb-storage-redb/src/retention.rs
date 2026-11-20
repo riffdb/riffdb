@@ -477,6 +477,7 @@ impl RedbOfflineRetention {
                 return Err(storage_error(StorageErrorKind::CorruptData));
             }
             materialize_retained_command_views(&write, first, last)?;
+            delete_event_routes_for_range(&write, first, last)?;
             rewrite_pruned_command_segments(&mut write, first, last)?;
             delete_event_keyed_range(&write, EVENTS, first, last)?;
             delete_event_keyed_range(&write, OUTBOX, first, last)?;
@@ -657,7 +658,7 @@ fn materialize_retained_command_views(
 fn materialize_retained_capsule_views(
     views: &mut impl RetainedViewAccess,
     capsule: &riffdb_storage_api::StoredCommandCapsuleV1,
-    events: &[riffdb_storage_api::StoredDurableEventV1],
+    _events: &[riffdb_storage_api::StoredDurableEventV1],
 ) -> Result<(), StorageError> {
     let sequence = capsule.commit_sequence();
     let identity_key = capsule
@@ -775,22 +776,77 @@ fn materialize_retained_capsule_views(
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
     }
-    for event in events {
-        let route = riffdb_storage_api::StoredEventRouteV1::new(
-            event.event_id(),
-            event.event_type_id(),
-            event.event_hash(),
+    Ok(())
+}
+
+/// Deletes `EVENT_ROUTES` entries belonging to every pruned command in
+/// `[first, last]` before `COMMITS` and `EVENTS` are removed (ADR-0371 / P-10).
+///
+/// Computing route keys from the commits and events already inside `[first, last]`
+/// reclaims `EVENT_ROUTES` in O(#pruned_events) without scanning the table.
+fn delete_event_routes_for_range(
+    write: &WriteTransaction,
+    first: u64,
+    last: u64,
+) -> Result<(), StorageError> {
+    let mut keys_to_delete = Vec::new();
+    {
+        let commits = write.open_table(COMMITS).map_err(table_error)?;
+        let events = write.open_table(EVENTS).map_err(table_error)?;
+        let first_key = encode_application_sequence_key(
+            CommitSequence::new(first)
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?,
         );
-        let key = encode_event_route_key(capsule.commit().partition_hash(), event.event_id());
-        let encoded = codec::encode_event_route_v1(route)?;
-        if let Some(prior) = views.put(
-            crate::journal::JournalTable::EventRoutes,
-            key.as_slice(),
-            encoded.as_bytes(),
-        )? && prior.as_slice() != encoded.as_bytes()
+        let last_key = encode_application_sequence_key(
+            CommitSequence::new(last)
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?,
+        );
+        for entry in commits
+            .range::<&[u8]>((
+                Included(first_key.as_slice()),
+                Included(last_key.as_slice()),
+            ))
+            .map_err(precommit_storage_error)?
         {
-            return Err(storage_error(StorageErrorKind::CorruptData));
+            let (_, value) = entry.map_err(precommit_storage_error)?;
+            match crate::history_stub::decode_segment_value(value.value()) {
+                Ok(segment) => {
+                    for command in segment.into_parts().0.commands() {
+                        let sequence = command.commit_sequence().get();
+                        if sequence >= first && sequence <= last {
+                            let partition_hash = command.base().commit().partition_hash();
+                            for event in command.events() {
+                                keys_to_delete
+                                    .push(encode_event_route_key(partition_hash, event.event_id()));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Err(error)
+                    if error.kind()
+                        == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType => {}
+                Err(error) => return Err(crate::error::codec_error(error)),
+            }
+            let commit = codec::decode_commit_with_event_table(value.value(), &events)?
+                .into_parts()
+                .0;
+            let partition_hash = commit.partition_hash();
+            for event in commit.events() {
+                keys_to_delete.push(encode_event_route_key(partition_hash, event.event_id()));
+            }
         }
+    }
+    if keys_to_delete.is_empty() {
+        return Ok(());
+    }
+    let mut routes = write
+        .open_table(crate::layout::EVENT_ROUTES)
+        .map_err(table_error)?;
+    for key in keys_to_delete {
+        let _ = routes
+            .remove(key.as_slice())
+            .map_err(precommit_storage_error)?;
     }
     Ok(())
 }
@@ -1055,7 +1111,11 @@ fn follower_acknowledgement_minimum(
                 policy.hold()
             }
         };
-        if hold.kind() == ReplicationSourceHoldKindV1::FollowerAcknowledgement {
+        if matches!(
+            hold.kind(),
+            ReplicationSourceHoldKindV1::FollowerAcknowledgement
+                | ReplicationSourceHoldKindV1::ArchiveAcknowledgement
+        ) {
             let acknowledged = hold
                 .fence()
                 .frontier()

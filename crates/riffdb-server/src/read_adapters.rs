@@ -1616,6 +1616,7 @@ fn read_reactive_event_window(
     .map_err(|_| AuthoritativeReadError::Integrity)?;
     let mut position = riffdb_catalog::EventReplayPosition::Initial { after };
     let mut selected = Vec::with_capacity(usize::from(limit));
+    let mut last_observed_upper = None;
 
     for _ in 0..MAX_REACTIVE_EVENT_WINDOW_ROUTE_PAGES {
         let page = match stream.replay_page(storage, position, route_limit, history_incarnation) {
@@ -1638,6 +1639,9 @@ fn read_reactive_event_window(
             Err(error) => return Err(map_event_replay_error(error.kind())),
         };
         let observed_upper = page.observed_upper();
+        if observed_upper.is_some() {
+            last_observed_upper = observed_upper;
+        }
         let continuation = page.continuation();
         for event in page.into_items() {
             if selected.len() == usize::from(limit) {
@@ -1653,7 +1657,10 @@ fn read_reactive_event_window(
             continuation.ok_or(AuthoritativeReadError::Integrity)?,
         );
     }
-    Err(AuthoritativeReadError::Unavailable)
+    // F-123: return the bounded scan progress (matching events found so far and
+    // the scanned upper bound) instead of discarding 256 pages with Unavailable.
+    AuthoritativeReactiveEventWindow::new(selected, last_observed_upper)
+        .ok_or(AuthoritativeReadError::Integrity)
 }
 
 impl fmt::Debug for ServerAuthoritativeReadPort {

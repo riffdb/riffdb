@@ -39,7 +39,7 @@ impl PrimaryAdmissionGate {
         })
     }
 
-    #[cfg(any(test, feature = "simulation"))]
+    #[cfg(any(test, feature = "simulation", feature = "test-fixtures"))]
     pub(crate) fn new() -> Self {
         Self {
             state: AtomicUsize::new(0),

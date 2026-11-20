@@ -792,11 +792,35 @@ pub fn evaluate_event_consumer_transition(
             if current.consumer().revision() != expected_revision {
                 return Ok(NoChange(EventConsumerTransitionResultV1::StateChanged));
             }
+            let empty_prefix_advance = candidates.is_empty()
+                && replacement_consumer.checkpoint() != current.consumer().checkpoint();
+            if empty_prefix_advance {
+                let ConsumerCheckpointV1::After(new_upper) = replacement_consumer.checkpoint()
+                else {
+                    return Err(ConsumerStateError::InvalidShape);
+                };
+                if !current.consumer().checkpoint().precedes(new_upper)
+                    || current.deliveries().iter().any(|row| {
+                        row.event_id() <= new_upper
+                            && matches!(
+                                row.state(),
+                                ConsumerDeliveryStateV1::Leased { .. }
+                                    | ConsumerDeliveryStateV1::Retry { .. }
+                            )
+                    })
+                    || replacement_consumer
+                        .sparse_resolutions()
+                        .iter()
+                        .any(|res| res.event_id() <= new_upper)
+                {
+                    return Err(ConsumerStateError::InvalidShape);
+                }
+            }
             validate_consumer_replacement(
                 current.consumer(),
                 &replacement_consumer,
                 false,
-                false,
+                empty_prefix_advance,
                 false,
             )?;
             let mut deliveries = current.deliveries().to_vec();
@@ -806,6 +830,7 @@ pub fn evaluate_event_consumer_transition(
                     Err(index) => deliveries.insert(index, row),
                 }
             }
+            evict_oldest_dead_letters_to_fit(&mut deliveries);
             Ok(Replace(Box::new(EventConsumerSnapshotV1::new(
                 replacement_consumer,
                 deliveries,
@@ -887,6 +912,7 @@ pub fn evaluate_event_consumer_transition(
                     Err(index) => deliveries.insert(index, row),
                 }
             }
+            evict_oldest_dead_letters_to_fit(&mut deliveries);
             Ok(Replace(Box::new(EventConsumerSnapshotV1::new(
                 replacement_consumer,
                 deliveries,
@@ -1085,6 +1111,21 @@ pub fn evaluate_event_consumer_transition(
                 replacement_deliveries,
             )?)))
         }
+    }
+}
+
+/// Reclaims oldest already-terminal `DeadLettered` rows FIFO when inserting new
+/// delivery rows would exceed `MAX_CONSUMER_DELIVERY_RECORDS` (F-124 / D-16).
+/// Live `Leased` and `Retry` rows are never evicted.
+fn evict_oldest_dead_letters_to_fit(deliveries: &mut Vec<StoredEventConsumerDeliveryV1>) {
+    while deliveries.len() > MAX_CONSUMER_DELIVERY_RECORDS {
+        let Some(oldest_dead_letter) = deliveries
+            .iter()
+            .position(|row| matches!(row.state(), ConsumerDeliveryStateV1::DeadLettered { .. }))
+        else {
+            break;
+        };
+        deliveries.remove(oldest_dead_letter);
     }
 }
 
@@ -1466,6 +1507,10 @@ pub struct CoordinateConsumerLeaseV1 {
     pub expires_at: Timestamp,
     /// Selected stream events after the current checkpoint, in order.
     pub selected_events: Vec<EventId>,
+    /// Verified upper bound of an empty scanned non-matching prefix (F-123).
+    /// When `selected_events` is empty and no live/retry delivery lies at or
+    /// below this bound, the consumer checkpoint advances to `After(upper)`.
+    pub scanned_upper: Option<EventId>,
     /// Fresh opaque tokens, one per possible returned lease.
     pub tokens: Vec<EventLeaseToken>,
     /// Requested batch bound in `1..=64`.
@@ -1737,7 +1782,7 @@ pub fn coordinate_consumer_lease<R: EventConsumerRepository>(
         .min(usize::from(request.in_flight_limit).saturating_sub(live));
     let mut candidates = Vec::with_capacity(available);
     let mut leases = Vec::with_capacity(available);
-    for event_id in request.selected_events {
+    for &event_id in &request.selected_events {
         if candidates.len() == available {
             break;
         }
@@ -1803,7 +1848,25 @@ pub fn coordinate_consumer_lease<R: EventConsumerRepository>(
         });
     }
 
-    if candidates.is_empty() && current.is_some() {
+    let empty_prefix_target = if candidates.is_empty() && request.selected_events.is_empty() {
+        request.scanned_upper.filter(|&upper| {
+            current.as_ref().is_none_or(|snapshot| {
+                snapshot.consumer().checkpoint().precedes(upper)
+                    && !snapshot.deliveries().iter().any(|row| {
+                        row.event_id() <= upper
+                            && matches!(
+                                row.state(),
+                                ConsumerDeliveryStateV1::Leased { .. }
+                                    | ConsumerDeliveryStateV1::Retry { .. }
+                            )
+                    })
+            })
+        })
+    } else {
+        None
+    };
+
+    if candidates.is_empty() && current.is_some() && empty_prefix_target.is_none() {
         return Ok(CoordinateConsumerLeaseResultV1 {
             transition: EventConsumerTransitionResultV1::Applied,
             leases,
@@ -1811,27 +1874,57 @@ pub fn coordinate_consumer_lease<R: EventConsumerRepository>(
         });
     }
     let transition = match current.as_ref() {
-        None => EventConsumerTransitionV1::CreateAndLease {
-            consumer: StoredEventConsumerV1::initial(
+        None => {
+            let initial = StoredEventConsumerV1::initial(
                 request.identity,
                 request.partition_hash,
                 request.history_incarnation,
             )
-            .map_err(|_| invariant_error("invalid initial consumer"))?,
-            candidates,
-        },
-        Some(snapshot) => EventConsumerTransitionV1::Lease {
-            consumer_identity_hash: request.identity.identity_hash(),
-            expected_revision: snapshot.consumer().revision(),
-            replacement_consumer: snapshot
-                .consumer()
-                .advance(
+            .map_err(|_| invariant_error("invalid initial consumer"))?;
+            let consumer = if let Some(upper) = empty_prefix_target {
+                StoredEventConsumerV1::checked(
+                    initial.identity().clone(),
+                    initial.partition_hash(),
+                    initial.history_incarnation(),
+                    initial.revision(),
+                    ConsumerCheckpointV1::After(upper),
+                    Vec::new(),
+                )
+                .map_err(|_| invariant_error("invalid initial consumer checkpoint"))?
+            } else {
+                initial
+            };
+            EventConsumerTransitionV1::CreateAndLease {
+                consumer,
+                candidates,
+            }
+        }
+        Some(snapshot) => {
+            let (next_checkpoint, next_sparse) = if let Some(upper) = empty_prefix_target {
+                let retained = snapshot
+                    .consumer()
+                    .sparse_resolutions()
+                    .iter()
+                    .copied()
+                    .filter(|res| res.event_id() > upper)
+                    .collect();
+                (ConsumerCheckpointV1::After(upper), retained)
+            } else {
+                (
                     snapshot.consumer().checkpoint(),
                     snapshot.consumer().sparse_resolutions().to_vec(),
                 )
-                .map_err(|_| invariant_error("consumer revision exhausted"))?,
-            candidates,
-        },
+            };
+            EventConsumerTransitionV1::Lease {
+                consumer_identity_hash: request.identity.identity_hash(),
+                expected_revision: snapshot.consumer().revision(),
+                replacement_consumer: snapshot
+                    .consumer()
+                    .advance(next_checkpoint, next_sparse)
+                    .map_err(|_| invariant_error("consumer revision exhausted"))?,
+                candidates,
+            }
+        }
     };
     let outcome = repository.transition_event_consumer(transition)?;
     if outcome != EventConsumerTransitionResultV1::Applied {
@@ -2609,6 +2702,7 @@ mod tests {
             observed_at: Timestamp::new(11, 0).expect("observation"),
             expires_at: Timestamp::new(20, 0).expect("expiry"),
             selected_events: vec![event_id],
+            scanned_upper: None,
             tokens: vec![EventLeaseToken::from_bytes([5; 32])],
             batch_limit: 1,
             in_flight_limit: 1,
@@ -2792,6 +2886,109 @@ mod tests {
                 dead_lettered_at: observed_at,
                 reason: ConsumerDeadLetterReasonV1::LeaseExpired,
             }
+        );
+    }
+
+    #[test]
+    fn empty_non_matching_prefix_advances_checkpoint_without_wedging_f123() {
+        let mut repository = TestRepository {
+            snapshots: vec![EventConsumerSnapshotV1::new(initial_consumer(), Vec::new()).unwrap()],
+            transitions: 0,
+        };
+        let scanned_upper = event(20_000, 0);
+        let result = coordinate_consumer_lease(
+            &mut repository,
+            CoordinateConsumerLeaseV1 {
+                identity: identity(),
+                partition_hash: initial_consumer().partition_hash(),
+                history_incarnation: 1,
+                observed_at: Timestamp::new(10, 0).expect("ts"),
+                expires_at: Timestamp::new(70, 0).expect("ts"),
+                selected_events: Vec::new(),
+                scanned_upper: Some(scanned_upper),
+                tokens: vec![EventLeaseToken::from_bytes([0x41; 32])],
+                batch_limit: 1,
+                in_flight_limit: 1,
+            },
+        )
+        .expect("empty prefix advance");
+        assert_eq!(result.transition, EventConsumerTransitionResultV1::Applied);
+        assert!(result.leases.is_empty());
+        assert_eq!(
+            repository.snapshots[0].consumer().checkpoint(),
+            ConsumerCheckpointV1::After(scanned_upper)
+        );
+    }
+
+    #[test]
+    fn dead_letter_rows_reclaim_oldest_fifo_beyond_4096_cap_f124() {
+        let attempt = EventDeliveryAttempt::new(MAX_EVENT_DELIVERY_ATTEMPTS).expect("attempt");
+        let ts = Timestamp::new(10, 0).expect("ts");
+        let dead_letters = (1_u64..=MAX_CONSUMER_DELIVERY_RECORDS as u64)
+            .map(|seq| {
+                StoredEventConsumerDeliveryV1::new(
+                    identity().identity_hash(),
+                    event(seq, 0),
+                    1,
+                    ConsumerDeliveryStateV1::DeadLettered {
+                        failed_attempts: attempt,
+                        dead_lettered_at: ts,
+                        reason: ConsumerDeadLetterReasonV1::NegativeAcknowledgement,
+                    },
+                )
+                .expect("dead letter row")
+            })
+            .collect::<Vec<_>>();
+        let consumer = StoredEventConsumerV1::checked(
+            identity(),
+            initial_consumer().partition_hash(),
+            1,
+            EventConsumerRevision::first(),
+            ConsumerCheckpointV1::After(event(MAX_CONSUMER_DELIVERY_RECORDS as u64, 0)),
+            Vec::new(),
+        )
+        .expect("consumer at 4096 dead letters");
+        let mut repository = TestRepository {
+            snapshots: vec![
+                EventConsumerSnapshotV1::new(consumer, dead_letters).expect("snapshot"),
+            ],
+            transitions: 0,
+        };
+        let next_event = event((MAX_CONSUMER_DELIVERY_RECORDS as u64) + 1, 0);
+        let result = coordinate_consumer_lease(
+            &mut repository,
+            CoordinateConsumerLeaseV1 {
+                identity: identity(),
+                partition_hash: initial_consumer().partition_hash(),
+                history_incarnation: 1,
+                observed_at: Timestamp::new(20, 0).expect("ts"),
+                expires_at: Timestamp::new(80, 0).expect("ts"),
+                selected_events: vec![next_event],
+                scanned_upper: None,
+                tokens: vec![EventLeaseToken::from_bytes([0x42; 32])],
+                batch_limit: 1,
+                in_flight_limit: 1,
+            },
+        )
+        .expect("lease must succeed past 4096 dead letters via FIFO reclaim");
+        assert_eq!(result.transition, EventConsumerTransitionResultV1::Applied);
+        assert_eq!(result.leases.len(), 1);
+        assert_eq!(result.leases[0].event_id, next_event);
+        assert_eq!(
+            repository.snapshots[0].deliveries().len(),
+            MAX_CONSUMER_DELIVERY_RECORDS
+        );
+        assert_eq!(
+            repository.snapshots[0].deliveries()[0].event_id(),
+            event(2, 0)
+        );
+        assert_eq!(
+            repository.snapshots[0]
+                .deliveries()
+                .last()
+                .expect("leased row")
+                .event_id(),
+            next_event
         );
     }
 }

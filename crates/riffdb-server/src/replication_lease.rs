@@ -49,20 +49,40 @@ pub(crate) struct PrimaryQuorumLeaseTracker {
     lease_duration: Duration,
     state: Mutex<PrimaryLeaseState>,
     routing: RuntimeRoutingState,
+    coordinator_fence: Option<riffdb_commit::CoordinatorFenceHandle>,
 }
 
 impl PrimaryQuorumLeaseTracker {
+    #[cfg(test)]
     pub(crate) fn new(
         voters: Vec<ReplicationSourceHoldIdV1>,
         lease_duration: Duration,
         election_timeout: Duration,
         routing: RuntimeRoutingState,
+        started_at: Instant,
+    ) -> Option<Arc<Self>> {
+        Self::new_with_coordinator_fence(
+            voters,
+            lease_duration,
+            election_timeout,
+            routing,
+            None,
+            started_at,
+        )
+    }
+
+    pub(crate) fn new_with_coordinator_fence(
+        voters: Vec<ReplicationSourceHoldIdV1>,
+        lease_duration: Duration,
+        election_timeout: Duration,
+        routing: RuntimeRoutingState,
+        coordinator_fence: Option<riffdb_commit::CoordinatorFenceHandle>,
         _started_at: Instant,
     ) -> Option<Arc<Self>> {
         if voters.is_empty()
             || voters.len() > riffdb_types::MAX_REPLICATION_VOTERS_V1
             || lease_duration.is_zero()
-            || election_timeout <= lease_duration
+            || election_timeout < lease_duration.saturating_add(lease_duration / 2)
         {
             return None;
         }
@@ -83,7 +103,16 @@ impl PrimaryQuorumLeaseTracker {
                 last_voter_ack: BTreeMap::new(),
             }),
             routing,
+            coordinator_fence,
         }))
+    }
+
+    fn self_fence(&self) {
+        if let Some(fence) = &self.coordinator_fence {
+            fence.fence();
+        }
+        self.routing
+            .fail_authoritative_readiness(AuthoritativeReadinessFailure::CoordinatorFenced);
     }
 
     pub(crate) const fn lease_duration(&self) -> Duration {
@@ -123,8 +152,7 @@ impl PrimaryQuorumLeaseTracker {
             return false;
         }
         let Ok(mut state) = self.state.lock() else {
-            self.routing
-                .fail_authoritative_readiness(AuthoritativeReadinessFailure::CoordinatorFenced);
+            self.self_fence();
             return false;
         };
         if state.phase == PrimaryLeasePhase::Fenced {
@@ -156,8 +184,7 @@ impl PrimaryQuorumLeaseTracker {
             return false;
         }
         let Ok(mut state) = self.state.lock() else {
-            self.routing
-                .fail_authoritative_readiness(AuthoritativeReadinessFailure::CoordinatorFenced);
+            self.self_fence();
             return false;
         };
         match state.phase {
@@ -174,9 +201,7 @@ impl PrimaryQuorumLeaseTracker {
                 if self.count_active_voters(&state.last_voter_ack, now) < self.required_voters {
                     state.phase = PrimaryLeasePhase::Fenced;
                     drop(state);
-                    self.routing.fail_authoritative_readiness(
-                        AuthoritativeReadinessFailure::CoordinatorFenced,
-                    );
+                    self.self_fence();
                     false
                 } else {
                     true
@@ -203,8 +228,7 @@ impl PrimaryQuorumLeaseTracker {
             return false;
         }
         let Ok(mut state) = self.state.lock() else {
-            self.routing
-                .fail_authoritative_readiness(AuthoritativeReadinessFailure::CoordinatorFenced);
+            self.self_fence();
             return false;
         };
         match state.phase {
@@ -214,9 +238,7 @@ impl PrimaryQuorumLeaseTracker {
                 if self.count_active_voters(&state.last_voter_ack, now) < self.required_voters {
                     state.phase = PrimaryLeasePhase::Fenced;
                     drop(state);
-                    self.routing.fail_authoritative_readiness(
-                        AuthoritativeReadinessFailure::CoordinatorFenced,
-                    );
+                    self.self_fence();
                     false
                 } else {
                     true
@@ -354,7 +376,7 @@ impl AutoFailoverCoordinator {
         if voters.is_empty()
             || voters.len() > riffdb_types::MAX_REPLICATION_VOTERS_V1
             || lease_duration.is_zero()
-            || base_election_timeout <= lease_duration
+            || base_election_timeout < lease_duration.saturating_add(lease_duration / 2)
         {
             return None;
         }
@@ -387,5 +409,93 @@ impl AutoFailoverCoordinator {
 
     pub(crate) fn should_start_election(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.last_primary_activity) >= self.effective_election_timeout
+    }
+}
+
+#[cfg(test)]
+mod f126_tests {
+    use super::*;
+
+    fn voter(byte: u8) -> ReplicationSourceHoldIdV1 {
+        ReplicationSourceHoldIdV1::new([byte; 16]).expect("voter hold id")
+    }
+
+    #[test]
+    fn election_timeout_enforces_minimum_one_point_five_x_lease_margin_f126() {
+        let now = Instant::now();
+        let routing = RuntimeRoutingState::new();
+        assert!(
+            PrimaryQuorumLeaseTracker::new(
+                vec![voter(1)],
+                Duration::from_millis(2_000),
+                Duration::from_millis(2_500),
+                routing.clone(),
+                now,
+            )
+            .is_none(),
+            "election_timeout < 1.5 * lease_duration must be rejected"
+        );
+        assert!(
+            PrimaryQuorumLeaseTracker::new(
+                vec![voter(1)],
+                Duration::from_millis(2_000),
+                Duration::from_millis(3_000),
+                routing,
+                now,
+            )
+            .is_some(),
+            "election_timeout == 1.5 * lease_duration must be accepted"
+        );
+        assert!(
+            AutoFailoverCoordinator::new(
+                vec![voter(1)],
+                voter(1),
+                Duration::from_millis(2_000),
+                Duration::from_millis(2_999),
+                now,
+            )
+            .is_none()
+        );
+        assert!(
+            AutoFailoverCoordinator::new(
+                vec![voter(1)],
+                voter(1),
+                Duration::from_millis(2_000),
+                Duration::from_millis(3_000),
+                now,
+            )
+            .is_some()
+        );
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn lease_expiry_fences_attached_commit_coordinator_directly_f126() {
+        let fence_handle = riffdb_commit::CoordinatorFenceHandle::new_accepting_for_test();
+        let routing = RuntimeRoutingState::new();
+        let t0 = Instant::now();
+        let tracker = PrimaryQuorumLeaseTracker::new_with_coordinator_fence(
+            vec![voter(1)],
+            Duration::from_millis(1_000),
+            Duration::from_millis(1_500),
+            routing.clone(),
+            Some(fence_handle.clone()),
+            t0,
+        )
+        .expect("tracker");
+        assert!(tracker.record_voter_acknowledgement(voter(1), t0));
+        assert!(tracker.check_or_fence(t0 + Duration::from_millis(500)));
+        assert_eq!(
+            fence_handle.lifecycle_state(),
+            riffdb_commit::CoordinatorLifecycleState::Accepting
+        );
+        // Once lease expires, BOTH routing readiness and the commit coordinator
+        // must immediately transition to Fenced.
+        assert!(!tracker.check_or_fence(t0 + Duration::from_millis(1_001)));
+        assert!(tracker.is_fenced());
+        assert_eq!(
+            fence_handle.lifecycle_state(),
+            riffdb_commit::CoordinatorLifecycleState::Fenced
+        );
     }
 }

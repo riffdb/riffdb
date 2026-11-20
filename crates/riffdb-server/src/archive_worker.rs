@@ -27,8 +27,8 @@ use tokio::sync::{Notify, watch};
 pub(crate) type ArchiveConfirmedFrameObserver =
     Arc<dyn Fn(&ArchiveNameV1, &ArchiveFrameSummaryV1) + Send + Sync>;
 
-const SINK_ATTEMPTS: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const COALESCE_IDLE: Duration = Duration::from_millis(10);
 const COALESCE_MAX: Duration = Duration::from_millis(80);
 const COALESCE_TARGET_COMMANDS: u64 = (MAX_STAGED_COMMANDS - 32) as u64;
@@ -179,11 +179,38 @@ impl<S: ArchiveFrameSinkV1> Pump<S> {
     }
 }
 
+/// Process-local live health tracker shared between archive workers and
+/// operational status reporting (D-07).
+#[derive(Clone, Default)]
+pub(crate) struct ArchiveWorkersStatus {
+    receivers: Arc<std::sync::Mutex<Vec<watch::Receiver<Status>>>>,
+}
+
+impl ArchiveWorkersStatus {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self, receiver: watch::Receiver<Status>) {
+        if let Ok(mut list) = self.receivers.lock() {
+            list.push(receiver);
+        }
+    }
+
+    /// Returns true if any configured archive worker is currently reporting a
+    /// sink or collector failure.
+    pub(crate) fn any_degraded(&self) -> bool {
+        let Ok(list) = self.receivers.lock() else {
+            return true;
+        };
+        list.iter().any(|rx| rx.borrow().failure.is_some())
+    }
+}
+
 struct Worker {
     cancellation: Arc<AtomicBool>,
     wake: Arc<Notify>,
     thread: Option<JoinHandle<()>>,
-    #[cfg(test)]
     status: watch::Receiver<Status>,
 }
 impl Worker {
@@ -302,13 +329,10 @@ impl Worker {
                 ),
             );
         }
-        #[cfg(not(test))]
-        drop(receiver);
         Self {
             cancellation,
             wake,
             thread,
-            #[cfg(test)]
             status: receiver,
         }
     }
@@ -349,6 +373,12 @@ impl RunningArchiveWorkers {
         engine_custody: RedbArchiveJobEngineCustodyV1,
     ) -> Self {
         Self::start_with_observer(archives, backup_root, publications, engine_custody, None)
+    }
+
+    pub(crate) fn register_status(&self, target: &ArchiveWorkersStatus) {
+        for worker in &self.0 {
+            target.register(worker.status.clone());
+        }
     }
 
     pub(crate) fn start_with_observer(
@@ -431,7 +461,7 @@ fn collect(
         .ok_or(Error::ResyncRequired)?;
     let mut pump = Pump::open(sink, lineage, position, pin.as_ref())?;
     drop(pin);
-    let mut failures = 0;
+    let mut failures: u32 = 0;
     let mut next_pin = None;
     let mut startup_drained = false;
     let mut coalesced_idle = false;
@@ -563,15 +593,31 @@ fn collect(
                 })?;
             }
             Err(Error::SinkUnavailable) => {
-                failures += 1;
-                if failures >= SINK_ATTEMPTS {
-                    return Err(Error::SinkUnavailable);
+                failures = failures.saturating_add(1);
+                status.send_replace(Status {
+                    position: Some(pump.consumer.position()),
+                    caught_up: false,
+                    failure: Some(Error::SinkUnavailable),
+                });
+                if failures == 1 || failures.is_multiple_of(8) {
+                    #[cfg(feature = "test-fixtures")]
+                    probe::observe_failure(archive.name(), Error::SinkUnavailable);
+                    crate::operational_logging::emit(
+                        crate::operational_logging::OperationalEvent::ArchiveFailure {
+                            name: archive.name(),
+                            error: Error::SinkUnavailable,
+                        },
+                    );
                 }
+                let shift = failures.saturating_sub(1).min(6);
+                let backoff = RETRY_DELAY
+                    .saturating_mul(1_u32 << shift)
+                    .min(MAX_RETRY_DELAY);
                 runtime.block_on(async {
                     tokio::select! {
                         biased;
                         _ = wake.notified() => {},
-                        _ = tokio::time::sleep(RETRY_DELAY) => {},
+                        _ = tokio::time::sleep(backoff) => {},
                     }
                 });
             }

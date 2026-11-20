@@ -1768,6 +1768,50 @@ impl fmt::Debug for CommandIdempotencyInspector {
     }
 }
 
+/// Least-authority synchronous fence handle for the sole-writer coordinator.
+///
+/// Calling [`Self::fence`] immediately transitions the coordinator lifecycle to
+/// [`CoordinatorLifecycleState::Fenced`] and closes its submission gate so no
+/// further authoritative writes can be admitted or started (F-126).
+#[derive(Clone)]
+pub struct CoordinatorFenceHandle {
+    lifecycle: Arc<AtomicU8>,
+    submission_gate: Arc<SubmissionGate>,
+}
+
+impl CoordinatorFenceHandle {
+    /// Permanently fences the coordinator's authoritative write lanes.
+    pub fn fence(&self) {
+        self.lifecycle.store(LIFECYCLE_FENCED, Ordering::Release);
+        self.submission_gate.close();
+    }
+
+    /// Returns the coordinator's current lifecycle state.
+    #[must_use]
+    pub fn lifecycle_state(&self) -> CoordinatorLifecycleState {
+        lifecycle_state(&self.lifecycle)
+    }
+
+    /// Constructs a detached accepting fence handle for cross-crate unit tests.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn new_accepting_for_test() -> Self {
+        Self {
+            lifecycle: Arc::new(AtomicU8::new(LIFECYCLE_ACCEPTING)),
+            submission_gate: Arc::new(SubmissionGate::new(PrimaryAdmissionGate::new())),
+        }
+    }
+}
+
+impl fmt::Debug for CoordinatorFenceHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CoordinatorFenceHandle")
+            .field("lifecycle", &self.lifecycle_state())
+            .finish()
+    }
+}
+
 /// Owning lifecycle guard for the one extensible sole-writer coordinator actor.
 ///
 /// Call [`Self::shutdown`] to close admission, drain already accepted work, and
@@ -2327,6 +2371,16 @@ impl RunningCommandCoordinator {
     #[must_use]
     pub fn control_plane_executor(&self) -> ControlPlaneExecutor {
         self.control_plane_executor.clone()
+    }
+
+    /// Returns a cloneable least-authority handle that synchronously fences all
+    /// authoritative write lanes (for example on primary quorum lease expiry).
+    #[must_use]
+    pub fn fence_handle(&self) -> CoordinatorFenceHandle {
+        CoordinatorFenceHandle {
+            lifecycle: Arc::clone(&self.command_executor.lifecycle),
+            submission_gate: Arc::clone(&self.command_executor.submission_gate),
+        }
     }
 
     /// Returns a cloneable handle for bounded idempotency plan selection.

@@ -1,11 +1,11 @@
 ---
 adr: "0364"
 title: Journal Recovery After a Discarded Tail
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-18
-accepted: null
-acceptance: null
+accepted: 2026-11-19
+acceptance: "Delegated human approval in cumulative review decisions (Wave 3, 2026-11-19)"
 requires: []
 amends: []
 supersedes: []

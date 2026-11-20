@@ -702,6 +702,8 @@ pub enum EventConsumerPortRequest {
         expires_at: Timestamp,
         /// Catalog-selected events in exact delivery order.
         selected_events: Vec<EventId>,
+        /// Verified upper bound of an empty scanned prefix for bounded progress (F-123).
+        scanned_upper: Option<EventId>,
         /// Fresh opaque tokens corresponding one-to-one with selected events.
         tokens: Vec<EventLeaseToken>,
         /// Maximum events that may be returned by this lease operation.
@@ -2128,6 +2130,10 @@ async fn consume_dispatch(
                     history_incarnation: service.identity.history_incarnation(),
                     observed_at,
                     expires_at,
+                    scanned_upper: event_ids
+                        .is_empty()
+                        .then(|| window.observed_upper())
+                        .flatten(),
                     selected_events: event_ids,
                     tokens,
                     batch_limit,

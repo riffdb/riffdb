@@ -186,7 +186,7 @@ impl ReplicationQuorumDocument {
         let election_ms = self.election_timeout_ms.unwrap_or(6_000);
         if !(100..=30_000).contains(&lease_ms)
             || !(200..=60_000).contains(&election_ms)
-            || election_ms <= lease_ms
+            || election_ms < lease_ms.saturating_add(lease_ms / 2)
         {
             return Err(invalid());
         }

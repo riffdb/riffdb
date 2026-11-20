@@ -989,6 +989,7 @@ impl RedbOperationalPorts {
             }
             materialize_retained_command_views(write, plan.first, plan.last)?;
             deleting = std::time::Instant::now();
+            delete_event_routes_for_range(write, plan.first, plan.last)?;
             delete_whole_command_rows(write, plan.first, plan.last)?;
             delete_event_keyed_range(write, EVENTS, plan.first, plan.last)?;
             delete_event_keyed_range(write, OUTBOX, plan.first, plan.last)?;

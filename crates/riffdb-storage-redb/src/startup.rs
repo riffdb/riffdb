@@ -4031,16 +4031,14 @@ fn inspect_event_route_row(
         Ok(value) => value,
         Err(code) => return Ok(Some(authoritative(code))),
     };
-    // Routes are retained under prune; event/commit bodies below the watermark
-    // are intentionally absent and covered by the verified tombstone chain.
+    // Under ADR-0371 (P-10), `EVENT_ROUTES` entries for pruned commits are
+    // reclaimed together with `EVENTS` and `COMMITS`; any remaining route at
+    // or below the retention watermark is an orphaned cross-link.
     let watermark = retention_watermark_sequence(transaction)?;
     if crate::retention::sequence_covered_by_watermark(id.commit_sequence().get(), watermark) {
-        if route.event_id() != id {
-            return Ok(Some(authoritative(
-                StructuralFindingCode::CrossLinkMismatch,
-            )));
-        }
-        return Ok(None);
+        return Ok(Some(authoritative(
+            StructuralFindingCode::CrossLinkMismatch,
+        )));
     }
     let Some(event) = get_event(transaction, id)? else {
         return Ok(Some(authoritative(StructuralFindingCode::MissingCrossLink)));

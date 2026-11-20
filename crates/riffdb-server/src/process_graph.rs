@@ -749,11 +749,12 @@ impl ProductionGraphBuilder {
             .then(|| replication_quorum.voter_ids.clone());
         let primary_lease = if replication_quorum.auto_failover {
             configured_voter_ids.as_ref().and_then(|voter_ids| {
-                crate::replication_source::PrimaryQuorumLeaseTracker::new(
+                crate::replication_source::PrimaryQuorumLeaseTracker::new_with_coordinator_fence(
                     voter_ids.clone(),
                     replication_quorum.lease_duration,
                     replication_quorum.election_timeout,
                     runtime.clone(),
+                    Some(coordinator.fence_handle()),
                     std::time::Instant::now(),
                 )
             })
@@ -891,6 +892,7 @@ impl ProductionGraphBuilder {
         // ADR-0182/ADR-0203: the background scrub's process-local status is
         // shared by its worker and the authenticated health it reports into.
         let scrub_status = crate::scrub_worker::BackgroundScrubStatus::new();
+        let archive_status = crate::archive_worker::ArchiveWorkersStatus::new();
         let operational: Arc<dyn OperationalStatusPort> = Arc::new(
             ProductionOperationalStatusPort::new_with_vector_storage(
                 allocator_capacity,
@@ -902,6 +904,7 @@ impl ProductionGraphBuilder {
                 storage.clone(),
             )
             .with_storage_scrub(scrub_status.clone())
+            .with_archive_status(archive_status.clone())
             .with_replication(replication_observations, &blocking),
         );
         let health: Arc<dyn ServiceHealthHooks> = Arc::new(
@@ -1208,6 +1211,7 @@ impl ProductionGraphBuilder {
             archive_publications,
             archive_engine_custody,
         );
+        archive_workers.register_status(&archive_status);
         let registration_worker =
             crate::replication_registration_worker::RunningRegistrationMaintenance::start(
                 registration_publications,

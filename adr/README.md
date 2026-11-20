@@ -396,13 +396,14 @@ record with no front matter.
 | [0361](0361-rest-ingress-audit-identity-and-admission.md) | REST Ingress Audit Identity and Admission | Accepted | guarantee |
 | [0362](0362-review-correctness-at-query-and-command-boundaries.md) | Review Correctness at Query and Command Boundaries | Proposed | guarantee |
 | [0363](0363-restrict-delete-policy-cross-aggregate.md) | Restrict Delete Policies Across Aggregate Namespaces | Accepted | guarantee |
-| [0364](0364-journal-recovery-after-a-discarded-tail.md) | Journal Recovery After a Discarded Tail | Proposed | guarantee |
+| [0364](0364-journal-recovery-after-a-discarded-tail.md) | Journal Recovery After a Discarded Tail | Accepted | guarantee |
 | [0365](0365-pre-release-application-and-operator-compatibility-repairs.md) | Pre-Release Application and Operator Compatibility Repairs | Proposed | surface |
 | [0366](0366-lease-and-commit-quorum-intersection.md) | Lease and Commit Quorum Intersection | Accepted | guarantee |
 | [0367](0367-correct-journal-inventory-for-online-upgrade.md) | Checked Store Inventory for Online Format Upgrade | Accepted | guarantee |
 | [0368](0368-preserve-row-and-vector-authority-in-subset-delegation.md) | Preserve Row and Vector Authority in Subset Delegation | Accepted | guarantee |
 | [0369](0369-security-hardening-reactive-policies-secrets-sagas-and-mcp.md) | Security Hardening for Reactive Row Policies, Secret Non-Disclosure, Saga Least Privilege, In-Transaction Deploy Auth, and MCP Namespace Reservation | Accepted | guarantee |
 | [0370](0370-coordinator-and-route-stop-class-policy.md) | Coordinator and route stop-class policy for request-shaped and transient failures | Accepted | guarantee |
+| [0371](0371-event-routes-retention-pruning.md) | Reclaim EVENT_ROUTES rows during history retention pruning | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

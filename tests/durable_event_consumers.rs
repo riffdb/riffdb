@@ -732,6 +732,7 @@ fn lease_request(
         observed_at: time(observed_at),
         expires_at: time(expires_at),
         selected_events,
+        scanned_upper: None,
         tokens,
         batch_limit,
         in_flight_limit: 2,

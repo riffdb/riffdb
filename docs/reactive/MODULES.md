@@ -89,7 +89,13 @@ advanced only by an exact acknowledgement carrying the event ID, lease token,
 and current history incarnation. Negative acknowledgement schedules a bounded
 retry; lease expiry does the same during recovery. The tenth failed attempt is
 retained as a dead letter so later eligible events can continue without
-pretending the failed event was acknowledged.
+pretending the failed event was acknowledged. Each durable consumer retains up
+to 4,096 durable delivery records (including dead letters); when new leases
+would exceed that bound, the oldest terminal dead-letter rows are reclaimed in
+FIFO order while live leases and scheduled retries are preserved. When a
+selective event stream scans a dense partition of unrelated events, each pull
+advances the consumer's checkpoint across the verified non-matching prefix so
+consumers make bounded forward progress without stalling.
 
 With a positive maximum wait, a pull whose eligible events are leased or
 waiting for retry can wait for delivery capacity before returning an empty
