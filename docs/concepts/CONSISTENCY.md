@@ -89,6 +89,17 @@ invalidates the catalog cache hint and forces freshly authorized discovery.
 Opaque continuation cursors belong to their issuing process; foreign or obsolete
 handles return `RDB-CURSOR-0101` and never restart a page internally.
 
+On kernel `ScanIndex`, filtered or partition-scoped scans inspect at most 500
+physical index entries per page so scan work stays strictly bounded. A page can
+therefore return an empty `items` list with a non-null `next_cursor` (sparse
+progress); callers must continue passing `next_cursor` until it is absent rather
+than inferring completion from an empty page. On indexes whose key does not lead
+with the partition key, sparse progress is a deliberate bounded-work trade-off:
+an empty page with a continuation cursor can reveal that more than 500 physical
+entries in other partitions matched the requested index prefix (existence only,
+never values). Use partition-leading indexes when cross-partition existence
+metadata must be hidden.
+
 ## Admission-head reads
 
 When a caller needs a stronger read but does not possess a commit sequence, it

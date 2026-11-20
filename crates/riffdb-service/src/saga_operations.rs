@@ -241,29 +241,23 @@ fn authorize_saga_role(
     service: &RiffDbServiceInner,
     principal: &AuthenticatedPrincipal,
     lineage: &riffdb_types::ContractLineage,
+    saga_name: &str,
     role: &RoleSchemaV1,
 ) -> ServiceResult<bool> {
     if role.commands().is_empty() {
         return Err(PublicError::authorization_denied().into());
     }
-    let mut unscoped = true;
-    for command_id in role.commands() {
-        let op = OperationRequest::resolve_command_outcome_pre_lookup(lineage.clone(), *command_id);
-        match service.providers.policy.authorize(principal, op) {
-            Ok(Decision::Allow(proof)) => {
-                if !proof.internal_has_all_partition_scope()
-                    || proof.internal_row_policy_authority().is_some()
-                {
-                    unscoped = false;
-                }
-            }
-            Ok(Decision::Deny(_)) | Ok(Decision::PrepareCapabilityMutation(_)) => {
-                return Err(PublicError::authorization_denied().into());
-            }
-            Err(_) => return Err(PublicError::storage_unavailable().into()),
+    let saga_name =
+        riffdb_types::SagaName::new(saga_name).map_err(|_| PublicError::authorization_denied())?;
+    let op = OperationRequest::execute_saga(lineage.clone(), saga_name);
+    match service.providers.policy.authorize(principal, op) {
+        Ok(Decision::Allow(proof)) => Ok(proof.internal_has_all_partition_scope()
+            && proof.internal_row_policy_authority().is_none()),
+        Ok(Decision::Deny(_)) | Ok(Decision::PrepareCapabilityMutation(_)) => {
+            Err(PublicError::authorization_denied().into())
         }
+        Err(_) => Err(PublicError::storage_unavailable().into()),
     }
-    Ok(unscoped)
 }
 
 async fn ensure_caller_can_access_any_saga(
@@ -293,7 +287,14 @@ async fn ensure_caller_can_access_any_saga(
                 .bundle()
                 .schema()
                 .role_spec(saga_plan.execution_role())
-                && authorize_saga_role(service, context.principal(), lineage, role).is_ok()
+                && authorize_saga_role(
+                    service,
+                    context.principal(),
+                    lineage,
+                    saga_plan.name(),
+                    role,
+                )
+                .is_ok()
             {
                 return Ok(());
             }
@@ -366,6 +367,7 @@ async fn start_saga_with_version_impl(
         &service,
         context.principal(),
         request.lineage(),
+        saga_plan.name(),
         role_schema,
     )?;
 
@@ -894,6 +896,7 @@ async fn authorize_existing_saga(
         service,
         context.principal(),
         instance.contract_lineage(),
+        instance.saga_name(),
         role_schema,
     )?;
     // Enforce saga owner isolation (F-76): partition-scoped or row-policy-bound

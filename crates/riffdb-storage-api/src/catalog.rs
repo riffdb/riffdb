@@ -154,6 +154,7 @@ pub struct CatalogActivationIntentV1 {
     approval_id: Option<ApprovalId>,
     preserves_serving_floor: bool,
     retire_serving_versions_before: Option<ContractVersion>,
+    verify_authorizing_capability: bool,
 }
 
 impl CatalogActivationIntentV1 {
@@ -176,7 +177,21 @@ impl CatalogActivationIntentV1 {
             approval_id,
             preserves_serving_floor: true,
             retire_serving_versions_before: None,
+            verify_authorizing_capability: false,
         }
+    }
+
+    /// Requires verifying the authorizing capability row inside the write transaction.
+    #[must_use]
+    pub const fn with_authorizing_capability_check(mut self) -> Self {
+        self.verify_authorizing_capability = true;
+        self
+    }
+
+    /// Returns whether storage must re-check the authorizing capability inside the write tx.
+    #[must_use]
+    pub const fn verify_authorizing_capability(&self) -> bool {
+        self.verify_authorizing_capability
     }
 
     /// Overrides the serving-floor preservation and explicit floor-retirement policy.
@@ -376,6 +391,8 @@ pub enum CatalogActivationResult {
     BundleConflict,
     /// Retiring predecessor serving versions is blocked by non-terminal sagas or pending admissions.
     RetirementBlockedByPendingWork,
+    /// Transaction-current authorizing capability is absent, revoked, stale, or expired.
+    AuthorizationDenied,
 }
 
 /// Bounded immutable-bundle and active-pointer reads.

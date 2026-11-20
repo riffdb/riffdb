@@ -18,11 +18,18 @@ refresh secrets. It is declared once, in the contract, and every present and
 future display surface inherits it.
 
 `secret` is a contextual modifier: it is an ordinary identifier everywhere
-else, so a field *named* `secret` stays valid, and adopting the keyword is a
-compatible contract evolution. Only stored entity fields accept it — key
-fields, event fields, and command inputs cannot carry the classification by
-construction. A contract that never uses the keyword keeps its exact prior
-encoding and bundle hash.
+else, so a field *named* `secret` stays valid, and adopting the keyword on an
+existing field is a compatible contract evolution. Dropping `secret` from an
+existing field in a successor contract is incompatible (`RDB-K103`); copying or
+converting a secret field into a non-secret field during a `.riffm` migration
+requires an explicit `reveals` annotation (`set <field> reveals = <expr>` or
+`replace <old> with <new> using <conv> reveals`), and secret fields can never be
+copied into a primary key via `rekey`. Secret fields cannot be used in RiffQL
+aggregate group keys or measures, or in ordering/range predicates (`<`, `<=`,
+`>`, `>=`) in projected queries or aggregate measure filters. Only stored entity
+fields accept `secret` — key fields, event fields, and command inputs cannot
+carry the classification by construction. A contract that never uses the keyword
+keeps its exact prior encoding and bundle hash.
 
 ## The promise
 

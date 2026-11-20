@@ -35,6 +35,7 @@ enum CapabilityPermissionKindV1 {
   CAPABILITY_PERMISSION_KIND_SEEK_EVENT_STREAM_CONSUMER = 28;
   CAPABILITY_PERMISSION_KIND_WATCH_NAMED_QUERY = 29;
   CAPABILITY_PERMISSION_KIND_CONSUME_CONTEXTUAL_SUBSCRIPTION = 30;
+  CAPABILITY_PERMISSION_KIND_EXECUTE_SAGA = 35;
 }
 
 enum RevocationReasonCodeV1 {
@@ -67,6 +68,7 @@ message CapabilityPermissionV1 {
   optional bytes application_role_hash = 6;
   optional bytes reactive_module_hash = 7;
   optional string reactive_operation_name = 8;
+  optional string saga_name = 9;
 }
 
 message CapabilityPermissionsV1 {

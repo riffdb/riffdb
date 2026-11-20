@@ -2369,3 +2369,110 @@ fn backup_integrity_validation_detects_middle_byte_edit_with_restored_mtime() {
         .expect_err("middle-byte tamper with restored mtime must fail checksum validation");
     assert_eq!(err.kind(), StorageErrorKind::CorruptData);
 }
+
+#[test]
+fn deploy_rejects_revoked_capability_inside_write_transaction() {
+    use riffdb_contract_compiler::compile_contract_source;
+    use riffdb_storage_api::{
+        CatalogActivationIntentV1, CatalogActivationResult, CatalogAdministrationRepository,
+        StoredContractBundleV1,
+    };
+    use std::num::NonZeroU64;
+
+    let root = TestRoot::new("d10-deploy-in-tx-cap");
+    let db_path = root.join("deploy.redb");
+    let mut store = RedbStore::open(&db_path).expect("open store");
+    assert_eq!(
+        store
+            .initialize_database(database_id())
+            .expect("initialize database"),
+        DatabaseInitializationResult::Installed(database_id())
+    );
+    let digest_key = DigestKeyId::new(1).expect("digest key");
+    let inputs = StartupValidationInputs::new(
+        Timestamp::new(100, 0).expect("ts"),
+        ReadableCapabilityDigestInventory::new(vec![ReadableDigestKey::v1(digest_key)])
+            .expect("capability inventory"),
+        ReadableIdempotencyDigestInventory::new(vec![ReadableDigestKey::v1(digest_key)])
+            .expect("idempotency inventory"),
+    );
+    let mut session = store
+        .begin_structural_evidence(inputs)
+        .expect("begin validation");
+    let db_id = session.database_id();
+    let session_id = session.open_session_id();
+    let limit = EvidencePageLimit::new(64).expect("page limit");
+    let mut structural = StructuralEvidenceCursor::start(db_id, session_id);
+    let structural_end = loop {
+        match session
+            .read_structural_evidence(structural, limit)
+            .expect("structural evidence")
+        {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                assert!(findings.is_empty());
+                structural = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (catalog, historical_end) = validate_catalog_history(&mut session)
+        .expect("catalog history")
+        .into_parts();
+    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
+    let StructuralOpenOutcome::Clean(opened) = session
+        .finish(structural_end, historical_end)
+        .expect("finish startup")
+    else {
+        panic!("fresh store must open cleanly");
+    };
+    let (_, _, _, dormant) = opened.into_parts();
+    let mut ports = dormant
+        .into_operational_after_catalog_validation()
+        .expect("open operational ports");
+    let bundle = compile_contract_source(
+        r#"
+contract DeployAuthCheck version 1 {
+  entity Widget {
+    key (org_id: uuid, widget_id: uuid)
+    field label: string<64>
+  }
+  aggregate Widgets {
+    root Widget
+    partition_by org_id
+    conflict_key (org_id, widget_id)
+  }
+}
+"#,
+    )
+    .expect("compile contract");
+    let stored = StoredContractBundleV1::new(
+        bundle.lineage().clone(),
+        bundle.contract_version(),
+        bundle.bundle_hash(),
+        bundle.canonical_bytes().to_vec(),
+    )
+    .expect("stored bundle");
+    let principal = AuditPrincipalV1::new(
+        ActorId::new("revoked-deployer").expect("actor"),
+        ActorKind::Human,
+        CapabilityId::from_unix_milliseconds_and_random(9, [0x99; 10]).expect("cap id"),
+        NonZeroU64::new(1).expect("revision"),
+    );
+    let intent = CatalogActivationIntentV1::new(
+        None,
+        stored,
+        RequestId::from_unix_milliseconds_and_random(10, [0xAA; 10]).expect("req id"),
+        principal,
+        Timestamp::new(100, 0).expect("ts"),
+        None,
+    )
+    .with_authorizing_capability_check();
+    let result = ports
+        .activate_catalog(&intent)
+        .expect("deploy must return typed refusal rather than storage error");
+    assert_eq!(
+        result,
+        CatalogActivationResult::AuthorizationDenied,
+        "deploy with absent/revoked capability must fail closed inside write tx (D-10)"
+    );
+}

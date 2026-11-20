@@ -897,11 +897,11 @@ fn compile_application_role_inner(
                 .ok_or_else(|| {
                     ApplicationRoleError::new(ApplicationRoleErrorKind::UnknownOperation)
                 })?;
+            let mut requires_row_policy = false;
             for cmd_id in role_schema.commands() {
                 let step_cmd = contract.command(*cmd_id).ok_or_else(|| {
                     ApplicationRoleError::new(ApplicationRoleErrorKind::UnknownOperation)
                 })?;
-                let mut requires_row_policy = false;
                 for binding in step_cmd.bindings() {
                     let operations: &[RowPolicyOperationV1] = match binding.mode() {
                         BindingMode::Read => &[RowPolicyOperationV1::Read],
@@ -929,14 +929,16 @@ fn compile_application_role_inner(
                         .iter()
                         .any(|policy| policy.entity() == binding.entity_type());
                 }
-                let permission =
-                    CapabilityPermissionV1::InvokeCommand(lineage.clone(), step_cmd.command_id());
-                if !bound_permissions.contains(&permission) {
-                    bound_permissions.push(permission.clone());
-                }
-                if !requires_row_policy && !permissions.contains(&permission) {
-                    permissions.push(permission);
-                }
+            }
+            let saga_name = riffdb_types::SagaName::new(saga_plan.name()).map_err(|_| {
+                ApplicationRoleError::new(ApplicationRoleErrorKind::ContractMismatch)
+            })?;
+            let permission = CapabilityPermissionV1::ExecuteSaga(lineage.clone(), saga_name);
+            if !bound_permissions.contains(&permission) {
+                bound_permissions.push(permission.clone());
+            }
+            if !requires_row_policy && !permissions.contains(&permission) {
+                permissions.push(permission);
             }
             operations.push(ApplicationRoleOperation {
                 kind: ApplicationRoleOperationKind::Command,
@@ -988,6 +990,13 @@ fn compile_application_role_inner(
                     ApplicationRoleErrorKind::UnknownOperation,
                 ));
             }
+            let requires_row_policy = require_reactive_operation_policy_coverage(
+                contract,
+                &selected_policies,
+                modules,
+                module,
+                operation.plan(),
+            )?;
             let permission = match expected_kind {
                 ApplicationRoleOperationKind::EventStream => {
                     CapabilityPermissionV1::ConsumeEventStream(
@@ -1014,11 +1023,12 @@ fn compile_application_role_inner(
                     unreachable!("reactive loop kind")
                 }
             };
-            // Reactive plans can disclose or hydrate protected rows. WP-572
-            // owns their shared pre-shape enforcement, so a policy-bearing
-            // contract cannot receive reactive execution authority early.
+            // Reactive plans can disclose or hydrate protected rows. Any
+            // reactive operation touching a policy-protected anchor/entity
+            // must be covered by the role's selected row policies and is
+            // withheld from unbound grants.
             bound_permissions.push(permission.clone());
-            if contract.row_policies().is_empty() {
+            if !requires_row_policy && contract.row_policies().is_empty() {
                 permissions.push(permission);
             }
             operations.push(ApplicationRoleOperation {
@@ -1707,6 +1717,140 @@ fn collect_operand_fact_name(source: &RowPolicyValueSourceV1, names: &mut BTreeS
     if let RowPolicyValueSourceV1::PrincipalFact(name) = source {
         names.insert(name.clone());
     }
+}
+
+fn require_reactive_operation_policy_coverage(
+    contract: &ContractBundle,
+    selected: &SelectedPolicyMap<'_>,
+    modules: &[QueryModule],
+    reactive_module: &ReactiveModulePlanV1,
+    plan: &ReactiveOperationPlanV1,
+) -> Result<bool, ApplicationRoleError> {
+    match plan {
+        ReactiveOperationPlanV1::Stream { events, .. } => {
+            require_reactive_events_policy_coverage(contract, selected, events)
+        }
+        ReactiveOperationPlanV1::Watch { query, .. } => {
+            require_reactive_query_policy_coverage(contract, selected, modules, query)
+        }
+        ReactiveOperationPlanV1::Subscription {
+            stream_name,
+            stream_hash,
+            hydrations,
+            ..
+        } => {
+            let stream_op = reactive_module
+                .operation(stream_name.as_str())
+                .filter(|operation| operation.identity() == *stream_hash)
+                .ok_or_else(|| {
+                    ApplicationRoleError::new(ApplicationRoleErrorKind::UnknownOperation)
+                })?;
+            let ReactiveOperationPlanV1::Stream { events, .. } = stream_op.plan() else {
+                return Err(ApplicationRoleError::new(
+                    ApplicationRoleErrorKind::UnknownOperation,
+                ));
+            };
+            let mut requires_row_policy =
+                require_reactive_events_policy_coverage(contract, selected, events)?;
+            for hydration in hydrations {
+                requires_row_policy |=
+                    require_reactive_query_policy_coverage(contract, selected, modules, hydration)?;
+            }
+            Ok(requires_row_policy)
+        }
+    }
+}
+
+fn require_reactive_events_policy_coverage(
+    contract: &ContractBundle,
+    selected: &SelectedPolicyMap<'_>,
+    events: &[riffdb_query_ir::ReactiveEventV1],
+) -> Result<bool, ApplicationRoleError> {
+    let mut requires_row_policy = false;
+    for event in events {
+        let declared_event = contract
+            .schema()
+            .events()
+            .iter()
+            .find(|candidate| candidate.id() == event.internal_id())
+            .ok_or_else(|| ApplicationRoleError::new(ApplicationRoleErrorKind::ContractMismatch))?;
+        if let Some(anchor) = declared_event.policy_anchor() {
+            require_policy_operation(
+                contract,
+                selected,
+                anchor.source_entity(),
+                RowPolicyOperationV1::Read,
+            )?;
+            requires_row_policy |= contract
+                .row_policies()
+                .policies()
+                .iter()
+                .any(|policy| policy.entity() == anchor.source_entity());
+        }
+    }
+    Ok(requires_row_policy)
+}
+
+fn require_reactive_query_policy_coverage(
+    contract: &ContractBundle,
+    selected: &SelectedPolicyMap<'_>,
+    modules: &[QueryModule],
+    dependency: &riffdb_query_ir::ReactiveQueryDependencyV1,
+) -> Result<bool, ApplicationRoleError> {
+    let module = modules
+        .iter()
+        .find(|candidate| candidate.identity() == dependency.module_hash())
+        .ok_or_else(|| ApplicationRoleError::new(ApplicationRoleErrorKind::ModuleMismatch))?;
+    let query = module
+        .query(dependency.query_name())
+        .filter(|candidate| candidate.plan().identity() == dependency.plan_hash())
+        .ok_or_else(|| ApplicationRoleError::new(ApplicationRoleErrorKind::UnknownOperation))?;
+    let mut requires_row_policy = false;
+    for access in query.plan().authorization() {
+        let Some(entity) = contract
+            .schema()
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == access.entity())
+        else {
+            if let Some(projection) = contract
+                .projections()
+                .iter()
+                .find(|projection| projection.name() == access.entity())
+            {
+                if let Some(source_event) = contract
+                    .schema()
+                    .events()
+                    .iter()
+                    .find(|event| event.id() == projection.source_event())
+                    && let Some(anchor) = source_event.policy_anchor()
+                {
+                    require_policy_operation(
+                        contract,
+                        selected,
+                        anchor.source_entity(),
+                        RowPolicyOperationV1::Read,
+                    )?;
+                    requires_row_policy |= contract
+                        .row_policies()
+                        .policies()
+                        .iter()
+                        .any(|policy| policy.entity() == anchor.source_entity());
+                }
+                continue;
+            }
+            return Err(ApplicationRoleError::new(
+                ApplicationRoleErrorKind::ContractMismatch,
+            ));
+        };
+        require_policy_operation(contract, selected, entity.id(), RowPolicyOperationV1::Read)?;
+        requires_row_policy |= contract
+            .row_policies()
+            .policies()
+            .iter()
+            .any(|policy| policy.entity() == entity.id());
+    }
+    Ok(requires_row_policy)
 }
 
 fn require_policy_operation(

@@ -176,3 +176,42 @@ fn secret_output_requirement_limit_fails_at_the_excess_declaration() {
         "session.token_hash"
     );
 }
+
+#[test]
+fn secret_fields_are_rejected_in_aggregates_and_range_filters() {
+    let min_secret = r#"query MinSecret($org: Session.org_id) {
+    many sessions from Session where org_id == $org order by session_id asc take 10
+    aggregate summary from sessions { min(token_hash) as smallest }
+    return Found { summary: summary { smallest } }
+    outcomes Found
+}"#;
+    let diagnostics = resolve(min_secret).expect_err("min(secret) must fail");
+    assert_eq!(
+        diagnostics.as_slice()[0].code(),
+        QueryDiagnosticCode::SecretOutputDeclaration
+    );
+
+    let group_by_secret = r#"query GroupBySecret($org: Session.org_id) {
+    many sessions from Session where org_id == $org order by session_id asc take 10
+    aggregate summary from sessions { group by token_hash count() as total }
+    return Found { summary: summary { token_hash total } }
+    outcomes Found
+}"#;
+    let diagnostics = resolve(group_by_secret).expect_err("group by secret must fail");
+    assert_eq!(
+        diagnostics.as_slice()[0].code(),
+        QueryDiagnosticCode::SecretOutputDeclaration
+    );
+
+    let range_filter_secret = r#"query RangeFilterSecret($org: Session.org_id, $probe: Session.token_hash) {
+    many sessions from Session where org_id == $org order by session_id asc take 10
+    aggregate summary from sessions { count() where token_hash < $probe as below }
+    return Found { summary: summary { below } }
+    outcomes Found
+}"#;
+    let diagnostics = resolve(range_filter_secret).expect_err("secret range filter must fail");
+    assert_eq!(
+        diagnostics.as_slice()[0].code(),
+        QueryDiagnosticCode::SecretOutputDeclaration
+    );
+}

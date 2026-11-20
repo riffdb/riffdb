@@ -127,8 +127,8 @@ fn primary_fence_durable_grant_refuses_parameter_role_scope_and_unknown_tags() {
         match case {
             0 => permissions[1].contract_lineage = Some("Foreign".into()),
             1 => permissions[1].stable_id = Some(1),
-            2 => permissions[1].kind = 35,
-            3 => grant.approval_required = vec![35],
+            2 => permissions[1].kind = 36,
+            3 => grant.approval_required = vec![36],
             4 => grant.tenant_scope = scoped.tenant_scope.clone(),
             5 => grant.partition_scope = scoped.partition_scope.clone(),
             6 => permissions.insert(

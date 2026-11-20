@@ -61,11 +61,13 @@ fn permission_to_proto(value: &CapabilityPermissionV1) -> wire::CapabilityPermis
         application_role_hash,
         reactive_module_hash,
         reactive_operation_name,
+        saga_name,
     ) = match value {
-        Unparameterized(_) => (None, None, None, None, None, None, None),
+        Unparameterized(_) => (None, None, None, None, None, None, None, None),
         ExplainCommand(lineage, id) | InvokeCommand(lineage, id) => (
             Some(lineage.as_str().to_owned()),
             Some(id.get()),
+            None,
             None,
             None,
             None,
@@ -80,6 +82,7 @@ fn permission_to_proto(value: &CapabilityPermissionV1) -> wire::CapabilityPermis
             None,
             None,
             None,
+            None,
         ),
         ScanIndex(lineage, id) => (
             Some(lineage.as_str().to_owned()),
@@ -89,10 +92,12 @@ fn permission_to_proto(value: &CapabilityPermissionV1) -> wire::CapabilityPermis
             None,
             None,
             None,
+            None,
         ),
         QueryProjection(lineage, id) | ReadProjectionStatus(lineage, id) => (
             Some(lineage.as_str().to_owned()),
             Some(id.get()),
+            None,
             None,
             None,
             None,
@@ -108,6 +113,7 @@ fn permission_to_proto(value: &CapabilityPermissionV1) -> wire::CapabilityPermis
             None,
             None,
             None,
+            None,
         ),
         CapabilityPermissionV1::ApplicationRoleIdentity(hash) => (
             None,
@@ -115,6 +121,7 @@ fn permission_to_proto(value: &CapabilityPermissionV1) -> wire::CapabilityPermis
             None,
             None,
             Some(hash.as_bytes().to_vec()),
+            None,
             None,
             None,
         ),
@@ -126,9 +133,11 @@ fn permission_to_proto(value: &CapabilityPermissionV1) -> wire::CapabilityPermis
             None,
             None,
             None,
+            None,
         ),
         CapabilityPermissionV1::InstallApplication(lineage) => (
             Some(lineage.as_str().to_owned()),
+            None,
             None,
             None,
             None,
@@ -147,6 +156,17 @@ fn permission_to_proto(value: &CapabilityPermissionV1) -> wire::CapabilityPermis
             None,
             Some(hash.as_bytes().to_vec()),
             Some(name.as_str().to_owned()),
+            None,
+        ),
+        CapabilityPermissionV1::ExecuteSaga(lineage, name) => (
+            Some(lineage.as_str().to_owned()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(name.as_str().to_owned()),
         ),
     };
     wire::CapabilityPermissionV1 {
@@ -158,6 +178,7 @@ fn permission_to_proto(value: &CapabilityPermissionV1) -> wire::CapabilityPermis
         application_role_hash,
         reactive_module_hash,
         reactive_operation_name,
+        saga_name,
     }
 }
 
@@ -176,17 +197,20 @@ fn permission_from_proto(
         value.application_role_hash,
         value.reactive_module_hash,
         value.reactive_operation_name,
+        value.saga_name,
     ) {
-        (None, None, None, None, None, None, None) => PermissionParameter::None,
-        (Some(lineage), None, None, None, None, None, None) => {
+        (None, None, None, None, None, None, None, None) => PermissionParameter::None,
+        (Some(lineage), None, None, None, None, None, None, None) => {
             ContractLineage::new(lineage).map_err(|_| DurableCodecError::corrupt())?;
             PermissionParameter::Lineage
         }
-        (Some(lineage), Some(id), None, None, None, None, None) => PermissionParameter::StableId(
-            ContractLineage::new(lineage).map_err(|_| DurableCodecError::corrupt())?,
-            id,
-        ),
-        (Some(lineage), None, Some(hash), Some(name), None, None, None) => {
+        (Some(lineage), Some(id), None, None, None, None, None, None) => {
+            PermissionParameter::StableId(
+                ContractLineage::new(lineage).map_err(|_| DurableCodecError::corrupt())?,
+                id,
+            )
+        }
+        (Some(lineage), None, Some(hash), Some(name), None, None, None, None) => {
             let hash: [u8; 32] = hash.try_into().map_err(|_| DurableCodecError::corrupt())?;
             PermissionParameter::NamedQuery(
                 ContractLineage::new(lineage).map_err(|_| DurableCodecError::corrupt())?,
@@ -194,16 +218,22 @@ fn permission_from_proto(
                 QueryOperationName::new(name).map_err(|_| DurableCodecError::corrupt())?,
             )
         }
-        (None, None, None, None, Some(hash), None, None) => {
+        (None, None, None, None, Some(hash), None, None, None) => {
             let hash: [u8; 32] = hash.try_into().map_err(|_| DurableCodecError::corrupt())?;
             PermissionParameter::ApplicationRole(ApplicationRoleHash::from_bytes(hash))
         }
-        (Some(lineage), None, None, None, None, Some(hash), Some(name)) => {
+        (Some(lineage), None, None, None, None, Some(hash), Some(name), None) => {
             let hash: [u8; 32] = hash.try_into().map_err(|_| DurableCodecError::corrupt())?;
             PermissionParameter::ReactiveOperation(
                 ContractLineage::new(lineage).map_err(|_| DurableCodecError::corrupt())?,
                 ReactiveModuleHash::from_bytes(hash),
                 ReactiveOperationName::new(name).map_err(|_| DurableCodecError::corrupt())?,
+            )
+        }
+        (Some(lineage), None, None, None, None, None, None, Some(name)) => {
+            PermissionParameter::Saga(
+                ContractLineage::new(lineage).map_err(|_| DurableCodecError::corrupt())?,
+                riffdb_types::SagaName::new(name).map_err(|_| DurableCodecError::corrupt())?,
             )
         }
         _ => return Err(DurableCodecError::corrupt()),
@@ -296,6 +326,9 @@ fn permission_from_proto(
         ) => Ok(CapabilityPermissionV1::ConsumeContextualSubscription(
             lineage, hash, name,
         )),
+        (CapabilityPermissionKindV1::ExecuteSaga, PermissionParameter::Saga(lineage, name)) => {
+            Ok(CapabilityPermissionV1::ExecuteSaga(lineage, name))
+        }
         (kind, PermissionParameter::None) => {
             grant_result(CapabilityPermissionV1::unparameterized(kind))
         }
@@ -305,7 +338,8 @@ fn permission_from_proto(
             | PermissionParameter::Lineage
             | PermissionParameter::NamedQuery(..)
             | PermissionParameter::ApplicationRole(..)
-            | PermissionParameter::ReactiveOperation(..),
+            | PermissionParameter::ReactiveOperation(..)
+            | PermissionParameter::Saga(..),
         ) => Err(DurableCodecError::corrupt()),
     }
 }
@@ -317,6 +351,7 @@ enum PermissionParameter {
     NamedQuery(ContractLineage, QueryModuleHash, QueryOperationName),
     ApplicationRole(ApplicationRoleHash),
     ReactiveOperation(ContractLineage, ReactiveModuleHash, ReactiveOperationName),
+    Saga(ContractLineage, riffdb_types::SagaName),
 }
 
 fn permissions_to_proto(value: &CapabilityPermissionsV1) -> wire::CapabilityPermissionsV1 {

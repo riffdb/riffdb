@@ -2399,6 +2399,7 @@ fn unavailable_tool() -> McpError {
 fn valid_named_query_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
+        && !name.starts_with("riffdb_")
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && name
             .bytes()

@@ -503,3 +503,86 @@ contract SecretEvent version 1 {
         SecretRevealDestinationV1::EventField { .. }
     ));
 }
+
+#[test]
+fn successor_dropping_secret_is_incompatible_and_migration_copy_requires_reveals() {
+    let v1_source = r#"
+contract SecretLifecycle version 1 {
+  entity Account {
+    key (org_id: uuid, account_id: uuid)
+    field secret api_token: string<128>
+  }
+  aggregate Accounts {
+    root Account
+    partition_by org_id
+    conflict_key (org_id, account_id)
+  }
+}
+"#;
+    let v2_drop_secret = r#"
+contract SecretLifecycle version 2 {
+  entity Account {
+    key (org_id: uuid, account_id: uuid)
+    field api_token: string<128>
+  }
+  aggregate Accounts {
+    root Account
+    partition_by org_id
+    conflict_key (org_id, account_id)
+  }
+}
+"#;
+    let v1 = compile_contract_source(v1_source).expect("compile v1");
+    let v2_dropped = riffdb_contract_compiler::compile_contract_successor(v2_drop_secret, &v1)
+        .expect("compile v2 successor");
+    assert_eq!(
+        v2_dropped.compatibility().overall(),
+        riffdb_contract_ir::CompatibilityClass::Incompatible,
+        "dropping secret from an existing field must be incompatible (D-14)"
+    );
+
+    let v2_copy_source = r#"
+contract SecretLifecycle version 2 {
+  entity Account {
+    key (org_id: uuid, account_id: uuid)
+    field secret api_token: string<128>
+    field token_copy: string<128>
+  }
+  aggregate Accounts {
+    root Account
+    partition_by org_id
+    conflict_key (org_id, account_id)
+  }
+}
+"#;
+    let v2_copy = riffdb_contract_compiler::compile_contract_successor(v2_copy_source, &v1)
+        .expect("compile v2 copy target");
+
+    let unannotated_migration = r#"
+migration SecretLifecycle from 1 to 2 {
+  transform Account {
+    set token_copy = old.api_token
+  }
+}
+"#;
+    let err =
+        riffdb_contract_compiler::compile_migration_source(unannotated_migration, &v1, &v2_copy)
+            .expect_err("copying secret into non-secret without reveals must fail (F-172)");
+    assert!(
+        err.semantic()
+            .expect("semantic")
+            .as_slice()
+            .iter()
+            .any(|diag| diag.code().as_str() == "RDB-C046")
+    );
+
+    let explicit_migration = r#"
+migration SecretLifecycle from 1 to 2 {
+  transform Account {
+    set token_copy reveals = old.api_token
+  }
+}
+"#;
+    riffdb_contract_compiler::compile_migration_source(explicit_migration, &v1, &v2_copy)
+        .expect("explicit reveals annotation compiles");
+}

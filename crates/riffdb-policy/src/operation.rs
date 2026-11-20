@@ -1022,6 +1022,11 @@ enum OperationKind {
         command_id: CommandId,
         tenant_scope: OperationTenantScope,
     },
+    ExecuteSaga {
+        lineage: ContractLineage,
+        saga_name: riffdb_types::SagaName,
+        tenant_scope: OperationTenantScope,
+    },
     ResolveCommandOutcome {
         lineage: ContractLineage,
         version: ContractVersion,
@@ -1278,6 +1283,18 @@ impl OperationRequest {
         Self(OperationKind::ResolveCommandOutcomePreLookup {
             lineage,
             command_id,
+            tenant_scope: OperationTenantScope::grammar_v1_global(),
+        })
+    }
+
+    /// Constructs a saga admission/inspection authorization request requiring
+    /// `ExecuteSaga(lineage, saga_name)` without requiring direct `InvokeCommand`
+    /// on the saga's internal execution-role commands.
+    #[must_use]
+    pub const fn execute_saga(lineage: ContractLineage, saga_name: riffdb_types::SagaName) -> Self {
+        Self(OperationKind::ExecuteSaga {
+            lineage,
+            saga_name,
             tenant_scope: OperationTenantScope::grammar_v1_global(),
         })
     }
@@ -1752,7 +1769,9 @@ impl OperationRequest {
             OperationKind::DeployContract { .. } => ServiceOperationV1::DeployContract,
             OperationKind::GetActiveContract => ServiceOperationV1::GetActiveContract,
             OperationKind::GetContractVersion { .. } => ServiceOperationV1::GetContractVersion,
-            OperationKind::ExecuteCommand { .. } => ServiceOperationV1::ExecuteCommand,
+            OperationKind::ExecuteCommand { .. } | OperationKind::ExecuteSaga { .. } => {
+                ServiceOperationV1::ExecuteCommand
+            }
             OperationKind::ResolveCommandOutcomePreLookup { .. }
             | OperationKind::ResolveCommandOutcome { .. } => {
                 ServiceOperationV1::ResolveCommandOutcome
@@ -1956,6 +1975,12 @@ impl OperationRequest {
                 lineage.clone(),
                 *command_id,
             )),
+            OperationKind::ExecuteSaga {
+                lineage, saga_name, ..
+            } => PermissionRequirement::Exact(CapabilityPermissionV1::ExecuteSaga(
+                lineage.clone(),
+                saga_name.clone(),
+            )),
             OperationKind::GetEntity {
                 lineage,
                 entity_type_id,
@@ -2064,6 +2089,7 @@ impl OperationRequest {
             | OperationKind::GetEntity { scope, .. }
             | OperationKind::InspectVectorState { scope, .. } => Some(&scope.tenant_scope),
             OperationKind::ResolveCommandOutcomePreLookup { tenant_scope, .. }
+            | OperationKind::ExecuteSaga { tenant_scope, .. }
             | OperationKind::ScanIndex { tenant_scope, .. }
             | OperationKind::QueryProjection { tenant_scope, .. } => Some(tenant_scope),
             OperationKind::GetCommit { .. }
@@ -2308,6 +2334,7 @@ impl OperationRequest {
     pub(crate) const fn output_classification(&self) -> OutputClassification {
         match &self.0 {
             OperationKind::ExecuteCommand { .. }
+            | OperationKind::ExecuteSaga { .. }
             | OperationKind::ResolveCommandOutcomePreLookup { .. }
             | OperationKind::ResolveCommandOutcome { .. }
             | OperationKind::GetEntity { .. }

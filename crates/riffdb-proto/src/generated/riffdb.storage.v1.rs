@@ -849,6 +849,8 @@ pub struct CapabilityPermissionV1 {
     pub reactive_module_hash: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(string, optional, tag = "8")]
     pub reactive_operation_name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "9")]
+    pub saga_name: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CapabilityPermissionsV1 {
@@ -1029,6 +1031,7 @@ pub enum CapabilityPermissionKindV1 {
     CapabilityPermissionKindSeekEventStreamConsumer = 28,
     CapabilityPermissionKindWatchNamedQuery = 29,
     CapabilityPermissionKindConsumeContextualSubscription = 30,
+    CapabilityPermissionKindExecuteSaga = 35,
 }
 impl CapabilityPermissionKindV1 {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1127,6 +1130,9 @@ impl CapabilityPermissionKindV1 {
             Self::CapabilityPermissionKindConsumeContextualSubscription => {
                 "CAPABILITY_PERMISSION_KIND_CONSUME_CONTEXTUAL_SUBSCRIPTION"
             }
+            Self::CapabilityPermissionKindExecuteSaga => {
+                "CAPABILITY_PERMISSION_KIND_EXECUTE_SAGA"
+            }
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1221,6 +1227,9 @@ impl CapabilityPermissionKindV1 {
             }
             "CAPABILITY_PERMISSION_KIND_CONSUME_CONTEXTUAL_SUBSCRIPTION" => {
                 Some(Self::CapabilityPermissionKindConsumeContextualSubscription)
+            }
+            "CAPABILITY_PERMISSION_KIND_EXECUTE_SAGA" => {
+                Some(Self::CapabilityPermissionKindExecuteSaga)
             }
             _ => None,
         }

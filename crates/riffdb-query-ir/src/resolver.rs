@@ -1730,6 +1730,14 @@ impl<'a> Resolver<'a> {
                 "unknown aggregate source field",
             )
         })?;
+        if field.is_secret() {
+            return Err(self.diagnostic(
+                QueryDiagnosticCode::SecretOutputDeclaration,
+                span,
+                vec![source.entity.name().to_owned(), field_name.clone()],
+                "secret field cannot be used in an aggregate group key or measure",
+            ));
+        }
         self.push_map(
             span,
             SourceSymbolKind::Field,
@@ -1824,15 +1832,31 @@ impl<'a> Resolver<'a> {
                         ));
                     }
                 };
-                if entity.field(field_name).is_none() {
+                let Some(field) = entity.field(field_name) else {
                     return Err(self.diagnostic(
                         QueryDiagnosticCode::UnknownSymbol,
                         left.span,
                         vec![entity.name().to_owned(), field_name.clone()],
                         "unknown aggregate filter field",
                     ));
-                }
+                };
                 let op = self.lower_predicate_operator(operator.value, operator.span)?;
+                if field.is_secret()
+                    && matches!(
+                        op,
+                        QueryPredicateOperator::Less
+                            | QueryPredicateOperator::LessEqual
+                            | QueryPredicateOperator::Greater
+                            | QueryPredicateOperator::GreaterEqual
+                    )
+                {
+                    return Err(self.diagnostic(
+                        QueryDiagnosticCode::SecretOutputDeclaration,
+                        operator.span,
+                        vec![entity.name().to_owned(), field_name.clone()],
+                        "range predicate on a secret field is forbidden",
+                    ));
+                }
                 let rhs = self.lower_predicate_value(&right.value, right.span)?;
                 let pred = QueryPredicate::checked(field_name.clone(), op, rhs)
                     .ok_or_else(|| self.aggregate_invariant(span))?;

@@ -653,7 +653,7 @@ messages
   riffdb.storage.v1.CapabilityMigrationGrantExtensionV1 fields=2
     1 contract_lineages repeated string
     2 approval_required optional bool
-  riffdb.storage.v1.CapabilityPermissionV1 fields=8
+  riffdb.storage.v1.CapabilityPermissionV1 fields=9
     1 kind optional .riffdb.storage.v1.CapabilityPermissionKindV1
     2 contract_lineage optional string proto3-optional oneof=_contract_lineage
     3 stable_id optional uint32 proto3-optional oneof=_stable_id
@@ -662,6 +662,7 @@ messages
     6 application_role_hash optional bytes proto3-optional oneof=_application_role_hash
     7 reactive_module_hash optional bytes proto3-optional oneof=_reactive_module_hash
     8 reactive_operation_name optional string proto3-optional oneof=_reactive_operation_name
+    9 saga_name optional string proto3-optional oneof=_saga_name
   riffdb.storage.v1.CapabilityPermissionsV1 fields=1
     1 values repeated .riffdb.storage.v1.CapabilityPermissionV1
   riffdb.storage.v1.CapabilityRecordV1 fields=14
@@ -2220,7 +2221,7 @@ messages
   riffdb.v1.CapabilityIdentity fields=2
     1 capability_id optional bytes
     2 revision optional uint64
-  riffdb.v1.CapabilityPermission fields=34
+  riffdb.v1.CapabilityPermission fields=35
     1 validate_contract optional .riffdb.v1.Unit oneof=permission
     2 read_contract optional .riffdb.v1.Unit oneof=permission
     3 explain_command optional .riffdb.v1.LineageScopedStableId oneof=permission
@@ -2255,6 +2256,7 @@ messages
     32 inspect_vector_state optional .riffdb.v1.Unit oneof=permission
     33 replicate_changelog optional .riffdb.v1.Unit oneof=permission
     34 fence_replication_primary optional .riffdb.v1.Unit oneof=permission
+    35 execute_saga optional .riffdb.v1.SagaPermission oneof=permission
   riffdb.v1.CapabilityPrincipalFact fields=2
     1 name optional string
     2 value optional .riffdb.v1.Value
@@ -3286,6 +3288,9 @@ messages
     1 revoked optional .riffdb.v1.CapabilityTransition oneof=result
     2 already_revoked optional .riffdb.v1.CapabilityTransition oneof=result
     3 capability_not_found optional .riffdb.v1.Unit oneof=result
+  riffdb.v1.SagaPermission fields=2
+    1 contract_lineage optional string
+    2 saga_name optional string
   riffdb.v1.ScanCommitsRequest fields=3
     1 request_id optional bytes
     2 page optional .riffdb.v1.PageRequest
@@ -3681,7 +3686,7 @@ enums
     0 CAPABILITY_APPLICATION_REIMPORT_SCOPE_UNSPECIFIED
     1 CAPABILITY_APPLICATION_REIMPORT_SCOPE_PRINCIPAL_FILTERED
     2 CAPABILITY_APPLICATION_REIMPORT_SCOPE_WHOLE_APPLICATION
-  riffdb.storage.v1.CapabilityPermissionKindV1 values=30
+  riffdb.storage.v1.CapabilityPermissionKindV1 values=31
     0 CAPABILITY_PERMISSION_KIND_UNSPECIFIED
     1 CAPABILITY_PERMISSION_KIND_VALIDATE_CONTRACT
     2 CAPABILITY_PERMISSION_KIND_READ_CONTRACT
@@ -3712,6 +3717,7 @@ enums
     28 CAPABILITY_PERMISSION_KIND_SEEK_EVENT_STREAM_CONSUMER
     29 CAPABILITY_PERMISSION_KIND_WATCH_NAMED_QUERY
     30 CAPABILITY_PERMISSION_KIND_CONSUME_CONTEXTUAL_SUBSCRIPTION
+    35 CAPABILITY_PERMISSION_KIND_EXECUTE_SAGA
   riffdb.storage.v1.CapabilityRowPolicyOperationV1 values=5
     0 CAPABILITY_ROW_POLICY_OPERATION_UNSPECIFIED
     1 CAPABILITY_ROW_POLICY_OPERATION_READ
@@ -4032,7 +4038,7 @@ enums
     0 CAPABILITY_CREATE_MODE_UNSPECIFIED
     1 CAPABILITY_CREATE_MODE_NORMAL
     2 CAPABILITY_CREATE_MODE_BOOTSTRAP
-  riffdb.v1.CapabilityPermissionKind values=35
+  riffdb.v1.CapabilityPermissionKind values=36
     0 CAPABILITY_PERMISSION_KIND_UNSPECIFIED
     1 CAPABILITY_PERMISSION_KIND_VALIDATE_CONTRACT
     2 CAPABILITY_PERMISSION_KIND_READ_CONTRACT
@@ -4068,6 +4074,7 @@ enums
     32 CAPABILITY_PERMISSION_KIND_INSPECT_VECTOR_STATE
     33 CAPABILITY_PERMISSION_KIND_REPLICATE_CHANGELOG
     34 CAPABILITY_PERMISSION_KIND_FENCE_REPLICATION_PRIMARY
+    35 CAPABILITY_PERMISSION_KIND_EXECUTE_SAGA
   riffdb.v1.CapabilityRowPolicyOperation values=5
     0 CAPABILITY_ROW_POLICY_OPERATION_UNSPECIFIED
     1 CAPABILITY_ROW_POLICY_OPERATION_READ

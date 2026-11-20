@@ -675,6 +675,18 @@ fn compare_schema(
             .iter()
             .map(|field| field.id())
             .collect::<BTreeSet<_>>();
+        for field in entity.record().fields() {
+            if old_fields.contains(&field.id())
+                && parent.is_secret_field(old.id(), field.id())
+                && !next.is_secret_field(entity.id(), field.id())
+            {
+                add(
+                    findings,
+                    CompatibilityCode::TypeChange,
+                    format!("{path}/field:{}", field.id().get()),
+                );
+            }
+        }
         let optional_fields = entity
             .record()
             .fields()

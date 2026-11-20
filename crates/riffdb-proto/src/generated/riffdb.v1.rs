@@ -140,6 +140,13 @@ pub struct StatsResponse {
     pub replication: ::core::option::Option<ReplicationStatistics>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SagaPermission {
+    #[prost(string, tag = "1")]
+    pub contract_lineage: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub saga_name: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LineageScopedStableId {
     #[prost(string, tag = "1")]
     pub contract_lineage: ::prost::alloc::string::String,
@@ -168,7 +175,7 @@ pub struct ReactiveOperationPermission {
 pub struct CapabilityPermission {
     #[prost(
         oneof = "capability_permission::Permission",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35"
     )]
     pub permission: ::core::option::Option<capability_permission::Permission>,
 }
@@ -244,6 +251,8 @@ pub mod capability_permission {
         ReplicateChangelog(super::Unit),
         #[prost(message, tag = "34")]
         FenceReplicationPrimary(super::Unit),
+        #[prost(message, tag = "35")]
+        ExecuteSaga(super::SagaPermission),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1513,6 +1522,7 @@ pub enum CapabilityPermissionKind {
     InspectVectorState = 32,
     ReplicateChangelog = 33,
     FenceReplicationPrimary = 34,
+    ExecuteSaga = 35,
 }
 impl CapabilityPermissionKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1568,6 +1578,7 @@ impl CapabilityPermissionKind {
             Self::FenceReplicationPrimary => {
                 "CAPABILITY_PERMISSION_KIND_FENCE_REPLICATION_PRIMARY"
             }
+            Self::ExecuteSaga => "CAPABILITY_PERMISSION_KIND_EXECUTE_SAGA",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1646,6 +1657,7 @@ impl CapabilityPermissionKind {
             "CAPABILITY_PERMISSION_KIND_FENCE_REPLICATION_PRIMARY" => {
                 Some(Self::FenceReplicationPrimary)
             }
+            "CAPABILITY_PERMISSION_KIND_EXECUTE_SAGA" => Some(Self::ExecuteSaga),
             _ => None,
         }
     }

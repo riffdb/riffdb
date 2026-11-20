@@ -665,3 +665,291 @@ fn role_identity_and_authority_fail_closed_on_substitution() {
         ApplicationRoleErrorKind::TenantBindingMismatch
     );
 }
+
+#[test]
+fn reactive_operations_require_row_policy_coverage_and_saga_role_grants_only_execute_saga() {
+    let contract_source = r#"
+contract ProtectedReactiveAndSaga version 1 {
+  entity Document {
+    key (organization_id: uuid, document_id: uuid)
+    field owner_id: uuid
+    field status: u64
+    index by_org (organization_id, document_id)
+  }
+  event DocumentUpdated {
+    partition_by (organization_id)
+    policy_anchor current Document(
+      organization_id: organization_id,
+      document_id: document_id,
+    )
+    organization_id: uuid
+    document_id: uuid
+    status: u64
+  }
+  aggregate Documents {
+    root Document
+    partition_by organization_id
+    conflict_key (organization_id, document_id)
+  }
+  row policy DocumentAccess on Document {
+    allow read when owner_id == principal.id
+    allow update when owner_id == principal.id
+  }
+  command MarkDocument {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input document_id: uuid
+    input status: u64
+    idempotency_key idempotency_key
+    mutate Document(organization_id, document_id) as doc else Missing {}
+    overwrite doc.status = status
+    emit DocumentUpdated {
+      organization_id: organization_id,
+      document_id: document_id,
+      status: status,
+    }
+    return Updated {}
+  }
+  role DocSagaRole {
+    commands (MarkDocument)
+  }
+  saga UpdateDocSaga {
+    partition_by organization_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input organization_id: uuid
+    input document_id: uuid
+    input status: u64
+    idempotency_key idempotency_key
+    execution_role DocSagaRole
+    step mark {
+      command MarkDocument(idempotency_key, organization_id, document_id, status)
+      on Updated (effectful) => complete Done {}
+      on Missing (no_effect) => abort Missing {}
+    }
+  }
+}
+"#;
+    let contract = compile_contract_source(contract_source).expect("compile contract");
+    let query_source = r#"query ListDocs($org: Document.organization_id) {
+    many docs from Document where organization_id == $org order by document_id asc take 10
+    return Found { docs: docs { organization_id document_id status } }
+    outcomes Found
+}"#;
+    let query_module = QueryModule::compile(
+        QueryModuleCandidate::new(
+            QueryModuleName::new("docs").expect("module name"),
+            QueryModuleVersion::new(1).expect("version"),
+            vec![NamedQuerySource::new("ListDocs", query_source).expect("query")],
+        )
+        .expect("candidate"),
+        &contract,
+    )
+    .expect("compile query module");
+    let reactive_module = riffdb_query_module::compile_reactive_source(
+        r#"
+reactive DocActivity version 1 {
+  stream DocEvents($org: Document.organization_id) {
+    partition (organization_id = $org);
+    event DocumentUpdated select (organization_id, document_id, status);
+  }
+  watch DocWatch($org: Document.organization_id) query ListDocs updates patch;
+}
+"#,
+        &contract,
+        std::slice::from_ref(&query_module),
+    )
+    .expect("compile reactive");
+
+    let role_manifest = |row_policies: &str| {
+        format!(
+            r#"{{
+  "schema": "riffdb.application-source/v6",
+  "application": "docs",
+  "contract": {{"source": "riffdb/contract.riff", "lineage": "ProtectedReactiveAndSaga", "version": 1}},
+  "generation": {{"rust": "generated/rust/client.rs", "go": "generated/go/client.go", "typescript": "generated/typescript/client.ts", "python": "generated/python/client.py", "mcp": "generated/mcp/tools.json"}},
+  "migrations": [],
+  "query_modules": [{{"name": "docs", "version": 1, "queries": [{{"name": "ListDocs", "source": "riffdb/queries/list_docs.riffq"}}]}}],
+  "reactive_modules": [{{"name": "DocActivity", "version": 1, "source": "riffdb/reactive/doc_activity.riffr"}}],
+  "roles": [
+    {{
+      "name": "DocWorker",
+      "environment": "dev",
+      "tenant_scope": "global",
+      "commands": ["UpdateDocSaga"],
+      "queries": [],
+      "event_streams": ["DocEvents"],
+      "watch_queries": ["DocWatch"],
+      "agent_subscriptions": [],
+      "row_policies": {row_policies}
+    }}
+  ],
+  "seed_inputs": []
+}}"#
+        )
+    };
+
+    // F-164: omitting row_policies MUST fail closed with PolicyCoverage.
+    let missing_manifest = ApplicationSourceManifest::parse(&role_manifest("[]"))
+        .expect("parse missing")
+        .exact_manifest_v2(
+            &contract,
+            std::slice::from_ref(&query_module),
+            std::slice::from_ref(&reactive_module),
+        )
+        .expect("exact manifest");
+    let err = riffdb_query_module::compile_application_role_v2(
+        &missing_manifest,
+        "DocWorker",
+        None,
+        &contract,
+        std::slice::from_ref(&query_module),
+        std::slice::from_ref(&reactive_module),
+    )
+    .expect_err("reactive role without row_policies must fail closed (F-164)");
+    assert_eq!(err.kind(), ApplicationRoleErrorKind::PolicyCoverage);
+
+    // With DocumentAccess declared, role compiles and grants ExecuteSaga WITHOUT InvokeCommand (D-13).
+    let valid_manifest = ApplicationSourceManifest::parse(&role_manifest(r#"["DocumentAccess"]"#))
+        .expect("parse valid")
+        .exact_manifest_v2(
+            &contract,
+            std::slice::from_ref(&query_module),
+            std::slice::from_ref(&reactive_module),
+        )
+        .expect("exact manifest");
+    let role = riffdb_query_module::compile_application_role_v2(
+        &valid_manifest,
+        "DocWorker",
+        None,
+        &contract,
+        std::slice::from_ref(&query_module),
+        std::slice::from_ref(&reactive_module),
+    )
+    .expect("covered reactive+saga role compiles");
+    let bound = role
+        .bind_principal_facts_for(
+            &ActorId::new("018f0f79-7b5e-7c03-9b12-b16f57a4c998").expect("uuid actor"),
+            CapabilityPrincipalFactsV1::empty(),
+        )
+        .expect("bind principal");
+    assert!(
+        bound.internal_row_policy().is_some(),
+        "bound reactive role must carry row policy authority"
+    );
+    assert!(
+        bound.permissions().as_slice().iter().any(|perm| matches!(
+            perm,
+            CapabilityPermissionV1::ExecuteSaga(_, name) if name.as_str() == "UpdateDocSaga"
+        )),
+        "saga role must grant ExecuteSaga (D-13)"
+    );
+    assert!(
+        !bound
+            .permissions()
+            .as_slice()
+            .iter()
+            .any(|perm| matches!(perm, CapabilityPermissionV1::InvokeCommand(..))),
+        "saga role must NOT grant direct InvokeCommand on execution-role commands (D-13)"
+    );
+}
+
+#[test]
+fn query_and_reactive_modules_reject_reserved_riffdb_prefix_and_snake_case_collisions() {
+    let contract_source = r#"
+contract NamespaceCheck version 1 {
+  entity Item {
+    key (org_id: uuid, item_id: uuid)
+    field label: string<64>
+    index by_org (org_id, item_id)
+  }
+  event ItemSaved {
+    partition_by (org_id)
+    org_id: uuid
+    item_id: uuid
+  }
+  aggregate Items {
+    root Item
+    partition_by org_id
+    conflict_key (org_id, item_id)
+  }
+  command SaveItem {
+    input idempotency_key: string<64>
+    input org_id: uuid
+    input item_id: uuid
+    input label: string<64>
+    idempotency_key idempotency_key
+    create Item(org_id, item_id) as item else Duplicate {}
+    set item.label = label
+    emit ItemSaved {
+      org_id: org_id,
+      item_id: item_id,
+    }
+    return Saved {}
+  }
+}
+"#;
+    let contract = compile_contract_source(contract_source).expect("compile contract");
+    let q_a = r#"query GetUser($org: Item.org_id, $id: Item.item_id) {
+    one item from Item where org_id == $org && item_id == $id else Missing
+    return Found { item: item { label } }
+    outcomes Found | Missing
+}"#;
+    let q_b = r#"query get_user($org: Item.org_id, $id: Item.item_id) {
+    one item from Item where org_id == $org && item_id == $id else Missing
+    return Found { item: item { label } }
+    outcomes Found | Missing
+}"#;
+
+    // Reserved `riffdb` module prefix must be rejected (F-166).
+    let reserved_err = QueryModule::compile(
+        QueryModuleCandidate::new(
+            QueryModuleName::new("riffdb").expect("name"),
+            QueryModuleVersion::new(1).expect("version"),
+            vec![NamedQuerySource::new("GetUser", q_a).expect("q")],
+        )
+        .expect("candidate"),
+        &contract,
+    )
+    .expect_err("riffdb module prefix must be rejected");
+    assert_eq!(
+        reserved_err.kind(),
+        riffdb_query_module::QueryModuleErrorKind::InvalidName
+    );
+
+    // Snake-case collision (`GetUser` vs `get_user`) must be rejected at compile time (F-166).
+    let collision_err = QueryModule::compile(
+        QueryModuleCandidate::new(
+            QueryModuleName::new("app").expect("name"),
+            QueryModuleVersion::new(1).expect("version"),
+            vec![
+                NamedQuerySource::new("GetUser", q_a).expect("q_a"),
+                NamedQuerySource::new("get_user", q_b).expect("q_b"),
+            ],
+        )
+        .expect("candidate"),
+        &contract,
+    )
+    .expect_err("snake-case tool collision must be rejected");
+    assert_eq!(
+        collision_err.kind(),
+        riffdb_query_module::QueryModuleErrorKind::DuplicateQuery
+    );
+
+    // Reactive module with reserved `riffdb` prefix must also be rejected (F-166).
+    let reserved_reactive = riffdb_reactive_syntax::parse_module(
+        r#"
+reactive riffdb version 1 {
+  stream Events($org: Item.org_id) {
+    partition (org_id = $org);
+    event ItemSaved select (org_id, item_id);
+  }
+}
+"#,
+    )
+    .expect("parse reactive");
+    assert!(
+        riffdb_query_compiler::compile_reactive_module(&reserved_reactive, &contract, &[]).is_err(),
+        "reactive module named riffdb must be rejected"
+    );
+}

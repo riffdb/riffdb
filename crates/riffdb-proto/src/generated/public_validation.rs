@@ -3103,6 +3103,13 @@ fn permission_key(
         v1::capability_permission::Permission::InspectVectorState(_) => (32, "", 0, &[], ""),
         v1::capability_permission::Permission::ReplicateChangelog(_) => (33, "", 0, &[], ""),
         v1::capability_permission::Permission::FenceReplicationPrimary(_) => (34, "", 0, &[], ""),
+        v1::capability_permission::Permission::ExecuteSaga(value) => (
+            35,
+            value.contract_lineage.as_str(),
+            0,
+            &[],
+            value.saga_name.as_str(),
+        ),
     };
     if key.0 >= 3
         && matches!(key.0, 3 | 5 | 6 | 7 | 8 | 9)
@@ -3126,6 +3133,12 @@ fn permission_key(
     if matches!(key.0, 27..=30)
         && (!valid_bounded_text(key.1, MAX_CONTRACT_LINEAGE_BYTES)
             || key.3.len() != 32
+            || !valid_bounded_text(key.4, 256))
+    {
+        return Err(PublicWireError::InvalidIdentity);
+    }
+    if key.0 == 35
+        && (!valid_bounded_text(key.1, MAX_CONTRACT_LINEAGE_BYTES)
             || !valid_bounded_text(key.4, 256))
     {
         return Err(PublicWireError::InvalidIdentity);

@@ -6546,6 +6546,13 @@ fn capability_permission_from_proto(
                 lineage, hash, name,
             ))
         }
+        Permission::ExecuteSaga(value) => {
+            let lineage =
+                ContractLineage::new(value.contract_lineage).map_err(|_| invalid_request())?;
+            let saga_name =
+                riffdb_types::SagaName::new(value.saga_name).map_err(|_| invalid_request())?;
+            Ok(CapabilityPermissionV1::ExecuteSaga(lineage, saga_name))
+        }
     }
 }
 
@@ -6676,6 +6683,7 @@ fn capability_permission_kind_from_proto(value: i32) -> Result<CapabilityPermiss
         v1::CapabilityPermissionKind::FenceReplicationPrimary => {
             Ok(CapabilityPermissionKindV1::FenceReplicationPrimary)
         }
+        v1::CapabilityPermissionKind::ExecuteSaga => Ok(CapabilityPermissionKindV1::ExecuteSaga),
         v1::CapabilityPermissionKind::Unspecified => Err(invalid_request()),
     }
 }

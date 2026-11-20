@@ -151,6 +151,7 @@ pub struct ReactiveModulePublicationIntentV1 {
     principal: AuditPrincipalV1,
     timestamp: Timestamp,
     approval_id: Option<ApprovalId>,
+    verify_authorizing_capability: bool,
 }
 
 impl ReactiveModulePublicationIntentV1 {
@@ -169,7 +170,21 @@ impl ReactiveModulePublicationIntentV1 {
             principal,
             timestamp,
             approval_id,
+            verify_authorizing_capability: false,
         }
+    }
+
+    /// Requires verifying the authorizing capability row inside the write transaction.
+    #[must_use]
+    pub const fn with_authorizing_capability_check(mut self) -> Self {
+        self.verify_authorizing_capability = true;
+        self
+    }
+
+    /// Returns whether storage must re-check the authorizing capability inside the write tx.
+    #[must_use]
+    pub const fn verify_authorizing_capability(&self) -> bool {
+        self.verify_authorizing_capability
     }
     /// Borrows the immutable module to publish.
     #[must_use]
@@ -308,6 +323,8 @@ pub enum ReactiveModulePublicationResult {
         /// Missing query-module identity.
         module_hash: QueryModuleHash,
     },
+    /// Transaction-current authorizing capability is absent, revoked, stale, or expired.
+    AuthorizationDenied,
 }
 
 /// Immutable reactive-module lookup.

@@ -936,8 +936,31 @@ impl QueryModule {
         contract: &ContractBundle,
         catalog: &SymbolicCatalog,
     ) -> Result<Self, QueryModuleError> {
+        let module_snake = generation::snake(candidate.name.as_str());
+        if module_snake.is_empty()
+            || !module_snake.as_bytes()[0].is_ascii_lowercase()
+            || module_snake == "riffdb"
+            || module_snake.starts_with("riffdb_")
+        {
+            return Err(QueryModuleError::new(QueryModuleErrorKind::InvalidName));
+        }
+        let mut mcp_tool_names = BTreeSet::new();
         let mut queries = Vec::with_capacity(candidate.queries.len());
         for submitted in candidate.queries {
+            let query_snake = generation::snake(submitted.name.as_str());
+            let tool_name = format!("{module_snake}_{query_snake}");
+            if query_snake.is_empty() || tool_name.len() > 128 || tool_name.starts_with("riffdb_") {
+                return Err(QueryModuleError::named(
+                    QueryModuleErrorKind::InvalidName,
+                    submitted.name,
+                ));
+            }
+            if !mcp_tool_names.insert(tool_name) {
+                return Err(QueryModuleError::named(
+                    QueryModuleErrorKind::DuplicateQuery,
+                    submitted.name,
+                ));
+            }
             let document = parse_query(&submitted.source).map_err(|diagnostics| {
                 QueryModuleError::query(
                     submitted.name.clone(),

@@ -1321,7 +1321,8 @@ impl CatalogAdministrationRepository for SharedRedbOperationalPorts {
             }
             CatalogActivationResult::ExpectedActiveVersionMismatch { .. }
             | CatalogActivationResult::BundleConflict
-            | CatalogActivationResult::RetirementBlockedByPendingWork => Ok(()),
+            | CatalogActivationResult::RetirementBlockedByPendingWork
+            | CatalogActivationResult::AuthorizationDenied => Ok(()),
         };
         if let Err(error) = publication {
             return Err(self.current_view_failure(error));
@@ -1348,7 +1349,8 @@ impl QueryModuleAdministrationRepository for SharedRedbOperationalPorts {
             }
             QueryModuleActivationResult::ContractUnavailable
             | QueryModuleActivationResult::ModuleVersionConflict
-            | QueryModuleActivationResult::ExpectedActiveMismatch { .. } => Ok(()),
+            | QueryModuleActivationResult::ExpectedActiveMismatch { .. }
+            | QueryModuleActivationResult::AuthorizationDenied => Ok(()),
         };
         if let Err(error) = publication {
             return Err(self.current_view_failure(error));

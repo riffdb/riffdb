@@ -966,6 +966,11 @@ fn create_org_scoped_saga_credential(
                     "type": "invoke_command",
                     "contract_lineage": LINEAGE,
                     "stable_id": credit_command_stable_id
+                },
+                {
+                    "type": "execute_saga",
+                    "contract_lineage": LINEAGE,
+                    "saga_name": "CrossOrgCredit"
                 }
             ],
             "field_visibility": [],

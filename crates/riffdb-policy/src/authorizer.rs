@@ -984,7 +984,12 @@ fn evaluate(
         return Err(PolicyCode::MissingPermission);
     }
 
-    if let Some(requirement) = request.permission_requirement() {
+    let delegated_saga_command = principal.saga_delegation.is_some()
+        && matches!(
+            request.operation(),
+            ServiceOperationV1::ExecuteCommand | ServiceOperationV1::ResolveCommandOutcome
+        );
+    if !delegated_saga_command && let Some(requirement) = request.permission_requirement() {
         match check_permission(&current.grant, &requirement) {
             PermissionCheck::Missing => return Err(PolicyCode::MissingPermission),
             PermissionCheck::ApprovalRequired => return Err(PolicyCode::ApprovalRequired),
@@ -1270,17 +1275,15 @@ fn validate_current_for_operation(
     {
         return Err(PolicyCode::DelegationExceedsAuthority);
     }
-    for &command_id in delegation.allowed_commands() {
-        let requirement =
-            crate::operation::PermissionRequirement::Exact(CapabilityPermissionV1::InvokeCommand(
-                delegation.contract_lineage().clone(),
-                command_id,
-            ));
-        match check_permission(&current.grant, &requirement) {
-            PermissionCheck::Missing => return Err(PolicyCode::MissingPermission),
-            PermissionCheck::ApprovalRequired => return Err(PolicyCode::ApprovalRequired),
-            PermissionCheck::Allowed => {}
-        }
+    let saga_name = riffdb_types::SagaName::new(delegation.saga_name())
+        .map_err(|_| PolicyCode::DelegationExceedsAuthority)?;
+    let saga_requirement = crate::operation::PermissionRequirement::Exact(
+        CapabilityPermissionV1::ExecuteSaga(delegation.contract_lineage().clone(), saga_name),
+    );
+    match check_permission(&current.grant, &saga_requirement) {
+        PermissionCheck::Missing => return Err(PolicyCode::MissingPermission),
+        PermissionCheck::ApprovalRequired => return Err(PolicyCode::ApprovalRequired),
+        PermissionCheck::Allowed => {}
     }
     match request.operation() {
         ServiceOperationV1::ExecuteCommand | ServiceOperationV1::ResolveCommandOutcome => {
@@ -3854,17 +3857,33 @@ mod tests {
         let owner_grant = grant(
             TenantScope::Global,
             PartitionScopeV1::All,
-            vec![CapabilityPermissionV1::InvokeCommand(lineage(), cmd_1)],
+            vec![CapabilityPermissionV1::ExecuteSaga(
+                lineage(),
+                riffdb_types::SagaName::new("PlaceOrder").expect("saga name"),
+            )],
             Vec::new(),
             5,
             Vec::new(),
         );
         let (mut principal, current, environment) = facts(owner_grant);
 
+        // Direct command invocation without saga delegation is denied (D-13 least privilege).
+        let cmd_1_req = OperationRequest::resolve_command_outcome_pre_lookup(lineage(), cmd_1);
+        assert_eq!(
+            evaluate(
+                &principal,
+                &current,
+                current.database_id,
+                &environment,
+                timestamp(15),
+                &cmd_1_req,
+            ),
+            Err(PolicyCode::MissingPermission)
+        );
+
         // Forged principal_id without valid saga_delegation is rejected by validate_current.
         let mut forged = principal.clone();
         forged.principal_id = ActorId::new("forged-actor").expect("valid actor");
-        let cmd_1_req = OperationRequest::resolve_command_outcome_pre_lookup(lineage(), cmd_1);
         assert_eq!(
             evaluate(
                 &forged,
@@ -3877,8 +3896,8 @@ mod tests {
             Err(PolicyCode::InactiveOrStaleCapability)
         );
 
-        // Valid saga delegation for cmd_1 is allowed for cmd_1, but rejected for cmd_2 or
-        // if the role includes cmd_2 which the capability does not hold.
+        // Valid saga delegation for PlaceOrder is allowed for cmd_1, but rejected for cmd_2
+        // (outside delegation.allowed_commands) or for a different saga name.
         let valid_delegation =
             SagaExecutionDelegation::new(lineage(), "PlaceOrder", "CheckoutRole", vec![cmd_1])
                 .expect("delegation");
@@ -3909,14 +3928,11 @@ mod tests {
             Err(PolicyCode::DelegationExceedsAuthority)
         );
 
-        let overbroad_delegation = SagaExecutionDelegation::new(
-            lineage(),
-            "PlaceOrder",
-            "CheckoutRole",
-            vec![cmd_1, cmd_2],
-        )
-        .expect("delegation");
-        principal.saga_delegation = Some(overbroad_delegation);
+        let other_saga_delegation =
+            SagaExecutionDelegation::new(lineage(), "OtherSaga", "CheckoutRole", vec![cmd_1])
+                .expect("delegation");
+        principal.principal_id = other_saga_delegation.delegated_actor_id().clone();
+        principal.saga_delegation = Some(other_saga_delegation);
         assert_eq!(
             evaluate(
                 &principal,

@@ -1290,6 +1290,16 @@ impl CatalogAdministrationRepository for RedbOperationalPorts {
             riffdb_storage_api::ChangelogAttributionV3::CatalogAdministration,
         )?;
         let transaction = access.transaction()?;
+        if intent.verify_authorizing_capability()
+            && !verify_deploy_principal_in_write(
+                transaction,
+                intent.principal(),
+                intent.timestamp(),
+            )?
+        {
+            access.abort()?;
+            return Ok(CatalogActivationResult::AuthorizationDenied);
+        }
         let allocator = validate_administration_tail(&access)?;
         let bundles = transaction
             .open_table(CONTRACT_BUNDLES)
@@ -1680,6 +1690,16 @@ impl QueryModuleAdministrationRepository for RedbOperationalPorts {
             riffdb_storage_api::ChangelogAttributionV3::QueryModuleAdministration,
         )?;
         let transaction = access.transaction()?;
+        if intent.verify_authorizing_capability()
+            && !verify_deploy_principal_in_write(
+                transaction,
+                intent.principal(),
+                intent.timestamp(),
+            )?
+        {
+            access.abort()?;
+            return Ok(QueryModuleActivationResult::AuthorizationDenied);
+        }
         let allocator = validate_administration_tail(&access)?;
 
         let bundles = transaction
@@ -1972,6 +1992,16 @@ impl RedbOperationalPorts {
             riffdb_storage_api::ChangelogAttributionV3::ReactiveModuleAdministration,
         )?;
         let transaction = access.transaction()?;
+        if intent.verify_authorizing_capability()
+            && !verify_deploy_principal_in_write(
+                transaction,
+                intent.principal(),
+                intent.timestamp(),
+            )?
+        {
+            access.abort()?;
+            return Ok(ReactiveModulePublicationResult::AuthorizationDenied);
+        }
         let allocator = validate_administration_tail(&access)?;
         let candidate = intent.module();
 
@@ -2095,8 +2125,9 @@ impl ReactiveModuleAdministrationRepository for RedbOperationalPorts {
         intent: &ReactiveModulePublicationIntentV1,
     ) -> Result<ReactiveModulePublicationResult, StorageError> {
         let candidate = intent.module();
-        if let Some(administration_sequence) =
-            self.republished_reactive_module_sequence(candidate)?
+        if !intent.verify_authorizing_capability()
+            && let Some(administration_sequence) =
+                self.republished_reactive_module_sequence(candidate)?
         {
             return Ok(ReactiveModulePublicationResult::AlreadyPublished {
                 module_hash: candidate.module_hash(),
@@ -2105,6 +2136,21 @@ impl ReactiveModuleAdministrationRepository for RedbOperationalPorts {
         }
         self.publish_reactive_module_locked(intent)
     }
+}
+
+fn verify_deploy_principal_in_write(
+    transaction: &crate::store::OperationalWriteTransaction,
+    principal: &AuditPrincipalV1,
+    now: riffdb_types::Timestamp,
+) -> Result<bool, StorageError> {
+    let Some(record) = capability_from_write(transaction, principal.capability_id())? else {
+        return Ok(false);
+    };
+    Ok(matches!(record.lifecycle(), CapabilityLifecycleV1::Active)
+        && record.revision() == principal.capability_revision()
+        && record.principal_id() == principal.principal_id()
+        && record.actor_kind() == principal.actor_kind()
+        && now < record.expires_at())
 }
 
 /// Reads one capability row and checks the identities carried inside it.

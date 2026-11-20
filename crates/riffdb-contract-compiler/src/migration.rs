@@ -318,6 +318,7 @@ pub fn compile_migration_source(
                 old_field,
                 new_field,
                 conversion,
+                reveals,
             } = &clause.value
             {
                 let Some(old) = parent_entity
@@ -344,6 +345,19 @@ pub fn compile_migration_source(
                     ));
                     continue;
                 };
+                let declassifies_secret = parent
+                    .schema()
+                    .is_secret_field(parent_entity.id(), old.id())
+                    && !candidate
+                        .schema()
+                        .is_secret_field(candidate_entity.id(), new.id());
+                if declassifies_secret != *reveals {
+                    diagnostics.push(CompilerDiagnostic::new(
+                        CompilerDiagnosticCode::InvalidSecretReveal,
+                        clause.span,
+                    ));
+                    continue;
+                }
                 let Some(conversion_kind) = parse_conversion(&conversion.value) else {
                     diagnostics.push(CompilerDiagnostic::new(
                         CompilerDiagnosticCode::InvalidMigrationExpression,
@@ -448,18 +462,38 @@ pub fn compile_migration_source(
                     })
                     .collect::<Result<Vec<_>, _>>();
                 match lowered {
-                    Ok(components) => declaration_steps.push((
-                        format!("14:{:010}", candidate_entity.id().get()),
-                        MigrationStepKindV1::RekeyEntity {
-                            entity: candidate_entity.id(),
-                            components,
-                        },
-                    )),
+                    Ok(components) => {
+                        if components.iter().any(|component| {
+                            migration_expression_references_secret(
+                                component,
+                                parent.schema(),
+                                parent_entity.id(),
+                            )
+                        }) {
+                            diagnostics.push(CompilerDiagnostic::new(
+                                CompilerDiagnosticCode::InvalidSecretReveal,
+                                clause.span,
+                            ));
+                            continue;
+                        }
+                        declaration_steps.push((
+                            format!("14:{:010}", candidate_entity.id().get()),
+                            MigrationStepKindV1::RekeyEntity {
+                                entity: candidate_entity.id(),
+                                components,
+                            },
+                        ));
+                    }
                     Err(diagnostic) => diagnostics.push(diagnostic),
                 }
                 continue;
             }
-            let MigrationTransformClause::Set { field, expression } = &clause.value else {
+            let MigrationTransformClause::Set {
+                field,
+                reveals,
+                expression,
+            } = &clause.value
+            else {
                 diagnostics.push(CompilerDiagnostic::new(
                     CompilerDiagnosticCode::UnsupportedMigrationStep,
                     clause.span,
@@ -497,7 +531,21 @@ pub fn compile_migration_source(
                 continue;
             }
             match lower_set_expression(expression, parent_entity, candidate_field, &symbols) {
-                Ok(expression) => {
+                Ok(lowered_expr) => {
+                    let declassifies_secret = migration_expression_references_secret(
+                        &lowered_expr,
+                        parent.schema(),
+                        parent_entity.id(),
+                    ) && !candidate
+                        .schema()
+                        .is_secret_field(candidate_entity.id(), candidate_field.id());
+                    if declassifies_secret != *reveals {
+                        diagnostics.push(CompilerDiagnostic::new(
+                            CompilerDiagnosticCode::InvalidSecretReveal,
+                            clause.span,
+                        ));
+                        continue;
+                    }
                     proofs.insert(
                         key,
                         (
@@ -505,7 +553,7 @@ pub fn compile_migration_source(
                             MigrationStepKindV1::SetField {
                                 entity: candidate_entity.id(),
                                 field: candidate_field.id(),
-                                expression,
+                                expression: lowered_expr,
                             },
                         ),
                     );
@@ -900,6 +948,20 @@ fn required_field_additions<'a>(
         }
     }
     additions
+}
+
+fn migration_expression_references_secret(
+    expression: &MigrationExpressionV1,
+    schema: &riffdb_contract_ir::SchemaIr,
+    parent_entity: EntityTypeId,
+) -> bool {
+    expression.arena().nodes().iter().any(|node| {
+        matches!(
+            node.kind(),
+            riffdb_contract_ir::ExpressionKind::SchemaField { entity_type, field }
+                if *entity_type == parent_entity && schema.is_secret_field(parent_entity, *field)
+        )
+    })
 }
 
 fn lower_set_expression(

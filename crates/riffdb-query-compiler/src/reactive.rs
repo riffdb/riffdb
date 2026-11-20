@@ -158,6 +158,17 @@ impl<'a> Compiler<'a> {
         mut self,
         source: &Module,
     ) -> Result<ReactiveModulePlanV1, ReactiveCompileDiagnostic> {
+        let module_snake = snake_tool_segment(source.name());
+        if module_snake.is_empty()
+            || !module_snake.as_bytes()[0].is_ascii_lowercase()
+            || module_snake == "riffdb"
+            || module_snake.starts_with("riffdb_")
+        {
+            return Err(ReactiveCompileDiagnostic::new(
+                ReactiveCompileDiagnosticCode::DefinitionMismatch,
+                source.span(),
+            ));
+        }
         let mut operations = Vec::new();
         for stream in source.streams() {
             let operation = self.compile_stream(stream)?;
@@ -170,6 +181,55 @@ impl<'a> Compiler<'a> {
         }
         for subscription in source.subscriptions() {
             operations.push(self.compile_subscription(subscription)?);
+        }
+        let mut reactive_tool_names = std::collections::BTreeSet::new();
+        for operation in &operations {
+            let op_snake = snake_tool_segment(operation.name().as_str());
+            if op_snake.is_empty() {
+                return Err(ReactiveCompileDiagnostic::new(
+                    ReactiveCompileDiagnosticCode::DefinitionMismatch,
+                    source.span(),
+                ));
+            }
+            let actions: Vec<String> = match operation.plan() {
+                ReactiveOperationPlanV1::Stream { .. } => {
+                    vec![
+                        "next".to_owned(),
+                        "ack".to_owned(),
+                        "nack".to_owned(),
+                        "seek".to_owned(),
+                        "status".to_owned(),
+                    ]
+                }
+                ReactiveOperationPlanV1::Watch { .. } => vec!["watch".to_owned()],
+                ReactiveOperationPlanV1::Subscription { reactions, .. } => {
+                    let mut list = vec![
+                        "next".to_owned(),
+                        "ack".to_owned(),
+                        "nack".to_owned(),
+                        "status".to_owned(),
+                    ];
+                    for reaction in reactions {
+                        list.push(format!(
+                            "react_{}",
+                            snake_tool_segment(reaction.reaction_name())
+                        ));
+                    }
+                    list
+                }
+            };
+            for action in actions {
+                let tool_name = format!("{module_snake}_{op_snake}_{action}");
+                if tool_name.len() > 128
+                    || tool_name.starts_with("riffdb_")
+                    || !reactive_tool_names.insert(tool_name)
+                {
+                    return Err(ReactiveCompileDiagnostic::new(
+                        ReactiveCompileDiagnosticCode::DefinitionMismatch,
+                        source.span(),
+                    ));
+                }
+            }
         }
         let canonical_source = format_module(source);
         ReactiveModulePlanV1::checked(
@@ -933,6 +993,23 @@ fn type_name(value: &ValueType, contract: &ContractBundle) -> Option<String> {
             format!("vector<{}>", value.vector_dimension()?.get())
         }
     })
+}
+
+fn snake_tool_segment(name: &str) -> String {
+    let mut output = String::new();
+    let mut word_start = true;
+    for character in name.chars() {
+        if !character.is_ascii_alphanumeric() {
+            word_start = true;
+            continue;
+        }
+        if (character.is_ascii_uppercase() && !word_start) || (word_start && !output.is_empty()) {
+            output.push('_');
+        }
+        output.push(character.to_ascii_lowercase());
+        word_start = false;
+    }
+    output
 }
 
 fn add_cost(left: QueryCostVectorV1, right: QueryCostVectorV1) -> Option<QueryCostVectorV1> {

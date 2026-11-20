@@ -12525,6 +12525,7 @@ const fn stored_permission_kind_to_proto(kind: CapabilityPermissionKindV1) -> i3
         CapabilityPermissionKindV1::FenceReplicationPrimary => {
             v1::CapabilityPermissionKind::FenceReplicationPrimary as i32
         }
+        CapabilityPermissionKindV1::ExecuteSaga => v1::CapabilityPermissionKind::ExecuteSaga as i32,
     }
 }
 
@@ -12678,6 +12679,12 @@ fn application_role_permission_to_proto(
                 contract_lineage: lineage.as_str().to_owned(),
                 reactive_module_hash: hash.as_bytes().to_vec(),
                 operation_name: name.as_str().to_owned(),
+            })
+        }
+        CapabilityPermissionV1::ExecuteSaga(lineage, saga_name) => {
+            Permission::ExecuteSaga(v1::SagaPermission {
+                contract_lineage: lineage.as_str().to_owned(),
+                saga_name: saga_name.as_str().to_owned(),
             })
         }
     };
@@ -13030,6 +13037,10 @@ enum CapabilityPermissionInput {
         reactive_module_hash: String,
         operation_name: String,
     },
+    ExecuteSaga {
+        contract_lineage: String,
+        saga_name: String,
+    },
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -13068,6 +13079,7 @@ enum CapabilityPermissionKindInput {
     SeekEventStreamConsumer,
     WatchNamedQuery,
     ConsumeContextualSubscription,
+    ExecuteSaga,
 }
 
 #[derive(Deserialize)]
@@ -13202,6 +13214,7 @@ fn permission_kind_label(permission: &v1::CapabilityPermission) -> &'static str 
         Some(Permission::SeekEventStreamConsumer(_)) => "seek_event_stream_consumer",
         Some(Permission::WatchNamedQuery(_)) => "watch_named_query",
         Some(Permission::ConsumeContextualSubscription(_)) => "consume_contextual_subscription",
+        Some(Permission::ExecuteSaga(_)) => "execute_saga",
         None => "unspecified",
     }
 }
@@ -14791,6 +14804,22 @@ fn capability_permission(input: CapabilityPermissionInput) -> Result<v1::Capabil
             reactive_module_hash,
             operation_name,
         )?),
+        CapabilityPermissionInput::ExecuteSaga {
+            contract_lineage,
+            saga_name,
+        } => {
+            if contract_lineage.is_empty()
+                || contract_lineage.len() > 256
+                || saga_name.is_empty()
+                || saga_name.len() > 256
+            {
+                return Err(());
+            }
+            Permission::ExecuteSaga(v1::SagaPermission {
+                contract_lineage,
+                saga_name,
+            })
+        }
     };
     Ok(v1::CapabilityPermission {
         permission: Some(permission),
@@ -14895,6 +14924,9 @@ const fn permission_kind(input: CapabilityPermissionKindInput) -> i32 {
         }
         CapabilityPermissionKindInput::ConsumeContextualSubscription => {
             v1::CapabilityPermissionKind::ConsumeContextualSubscription as i32
+        }
+        CapabilityPermissionKindInput::ExecuteSaga => {
+            v1::CapabilityPermissionKind::ExecuteSaga as i32
         }
     }
 }

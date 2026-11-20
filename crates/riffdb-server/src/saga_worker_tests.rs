@@ -462,6 +462,12 @@ impl SagaTestServer {
                     command.command_id(),
                 ));
             }
+            for saga in self.bundle.bundle().schema().saga_plans() {
+                perms.push(CapabilityPermissionV1::ExecuteSaga(
+                    self.lineage.clone(),
+                    riffdb_types::SagaName::new(saga.name()).expect("saga name"),
+                ));
+            }
         }
         for entity in self.bundle.bundle().schema().entities() {
             perms.push(CapabilityPermissionV1::ReadEntity(

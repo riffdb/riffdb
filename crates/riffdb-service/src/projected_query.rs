@@ -566,14 +566,20 @@ async fn execute_projected_query(
     };
 
     let maximum_rows = row_limit(request.body().limit());
-    // ADR-0118: secrets are gated on projection only — selected columns,
-    // aggregate inputs, and group-by keys require the grant's dedicated
-    // secret naming, while predicate/order use stays out of the ordinary
-    // visibility rule entirely.
+    // Secret fields cannot be queried with ordering/range predicates (plaintext
+    // binary-search oracle) or exposed through unrevealed aggregates/group-by
+    // keys. Selected and ordered secret columns still require explicit grant
+    // secret-reveal authority.
     let entity_secret_fields = bundle
         .bundle()
         .schema()
         .secret_fields_for_entity(definition.entity_type_id());
+    if resolved.has_forbidden_secret_query_usage(&entity_secret_fields) {
+        return Err(application_validation_failure(
+            ValidationCode::InvalidValue,
+            ApplicationErrorCode::QueryInvalid,
+        ));
+    }
     let projected_secret_fields = resolved.secret_projection_fields(&entity_secret_fields);
     let non_key_fields = resolved
         .authorization_fields(entity)
@@ -1272,47 +1278,74 @@ impl ResolvedBody {
         self.authz_fields.len() as u64
     }
 
-    /// Secret-classified fields whose VALUES this query would release or
-    /// make efficiently recoverable (ADR-0118): selected columns, aggregate
-    /// inputs (min/max/sum reveal derived values), group-by keys (group
-    /// identity reveals the value), and ORDER BY keys — ordering is outside
-    /// the ADR's named exemptions (predicates, uniqueness, index
-    /// participation) and, combined with row counts, is a binary-search
-    /// oracle on the plaintext. Predicates compare without returning and
-    /// stay exempt per the ADR.
-    fn secret_projection_fields(&self, secret_fields: &[FieldId]) -> Vec<FieldId> {
-        fn collect_aggregate_fields(op: &AggregateOp, out: &mut Vec<FieldId>) {
-            match op {
-                AggregateOp::Count => {}
-                AggregateOp::Sum { field }
-                | AggregateOp::Min { field }
-                | AggregateOp::Max { field }
-                | AggregateOp::CountPresent { field }
-                | AggregateOp::CountDistinct { field }
-                | AggregateOp::CountDistinctPresent { field }
-                | AggregateOp::Mean { field }
-                | AggregateOp::Median { field }
-                | AggregateOp::P90 { field }
-                | AggregateOp::P95 { field }
-                | AggregateOp::P99 { field }
-                | AggregateOp::Stddev { field }
-                | AggregateOp::Any { field }
-                | AggregateOp::All { field } => out.push(*field),
-                AggregateOp::Filtered {
-                    op, filter_field, ..
-                } => {
-                    out.push(*filter_field);
-                    collect_aggregate_fields(op, out);
-                }
-            }
+    /// Rejects secret fields in range predicates (plaintext binary-search
+    /// oracle) and unrevealed aggregate/group-by inputs.
+    fn has_forbidden_secret_query_usage(&self, secret_fields: &[FieldId]) -> bool {
+        if secret_fields.is_empty() {
+            return false;
+        }
+        let has_secret_range_predicate = self.predicates.iter().any(|predicate| match predicate {
+            ColumnPredicate::Range { field, .. } => secret_fields.binary_search(field).is_ok(),
+            ColumnPredicate::Eq { .. } => false,
+        });
+        if has_secret_range_predicate {
+            return true;
         }
         let mut agg_fields = Vec::new();
         if let Some(op) = &self.aggregate {
-            collect_aggregate_fields(op, &mut agg_fields);
+            Self::collect_aggregate_fields(op, &mut agg_fields);
         }
         if let Some(group) = &self.group_by {
             for op in &group.aggregates {
-                collect_aggregate_fields(op, &mut agg_fields);
+                Self::collect_aggregate_fields(op, &mut agg_fields);
+            }
+            for key in &group.keys {
+                agg_fields.push(riffdb_columnar::ColumnarTimeBucket::decode_key(*key).0);
+            }
+        }
+        agg_fields
+            .iter()
+            .any(|field| secret_fields.binary_search(field).is_ok())
+    }
+
+    fn collect_aggregate_fields(op: &AggregateOp, out: &mut Vec<FieldId>) {
+        match op {
+            AggregateOp::Count => {}
+            AggregateOp::Sum { field }
+            | AggregateOp::Min { field }
+            | AggregateOp::Max { field }
+            | AggregateOp::CountPresent { field }
+            | AggregateOp::CountDistinct { field }
+            | AggregateOp::CountDistinctPresent { field }
+            | AggregateOp::Mean { field }
+            | AggregateOp::Median { field }
+            | AggregateOp::P90 { field }
+            | AggregateOp::P95 { field }
+            | AggregateOp::P99 { field }
+            | AggregateOp::Stddev { field }
+            | AggregateOp::Any { field }
+            | AggregateOp::All { field } => out.push(*field),
+            AggregateOp::Filtered {
+                op, filter_field, ..
+            } => {
+                out.push(*filter_field);
+                Self::collect_aggregate_fields(op, out);
+            }
+        }
+    }
+
+    /// Secret-classified fields whose VALUES this query would release or
+    /// make efficiently recoverable (ADR-0118): selected columns, aggregate
+    /// inputs, group-by keys, ORDER BY keys, and range predicates. Equality
+    /// predicates compare without returning and stay exempt per the ADR.
+    fn secret_projection_fields(&self, secret_fields: &[FieldId]) -> Vec<FieldId> {
+        let mut agg_fields = Vec::new();
+        if let Some(op) = &self.aggregate {
+            Self::collect_aggregate_fields(op, &mut agg_fields);
+        }
+        if let Some(group) = &self.group_by {
+            for op in &group.aggregates {
+                Self::collect_aggregate_fields(op, &mut agg_fields);
             }
         }
         let mut fields: Vec<FieldId> = self
@@ -1326,6 +1359,14 @@ impl ResolvedBody {
                     Some(riffdb_columnar::ColumnarTimeBucket::decode_key(spec.field).0)
                 }
             }))
+            .chain(
+                self.predicates
+                    .iter()
+                    .filter_map(|predicate| match predicate {
+                        ColumnPredicate::Range { field, .. } => Some(*field),
+                        ColumnPredicate::Eq { .. } => None,
+                    }),
+            )
             .chain(agg_fields)
             .chain(self.group_by.iter().flat_map(|group| {
                 group
@@ -2068,5 +2109,53 @@ mod tests {
     #[test]
     fn max_columnar_waiters_matches_notification_bound() {
         assert_eq!(crate::columnar_notification::MAX_COLUMNAR_WAITERS, 256);
+    }
+
+    #[test]
+    fn projected_query_rejects_range_predicate_and_aggregate_on_secret_field() {
+        let secret_field = FieldId::new(7).expect("secret field");
+        let plain_field = FieldId::new(8).expect("plain field");
+        let secret_fields = vec![secret_field];
+        let body =
+            |predicates: Vec<ColumnPredicate>, aggregate: Option<AggregateOp>| ResolvedBody {
+                select: vec![plain_field],
+                predicates,
+                order: Vec::new(),
+                limit: None,
+                group_by: None,
+                aggregate,
+                authz_fields: vec![plain_field, secret_field],
+                plan_shape_fields: vec![plain_field],
+            };
+
+        // Equality predicate on secret field remains allowed (ADR-0118).
+        let eq_only = body(
+            vec![ColumnPredicate::Eq {
+                field: secret_field,
+                value: CanonicalValue::string("tok").expect("str"),
+            }],
+            None,
+        );
+        assert!(!eq_only.has_forbidden_secret_query_usage(&secret_fields));
+
+        // Range predicate on secret field is forbidden (D-08).
+        let range_secret = body(
+            vec![ColumnPredicate::Range {
+                field: secret_field,
+                low: Some(CanonicalValue::string("a").expect("str")),
+                high: None,
+            }],
+            None,
+        );
+        assert!(range_secret.has_forbidden_secret_query_usage(&secret_fields));
+
+        // Aggregate over secret field is forbidden (F-155 / D-08).
+        let agg_secret = body(
+            Vec::new(),
+            Some(AggregateOp::Min {
+                field: secret_field,
+            }),
+        );
+        assert!(agg_secret.has_forbidden_secret_query_usage(&secret_fields));
     }
 }

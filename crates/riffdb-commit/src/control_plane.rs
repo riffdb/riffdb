@@ -902,6 +902,7 @@ where
     let approval = authorization.obligations().validated_approval().cloned();
     let intent = catalog
         .into_storage_intent(request_id, principal, timestamp, approval)
+        .map(riffdb_storage_api::CatalogActivationIntentV1::with_authorizing_capability_check)
         .map_err(|_| {
             lifecycle.stop();
             ControlPlaneExecutionError {
@@ -941,6 +942,11 @@ where
             outcome: CatalogDeploymentOutcome::RetirementBlockedByPendingWork,
             transition_sequence: None,
         },
+        CatalogActivationResult::AuthorizationDenied => {
+            return Err(ControlPlaneExecutionError::authorization(
+                PolicyCode::InactiveOrStaleCapability,
+            ));
+        }
     })
 }
 
@@ -974,6 +980,7 @@ where
     let approval = authorization.obligations().validated_approval().cloned();
     let intent = module
         .into_storage_intent(request_id, principal, timestamp, approval)
+        .map(riffdb_storage_api::QueryModuleActivationIntentV1::with_authorizing_capability_check)
         .map_err(|_| {
             lifecycle.stop();
             ControlPlaneExecutionError {
@@ -1013,6 +1020,11 @@ where
             outcome: QueryModuleDeploymentOutcome::ContractUnavailable,
             transition_sequence: None,
         },
+        QueryModuleActivationResult::AuthorizationDenied => {
+            return Err(ControlPlaneExecutionError::authorization(
+                PolicyCode::InactiveOrStaleCapability,
+            ));
+        }
     })
 }
 
@@ -1051,6 +1063,9 @@ where
     let approval = authorization.obligations().validated_approval().cloned();
     let intent = module
         .into_storage_intent(request_id, principal, timestamp, approval)
+        .map(
+            riffdb_storage_api::ReactiveModulePublicationIntentV1::with_authorizing_capability_check,
+        )
         .map_err(|_| {
             lifecycle.stop();
             ControlPlaneExecutionError {
@@ -1096,6 +1111,11 @@ where
                 outcome: ReactiveModulePublicationOutcome::QueryModuleUnavailable(module_hash),
                 transition_sequence: None,
             }
+        }
+        ReactiveModulePublicationResult::AuthorizationDenied => {
+            return Err(ControlPlaneExecutionError::authorization(
+                PolicyCode::InactiveOrStaleCapability,
+            ));
         }
     })
 }

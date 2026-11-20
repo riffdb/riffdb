@@ -1705,6 +1705,12 @@ async fn bootstrap_contract_process(
         })
     }))
     .chain([Permission::AdministerCapabilities(v1::Unit {})])
+    .chain(compiled.schema().saga_plans().iter().map(|saga| {
+        Permission::ExecuteSaga(v1::SagaPermission {
+            contract_lineage: compiled.lineage().as_str().to_owned(),
+            saga_name: saga.name().to_owned(),
+        })
+    }))
     .map(|permission| v1::CapabilityPermission {
         permission: Some(permission),
     })

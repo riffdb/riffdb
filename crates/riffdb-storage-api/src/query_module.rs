@@ -218,6 +218,7 @@ pub struct QueryModuleActivationIntentV1 {
     principal: AuditPrincipalV1,
     timestamp: Timestamp,
     approval_id: Option<ApprovalId>,
+    verify_authorizing_capability: bool,
 }
 
 impl QueryModuleActivationIntentV1 {
@@ -238,7 +239,21 @@ impl QueryModuleActivationIntentV1 {
             principal,
             timestamp,
             approval_id,
+            verify_authorizing_capability: false,
         }
+    }
+
+    /// Requires verifying the authorizing capability row inside the write transaction.
+    #[must_use]
+    pub const fn with_authorizing_capability_check(mut self) -> Self {
+        self.verify_authorizing_capability = true;
+        self
+    }
+
+    /// Returns whether storage must re-check the authorizing capability inside the write tx.
+    #[must_use]
+    pub const fn verify_authorizing_capability(&self) -> bool {
+        self.verify_authorizing_capability
     }
 
     /// Transaction-current pointer expectation.
@@ -407,6 +422,8 @@ pub enum QueryModuleActivationResult {
     ModuleVersionConflict,
     /// Exact contract bundle is not retained hash-equal.
     ContractUnavailable,
+    /// Transaction-current authorizing capability is absent, revoked, stale, or expired.
+    AuthorizationDenied,
 }
 
 /// Read-only immutable module and active-pointer access.

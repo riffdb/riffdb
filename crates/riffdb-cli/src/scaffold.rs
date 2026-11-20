@@ -4156,6 +4156,25 @@ fn render_application_operation_catalog(
         .collect::<Vec<_>>();
     let vector_tools = generate_vector_inspection_tools(module, contract)
         .map_err(|_| ScaffoldError::GenerateMcp)?;
+    let mut public_operation_names = std::collections::BTreeSet::new();
+    for name in tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .chain(sdk_tools.iter().map(|tool| tool.name.as_str()))
+        .chain(commands.iter().map(|command| command.name.as_str()))
+        .chain(reactive_tools.iter().map(|tool| tool.name.as_str()))
+        .chain(vector_tools.iter().map(|tool| tool.name.as_str()))
+    {
+        if name.starts_with("riffdb_") || !public_operation_names.insert(name) {
+            return Err(ScaffoldError::GenerateMcp);
+        }
+    }
+    let mut command_mcp_names = std::collections::BTreeSet::new();
+    for command in &commands {
+        if !command_mcp_names.insert(command.mcp_tool_name.as_str()) {
+            return Err(ScaffoldError::GenerateMcp);
+        }
+    }
     render_mcp_manifest(
         manifest,
         contract,

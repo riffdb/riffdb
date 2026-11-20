@@ -8659,6 +8659,8 @@ impl NamedQueryToolDescriptor {
     ) -> Result<Self, ServiceDtoError> {
         let name = name.into();
         if name.len() > 128
+            || name.starts_with("riffdb_")
+            || !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
             || name != named_query_tool_name(module_name.as_str(), source_query.as_str())
         {
             return Err(ServiceDtoError::IdentityMismatch);

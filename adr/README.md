@@ -401,6 +401,7 @@ record with no front matter.
 | [0366](0366-lease-and-commit-quorum-intersection.md) | Lease and Commit Quorum Intersection | Accepted | guarantee |
 | [0367](0367-correct-journal-inventory-for-online-upgrade.md) | Checked Store Inventory for Online Format Upgrade | Accepted | guarantee |
 | [0368](0368-preserve-row-and-vector-authority-in-subset-delegation.md) | Preserve Row and Vector Authority in Subset Delegation | Accepted | guarantee |
+| [0369](0369-security-hardening-reactive-policies-secrets-sagas-and-mcp.md) | Security Hardening for Reactive Row Policies, Secret Non-Disclosure, Saga Least Privilege, In-Transaction Deploy Auth, and MCP Namespace Reservation | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

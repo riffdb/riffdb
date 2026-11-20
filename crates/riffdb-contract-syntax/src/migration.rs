@@ -99,6 +99,8 @@ pub enum MigrationTransformClause {
     Set {
         /// Successor field name.
         field: Spanned<String>,
+        /// Explicit declassification opt-in when copying a predecessor secret into a non-secret field.
+        reveals: bool,
         /// Row-local expression.
         expression: Spanned<Expression>,
     },
@@ -110,6 +112,8 @@ pub enum MigrationTransformClause {
         new_field: Spanned<String>,
         /// Closed conversion-registry name.
         conversion: Spanned<String>,
+        /// Explicit declassification opt-in when converting a predecessor secret into a non-secret field.
+        reveals: bool,
     },
     /// Requires a row-local Boolean assertion.
     Require(Spanned<Expression>),
@@ -280,9 +284,11 @@ impl Parser {
             let start = self.span();
             let value = if self.take_simple(TokenKind::Set) {
                 let field = self.identifier()?;
+                let reveals = self.take_word("reveals");
                 self.expect_simple(TokenKind::Equal)?;
                 MigrationTransformClause::Set {
                     field,
+                    reveals,
                     expression: self.expression_until(Self::at_transform_boundary)?,
                 }
             } else if self.take_word("replace") {
@@ -291,10 +297,12 @@ impl Parser {
                 let new_field = self.identifier()?;
                 self.expect_word("using")?;
                 let conversion = self.identifier()?;
+                let reveals = self.take_word("reveals");
                 MigrationTransformClause::Replace {
                     old_field,
                     new_field,
                     conversion,
+                    reveals,
                 }
             } else if self.take_simple(TokenKind::Require) {
                 MigrationTransformClause::Require(
@@ -755,6 +763,7 @@ fn token_identifier(token: &Token) -> Option<&str> {
         Token::Transition => Some("transition"),
         Token::From => Some("from"),
         Token::To => Some("to"),
+        Token::Reveals => Some("reveals"),
         Token::Lease => Some("lease"),
         Token::Claim => Some("claim"),
         Token::Renew => Some("renew"),
@@ -833,11 +842,17 @@ fn format_declaration(output: &mut String, declaration: &MigrationDeclaration) {
             let _ = writeln!(output, "  transform {} {{", transform.entity.value);
             for clause in &transform.clauses {
                 match &clause.value {
-                    MigrationTransformClause::Set { field, expression } => {
+                    MigrationTransformClause::Set {
+                        field,
+                        reveals,
+                        expression,
+                    } => {
+                        let suffix = if *reveals { " reveals" } else { "" };
                         let _ = writeln!(
                             output,
-                            "    set {} = {}",
+                            "    set {}{} = {}",
                             field.value,
+                            suffix,
                             format_expression(&expression.value)
                         );
                     }
@@ -845,11 +860,13 @@ fn format_declaration(output: &mut String, declaration: &MigrationDeclaration) {
                         old_field,
                         new_field,
                         conversion,
+                        reveals,
                     } => {
+                        let suffix = if *reveals { " reveals" } else { "" };
                         let _ = writeln!(
                             output,
-                            "    replace {} with {} using {}",
-                            old_field.value, new_field.value, conversion.value
+                            "    replace {} with {} using {}{}",
+                            old_field.value, new_field.value, conversion.value, suffix
                         );
                     }
                     MigrationTransformClause::Require(expression) => {

@@ -202,6 +202,12 @@ enum CapabilityPermissionKind {
   // Administrative only; excluded from application roles and bootstrap grants.
   CAPABILITY_PERMISSION_KIND_REPLICATE_CHANGELOG = 33;
   CAPABILITY_PERMISSION_KIND_FENCE_REPLICATION_PRIMARY = 34;
+  CAPABILITY_PERMISSION_KIND_EXECUTE_SAGA = 35;
+}
+
+message SagaPermission {
+  string contract_lineage = 1;
+  string saga_name = 2;
 }
 
 message LineageScopedStableId {
@@ -257,6 +263,7 @@ message CapabilityPermission {
     Unit inspect_vector_state = 32;
     Unit replicate_changelog = 33;
     Unit fence_replication_primary = 34;
+    SagaPermission execute_saga = 35;
   }
 }
 

@@ -124,6 +124,9 @@ pub enum CapabilityPermissionKindV1 {
     ReplicateChangelog,
     /// Durably fence a primary for one registered follower; administrative only.
     FenceReplicationPrimary,
+    /// Start, inspect, await, cancel, or resume one exact declared saga without
+    /// granting direct `InvokeCommand` on its internal execution-role commands.
+    ExecuteSaga,
 }
 
 impl CapabilityPermissionKindV1 {
@@ -165,6 +168,7 @@ impl CapabilityPermissionKindV1 {
             Self::InspectVectorState => 0x20,
             Self::ReplicateChangelog => 0x21,
             Self::FenceReplicationPrimary => 0x22,
+            Self::ExecuteSaga => 0x23,
         }
     }
 
@@ -206,6 +210,7 @@ impl CapabilityPermissionKindV1 {
             0x20 => Some(Self::InspectVectorState),
             0x21 => Some(Self::ReplicateChangelog),
             0x22 => Some(Self::FenceReplicationPrimary),
+            0x23 => Some(Self::ExecuteSaga),
             _ => None,
         }
     }
@@ -228,6 +233,7 @@ impl CapabilityPermissionKindV1 {
                 | Self::WatchNamedQuery
                 | Self::ConsumeContextualSubscription
                 | Self::InstallApplication
+                | Self::ExecuteSaga
         )
     }
 }
@@ -267,6 +273,8 @@ pub enum CapabilityPermissionV1 {
     ConsumeContextualSubscription(ContractLineage, ReactiveModuleHash, ReactiveOperationName),
     /// Install or upgrade one exact application lineage.
     InstallApplication(ContractLineage),
+    /// Execute one exact saga by lineage and name without direct step-command access.
+    ExecuteSaga(ContractLineage, crate::SagaName),
 }
 
 impl CapabilityPermissionV1 {
@@ -304,6 +312,7 @@ impl CapabilityPermissionV1 {
                 CapabilityPermissionKindV1::ConsumeContextualSubscription
             }
             Self::InstallApplication(..) => CapabilityPermissionKindV1::InstallApplication,
+            Self::ExecuteSaga(..) => CapabilityPermissionKindV1::ExecuteSaga,
         }
     }
 
@@ -347,6 +356,10 @@ impl CapabilityPermissionV1 {
                 append_lineage(&mut bytes, lineage);
                 bytes.extend_from_slice(module_hash.as_bytes());
                 append_bytes(&mut bytes, operation_name.as_str().as_bytes());
+            }
+            Self::ExecuteSaga(lineage, saga_name) => {
+                append_lineage(&mut bytes, lineage);
+                append_bytes(&mut bytes, saga_name.as_str().as_bytes());
             }
         }
         bytes
@@ -1677,6 +1690,9 @@ fn capability_permission_semantic_bytes(permission: &CapabilityPermissionV1) -> 
         | CapabilityPermissionV1::ConsumeContextualSubscription(lineage, _, name) => {
             1 + 4 + lineage.as_bytes().len() + 32 + 4 + name.as_str().len()
         }
+        CapabilityPermissionV1::ExecuteSaga(lineage, name) => {
+            1 + 4 + lineage.as_bytes().len() + 4 + name.as_str().len()
+        }
     }
 }
 
@@ -1847,12 +1863,12 @@ mod tests {
 
     #[test]
     fn permission_tags_are_closed_and_stable() {
-        for tag in 1..=34 {
+        for tag in 1..=35 {
             let kind = CapabilityPermissionKindV1::from_tag(tag).expect("known tag");
             assert_eq!(kind.tag(), tag);
         }
         assert_eq!(CapabilityPermissionKindV1::from_tag(0), None);
-        assert_eq!(CapabilityPermissionKindV1::from_tag(35), None);
+        assert_eq!(CapabilityPermissionKindV1::from_tag(36), None);
     }
 
     #[test]
