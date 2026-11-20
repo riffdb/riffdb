@@ -4,8 +4,8 @@ title: Durable Replication Cutover Intent
 status: accepted
 tier: guarantee
 date: 2026-11-18
-accepted: 2026-11-19
-acceptance: "Accepted under delegated review authority; exact guarantee text requires human review before merge."
+accepted: 2026-11-20
+acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 requires: [ADR-0310]
 amends: [ADR-0310]
 supersedes: []

@@ -4,8 +4,8 @@ title: Bounded RiffQL Set Type Nesting
 status: accepted
 tier: surface
 date: 2026-11-18
-accepted: 2026-11-19
-acceptance: "Delegated human approval (pre-release review remediation); exact text subject to pre-merge human review."
+accepted: 2026-11-20
+acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 requires: [ADR-0051]
 amends: []
 supersedes: []

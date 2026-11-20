@@ -4,8 +4,8 @@ title: Quorum Lease Admission and Voter Exclusion
 status: accepted
 tier: guarantee
 date: 2026-11-18
-accepted: 2026-11-19
-acceptance: Maintainer delegated implementation and acceptance in the review session. Exact text remains available for human pre-merge review.
+accepted: 2026-11-20
+acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 requires: [ADR-0337]
 amends: [ADR-0337]
 supersedes: []

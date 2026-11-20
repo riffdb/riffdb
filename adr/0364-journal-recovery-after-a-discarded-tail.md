@@ -4,8 +4,8 @@ title: Journal Recovery After a Discarded Tail
 status: accepted
 tier: guarantee
 date: 2026-11-18
-accepted: 2026-11-19
-acceptance: "Delegated human approval in cumulative review decisions (Wave 3, 2026-11-19)"
+accepted: 2026-11-20
+acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 requires: []
 amends: []
 supersedes: []

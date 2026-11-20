@@ -4,8 +4,8 @@ title: Security Hardening for Reactive Row Policies, Secret Non-Disclosure, Saga
 status: accepted
 tier: guarantee
 date: 2026-11-19
-accepted: 2026-11-19
-acceptance: Maintainer explicitly approved all Wave 1 security decisions in the cumulative review session (2026-11-19); exact text remains available for pre-merge review.
+accepted: 2026-11-20
+acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 requires: [ADR-0009, ADR-0118, ADR-0128, ADR-0334]
 amends: [ADR-0118, ADR-0334]
 supersedes: []

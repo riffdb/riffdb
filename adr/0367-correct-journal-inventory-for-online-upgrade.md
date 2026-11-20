@@ -4,8 +4,8 @@ title: Checked Store Inventory for Online Format Upgrade
 status: accepted
 tier: guarantee
 date: 2026-11-18
-accepted: 2026-11-19
-acceptance: Maintainer delegated implementation and acceptance in the review session. Exact text remains available for human pre-merge review.
+accepted: 2026-11-20
+acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 requires: [ADR-0353]
 amends: []
 supersedes: []

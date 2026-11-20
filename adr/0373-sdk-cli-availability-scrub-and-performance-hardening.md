@@ -3,7 +3,8 @@ adr: "0373"
 title: SDK response bounds, CLI domain exit codes, server availability, scrub index reconciliation, and performance hardening
 status: accepted
 date: 2026-11-19
-acceptance: "Delegated human approval in cumulative review decisions (Wave 5, 2026-11-19)"
+accepted: 2026-11-20
+acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 tier: guarantee
 requirements: []
 packages: []

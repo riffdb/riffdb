@@ -4,8 +4,8 @@ title: Preserve Row and Vector Authority in Subset Delegation
 status: accepted
 tier: guarantee
 date: 2026-11-19
-accepted: 2026-11-19
-acceptance: Maintainer delegated implementation and acceptance in the review session. Exact text remains available for human pre-merge review.
+accepted: 2026-11-20
+acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 requires: [ADR-0009, ADR-0111]
 amends: [ADR-0111]
 supersedes: []
