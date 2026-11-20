@@ -11246,6 +11246,49 @@ async fn prove_application_successor(
             "the successor application operation set does not match the exact locked role",
         ));
     }
+    if !saga_names.is_empty() {
+        let probe_saga_id = riffdb_types::SagaId::from_unix_milliseconds_and_random(
+            1,
+            [0x5a; 10],
+        )
+        .map_err(|_| {
+            local_error(
+                identity,
+                "rotation_successor_handshake_invalid",
+                "could not construct saga authority probe identifier",
+            )
+        })?
+        .to_string();
+        let attempts = riffdb_client_rust::AttemptBudget::new(1).ok_or_else(|| {
+            local_error(
+                identity,
+                "rotation_successor_handshake_invalid",
+                "invalid attempt budget for saga authority probe",
+            )
+        })?;
+        match client.get_saga(&probe_saga_id, attempts, &metadata).await {
+            Ok(_) => {}
+            Err(riffdb_client_rust::ApplicationClientError::Client(ClientError::Public(error)))
+                if error.kind() == riffdb_client_rust::PublicErrorKind::AuthorizationDenied =>
+            {
+                return Err(local_error(
+                    identity,
+                    "rotation_successor_authority_mismatch",
+                    "the successor application credential lacks required saga authority",
+                ));
+            }
+            Err(riffdb_client_rust::ApplicationClientError::Client(error)) => {
+                return Err(client_error(identity, &error));
+            }
+            Err(_) => {
+                return Err(local_error(
+                    identity,
+                    "rotation_successor_handshake_invalid",
+                    "the successor application saga authority probe returned an invalid response",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -14202,12 +14245,8 @@ async fn capability_command(
                 }
                 match inventory_entry_to_create_request(&entry, new_capability_id.to_vec()) {
                     Ok(req) => req,
-                    Err(message) => {
-                        return local_error(
-                            CommandIdentity::CapabilityRotate,
-                            "capability_inventory_unavailable",
-                            message,
-                        );
+                    Err((code, message)) => {
+                        return local_error(CommandIdentity::CapabilityRotate, code, message);
                     }
                 }
             };
@@ -14400,19 +14439,24 @@ fn stored_inspection_to_create_request(
 fn inventory_entry_to_create_request(
     entry: &OperatorCapabilityInventoryEntry,
     capability_id: Vec<u8>,
-) -> Result<v1::CreateCapabilityRequest, &'static str> {
+) -> Result<v1::CreateCapabilityRequest, (&'static str, &'static str)> {
     // Refuse inventory-only rotation unless the inventory explicitly proved
-    // global tenant scope and all-partition scope (F-181), so scoped
-    // capabilities are never silently widened.
-    if entry.tenant_scope_global.is_none() || entry.partition_scope_all.is_none() {
-        return Err(
-            "inventory entry is missing explicit tenant/partition scope metadata; pass --request or --database-path to rotate safely",
-        );
+    // global tenant scope, all-partition scope, and max_scan_rows (F-181), so
+    // scoped or legacy capabilities are never silently widened or altered.
+    if entry.tenant_scope_global.is_none()
+        || entry.partition_scope_all.is_none()
+        || entry.max_scan_rows.is_none()
+    {
+        return Err((
+            "capability_inventory_scope_missing",
+            "legacy inventory entry is missing explicit tenant/partition scope or scan-row limit metadata; pass --request or --database-path to rotate safely",
+        ));
     }
     if entry.tenant_scope_global != Some(true) || entry.partition_scope_all != Some(true) {
-        return Err(
+        return Err((
+            "capability_inventory_scope_narrowed",
             "source capability has narrowed tenant or partition scope; pass --request or --database-path to preserve scope during rotation",
-        );
+        ));
     }
     if entry.field_visibility_count > 0
         || entry.approval_required_count > 0
@@ -14421,15 +14465,21 @@ fn inventory_entry_to_create_request(
         || entry.reimport_granted
         || entry.vector_inspection_target_count > 0
     {
-        return Err(
+        return Err((
+            "capability_inventory_unavailable",
             "source capability grant requires --request or --database-path for parameterized permissions",
-        );
+        ));
     }
     let actor_kind = match entry.actor_kind.as_str() {
         "human" => v1::ActorKind::Human as i32,
         "agent" => v1::ActorKind::Agent as i32,
         "service" => v1::ActorKind::Service as i32,
-        _ => return Err("source capability inventory entry has an unknown actor kind"),
+        _ => {
+            return Err((
+                "capability_inventory_unavailable",
+                "source capability inventory entry has an unknown actor kind",
+            ));
+        }
     };
     let mut permissions = Vec::with_capacity(entry.permissions.len());
     for label in &entry.permissions {
@@ -14455,15 +14505,20 @@ fn inventory_entry_to_create_request(
             "replicate_changelog" => Permission::ReplicateChangelog(v1::Unit {}),
             "fence_replication_primary" => Permission::FenceReplicationPrimary(v1::Unit {}),
             _ => {
-                return Err(
+                return Err((
+                    "capability_inventory_unavailable",
                     "source capability grant requires --request or --database-path for parameterized permissions",
-                );
+                ));
             }
         };
         permissions.push(v1::CapabilityPermission {
             permission: Some(perm),
         });
     }
+    let max_scan_rows = entry.max_scan_rows.ok_or((
+        "capability_inventory_scope_missing",
+        "legacy inventory entry is missing max_scan_rows; pass --request or --database-path to rotate safely",
+    ))?;
     Ok(v1::CreateCapabilityRequest {
         request_id: Vec::new(),
         mode: v1::CapabilityCreateMode::Normal as i32,
@@ -14481,7 +14536,7 @@ fn inventory_entry_to_create_request(
             }),
             permissions,
             field_visibility: Vec::new(),
-            max_scan_rows: entry.max_scan_rows.unwrap_or(50),
+            max_scan_rows,
             approval_required: Vec::new(),
             row_policy: None,
             export: None,

@@ -952,6 +952,10 @@ impl ServerConfig {
         &self.databases
     }
 
+    pub(crate) fn retain_databases(&mut self, keep: impl Fn(&DatabaseAlias) -> bool) {
+        self.databases.retain(|db| keep(db.alias()));
+    }
+
     pub(crate) const fn application_listener(&self) -> &ApplicationListenerConfig {
         &self.application_listener
     }

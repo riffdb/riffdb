@@ -178,6 +178,32 @@ impl ProjectionNotifier {
         Ok(ProjectionRegistrySync { added, retired })
     }
 
+    /// Observes the current epoch for one active projection identity without
+    /// consuming a synchronous condvar waiter slot (F-192).
+    pub fn observe_epoch(&self, identity: &ProjectionIdentity) -> Result<u64, ProjectionCoreError> {
+        let state = self.lock_state()?;
+        state
+            .identities
+            .get(identity)
+            .filter(|tracked| tracked.active)
+            .map(|tracked| tracked.epoch)
+            .ok_or_else(|| ProjectionCoreError::new(ProjectionCoreErrorKind::Integrity))
+    }
+
+    /// Returns whether the identity's epoch has advanced or the identity has
+    /// been retired since `observed_epoch` (F-192).
+    pub fn epoch_changed(
+        &self,
+        identity: &ProjectionIdentity,
+        observed_epoch: u64,
+    ) -> Result<bool, ProjectionCoreError> {
+        let state = self.lock_state()?;
+        Ok(match state.identities.get(identity) {
+            Some(tracked) => !tracked.active || tracked.epoch != observed_epoch,
+            None => true,
+        })
+    }
+
     /// Registers one bounded waiter before the caller performs its persisted read.
     pub fn register(
         &self,
@@ -707,6 +733,26 @@ mod tests {
             waiter.join().expect("waiter thread"),
             ProjectionWake::Notified
         );
+    }
+
+    #[test]
+    fn async_epoch_observation_does_not_exhaust_synchronous_waiter_slots() {
+        let selected = identity(7);
+        let notifier = notifier_for(&selected);
+        let observed: Vec<u64> = (0..(MAX_PROJECTION_WAITERS + 64))
+            .map(|_| notifier.observe_epoch(&selected).expect("observe_epoch"))
+            .collect();
+        assert!(observed.iter().all(|&epoch| {
+            !notifier
+                .epoch_changed(&selected, epoch)
+                .expect("epoch_changed")
+        }));
+        notifier.notify(&selected).expect("notify");
+        assert!(observed.iter().all(|&epoch| {
+            notifier
+                .epoch_changed(&selected, epoch)
+                .expect("epoch_changed after notify")
+        }));
     }
 
     fn wait_for_blocking_cycle(notifier: &ProjectionNotifier, expected: u64) -> bool {

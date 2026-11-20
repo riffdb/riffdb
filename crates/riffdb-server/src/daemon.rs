@@ -5813,7 +5813,7 @@ async fn shutdown_signal(stopped: oneshot::Receiver<()>) {
 struct BoundedIncoming<S> {
     incoming: Pin<Box<S>>,
     permits: Arc<Semaphore>,
-    pre_auth_permits: Arc<Semaphore>,
+    pre_auth_pool: crate::connection_auth::PreAuthAdmissionPool,
     idle_timeout: Duration,
     pre_auth_timeout: Duration,
 }
@@ -5824,9 +5824,7 @@ impl<S> BoundedIncoming<S> {
         Self {
             incoming: Box::pin(incoming),
             permits: Arc::new(Semaphore::new(max_connections)),
-            pre_auth_permits: Arc::new(Semaphore::new(
-                crate::connection_auth::pre_auth_slot_limit(max_connections),
-            )),
+            pre_auth_pool: crate::connection_auth::PreAuthAdmissionPool::new(max_connections),
             idle_timeout,
             pre_auth_timeout: crate::connection_auth::pre_auth_timeout(idle_timeout),
         }
@@ -5862,6 +5860,7 @@ mod idle_tests;
 impl<S, IO, E> Stream for BoundedIncoming<S>
 where
     S: Stream<Item = Result<IO, E>>,
+    IO: crate::connection_auth::PreAuthPeerKey,
 {
     type Item = Result<AdmittedConnection<IO>, E>;
 
@@ -5873,27 +5872,35 @@ where
                 Poll::Pending => return Poll::Pending,
             };
             match item {
-                Ok(io) => match (
-                    Arc::clone(&self.permits).try_acquire_owned(),
-                    Arc::clone(&self.pre_auth_permits).try_acquire_owned(),
-                ) {
-                    (Ok(permit), Ok(pre_auth_permit)) => {
-                        let pre_auth_deadline = tokio::time::Instant::now() + self.pre_auth_timeout;
-                        return Poll::Ready(Some(Ok(AdmittedConnection {
-                            io,
-                            _permit: permit,
-                            auth: crate::connection_auth::ConnectionAuthState::unauthenticated(
-                                pre_auth_permit,
-                            ),
-                            idle_timeout: self.idle_timeout,
-                            read_idle: Box::pin(tokio::time::sleep(self.idle_timeout)),
-                            write_idle: Box::pin(tokio::time::sleep(self.idle_timeout)),
-                            pre_auth_read: Box::pin(tokio::time::sleep_until(pre_auth_deadline)),
-                            pre_auth_write: Box::pin(tokio::time::sleep_until(pre_auth_deadline)),
-                        })));
+                Ok(io) => {
+                    let peer_ip = io.pre_auth_peer_ip();
+                    match (
+                        Arc::clone(&self.permits).try_acquire_owned(),
+                        self.pre_auth_pool.try_acquire(peer_ip),
+                    ) {
+                        (Ok(permit), Some(pre_auth_permit)) => {
+                            let pre_auth_deadline =
+                                tokio::time::Instant::now() + self.pre_auth_timeout;
+                            return Poll::Ready(Some(Ok(AdmittedConnection {
+                                io,
+                                _permit: permit,
+                                auth: crate::connection_auth::ConnectionAuthState::unauthenticated(
+                                    pre_auth_permit,
+                                ),
+                                idle_timeout: self.idle_timeout,
+                                read_idle: Box::pin(tokio::time::sleep(self.idle_timeout)),
+                                write_idle: Box::pin(tokio::time::sleep(self.idle_timeout)),
+                                pre_auth_read: Box::pin(tokio::time::sleep_until(
+                                    pre_auth_deadline,
+                                )),
+                                pre_auth_write: Box::pin(tokio::time::sleep_until(
+                                    pre_auth_deadline,
+                                )),
+                            })));
+                        }
+                        _ => drop(io),
                     }
-                    _ => drop(io),
-                },
+                }
                 Err(error) => return Poll::Ready(Some(Err(error))),
             }
         }

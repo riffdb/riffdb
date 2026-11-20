@@ -118,7 +118,7 @@ struct DirectTlsHttpListener {
     idle_timeout: Duration,
     pre_auth_timeout: Duration,
     permits: Arc<Semaphore>,
-    pre_auth_permits: Arc<Semaphore>,
+    pre_auth_pool: crate::connection_auth::PreAuthAdmissionPool,
     maximum_handshakes: usize,
     handshakes: FuturesUnordered<DirectTlsHttpHandshake>,
     accept_backoff: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -141,9 +141,7 @@ impl DirectTlsHttpListener {
             idle_timeout,
             pre_auth_timeout: crate::connection_auth::pre_auth_timeout(idle_timeout),
             permits: Arc::new(Semaphore::new(maximum_connections)),
-            pre_auth_permits: Arc::new(Semaphore::new(
-                crate::connection_auth::pre_auth_slot_limit(maximum_connections),
-            )),
+            pre_auth_pool: crate::connection_auth::PreAuthAdmissionPool::new(maximum_connections),
             maximum_handshakes: maximum_connections,
             handshakes: FuturesUnordered::new(),
             accept_backoff: None,
@@ -287,9 +285,9 @@ impl axum::serve::Listener for DirectTlsHttpListener {
                     match self.tcp.poll_accept(context) {
                         Poll::Ready(Ok((tcp_stream, peer_addr))) => {
                             let _ = tcp_stream.set_nodelay(true);
-                            let (Ok(permit), Ok(pre_auth_permit)) = (
+                            let (Ok(permit), Some(pre_auth_permit)) = (
                                 Arc::clone(&self.permits).try_acquire_owned(),
-                                Arc::clone(&self.pre_auth_permits).try_acquire_owned(),
+                                self.pre_auth_pool.try_acquire(Some(peer_addr.ip())),
                             ) else {
                                 drop(tcp_stream);
                                 continue;

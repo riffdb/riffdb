@@ -354,6 +354,35 @@ impl OutcomeSchema {
         name: impl Into<String>,
         payload: RecordSchema,
     ) -> Result<Self, IrValidationError> {
+        Self::new_checked(command_id, id, name, payload, true)
+    }
+
+    /// Decodes a persisted outcome payload declaration, preserving pre-V26
+    /// bundles whose payload fields predated the `"outcome"` discriminator
+    /// reservation (F-180).
+    pub(crate) fn new_decoded(
+        ir_version: u32,
+        command_id: CommandId,
+        id: OutcomeId,
+        name: impl Into<String>,
+        payload: RecordSchema,
+    ) -> Result<Self, IrValidationError> {
+        Self::new_checked(
+            command_id,
+            id,
+            name,
+            payload,
+            ir_version >= crate::EXECUTABLE_IR_VERSION_V26,
+        )
+    }
+
+    fn new_checked(
+        command_id: CommandId,
+        id: OutcomeId,
+        name: impl Into<String>,
+        payload: RecordSchema,
+        forbid_outcome_field: bool,
+    ) -> Result<Self, IrValidationError> {
         let name = name.into();
         validate_source_name(&name, "outcome")?;
         if payload.owner()
@@ -361,10 +390,9 @@ impl OutcomeSchema {
                 command_id,
                 outcome_id: id,
             })
-            || payload
-                .fields()
-                .iter()
-                .any(|field| matches!(field.name(), "type" | "outcome"))
+            || payload.fields().iter().any(|field| {
+                field.name() == "type" || (forbid_outcome_field && field.name() == "outcome")
+            })
         {
             return Err(IrValidationError::InvalidName { kind: "outcome" });
         }

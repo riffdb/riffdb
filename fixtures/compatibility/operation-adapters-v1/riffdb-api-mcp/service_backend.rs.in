@@ -90,6 +90,8 @@ use crate::{
 const HOSTED_SERVICE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESOLUTION_DISCOVERY_PAGES: usize = 3;
 const MAX_RESOLUTION_DISCOVERY_ITEMS: usize = 1_024;
+const MAX_DYNAMIC_TOOL_RESOLUTION_PAGES: usize = 33;
+const MAX_DYNAMIC_TOOL_RESOLUTION_ITEMS: usize = 16_384;
 const MAX_FULL_CONCRETE_RESOURCE_ITEMS: usize = 16_387;
 const MAX_GUIDANCE_DISCOVERY_PAGES: usize = 5;
 
@@ -254,17 +256,11 @@ impl HostedServiceMcpBackend {
     ) -> Result<McpDynamicToolDefinition, McpBackendError> {
         let mut cursor = None;
         let mut observed = 0_usize;
-        for page_index in 0..MAX_RESOLUTION_DISCOVERY_PAGES {
+        for page_index in 0..MAX_DYNAMIC_TOOL_RESOLUTION_PAGES {
             let page = self
                 .discover_tool_page_parts(invocation, cursor, 500)
                 .await
                 .map_err(collapse_dynamic_resolution_error)?;
-            observed = observed
-                .checked_add(page.items().len())
-                .ok_or(McpBackendError::TargetUnavailable)?;
-            if observed > MAX_RESOLUTION_DISCOVERY_ITEMS {
-                return Err(McpBackendError::TargetUnavailable);
-            }
             let mut matched: Option<McpDynamicToolDefinition> = None;
             for item in page.items() {
                 if let McpToolDiscoveryItem::Dynamic(tool) = item
@@ -279,13 +275,16 @@ impl HostedServiceMcpBackend {
             if let Some(tool) = matched {
                 return Ok(tool);
             }
-            cursor = page.next_cursor();
-            if cursor.is_none() {
+            observed = observed
+                .checked_add(page.items().len())
+                .ok_or(McpBackendError::TargetUnavailable)?;
+            if observed >= MAX_DYNAMIC_TOOL_RESOLUTION_ITEMS
+                || page_index + 1 == MAX_DYNAMIC_TOOL_RESOLUTION_PAGES
+            {
                 return Err(McpBackendError::TargetUnavailable);
             }
-            if observed == MAX_RESOLUTION_DISCOVERY_ITEMS
-                || page_index + 1 == MAX_RESOLUTION_DISCOVERY_PAGES
-            {
+            cursor = page.next_cursor();
+            if cursor.is_none() {
                 return Err(McpBackendError::TargetUnavailable);
             }
         }
@@ -300,7 +299,7 @@ impl HostedServiceMcpBackend {
         let mut cursor = None;
         let mut observed_fence = None;
         let mut observed = 0_usize;
-        for page_index in 0..MAX_RESOLUTION_DISCOVERY_PAGES {
+        for page_index in 0..MAX_DYNAMIC_TOOL_RESOLUTION_PAGES {
             let request = full_tool_discovery_request(cursor, 500)?;
             let mut call = self.prepare_call(
                 invocation,
@@ -328,12 +327,6 @@ impl HostedServiceMcpBackend {
                 return Err(McpBackendError::TargetUnavailable);
             }
             observed_fence.get_or_insert_with(|| page.observed_fence().clone());
-            observed = observed
-                .checked_add(page.items().len())
-                .ok_or(McpBackendError::TargetUnavailable)?;
-            if observed > MAX_RESOLUTION_DISCOVERY_ITEMS {
-                return Err(McpBackendError::TargetUnavailable);
-            }
             let mut matched: Option<ResolvedServiceApplicationTool> = None;
             for item in page.items() {
                 if let CommandToolDiscoveryItem::Command(descriptor) = item
@@ -360,13 +353,16 @@ impl HostedServiceMcpBackend {
             if let Some(tool) = matched {
                 return Ok(tool);
             }
-            cursor = page.next_cursor().map(|cursor| *cursor.as_bytes());
-            if cursor.is_none() {
+            observed = observed
+                .checked_add(page.items().len())
+                .ok_or(McpBackendError::TargetUnavailable)?;
+            if observed >= MAX_DYNAMIC_TOOL_RESOLUTION_ITEMS
+                || page_index + 1 == MAX_DYNAMIC_TOOL_RESOLUTION_PAGES
+            {
                 return Err(McpBackendError::TargetUnavailable);
             }
-            if observed == MAX_RESOLUTION_DISCOVERY_ITEMS
-                || page_index + 1 == MAX_RESOLUTION_DISCOVERY_PAGES
-            {
+            cursor = page.next_cursor().map(|cursor| *cursor.as_bytes());
+            if cursor.is_none() {
                 return Err(McpBackendError::TargetUnavailable);
             }
         }

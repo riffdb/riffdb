@@ -5,9 +5,10 @@
 //! A connection's pre-authentication deadline is never reset by raw transport I/O
 //! and is disarmed only when cryptographic application authentication succeeds.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,9 @@ pub(crate) const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum simultaneous unauthenticated connections admitted per listener.
 pub(crate) const MAX_PRE_AUTH_CONNECTIONS: usize = 256;
 
+/// Maximum simultaneous unauthenticated connections admitted from one peer IP.
+pub(crate) const MAX_PRE_AUTH_CONNECTIONS_PER_PEER: usize = 16;
+
 /// Computes the bounded pre-authentication connection pool size for a listener.
 ///
 /// Always admits at least one pre-auth connection, caps pre-auth occupancy at
@@ -35,21 +39,133 @@ pub(crate) fn pre_auth_slot_limit(maximum_connections: usize) -> usize {
         .min(maximum_connections.max(1))
 }
 
+/// Computes the bounded per-peer-IP pre-authentication connection cap for a
+/// listener so a single unauthenticated peer cannot monopolize the pre-auth pool.
+pub(crate) fn pre_auth_per_peer_slot_limit(maximum_connections: usize) -> usize {
+    let global = pre_auth_slot_limit(maximum_connections);
+    (global / 4)
+        .clamp(1, MAX_PRE_AUTH_CONNECTIONS_PER_PEER)
+        .min(global)
+}
+
 /// Computes the effective pre-authentication deadline for one listener.
 pub(crate) fn pre_auth_timeout(idle_timeout: Duration) -> Duration {
     idle_timeout.min(PRE_AUTH_TIMEOUT)
+}
+
+/// Optional peer IP extracted from an accepted transport stream for per-peer
+/// pre-authentication fairness.
+pub(crate) trait PreAuthPeerKey {
+    fn pre_auth_peer_ip(&self) -> Option<IpAddr>;
+}
+
+impl PreAuthPeerKey for tokio::net::TcpStream {
+    fn pre_auth_peer_ip(&self) -> Option<IpAddr> {
+        self.peer_addr().ok().map(|addr| addr.ip())
+    }
+}
+
+#[cfg(unix)]
+impl PreAuthPeerKey for tokio::net::UnixStream {
+    fn pre_auth_peer_ip(&self) -> Option<IpAddr> {
+        None
+    }
+}
+
+impl PreAuthPeerKey for tokio::io::DuplexStream {
+    fn pre_auth_peer_ip(&self) -> Option<IpAddr> {
+        None
+    }
+}
+
+type PeerPreAuthCounts = Arc<Mutex<BTreeMap<IpAddr, usize>>>;
+
+/// Bounded global + per-peer-IP pre-authentication admission pool.
+///
+/// The active IP table holds at most `global_limit <= MAX_PRE_AUTH_CONNECTIONS`
+/// live entries, so memory is strictly bounded even under spoofed-IP traffic.
+#[derive(Clone, Debug)]
+pub(crate) struct PreAuthAdmissionPool {
+    global: Arc<Semaphore>,
+    per_peer_limit: usize,
+    per_peer_counts: PeerPreAuthCounts,
+}
+
+impl PreAuthAdmissionPool {
+    pub(crate) fn new(maximum_connections: usize) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(pre_auth_slot_limit(maximum_connections))),
+            per_peer_limit: pre_auth_per_peer_slot_limit(maximum_connections),
+            per_peer_counts: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_limits(global_limit: usize, per_peer_limit: usize) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(global_limit)),
+            per_peer_limit,
+            per_peer_counts: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, peer_ip: Option<IpAddr>) -> Option<PreAuthPermit> {
+        let global_permit = Arc::clone(&self.global).try_acquire_owned().ok()?;
+        if let Some(ip) = peer_ip {
+            let mut counts = self.per_peer_counts.lock().ok()?;
+            let entry = counts.entry(ip).or_insert(0);
+            if *entry >= self.per_peer_limit {
+                if *entry == 0 {
+                    counts.remove(&ip);
+                }
+                return None;
+            }
+            *entry += 1;
+            return Some(PreAuthPermit {
+                _global: global_permit,
+                peer_release: Some((ip, Arc::clone(&self.per_peer_counts))),
+            });
+        }
+        Some(PreAuthPermit {
+            _global: global_permit,
+            peer_release: None,
+        })
+    }
+}
+
+/// RAII pre-authentication slot permit releasing both the global and per-peer
+/// reservations when dropped (on authentication or connection close).
+#[derive(Debug)]
+pub(crate) struct PreAuthPermit {
+    _global: OwnedSemaphorePermit,
+    peer_release: Option<(IpAddr, PeerPreAuthCounts)>,
+}
+
+impl Drop for PreAuthPermit {
+    fn drop(&mut self) {
+        if let Some((ip, counts)) = self.peer_release.take()
+            && let Ok(mut guard) = counts.lock()
+            && let Some(count) = guard.get_mut(&ip)
+        {
+            if *count <= 1 {
+                guard.remove(&ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 /// Per-connection authentication latch and pre-authentication slot owner.
 #[derive(Debug)]
 pub(crate) struct ConnectionAuthState {
     authenticated: AtomicBool,
-    pre_auth_permit: Mutex<Option<OwnedSemaphorePermit>>,
+    pre_auth_permit: Mutex<Option<PreAuthPermit>>,
 }
 
 impl ConnectionAuthState {
     /// Creates an unauthenticated connection state holding its pre-auth permit.
-    pub(crate) fn unauthenticated(pre_auth_permit: OwnedSemaphorePermit) -> Arc<Self> {
+    pub(crate) fn unauthenticated(pre_auth_permit: PreAuthPermit) -> Arc<Self> {
         Arc::new(Self {
             authenticated: AtomicBool::new(false),
             pre_auth_permit: Mutex::new(Some(pre_auth_permit)),
@@ -243,7 +359,7 @@ pub(crate) struct BoundedCleartextListener {
     idle_timeout: Duration,
     pre_auth_timeout: Duration,
     permits: Arc<Semaphore>,
-    pre_auth_permits: Arc<Semaphore>,
+    pre_auth_pool: PreAuthAdmissionPool,
     local_addr: SocketAddr,
 }
 
@@ -259,7 +375,7 @@ impl BoundedCleartextListener {
             idle_timeout,
             pre_auth_timeout: pre_auth_timeout(idle_timeout),
             permits: Arc::new(Semaphore::new(maximum_connections)),
-            pre_auth_permits: Arc::new(Semaphore::new(pre_auth_slot_limit(maximum_connections))),
+            pre_auth_pool: PreAuthAdmissionPool::new(maximum_connections),
             local_addr,
         }
     }
@@ -277,8 +393,8 @@ impl axum::serve::Listener for BoundedCleartextListener {
                         drop(tcp_stream);
                         continue;
                     };
-                    let Ok(pre_auth_permit) =
-                        Arc::clone(&self.pre_auth_permits).try_acquire_owned()
+                    let Some(pre_auth_permit) =
+                        self.pre_auth_pool.try_acquire(Some(peer_addr.ip()))
                     else {
                         drop(tcp_stream);
                         continue;

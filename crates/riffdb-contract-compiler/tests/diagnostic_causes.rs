@@ -128,3 +128,39 @@ fn the_two_mutation_rules_do_not_share_a_cause() {
     assert!(key.is_some() && twice.is_some());
     assert_ne!(key, twice);
 }
+
+#[test]
+fn outcome_payload_field_named_outcome_reports_spanned_invalid_outcome_diagnostic() {
+    let source = r#"
+contract OutcomeReservedField version 1 {
+  entity Item {
+    key (tenant_id: uuid, item_id: u64)
+    field name: string<100>
+  }
+  aggregate Items { root Item partition_by tenant_id conflict_key (tenant_id, item_id) }
+  command Save {
+    input request_id: string<128>
+    input tenant_id: uuid
+    input item_id: u64
+    input name: string<100>
+    idempotency_key request_id
+    create Item(tenant_id, item_id) as item else AlreadyExists {}
+    set item.name = name
+    return Saved { outcome: name }
+  }
+}
+"#;
+    let error = riffdb_contract_compiler::compile_contract_source(source)
+        .expect_err("outcome field named `outcome` must be rejected with InvalidOutcome");
+    let riffdb_contract_compiler::CompilationError::Semantic(diagnostics) = error else {
+        panic!("expected semantic diagnostics, got {error:?}");
+    };
+    let diag = diagnostics
+        .as_slice()
+        .iter()
+        .find(|d| d.code() == CompilerDiagnosticCode::InvalidOutcome)
+        .expect("expected InvalidOutcome diagnostic");
+    let span = diag.primary_span();
+    let slice = &source[span.start() as usize..span.end() as usize];
+    assert_eq!(slice, "outcome", "diagnostic span must point at `outcome`");
+}

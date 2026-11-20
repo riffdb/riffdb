@@ -1323,6 +1323,7 @@ impl ContractBundle {
             schema_artifacts,
             mcp_command_names,
             compatibility,
+            true,
             &mut source_decode_sink::OrdinaryBundleDecodeAdmissionV1,
         )
     }
@@ -1346,6 +1347,7 @@ impl ContractBundle {
         mut schema_artifacts: Vec<GeneratedSchemaArtifact>,
         mcp_command_names: McpCommandNameRegistryV2,
         compatibility: CompatibilityReport,
+        strict_schema_v26: bool,
         admission: &mut A,
     ) -> Result<Self, A::Error> {
         if !matches!(
@@ -1492,7 +1494,8 @@ impl ContractBundle {
             || (ir_version < EXECUTABLE_IR_VERSION_V23
                 && commands.iter().any(CommandPlan::requires_ir_v23))
             || (ir_version < EXECUTABLE_IR_VERSION_V26
-                && (schema.requires_ir_v26() || commands.iter().any(CommandPlan::requires_ir_v26)))
+                && ((strict_schema_v26 && schema.requires_ir_v26())
+                    || commands.iter().any(CommandPlan::requires_ir_v26)))
             || (ir_version < EXECUTABLE_IR_VERSION_V25
                 && commands.iter().any(CommandPlan::requires_ir_v25))
             || (ir_version < EXECUTABLE_IR_VERSION_V24
@@ -4822,6 +4825,7 @@ fn decode_bundle_with_admission<A: source_decode_sink::BundleDecodeAdmissionV1>(
         schema_artifacts,
         mcp_command_names,
         compatibility,
+        false,
         admission,
     )?;
     if bundle.plan_root_hash != stored_root_hash {
@@ -6615,7 +6619,7 @@ fn decode_command_versioned_with_admission<A: source_decode_sink::BundleDecodeAd
     let mut outcomes = Vec::with_capacity(outcome_count);
     for _ in 0..outcome_count {
         outcomes.push(decode_outcome_schema_with_admission(
-            reader, command_id, admission,
+            reader, ir_version, command_id, admission,
         )?);
     }
     let success_outcome = decode_outcome_id(reader)?;
@@ -7257,11 +7261,13 @@ fn decode_capability_requirement_with_admission<A: source_decode_sink::BundleDec
 
 fn decode_outcome_schema_with_admission<A: source_decode_sink::BundleDecodeAdmissionV1>(
     reader: &mut Reader<'_>,
+    ir_version: u32,
     command_id: CommandId,
     admission: &mut A,
 ) -> Result<OutcomeSchema, A::Error> {
     let outcome_id = decode_outcome_id(reader)?;
-    OutcomeSchema::new(
+    OutcomeSchema::new_decoded(
+        ir_version,
         command_id,
         outcome_id,
         admission.string(reader, 256)?,

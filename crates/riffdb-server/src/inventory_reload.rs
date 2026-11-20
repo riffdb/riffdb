@@ -250,6 +250,20 @@ pub(crate) async fn reconcile_multi_database_inventory(
         }
     }
 
+    // Phase 1b (F-146): Pre-validate every hosted MCP / HTTP dependency for all
+    // prepared additions before touching any live route or deprovisioning any
+    // existing database so dependency extraction can never fail mid-batch.
+    let dependencies_valid = prepared_additions.iter().all(|graph| {
+        (hosted_mcp.is_none() || graph.hosted_mcp_dependencies().is_some())
+            && (hosted_http.is_none() || graph.hosted_http_dependencies().is_some())
+    });
+    if !dependencies_valid {
+        for graph in prepared_additions {
+            stop_and_shutdown_graph(graph).await;
+        }
+        return Err(InventoryReloadError::RouteMutationFailed);
+    }
+
     // Phase 2: Publish route additions and unpublish/drain removals while preserving
     // 1 <= active_routes <= MAX_DATABASES_PER_PROCESS at every step.
     let active_before = current_config.databases().len();
@@ -257,12 +271,15 @@ pub(crate) async fn reconcile_multi_database_inventory(
         active_before.saturating_add(prepared_additions.len()) > MAX_DATABASES_PER_PROCESS;
 
     let mut deprovision_error = None;
+    let mut removed_before_add = Vec::new();
     if remove_first {
         for alias in &removed_aliases {
-            if let Err(err) =
-                deprovision_database_alias(alias, routes, hosted_mcp, hosted_http, graphs).await
-            {
-                deprovision_error = Some(err);
+            match deprovision_database_alias(alias, routes, hosted_mcp, hosted_http, graphs).await {
+                Ok(()) => removed_before_add.push(alias.clone()),
+                Err(err) => {
+                    removed_before_add.push(alias.clone());
+                    deprovision_error = Some(err);
+                }
             }
         }
     }
@@ -271,7 +288,7 @@ pub(crate) async fn reconcile_multi_database_inventory(
     let mut pending_additions = prepared_additions.into_iter();
     while let Some(graph) = pending_additions.next() {
         let alias = graph.alias.clone();
-        if let Err(err) = install_provisioned_database_graph(
+        if let Err(boxed) = install_provisioned_database_graph(
             graph,
             routes,
             hosted_mcp,
@@ -280,11 +297,23 @@ pub(crate) async fn reconcile_multi_database_inventory(
             monitors,
             event_sender,
         ) {
+            let (failed_graph, err) = *boxed;
+            stop_and_shutdown_graph(failed_graph).await;
             for remaining in pending_additions {
-                if let Some(remaining_graph) = remaining.graph {
-                    let _ = remaining_graph.begin_transport_shutdown();
-                    let _ = remaining_graph.shutdown().await;
-                }
+                stop_and_shutdown_graph(remaining).await;
+            }
+            for installed_alias in added_aliases.into_iter().rev() {
+                let _ = deprovision_database_alias(
+                    &installed_alias,
+                    routes,
+                    hosted_mcp,
+                    hosted_http,
+                    graphs,
+                )
+                .await;
+            }
+            if !removed_before_add.is_empty() {
+                current_config.retain_databases(|alias| !removed_before_add.contains(alias));
             }
             return Err(err);
         }
@@ -528,35 +557,33 @@ fn install_provisioned_database_graph(
     graphs: &mut Vec<MultiDatabaseGraph>,
     monitors: &mut Vec<TokioJoinHandle<()>>,
     event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
-) -> Result<(), InventoryReloadError> {
+) -> Result<(), Box<(MultiDatabaseGraph, InventoryReloadError)>> {
     let route: Arc<dyn GrpcLifecycleRoute> = graph.grpc_route();
     let mcp_dependencies = if hosted_mcp.is_some() {
-        Some(
-            graph
-                .hosted_mcp_dependencies()
-                .ok_or(InventoryReloadError::RouteMutationFailed)?,
-        )
+        match graph.hosted_mcp_dependencies() {
+            Some(deps) => Some(deps),
+            None => return Err(Box::new((graph, InventoryReloadError::RouteMutationFailed))),
+        }
     } else {
         None
     };
     let http_dependencies = if hosted_http.is_some() {
-        Some(
-            graph
-                .hosted_http_dependencies()
-                .ok_or(InventoryReloadError::RouteMutationFailed)?,
-        )
+        match graph.hosted_http_dependencies() {
+            Some(deps) => Some(deps),
+            None => return Err(Box::new((graph, InventoryReloadError::RouteMutationFailed))),
+        }
     } else {
         None
     };
 
-    routes
-        .insert(graph.alias.clone(), route)
-        .map_err(|_| InventoryReloadError::RouteMutationFailed)?;
+    if routes.insert(graph.alias.clone(), route).is_err() {
+        return Err(Box::new((graph, InventoryReloadError::RouteMutationFailed)));
+    }
     if let (Some(hosted), Some(dependencies)) = (hosted_mcp.as_ref(), mcp_dependencies)
         && hosted.insert(graph.alias.clone(), dependencies).is_err()
     {
         let _ = routes.remove(&graph.alias);
-        return Err(InventoryReloadError::RouteMutationFailed);
+        return Err(Box::new((graph, InventoryReloadError::RouteMutationFailed)));
     }
     if let (Some(hosted), Some(dependencies)) = (hosted_http.as_ref(), http_dependencies)
         && hosted.insert(graph.alias.clone(), dependencies).is_err()
@@ -565,7 +592,7 @@ fn install_provisioned_database_graph(
             let _ = mcp.remove(&graph.alias);
         }
         let _ = routes.remove(&graph.alias);
-        return Err(InventoryReloadError::RouteMutationFailed);
+        return Err(Box::new((graph, InventoryReloadError::RouteMutationFailed)));
     }
 
     let database_index = if let Some(existing_index) = graphs

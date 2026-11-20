@@ -241,6 +241,21 @@ fn internal_defect_error() -> CommandExecutionError {
     CommandExecutionError::without_detail(CommandExecutionErrorKind::InternalDefect)
 }
 
+fn classify_proven_storage_error_kind(
+    cause: &StorageError,
+    lifecycle: &dyn CommandExecutionLifecycle,
+) -> CommandExecutionErrorKind {
+    match cause.kind() {
+        StorageErrorKind::Unavailable => CommandExecutionErrorKind::StorageUnavailable,
+        StorageErrorKind::LimitExceeded => CommandExecutionErrorKind::ResourceLimit,
+        StorageErrorKind::RequestConflict => CommandExecutionErrorKind::RequestConflict,
+        _ => {
+            lifecycle.stop();
+            CommandExecutionErrorKind::InternalDefect
+        }
+    }
+}
+
 fn checked_group_result_without_lookup(
     committed: CheckedCommandGroupCommitResult,
     lifecycle: &dyn CommandExecutionLifecycle,
@@ -253,13 +268,9 @@ fn checked_group_result_without_lookup(
         CheckedCommandGroupCommitResult::ProvenAbort { cause, retries } => {
             let count = retries.len();
             drop(retries);
+            let kind = classify_proven_storage_error_kind(&cause, lifecycle);
             (0..count)
-                .map(|_| {
-                    Err(CommandExecutionError::with_storage(
-                        CommandExecutionErrorKind::StorageUnavailable,
-                        cause.clone(),
-                    ))
-                })
+                .map(|_| Err(CommandExecutionError::with_storage(kind, cause.clone())))
                 .collect()
         }
         CheckedCommandGroupCommitResult::StatusUnknown(uncertain) => {
@@ -4215,15 +4226,7 @@ where
             .collect(),
         CheckedCommandGroupCommitResult::ProvenAbort { cause, retries } => {
             drop(retries);
-            let kind = match cause.kind() {
-                StorageErrorKind::Unavailable => CommandExecutionErrorKind::StorageUnavailable,
-                StorageErrorKind::LimitExceeded => CommandExecutionErrorKind::ResourceLimit,
-                StorageErrorKind::RequestConflict => CommandExecutionErrorKind::RequestConflict,
-                _ => {
-                    lifecycle.stop();
-                    CommandExecutionErrorKind::InternalDefect
-                }
-            };
+            let kind = classify_proven_storage_error_kind(&cause, lifecycle);
             staged_indices
                 .into_iter()
                 .map(|index| {
@@ -6265,27 +6268,8 @@ fn proven_storage_failure(
     error: StorageError,
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> CommandDriverContinuation {
-    match error.kind() {
-        StorageErrorKind::Unavailable => {
-            CommandDriverContinuation::Failed(CommandExecutionError::with_storage(
-                CommandExecutionErrorKind::StorageUnavailable,
-                error,
-            ))
-        }
-        StorageErrorKind::LimitExceeded => CommandDriverContinuation::Failed(
-            CommandExecutionError::with_storage(CommandExecutionErrorKind::ResourceLimit, error),
-        ),
-        StorageErrorKind::RequestConflict => CommandDriverContinuation::Failed(
-            CommandExecutionError::with_storage(CommandExecutionErrorKind::RequestConflict, error),
-        ),
-        _ => {
-            lifecycle.stop();
-            CommandDriverContinuation::Failed(CommandExecutionError::with_storage(
-                CommandExecutionErrorKind::InternalDefect,
-                error,
-            ))
-        }
-    }
+    let kind = classify_proven_storage_error_kind(&error, lifecycle);
+    CommandDriverContinuation::Failed(CommandExecutionError::with_storage(kind, error))
 }
 
 pub(super) fn command_attempt_failure(

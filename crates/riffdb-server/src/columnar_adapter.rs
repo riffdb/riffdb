@@ -527,39 +527,69 @@ impl ColumnarEngineSlot {
         }
     }
 
-    fn capture_active(
+    fn capture_active_with_post_head<F>(
         &self,
-        head: ProjectionFrontier,
-    ) -> Result<Option<CapturedColumnarView>, ColumnarPortError> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ColumnarPortError::Unavailable)?;
-        match &*state {
-            ColumnarSlotState::Active(active) => {
-                let definition = active.engine.definition().clone();
-                let snapshot = active.engine.published_snapshot();
-                let published_frontier = active.engine.published_frontier();
-                let outcome = active.engine.outcome(head.position());
-                let (has_published, lifecycle) = map_outcome_lifecycle(&outcome);
-                Ok(Some(CapturedColumnarView {
-                    ann_cache: Arc::clone(&active.ann_cache),
-                    observation: ColumnarObservation::new(
+        read_head: F,
+    ) -> Result<Option<CapturedColumnarView>, ColumnarPortError>
+    where
+        F: FnOnce() -> Result<ProjectionFrontier, ColumnarPortError>,
+    {
+        // F-198: capture snapshot + published_frontier BEFORE reading
+        // `application_head()` so monotonic head >= published_frontier holds
+        // unconditionally even under concurrent publishes.
+        let captured = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ColumnarPortError::Unavailable)?;
+            match &*state {
+                ColumnarSlotState::Active(active) => {
+                    let definition = active.engine.definition().clone();
+                    let snapshot = active.engine.published_snapshot();
+                    let published_frontier = active.engine.published_frontier();
+                    let outcome = active.engine.outcome(FrontierPosition::BeforeFirst);
+                    let (has_published, lifecycle) = map_outcome_lifecycle(&outcome);
+                    Some((
+                        Arc::clone(&active.ann_cache),
                         definition,
                         snapshot,
                         published_frontier,
-                        head,
                         has_published,
                         lifecycle,
-                    ),
-                    generation: active.generation,
-                }))
+                        active.generation,
+                    ))
+                }
+                ColumnarSlotState::Cold(_) | ColumnarSlotState::Activating(_) => None,
+                ColumnarSlotState::Failed { .. } | ColumnarSlotState::Stopped => {
+                    return Err(ColumnarPortError::Unavailable);
+                }
             }
-            ColumnarSlotState::Cold(_) | ColumnarSlotState::Activating(_) => Ok(None),
-            ColumnarSlotState::Failed { .. } | ColumnarSlotState::Stopped => {
-                Err(ColumnarPortError::Unavailable)
-            }
-        }
+        };
+        let Some((
+            ann_cache,
+            definition,
+            snapshot,
+            published_frontier,
+            has_published,
+            lifecycle,
+            generation,
+        )) = captured
+        else {
+            return Ok(None);
+        };
+        let head = read_head()?;
+        Ok(Some(CapturedColumnarView {
+            ann_cache,
+            observation: ColumnarObservation::new(
+                definition,
+                snapshot,
+                published_frontier,
+                head,
+                has_published,
+                lifecycle,
+            ),
+            generation,
+        }))
     }
 
     #[cfg(test)]
@@ -1990,18 +2020,27 @@ impl ColumnarProjectionPort for ServerColumnarProjectionPort {
             .map_err(|_| ColumnarPortError::Unavailable)?
             .ok_or(ColumnarPortError::Integrity)?;
         let must_return_building = self.runtime.request_activation(&slot)?;
-        // Head from storage without holding the engine lock.
-        let head_position = self.runtime.read_application_head()?;
-        let head = ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
-        // Lock only long enough to clone Arc snapshot + frontiers + lifecycle.
         if must_return_building {
+            let head_position = self.runtime.read_application_head()?;
+            let head = ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
             return self.runtime.cold_observation(projection_name, &slot, head);
         }
-        let observation = slot.capture_active(head.clone())?;
+        let observation = slot.capture_active_with_post_head(|| {
+            let head_position = self.runtime.read_application_head()?;
+            Ok(ProjectionFrontier::new(
+                self.runtime.history_incarnation(),
+                head_position,
+            ))
+        })?;
         // Engine lock dropped before return; callers query the Arc snapshot freely.
         match observation {
             Some(captured) => Ok(captured.observation),
-            None => self.runtime.cold_observation(projection_name, &slot, head),
+            None => {
+                let head_position = self.runtime.read_application_head()?;
+                let head =
+                    ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
+                self.runtime.cold_observation(projection_name, &slot, head)
+            }
         }
     }
 
@@ -2081,28 +2120,16 @@ impl VectorProjectionPort for ServerColumnarProjectionPort {
         if !binding.is_vector {
             return Err(VectorProjectionPortError::Integrity);
         }
-        let mut head_position = self
-            .runtime
-            .read_application_head()
-            .map_err(map_vector_port_error)?;
-        let mut head = ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
-        let mut captured = slot
-            .capture_active(head)
+        let captured = slot
+            .capture_active_with_post_head(|| {
+                let head_position = self.runtime.read_application_head()?;
+                Ok(ProjectionFrontier::new(
+                    self.runtime.history_incarnation(),
+                    head_position,
+                ))
+            })
             .map_err(map_vector_port_error)?
             .ok_or(VectorProjectionPortError::Building)?;
-        if captured.observation.published_frontier().position()
-            > captured.observation.head().position()
-        {
-            head_position = self
-                .runtime
-                .read_application_head()
-                .map_err(map_vector_port_error)?;
-            head = ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
-            captured = slot
-                .capture_active(head)
-                .map_err(map_vector_port_error)?
-                .ok_or(VectorProjectionPortError::Building)?;
-        }
         let installed_generation = captured
             .generation
             .ok_or(VectorProjectionPortError::Integrity)?;

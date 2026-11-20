@@ -501,6 +501,10 @@ enum ExactTextSlotState {
     Building,
     Rebuilding(ProjectionGeneration),
     Ready(riffdb_types::OwnedCapacitySharedV1<Selected<ExactTextProviderState>>),
+    BoundExceeded {
+        observed_head: CommitSequence,
+        prior_generation: ProjectionGeneration,
+    },
     Unavailable {
         observed_head: CommitSequence,
         prior_generation: ProjectionGeneration,
@@ -572,6 +576,10 @@ enum TokenizedTextSlotState {
     Building,
     Rebuilding(TokenizedTextEpochs),
     Ready(TokenizedTextEpochs),
+    BoundExceeded {
+        observed_head: CommitSequence,
+        prior_generation: ProjectionGeneration,
+    },
     Unavailable {
         observed_head: CommitSequence,
         prior_generation: ProjectionGeneration,
@@ -694,6 +702,10 @@ enum ExactPredicateSlotState {
     Building,
     Rebuilding(ProjectionGeneration),
     Ready(riffdb_types::OwnedCapacitySharedV1<Selected<AdmittedPredicateProviderV4>>),
+    BoundExceeded {
+        observed_head: CommitSequence,
+        prior_generation: ProjectionGeneration,
+    },
     Unavailable {
         observed_head: CommitSequence,
         prior_generation: ProjectionGeneration,
@@ -705,6 +717,10 @@ enum NullableExactPredicateSlotState {
     Building,
     Rebuilding(ProjectionGeneration),
     Ready(riffdb_types::OwnedCapacitySharedV1<Selected<AdmittedPredicateProviderV5>>),
+    BoundExceeded {
+        observed_head: CommitSequence,
+        prior_generation: ProjectionGeneration,
+    },
     Unavailable {
         observed_head: CommitSequence,
         prior_generation: ProjectionGeneration,
@@ -1831,6 +1847,9 @@ impl ExactTextProjectionPort for ExactTextRuntime {
                 ExactTextSlotState::IntegrityFailure => {
                     return Err(ExactTextProjectionPortError::Integrity);
                 }
+                ExactTextSlotState::BoundExceeded { .. } => {
+                    return Err(ExactTextProjectionPortError::ResponseTooLarge);
+                }
                 ExactTextSlotState::Unavailable { .. } => {
                     return Err(ExactTextProjectionPortError::Unavailable);
                 }
@@ -2144,6 +2163,9 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
                 ),
                 None => return Err(ExactTextProjectionPortError::Rebuilding),
             },
+            TokenizedTextSlotState::BoundExceeded { .. } => {
+                return Err(ExactTextProjectionPortError::ResponseTooLarge);
+            }
             TokenizedTextSlotState::Unavailable { .. } => {
                 return Err(ExactTextProjectionPortError::Unavailable);
             }
@@ -2311,6 +2333,9 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
                 ExactPredicateSlotState::IntegrityFailure => {
                     return Err(ExactTextProjectionPortError::Integrity);
                 }
+                ExactPredicateSlotState::BoundExceeded { .. } => {
+                    return Err(ExactTextProjectionPortError::ResponseTooLarge);
+                }
                 ExactPredicateSlotState::Unavailable { .. } => {
                     return Err(ExactTextProjectionPortError::Unavailable);
                 }
@@ -2406,6 +2431,9 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
                 }
                 NullableExactPredicateSlotState::IntegrityFailure => {
                     return Err(ExactTextProjectionPortError::Integrity);
+                }
+                NullableExactPredicateSlotState::BoundExceeded { .. } => {
+                    return Err(ExactTextProjectionPortError::ResponseTooLarge);
                 }
                 NullableExactPredicateSlotState::Unavailable { .. } => {
                     return Err(ExactTextProjectionPortError::Unavailable);
@@ -2592,6 +2620,10 @@ fn refresh_registered_slots(runtime: &ExactTextRuntime) -> Result<(), ()> {
                 ExactTextSlotState::Unavailable {
                     observed_head,
                     prior_generation,
+                }
+                | ExactTextSlotState::BoundExceeded {
+                    observed_head,
+                    prior_generation,
                 } => {
                     if *observed_head == head {
                         continue;
@@ -2650,10 +2682,13 @@ fn refresh_registered_slots(runtime: &ExactTextRuntime) -> Result<(), ()> {
             }
             Ok(None) => {}
             Err(RebuildFailure::Transient) => {}
-            Err(
-                RebuildFailure::Capacity(prior_generation)
-                | RebuildFailure::BoundExceeded(prior_generation),
-            ) => {
+            Err(RebuildFailure::BoundExceeded(prior_generation)) => {
+                *state = ExactTextSlotState::BoundExceeded {
+                    observed_head: head,
+                    prior_generation,
+                };
+            }
+            Err(RebuildFailure::Capacity(prior_generation)) => {
                 *state = ExactTextSlotState::Unavailable {
                     observed_head: head,
                     prior_generation,
@@ -3241,6 +3276,10 @@ fn refresh_registered_tokenized_slots(runtime: &ExactTextRuntime) -> Result<(), 
                 TokenizedTextSlotState::Unavailable {
                     observed_head,
                     prior_generation,
+                }
+                | TokenizedTextSlotState::BoundExceeded {
+                    observed_head,
+                    prior_generation,
                 } => {
                     if *observed_head == head {
                         continue;
@@ -3286,10 +3325,14 @@ fn refresh_registered_tokenized_slots(runtime: &ExactTextRuntime) -> Result<(), 
                 *state = TokenizedTextSlotState::Ready(epochs);
             }
             Ok(None) | Err(RebuildFailure::Transient) => {}
-            Err(
-                RebuildFailure::Capacity(prior_generation)
-                | RebuildFailure::BoundExceeded(prior_generation),
-            ) => {
+            Err(RebuildFailure::BoundExceeded(prior_generation)) => {
+                let mut state = slot.state.lock().map_err(|_| ())?;
+                *state = TokenizedTextSlotState::BoundExceeded {
+                    observed_head: head,
+                    prior_generation,
+                };
+            }
+            Err(RebuildFailure::Capacity(prior_generation)) => {
                 let mut state = slot.state.lock().map_err(|_| ())?;
                 *state = TokenizedTextSlotState::Unavailable {
                     observed_head: head,
@@ -3337,6 +3380,10 @@ fn refresh_registered_predicate_slots(runtime: &ExactTextRuntime) -> Result<(), 
                 ExactPredicateSlotState::Rebuilding(generation) => (Some(*generation), None),
                 ExactPredicateSlotState::Building => (None, None),
                 ExactPredicateSlotState::Unavailable {
+                    observed_head,
+                    prior_generation,
+                }
+                | ExactPredicateSlotState::BoundExceeded {
                     observed_head,
                     prior_generation,
                 } => {
@@ -3399,10 +3446,13 @@ fn refresh_registered_predicate_slots(runtime: &ExactTextRuntime) -> Result<(), 
                 observe_test_point(TestPoint::AfterSelection, &slot.checkpoint, Some(head));
             }
             Ok(None) | Err(RebuildFailure::Transient) => {}
-            Err(
-                RebuildFailure::Capacity(prior_generation)
-                | RebuildFailure::BoundExceeded(prior_generation),
-            ) => {
+            Err(RebuildFailure::BoundExceeded(prior_generation)) => {
+                *state = ExactPredicateSlotState::BoundExceeded {
+                    observed_head: head,
+                    prior_generation,
+                };
+            }
+            Err(RebuildFailure::Capacity(prior_generation)) => {
                 *state = ExactPredicateSlotState::Unavailable {
                     observed_head: head,
                     prior_generation,
@@ -3453,6 +3503,10 @@ fn refresh_registered_nullable_predicate_slots(runtime: &ExactTextRuntime) -> Re
                 }
                 NullableExactPredicateSlotState::Building => (None, None),
                 NullableExactPredicateSlotState::Unavailable {
+                    observed_head,
+                    prior_generation,
+                }
+                | NullableExactPredicateSlotState::BoundExceeded {
                     observed_head,
                     prior_generation,
                 } => {
@@ -3515,10 +3569,13 @@ fn refresh_registered_nullable_predicate_slots(runtime: &ExactTextRuntime) -> Re
                 observe_test_point(TestPoint::AfterSelection, &slot.checkpoint, Some(head));
             }
             Ok(None) | Err(RebuildFailure::Transient) => {}
-            Err(
-                RebuildFailure::Capacity(prior_generation)
-                | RebuildFailure::BoundExceeded(prior_generation),
-            ) => {
+            Err(RebuildFailure::BoundExceeded(prior_generation)) => {
+                *state = NullableExactPredicateSlotState::BoundExceeded {
+                    observed_head: head,
+                    prior_generation,
+                };
+            }
+            Err(RebuildFailure::Capacity(prior_generation)) => {
                 *state = NullableExactPredicateSlotState::Unavailable {
                     observed_head: head,
                     prior_generation,
@@ -3695,8 +3752,10 @@ fn map_predicate_admission_failure(
             RebuildFailure::Transient
         }
         riffdb_projection::ExactPredicateAdmissionErrorV1::Provider(error) => match error {
-            riffdb_projection::ExactPredicateProviderErrorV1::BoundExceeded
-            | riffdb_projection::ExactPredicateProviderErrorV1::StateAmplification
+            riffdb_projection::ExactPredicateProviderErrorV1::BoundExceeded => {
+                RebuildFailure::BoundExceeded(generation)
+            }
+            riffdb_projection::ExactPredicateProviderErrorV1::StateAmplification
             | riffdb_projection::ExactPredicateProviderErrorV1::FuelExhausted => {
                 RebuildFailure::Capacity(generation)
             }
@@ -4057,7 +4116,7 @@ fn read_complete_tokenized_partition(
                 return Err(RebuildFailure::Integrity);
             }
             if candidates.len() > MAX_PROJECTED_POLICY_CANDIDATES_V1 {
-                return Err(RebuildFailure::Capacity(generation));
+                return Err(RebuildFailure::BoundExceeded(generation));
             }
             let fields = values
                 .iter()
@@ -4326,7 +4385,7 @@ fn read_complete_predicate_partition<R: ExactPredicateRegistrationView>(
                 .checked_add(1)
                 .ok_or(RebuildFailure::Capacity(generation))?;
             if observed_entries > maximum_candidates {
-                return Err(RebuildFailure::Capacity(generation));
+                return Err(RebuildFailure::BoundExceeded(generation));
             }
             let _key_work = row_work.key_decode(
                 item.value().key().as_bytes().len(),
@@ -4434,10 +4493,12 @@ fn map_text_admission_failure(
     match error {
         ExactTextRebuildAdmissionErrorV1::CapacityUnavailable => RebuildFailure::Transient,
         ExactTextRebuildAdmissionErrorV1::Provider(
-            riffdb_projection::ExactTextProviderErrorV1::ValueTooLong
-            | riffdb_projection::ExactTextProviderErrorV1::PartitionRowLimit
-            | riffdb_projection::ExactTextProviderErrorV1::CheckpointTooLarge
+            riffdb_projection::ExactTextProviderErrorV1::PartitionRowLimit
             | riffdb_projection::ExactTextProviderErrorV1::OutputTooLarge,
+        ) => RebuildFailure::BoundExceeded(generation),
+        ExactTextRebuildAdmissionErrorV1::Provider(
+            riffdb_projection::ExactTextProviderErrorV1::ValueTooLong
+            | riffdb_projection::ExactTextProviderErrorV1::CheckpointTooLarge,
         ) => RebuildFailure::Capacity(generation),
         ExactTextRebuildAdmissionErrorV1::Provider(_) => RebuildFailure::Integrity,
     }
@@ -4522,7 +4583,7 @@ fn read_complete_partition(
                 .checked_add(1)
                 .ok_or(RebuildFailure::Capacity(generation))?;
             if observed_entries > maximum_candidates {
-                return Err(RebuildFailure::Capacity(generation));
+                return Err(RebuildFailure::BoundExceeded(generation));
             }
             let _key_work = row_work.key_decode(
                 item.value().key().as_bytes().len(),

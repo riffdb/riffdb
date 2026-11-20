@@ -1043,7 +1043,7 @@ fn lower_saga_terminal_outcome(
 
     for field in &outcome.value.payload.value.fields {
         let field_name = &field.value.name;
-        if field_name.value == "type" {
+        if matches!(field_name.value.as_str(), "type" | "outcome") {
             diagnostics.push(CompilerDiagnostic::new(
                 CompilerDiagnosticCode::InvalidOutcome,
                 field_name.span,

@@ -1131,6 +1131,14 @@ impl DriverHost {
                             None => BTreeMap::new(),
                         };
                         if let Some(outcome) = result.outcome {
+                            if fields.contains_key("outcome") {
+                                return application_error(
+                                    request_id,
+                                    spec,
+                                    ApplicationClientError::InvalidInput,
+                                    true,
+                                );
+                            }
                             fields.insert("outcome".to_owned(), DriverValue::Enum(outcome));
                         }
                         DriverResponse::Result {
@@ -1633,6 +1641,9 @@ impl DriverHost {
                             None => BTreeMap::new(),
                         };
                         if let Some(outcome) = result.outcome {
+                            if fields.contains_key("outcome") {
+                                return Err(ApplicationClientError::InvalidInput);
+                            }
                             fields.insert("outcome".to_owned(), DriverValue::Enum(outcome));
                         }
                         Ok((

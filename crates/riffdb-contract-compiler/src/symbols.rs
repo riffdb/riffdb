@@ -833,11 +833,13 @@ fn allocate_command_symbols(
         let Some(outcome_id) = allocated_outcomes.get(&outcome_name).copied() else {
             continue;
         };
-        if let Some(span) = fields.names.remove("type") {
-            diagnostics.push(CompilerDiagnostic::new(
-                CompilerDiagnosticCode::InvalidOutcome,
-                span,
-            ));
+        for reserved in ["type", "outcome"] {
+            if let Some(span) = fields.names.remove(reserved) {
+                diagnostics.push(CompilerDiagnostic::new(
+                    CompilerDiagnosticCode::InvalidOutcome,
+                    span,
+                ));
+            }
         }
         allocator
             .allocate_scoped::<FieldId>(

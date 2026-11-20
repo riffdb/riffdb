@@ -124,3 +124,40 @@ async fn authenticated_connection_releases_pre_auth_slot_and_survives_past_pre_a
         peer1.read_exact(&mut buf).await.unwrap();
     }
 }
+
+#[test]
+fn pre_auth_pool_enforces_per_peer_fairness_without_starving_other_peers() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let pool = crate::connection_auth::PreAuthAdmissionPool::new(128);
+    let peer_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let peer_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+    let per_peer = crate::connection_auth::pre_auth_per_peer_slot_limit(128);
+    assert_eq!(per_peer, 16);
+
+    let mut held_a = Vec::new();
+    for _ in 0..per_peer {
+        held_a.push(
+            pool.try_acquire(Some(peer_a))
+                .expect("peer A admitted within per-peer cap"),
+        );
+    }
+    assert!(
+        pool.try_acquire(Some(peer_a)).is_none(),
+        "peer A must be capped at per-peer pre-auth limit"
+    );
+
+    // Peer B is unaffected and admitted immediately.
+    let permit_b = pool
+        .try_acquire(Some(peer_b))
+        .expect("peer B must not be starved by peer A");
+
+    // Authenticating one of peer A's connections releases its pre-auth slot.
+    let auth_a =
+        crate::connection_auth::ConnectionAuthState::unauthenticated(held_a.pop().expect("permit"));
+    auth_a.mark_authenticated();
+    let replacement = pool
+        .try_acquire(Some(peer_a))
+        .expect("peer A regains slot once authenticated");
+    drop((replacement, permit_b, held_a));
+}

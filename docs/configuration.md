@@ -621,7 +621,8 @@ happens before bind. Certificate/key replacements are adopted atomically for
 new handshakes only after the complete pair validates. Unauthenticated
 connections on direct-TLS and cleartext gRPC, HTTP/JSON, and hosted MCP
 listeners share a bounded pre-authentication slot pool (at most half of
-`max_connections`, capped at 256, minimum 1) and must complete cryptographic
+`max_connections`, capped at 256 globally and at most one quarter of that pool,
+capped at 16, per peer IP, minimum 1) and must complete cryptographic
 authentication within 15 seconds (clamped to `idle_timeout_seconds`); transport
 keepalive traffic does not extend that pre-authentication deadline.
 

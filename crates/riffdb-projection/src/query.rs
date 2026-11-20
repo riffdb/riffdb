@@ -14,8 +14,7 @@ use riffdb_types::{
 
 use crate::{
     ProjectionCoreError, ProjectionCoreErrorKind, ProjectionNotifier, ProjectionSchemaRegistry,
-    ProjectionWaitCancellation, ProjectionWaitRegistration, ProjectionWake,
-    RegisteredProjectionObservation,
+    ProjectionWaitCancellation, ProjectionWake, RegisteredProjectionObservation,
 };
 
 /// One bounded lower projection observation between service policy safe points.
@@ -135,10 +134,11 @@ pub enum ProjectionAsyncStep {
     /// The observation settled without waiting.
     Complete(ProjectionReadOutcome),
     /// The frontier lags `required_sequence`; await notification asynchronously
-    /// using the retained registration without holding a blocking thread.
+    /// against `observed_epoch` without holding a blocking thread or condvar
+    /// waiter slot (F-192).
     Wait {
-        /// Active bounded waiter registration installed before the storage read.
-        registration: ProjectionWaitRegistration,
+        /// Epoch observed in the notifier prior to the storage read.
+        observed_epoch: u64,
         /// Generation observed in the pre-wait storage snapshot.
         generation: ProjectionGeneration,
         /// Frontier observed in the pre-wait storage snapshot.
@@ -147,8 +147,9 @@ pub enum ProjectionAsyncStep {
 }
 
 impl<R: ProjectionQueryReader> ProjectionReadSource<R> {
-    /// Performs the registration and initial atomic storage read without
-    /// blocking on the condition variable when the frontier lags.
+    /// Performs epoch capture and initial atomic storage read without blocking
+    /// on the condition variable or consuming a synchronous waiter slot when
+    /// the frontier lags (F-192).
     #[allow(clippy::too_many_arguments)]
     pub fn observe_step_nonblocking(
         &self,
@@ -169,7 +170,7 @@ impl<R: ProjectionQueryReader> ProjectionReadSource<R> {
                 observed,
             )));
         };
-        let registration = self.notifier.register(identity.clone())?;
+        let observed_epoch = self.notifier.observe_epoch(identity)?;
         let observed = self
             .reader
             .query_projection(&request)
@@ -196,7 +197,7 @@ impl<R: ProjectionQueryReader> ProjectionReadSource<R> {
             ));
         }
         Ok(ProjectionAsyncStep::Wait {
-            registration,
+            observed_epoch,
             generation,
             frontier,
         })

@@ -33,6 +33,8 @@ use crate::wire::{self, FixedGrpcRequest};
 
 const MAX_INITIAL_DISCOVERY_PAGES: usize = 3;
 const MAX_INITIAL_DISCOVERY_ITEMS: usize = 1_024;
+const MAX_DYNAMIC_TOOL_RESOLUTION_PAGES: usize = 33;
+const MAX_DYNAMIC_TOOL_RESOLUTION_ITEMS: usize = 16_384;
 const MAX_FULL_CONCRETE_RESOURCE_ITEMS: usize = 16_387;
 const MAX_GUIDANCE_DISCOVERY_PAGES: usize = 5;
 
@@ -970,7 +972,7 @@ impl PublicGrpcMcpBackend {
         let mut observed_fence = None;
         let mut total = 0_usize;
         let mut matched = None;
-        for page_index in 0..MAX_INITIAL_DISCOVERY_PAGES {
+        for page_index in 0..MAX_DYNAMIC_TOOL_RESOLUTION_PAGES {
             let response = client
                 .discover_command_tools(
                     tool_discovery_request(request_id, 500, cursor),
@@ -1030,15 +1032,13 @@ impl PublicGrpcMcpBackend {
             total = total
                 .checked_add(page.items().len())
                 .ok_or(McpBackendError::TargetUnavailable)?;
-            if total > MAX_INITIAL_DISCOVERY_ITEMS {
+            if total >= MAX_DYNAMIC_TOOL_RESOLUTION_ITEMS
+                || page_index + 1 == MAX_DYNAMIC_TOOL_RESOLUTION_PAGES
+            {
                 return Err(McpBackendError::TargetUnavailable);
             }
             cursor = page.next_cursor();
             if cursor.is_none() {
-                return Err(McpBackendError::TargetUnavailable);
-            }
-            if total == MAX_INITIAL_DISCOVERY_ITEMS || page_index + 1 == MAX_INITIAL_DISCOVERY_PAGES
-            {
                 return Err(McpBackendError::TargetUnavailable);
             }
             request_id =
