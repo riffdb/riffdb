@@ -143,6 +143,7 @@ pub struct FollowerReceiver {
     reads: reads::Publication,
     startup: Option<crate::startup::FollowerStartupEvidence>,
     source_head: Option<riffdb_service::ReplicationSourceHead>,
+    pending_cutover: Option<(Vec<u8>, Option<riffdb_service::ReplicationSourceHead>)>,
     #[cfg(test)]
     received_barrier: Option<(
         tokio::sync::oneshot::Sender<Vec<u8>>,
@@ -212,6 +213,7 @@ impl FollowerReceiver {
             ),
             startup: Some(startup),
             source_head: None,
+            pending_cutover: None,
             #[cfg(test)]
             received_barrier: None,
             stream: None,
@@ -381,6 +383,120 @@ impl FollowerReceiver {
         let stream = self.stream.take();
         check_cancel(&owner.cancellation).map_err(storage)?;
         owner.deadline = Instant::now() + LIFETIME;
+        // F-48: If a cutover frame arrived while backfill was still in progress,
+        // drive one bounded backfill slice per step (refreshing `owner.deadline`
+        // each step) before accepting any new stream frames.
+        if let Some((pending_bytes, pending_head)) = self.pending_cutover.take() {
+            let mut projection = self.projection.take().ok_or_else(busy)?;
+            let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
+            let startup_inputs = self.startup_inputs.clone();
+            let returned = run_step(owner, move |applier, cancellation| {
+                let frame = ChangelogFrameV3::decode(&pending_bytes).map_err(|_| corrupt())?;
+                let covered = Point::from_receipt(frame.receipts().last().ok_or_else(corrupt)?)
+                    .map_err(|_| corrupt())?;
+                let meaningful = frame
+                    .receipts()
+                    .iter()
+                    .any(crate::replication_source::receipt_requires_tail_ack_flush);
+                let changes = projection.plan(&frame)?;
+                check_cancel(cancellation)?;
+                match online_migration.apply_frame_with_parallel_migration(
+                    applier,
+                    &pending_bytes,
+                    &frame,
+                    &startup_inputs,
+                    cancellation,
+                )? {
+                    crate::follower_online_migration::FollowerMigrationApplyOutcome::Applied {
+                        mut applier,
+                        covered: applied,
+                        swapped_generation,
+                    } => {
+                        drop(frame);
+                        check_cancel(cancellation)?;
+                        let changed = if swapped_generation {
+                            projection = FollowerProjectionTail::default();
+                            Vec::new()
+                        } else {
+                            projection.replay(&mut applier, changes, cancellation)?
+                        };
+                        if applied != covered || applier.acknowledge_durable_position()? != applied
+                        {
+                            return Err(corrupt());
+                        }
+                        let mut view = projection.capture_read_view(&applier)?;
+                        view.source_head = pending_head;
+                        Ok((
+                            applier,
+                            (
+                                Some((applied, meaningful, swapped_generation, view, changed)),
+                                None,
+                                projection,
+                                online_migration,
+                            ),
+                        ))
+                    }
+                    crate::follower_online_migration::FollowerMigrationApplyOutcome::CutoverPendingBackfill {
+                        applier,
+                        prefix_applied: _,
+                        pending_cutover_bytes,
+                    } => Ok((
+                        applier,
+                        (
+                            None,
+                            Some((pending_cutover_bytes, pending_head)),
+                            projection,
+                            online_migration,
+                        ),
+                    )),
+                }
+            })
+            .await
+            .map_err(storage)?;
+            let (mut owner, (completed, still_pending, projection, online_migration)) =
+                returned.separate();
+            self.projection = Some(projection);
+            self.online_migration = Some(online_migration);
+            if let Some(coord) = self.auto_failover.as_mut() {
+                coord.record_primary_activity(Instant::now().into());
+            }
+            if let Some(pending) = still_pending {
+                self.pending_cutover = Some(pending);
+                if let Some(stream) = stream
+                    && Instant::now() < stream.deadline
+                {
+                    self.stream = Some(stream);
+                }
+                self.owner = Some(owner);
+                publication_attempt.complete();
+                return Ok(None);
+            }
+            let (applied, meaningful, swapped_generation, view, changed) =
+                completed.ok_or_else(|| storage(corrupt()))?;
+            if let Some(mut stream) = stream {
+                if stream.claim_pending {
+                    owner = retire_scratch(owner).await.map_err(storage)?;
+                    self.attachment = None;
+                    self.report_pending = false;
+                    stream.claim_pending = false;
+                }
+                self.report_pending |= meaningful;
+                stream.frames = stream.frames.saturating_add(1).min(REPORT_FRAMES);
+                if !swapped_generation
+                    && Instant::now() < stream.deadline
+                    && (!self.report_pending || stream.frames < REPORT_FRAMES)
+                {
+                    self.stream = Some(stream);
+                }
+            } else {
+                self.report_pending |= meaningful;
+            }
+            self.reads.publish(view, &changed).map_err(storage)?;
+            self.source_head = pending_head;
+            self.owner = Some(owner);
+            publication_attempt.complete();
+            return Ok(Some(applied));
+        }
         let mut stream = match stream {
             Some(stream) => stream,
             None => {
@@ -659,51 +775,92 @@ impl FollowerReceiver {
                 .any(crate::replication_source::receipt_requires_tail_ack_flush);
             let changes = projection.plan(&frame)?;
             check_cancel(cancellation)?;
-            let (mut applier, applied, swapped_generation) = online_migration
-                .apply_frame_with_parallel_migration(
-                    applier,
-                    &bytes,
-                    &frame,
-                    &startup_inputs,
-                    cancellation,
-                )?;
-            drop(frame);
-            check_cancel(cancellation)?;
-            let changed = if swapped_generation {
-                projection = FollowerProjectionTail::default();
-                Vec::new()
-            } else {
-                projection.replay(&mut applier, changes, cancellation)?
-            };
-            if applied != covered || applier.acknowledge_durable_position()? != applied {
-                return Err(corrupt());
-            }
-            let mut view = projection.capture_read_view(&applier)?;
-            view.source_head = source_head;
-            Ok((
+            match online_migration.apply_frame_with_parallel_migration(
                 applier,
-                (
-                    applied,
-                    meaningful,
+                &bytes,
+                &frame,
+                &startup_inputs,
+                cancellation,
+            )? {
+                crate::follower_online_migration::FollowerMigrationApplyOutcome::Applied {
+                    mut applier,
+                    covered: applied,
                     swapped_generation,
-                    projection,
-                    online_migration,
-                    view,
-                    changed,
-                ),
-            ))
+                } => {
+                    drop(frame);
+                    check_cancel(cancellation)?;
+                    let changed = if swapped_generation {
+                        projection = FollowerProjectionTail::default();
+                        Vec::new()
+                    } else {
+                        projection.replay(&mut applier, changes, cancellation)?
+                    };
+                    if applied != covered || applier.acknowledge_durable_position()? != applied {
+                        return Err(corrupt());
+                    }
+                    let mut view = projection.capture_read_view(&applier)?;
+                    view.source_head = source_head;
+                    Ok((
+                        applier,
+                        (
+                            Some((applied, meaningful, swapped_generation, view, changed)),
+                            None,
+                            projection,
+                            online_migration,
+                        ),
+                    ))
+                }
+                crate::follower_online_migration::FollowerMigrationApplyOutcome::CutoverPendingBackfill {
+                    mut applier,
+                    prefix_applied,
+                    pending_cutover_bytes,
+                } => {
+                    drop(frame);
+                    let prefix_view = if let Some(prefix_point) = prefix_applied {
+                        if applier.acknowledge_durable_position()? != prefix_point {
+                            return Err(corrupt());
+                        }
+                        let mut view = projection.capture_read_view(&applier)?;
+                        view.source_head = source_head;
+                        Some(view)
+                    } else {
+                        None
+                    };
+                    Ok((
+                        applier,
+                        (
+                            None,
+                            Some((pending_cutover_bytes, prefix_view)),
+                            projection,
+                            online_migration,
+                        ),
+                    ))
+                }
+            }
         })
         .await
         .map_err(storage)?;
-        let (
-            mut owner,
-            (applied, meaningful, swapped_generation, projection, online_migration, view, changed),
-        ) = returned.separate();
+        let (mut owner, (completed, pending_cutover, projection, online_migration)) =
+            returned.separate();
         self.projection = Some(projection);
         self.online_migration = Some(online_migration);
         if let Some(coord) = self.auto_failover.as_mut() {
             coord.record_primary_activity(Instant::now().into());
         }
+        if let Some((pending_bytes, prefix_view)) = pending_cutover {
+            if let Some(view) = prefix_view {
+                self.reads.publish(view, &[]).map_err(storage)?;
+            }
+            self.pending_cutover = Some((pending_bytes, source_head));
+            if Instant::now() < stream.deadline {
+                self.stream = Some(stream);
+            }
+            self.owner = Some(owner);
+            publication_attempt.complete();
+            return Ok(None);
+        }
+        let (applied, meaningful, swapped_generation, view, changed) =
+            completed.ok_or_else(|| storage(corrupt()))?;
         if stream.claim_pending {
             owner = retire_scratch(owner).await.map_err(storage)?;
             self.attachment = None;

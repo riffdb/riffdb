@@ -144,14 +144,24 @@ impl FollowerColumnarRuntime {
         // must never be served through a stale registration and must rebind
         // cleanly without terminating the follower columnar worker (F-197).
         let catalog_bundle = view.catalog().map(|c| c.bundle().bundle());
-        let bindings =
-            resolve_columnar_bindings(&self.projections, catalog_bundle).map_err(|_| {
+        let (bindings, dropped_configured) =
+            crate::columnar_adapter::admission::resolve_columnar_bindings_for_rebind(
+                &self.projections,
+                catalog_bundle,
+            )
+            .map_err(|_| {
                 if catalog_bundle.is_none() {
                     ColumnarPortError::Unavailable
                 } else {
                     ColumnarPortError::Integrity
                 }
             })?;
+        if !dropped_configured.is_empty() {
+            tracing::warn!(
+                dropped_count = dropped_configured.len(),
+                "follower columnar rebind skipped configured projections absent from replicated contract"
+            );
+        }
         let controls = view
             .snapshot()
             .read_columnar_projection_controls()

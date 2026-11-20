@@ -424,9 +424,10 @@ pub use migration_stage::{
     RedbContractMigrationContext, RedbContractMigrationImmutableWitness,
     RedbContractMigrationPreflight, RedbContractMigrationStage, RedbMigrationProjectionPorts,
     decode_delta_transaction, discard_follower_online_migration_stage,
-    extract_online_migration_sync_events, follower_online_migration_stage_path,
-    publish_follower_online_migration_stage, snapshot_follower_for_online_migration,
-    sweep_orphaned_follower_online_migration_stages, try_resume_follower_online_migration_stage,
+    extract_online_migration_sync_events, follower_online_migration_delta_spill_path,
+    follower_online_migration_stage_path, publish_follower_online_migration_stage,
+    snapshot_follower_for_online_migration, sweep_orphaned_follower_online_migration_stages,
+    try_resume_follower_online_migration_stage,
 };
 pub use online_migration::RedbOnlineMigrationController;
 pub use outbox_ports::RedbOutboxPorts;

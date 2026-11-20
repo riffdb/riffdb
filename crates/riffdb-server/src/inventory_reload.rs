@@ -490,6 +490,7 @@ pub(crate) fn build_provisioned_database_graph(
         .map_err(DaemonError::Startup)?,
     };
 
+    let (demotion, demotion_receiver) = crate::demotion_admission::DemotionController::channel();
     let (initializing, activator, issuer) = RiffDbService::begin_initialization();
     let routing = RuntimeRoutingState::new();
     let lifecycle = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
@@ -512,6 +513,7 @@ pub(crate) fn build_provisioned_database_graph(
         Arc::clone(&lifecycle),
         maintenance.clone(),
     )
+    .with_demotion(Some(demotion.clone()))
     .build()
     .map_err(DaemonError::GraphBuild)?;
 
@@ -531,7 +533,7 @@ pub(crate) fn build_provisioned_database_graph(
                 started_at,
                 Arc::clone(&maintenance_lifecycle),
                 maintenance.clone(),
-                None,
+                Some(demotion.clone()),
             ),
         )
     });
@@ -544,6 +546,8 @@ pub(crate) fn build_provisioned_database_graph(
         maintenance_lifecycle,
         maintenance,
         maintenance_receiver,
+        demotion,
+        demotion_receiver,
         hibernatable,
         idle_hibernate,
     ))
@@ -628,6 +632,23 @@ fn install_provisioned_database_graph(
             let _ = sender
                 .send(MultiDatabaseEvent::MaintenanceClosed { database_index })
                 .await;
+        }));
+    }
+    if let Some(mut receiver) = slot.demotion_receiver.take() {
+        let sender = event_sender.clone();
+        monitors.push(tokio::spawn(async move {
+            while let Some(trigger) = receiver.recv().await {
+                if sender
+                    .send(MultiDatabaseEvent::Demotion {
+                        database_index,
+                        trigger,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }));
     }
     monitors.push(spawn_multi_runtime_monitor(

@@ -1590,12 +1590,19 @@ fn rebuild_event_routes(
     command_derived: Option<&CommandDerivedIndexes>,
     cancellation: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<BTreeMap<Vec<u8>, StoredEventRouteV1>>, StorageError> {
+    let watermark = crate::startup::retention_watermark_sequence_for_transient(transaction)?;
     let mut routes = BTreeMap::new();
     if let Some(command_derived) = command_derived {
         for segment in command_derived.segments.iter().map(|(_, segment)| segment) {
             check_rebuild_cancellation(cancellation)?;
             for (partition, route) in &segment.events {
                 check_rebuild_cancellation(cancellation)?;
+                if crate::retention::sequence_covered_by_watermark(
+                    route.event_id().commit_sequence().get(),
+                    watermark,
+                ) {
+                    continue;
+                }
                 let key = encode_event_route_key(*partition, route.event_id());
                 if routes.insert(key.to_vec(), *route).is_some() {
                     return Err(corrupt());
@@ -1608,6 +1615,12 @@ fn rebuild_event_routes(
         check_rebuild_cancellation(cancellation)?;
         let (key, value) = entry.map_err(precommit_storage_error)?;
         let decoded = decode_event_route_v1(value.value())?.into_parts().0;
+        if crate::retention::sequence_covered_by_watermark(
+            decoded.event_id().commit_sequence().get(),
+            watermark,
+        ) {
+            continue;
+        }
         let exact_key = key.value().to_vec();
         if let Some(existing) = routes.get(&exact_key) {
             if existing != &decoded {

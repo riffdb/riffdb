@@ -169,10 +169,9 @@ impl BootstrapSourceJobs {
         lineage: riffdb_storage_api::ChangelogLineageV3,
         acknowledged: ChangelogHistoryPointV3,
     ) -> Result<(), Refusal> {
-        if self.lease_tracker.is_some()
-            && self
-                .is_follower_already_acknowledged(id, lineage, acknowledged)
-                .unwrap_or(false)
+        if self
+            .is_follower_already_acknowledged(id, lineage, acknowledged)
+            .unwrap_or(false)
         {
             self.notify_acknowledgement(id);
             return Ok(());

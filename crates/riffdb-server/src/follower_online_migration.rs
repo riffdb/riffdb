@@ -1,6 +1,9 @@
 //! Parallel online contract migration staging and atomic cutover swap on
 //! attached V3 followers (`ADR-0352` Decision 2, `MIG-023`).
 
+use std::fs::OpenOptions;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,23 +23,40 @@ use riffdb_storage_api::{
 use riffdb_storage_redb::{
     RedbContractMigrationStage, RedbFollowerApplier, RedbFollowerStore, decode_delta_transaction,
     discard_follower_online_migration_stage, extract_online_migration_sync_events,
-    publish_follower_online_migration_stage, snapshot_follower_for_online_migration,
-    try_resume_follower_online_migration_stage,
+    follower_online_migration_delta_spill_path, publish_follower_online_migration_stage,
+    snapshot_follower_for_online_migration, try_resume_follower_online_migration_stage,
 };
 use riffdb_types::ProjectionId;
 
 use crate::projection_worker::MigrationProjectionBuilder;
 use crate::startup::{RedbStartupError, open_redb_follower_startup_cancellable};
 
-/// Maximum backfill batches executed inside one non-cutover follower step so
-/// frame acknowledgements, lease renewals, and primary-activity checks keep
-/// flowing during large online migrations (F-48).
+/// Maximum backfill batches executed inside one follower step (non-cutover or
+/// pending-cutover) so frame acknowledgements, lease renewals, and
+/// primary-activity checks keep flowing during large online migrations (F-48).
 const MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP: usize = 16;
 const FOLLOWER_BACKFILL_STEP_TIME_BUDGET: Duration = Duration::from_secs(2);
 /// Bounds for in-memory delta receipts buffered while a follower's parallel
-/// online migration backfill spans multiple replicated frames.
+/// online migration backfill spans multiple replicated frames. Exceeding the
+/// in-memory cap flushes to the bounded `<stage>.delta-spill` sidecar instead
+/// of discarding backfill progress (F-48).
 const MAX_FOLLOWER_PENDING_DELTA_RECEIPTS: usize = 65_536;
 const MAX_FOLLOWER_PENDING_DELTA_BYTES: usize = 64 * 1024 * 1024;
+/// Hard ceiling for the bounded `<stage>.delta-spill` sidecar file (256 MiB).
+const MAX_FOLLOWER_SPILLED_DELTA_BYTES: u64 = 256 * 1024 * 1024;
+
+pub(crate) enum FollowerMigrationApplyOutcome {
+    Applied {
+        applier: RedbFollowerApplier,
+        covered: ChangelogHistoryPointV3,
+        swapped_generation: bool,
+    },
+    CutoverPendingBackfill {
+        applier: RedbFollowerApplier,
+        prefix_applied: Option<ChangelogHistoryPointV3>,
+        pending_cutover_bytes: Vec<u8>,
+    },
+}
 
 struct ActiveFollowerMigrationStage {
     prepare: OnlineMigrationPrepareV1,
@@ -46,21 +66,51 @@ struct ActiveFollowerMigrationStage {
     backfill_complete: bool,
     pending_delta_receipts: Vec<AuthoritativeTransactionV3>,
     pending_delta_bytes: usize,
+    spill_path: PathBuf,
+    spilled_bytes: u64,
 }
 
 impl ActiveFollowerMigrationStage {
+    fn flush_pending_to_spill(&mut self) -> Result<(), StorageError> {
+        if self.pending_delta_receipts.is_empty() {
+            return Ok(());
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.spill_path)
+            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+        let mut writer = BufWriter::new(file);
+        let mut written_bytes = self.spilled_bytes;
+        for receipt in &self.pending_delta_receipts {
+            let encoded = receipt.encode().map_err(|_| corrupt())?;
+            let len = u32::try_from(encoded.len())
+                .map_err(|_| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+            let record_bytes = 4_u64.saturating_add(u64::from(len));
+            written_bytes = written_bytes
+                .checked_add(record_bytes)
+                .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+            if written_bytes > MAX_FOLLOWER_SPILLED_DELTA_BYTES {
+                return Err(StorageError::new(StorageErrorKind::LimitExceeded, None));
+            }
+            writer
+                .write_all(&len.to_le_bytes())
+                .and_then(|()| writer.write_all(&encoded))
+                .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+        }
+        writer
+            .flush()
+            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+        self.spilled_bytes = written_bytes;
+        self.pending_delta_receipts.clear();
+        self.pending_delta_bytes = 0;
+        Ok(())
+    }
+
     fn buffer_delta_receipts(
         &mut self,
         receipts: &[AuthoritativeTransactionV3],
     ) -> Result<(), StorageError> {
-        let next_count = self
-            .pending_delta_receipts
-            .len()
-            .checked_add(receipts.len())
-            .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
-        if next_count > MAX_FOLLOWER_PENDING_DELTA_RECEIPTS {
-            return Err(StorageError::new(StorageErrorKind::LimitExceeded, None));
-        }
         let mut added_bytes = 0usize;
         for receipt in receipts {
             let receipt_bytes = receipt_estimated_bytes(receipt);
@@ -68,15 +118,25 @@ impl ActiveFollowerMigrationStage {
                 .checked_add(receipt_bytes)
                 .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
         }
-        let next_bytes = self
-            .pending_delta_bytes
-            .checked_add(added_bytes)
-            .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
-        if next_bytes > MAX_FOLLOWER_PENDING_DELTA_BYTES {
-            return Err(StorageError::new(StorageErrorKind::LimitExceeded, None));
+        let next_count = self
+            .pending_delta_receipts
+            .len()
+            .saturating_add(receipts.len());
+        let next_bytes = self.pending_delta_bytes.saturating_add(added_bytes);
+        if next_count > MAX_FOLLOWER_PENDING_DELTA_RECEIPTS
+            || next_bytes > MAX_FOLLOWER_PENDING_DELTA_BYTES
+        {
+            self.flush_pending_to_spill()?;
+        }
+        if receipts.len() > MAX_FOLLOWER_PENDING_DELTA_RECEIPTS
+            || added_bytes > MAX_FOLLOWER_PENDING_DELTA_BYTES
+        {
+            self.pending_delta_receipts.extend(receipts.iter().cloned());
+            self.pending_delta_bytes = added_bytes;
+            return self.flush_pending_to_spill();
         }
         self.pending_delta_receipts.extend(receipts.iter().cloned());
-        self.pending_delta_bytes = next_bytes;
+        self.pending_delta_bytes = self.pending_delta_bytes.saturating_add(added_bytes);
         Ok(())
     }
 }
@@ -195,7 +255,7 @@ impl FollowerOnlineMigrationTracker {
         frame: &ChangelogFrameV3,
         startup_inputs: &StartupValidationInputs,
         cancellation: &Arc<AtomicBool>,
-    ) -> Result<(RedbFollowerApplier, ChangelogHistoryPointV3, bool), StorageError> {
+    ) -> Result<FollowerMigrationApplyOutcome, StorageError> {
         let mut prepare_in_frame: Option<(usize, OnlineMigrationPrepareV1)> = None;
         let mut abort_in_frame: Option<(usize, riffdb_types::ContractMigrationOperationId)> = None;
         let mut cutover_in_frame: Option<(usize, riffdb_storage_api::ContractMigrationCutoverV1)> =
@@ -258,7 +318,11 @@ impl FollowerOnlineMigrationTracker {
                                 // Frame is already durably applied; retain stage
                                 // so subsequent ticks retry bounded backfill (F-48).
                                 self.active = Some(stage);
-                                return Ok((applier, applied, false));
+                                return Ok(FollowerMigrationApplyOutcome::Applied {
+                                    applier,
+                                    covered: applied,
+                                    swapped_generation: false,
+                                });
                             }
                             let op_id = stage.prepare.operation_id();
                             drop(stage);
@@ -270,7 +334,11 @@ impl FollowerOnlineMigrationTracker {
                         }
                     }
                 }
-                return Ok((applier, applied, false));
+                return Ok(FollowerMigrationApplyOutcome::Applied {
+                    applier,
+                    covered: applied,
+                    swapped_generation: false,
+                });
             }
 
             let mut resumed_already_covers_frame = false;
@@ -288,7 +356,11 @@ impl FollowerOnlineMigrationTracker {
             }
 
             if resumed_already_covers_frame {
-                return Ok((applier, applied, false));
+                return Ok(FollowerMigrationApplyOutcome::Applied {
+                    applier,
+                    covered: applied,
+                    swapped_generation: false,
+                });
             }
 
             if let Some(active) = self.active.as_mut() {
@@ -296,15 +368,16 @@ impl FollowerOnlineMigrationTracker {
                     let op_id = active.prepare.operation_id();
                     self.active = None;
                     discard_follower_online_migration_stage(applier.database_path(), op_id)?;
-                    return Ok((applier, applied, false));
+                    return Ok(FollowerMigrationApplyOutcome::Applied {
+                        applier,
+                        covered: applied,
+                        swapped_generation: false,
+                    });
                 }
                 if !active.backfill_complete {
-                    // Buffer replicated receipts in memory while backfill spans
-                    // multiple frames so delta catch-up never queries the
-                    // source-only HISTORY table on followers. If the in-memory
-                    // delta buffer reaches its ceiling under heavy load, re-anchor
-                    // a fresh bounded background stage at `applied` so incremental
-                    // backfill continues instead of deferring everything to cutover.
+                    // Buffer replicated receipts (spilling to bounded `<stage>.delta-spill`
+                    // on memory pressure) so delta catch-up preserves backfill progress
+                    // without querying the source-only HISTORY table on followers (F-48).
                     if let Err(err) = active.buffer_delta_receipts(frame.receipts()) {
                         if err.kind() == StorageErrorKind::LimitExceeded {
                             let prepare = active.prepare.clone();
@@ -319,7 +392,11 @@ impl FollowerOnlineMigrationTracker {
                             {
                                 self.active = Some(reanchored);
                             }
-                            return Ok((applier, applied, false));
+                            return Ok(FollowerMigrationApplyOutcome::Applied {
+                                applier,
+                                covered: applied,
+                                swapped_generation: false,
+                            });
                         }
                         return Err(err);
                     }
@@ -346,7 +423,11 @@ impl FollowerOnlineMigrationTracker {
                             if is_transient_or_resource_finding(code) {
                                 // Frame is already durably applied; retain stage
                                 // so subsequent ticks retry bounded backfill (F-48).
-                                return Ok((applier, applied, false));
+                                return Ok(FollowerMigrationApplyOutcome::Applied {
+                                    applier,
+                                    covered: applied,
+                                    swapped_generation: false,
+                                });
                             }
                             let op_id = active.prepare.operation_id();
                             self.active = None;
@@ -367,11 +448,36 @@ impl FollowerOnlineMigrationTracker {
                 }
             }
 
-            return Ok((applier, applied, false));
+            return Ok(FollowerMigrationApplyOutcome::Applied {
+                applier,
+                covered: applied,
+                swapped_generation: false,
+            });
         };
 
         // Frame contains `ContractMigrationCutoverV1` at `cutover_idx`!
         let follower_db_path = applier.database_path().to_path_buf();
+        let mut applied_prefix_point = None;
+        let pending_cutover_frame_bytes =
+            |prefix_point: ChangelogHistoryPointV3| -> Result<Vec<u8>, StorageError> {
+                if cutover_idx == 0 {
+                    return Ok(bytes.to_vec());
+                }
+                let cutover_binding = ChangelogFrameBindingV3::new(
+                    frame.binding().database_id(),
+                    frame.binding().history_incarnation(),
+                    frame.binding().leadership_epoch(),
+                    frame.binding().catalog_digest(),
+                    prefix_point.history_hash(),
+                )
+                .map_err(|_| corrupt())?;
+                let cutover_frame = ChangelogFrameV3::new(
+                    cutover_binding,
+                    frame.receipts()[cutover_idx..].to_vec(),
+                )
+                .map_err(|_| corrupt())?;
+                cutover_frame.encode().map_err(|_| corrupt())
+            };
 
         if self.active.is_none() {
             let pre_cutover_point = applier.durable_position()?;
@@ -381,7 +487,9 @@ impl FollowerOnlineMigrationTracker {
                     ChangelogFrameV3::new(frame.binding(), prefix_receipts_slice.to_vec())
                         .map_err(|_| corrupt())?;
                 let prefix_bytes = prefix_frame.encode().map_err(|_| corrupt())?;
-                applier.apply_frame(&prefix_bytes)?
+                let applied = applier.apply_frame(&prefix_bytes)?;
+                applied_prefix_point = Some(applied);
+                applied
             } else {
                 pre_cutover_point
             };
@@ -420,9 +528,25 @@ impl FollowerOnlineMigrationTracker {
                     active_stage.buffer_delta_receipts(prefix_receipts_slice)?;
                 }
             }
-            match advance_follower_backfill(&mut active_stage, cancellation, None)? {
+            // F-48: Run one bounded backfill slice instead of unbounded backfill
+            // inside a single receiver step so liveness/deadlines never starve.
+            match advance_follower_backfill(
+                &mut active_stage,
+                cancellation,
+                Some((
+                    MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
+                    FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
+                )),
+            )? {
                 BackfillAdvanceOutcome::ReadyForCatchUp => {}
-                BackfillAdvanceOutcome::InProgress => return Err(corrupt()),
+                BackfillAdvanceOutcome::InProgress => {
+                    self.active = Some(active_stage);
+                    return Ok(FollowerMigrationApplyOutcome::CutoverPendingBackfill {
+                        applier,
+                        prefix_applied: applied_prefix_point,
+                        pending_cutover_bytes: pending_cutover_frame_bytes(prefix_applied)?,
+                    });
+                }
                 BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
                     let op_id = active_stage.prepare.operation_id();
                     drop(active_stage);
@@ -445,9 +569,36 @@ impl FollowerOnlineMigrationTracker {
                 return Err(corrupt());
             }
             if !active.backfill_complete {
-                match advance_follower_backfill(active, cancellation, None)? {
+                let pre_cutover_point = applier.durable_position()?;
+                let prefix_applied = if cutover_idx > 0 {
+                    let prefix_receipts_slice = &frame.receipts()[..cutover_idx];
+                    let prefix_frame =
+                        ChangelogFrameV3::new(frame.binding(), prefix_receipts_slice.to_vec())
+                            .map_err(|_| corrupt())?;
+                    let prefix_bytes = prefix_frame.encode().map_err(|_| corrupt())?;
+                    let applied = applier.apply_frame(&prefix_bytes)?;
+                    active.buffer_delta_receipts(prefix_receipts_slice)?;
+                    applied_prefix_point = Some(applied);
+                    applied
+                } else {
+                    pre_cutover_point
+                };
+                match advance_follower_backfill(
+                    active,
+                    cancellation,
+                    Some((
+                        MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
+                        FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
+                    )),
+                )? {
                     BackfillAdvanceOutcome::ReadyForCatchUp => {}
-                    BackfillAdvanceOutcome::InProgress => return Err(corrupt()),
+                    BackfillAdvanceOutcome::InProgress => {
+                        return Ok(FollowerMigrationApplyOutcome::CutoverPendingBackfill {
+                            applier,
+                            prefix_applied: applied_prefix_point,
+                            pending_cutover_bytes: pending_cutover_frame_bytes(prefix_applied)?,
+                        });
+                    }
                     BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
                         if !is_transient_or_resource_finding(code) {
                             let op_id = active.prepare.operation_id();
@@ -458,15 +609,13 @@ impl FollowerOnlineMigrationTracker {
                         return Err(classify_follower_migration_finding(code));
                     }
                 }
-                let applier_point = applier.durable_position()?;
-                if !drain_pending_delta_receipts(active, applier_point, cancellation)? {
+                if !drain_pending_delta_receipts(active, prefix_applied, cancellation)? {
                     let op_id = active.prepare.operation_id();
                     self.active = None;
                     let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
                     return Err(corrupt());
                 }
-            }
-            if cutover_idx > 0
+            } else if cutover_idx > 0
                 && !replay_receipts_onto_follower_stage(
                     active,
                     &frame.receipts()[..cutover_idx],
@@ -539,7 +688,11 @@ impl FollowerOnlineMigrationTracker {
         if new_applier.acknowledge_durable_position()? != covered {
             return Err(corrupt());
         }
-        Ok((new_applier, covered, true))
+        Ok(FollowerMigrationApplyOutcome::Applied {
+            applier: new_applier,
+            covered,
+            swapped_generation: true,
+        })
     }
 }
 
@@ -605,6 +758,9 @@ fn open_or_create_follower_stage(
             RedbContractMigrationStage::open_follower_online(store, &prepare, applied_point)?
         }
     };
+    let spill_path =
+        follower_online_migration_delta_spill_path(applier.database_path(), prepare.operation_id());
+    let _ = std::fs::remove_file(&spill_path);
     Ok((
         ActiveFollowerMigrationStage {
             prepare,
@@ -614,6 +770,8 @@ fn open_or_create_follower_stage(
             backfill_complete,
             pending_delta_receipts: Vec::new(),
             pending_delta_bytes: 0,
+            spill_path,
+            spilled_bytes: 0,
         },
         already_covers_applied,
     ))
@@ -670,6 +828,48 @@ fn drain_pending_delta_receipts(
     target_point: ChangelogHistoryPointV3,
     cancellation: &Arc<AtomicBool>,
 ) -> Result<bool, StorageError> {
+    if active.spilled_bytes > 0 {
+        let file = std::fs::File::open(&active.spill_path)
+            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+        let mut reader = BufReader::new(file);
+        let mut chunk = Vec::with_capacity(MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH);
+        let mut len_buf = [0_u8; 4];
+        loop {
+            check_cancel(cancellation)?;
+            match reader.read_exact(&mut len_buf) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(_) => return Err(StorageError::new(StorageErrorKind::Unavailable, None)),
+            }
+            let len = usize::try_from(u32::from_le_bytes(len_buf)).map_err(|_| corrupt())?;
+            if len == 0 || len > riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES {
+                return Err(corrupt());
+            }
+            let mut raw = vec![0_u8; len];
+            reader
+                .read_exact(&mut raw)
+                .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+            let receipt = AuthoritativeTransactionV3::decode(&raw).map_err(|_| corrupt())?;
+            chunk.push(receipt);
+            if chunk.len() >= MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH {
+                if !replay_receipts_onto_follower_stage(active, &chunk, cancellation)? {
+                    let _ = std::fs::remove_file(&active.spill_path);
+                    active.spilled_bytes = 0;
+                    return Ok(false);
+                }
+                chunk.clear();
+            }
+        }
+        if !chunk.is_empty() && !replay_receipts_onto_follower_stage(active, &chunk, cancellation)?
+        {
+            let _ = std::fs::remove_file(&active.spill_path);
+            active.spilled_bytes = 0;
+            return Ok(false);
+        }
+        drop(reader);
+        let _ = std::fs::remove_file(&active.spill_path);
+        active.spilled_bytes = 0;
+    }
     let buffered = std::mem::take(&mut active.pending_delta_receipts);
     active.pending_delta_bytes = 0;
     if !buffered.is_empty()

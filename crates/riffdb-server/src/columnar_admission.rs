@@ -27,10 +27,31 @@ pub(super) fn resolve_columnar_bindings(
     projections: &[ConfiguredProjection],
     bundle: Option<&ContractBundle>,
 ) -> Result<Vec<ColumnarControlBinding>, ColumnarRegistrationError> {
+    let (bindings, _) = resolve_columnar_bindings_inner(projections, bundle, false)?;
+    Ok(bindings)
+}
+
+/// Runtime rebinding helper for attached followers (F-197): keeps all
+/// contract-declared columnar/vector specs and configuration bounds strictly
+/// fail-closed, while skipping static `[[databases.projections]]` entries whose
+/// entity or field was dropped by a replicated successor contract so surviving
+/// projections keep advancing without terminating the follower worker.
+pub(crate) fn resolve_columnar_bindings_for_rebind(
+    projections: &[ConfiguredProjection],
+    bundle: Option<&ContractBundle>,
+) -> Result<(Vec<ColumnarControlBinding>, Vec<String>), ColumnarRegistrationError> {
+    resolve_columnar_bindings_inner(projections, bundle, true)
+}
+
+fn resolve_columnar_bindings_inner(
+    projections: &[ConfiguredProjection],
+    bundle: Option<&ContractBundle>,
+    drop_incompatible_configured: bool,
+) -> Result<(Vec<ColumnarControlBinding>, Vec<String>), ColumnarRegistrationError> {
     validate_columnar_configuration(projections)?;
     let Some(bundle) = bundle else {
         if projections.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         return Err(ColumnarRegistrationError::no_active_catalog(
             first_projection_name(projections),
@@ -43,11 +64,19 @@ pub(super) fn resolve_columnar_bindings(
         .filter(|count| *count <= 256)
         .ok_or_else(|| ColumnarRegistrationError::definition("columnar-control"))?;
     let mut bindings = Vec::with_capacity(count);
+    let mut dropped_configured = Vec::new();
     let mut names = BTreeSet::new();
     let mut sources = BTreeSet::new();
     for configured in projections {
         let name = configured.name().to_owned();
-        let definition = resolve_configured_projection(configured, bundle)?;
+        let definition = match resolve_configured_projection(configured, bundle) {
+            Ok(definition) => definition,
+            Err(_) if drop_incompatible_configured => {
+                dropped_configured.push(name);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let spec = ColumnarProjectionSpecV1::for_scalar(&definition, bundle)
             .map_err(|_| ColumnarRegistrationError::definition(name.clone()))?;
         insert_control_binding(
@@ -117,7 +146,7 @@ pub(super) fn resolve_columnar_bindings(
             },
         )?;
     }
-    Ok(bindings)
+    Ok((bindings, dropped_configured))
 }
 
 fn insert_control_binding(

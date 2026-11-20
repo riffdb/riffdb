@@ -1142,6 +1142,19 @@ pub fn try_resume_follower_online_migration_stage(
     }
 }
 
+/// Returns the bounded disk delta-spill sidecar path for a follower's active
+/// parallel online migration stage (`F-48`).
+#[must_use]
+pub fn follower_online_migration_delta_spill_path(
+    follower_db_path: &Path,
+    operation_id: ContractMigrationOperationId,
+) -> PathBuf {
+    let stage_path = follower_online_migration_stage_path(follower_db_path, operation_id);
+    let mut os = stage_path.into_os_string();
+    os.push(".delta-spill");
+    PathBuf::from(os)
+}
+
 /// Atomically swaps a completed follower parallel migration stage into the
 /// follower's configured `.redb` path after the old `RedbFollowerApplier` closes (`MIG-023`).
 pub fn publish_follower_online_migration_stage(
@@ -1149,6 +1162,12 @@ pub fn publish_follower_online_migration_stage(
     operation_id: ContractMigrationOperationId,
 ) -> Result<(), StorageError> {
     let stage_path = follower_online_migration_stage_path(follower_db_path, operation_id);
+    let spill_path = follower_online_migration_delta_spill_path(follower_db_path, operation_id);
+    match std::fs::remove_file(&spill_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    }
     let stage_marker = crate::durable_format_marker_path(&stage_path);
     let target_marker = crate::durable_format_marker_path(follower_db_path);
     let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage_path);
@@ -1192,6 +1211,13 @@ pub fn discard_follower_online_migration_stage(
 fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
     let stage_copying = stage_path.with_extension("stage.copying");
     match std::fs::remove_file(&stage_copying) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    }
+    let mut spill_os = stage_path.as_os_str().to_os_string();
+    spill_os.push(".delta-spill");
+    match std::fs::remove_file(PathBuf::from(spill_os)) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),

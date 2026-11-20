@@ -162,11 +162,56 @@ impl RedbOperationalPorts {
             State::Legacy(hold) => (hold, true),
             State::Registered(policy) => (policy.hold(), policy.phase() == Phase::Attached),
         };
-        Ok(active
+        if !(active
             && hold.id() == id
             && hold.kind() == Kind::FollowerAcknowledgement
-            && hold.lineage() == lineage
-            && hold.fence() == acknowledged)
+            && hold.lineage() == lineage)
+        {
+            return Ok(false);
+        }
+        if hold.fence() == acknowledged {
+            return Ok(true);
+        }
+        // Prevent self-feeding hold-receipt churn across idle HA reconnects:
+        // if the follower only advanced past `hold.fence()` across pure
+        // `ReplicationSourceHold` receipts (zero application/admin frontier
+        // movement), treat it as already durably acknowledged without minting
+        // another hold receipt.
+        let delta = acknowledged
+            .sequence()
+            .get()
+            .saturating_sub(hold.fence().sequence().get());
+        if acknowledged.sequence() <= hold.fence().sequence()
+            || hold.fence().frontier() != acknowledged.frontier()
+            || delta > 256
+        {
+            return Ok(false);
+        }
+        drop(table);
+        drop(root);
+        let pin = self.published_changelog_snapshot_v3()?;
+        let mut cursor = match pin.changelog_receipts_v3(lineage, hold.fence()) {
+            Ok(cursor) => cursor,
+            Err(riffdb_storage_api::ChangelogCursorErrorV3::Storage(err)) => return Err(err),
+            Err(_) => return Ok(false),
+        };
+        let mut saw_acknowledged = false;
+        while let Some(receipt) = match cursor.next_receipt() {
+            Ok(receipt) => receipt,
+            Err(riffdb_storage_api::ChangelogCursorErrorV3::Storage(err)) => return Err(err),
+            Err(_) => return Ok(false),
+        } {
+            if receipt.attribution()
+                != riffdb_storage_api::ChangelogAttributionV3::ReplicationSourceHold
+            {
+                return Ok(false);
+            }
+            if receipt.binding().sequence == acknowledged.sequence() {
+                saw_acknowledged = true;
+                break;
+            }
+        }
+        Ok(saw_acknowledged)
     }
 
     fn bootstrap_id_has_custody(
