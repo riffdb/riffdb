@@ -4015,6 +4015,7 @@ fn record_transaction_local_serial_pipeline_stages(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_transaction_local_serial_group<P, B>(
     port: &P,
     conflicts: &dyn ConflictManager,
@@ -4169,29 +4170,31 @@ where
         elapsed: commit_started_at.elapsed(),
         batch_size: u16::try_from(batch_size).expect("group cap fits u16"),
     });
-    if let CheckedCommandGroupCommitResult::ProvenAbort { cause, retries } = &commit_result
-        && cause.kind() == StorageErrorKind::RequestConflict
-        && staged_indices.len() > 1
-        && retries.len() == staged_indices.len()
-    {
-        let CheckedCommandGroupCommitResult::ProvenAbort { retries, .. } = commit_result else {
-            unreachable!();
-        };
-        let isolated = staged_indices.into_iter().zip(retries).collect();
-        return drive_pending_items(
-            port,
-            conflicts,
-            administration_clock,
-            provenance,
-            durability,
-            lifecycle,
-            telemetry,
-            isolated,
-        )
-        .await
-        .into();
+    match commit_result {
+        CheckedCommandGroupCommitResult::ProvenAbort { cause, retries }
+            if cause.kind() == StorageErrorKind::RequestConflict
+                && staged_indices.len() > 1
+                && retries.len() == staged_indices.len() =>
+        {
+            let isolated = staged_indices.into_iter().zip(retries).collect();
+            drive_pending_items(
+                port,
+                conflicts,
+                administration_clock,
+                provenance,
+                durability,
+                lifecycle,
+                telemetry,
+                isolated,
+            )
+            .await
+            .into()
+        }
+        commit_result => {
+            complete_indexed_group_commit(port, lifecycle, telemetry, staged_indices, commit_result)
+                .into()
+        }
     }
-    complete_indexed_group_commit(port, lifecycle, telemetry, staged_indices, commit_result).into()
 }
 
 fn complete_indexed_group_commit<P>(
@@ -4941,36 +4944,36 @@ where
         elapsed: commit_started_at.elapsed(),
         batch_size: u16::try_from(batch_size).expect("group cap fits u16"),
     });
-    if let CheckedCommandGroupCommitResult::ProvenAbort { cause, retries } = &commit_result
-        && cause.kind() == StorageErrorKind::RequestConflict
-        && staged_indices.len() > 1
-        && retries.len() == staged_indices.len()
-    {
-        let CheckedCommandGroupCommitResult::ProvenAbort { retries, .. } = commit_result else {
-            unreachable!();
-        };
-        let isolated = staged_indices.into_iter().zip(retries).collect();
-        completed.extend(
-            drive_pending_items(
+    match commit_result {
+        CheckedCommandGroupCommitResult::ProvenAbort { cause, retries }
+            if cause.kind() == StorageErrorKind::RequestConflict
+                && staged_indices.len() > 1
+                && retries.len() == staged_indices.len() =>
+        {
+            let isolated = staged_indices.into_iter().zip(retries).collect();
+            completed.extend(
+                drive_pending_items(
+                    port,
+                    conflicts,
+                    administration_clock,
+                    provenance,
+                    durability,
+                    lifecycle,
+                    telemetry,
+                    isolated,
+                )
+                .await,
+            );
+        }
+        commit_result => {
+            completed.extend(complete_indexed_group_commit(
                 port,
-                conflicts,
-                administration_clock,
-                provenance,
-                durability,
                 lifecycle,
                 telemetry,
-                isolated,
-            )
-            .await,
-        );
-    } else {
-        completed.extend(complete_indexed_group_commit(
-            port,
-            lifecycle,
-            telemetry,
-            staged_indices,
-            commit_result,
-        ));
+                staged_indices,
+                commit_result,
+            ));
+        }
     }
     if !carry_over.is_empty() {
         completed.extend(
