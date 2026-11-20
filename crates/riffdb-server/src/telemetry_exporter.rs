@@ -171,7 +171,11 @@ impl RunningTelemetryExporter {
                         tokio::select! {
                             biased;
                             changed = rx.changed() => {
-                                if changed.is_err() || *rx.borrow_and_update() {
+                                if changed.is_err() {
+                                    tracing::warn!("telemetry flight-recorder task stopping: shutdown channel closed");
+                                    break;
+                                }
+                                if *rx.borrow_and_update() {
                                     break;
                                 }
                             }
@@ -182,6 +186,10 @@ impl RunningTelemetryExporter {
                     }
                 }));
             }
+        } else if metrics_listen_address.is_some() || flight_recorder_path.is_some() {
+            tracing::warn!(
+                "telemetry exporter started without an active Tokio runtime; HTTP listener and periodic flight recorder skipped"
+            );
         }
 
         let push_source = telemetry_push.as_ref().and_then(|config| {
@@ -235,9 +243,11 @@ impl RunningTelemetryExporter {
         }
         if let Some(task) = self.flight_task.take() {
             task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
         }
         if let Some(task) = self.http_task.take() {
             task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
         }
         if let Some(worker) = self
             .push_source

@@ -329,6 +329,7 @@ fn validate_reload_compatibility(
     }
     if current.application_listener() != candidate.application_listener()
         || current.audience() != candidate.audience()
+        || current.mcp_audience() != candidate.mcp_audience()
         || current.mcp_listener() != candidate.mcp_listener()
         || current.mcp_origins() != candidate.mcp_origins()
         || current.http_listener() != candidate.http_listener()
@@ -389,6 +390,7 @@ fn retained_database_compatible(existing: &DatabaseConfig, candidate: &DatabaseC
         && existing.projections() == candidate.projections()
         && existing.outbox() == candidate.outbox()
         && existing.archives() == candidate.archives()
+        && existing.limits() == candidate.limits()
         && existing.follower().is_none()
         && candidate.follower().is_none()
 }
@@ -500,6 +502,7 @@ pub(crate) fn build_provisioned_database_graph(
                 started_at,
                 Arc::clone(&maintenance_lifecycle),
                 maintenance.clone(),
+                None,
             ),
         )
     });

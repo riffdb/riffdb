@@ -358,13 +358,16 @@ struct HttpPeerAddr {
 }
 
 impl
-    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
-    for HttpPeerAddr
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, crate::connection_auth::BoundedCleartextListener>,
+    > for HttpPeerAddr
 {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+    fn connect_info(
+        stream: axum::serve::IncomingStream<'_, crate::connection_auth::BoundedCleartextListener>,
+    ) -> Self {
         Self {
             peer: *stream.remote_addr(),
-            auth: None,
+            auth: Some(stream.io().auth_state()),
         }
     }
 }
@@ -490,16 +493,24 @@ impl HostedHttp {
             let server_future: std::pin::Pin<
                 Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
             > = match tls_acceptor {
-                None => Box::pin(
-                    axum::serve(
+                None => {
+                    let cleartext_listener = crate::connection_auth::BoundedCleartextListener::new(
                         listener,
-                        application.into_make_service_with_connect_info::<HttpPeerAddr>(),
+                        idle_timeout,
+                        max_connections,
+                        local_addr,
+                    );
+                    Box::pin(
+                        axum::serve(
+                            cleartext_listener,
+                            application.into_make_service_with_connect_info::<HttpPeerAddr>(),
+                        )
+                        .with_graceful_shutdown(async move {
+                            let _ = stopped.await;
+                        })
+                        .into_future(),
                     )
-                    .with_graceful_shutdown(async move {
-                        let _ = stopped.await;
-                    })
-                    .into_future(),
-                ),
+                }
                 Some(acceptor) => {
                     let tls_listener = DirectTlsHttpListener::new(
                         listener,

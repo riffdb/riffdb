@@ -268,10 +268,12 @@ impl HibernatableDatabaseRoute {
                     });
                     match wake_result {
                         Ok((active, awakened)) => {
-                            *self
+                            let previous = self
                                 .awakened_generation
                                 .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = Some(awakened);
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .replace(awakened);
+                            drop(previous);
                             let mut state = self.lock_state();
                             state.last_activity = (self.clock)();
                             state.wake_epoch = state.wake_epoch.wrapping_add(1);
@@ -490,6 +492,7 @@ pub(crate) fn make_production_wake_fn(
     started_at: Timestamp,
     maintenance_lifecycle: Arc<MaintenanceLifecycle>,
     maintenance: MaintenanceController,
+    demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
 ) -> WakeDatabaseFn {
     Arc::new(move || {
         wake_production_database(
@@ -498,6 +501,7 @@ pub(crate) fn make_production_wake_fn(
             started_at,
             &maintenance_lifecycle,
             &maintenance,
+            demotion.clone(),
         )
         .map_err(|_| ())
     })
@@ -509,6 +513,7 @@ pub(crate) fn wake_production_database(
     started_at: Timestamp,
     maintenance_lifecycle: &Arc<MaintenanceLifecycle>,
     maintenance: &MaintenanceController,
+    demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
 ) -> Result<(ActiveGenerationRoutes, AwakenedDatabaseGeneration), DaemonError> {
     let prepared = GenerationInputs::load(config)?;
     let startup = open_redb_startup_with_extent_profile(
@@ -541,6 +546,7 @@ pub(crate) fn wake_production_database(
         Arc::clone(&lifecycle),
         maintenance.clone(),
     )
+    .with_demotion(demotion)
     .build()
     .map_err(DaemonError::GraphBuild)?;
     let active = graph.active_generation_routes();
@@ -794,6 +800,7 @@ idle_hibernate_seconds = 10
             started_at,
             &maintenance_lifecycle,
             &maintenance,
+            None,
         )
         .expect("start initial database generation");
 
@@ -805,6 +812,7 @@ idle_hibernate_seconds = 10
             started_at,
             Arc::clone(&maintenance_lifecycle),
             maintenance.clone(),
+            None,
         );
         let wake_count_clone = Arc::clone(&wake_count);
         let counted_wake: WakeDatabaseFn = Arc::new(move || {
@@ -953,6 +961,7 @@ idle_hibernate_seconds = 10
             started_at,
             &maintenance_lifecycle,
             &maintenance,
+            None,
         )
         .expect("start initial database generation");
 
@@ -966,6 +975,7 @@ idle_hibernate_seconds = 10
             started_at,
             Arc::clone(&maintenance_lifecycle),
             maintenance.clone(),
+            None,
         );
         let wake_count_clone = Arc::clone(&wake_count);
         let wake_entered_clone = Arc::clone(&wake_entered);

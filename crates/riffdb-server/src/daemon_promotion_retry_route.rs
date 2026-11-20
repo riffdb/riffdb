@@ -5,7 +5,7 @@ use riffdb_api_grpc::{
     GrpcDeploymentCompletion, GrpcOfflineMaintenanceOperation,
 };
 use riffdb_auth::AuthenticationContext;
-use riffdb_observability::{MAX_TRACE_RECORDS, Observability};
+use riffdb_observability::Observability;
 use riffdb_service::{
     ApplicationService, FollowerPromotionApplication, FollowerPromotionService, HealthRequest,
     HealthResult, RecoveryOfflineMaintenanceApplication, RestoreRetryOfflineMaintenanceApplication,
@@ -38,7 +38,7 @@ impl RetryRoute {
         let database_id = source.lineage.database_id();
         let ids = ProductionIdentifierSources::new();
         let observability = Arc::new(
-            Observability::new(Arc::new(ids.incident_ids()), MAX_TRACE_RECORDS)
+            Observability::new_production(Arc::new(ids.incident_ids()))
                 .map_err(|_| DaemonError::MaintenanceDriver)?,
         );
         let capability_keys = keys.shared_capability();

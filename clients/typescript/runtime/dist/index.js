@@ -445,7 +445,7 @@ export class CliApplicationTransport {
         const args = this.reactiveArguments(request);
         args.push("event", "seek", "--module-hash", request.reactiveModuleHash, "--operation", request.operationName, "--consumer-name", request.consumerName, "--checkpoint", expectBoundedString(checkpoint, 64));
         addReactiveParameters(args, request.parameters, request.parameterSchema);
-        return decodeEventMutationResult((await this.invokeArguments(args)).result);
+        return decodeEventMutationResult((await this.invokeArguments(args, true)).result);
     }
     async eventConsumerStatus(request) {
         validateReactiveRequest(request);
@@ -549,7 +549,7 @@ export class CliApplicationTransport {
         if (action === "nack")
             args.push("--retry-delay-nanos", String(delay * 1_000_000));
         addReactiveParameters(args, request.parameters, request.parameterSchema);
-        return decodeEventMutationResult((await this.invokeArguments(args)).result);
+        return decodeEventMutationResult((await this.invokeArguments(args, true)).result);
     }
     async mutateContextualItem(action, request, item, retryDelayMs = 0) {
         validateReactiveRequest(request);
@@ -559,7 +559,7 @@ export class CliApplicationTransport {
         if (action === "nack")
             args.push("--retry-delay-nanos", String(delay * 1_000_000));
         addReactiveParameters(args, request.parameters, request.parameterSchema);
-        return decodeEventMutationResult((await this.invokeArguments(args)).result);
+        return decodeEventMutationResult((await this.invokeArguments(args, true)).result);
     }
     reactiveArguments(request) {
         validateReactiveRequest(request);
@@ -583,7 +583,7 @@ export class CliApplicationTransport {
             const commandArgs = [...args];
             const selectedInput = inputKind ?? (commandArgs.includes("command") ? "input" : "parameters");
             commandArgs.push(selectedInput === "input" ? "--input" : "--parameters", inputPath);
-            const isMutatingCommand = commandArgs.includes("command");
+            const isMutatingCommand = selectedInput === "input";
             let stdout;
             try {
                 ({ stdout } = await executeFile(this.options.riffdbPath, commandArgs, {
@@ -640,7 +640,7 @@ export class CliApplicationTransport {
             await rm(directory, { recursive: true, force: true });
         }
     }
-    async invokeArguments(args) {
+    async invokeArguments(args, mutating = false) {
         let stdout;
         try {
             ({ stdout } = await executeFile(this.options.riffdbPath, args, {
@@ -652,6 +652,18 @@ export class CliApplicationTransport {
             stdout = typeof candidate.stdout === "string" ? candidate.stdout : "";
         }
         if (stdout.trim().length === 0) {
+            if (mutating) {
+                throw new DriverApplicationError({
+                    code: "RDB-UNCERTAIN-0101",
+                    category: "uncertainty",
+                    operation: "reactive_operation",
+                    symbolPath: [],
+                    message: "operation outcome is not yet known",
+                    retryability: "not_retryable",
+                    recoveryAction: "inspect_status_before_retrying",
+                    outcomeUncertain: true,
+                });
+            }
             throw new Error("RiffDB reactive operation failed");
         }
         const envelope = exactObject(JSON.parse(stdout));

@@ -2626,6 +2626,7 @@ mod tests {
                 .expect("db id"),
             std::num::NonZeroU64::MIN,
             outbox_health,
+            None,
         );
 
         let columnar_worker =

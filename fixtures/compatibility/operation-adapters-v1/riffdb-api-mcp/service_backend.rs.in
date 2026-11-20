@@ -265,12 +265,19 @@ impl HostedServiceMcpBackend {
             if observed > MAX_RESOLUTION_DISCOVERY_ITEMS {
                 return Err(McpBackendError::TargetUnavailable);
             }
+            let mut matched: Option<McpDynamicToolDefinition> = None;
             for item in page.items() {
                 if let McpToolDiscoveryItem::Dynamic(tool) = item
                     && tool.name() == exact_name
                 {
-                    return Ok((**tool).clone());
+                    if matched.is_some() {
+                        return Err(McpBackendError::TargetUnavailable);
+                    }
+                    matched = Some((**tool).clone());
                 }
+            }
+            if let Some(tool) = matched {
+                return Ok(tool);
             }
             cursor = page.next_cursor();
             if cursor.is_none() {
@@ -291,6 +298,7 @@ impl HostedServiceMcpBackend {
         exact_name: &str,
     ) -> Result<ResolvedServiceApplicationTool, McpBackendError> {
         let mut cursor = None;
+        let mut observed_fence = None;
         let mut observed = 0_usize;
         for page_index in 0..MAX_RESOLUTION_DISCOVERY_PAGES {
             let request = full_tool_discovery_request(cursor, 500)?;
@@ -313,27 +321,44 @@ impl HostedServiceMcpBackend {
             };
             validate_operation_catalog(operation_schemas)
                 .map_err(collapse_dynamic_resolution_error)?;
+            if observed_fence
+                .as_ref()
+                .is_some_and(|fence| fence != page.observed_fence())
+            {
+                return Err(McpBackendError::TargetUnavailable);
+            }
+            observed_fence.get_or_insert_with(|| page.observed_fence().clone());
             observed = observed
                 .checked_add(page.items().len())
                 .ok_or(McpBackendError::TargetUnavailable)?;
             if observed > MAX_RESOLUTION_DISCOVERY_ITEMS {
                 return Err(McpBackendError::TargetUnavailable);
             }
+            let mut matched: Option<ResolvedServiceApplicationTool> = None;
             for item in page.items() {
                 if let CommandToolDiscoveryItem::Command(descriptor) = item
                     && descriptor.name().as_str() == exact_name
                 {
-                    return Ok(ResolvedServiceApplicationTool::Command(
+                    if matched.is_some() {
+                        return Err(McpBackendError::TargetUnavailable);
+                    }
+                    matched = Some(ResolvedServiceApplicationTool::Command(
                         (**descriptor).clone(),
                     ));
                 }
                 if let CommandToolDiscoveryItem::NamedQuery(descriptor) = item
                     && descriptor.name() == exact_name
                 {
-                    return Ok(ResolvedServiceApplicationTool::NamedQuery(
+                    if matched.is_some() {
+                        return Err(McpBackendError::TargetUnavailable);
+                    }
+                    matched = Some(ResolvedServiceApplicationTool::NamedQuery(
                         (**descriptor).clone(),
                     ));
                 }
+            }
+            if let Some(tool) = matched {
+                return Ok(tool);
             }
             cursor = page.next_cursor().map(|cursor| *cursor.as_bytes());
             if cursor.is_none() {

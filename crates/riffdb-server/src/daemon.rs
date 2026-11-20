@@ -2083,6 +2083,7 @@ async fn run_multi_database_server(
                     started_at,
                     Arc::clone(&pending.maintenance_lifecycle),
                     maintenance.clone(),
+                    Some(demotion.clone()),
                 ),
             )
         });

@@ -184,6 +184,13 @@ impl RunningProjectionWorker {
             .name("riffdb-projection".to_owned())
             .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
             .spawn(move || {
+                struct PublishStoppedGuard(ProjectionWorkerStatus);
+                impl Drop for PublishStoppedGuard {
+                    fn drop(&mut self) {
+                        self.0.publish(ProjectionWorkerReadiness::Stopped);
+                    }
+                }
+                let _stopped_guard = PublishStoppedGuard(worker_status.clone());
                 let mut state = ProjectionWorkerState::default();
                 loop {
                     if stop_requested(&worker_stop) {
@@ -201,7 +208,6 @@ impl RunningProjectionWorker {
                         break;
                     }
                 }
-                worker_status.publish(ProjectionWorkerReadiness::Stopped);
             })
             .map_err(|_| ProjectionWorkerStartError)?;
         Ok(Self {
@@ -253,7 +259,10 @@ fn finish_projection_pass(
             // Derived work retries on its next pass; authoritative readiness
             // and the existing storage-error classification stay unchanged.
         }
-        Err(_) => status.publish(ProjectionWorkerReadiness::Degraded),
+        Err(error) => {
+            tracing::warn!(error = ?error, "projection worker pass degraded");
+            status.publish(ProjectionWorkerReadiness::Degraded);
+        }
     }
     true
 }

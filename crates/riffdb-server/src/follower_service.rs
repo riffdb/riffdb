@@ -423,7 +423,7 @@ impl RunningFollowerService {
         let identifiers = ProductionIdentifierSources::new();
         let incident_ids: Arc<dyn IncidentIdSource> = Arc::new(identifiers.incident_ids());
         let observability = Arc::new(
-            Observability::new(incident_ids.clone(), MAX_TRACE_RECORDS)
+            Observability::new_production(incident_ids.clone())
                 .map_err(ProductionGraphBuildError::Observability)?,
         );
         for component in [

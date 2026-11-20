@@ -509,23 +509,16 @@ where
         if !valid_effective_authority(&request, &self.shared.authority) {
             return rejection(StatusCode::MISDIRECTED_REQUEST, allowed_origin, None);
         }
-        // Reject peers whose unauthenticated failure bucket is already
-        // exhausted BEFORE invoking credential authentication, while leaving
-        // legitimate authenticated requests uncharged.
-        if !matches!(
-            self.shared
-                .pre_authentication_admission
-                .is_unauthenticated_exhausted(self.peer_ip),
-            Ok(false)
-        ) {
-            return rejection(StatusCode::TOO_MANY_REQUESTS, allowed_origin, None);
-        }
-
         let (mut parts, body) = request.into_parts();
         let retained = match take_authorization(&mut parts.headers) {
             Ok(retained) => retained,
             Err(()) => {
-                if self
+                if !matches!(
+                    self.shared
+                        .pre_authentication_admission
+                        .is_unauthenticated_exhausted(self.peer_ip),
+                    Ok(false)
+                ) || self
                     .shared
                     .pre_authentication_admission
                     .admit_unauthenticated(self.peer_ip)
@@ -547,6 +540,12 @@ where
         {
             Ok(principal) => principal,
             Err(error) => {
+                if suspended && matches!(error, AuthenticationFailure::Internal) {
+                    // Storage is unavailable during cutover/suspension; fail
+                    // closed with 503 without charging the peer's auth-failure
+                    // bucket or buffering the body (F-81, #15b).
+                    return suspended_storage_unavailable_response(Value::Null, allowed_origin);
+                }
                 if self
                     .shared
                     .pre_authentication_admission
@@ -554,11 +553,6 @@ where
                     .is_err()
                 {
                     return rejection(StatusCode::TOO_MANY_REQUESTS, allowed_origin, None);
-                }
-                if suspended && matches!(error, AuthenticationFailure::Internal) {
-                    // Storage is unavailable during cutover/suspension; fail
-                    // closed with 503 without buffering or parsing the body (F-81).
-                    return suspended_storage_unavailable_response(Value::Null, allowed_origin);
                 }
                 return unauthenticated(allowed_origin);
             }

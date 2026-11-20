@@ -534,6 +534,7 @@ impl RunningLocalOutbox {
         binding: DatabaseId,
         incarnation: NonZeroU64,
         health: NoDestinationOutboxHealth,
+        primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
     ) -> Self {
         let config = match config {
             ConfiguredOutbox::DurableLocal { directory, quota } if !directory.is_absolute() => {
@@ -564,7 +565,7 @@ impl RunningLocalOutbox {
         let worker_stop = Arc::clone(&stop);
         // Spawn failure leaves the destination explicitly degraded, with every
         // authoritative intent retained. It cannot acknowledge any delivery.
-        let task = thread::Builder::new()
+        let task = match thread::Builder::new()
             .name("riffdb-local-outbox".into())
             .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
             .spawn(move || {
@@ -579,9 +580,15 @@ impl RunningLocalOutbox {
                     &guard.0,
                     &worker_stop,
                     &worker_initial_pass,
+                    primary_lease,
                 )
-            })
-            .ok();
+            }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::warn!(%error, "failed to spawn outbox worker thread");
+                None
+            }
+        };
         if task.is_some() {
             let wait_bound = if has_retained {
                 Duration::from_secs(10)
@@ -736,11 +743,20 @@ fn run(
     health: &NoDestinationOutboxHealth,
     stop: &Stop,
     initial_pass: &InitialPassSignal,
+    primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
 ) -> Option<(PathBuf, DurableLocalArchive)> {
     let (directory, quota) = match config {
         ConfiguredOutbox::DurableLocal { directory, quota } => (directory, quota),
         ConfiguredOutbox::HttpWebhook(webhook_config) => {
-            run_webhook(webhook_config, storage, clock, health, stop, initial_pass);
+            run_webhook(
+                webhook_config,
+                storage,
+                clock,
+                health,
+                stop,
+                initial_pass,
+                primary_lease,
+            );
             return None;
         }
     };
@@ -821,6 +837,16 @@ fn run(
         if stopping(stop) {
             return Some((directory, connector.into_archive()));
         }
+        if let Some(lease) = primary_lease.as_deref()
+            && !lease.check_or_fence(std::time::Instant::now())
+        {
+            health.destination_ready(false);
+            initial_pass.notify();
+            if wait(stop, 250) {
+                return Some((directory, connector.into_archive()));
+            }
+            continue;
+        }
         let recovered = match RecoveringOutbox::after_authoritative_readiness(storage.clone())
             .recover_with_page_admission(
                 &policy,
@@ -838,6 +864,7 @@ fn run(
                         if s.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
                 );
                 if !locator_warming {
+                    tracing::warn!(error = ?error, "local outbox recovery degraded");
                     initial_pass.notify();
                 }
                 let retry_ms = if locator_warming { 10 } else { 1000 };
@@ -858,6 +885,16 @@ fn run(
         loop {
             if stopping(stop) {
                 return Some((directory, dispatcher.into_parts().1.into_archive()));
+            }
+            if let Some(lease) = primary_lease.as_deref()
+                && !lease.check_or_fence(std::time::Instant::now())
+            {
+                health.destination_ready(false);
+                initial_pass.notify();
+                if wait(stop, 250) {
+                    return Some((directory, dispatcher.into_parts().1.into_archive()));
+                }
+                continue;
             }
             match dispatcher.dispatch_once() {
                 Ok(report) => {
@@ -897,7 +934,8 @@ fn run(
                         return Some((directory, dispatcher.into_parts().1.into_archive()));
                     }
                 }
-                Err(_) => {
+                Err(error) => {
+                    tracing::warn!(error = ?error, "local outbox dispatch pass failed");
                     diagnostics.emit_if_due();
                     health.destination_ready(false);
                     initial_pass.notify();
@@ -965,6 +1003,7 @@ fn run_webhook(
     health: &NoDestinationOutboxHealth,
     stop: &Stop,
     initial_pass: &InitialPassSignal,
+    primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
 ) {
     let mut diagnostics = NativeStageDiagnostics::new(storage.shared_read_ports());
     let policy = webhook_delivery_policy(&config);
@@ -972,6 +1011,16 @@ fn run_webhook(
     loop {
         if stopping(stop) {
             return;
+        }
+        if let Some(lease) = primary_lease.as_deref()
+            && !lease.check_or_fence(std::time::Instant::now())
+        {
+            health.destination_ready(false);
+            initial_pass.notify();
+            if wait(stop, 250) {
+                return;
+            }
+            continue;
         }
         let recovered = match RecoveringOutbox::after_authoritative_readiness(storage.clone())
             .recover_with_page_admission(
@@ -990,6 +1039,7 @@ fn run_webhook(
                         if s.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
                 );
                 if !locator_warming {
+                    tracing::warn!(error = ?error, "webhook outbox recovery degraded");
                     initial_pass.notify();
                 }
                 let retry_ms = if locator_warming { 10 } else { 1000 };
@@ -1010,6 +1060,16 @@ fn run_webhook(
         loop {
             if stopping(stop) {
                 return;
+            }
+            if let Some(lease) = primary_lease.as_deref()
+                && !lease.check_or_fence(std::time::Instant::now())
+            {
+                health.destination_ready(false);
+                initial_pass.notify();
+                if wait(stop, 250) {
+                    return;
+                }
+                continue;
             }
             match dispatcher.dispatch_once() {
                 Ok(report) => {
@@ -1039,7 +1099,8 @@ fn run_webhook(
                         return;
                     }
                 }
-                Err(_) => {
+                Err(error) => {
+                    tracing::warn!(error = ?error, "local outbox dispatch pass failed");
                     diagnostics.emit_if_due();
                     health.destination_ready(false);
                     initial_pass.notify();

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use riffdb_api_grpc::CheckedGrpcRestoreRetrySecurityContext;
 use riffdb_auth::{AuthenticationContext, AuthenticationTelemetry, CredentialAuthenticator};
 use riffdb_errors::IncidentIdSource;
-use riffdb_observability::{MAX_TRACE_RECORDS, Observability, ObservabilityBuildError};
+use riffdb_observability::{Observability, ObservabilityBuildError};
 use riffdb_policy::{AuthorizationTelemetry, CapabilityMutationFactsError, TrustedAudienceCatalog};
 use riffdb_service::{
     CurrentPolicyPort, RequestDeadlineScheduler, RestoreRetryOfflineMaintenanceApplication,
@@ -86,7 +86,7 @@ impl RunningRestoreRetryHost {
         )?;
         let incident_ids: Arc<dyn IncidentIdSource> = Arc::new(identifiers.incident_ids());
         let observability = Arc::new(
-            Observability::new(Arc::clone(&incident_ids), MAX_TRACE_RECORDS).map_err(|source| {
+            Observability::new_production(Arc::clone(&incident_ids)).map_err(|source| {
                 lifecycle.stop();
                 RestoreRetryHostStartError::Observability(source)
             })?,

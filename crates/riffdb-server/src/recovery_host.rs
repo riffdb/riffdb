@@ -13,7 +13,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use riffdb_errors::IncidentIdSource;
-use riffdb_observability::{MAX_TRACE_RECORDS, Observability, ObservabilityBuildError};
+use riffdb_observability::{Observability, ObservabilityBuildError};
 use riffdb_service::{
     RecoveryOfflineMaintenanceApplication, RecoveryOfflineMaintenanceService,
     RequestDeadlineScheduler, ServiceDiagnostics, ServiceHealthHooks, ServiceJobSpawner,
@@ -61,7 +61,7 @@ impl RunningRecoveryHost {
         )?;
         let incident_ids: Arc<dyn IncidentIdSource> = Arc::new(identifiers.incident_ids());
         let observability = Arc::new(
-            Observability::new(Arc::clone(&incident_ids), MAX_TRACE_RECORDS).map_err(|source| {
+            Observability::new_production(Arc::clone(&incident_ids)).map_err(|source| {
                 lifecycle.stop();
                 RecoveryHostStartError::Observability(source)
             })?,

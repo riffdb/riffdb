@@ -34,8 +34,7 @@ use riffdb_conflict::{
 use riffdb_errors::IncidentIdSource;
 use riffdb_idempotency::IdempotencyDigestProvider;
 use riffdb_observability::{
-    AuthoritativeComponent, AuthoritativeCondition, MAX_TRACE_RECORDS, Observability,
-    ObservabilityBuildError,
+    AuthoritativeComponent, AuthoritativeCondition, Observability, ObservabilityBuildError,
 };
 use riffdb_outbox::{
     DeliveryPolicy, NoOutboxFailpoints, NoOutboxTelemetry, OutboxRecoveryResult, RecoveringOutbox,
@@ -1353,6 +1352,7 @@ impl ProductionGraphBuilder {
                 std::num::NonZeroU64::new(retained_metadata.history_incarnation())
                     .expect("validated nonzero history incarnation"),
                 outbox_health,
+                primary_lease.clone(),
             )
         });
         let telemetry_exporter = crate::telemetry_exporter::RunningTelemetryExporter::start(

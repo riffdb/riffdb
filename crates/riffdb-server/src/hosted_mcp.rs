@@ -470,13 +470,16 @@ struct McpPeerAddr {
 }
 
 impl
-    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
-    for McpPeerAddr
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, crate::connection_auth::BoundedCleartextListener>,
+    > for McpPeerAddr
 {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+    fn connect_info(
+        stream: axum::serve::IncomingStream<'_, crate::connection_auth::BoundedCleartextListener>,
+    ) -> Self {
         Self {
             peer: *stream.remote_addr(),
-            auth: None,
+            auth: Some(stream.io().auth_state()),
         }
     }
 }
@@ -567,16 +570,25 @@ impl HostedMcp {
             let server_future: std::pin::Pin<
                 Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
             > = match tls_acceptor {
-                None => Box::pin(
-                    axum::serve(
+                None => {
+                    let bounds = riffdb_config::ListenerBounds::alpha_default();
+                    let cleartext_listener = crate::connection_auth::BoundedCleartextListener::new(
                         listener,
-                        application.into_make_service_with_connect_info::<McpPeerAddr>(),
+                        bounds.idle_timeout(),
+                        bounds.max_connections().get() as usize,
+                        local_addr,
+                    );
+                    Box::pin(
+                        axum::serve(
+                            cleartext_listener,
+                            application.into_make_service_with_connect_info::<McpPeerAddr>(),
+                        )
+                        .with_graceful_shutdown(async move {
+                            let _ = stopped.await;
+                        })
+                        .into_future(),
                     )
-                    .with_graceful_shutdown(async move {
-                        let _ = stopped.await;
-                    })
-                    .into_future(),
-                ),
+                }
                 Some((acceptor, bounds)) => {
                     let tls_listener = DirectTlsMcpListener::new(
                         listener,
