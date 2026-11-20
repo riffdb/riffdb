@@ -1924,7 +1924,12 @@ async fn run_saga_worker_recovers_unexpired_lease_without_external_notification(
 
     // Start Worker B while Worker A's lease is STILL unexpired (`claim_due_sagas` returns empty).
     let mut worker_b = server.start_background_worker([0xBB; 16]);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        server.saga_notify.wait_for_pass_at_least(1),
+    )
+    .await
+    .expect("worker B completed its initial poll pass");
 
     // Advance the clock past lease expiration WITHOUT calling `saga_notify.notify_work()`.
     server

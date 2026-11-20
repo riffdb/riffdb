@@ -1568,6 +1568,10 @@ impl ServiceHarness {
         self.deadline_scheduler.elapse_request_deadline();
     }
 
+    pub(crate) fn expire_next_request_deadline(&self) {
+        self.deadline_scheduler.expire_next_request_deadline();
+    }
+
     pub(crate) fn cursor_token_calls(&self) -> u64 {
         self.cursor_tokens.calls()
     }
@@ -5200,6 +5204,7 @@ const ADMISSION_WAIT_HORIZON: Duration = Duration::from_secs(1);
 struct HarnessDeadlineScheduler {
     admission_wait_registrations: AtomicUsize,
     control_request_deadline: AtomicBool,
+    expire_next_request_deadline: AtomicBool,
     request_waiters: AtomicUsize,
     request_deadline: Notify,
     request_registered: Notify,
@@ -5237,6 +5242,11 @@ impl HarnessDeadlineScheduler {
 
     fn elapse_request_deadline(&self) {
         self.request_deadline.notify_waiters();
+    }
+
+    fn expire_next_request_deadline(&self) {
+        self.expire_next_request_deadline
+            .store(true, Ordering::Release);
     }
 
     fn control_projection_deadline(&self) {
@@ -5293,6 +5303,12 @@ impl RequestDeadlineScheduler for HarnessDeadlineScheduler {
         // reproducible by widening that window). Creation — plus `enable()`
         // as an explicit enrolment — now happens-before the increment, so an
         // observed counter implies a reachable waiter.
+        if self
+            .expire_next_request_deadline
+            .swap(false, Ordering::AcqRel)
+        {
+            return Box::pin(std::future::ready(()));
+        }
         if self.control_request_deadline.swap(false, Ordering::AcqRel) {
             let mut notified = Box::pin(self.request_deadline.notified());
             notified.as_mut().enable();

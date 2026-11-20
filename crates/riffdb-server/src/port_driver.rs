@@ -839,10 +839,24 @@ mod tests {
 
         let waiter = executor.clone();
         let wait_control = live_control();
+        let entered = Arc::new(Barrier::new(2));
+        let entered_worker = Arc::clone(&entered);
         let join = std::thread::spawn(move || {
-            runtime.block_on(async move { waiter.reserve_async(&wait_control).await })
+            runtime.block_on(async move {
+                let fut = waiter.reserve_async(&wait_control);
+                let mut fut = std::pin::pin!(fut);
+                let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
+                let mut context = Context::from_waker(&waker);
+                match fut.as_mut().poll(&mut context) {
+                    Poll::Pending => {}
+                    Poll::Ready(_) => panic!("unexpected ready before permit release"),
+                }
+                entered_worker.wait();
+                fut.await
+            })
         });
-        std::thread::sleep(Duration::from_millis(20));
+        entered.wait();
+        assert_eq!(driver.inner.waiter_count(), 1);
         drop(held);
         join.join()
             .expect("waiter thread")
@@ -963,8 +977,11 @@ mod tests {
             park_count,
             "every waiter acquired a slot"
         );
-        // After all_entered, early half drops; give them a moment to run Drop.
-        thread::sleep(Duration::from_millis(20));
+        // Join the early-dropping half so every dropped WaiterSlot is guaranteed
+        // to have run its Drop before checking the remaining waiter count.
+        for join in joins.drain(..early_count) {
+            join.join().expect("early waiter thread");
+        }
         assert_eq!(
             driver.inner.waiter_count(),
             late_count,

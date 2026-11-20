@@ -768,11 +768,13 @@ async fn idle_primary_quorum_lease_stays_alive_with_connected_follower_worker() 
 
     // Once the follower stops, the primary lease monitor must expire and self-fence.
     worker.shutdown().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        tracker.is_fenced() && !primary_routing.is_routing_allowed(),
-        "primary must self-fence after voter follower disconnects beyond lease_duration"
-    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(tracker.is_fenced() && !primary_routing.is_routing_allowed()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("primary must self-fence after voter follower disconnects beyond lease_duration");
     monitor.abort();
 }
 

@@ -31,6 +31,10 @@ const SAGA_WORKER_FAILURE_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) struct SagaWorkNotification {
     stopped: AtomicBool,
     wake: Notify,
+    #[cfg(test)]
+    completed_passes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pass_done: Notify,
 }
 
 impl SagaWorkNotification {
@@ -38,6 +42,10 @@ impl SagaWorkNotification {
         Self {
             stopped: AtomicBool::new(false),
             wake: Notify::new(),
+            #[cfg(test)]
+            completed_passes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            pass_done: Notify::new(),
         }
     }
 
@@ -52,6 +60,23 @@ impl SagaWorkNotification {
 
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn record_pass(&self) {
+        self.completed_passes.fetch_add(1, Ordering::AcqRel);
+        self.pass_done.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_pass_at_least(&self, target: u64) {
+        loop {
+            let notified = self.pass_done.notified();
+            if self.completed_passes.load(Ordering::Acquire) >= target {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -316,6 +341,8 @@ async fn run_saga_worker_loop(
                 report_failure("clock");
             }
             check_pending = keep_polling;
+            #[cfg(test)]
+            notify.record_pass();
         }
 
         if notify.is_stopped() {

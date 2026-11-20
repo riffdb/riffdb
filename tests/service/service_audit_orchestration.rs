@@ -2457,8 +2457,7 @@ async fn parked_replay_fails_terminal_audit(harness: &ServiceHarness, seed: u8) 
     harness.park_after_policy_allow(park_at);
     let service = harness.service.clone();
     let request = harness.execute_command_request();
-    let (context, _cancellation) =
-        harness.context_with_deadline(seed, Instant::now() + Duration::from_millis(150));
+    let (context, _cancellation) = harness.context(seed);
     let invocation = service.execute_command(context, request);
     let mut invocation = std::pin::pin!(invocation);
     {
@@ -2469,12 +2468,10 @@ async fn parked_replay_fails_terminal_audit(harness: &ServiceHarness, seed: u8) 
         );
     }
     harness.wait_until_policy_parked();
-    // Let the request's real wall-clock deadline elapse while the actor is
-    // parked: whichever safe point observes it first (the in-actor request
-    // recheck or the terminal append's controlled wait), the failure maps to
-    // the request-scoped terminal-audit append cause, and the terminal append
-    // itself sees the elapsed deadline.
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Arm the injectable deadline scheduler so the terminal audit append's
+    // controlled wait immediately observes DeadlineExceeded with no wall-clock
+    // sleep.
+    harness.expire_next_request_deadline();
     harness.release_policy_park();
     match invocation.await {
         Err(failure) => failure,

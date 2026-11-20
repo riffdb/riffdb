@@ -925,8 +925,13 @@ async fn online_migration_cli_controls_offline_flag_and_unified_push_deploy() ->
         || sibling_write_ok.load(Ordering::Acquire) == 0)
         && Instant::now() < writer_ready_deadline
     {
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        default_write_ok.load(Ordering::Acquire) > 0
+            && sibling_write_ok.load(Ordering::Acquire) > 0,
+        "both concurrent writers must commit before launching `push --migrate`"
+    );
 
     // ONE SINGLE INVOCATION of `riffdb push --migrate` must run online migration to cutover
     // AND deploy v3 QueryModule (`GetTicketV3`), v3 ReactiveModule, AND rotated v3 `AppWorker` role!
@@ -1112,8 +1117,12 @@ async fn online_migration_cli_controls_offline_flag_and_unified_push_deploy() ->
 
     let sib_ready_deadline = Instant::now() + Duration::from_secs(10);
     while sib_offline_ok.load(Ordering::Acquire) == 0 && Instant::now() < sib_ready_deadline {
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        sib_offline_ok.load(Ordering::Acquire) > 0,
+        "sibling writer must commit before launching `--offline` migration"
+    );
 
     let deploy_v4_offline = run_admin_cli_json(
         &bins.riffdb,

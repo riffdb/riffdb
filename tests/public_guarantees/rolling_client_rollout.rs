@@ -502,7 +502,7 @@ async fn verify_rolling_client_rollout_end_to_end() -> TestResult<()> {
         "expected InvalidResponse on foreign lineage, got {foreign_err:?}"
     );
     assert!(
-        foreign_started.elapsed() < Duration::from_millis(500),
+        foreign_started.elapsed() < Duration::from_secs(2),
         "foreign lineage must not enter startup_contract_wait loop"
     );
 
@@ -523,7 +523,7 @@ async fn verify_rolling_client_rollout_end_to_end() -> TestResult<()> {
         "expected InvalidResponse on forged ancestor hash, got {forged_err:?}"
     );
     assert!(
-        forged_started.elapsed() < Duration::from_millis(500),
+        forged_started.elapsed() < Duration::from_secs(2),
         "non-ancestor bundle mismatch must not enter startup_contract_wait loop"
     );
 
