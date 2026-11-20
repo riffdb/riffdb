@@ -55,6 +55,11 @@ fn read_frame_batch(
     batch
 }
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
+/// Short tail-idle window after emitting one or more frames on a stream so an
+/// attached follower flushes its durable ack promptly when traffic pauses at a
+/// non-multiple of `REPORT_FRAMES` (32), without disrupting 32-frame batching
+/// under active traffic or causing reconnect churn on idle streams.
+const EMITTED_TAIL_ACK_FLUSH_IDLE: Duration = Duration::from_millis(50);
 const LIFETIME_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 async fn bounded_read<T: Send + 'static>(
@@ -275,6 +280,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 pending: FrameBatch::default(),
                 expires,
                 idle_limit,
+                emitted_frames: false,
                 lease_tracker: self.lease_tracker.clone(),
                 negotiated_catalog_version,
                 permit,
@@ -320,6 +326,7 @@ struct PublishedFrames {
     pending: FrameBatch,
     expires: tokio::time::Instant,
     idle_limit: Duration,
+    emitted_frames: bool,
     lease_tracker: Option<Arc<PrimaryQuorumLeaseTracker>>,
     negotiated_catalog_version: u32,
     permit: Arc<OwnedSemaphorePermit>,
@@ -363,6 +370,7 @@ impl ReplicationItemSource for PublishedFrames {
                     );
                 }
                 if let Some(frame) = self.pending.frames.pop_front() {
+                    self.emitted_frames = true;
                     return Ok(Some(riffdb_service::ReplicationItem::Frame(frame)));
                 }
                 if let Some(error) = self.pending.failure {
@@ -395,14 +403,18 @@ impl ReplicationItemSource for PublishedFrames {
                 self.cursor = Some(returned);
                 self.pending = batch.map_err(ReplicationFailure::Source)?;
                 if let Some(frame) = self.pending.frames.pop_front() {
+                    self.emitted_frames = true;
                     return Ok(Some(riffdb_service::ReplicationItem::Frame(frame)));
                 }
                 if let Some(error) = self.pending.failure {
                     return Err(ReplicationFailure::Source(error));
                 }
-                let deadline = self
-                    .expires
-                    .min(tokio::time::Instant::now() + self.idle_limit);
+                let idle_wait = if self.emitted_frames {
+                    self.idle_limit.min(EMITTED_TAIL_ACK_FLUSH_IDLE)
+                } else {
+                    self.idle_limit
+                };
+                let deadline = self.expires.min(tokio::time::Instant::now() + idle_wait);
                 let pin = match tokio::time::timeout_at(deadline, self.publications.changed()).await
                 {
                     Ok(result) => result.map_err(ReplicationFailure::Source)?,

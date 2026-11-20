@@ -11156,11 +11156,23 @@ async fn prove_application_successor(
     let mut client = connect(&successor_config)
         .await
         .map_err(|error| client_error(identity, &error))?;
+    let saga_names = role
+        .internal_bound_permissions()
+        .as_slice()
+        .iter()
+        .filter_map(|permission| match permission {
+            CapabilityPermissionV1::ExecuteSaga(_, saga_name) => Some(saga_name.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
     let expected = role
         .operations()
         .iter()
         .filter_map(|operation| match operation.kind() {
-            ApplicationRoleOperationKind::Command => Some((0_u8, operation.name().to_owned())),
+            ApplicationRoleOperationKind::Command if !saga_names.contains(operation.name()) => {
+                Some((0_u8, operation.name().to_owned()))
+            }
+            ApplicationRoleOperationKind::Command => None,
             ApplicationRoleOperationKind::Query => Some((1_u8, operation.name().to_owned())),
             ApplicationRoleOperationKind::EventStream
             | ApplicationRoleOperationKind::QueryWatch

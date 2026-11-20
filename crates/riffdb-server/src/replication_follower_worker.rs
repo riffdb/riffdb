@@ -159,6 +159,9 @@ async fn run(
                         riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
                     ));
                 }
+                if receiver.take_immediate_ack_flush() {
+                    continue;
+                }
             }
             Err(error) if transient(error) && receiver.owner.is_some() => {
                 if let Some(ref controller) = promotion {

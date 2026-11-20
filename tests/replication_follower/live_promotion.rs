@@ -159,6 +159,44 @@ async fn live_promotion(profile: &str) {
     assert_eq!(replay.outcome, committed.outcome);
     assert_eq!(replay.outcome_uri, committed.outcome_uri);
     drop(app);
+    // Live promoted follower (`OpenMode::ReconciledPromotion`) must complete
+    // background storage_scrub cleanly without degrading authoritative_storage.
+    let scrub_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut scrub_seed: u8 = 200;
+    loop {
+        let health = promoted
+            .health(
+                v1::HealthRequest {
+                    request_id: Some(request_id(scrub_seed)),
+                },
+                &admin,
+            )
+            .await
+            .expect("authenticated health on live promoted follower");
+        scrub_seed = scrub_seed.wrapping_add(1);
+        let Some(v1::health_response::Result::Authenticated(auth)) = health.result else {
+            panic!("expected authenticated health response on promoted follower: {health:?}");
+        };
+        let scrub_state = auth.storage_scrub.as_ref().map(|s| s.state);
+        assert_ne!(
+            scrub_state,
+            Some(v1::StorageScrubHealthState::Failed as i32),
+            "background storage_scrub must not fail on live promoted follower: {auth:?}"
+        );
+        if scrub_state == Some(v1::StorageScrubHealthState::Complete as i32) {
+            assert_eq!(
+                auth.status,
+                v1::HealthStatus::Ready as i32,
+                "promoted follower must remain Ready (not Degraded) after scrub: {auth:?}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < scrub_deadline,
+            "background storage_scrub did not reach Complete on live promoted follower: {auth:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     drop(promoted);
     stop(&mut follower);
     follower = fixture.start("follower", Some("follower"));

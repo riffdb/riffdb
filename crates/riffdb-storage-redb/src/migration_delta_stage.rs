@@ -963,6 +963,11 @@ pub fn snapshot_follower_for_online_migration(
     let dst_marker = crate::durable_format_marker_path(&stage_path);
     std::fs::copy(&src_marker, &dst_marker)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    let src_locator = crate::locator_snapshot::locator_snapshot_path(follower_db_path);
+    let dst_locator = crate::locator_snapshot::locator_snapshot_path(&stage_path);
+    if let Ok(bytes) = std::fs::read(&src_locator) {
+        let _ = std::fs::write(&dst_locator, bytes);
+    }
     Ok(stage_path)
 }
 
@@ -1146,10 +1151,13 @@ pub fn publish_follower_online_migration_stage(
     let stage_path = follower_online_migration_stage_path(follower_db_path, operation_id);
     let stage_marker = crate::durable_format_marker_path(&stage_path);
     let target_marker = crate::durable_format_marker_path(follower_db_path);
+    let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage_path);
+    let target_locator = crate::locator_snapshot::locator_snapshot_path(follower_db_path);
+    let stage_has_locator = stage_locator
+        .try_exists()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     crate::store::discard_replaced_derived_sidecar(follower_db_path)?;
     std::fs::rename(&stage_path, follower_db_path)
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    std::fs::rename(&stage_marker, &target_marker)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     let stage_derived = crate::store::derived_store_path(&stage_path);
     if stage_derived
@@ -1160,6 +1168,14 @@ pub fn publish_follower_online_migration_stage(
         std::fs::rename(&stage_derived, &target_derived)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     }
+    if stage_has_locator {
+        std::fs::rename(&stage_locator, &target_locator)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    } else {
+        crate::locator_snapshot::discard_locator_snapshot_files(follower_db_path);
+    }
+    std::fs::rename(&stage_marker, &target_marker)
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     Ok(())
 }
 

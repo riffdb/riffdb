@@ -1018,7 +1018,11 @@ impl ValidatedMigrationPlan {
             .iter()
             .cloned()
             .collect::<BTreeMap<_, _>>();
-        let mut changed = false;
+        // When a newly added or rebuilt index encodes materialized optional
+        // fields on a legacy row that omitted them, rewrite the entity row so
+        // ENTITIES and SECONDARY_INDEXES agree on PRESENCE_NULL_V1 under F-137.
+        let mut changed =
+            self.rebuilt_indexes.contains_key(&entity_id) && parent_fields != *row.fields();
         if let Some(fields) = self.retired_fields.get(&entity_id) {
             for field in fields {
                 if output.remove(field).is_some() {

@@ -4,8 +4,8 @@
 use std::ops::Bound;
 
 use riffdb_storage_api::{
-    AuthoritativeStateCatalogV2, ChangelogAttributionV3, ChangelogHistoryStateV3,
-    EvidencePageLimit, MAX_CHANGELOG_FRAME_BYTES, StorageError, StorageErrorKind,
+    ChangelogAttributionV3, ChangelogHistoryStateV3, EvidencePageLimit, MAX_CHANGELOG_FRAME_BYTES,
+    StorageError, StorageErrorKind,
 };
 
 use crate::changelog_v3_activation::{HISTORY, SOURCE_HOLDS};
@@ -96,8 +96,9 @@ impl RetainedHistoryValidation {
         let holds = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
         let registrations = RegistrationLinksValidation::new(&holds, history)?;
         let fence = if !empty
-            && history.lineage().catalog_digest() == AuthoritativeStateCatalogV2.digest()
-        {
+            && crate::catalog_dispatch::requires_primary_admission(
+                history.lineage().catalog_digest(),
+            )? {
             let meta = root.open_table(META).map_err(table_error)?;
             let admission = crate::primary_admission_roots::read(&meta)?.ok_or_else(corrupt)?;
             Some(FenceValidation::new(history, admission))

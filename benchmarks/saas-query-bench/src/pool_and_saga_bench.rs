@@ -478,6 +478,16 @@ impl RiffdbWriteSagaRunner {
                 )),
             });
         }
+        for saga in bundle.schema().saga_plans() {
+            permissions.push(v1::CapabilityPermission {
+                permission: Some(v1::capability_permission::Permission::ExecuteSaga(
+                    v1::SagaPermission {
+                        contract_lineage: lineage.as_str().to_owned(),
+                        saga_name: saga.name().to_owned(),
+                    },
+                )),
+            });
+        }
 
         let cap_resp = admin_client
             .create_capability(

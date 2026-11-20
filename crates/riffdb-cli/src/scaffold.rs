@@ -1069,10 +1069,19 @@ pub(crate) fn sync_application_manifest(
     let mut added_commands = contract
         .commands()
         .iter()
+        .filter(|command| !command.is_reimport())
         .map(|command| command.name().to_owned())
+        .chain(
+            contract
+                .schema()
+                .saga_plans()
+                .iter()
+                .map(|saga| saga.name().to_owned()),
+        )
         .filter(|name| !granted_commands_target.contains(name))
         .collect::<Vec<_>>();
     added_commands.sort();
+    added_commands.dedup();
     let added_queries = all_query_names
         .iter()
         .filter(|name| !granted_queries_target.contains(*name))
@@ -2298,19 +2307,24 @@ fn compile_symbolic_application_source_mode(
                 declared.source(),
                 riffdb_contract_ir::MAX_MIGRATION_SOURCE_BYTES_V1,
             )?;
-            let (candidate, _) = riffdb_contract_compiler::compile_contract_migration_successor(
-                &contract_source,
-                &migration_source,
-                &parent,
-            )
-            // The combined compiler can fail in either source and its current error
-            // type does not identify the origin. Preserve bytes without inventing a
-            // line/column from the migration text for a contract-owned span.
-            .map_err(|error| {
-                diagnostic_path(Path::new(declared.source()))
-                    .and_then(|path| AuthoringDiagnostics::from_contract(path, &error).ok())
-                    .map_or(ScaffoldError::CompileContract, ScaffoldError::Authoring)
-            })?;
+            let (candidate, _) =
+                riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+                    &contract_source,
+                    &migration_source,
+                    &parent,
+                )
+                .map_err(|error| match error.source() {
+                    riffdb_contract_compiler::MigrationSuccessorErrorSource::Contract => {
+                        contract_diagnostic(
+                            source.contract().source(),
+                            &contract_source,
+                            error.error(),
+                        )
+                    }
+                    riffdb_contract_compiler::MigrationSuccessorErrorSource::Migration => {
+                        contract_diagnostic(declared.source(), &migration_source, error.error())
+                    }
+                })?;
             candidate
         }
     } else if let Some(OfflineMigrationParent {
@@ -2319,16 +2333,20 @@ fn compile_symbolic_application_source_mode(
         migration_source,
     }) = offline_migration_parent(root, &source)?
     {
-        let (candidate, _) = riffdb_contract_compiler::compile_contract_migration_successor(
-            &contract_source,
-            &migration_source,
-            &parent,
-        )
-        .map_err(|error| {
-            diagnostic_path(Path::new(declaration.source()))
-                .and_then(|path| AuthoringDiagnostics::from_contract(path, &error).ok())
-                .map_or(ScaffoldError::CompileContract, ScaffoldError::Authoring)
-        })?;
+        let (candidate, _) =
+            riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+                &contract_source,
+                &migration_source,
+                &parent,
+            )
+            .map_err(|error| match error.source() {
+                riffdb_contract_compiler::MigrationSuccessorErrorSource::Contract => {
+                    contract_diagnostic(source.contract().source(), &contract_source, error.error())
+                }
+                riffdb_contract_compiler::MigrationSuccessorErrorSource::Migration => {
+                    contract_diagnostic(declaration.source(), &migration_source, error.error())
+                }
+            })?;
         candidate
     } else {
         compile_contract_source(&contract_source).map_err(|error| {
@@ -3997,6 +4015,14 @@ fn valid_python_wheel_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
+fn python_wheel_version(wheel: &str) -> &str {
+    wheel
+        .strip_prefix("riffdb_application-")
+        .and_then(|rest| rest.split('-').next())
+        .filter(|version| !version.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 fn render_python(
     template: &str,
     application: &str,
@@ -4004,10 +4030,12 @@ fn render_python(
     wheel: &str,
     module_client: &str,
 ) -> String {
+    let wheel_version = python_wheel_version(wheel);
     template
         .replace("{{APPLICATION_NAME}}", application)
         .replace("{{PACKAGE_NAME}}", package)
         .replace("{{WHEEL_NAME}}", wheel)
+        .replace("{{WHEEL_VERSION}}", wheel_version)
         .replace("{{MODULE_CLIENT}}", module_client)
 }
 
@@ -4015,12 +4043,13 @@ fn render_uv_lock(application: &str, wheel: &str, wheel_bytes: &[u8]) -> String 
     use sha2::{Digest as _, Sha256};
 
     let wheel_hash = hex(&Sha256::digest(wheel_bytes));
+    let wheel_version = python_wheel_version(wheel);
     format!(
         "version = 1\nrevision = 3\nrequires-python = \">=3.11\"\n\n\
          [[package]]\nname = \"{application}\"\nversion = \"0.1.0\"\nsource = {{ virtual = \".\" }}\n\
          dependencies = [\n    {{ name = \"riffdb-application\" }},\n]\n\n\
          [package.metadata]\nrequires-dist = [{{ name = \"riffdb-application\", path = \"vendor/{wheel}\" }}]\n\n\
-         [[package]]\nname = \"riffdb-application\"\nversion = \"0.1.0\"\n\
+         [[package]]\nname = \"riffdb-application\"\nversion = \"{wheel_version}\"\n\
          source = {{ path = \"vendor/{wheel}\" }}\nwheels = [\n    {{ filename = \"{wheel}\", hash = \"sha256:{wheel_hash}\" }},\n]\n"
     )
 }
@@ -6708,6 +6737,173 @@ mod tests {
         assert_eq!(
             explicit.added_commands,
             vec!["ArchiveItem".to_owned(), "CreateItem".to_owned()]
+        );
+    }
+
+    // req: DX-004, DX-006
+    #[test]
+    fn sync_application_manifest_auto_populates_contract_declared_sagas() {
+        let parent =
+            tempfile::TempDir::with_prefix("riffdb-saga-sync-test-").expect("scratch directory");
+        let base = parent.path().join("saga-app");
+        create_application("saga-app", ScaffoldLanguage::Rust, &base).expect("scaffold");
+        let source_path = base.join("riffdb.application.json");
+        let contract_path = base.join("riffdb/contract.riff");
+        fs::write(
+            &contract_path,
+            r#"contract SagaApp version 1 {
+  role Orchestrator {
+    commands (CreateItem)
+  }
+
+  entity Item {
+    key (item_id: uuid)
+    field title: string<120>
+    field created_at: timestamp
+  }
+
+  aggregate Items {
+    root Item
+    partition_by item_id
+    conflict_key (item_id)
+  }
+
+  command CreateItem {
+    input idempotency_key: string<128>
+    input item_id: uuid
+    input title: string<120>
+    idempotency_key idempotency_key
+    create Item(item_id) as item
+      else ItemExists { item_id: item_id }
+    set item.title = title
+    set item.created_at = tx.time
+    return Created { item_id: item_id }
+  }
+
+  saga ProvisionItem {
+    partition_by item_id
+    input saga_id: uuid
+    input idempotency_key: string<128>
+    input item_id: uuid
+    input title: string<120>
+    idempotency_key idempotency_key
+    execution_role Orchestrator
+    step create_step {
+      command CreateItem(idempotency_key, item_id, title)
+      on Created(effectful) => complete Provisioned { item_id: create_step.item_id }
+      on ItemExists(no_effect) => abort AlreadyProvisioned { item_id: create_step.item_id }
+    }
+  }
+}
+"#,
+        )
+        .expect("write saga contract");
+
+        let report = sync_application_manifest(&source_path, None)
+            .expect("manifest sync must succeed with saga");
+        assert_eq!(report.added_commands, vec!["ProvisionItem".to_owned()]);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&source_path).expect("read synced manifest"))
+                .expect("parse synced manifest");
+        let commands = manifest["roles"][0]["commands"]
+            .as_array()
+            .expect("commands array");
+        assert!(
+            commands
+                .iter()
+                .any(|entry| entry.as_str() == Some("ProvisionItem")),
+            "expected ProvisionItem saga in roles[0].commands: {commands:?}"
+        );
+    }
+
+    // req: DX-001, DX-004
+    #[test]
+    fn python_scaffold_templates_and_uv_lock_align_python_and_wheel_versions() {
+        let pyproject = render_python(
+            include_str!("../assets/scaffold/application/pyproject.toml"),
+            "demo-app",
+            "demo_app",
+            "riffdb_application-0.2.5-cp311-abi3-manylinux_2_17_x86_64.whl",
+            "demo_app",
+        );
+        assert!(pyproject.contains("requires-python = \">=3.11\""));
+        assert!(pyproject.contains("dependencies = [\"riffdb-application==0.2.5\"]"));
+        assert!(pyproject.contains("python_version = \"3.11\""));
+        assert!(pyproject.contains("target-version = \"py311\""));
+
+        let lock = render_uv_lock(
+            "demo-app",
+            "riffdb_application-0.2.5-cp311-abi3-manylinux_2_17_x86_64.whl",
+            b"wheel-bytes",
+        );
+        assert!(lock.contains("requires-python = \">=3.11\""));
+        assert!(lock.contains("name = \"riffdb-application\"\nversion = \"0.2.5\"\n"));
+    }
+
+    // req: DX-004
+    #[test]
+    fn migration_successor_errors_attribute_contract_and_migration_paths_accurately() {
+        let parent_bundle = compile_contract_source(
+            r#"contract Billing version 1 {
+  entity Account {
+    key (account_id: uuid)
+    field balance: i64
+  }
+  aggregate Accounts {
+    root Account
+    partition_by account_id
+    conflict_key (account_id)
+  }
+}"#,
+        )
+        .expect("compile parent");
+
+        let bad_contract = r#"contract Billing version 2 {
+  entity Account {
+    key (account_id: uuid)
+    field balance: unknown_type_xyz
+  }
+  aggregate Accounts {
+    root Account
+    partition_by account_id
+    conflict_key (account_id)
+  }
+}"#;
+        let valid_migration = "migration Billing from 1 to 2 {}";
+        let contract_err =
+            riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+                bad_contract,
+                valid_migration,
+                &parent_bundle,
+            )
+            .expect_err("invalid candidate contract must fail");
+        assert_eq!(
+            contract_err.source(),
+            riffdb_contract_compiler::MigrationSuccessorErrorSource::Contract
+        );
+
+        let valid_contract = r#"contract Billing version 2 {
+  entity Account {
+    key (account_id: uuid)
+    field balance: i64
+  }
+  aggregate Accounts {
+    root Account
+    partition_by account_id
+    conflict_key (account_id)
+  }
+}"#;
+        let bad_migration = "migration Billing from 1 to 2 { syntax ??? error }";
+        let migration_err =
+            riffdb_contract_compiler::compile_contract_migration_successor_with_source(
+                valid_contract,
+                bad_migration,
+                &parent_bundle,
+            )
+            .expect_err("invalid migration must fail");
+        assert_eq!(
+            migration_err.source(),
+            riffdb_contract_compiler::MigrationSuccessorErrorSource::Migration
         );
     }
 

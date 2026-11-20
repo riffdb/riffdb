@@ -117,19 +117,90 @@ pub fn compile_contract_successor(
     compile(source, Some(parent), Vec::new())
 }
 
+/// Source file that produced a failure during combined migration compilation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigrationSuccessorErrorSource {
+    /// Failure originated while parsing or compiling the candidate `.riff` contract.
+    Contract,
+    /// Failure originated while parsing, binding renames in, or compiling the `.riffm` migration.
+    Migration,
+}
+
+/// Compilation failure from [`compile_contract_migration_successor_with_source`],
+/// identifying whether the diagnostic belongs to the contract or migration file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigrationSuccessorCompilationError {
+    source: MigrationSuccessorErrorSource,
+    error: CompilationError,
+}
+
+impl MigrationSuccessorCompilationError {
+    /// Returns which source input caused the failure.
+    #[must_use]
+    pub const fn source(&self) -> MigrationSuccessorErrorSource {
+        self.source
+    }
+
+    /// Borrows the underlying compilation error.
+    #[must_use]
+    pub const fn error(&self) -> &CompilationError {
+        &self.error
+    }
+
+    /// Consumes the wrapper and returns the underlying compilation error.
+    #[must_use]
+    pub fn into_error(self) -> CompilationError {
+        self.error
+    }
+}
+
+/// Compiles an exact-parent successor and its migration as one sealed operation,
+/// tagging any error with whether it originated in the contract or migration source.
+pub fn compile_contract_migration_successor_with_source(
+    contract_source: &str,
+    migration_source: &str,
+    parent: &ContractBundle,
+) -> Result<
+    (ContractBundle, riffdb_contract_ir::MigrationBundleV1),
+    MigrationSuccessorCompilationError,
+> {
+    let migration_document = riffdb_contract_syntax::parse_migration(migration_source)
+        .map_err(CompilationError::Syntax)
+        .map_err(|error| MigrationSuccessorCompilationError {
+            source: MigrationSuccessorErrorSource::Migration,
+            error,
+        })?;
+    let renames =
+        crate::migration::bind_identity_renames(&migration_document, parent).map_err(|error| {
+            MigrationSuccessorCompilationError {
+                source: MigrationSuccessorErrorSource::Migration,
+                error,
+            }
+        })?;
+    let candidate = compile(contract_source, Some(parent), renames).map_err(|error| {
+        MigrationSuccessorCompilationError {
+            source: MigrationSuccessorErrorSource::Contract,
+            error,
+        }
+    })?;
+    let migration =
+        crate::migration::compile_migration_source(migration_source, parent, &candidate).map_err(
+            |error| MigrationSuccessorCompilationError {
+                source: MigrationSuccessorErrorSource::Migration,
+                error,
+            },
+        )?;
+    Ok((candidate, migration))
+}
+
 /// Compiles an exact-parent successor and its migration as one sealed operation.
 pub fn compile_contract_migration_successor(
     contract_source: &str,
     migration_source: &str,
     parent: &ContractBundle,
 ) -> Result<(ContractBundle, riffdb_contract_ir::MigrationBundleV1), CompilationError> {
-    let migration_document = riffdb_contract_syntax::parse_migration(migration_source)
-        .map_err(CompilationError::Syntax)?;
-    let renames = crate::migration::bind_identity_renames(&migration_document, parent)?;
-    let candidate = compile(contract_source, Some(parent), renames)?;
-    let migration =
-        crate::migration::compile_migration_source(migration_source, parent, &candidate)?;
-    Ok((candidate, migration))
+    compile_contract_migration_successor_with_source(contract_source, migration_source, parent)
+        .map_err(MigrationSuccessorCompilationError::into_error)
 }
 
 fn compile(

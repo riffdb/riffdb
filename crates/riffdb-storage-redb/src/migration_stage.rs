@@ -1535,7 +1535,9 @@ impl MigrationStagePort for RedbContractMigrationStage {
             return Err(MigrationStageError::Integrity);
         }
         if let Some((expected_hold, expected_anchor)) = self.online_anchor {
-            let locator_digest = if step == ContractMigrationJournalStepV1::ReadyForCutover {
+            let locator_digest = if step == ContractMigrationJournalStepV1::ReadyForCutover
+                && self.ports.is_source_mode()
+            {
                 self.persist_locator_snapshot().map_err(stage_error)?
             } else {
                 None

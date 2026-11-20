@@ -355,6 +355,13 @@ impl CompiledApplicationRole {
         &self.grant
     }
 
+    /// Complete permission set (including row-policy-bound operations) for trusted CLI verification.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn internal_bound_permissions(&self) -> &CapabilityPermissionsV1 {
+        &self.bound_permissions
+    }
+
     /// Binds operator-supplied facts to this exact compiled role.
     ///
     /// This is a trusted provisioning operation: facts are checked against the

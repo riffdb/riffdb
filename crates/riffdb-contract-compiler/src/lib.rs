@@ -24,8 +24,9 @@ mod typecheck;
 mod write_guard;
 
 pub use compiler::{
-    CompilationError, compile_contract_migration_successor, compile_contract_source,
-    compile_contract_successor, validate_contract_source,
+    CompilationError, MigrationSuccessorCompilationError, MigrationSuccessorErrorSource,
+    compile_contract_migration_successor, compile_contract_migration_successor_with_source,
+    compile_contract_source, compile_contract_successor, validate_contract_source,
 };
 pub use diagnostic::{
     CompilerBoundObservation, CompilerBoundResource, CompilerDiagnostic, CompilerDiagnosticCause,

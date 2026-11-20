@@ -1,7 +1,6 @@
 //! Parallel online contract migration staging and atomic cutover swap on
 //! attached V3 followers (`ADR-0352` Decision 2, `MIG-023`).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -34,14 +33,66 @@ use crate::startup::{RedbStartupError, open_redb_follower_startup_cancellable};
 /// flowing during large online migrations (F-48).
 const MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP: usize = 16;
 const FOLLOWER_BACKFILL_STEP_TIME_BUDGET: Duration = Duration::from_secs(2);
+/// Bounds for in-memory delta receipts buffered while a follower's parallel
+/// online migration backfill spans multiple replicated frames.
+const MAX_FOLLOWER_PENDING_DELTA_RECEIPTS: usize = 65_536;
+const MAX_FOLLOWER_PENDING_DELTA_BYTES: usize = 64 * 1024 * 1024;
 
 struct ActiveFollowerMigrationStage {
     prepare: OnlineMigrationPrepareV1,
     plan: ValidatedMigrationPlan,
-    stage_path: PathBuf,
-    anchor_point: ChangelogHistoryPointV3,
+    stage: RedbContractMigrationStage,
     required_projections: Vec<ProjectionId>,
     backfill_complete: bool,
+    pending_delta_receipts: Vec<AuthoritativeTransactionV3>,
+    pending_delta_bytes: usize,
+}
+
+impl ActiveFollowerMigrationStage {
+    fn buffer_delta_receipts(
+        &mut self,
+        receipts: &[AuthoritativeTransactionV3],
+    ) -> Result<(), StorageError> {
+        let next_count = self
+            .pending_delta_receipts
+            .len()
+            .checked_add(receipts.len())
+            .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+        if next_count > MAX_FOLLOWER_PENDING_DELTA_RECEIPTS {
+            return Err(StorageError::new(StorageErrorKind::LimitExceeded, None));
+        }
+        let mut added_bytes = 0usize;
+        for receipt in receipts {
+            let receipt_bytes = receipt_estimated_bytes(receipt);
+            added_bytes = added_bytes
+                .checked_add(receipt_bytes)
+                .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+        }
+        let next_bytes = self
+            .pending_delta_bytes
+            .checked_add(added_bytes)
+            .ok_or_else(|| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+        if next_bytes > MAX_FOLLOWER_PENDING_DELTA_BYTES {
+            return Err(StorageError::new(StorageErrorKind::LimitExceeded, None));
+        }
+        self.pending_delta_receipts.extend(receipts.iter().cloned());
+        self.pending_delta_bytes = next_bytes;
+        Ok(())
+    }
+}
+
+fn receipt_estimated_bytes(receipt: &AuthoritativeTransactionV3) -> usize {
+    let payload: usize = receipt
+        .mutations()
+        .iter()
+        .map(|mutation| {
+            mutation
+                .key()
+                .len()
+                .saturating_add(mutation.value().map_or(0, <[u8]>::len))
+        })
+        .sum();
+    payload.saturating_add(128)
 }
 
 enum BackfillAdvanceOutcome {
@@ -110,7 +161,7 @@ impl FollowerOnlineMigrationTracker {
             BackfillAdvanceOutcome::InProgress => Ok(true),
             BackfillAdvanceOutcome::ReadyForCatchUp => {
                 let target = applier.durable_position()?;
-                if !catch_up_follower_stage_from_applier(active, applier, target, cancellation)? {
+                if !drain_pending_delta_receipts(active, target, cancellation)? {
                     let op_id = active.prepare.operation_id();
                     self.active = None;
                     discard_follower_online_migration_stage(applier.database_path(), op_id)?;
@@ -185,15 +236,11 @@ impl FollowerOnlineMigrationTracker {
                             self.active = Some(stage);
                         }
                         BackfillAdvanceOutcome::ReadyForCatchUp => {
-                            if catch_up_follower_stage_from_applier(
-                                &mut stage,
-                                &applier,
-                                applied,
-                                cancellation,
-                            )? {
+                            if drain_pending_delta_receipts(&mut stage, applied, cancellation)? {
                                 self.active = Some(stage);
                             } else {
                                 let op_id = stage.prepare.operation_id();
+                                drop(stage);
                                 discard_follower_online_migration_stage(
                                     applier.database_path(),
                                     op_id,
@@ -207,6 +254,7 @@ impl FollowerOnlineMigrationTracker {
                                 return Err(classify_follower_migration_finding(code));
                             }
                             let op_id = stage.prepare.operation_id();
+                            drop(stage);
                             discard_follower_online_migration_stage(
                                 applier.database_path(),
                                 op_id,
@@ -226,6 +274,24 @@ impl FollowerOnlineMigrationTracker {
                     return Ok((applier, applied, false));
                 }
                 if !active.backfill_complete {
+                    // Buffer replicated receipts in memory while backfill spans
+                    // multiple frames so delta catch-up never queries the
+                    // source-only HISTORY table on followers. If the in-memory
+                    // delta buffer reaches its ceiling under heavy load, discard
+                    // the background stage cleanly and fall back to a fresh
+                    // snapshot at cutover instead of fusing replication.
+                    if let Err(err) = active.buffer_delta_receipts(frame.receipts()) {
+                        if err.kind() == StorageErrorKind::LimitExceeded {
+                            let op_id = active.prepare.operation_id();
+                            self.active = None;
+                            discard_follower_online_migration_stage(
+                                applier.database_path(),
+                                op_id,
+                            )?;
+                            return Ok((applier, applied, false));
+                        }
+                        return Err(err);
+                    }
                     match advance_follower_backfill(
                         active,
                         cancellation,
@@ -236,12 +302,7 @@ impl FollowerOnlineMigrationTracker {
                     )? {
                         BackfillAdvanceOutcome::InProgress => {}
                         BackfillAdvanceOutcome::ReadyForCatchUp => {
-                            if !catch_up_follower_stage_from_applier(
-                                active,
-                                &applier,
-                                applied,
-                                cancellation,
-                            )? {
+                            if !drain_pending_delta_receipts(active, applied, cancellation)? {
                                 let op_id = active.prepare.operation_id();
                                 self.active = None;
                                 discard_follower_online_migration_stage(
@@ -300,28 +361,25 @@ impl FollowerOnlineMigrationTracker {
                     .read_online_migration_prepare_sync(cutover.operation_id())?
                     .ok_or_else(corrupt)?,
             };
-            // F-48: Resume any valid on-disk stage across restarts or bounded
-            // step deadlines instead of discarding durable backfill progress.
+            // F-48: Resume any valid on-disk stage at the exact durable anchor
+            // instead of discarding durable backfill progress.
             let mut active_stage =
                 open_or_create_follower_stage(&applier, prepare, prefix_applied)?;
             match advance_follower_backfill(&mut active_stage, cancellation, None)? {
                 BackfillAdvanceOutcome::ReadyForCatchUp => {}
                 BackfillAdvanceOutcome::InProgress => return Err(corrupt()),
                 BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
+                    let op_id = active_stage.prepare.operation_id();
+                    drop(active_stage);
                     if !is_transient_or_resource_finding(code) {
-                        let op_id = active_stage.prepare.operation_id();
                         let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
                     }
                     return Err(classify_follower_migration_finding(code));
                 }
             }
-            if !catch_up_follower_stage_from_applier(
-                &mut active_stage,
-                &applier,
-                prefix_applied,
-                cancellation,
-            )? {
+            if !drain_pending_delta_receipts(&mut active_stage, prefix_applied, cancellation)? {
                 let op_id = active_stage.prepare.operation_id();
+                drop(active_stage);
                 let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
                 return Err(corrupt());
             }
@@ -346,12 +404,7 @@ impl FollowerOnlineMigrationTracker {
                     }
                 }
                 let applier_point = applier.durable_position()?;
-                if !catch_up_follower_stage_from_applier(
-                    active,
-                    &applier,
-                    applier_point,
-                    cancellation,
-                )? {
+                if !drain_pending_delta_receipts(active, applier_point, cancellation)? {
                     let op_id = active.prepare.operation_id();
                     self.active = None;
                     let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
@@ -374,29 +427,26 @@ impl FollowerOnlineMigrationTracker {
 
         let active = self.active.take().ok_or_else(corrupt)?;
         if active.prepare.operation_id() != cutover.operation_id() {
-            let _ = discard_follower_online_migration_stage(
-                &follower_db_path,
-                active.prepare.operation_id(),
-            );
+            let op_id = active.prepare.operation_id();
+            drop(active);
+            let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
             return Err(corrupt());
         }
 
-        // Clear stage-local `0x67` V2 journal row and apply Primary's `ContractMigrationCutover`
-        // receipt directly onto the stage so `CATALOG_ACTIVE` flips to `v2` BEFORE startup validation!
+        // Clear stage-local `0x67` V2 journal row, apply Primary's
+        // `ContractMigrationCutover` receipt directly onto the retained stage
+        // so `CATALOG_ACTIVE` flips to `v2` before startup validation, and
+        // persist `<stage>.locator.riffsnapshot` for O(1) reopen.
         let cutover_point = {
-            let store = RedbFollowerStore::open(&active.stage_path)?;
-            let stage = RedbContractMigrationStage::open_follower_online(
-                store,
-                &active.prepare,
-                active.anchor_point,
-            )?;
-            let point = stage
+            let point = active
+                .stage
                 .apply_replicated_cutover_receipt_on_follower_stage(
                     &active.required_projections,
                     &frame.receipts()[cutover_idx],
                 )
                 .map_err(|_| corrupt())?;
-            let _ = stage.into_ports();
+            let _ = active.stage.persist_locator_snapshot()?;
+            let _ = active.stage.into_ports();
             point
         };
 
@@ -450,24 +500,49 @@ fn open_or_create_follower_stage(
         ValidatedMigrationPlan::from_current_catalog_artifacts(applier, candidate, migration)
             .map_err(|_| corrupt())?;
 
-    let (stage_path, resolved_anchor) = if let Some(resumed) =
+    let mut stage = None;
+    if let Some((resumed_path, resolved_anchor)) =
         try_resume_follower_online_migration_stage(applier.database_path(), &prepare)?
     {
-        resumed
-    } else {
-        let created = snapshot_follower_for_online_migration(
-            applier.database_path(),
-            prepare.operation_id(),
-        )?;
-        (created, anchor_point)
+        let store = RedbFollowerStore::open(&resumed_path)?;
+        let candidate_stage =
+            RedbContractMigrationStage::open_follower_online(store, &prepare, resolved_anchor)?;
+        let stage_seq = candidate_stage
+            .stage_delta_v3_point()
+            .map_err(|_| corrupt())?
+            .sequence();
+        // Followers do not retain the source-only HISTORY table, so an on-disk
+        // stage resumed across a restart can only be reused when its durable
+        // V3 point still matches the follower's current anchor point.
+        if stage_seq == anchor_point.sequence() {
+            stage = Some(candidate_stage);
+        } else {
+            let _ = candidate_stage.into_ports();
+            discard_follower_online_migration_stage(
+                applier.database_path(),
+                prepare.operation_id(),
+            )?;
+        }
+    }
+    let stage = match stage {
+        Some(resumed) => resumed,
+        None => {
+            let created = snapshot_follower_for_online_migration(
+                applier.database_path(),
+                prepare.operation_id(),
+            )?;
+            let store = RedbFollowerStore::open(&created)?;
+            RedbContractMigrationStage::open_follower_online(store, &prepare, anchor_point)?
+        }
     };
     Ok(ActiveFollowerMigrationStage {
         prepare,
         plan,
-        stage_path,
-        anchor_point: resolved_anchor,
+        stage,
         required_projections: Vec::new(),
         backfill_complete: false,
+        pending_delta_receipts: Vec::new(),
+        pending_delta_bytes: 0,
     })
 }
 
@@ -479,13 +554,7 @@ fn advance_follower_backfill(
     if active.backfill_complete {
         return Ok(BackfillAdvanceOutcome::ReadyForCatchUp);
     }
-    let store = RedbFollowerStore::open(&active.stage_path)?;
-    let mut stage = RedbContractMigrationStage::open_follower_online(
-        store,
-        &active.prepare,
-        active.anchor_point,
-    )?;
-    let projection_ports = stage.projection_ports();
+    let projection_ports = active.stage.projection_ports();
     let mut projections = MigrationProjectionBuilder::new(&active.plan, projection_ports);
     let started = Instant::now();
     let mut batches_applied = 0usize;
@@ -493,7 +562,7 @@ fn advance_follower_backfill(
         check_cancel(cancellation)?;
         match MigrationCoordinator::backfill_step_with_projection_builder(
             &active.plan,
-            &mut stage,
+            &mut active.stage,
             &mut projections,
         ) {
             Ok(MigrationBackfillStepOutcome::BatchApplied { .. }) => {
@@ -505,7 +574,8 @@ fn advance_follower_backfill(
                 }
             }
             Ok(MigrationBackfillStepOutcome::ReadyForCatchUp { .. }) => {
-                active.required_projections = stage
+                active.required_projections = active
+                    .stage
                     .durable_online_journal()?
                     .map_or_else(Vec::new, |j| j.required_projections().to_vec());
                 active.backfill_complete = true;
@@ -513,7 +583,6 @@ fn advance_follower_backfill(
             }
             Err(finding) => {
                 drop(projections);
-                drop(stage);
                 if finding.code() == migration_finding_code::INTEGRITY {
                     return Err(corrupt());
                 }
@@ -523,38 +592,23 @@ fn advance_follower_backfill(
     }
 }
 
-fn catch_up_follower_stage_from_applier(
+fn drain_pending_delta_receipts(
     active: &mut ActiveFollowerMigrationStage,
-    applier: &RedbFollowerApplier,
     target_point: ChangelogHistoryPointV3,
     cancellation: &Arc<AtomicBool>,
 ) -> Result<bool, StorageError> {
-    loop {
-        check_cancel(cancellation)?;
-        let stage_point = {
-            let store = RedbFollowerStore::open(&active.stage_path)?;
-            let stage = RedbContractMigrationStage::open_follower_online(
-                store,
-                &active.prepare,
-                active.anchor_point,
-            )?;
-            stage.stage_delta_v3_point().map_err(|_| corrupt())?
-        };
-        if stage_point.sequence() >= target_point.sequence() {
-            return Ok(true);
-        }
-        let receipts = applier.read_v3_receipt_range(
-            stage_point.sequence(),
-            target_point.sequence(),
-            MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH,
-        )?;
-        if receipts.is_empty() {
-            return Err(corrupt());
-        }
-        if !replay_receipts_onto_follower_stage(active, &receipts, cancellation)? {
-            return Ok(false);
-        }
+    let buffered = std::mem::take(&mut active.pending_delta_receipts);
+    active.pending_delta_bytes = 0;
+    if !buffered.is_empty()
+        && !replay_receipts_onto_follower_stage(active, &buffered, cancellation)?
+    {
+        return Ok(false);
     }
+    let stage_point = active.stage.stage_delta_v3_point().map_err(|_| corrupt())?;
+    if stage_point.sequence() < target_point.sequence() {
+        return Err(corrupt());
+    }
+    Ok(true)
 }
 
 fn replay_receipts_onto_follower_stage(
@@ -565,13 +619,7 @@ fn replay_receipts_onto_follower_stage(
     if receipts.is_empty() {
         return Ok(true);
     }
-    let store = RedbFollowerStore::open(&active.stage_path)?;
-    let mut stage = RedbContractMigrationStage::open_follower_online(
-        store,
-        &active.prepare,
-        active.anchor_point,
-    )?;
-    let projection_ports = stage.projection_ports();
+    let projection_ports = active.stage.projection_ports();
     let mut projections = MigrationProjectionBuilder::new(&active.plan, projection_ports);
     let mut tracker = MigrationDeltaCatchUpTracker::new();
 
@@ -580,7 +628,7 @@ fn replay_receipts_onto_follower_stage(
 
     for chunk in receipts.chunks(MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH) {
         check_cancel(cancellation)?;
-        let stage_before = stage.stage_delta_v3_point().map_err(|_| corrupt())?;
+        let stage_before = active.stage.stage_delta_v3_point().map_err(|_| corrupt())?;
         let mut txns = Vec::with_capacity(chunk.len());
         for receipt in chunk {
             if receipt.binding().sequence <= stage_before.sequence() {
@@ -595,7 +643,7 @@ fn replay_receipts_onto_follower_stage(
             .map_err(|_| corrupt())?;
         let outcome = match MigrationDeltaCatchUpApplier::apply_slice_with_projection_builder(
             &active.plan,
-            &mut stage,
+            &mut active.stage,
             slice,
             &mut tracker,
             &mut projections,

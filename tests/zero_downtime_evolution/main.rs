@@ -1884,6 +1884,39 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
     // Deploy v2 query/reactive modules and verify BOTH v1 (4 live SDKs) and v2 execute concurrently!
     let (app_v2, _) = deploy_and_bind_role(&ws, &node0, "zde3-v2.cred")?;
     let v2_meta = load_call_meta(&app_v2.role_credential_path)?;
+    // Snapshot each SDK account's post-cutover v2 `tier_code`: under ADR-0372
+    // (F-151 / D-15), shimmed v1 `CreditAccount` mutations after cutover
+    // preserve existing v2 fields rather than re-evaluating `.riffm` `set`
+    // expressions on mutate.
+    let mut cutover_tier_codes = BTreeMap::new();
+    for acct_id in [2_u32, 3, 4, 5] {
+        let get_sdk_acct = NamedQuery::new(
+            ApplicationContract::Exact {
+                lineage: LINEAGE.to_owned(),
+                version: 2,
+                bundle_hash: Some(app_v2.contract_bundle_hash),
+            },
+            "GetAccount".to_owned(),
+            Some(app_v2.query_module_hash),
+            BTreeMap::from([
+                ("org_id".to_owned(), app_uuid(org_id)),
+                ("account_id".to_owned(), app_uuid(acct_id)),
+            ]),
+            None,
+        )?;
+        let got_sdk = execute_grpc_query(&mut grpc_node0, &v2_meta, get_sdk_acct).await?;
+        assert_eq!(got_sdk.outcome, "Found");
+        let rec = &got_sdk.fields["account"].records[0].fields;
+        let ApplicationValue::I64(tier_code) = rec["tier_code"] else {
+            return Err(format!("expected i64 tier_code for account {acct_id}").into());
+        };
+        let initial_balance = i64::from(acct_id) * 100;
+        assert!(
+            tier_code >= initial_balance + 10,
+            "account {acct_id} cutover tier_code {tier_code} below initial+10"
+        );
+        cutover_tier_codes.insert(acct_id, tier_code);
+    }
     let v2_open = execute_grpc_command(
         &mut grpc_node0,
         &v2_meta,
@@ -2090,8 +2123,8 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         );
         assert_eq!(
             rec["tier_code"],
-            ApplicationValue::I64(expected_balance + 10),
-            "{sdk_label} SDK account {acct_id} v2 migrated tier_code mismatch on promoted node1"
+            ApplicationValue::I64(cutover_tier_codes[&acct_id]),
+            "{sdk_label} SDK account {acct_id} v2 migrated tier_code must be preserved across post-cutover shimmed v1 mutations (ADR-0372 F-151)"
         );
     }
 

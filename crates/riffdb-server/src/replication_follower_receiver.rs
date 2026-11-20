@@ -138,6 +138,7 @@ pub struct FollowerReceiver {
     lease_duration: Option<Duration>,
     attachment: Option<Manifest>,
     report_pending: bool,
+    immediate_ack_flush: bool,
     projection: Option<FollowerProjectionTail>,
     reads: reads::Publication,
     startup: Option<crate::startup::FollowerStartupEvidence>,
@@ -222,9 +223,14 @@ impl FollowerReceiver {
             lease_duration: None,
             attachment,
             report_pending: true,
+            immediate_ack_flush: false,
             projection: Some(FollowerProjectionTail::default()),
             reads: reads::Publication::new(),
         }
+    }
+
+    pub(crate) fn take_immediate_ack_flush(&mut self) -> bool {
+        std::mem::take(&mut self.immediate_ack_flush)
     }
 
     /// Returns a shared handle to the follower's monotonic promised leadership
@@ -572,6 +578,11 @@ impl FollowerReceiver {
                 owner = retire_scratch(owner).await.map_err(storage)?;
                 self.attachment = None;
                 self.report_pending = false;
+            } else if self.report_pending {
+                // Clean EOF from the source after emitting meaningful frames:
+                // reconnect immediately to report the durable ack rather than
+                // waiting the idle EOF retry interval.
+                self.immediate_ack_flush = true;
             }
             self.owner = Some(owner);
             publication_attempt.complete();
