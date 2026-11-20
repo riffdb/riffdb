@@ -5,7 +5,7 @@ use super::*;
 pub fn execute_projected_table_rows(
     program: &QueryAccessProgramV1,
     parameters: &QueryParameters,
-    mut candidate_rows: Vec<QueryRow>,
+    candidate_rows: &[QueryRow],
     application_head: u64,
     epoch_key: String,
     epoch: u64,
@@ -35,13 +35,13 @@ pub fn execute_projected_table_rows(
         return Err(QueryExecutionError::BoundExceeded);
     }
 
-    let mut matched_rows = Vec::new();
-    for row in candidate_rows.drain(..) {
+    let mut matched_refs: Vec<&QueryRow> = Vec::new();
+    for row in candidate_rows {
         if row.entity() != step.entity() {
             return Err(QueryExecutionError::BackendIntegrity);
         }
-        if predicates_match_at_positions(&row, &bound_predicates, None)? {
-            matched_rows.push(row);
+        if predicates_match_at_positions(row, &bound_predicates, None)? {
+            matched_refs.push(row);
         }
     }
 
@@ -50,7 +50,7 @@ pub fn execute_projected_table_rows(
     } = step.access()
     {
         let mut sort_err = None;
-        matched_rows.sort_by(|left, right| {
+        matched_refs.sort_by(|left, right| {
             for field in fields {
                 let l_val = left.field(field).unwrap_or(&CanonicalValue::Null);
                 let r_val = right.field(field).unwrap_or(&CanonicalValue::Null);
@@ -79,9 +79,10 @@ pub fn execute_projected_table_rows(
     }
 
     let limit_usize = usize::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;
-    if matched_rows.len() > limit_usize {
-        matched_rows.truncate(limit_usize);
+    if matched_refs.len() > limit_usize {
+        matched_refs.truncate(limit_usize);
     }
+    let matched_rows: Vec<QueryRow> = matched_refs.into_iter().cloned().collect();
     let intermediate_count =
         u64::try_from(matched_rows.len()).map_err(|_| QueryExecutionError::BoundExceeded)?;
     fuel.scans(intermediate_count)?;

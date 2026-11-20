@@ -170,6 +170,13 @@ impl StructuralEvidenceSession for RedbFollowerRecoveryCatalogSession {
         self.check_cancel()?;
         self.session.read_integrity_unique_occupancy(target)
     }
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError> {
+        self.check_cancel()?;
+        self.session.read_integrity_secondary_index_entry(key)
+    }
     fn finish(
         self,
         _structural: Self::StructuralEnd,

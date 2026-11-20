@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 
 const MAX_STEPS_PER_PASS: usize = 16;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Step {
@@ -172,21 +173,57 @@ async fn pump<F: Future<Output = Result<Step, ()>>>(
     submit: impl Fn() -> F,
     stop: &Cancellation,
 ) -> Result<(), ()> {
+    let mut consecutive_failures: u32 = 0;
     loop {
+        let mut step_failed = false;
         for _ in 0..MAX_STEPS_PER_PASS {
             if stop.is_stopped() {
                 return Ok(());
             }
-            if !observe()? {
+            let pending = match observe() {
+                Ok(pending) => pending,
+                Err(()) => {
+                    step_failed = true;
+                    break;
+                }
+            };
+            if !pending {
+                consecutive_failures = 0;
                 break;
             }
-            match submit().await? {
-                Step::Complete => {}
-                Step::RetryLater => break,
-                Step::PrimaryFenced => return Ok(()),
+            match submit().await {
+                Ok(Step::Complete) => {
+                    consecutive_failures = 0;
+                }
+                Ok(Step::RetryLater) => {
+                    consecutive_failures = 0;
+                    break;
+                }
+                Ok(Step::PrimaryFenced) => return Ok(()),
+                Err(()) => {
+                    step_failed = true;
+                    break;
+                }
             }
         }
-        if unless_cancelled(tokio::time::sleep(RETRY_DELAY), stop)
+        let delay = if step_failed {
+            if consecutive_failures == 0 && !stop.is_stopped() {
+                crate::operational_logging::emit(
+                    crate::operational_logging::OperationalEvent::WorkerUnavailable(
+                        crate::operational_logging::Component::Replication,
+                    ),
+                );
+            }
+            let shift = consecutive_failures.min(6);
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            RETRY_DELAY
+                .checked_mul(1_u32 << shift)
+                .unwrap_or(MAX_RETRY_DELAY)
+                .min(MAX_RETRY_DELAY)
+        } else {
+            RETRY_DELAY
+        };
+        if unless_cancelled(tokio::time::sleep(delay), stop)
             .await
             .is_none()
         {

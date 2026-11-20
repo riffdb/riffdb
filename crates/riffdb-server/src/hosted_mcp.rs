@@ -225,7 +225,7 @@ type DirectTlsMcpHandshake =
 
 struct DirectTlsMcpListener {
     tcp: tokio::net::TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
+    tls_identity: crate::daemon::ReloadableHttp1TlsIdentity,
     handshake_timeout: Duration,
     idle_timeout: Duration,
     pre_auth_timeout: Duration,
@@ -240,7 +240,7 @@ struct DirectTlsMcpListener {
 impl DirectTlsMcpListener {
     fn new(
         tcp: tokio::net::TcpListener,
-        acceptor: tokio_rustls::TlsAcceptor,
+        tls_identity: crate::daemon::ReloadableHttp1TlsIdentity,
         handshake_timeout: Duration,
         idle_timeout: Duration,
         maximum_connections: usize,
@@ -248,7 +248,7 @@ impl DirectTlsMcpListener {
     ) -> Self {
         Self {
             tcp,
-            acceptor,
+            tls_identity,
             handshake_timeout,
             idle_timeout,
             pre_auth_timeout: crate::connection_auth::pre_auth_timeout(idle_timeout),
@@ -406,7 +406,7 @@ impl axum::serve::Listener for DirectTlsMcpListener {
                                 drop(tcp_stream);
                                 continue;
                             };
-                            let acceptor = self.acceptor.clone();
+                            let acceptor = self.tls_identity.acceptor_for_new_handshake();
                             let timeout = self.handshake_timeout;
                             let idle_timeout = self.idle_timeout;
                             let pre_auth_timeout = self.pre_auth_timeout;
@@ -523,8 +523,8 @@ impl HostedMcp {
         let tls_acceptor = match listener_config {
             crate::config::McpListenerConfig::LoopbackCleartext(_) => None,
             crate::config::McpListenerConfig::DirectTls(tls_listener) => {
-                let acceptor = crate::daemon::load_http1_tls_acceptor(tls_listener)?;
-                Some((acceptor, tls_listener.bounds()))
+                let tls_identity = crate::daemon::ReloadableHttp1TlsIdentity::load(tls_listener)?;
+                Some((tls_identity, tls_listener.bounds()))
             }
         };
         let listener = tokio::net::TcpListener::bind(configuration.bind_address())
@@ -988,8 +988,8 @@ mod tests {
             ListenerBounds::alpha_default(),
         )
         .expect("direct tls listener config");
-        let acceptor =
-            crate::daemon::load_http1_tls_acceptor(&listener_cfg).expect("load tls acceptor");
+        let acceptor = crate::daemon::ReloadableHttp1TlsIdentity::load(&listener_cfg)
+            .expect("load tls acceptor");
 
         let mut tls_listener = DirectTlsMcpListener::new(
             tcp_listener,
@@ -1020,6 +1020,7 @@ mod tests {
 
         // Permit limit is 1; revise to 2 so stalled + active can coexist, then verify idle timeout.
         tls_listener.permits = Arc::new(tokio::sync::Semaphore::new(2));
+        tls_listener.pre_auth_permits = Arc::new(tokio::sync::Semaphore::new(2));
         tls_listener.maximum_handshakes = 2;
 
         let client_task = tokio::spawn(async move {

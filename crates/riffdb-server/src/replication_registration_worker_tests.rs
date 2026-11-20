@@ -33,18 +33,31 @@ async fn policy_worker_bounds_each_pass_and_stops_before_new_work() {
 async fn policy_worker_does_not_submit_on_idle_or_unreadable_observations() {
     for failure in [false, true] {
         let stop = Cancellation::new();
+        let observations = Cell::new(0);
         let mut run = Box::pin(pump(
-            || if failure { Err(()) } else { Ok(false) },
+            || {
+                observations.set(observations.get() + 1);
+                if failure { Err(()) } else { Ok(false) }
+            },
             || async { panic!("no work may be submitted") },
             &stop,
         ));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert_eq!(observations.get(), 1);
         if failure {
-            assert!(run.await.is_err());
-        } else {
+            // Bounded exponential backoff retries instead of permanently killing the worker.
+            tokio::time::advance(RETRY_DELAY).await;
             assert!(futures_util::poll!(&mut run).is_pending());
-            stop.stop();
-            run.await.unwrap();
+            assert_eq!(observations.get(), 2);
+            tokio::time::advance(RETRY_DELAY).await;
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert_eq!(observations.get(), 2);
+            tokio::time::advance(RETRY_DELAY).await;
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert_eq!(observations.get(), 3);
         }
+        stop.stop();
+        run.await.unwrap();
     }
 }
 

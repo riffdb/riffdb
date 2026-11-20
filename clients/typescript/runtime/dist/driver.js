@@ -9,6 +9,7 @@ const SAFE_INTEGER_DIGITS = 15;
 const MIN_SAFE_INTEGER_EXACT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_INTEGER_EXACT = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_COLLECTION_ITEMS = 4_096;
+const MAX_RESPONSE_ROWS = 65_534;
 const MAX_VALUE_DEPTH = 32;
 const HASH = /^[0-9a-f]{64}$/;
 const SYMBOL = /^[A-Za-z0-9_.-]{1,256}$/;
@@ -772,7 +773,7 @@ class ExactJsonParser {
         }
         for (;;) {
             output.push(this.#value(depth));
-            if (output.length > MAX_COLLECTION_ITEMS)
+            if (output.length > MAX_RESPONSE_ROWS + 1)
                 throw new Error("RiffDB driver collection exceeds its bound");
             this.#space();
             const separator = this.source[this.#position];
@@ -888,7 +889,7 @@ function decodeResult(response) {
         if (!Array.isArray(response.fields) || response.fields.length < 1
             || response.fields.length > MAX_COLLECTION_ITEMS
             || !Number.isInteger(response.row_count) || response.row_count < 0
-            || response.row_count > MAX_COLLECTION_ITEMS
+            || response.row_count > MAX_RESPONSE_ROWS
             || !Array.isArray(response.columns) || response.columns.length !== response.fields.length) {
             throw new Error("RiffDB driver returned an invalid packed result");
         }
@@ -926,7 +927,7 @@ function decodeResult(response) {
         const entity = boundedPattern(response.entity, SYMBOL);
         if (!Array.isArray(response.fields) || response.fields.length < 1
             || response.fields.length > MAX_COLLECTION_ITEMS
-            || !Array.isArray(response.rows) || response.rows.length > MAX_COLLECTION_ITEMS) {
+            || !Array.isArray(response.rows) || response.rows.length > MAX_RESPONSE_ROWS) {
             throw new Error("RiffDB driver returned an invalid compact result");
         }
         const fields = response.fields.map((field) => boundedPattern(field, SYMBOL));
@@ -952,7 +953,7 @@ function decodeResult(response) {
     }
     if (response.type !== "result")
         throw new Error("RiffDB driver returned an invalid result");
-    const value = validateDriverValue(response.value, 0);
+    const value = validateDriverValue(response.value, 0, MAX_RESPONSE_ROWS);
     const head = optionalNonnegativeBigInt(response.application_head);
     const cursor = optionalBoundedString(response.cursor, 16_384);
     if (typeof response.replayed !== "boolean")
@@ -1177,16 +1178,16 @@ function validateOperation(operation) {
         throw new Error("invalid generated RiffDB operation");
     }
 }
-function validateDriverRecord(value, depth = 0) {
+function validateDriverRecord(value, depth = 0, maxListItems = MAX_COLLECTION_ITEMS) {
     if (Object.keys(value).length > MAX_COLLECTION_ITEMS)
         throw new Error("invalid generated RiffDB input");
     for (const [name, field] of Object.entries(value)) {
         if (!SYMBOL.test(name))
             throw new Error("invalid generated RiffDB input");
-        validateDriverValue(field, depth);
+        validateDriverValue(field, depth, maxListItems);
     }
 }
-function validateDriverValue(value, depth) {
+function validateDriverValue(value, depth, maxListItems = MAX_COLLECTION_ITEMS) {
     if (depth > MAX_VALUE_DEPTH)
         throw new Error("RiffDB driver value exceeds the depth bound");
     const item = exactObject(value);
@@ -1242,13 +1243,13 @@ function validateDriverValue(value, depth) {
         vector.component_bits.forEach((bits) => boundedInteger(bits, 0, 4_294_967_295));
         return item;
     }
-    if (type === "list" && Array.isArray(item.value) && item.value.length <= MAX_COLLECTION_ITEMS) {
-        item.value.forEach((entry) => validateDriverValue(entry, depth + 1));
+    if (type === "list" && Array.isArray(item.value) && item.value.length <= maxListItems) {
+        item.value.forEach((entry) => validateDriverValue(entry, depth + 1, maxListItems));
         return item;
     }
     if (type === "record") {
         const record = exactObject(item.value);
-        validateDriverRecord(record, depth + 1);
+        validateDriverRecord(record, depth + 1, maxListItems);
         return item;
     }
     throw new Error("RiffDB driver returned an invalid value");

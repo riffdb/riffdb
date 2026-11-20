@@ -389,6 +389,12 @@ impl riffdb_catalog::ReadOnlyCatalogHistoryEvidenceV1 for OfflinePredecessorEvid
     ) -> Result<UniqueOccupancyKind, StorageError> {
         self.scan.read_integrity_unique_occupancy(target)
     }
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError> {
+        self.scan.read_integrity_secondary_index_entry(key)
+    }
 }
 
 #[cfg(test)]

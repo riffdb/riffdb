@@ -1,1 +1,1 @@
-{"schema":"riffdb.cli.output/v1","command":"capability.revoke","ok":true,"result":{"status":"capability_not_found"}}
+{"schema":"riffdb.cli.output/v1","command":"capability.revoke","ok":false,"error":{"type":"domain","code":"capability_not_found","message":"capability was not found","details":{"status":"capability_not_found"}}}

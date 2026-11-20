@@ -534,6 +534,13 @@ impl<F: FnMut() -> bool> StructuralEvidenceSession for ScrubCatalogView<'_, F> {
         self.session.read_integrity_unique_occupancy(target)
     }
 
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError> {
+        self.session.read_integrity_secondary_index_entry(key)
+    }
+
     fn finish(
         self,
         _structural_end: Self::StructuralEnd,
@@ -1655,6 +1662,13 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
         target: &UniqueIndexTarget,
     ) -> Result<UniqueOccupancyKind, StorageError> {
         self.scan.read_integrity_unique_occupancy(target)
+    }
+
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError> {
+        self.scan.read_integrity_secondary_index_entry(key)
     }
 
     fn finish(
@@ -5452,6 +5466,19 @@ fn next_matching_group_row(
         Err(invariant())
     });
     let physical_end = physical_end.transpose()?;
+    let expected_raw_key_len = match expected_source {
+        PersistedEvidenceGroupSource::Entity
+        | PersistedEvidenceGroupSource::IndexRow
+        | PersistedEvidenceGroupSource::LegacyEpoch => {
+            let len_start = order_prefix.len().checked_sub(4).ok_or_else(invariant)?;
+            let len_bytes: [u8; 4] = order_prefix
+                .get(len_start..)
+                .and_then(|slice| slice.try_into().ok())
+                .ok_or_else(invariant)?;
+            Some(u32::from_be_bytes(len_bytes) as usize)
+        }
+        PersistedEvidenceGroupSource::PartitionEpoch => None,
+    };
     let lower = after.as_ref().map_or_else(
         || physical_prefix.as_deref().map_or(Unbounded, Included),
         |key| Excluded(key.as_slice()),
@@ -5463,10 +5490,15 @@ fn next_matching_group_row(
     let mut stopped_early = false;
     for entry in &mut rows {
         let (key, value) = entry.map_err(precommit_storage_error)?;
-        let evidence = decode(key.value(), value.value())?;
+        let raw_key = key.value();
+        if expected_raw_key_len.is_some_and(|expected| raw_key.len() != expected) {
+            *after = Some(raw_key.to_vec());
+            continue;
+        }
+        let evidence = decode(raw_key, value.value())?;
         let (actual_prefix, source) = persisted_evidence_group(&evidence)?;
         if source != expected_source || actual_prefix != order_prefix {
-            *after = Some(key.value().to_vec());
+            *after = Some(raw_key.to_vec());
             continue;
         }
         let order_key = historical_order_key(&evidence);
@@ -5477,7 +5509,7 @@ fn next_matching_group_row(
         if prior.as_ref().is_some_and(|prior| prior >= &order_key) {
             return Err(invariant());
         }
-        *after = Some(key.value().to_vec());
+        *after = Some(raw_key.to_vec());
         *prior = Some(order_key.clone());
         buffered.push_back(PendingHistoricalEvidence {
             order_key,

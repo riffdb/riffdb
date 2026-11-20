@@ -20,6 +20,7 @@ pub(crate) const DRIVER_PROTOCOL_VERSION_V3: u32 = 3;
 pub const MAX_DRIVER_FRAME_BYTES: usize = MAX_ATOMIC_COMMAND_FRAME_BYTES_V2;
 const MAX_BASE64_BYTES_VALUE_BYTES: usize = MAX_BYTES_VALUE_BYTES.div_ceil(3) * 4;
 const MAX_COLLECTION_ITEMS: usize = 4_096;
+const MAX_RESPONSE_ROWS: usize = 65_534;
 const MAX_VALUE_DEPTH: usize = 32;
 pub(crate) const MAX_INVOKE_DEADLINE_MILLIS: u64 = 300_000;
 
@@ -749,7 +750,7 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
             ..
         } => {
             valid_id(request_id)?;
-            validate_values(std::iter::once(value), 0)?;
+            validate_values_with_list_bound(std::iter::once(value), 0, MAX_RESPONSE_ROWS)?;
             if cursor.as_ref().is_some_and(|value| value.len() > 16_384) {
                 return Err(ProtocolError::InvalidBounds);
             }
@@ -770,7 +771,7 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
                 || !is_public_symbol(entity)
                 || fields.is_empty()
                 || fields.len() > MAX_COLLECTION_ITEMS
-                || rows.len() > MAX_COLLECTION_ITEMS
+                || rows.len() > MAX_RESPONSE_ROWS
                 || fields.iter().any(|field| !is_public_symbol(field))
                 || fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
                 || rows.iter().any(|row| row.len() != fields.len())
@@ -800,7 +801,7 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
                 || !is_public_symbol(entity)
                 || fields.is_empty()
                 || fields.len() > MAX_COLLECTION_ITEMS
-                || rows > MAX_COLLECTION_ITEMS
+                || rows > MAX_RESPONSE_ROWS
                 || columns.len() != fields.len()
                 || fields.iter().any(|field| !is_public_symbol(field))
                 || fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
@@ -1003,6 +1004,14 @@ fn validate_values<'a>(
     values: impl IntoIterator<Item = &'a DriverValue>,
     depth: usize,
 ) -> Result<(), ProtocolError> {
+    validate_values_with_list_bound(values, depth, MAX_COLLECTION_ITEMS)
+}
+
+fn validate_values_with_list_bound<'a>(
+    values: impl IntoIterator<Item = &'a DriverValue>,
+    depth: usize,
+    max_list_items: usize,
+) -> Result<(), ProtocolError> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ProtocolError::InvalidBounds);
     }
@@ -1042,10 +1051,12 @@ fn validate_values<'a>(
             DriverValue::Enum(value) if !is_public_symbol(value) => {
                 return Err(ProtocolError::InvalidBounds);
             }
-            DriverValue::List(items) if items.len() > MAX_COLLECTION_ITEMS => {
+            DriverValue::List(items) if items.len() > max_list_items => {
                 return Err(ProtocolError::InvalidBounds);
             }
-            DriverValue::List(items) => validate_values(items, depth + 1)?,
+            DriverValue::List(items) => {
+                validate_values_with_list_bound(items, depth + 1, max_list_items)?;
+            }
             DriverValue::Record(fields)
                 if fields.len() > MAX_COLLECTION_ITEMS
                     || fields
@@ -1054,7 +1065,9 @@ fn validate_values<'a>(
             {
                 return Err(ProtocolError::InvalidBounds);
             }
-            DriverValue::Record(fields) => validate_values(fields.values(), depth + 1)?,
+            DriverValue::Record(fields) => {
+                validate_values_with_list_bound(fields.values(), depth + 1, max_list_items)?;
+            }
             DriverValue::Money(money) if money.currency.len() != 3 => {
                 return Err(ProtocolError::InvalidBounds);
             }

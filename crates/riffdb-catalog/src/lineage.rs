@@ -148,7 +148,8 @@ impl LineageMaterializationProof {
         for pair in bundles.windows(2) {
             validate_forward_edge(&pair[0], &pair[1], false)?;
         }
-        Self::materialize_forward_bundles(bundles)
+        let migrated_transitions = vec![false; bundles.len()];
+        Self::materialize_forward_bundles(bundles, &migrated_transitions)
     }
 
     pub(crate) fn from_historical_bundles(
@@ -156,13 +157,15 @@ impl LineageMaterializationProof {
         migration_edges: &BTreeSet<(ContractBundleHash, ContractBundleHash)>,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, CatalogError> {
         let mut used_edges = BTreeSet::new();
-        for pair in bundles.windows(2) {
+        let mut migrated_transitions = vec![false; bundles.len()];
+        for (idx, pair) in bundles.windows(2).enumerate() {
             let parent = &pair[0];
             let candidate = &pair[1];
             let edge = (parent.bundle_hash(), candidate.bundle_hash());
             if migration_edges.contains(&edge) {
                 validate_forward_edge(parent, candidate, true)?;
                 used_edges.insert(edge);
+                migrated_transitions[idx + 1] = true;
                 continue;
             }
             validate_forward_edge(parent, candidate, false)?;
@@ -170,15 +173,19 @@ impl LineageMaterializationProof {
         if used_edges != *migration_edges {
             return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
         }
-        Self::materialize_forward_bundles(bundles)
+        Self::materialize_forward_bundles(bundles, &migrated_transitions)
     }
 
     fn materialize_forward_bundles(
         bundles: Vec<ValidatedContractBundle>,
+        migrated_transitions: &[bool],
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, CatalogError> {
         let first = bundles
             .first()
             .ok_or_else(|| CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch))?;
+        if migrated_transitions.len() != bundles.len() {
+            return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
+        }
         let lineage = first.lineage().clone();
         let mut budget = LineageBudget::default();
 
@@ -192,7 +199,7 @@ impl LineageMaterializationProof {
         if !is_structural_genesis(first) {
             return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
         }
-        let field_introductions = derive_field_introductions(&bundles)?;
+        let field_introductions = derive_field_introductions(&bundles, migrated_transitions)?;
         let semantic_proof_bytes = semantic_proof_charge(
             lineage.as_bytes().len(),
             bundles.len(),
@@ -253,7 +260,8 @@ impl LineageMaterializationProof {
         }
 
         reverse.reverse();
-        for pair in reverse.windows(2) {
+        let mut migrated_transitions = vec![false; reverse.len()];
+        for (idx, pair) in reverse.windows(2).enumerate() {
             let parent = &pair[0];
             let candidate = &pair[1];
             if validate_forward_edge(parent, candidate, false).is_ok() {
@@ -268,23 +276,16 @@ impl LineageMaterializationProof {
                 return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
             }
             validate_forward_edge(parent, candidate, true)?;
+            migrated_transitions[idx + 1] = true;
         }
-        Self::materialize_forward_bundles(reverse)
+        Self::materialize_forward_bundles(reverse, &migrated_transitions)
     }
 
     pub(crate) fn extend(
         &self,
         candidate: ValidatedContractBundle,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, CatalogError> {
-        let mut projected = LineageBudget {
-            bundle_count: self.bundles.len(),
-            canonical_bytes: self.canonical_bundle_bytes,
-        };
-        projected.push_bundle(candidate.bundle().canonical_bytes().len())?;
-        validate_forward_edge(self.terminal(), &candidate, false)?;
-        let mut bundles = self.bundles.to_vec();
-        bundles.push(candidate);
-        Self::materialize_forward_bundles(bundles)
+        self.extend_with_mode(candidate, false)
     }
 
     /// Extends a sealed parent proof by one migration-authorized terminal edge.
@@ -292,14 +293,55 @@ impl LineageMaterializationProof {
         &self,
         candidate: ValidatedContractBundle,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, CatalogError> {
-        validate_forward_edge(self.terminal(), &candidate, true)?;
-        Self::materialize_forward_bundles(
-            self.bundles
-                .iter()
-                .cloned()
-                .chain(std::iter::once(candidate))
-                .collect(),
-        )
+        self.extend_with_mode(candidate, true)
+    }
+
+    fn extend_with_mode(
+        &self,
+        candidate: ValidatedContractBundle,
+        migrated_transition: bool,
+    ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, CatalogError> {
+        let mut projected = LineageBudget {
+            bundle_count: self.bundles.len(),
+            canonical_bytes: self.canonical_bundle_bytes,
+        };
+        projected.push_bundle(candidate.bundle().canonical_bytes().len())?;
+        if candidate.lineage() != &self.lineage {
+            return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
+        }
+        validate_forward_edge(self.terminal(), &candidate, migrated_transition)?;
+        let ordinal = u16::try_from(self.bundles.len())
+            .map_err(|_| CatalogError::new(CatalogErrorKind::LineageBundleCountLimit))?;
+        let mut field_introductions = self.field_introductions.clone();
+        let mut field_count = field_introductions
+            .values()
+            .map(|owner| owner.fields.len())
+            .try_fold(0usize, usize::checked_add)
+            .ok_or_else(|| CatalogError::new(CatalogErrorKind::LineageMaterializationProofLimit))?;
+        register_bundle_field_introductions(
+            &mut field_introductions,
+            &mut field_count,
+            &candidate,
+            Some(self.terminal()),
+            ordinal,
+            migrated_transition,
+        )?;
+        let mut bundles = self.bundles.to_vec();
+        bundles.push(candidate);
+        let semantic_proof_bytes = semantic_proof_charge(
+            self.lineage.as_bytes().len(),
+            bundles.len(),
+            field_introductions.len(),
+            field_count,
+        )?;
+        Ok(riffdb_types::OwnedCapacitySharedV1::new(Self {
+            lineage: self.lineage.clone(),
+            bundles: bundles.into_boxed_slice(),
+            field_introductions,
+            canonical_bundle_bytes: projected.canonical_bytes,
+            semantic_proof_bytes,
+            lifecycle: riffdb_types::OwnedCapacityLifecycleV1::default(),
+        }))
     }
 
     pub(crate) fn bundle_count(&self) -> usize {
@@ -489,6 +531,7 @@ fn validate_forward_edge(
 
 fn derive_field_introductions(
     bundles: &[ValidatedContractBundle],
+    migrated_transitions: &[bool],
 ) -> Result<BTreeMap<RecordOwnerV1, OwnerFieldIntroductions>, CatalogError> {
     let mut introductions = BTreeMap::<RecordOwnerV1, OwnerFieldIntroductions>::new();
     let mut field_count = 0usize;
@@ -497,40 +540,55 @@ fn derive_field_introductions(
         let ordinal = u16::try_from(index)
             .map_err(|_| CatalogError::new(CatalogErrorKind::LineageBundleCountLimit))?;
         let previous = index.checked_sub(1).map(|prior| &bundles[prior]);
-        let migrated_transition = match previous {
-            Some(prior) => validate_forward_edge(prior, bundle, false).is_err(),
-            None => false,
-        };
-
-        for entity in bundle.bundle().schema().entities() {
-            register_record_fields(
-                &mut introductions,
-                &mut field_count,
-                RecordOwnerV1::Entity(entity.id()),
-                entity.record(),
-                previous
-                    .and_then(|prior| prior.bundle().schema().entity(entity.id()))
-                    .map(riffdb_contract_ir::EntitySchema::record),
-                ordinal,
-                migrated_transition,
-            )?;
-        }
-        for event in bundle.bundle().schema().events() {
-            register_record_fields(
-                &mut introductions,
-                &mut field_count,
-                RecordOwnerV1::Event(event.id()),
-                event.payload(),
-                previous
-                    .and_then(|prior| prior.bundle().schema().event(event.id()))
-                    .map(riffdb_contract_ir::EventSchema::payload),
-                ordinal,
-                migrated_transition,
-            )?;
-        }
+        let migrated_transition = migrated_transitions.get(index).copied().unwrap_or(false);
+        register_bundle_field_introductions(
+            &mut introductions,
+            &mut field_count,
+            bundle,
+            previous,
+            ordinal,
+            migrated_transition,
+        )?;
     }
 
     Ok(introductions)
+}
+
+fn register_bundle_field_introductions(
+    introductions: &mut BTreeMap<RecordOwnerV1, OwnerFieldIntroductions>,
+    field_count: &mut usize,
+    bundle: &ValidatedContractBundle,
+    previous: Option<&ValidatedContractBundle>,
+    ordinal: u16,
+    migrated_transition: bool,
+) -> Result<(), CatalogError> {
+    for entity in bundle.bundle().schema().entities() {
+        register_record_fields(
+            introductions,
+            field_count,
+            RecordOwnerV1::Entity(entity.id()),
+            entity.record(),
+            previous
+                .and_then(|prior| prior.bundle().schema().entity(entity.id()))
+                .map(riffdb_contract_ir::EntitySchema::record),
+            ordinal,
+            migrated_transition,
+        )?;
+    }
+    for event in bundle.bundle().schema().events() {
+        register_record_fields(
+            introductions,
+            field_count,
+            RecordOwnerV1::Event(event.id()),
+            event.payload(),
+            previous
+                .and_then(|prior| prior.bundle().schema().event(event.id()))
+                .map(riffdb_contract_ir::EventSchema::payload),
+            ordinal,
+            migrated_transition,
+        )?;
+    }
+    Ok(())
 }
 
 fn register_record_fields(

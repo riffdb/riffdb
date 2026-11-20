@@ -1,1 +1,1 @@
-{"schema":"riffdb.cli.output/v1","command":"capability.bootstrap","ok":true,"result":{"status":"bootstrap_conflict"}}
+{"schema":"riffdb.cli.output/v1","command":"capability.bootstrap","ok":false,"error":{"type":"domain","code":"bootstrap_conflict","message":"capability bootstrap has already been completed with different parameters","details":{"status":"bootstrap_conflict"}}}

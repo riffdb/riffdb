@@ -1,1 +1,1 @@
-{"schema":"riffdb.cli.output/v1","command":"capability.create","ok":true,"result":{"status":"capability_id_conflict"}}
+{"schema":"riffdb.cli.output/v1","command":"capability.create","ok":false,"error":{"type":"domain","code":"capability_id_conflict","message":"capability identifier already exists with different parameters","details":{"status":"capability_id_conflict"}}}

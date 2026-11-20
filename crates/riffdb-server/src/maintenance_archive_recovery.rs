@@ -102,9 +102,8 @@ pub(in crate::maintenance_driver) fn run_recovery(
         };
         if !published {
             let credential = credential.ok_or(DriverFault::StagedAuthorization)?;
-            preauthorize_recovery_restore(
+            super::preauthorize_live_target_if_present(
                 storage.ordinary_ref(),
-                request.backup_name(),
                 &credential,
                 id,
                 request.input_hash(),

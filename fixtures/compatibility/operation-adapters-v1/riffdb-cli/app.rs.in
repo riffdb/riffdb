@@ -81,7 +81,8 @@ use crate::local_diagnostics::{
 };
 use crate::output::{
     CommandIdentity, NormalCreateDisposition, Terminal, authoring_error, client_error,
-    follower_failover_uncertain, local_error, local_error_with, local_error_with_hint,
+    domain_failure, follower_failover_uncertain, local_error, local_error_with,
+    local_error_with_hint,
     maintenance_uncertain, render_archive_restore_maintenance_start, render_bootstrap,
     render_commit, render_compilation_diagnostics, render_contract_deploy,
     render_contract_migration_control, render_contract_migration_lookup,
@@ -7516,7 +7517,7 @@ fn render_projected_outcome(
             head,
             lag_sequences,
             retry_after,
-        } => success(
+        } => domain_failure(
             identity,
             "lagging",
             &serde_json::json!({
@@ -7531,7 +7532,7 @@ fn render_projected_outcome(
         ProjectedQueryOutcome::Building {
             applied_through,
             head,
-        } => success(
+        } => domain_failure(
             identity,
             "building",
             &serde_json::json!({
@@ -7544,7 +7545,7 @@ fn render_projected_outcome(
             reason,
             progress_applied,
             progress_total,
-        } => success(
+        } => domain_failure(
             identity,
             "rebuilding",
             &serde_json::json!({
@@ -7554,7 +7555,7 @@ fn render_projected_outcome(
                 "progress_total": progress_total,
             }),
         ),
-        ProjectedQueryOutcome::Degraded { reason, current } => success(
+        ProjectedQueryOutcome::Degraded { reason, current } => domain_failure(
             identity,
             "degraded",
             &serde_json::json!({
@@ -7566,7 +7567,7 @@ fn render_projected_outcome(
         ProjectedQueryOutcome::Invalid {
             expected_fingerprint,
             found_fingerprint,
-        } => success(
+        } => domain_failure(
             identity,
             "invalid",
             &serde_json::json!({
@@ -15781,7 +15782,7 @@ fn render_query_check(identity: CommandIdentity, response: app_v1::CheckQueryRes
             None => invalid_input(identity),
         }
     } else {
-        success(
+        domain_failure(
             identity,
             "invalid",
             &serde_json::json!({
@@ -15871,7 +15872,7 @@ fn render_query_explain(
             None => invalid_input(identity),
         }
     } else {
-        success(
+        domain_failure(
             identity,
             "invalid",
             &serde_json::json!({

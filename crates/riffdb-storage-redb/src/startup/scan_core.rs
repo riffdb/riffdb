@@ -479,6 +479,22 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         }
     }
 
+    pub(super) fn read_integrity_secondary_index_entry(
+        &mut self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError> {
+        self.ensure_historical_read()?;
+        let table = &self
+            .historical_tables
+            .as_ref()
+            .ok_or_else(invariant)?
+            .indexes;
+        table
+            .get(key.as_bytes())
+            .map(|entry| entry.is_some())
+            .map_err(precommit_storage_error)
+    }
+
     pub(super) fn set_cancellation(&mut self, cancellation: Arc<AtomicBool>) {
         self.cancellation = Some(cancellation);
     }

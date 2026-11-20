@@ -34,6 +34,7 @@ const (
 	maxFrameBytes     = 8 * 1_024 * 1_024
 	maxPending        = 256
 	maxCollection     = 4_096
+	maxResponseRows   = 65_534
 	maxDepth          = 32
 	frameWriteTimeout = 30 * time.Second
 	cancelGracePeriod = time.Second
@@ -1645,7 +1646,7 @@ func decodeResult(body []byte) (Result, error) {
 	}
 	if header.Type == "compact_query_result" {
 		var response compactQueryResultResponse
-		if json.Unmarshal(body, &response) != nil || !symbolPattern.MatchString(response.Outcome) || !symbolPattern.MatchString(response.ResultName) || !symbolPattern.MatchString(response.Entity) || len(response.Fields) < 1 || len(response.Fields) > maxCollection || len(response.Rows) > maxCollection || (response.Cursor != nil && len(*response.Cursor) > 16_384) {
+		if json.Unmarshal(body, &response) != nil || !symbolPattern.MatchString(response.Outcome) || !symbolPattern.MatchString(response.ResultName) || !symbolPattern.MatchString(response.Entity) || len(response.Fields) < 1 || len(response.Fields) > maxCollection || len(response.Rows) > maxResponseRows || (response.Cursor != nil && len(*response.Cursor) > 16_384) {
 			return Result{}, errors.New("RiffDB driver returned an invalid compact result")
 		}
 		for index, field := range response.Fields {
@@ -1672,7 +1673,7 @@ func decodeResult(body []byte) (Result, error) {
 	}
 	if header.Type == "packed_query_result" {
 		var response packedQueryResultResponse
-		if json.Unmarshal(body, &response) != nil || !symbolPattern.MatchString(response.Outcome) || !symbolPattern.MatchString(response.ResultName) || !symbolPattern.MatchString(response.Entity) || len(response.Fields) < 1 || len(response.Fields) > maxCollection || response.RowCount > maxCollection || len(response.Columns) != len(response.Fields) || (response.Cursor != nil && len(*response.Cursor) > 16_384) {
+		if json.Unmarshal(body, &response) != nil || !symbolPattern.MatchString(response.Outcome) || !symbolPattern.MatchString(response.ResultName) || !symbolPattern.MatchString(response.Entity) || len(response.Fields) < 1 || len(response.Fields) > maxCollection || response.RowCount > maxResponseRows || len(response.Columns) != len(response.Fields) || (response.Cursor != nil && len(*response.Cursor) > 16_384) {
 			return Result{}, errors.New("RiffDB driver returned an invalid packed result")
 		}
 		for index, field := range response.Fields {
@@ -1700,7 +1701,7 @@ func decodeResult(body []byte) (Result, error) {
 		return result, nil
 	}
 	var response resultResponse
-	if json.Unmarshal(body, &response) != nil || response.Type != "result" || validateValue(response.Value, 0) != nil || (response.Cursor != nil && len(*response.Cursor) > 16_384) {
+	if json.Unmarshal(body, &response) != nil || response.Type != "result" || validateValueWithListBound(response.Value, 0, maxResponseRows) != nil || (response.Cursor != nil && len(*response.Cursor) > 16_384) {
 		return Result{}, errors.New("RiffDB driver returned an invalid result")
 	}
 	result := Result{Value: response.Value, ApplicationHead: response.ApplicationHead, Replayed: response.Replayed}
@@ -1838,6 +1839,10 @@ func validateOperation(operation Operation, input map[string]Value) error {
 	return nil
 }
 func validateValue(value Value, depth int) error {
+	return validateValueWithListBound(value, depth, maxCollection)
+}
+
+func validateValueWithListBound(value Value, depth int, maxListItems int) error {
 	if depth > maxDepth {
 		return errors.New("RiffDB driver value exceeds its depth bound")
 	}
@@ -1922,21 +1927,21 @@ func validateValue(value Value, depth int) error {
 	case "list":
 		values, ok := value.Value.([]any)
 		if ok {
-			if len(values) > maxCollection {
+			if len(values) > maxListItems {
 				return errors.New("invalid value")
 			}
 			for _, item := range values {
 				nested, valid := valueFromDecoded(item)
-				if !valid || validateValue(nested, depth+1) != nil {
+				if !valid || validateValueWithListBound(nested, depth+1, maxListItems) != nil {
 					return errors.New("invalid value")
 				}
 			}
 		} else if typed, valid := value.Value.([]Value); valid {
-			if len(typed) > maxCollection {
+			if len(typed) > maxListItems {
 				return errors.New("invalid value")
 			}
 			for _, nested := range typed {
-				if validateValue(nested, depth+1) != nil {
+				if validateValueWithListBound(nested, depth+1, maxListItems) != nil {
 					return errors.New("invalid value")
 				}
 			}
@@ -1954,7 +1959,7 @@ func validateValue(value Value, depth int) error {
 					return errors.New("invalid value")
 				}
 				nested, valid := valueFromDecoded(item)
-				if !valid || validateValue(nested, depth+1) != nil {
+				if !valid || validateValueWithListBound(nested, depth+1, maxListItems) != nil {
 					return errors.New("invalid value")
 				}
 			}
@@ -1963,7 +1968,7 @@ func validateValue(value Value, depth int) error {
 				return errors.New("invalid value")
 			}
 			for name, nested := range typed {
-				if !symbolPattern.MatchString(name) || validateValue(nested, depth+1) != nil {
+				if !symbolPattern.MatchString(name) || validateValueWithListBound(nested, depth+1, maxListItems) != nil {
 					return errors.New("invalid value")
 				}
 			}

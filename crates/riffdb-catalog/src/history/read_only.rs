@@ -49,6 +49,11 @@ pub trait ReadOnlyCatalogHistoryEvidenceV1 {
         &mut self,
         target: &UniqueIndexTarget,
     ) -> Result<UniqueOccupancyKind, StorageError>;
+    /// Reports whether one exact secondary-index physical entry exists.
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError>;
 }
 
 /// Catalog validation of a read-only view, paired with its own exact-end token.
@@ -206,5 +211,11 @@ impl<S: StructuralEvidenceSession> ReadOnlyCatalogHistoryEvidenceV1
         target: &UniqueIndexTarget,
     ) -> Result<UniqueOccupancyKind, StorageError> {
         self.session.read_integrity_unique_occupancy(target)
+    }
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError> {
+        self.session.read_integrity_secondary_index_entry(key)
     }
 }

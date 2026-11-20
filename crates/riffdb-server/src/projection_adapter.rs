@@ -1,18 +1,21 @@
 //! Mechanical projection adapter over the shared checked catalog and storage.
 
 use std::fmt;
+use std::sync::Arc;
 
 use riffdb_catalog::{ActiveCatalogSnapshot, CatalogError, CatalogErrorKind};
 use riffdb_projection::{
-    ProjectionCoreError, ProjectionCoreErrorKind, ProjectionNotifier, ProjectionReadOutcome,
-    ProjectionReadSource, ProjectionSchemaRegistry,
+    ProjectionAsyncStep, ProjectionCoreError, ProjectionCoreErrorKind, ProjectionNotifier,
+    ProjectionReadOutcome, ProjectionReadSource, ProjectionSchemaRegistry,
+    ProjectionWaitRegistration,
 };
 use riffdb_service::{
-    BoxPortCapacityPermit, PortAdmissionError, PortFuture, ProjectionContinuation,
-    ProjectionFailure, ProjectionFailureCode, ProjectionGenerationFrontier, ProjectionLifecycle,
-    ProjectionPageFence, ProjectionPortError, ProjectionPortReady, ProjectionPortRequest,
-    ProjectionPortResult, ProjectionQueryPort, ProjectionRow, ProjectionStateFence,
-    ProjectionStatusSnapshot, ProjectionUnavailableReason, PublishedApplyMode, RequestControl,
+    BoxPortCapacityPermit, PortAdmissionError, PortCapacityPermit, PortFuture, PortReceipt,
+    ProjectionContinuation, ProjectionFailure, ProjectionFailureCode, ProjectionGenerationFrontier,
+    ProjectionLifecycle, ProjectionPageFence, ProjectionPortError, ProjectionPortReady,
+    ProjectionPortRequest, ProjectionPortResult, ProjectionQueryPort, ProjectionRow,
+    ProjectionStateFence, ProjectionStatusSnapshot, ProjectionUnavailableReason,
+    PublishedApplyMode, RequestControl, port_completion_channel,
 };
 use riffdb_storage_api::{
     CatalogRepository, CheckedProjectionSchema, ProjectionFailureCodeV1, ProjectionLifecycleV1,
@@ -20,18 +23,39 @@ use riffdb_storage_api::{
     ProjectionUnavailableReason as StorageProjectionUnavailableReason, PublishedApplyModeV1,
     StorageErrorKind,
 };
-use riffdb_types::ProjectionIdentity;
+use riffdb_types::{CommitSequence, FrontierPosition, ProjectionGeneration, ProjectionIdentity};
+use tokio::sync::Notify;
 
 use crate::port_driver::{BlockingPortDriver, BlockingPortExecutor};
 
-/// Storage-backed projection source driven by the existing bounded port driver.
+enum ProjectionStepResult {
+    Complete(ProjectionPortResult),
+    Wait {
+        registration: ProjectionWaitRegistration,
+        generation: ProjectionGeneration,
+        frontier: FrontierPosition,
+        required: CommitSequence,
+        request: Box<ProjectionPortRequest>,
+    },
+}
+
+/// Storage-backed projection source driven by the existing bounded port driver
+/// for short storage reads, releasing the blocking worker pool completely
+/// during asynchronous frontier waits.
 pub(crate) struct ServerProjectionQueryPort {
-    query: BlockingPortExecutor<ProjectionPortRequest, ProjectionPortResult, ProjectionPortError>,
+    observe_step:
+        BlockingPortExecutor<ProjectionPortRequest, ProjectionStepResult, ProjectionPortError>,
+    finish_timeout: BlockingPortExecutor<
+        (ProjectionPortRequest, CommitSequence),
+        ProjectionPortResult,
+        ProjectionPortError,
+    >,
     status: BlockingPortExecutor<
         ProjectionIdentity,
         Option<ProjectionStatusSnapshot>,
         ProjectionPortError,
     >,
+    async_wake: Arc<Notify>,
 }
 
 impl ServerProjectionQueryPort {
@@ -43,13 +67,141 @@ impl ServerProjectionQueryPort {
         notifier: ProjectionNotifier,
         driver: &BlockingPortDriver,
     ) -> Self {
-        let query_storage = storage.clone();
-        let query_notifier = notifier.clone();
-        let query = driver
-            .executor(move |request| query_projection(&query_storage, &query_notifier, request));
+        let async_wake = Arc::new(Notify::new());
+        let wake_target = Arc::clone(&async_wake);
+        let _ = notifier.set_wake_hook(Arc::new(move || {
+            wake_target.notify_waiters();
+        }));
+        let step_storage = storage.clone();
+        let step_notifier = notifier.clone();
+        let observe_step = driver.executor(move |request| {
+            observe_projection_step(&step_storage, &step_notifier, request)
+        });
+        let timeout_storage = storage.clone();
+        let timeout_notifier = notifier.clone();
+        let finish_timeout = driver.executor(move |(request, required)| {
+            finish_projection_timeout(&timeout_storage, &timeout_notifier, request, required)
+        });
         let status =
             driver.executor(move |identity| read_projection_status(&storage, &notifier, &identity));
-        Self { query, status }
+        Self {
+            observe_step,
+            finish_timeout,
+            status,
+            async_wake,
+        }
+    }
+}
+
+struct AsyncProjectionQueryPermit {
+    step_permit:
+        BoxPortCapacityPermit<ProjectionPortRequest, ProjectionStepResult, ProjectionPortError>,
+    finish_timeout: BlockingPortExecutor<
+        (ProjectionPortRequest, CommitSequence),
+        ProjectionPortResult,
+        ProjectionPortError,
+    >,
+    async_wake: Arc<Notify>,
+}
+
+impl PortCapacityPermit<ProjectionPortRequest, ProjectionPortResult, ProjectionPortError>
+    for AsyncProjectionQueryPermit
+{
+    fn submit(
+        self: Box<Self>,
+        request: ProjectionPortRequest,
+    ) -> Result<PortReceipt<ProjectionPortResult, ProjectionPortError>, PortAdmissionError> {
+        let step_receipt = self.step_permit.submit(request)?;
+        let finish_timeout = self.finish_timeout;
+        let async_wake = self.async_wake;
+        let (sender, receipt) = port_completion_channel();
+        tokio::spawn(async move {
+            let step = match step_receipt.completion().await {
+                Ok(Ok(step)) => step,
+                Ok(Err(error)) => {
+                    sender.complete(Err(error));
+                    return;
+                }
+                Err(_) => {
+                    sender.complete(Err(ProjectionPortError::Unavailable));
+                    return;
+                }
+            };
+            match step {
+                ProjectionStepResult::Complete(result) => {
+                    sender.complete(Ok(result));
+                }
+                ProjectionStepResult::Wait {
+                    registration,
+                    generation,
+                    frontier,
+                    required,
+                    request,
+                } => {
+                    let deadline = tokio::time::Instant::from_std(request.deadline());
+                    loop {
+                        let notified = async_wake.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        match registration.epoch_changed() {
+                            Ok(true) => {
+                                let identity = request.identity().clone();
+                                drop(registration);
+                                sender.complete(Ok(ProjectionPortResult::PendingObservation {
+                                    fence: ProjectionPageFence::new(identity, generation, frontier),
+                                }));
+                                return;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                drop(registration);
+                                sender.complete(Err(map_projection_error(error)));
+                                return;
+                            }
+                        }
+                        if sender.is_closed() {
+                            drop(registration);
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = sender.closed() => {
+                                drop(registration);
+                                return;
+                            }
+                            _ = tokio::time::sleep_until(deadline) => break,
+                            _ = &mut notified => continue,
+                        }
+                    }
+                    drop(registration);
+                    if sender.is_closed() {
+                        return;
+                    }
+                    let (timeout_control, _cancel) = RequestControl::new(
+                        std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    );
+                    let permit = match finish_timeout.reserve_async(&timeout_control).await {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            sender.complete(Err(ProjectionPortError::Unavailable));
+                            return;
+                        }
+                    };
+                    let final_receipt = match permit.submit((*request, required)) {
+                        Ok(receipt) => receipt,
+                        Err(_) => {
+                            sender.complete(Err(ProjectionPortError::Unavailable));
+                            return;
+                        }
+                    };
+                    match final_receipt.completion().await {
+                        Ok(result) => sender.complete(result),
+                        Err(_) => sender.complete(Err(ProjectionPortError::Unavailable)),
+                    }
+                }
+            }
+        });
+        Ok(receipt)
     }
 }
 
@@ -62,7 +214,21 @@ impl ProjectionQueryPort for ServerProjectionQueryPort {
         BoxPortCapacityPermit<ProjectionPortRequest, ProjectionPortResult, ProjectionPortError>,
         PortAdmissionError,
     > {
-        Box::pin(self.query.reserve_async(control))
+        let finish_timeout = self.finish_timeout.clone();
+        let async_wake = Arc::clone(&self.async_wake);
+        Box::pin(async move {
+            let step_permit = self.observe_step.reserve_async(control).await?;
+            Ok(Box::new(AsyncProjectionQueryPermit {
+                step_permit,
+                finish_timeout,
+                async_wake,
+            })
+                as BoxPortCapacityPermit<
+                    ProjectionPortRequest,
+                    ProjectionPortResult,
+                    ProjectionPortError,
+                >)
+        })
     }
 
     fn reserve_projection_status<'a>(
@@ -87,10 +253,61 @@ impl fmt::Debug for ServerProjectionQueryPort {
     }
 }
 
-fn query_projection<S: CatalogRepository + ProjectionQueryReader + Clone>(
+fn observe_projection_step<S: CatalogRepository + ProjectionQueryReader + Clone>(
     storage: &S,
     notifier: &ProjectionNotifier,
     request: ProjectionPortRequest,
+) -> Result<ProjectionStepResult, ProjectionPortError> {
+    let registry = active_projection_registry(storage)?;
+    notifier
+        .synchronize_registry(&registry)
+        .map_err(map_projection_error)?;
+    let schema = registry
+        .get(request.identity())
+        .cloned()
+        .ok_or(ProjectionPortError::NotFound)?;
+    let continuation = request
+        .continuation()
+        .map(|continuation| lower_continuation(&schema, &request, continuation))
+        .transpose()?;
+    let source = ProjectionReadSource::new(storage.clone(), registry, notifier.clone());
+    match source
+        .observe_step_nonblocking(
+            request.identity(),
+            request.leading_components().to_vec(),
+            request.required_sequence(),
+            request.limit().get(),
+            continuation,
+        )
+        .map_err(map_projection_error)?
+    {
+        ProjectionAsyncStep::Complete(observed) => {
+            map_query_outcome(&schema, &request, observed).map(ProjectionStepResult::Complete)
+        }
+        ProjectionAsyncStep::Wait {
+            registration,
+            generation,
+            frontier,
+        } => {
+            let required = request
+                .required_sequence()
+                .ok_or(ProjectionPortError::Integrity)?;
+            Ok(ProjectionStepResult::Wait {
+                registration,
+                generation,
+                frontier,
+                required,
+                request: Box::new(request),
+            })
+        }
+    }
+}
+
+fn finish_projection_timeout<S: CatalogRepository + ProjectionQueryReader + Clone>(
+    storage: &S,
+    notifier: &ProjectionNotifier,
+    request: ProjectionPortRequest,
+    required: CommitSequence,
 ) -> Result<ProjectionPortResult, ProjectionPortError> {
     let registry = active_projection_registry(storage)?;
     notifier
@@ -104,17 +321,14 @@ fn query_projection<S: CatalogRepository + ProjectionQueryReader + Clone>(
         .continuation()
         .map(|continuation| lower_continuation(&schema, &request, continuation))
         .transpose()?;
-    let cancellation = notifier.cancellation();
     let source = ProjectionReadSource::new(storage.clone(), registry, notifier.clone());
     let observed = source
-        .observe_after_sequence(
+        .finish_timeout_observation(
             request.identity(),
             request.leading_components().to_vec(),
-            request.required_sequence(),
-            request.deadline(),
+            required,
             request.limit().get(),
             continuation,
-            &cancellation,
         )
         .map_err(map_projection_error)?;
     map_query_outcome(&schema, &request, observed)

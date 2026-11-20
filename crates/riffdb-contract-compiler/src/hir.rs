@@ -83,9 +83,12 @@ impl HirExpressionArena {
         root: ExprId,
         enclosing_span: Span,
     ) -> Result<riffdb_contract_ir::ExpressionDependencies, CompilerDiagnostic> {
-        self.to_ir(enclosing_span)?
-            .dependencies(root)
-            .map_err(|_| CompilerDiagnostic::new(CompilerDiagnosticCode::InvalidIr, enclosing_span))
+        ExpressionArena::dependencies_from_kinds(
+            self.nodes.len(),
+            |index| self.nodes.get(index).map(|node| &node.kind),
+            root,
+        )
+        .map_err(|_| CompilerDiagnostic::new(CompilerDiagnosticCode::InvalidIr, enclosing_span))
     }
 }
 

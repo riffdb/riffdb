@@ -156,6 +156,9 @@ classify_jsonl() {
         "$error_prefix"'client"'*'}')
             FIXTURE_EXIT=1
             ;;
+        "$error_prefix"'domain"'*'}')
+            FIXTURE_EXIT=1
+            ;;
         "$error_prefix"'local"'*'}')
             if [[ "$line" == *'"code":"demo_failed"'* ]]; then
                 FIXTURE_EXIT=1

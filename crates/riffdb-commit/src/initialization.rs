@@ -331,6 +331,13 @@ mod tests {
             Err(unavailable())
         }
 
+        fn read_integrity_secondary_index_entry(
+            &mut self,
+            _key: &riffdb_types::IndexEntryKey,
+        ) -> Result<bool, StorageError> {
+            Err(unavailable())
+        }
+
         fn finish(
             self,
             _structural_end: Self::StructuralEnd,

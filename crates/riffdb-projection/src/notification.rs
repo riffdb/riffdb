@@ -25,9 +25,12 @@ struct IdentityWaitState {
     active: bool,
 }
 
+type WakeHook = Arc<dyn Fn() + Send + Sync>;
+
 struct WaitInner {
     state: Mutex<WaitState>,
     changed: Condvar,
+    wake_hook: Mutex<Option<WakeHook>>,
 }
 
 /// Process-local notifier. Durable storage remains the authority after wakeup.
@@ -65,7 +68,34 @@ impl ProjectionNotifier {
                     blocking_wait_cycles: 0,
                 }),
                 changed: Condvar::new(),
+                wake_hook: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Installs an optional process-local wake hook fired on every durable
+    /// epoch change or retirement (for example, to wake async runtime waiters).
+    pub fn set_wake_hook(
+        &self,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), ProjectionCoreError> {
+        let mut guard = self
+            .inner
+            .wake_hook
+            .lock()
+            .map_err(|_| ProjectionCoreError::new(ProjectionCoreErrorKind::Integrity))?;
+        *guard = Some(hook);
+        Ok(())
+    }
+
+    fn wake_all(&self) {
+        self.inner.changed.notify_all();
+        if let Ok(guard) = self.inner.wake_hook.lock()
+            && let Some(hook) = guard.as_ref()
+        {
+            let hook = Arc::clone(hook);
+            drop(guard);
+            hook();
         }
     }
 
@@ -143,7 +173,7 @@ impl ProjectionNotifier {
         }
         drop(state);
         if retired != 0 {
-            self.inner.changed.notify_all();
+            self.wake_all();
         }
         Ok(ProjectionRegistrySync { added, retired })
     }
@@ -195,7 +225,7 @@ impl ProjectionNotifier {
             .checked_add(1)
             .ok_or_else(|| ProjectionCoreError::new(ProjectionCoreErrorKind::Integrity))?;
         drop(state);
-        self.inner.changed.notify_all();
+        self.wake_all();
         Ok(())
     }
 
@@ -286,7 +316,7 @@ impl ProjectionWaitCancellation {
         let state = self.notifier.lock_state()?;
         self.cancelled.store(true, Ordering::Release);
         drop(state);
-        self.notifier.inner.changed.notify_all();
+        self.notifier.wake_all();
         Ok(())
     }
 
@@ -316,6 +346,17 @@ pub struct ProjectionWaitRegistration {
 }
 
 impl ProjectionWaitRegistration {
+    /// Non-blocking check reporting whether this identity's epoch has advanced
+    /// or been retired since registration.
+    pub fn epoch_changed(&self) -> Result<bool, ProjectionCoreError> {
+        let state = self.notifier.lock_state()?;
+        let current = state
+            .identities
+            .get(&self.identity)
+            .map_or(0, |tracked| tracked.epoch);
+        Ok(current != self.observed_epoch)
+    }
+
     /// Blocks until the identity epoch changes or the absolute deadline elapses.
     ///
     /// The caller must reauthorize and reread one complete storage snapshot after

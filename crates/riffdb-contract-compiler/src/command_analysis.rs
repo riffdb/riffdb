@@ -502,6 +502,7 @@ fn validate_command(
             }
         }
     }
+    let effect_paths = command_effect_paths(command);
     for binding in command.bindings.iter().filter(|binding| {
         matches!(
             binding.mode,
@@ -512,8 +513,8 @@ fn validate_command(
             .workflows
             .iter()
             .any(|workflow| workflow.entity_id == binding.entity_id && workflow.lease.is_some());
-        let all_paths_fence = command_effect_paths(command)
-            .into_iter()
+        let all_paths_fence = effect_paths
+            .iter()
             .filter(|path| path.active_bindings.contains(&binding.id))
             .all(|path| {
                 path.effects.iter().any(|effect| {

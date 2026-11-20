@@ -205,7 +205,7 @@ fn stateful_provisioning_redeploy_live_reload_and_restart_lifecycle() -> TestRes
     assert_eq!(fs::symlink_metadata(&op_cred)?.ino(), original_op_ino);
 
     let conflict_cred = creds_dir.join("operator-conflict.credential");
-    let conflict_json = run_cli_json(
+    let conflict = run_cli(
         &bins.riffdb,
         work.path(),
         &[
@@ -224,8 +224,15 @@ fn stateful_provisioning_redeploy_live_reload_and_restart_lifecycle() -> TestRes
             path_str(&conflict_cred)?,
         ],
     )?;
-    assert_eq!(conflict_json["ok"], true);
-    assert_eq!(conflict_json["result"]["status"], "bootstrap_conflict");
+    assert_eq!(conflict.status.code(), Some(1));
+    let conflict_json: Value = serde_json::from_slice(&conflict.stdout)?;
+    assert_eq!(conflict_json["ok"], false);
+    assert_eq!(conflict_json["error"]["type"], "domain");
+    assert_eq!(conflict_json["error"]["code"], "bootstrap_conflict");
+    assert_eq!(
+        conflict_json["error"]["details"]["status"],
+        "bootstrap_conflict"
+    );
     assert_eq!(fs::read(&op_cred)?, original_op_bytes);
 
     // 4. Pre-validation & pre-connect failures with --force preserve the existing working credential.

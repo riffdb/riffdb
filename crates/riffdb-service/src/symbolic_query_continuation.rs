@@ -449,31 +449,48 @@ pub(crate) fn execute_projected_table_page<'a>(
         ),
         QueryRowLimit::CandidateComplete { maximum } => (None, u32::from(*maximum)),
     };
-    let (candidate_rows, application_head, epoch_key, epoch, retained_snapshot) =
+    enum ProjectedRowsSource {
+        Retained(Arc<crate::cursor::RetainedProjectedTableSnapshotV1>),
+        Fresh {
+            candidate_rows: Vec<riffdb_query_executor::QueryRow>,
+            application_head: u64,
+            epoch_key: String,
+            epoch: u64,
+            policy_candidates: Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
+        },
+    }
+    let rows_source =
         if let Some(retained) = prior.and_then(TokenizedTextCursorState::projected_snapshot) {
-            (
-                retained.candidate_rows.clone(),
-                retained.application_head,
-                retained.epoch_key.clone(),
-                retained.epoch,
-                Some(Arc::clone(retained)),
-            )
+            ProjectedRowsSource::Retained(Arc::clone(retained))
         } else {
-            let retained = Arc::new(crate::cursor::RetainedProjectedTableSnapshotV1 {
-                candidate_rows: candidate_rows.clone(),
-                application_head,
-                epoch_key: epoch_key.clone(),
-                epoch,
-                policy_candidates,
-            });
-            (
+            ProjectedRowsSource::Fresh {
                 candidate_rows,
                 application_head,
                 epoch_key,
                 epoch,
-                Some(retained),
-            )
+                policy_candidates,
+            }
         };
+    let (candidate_rows_ref, application_head, epoch_key_ref, epoch) = match &rows_source {
+        ProjectedRowsSource::Retained(retained) => (
+            retained.candidate_rows.as_slice(),
+            retained.application_head,
+            retained.epoch_key.as_str(),
+            retained.epoch,
+        ),
+        ProjectedRowsSource::Fresh {
+            candidate_rows,
+            application_head,
+            epoch_key,
+            epoch,
+            ..
+        } => (
+            candidate_rows.as_slice(),
+            *application_head,
+            epoch_key.as_str(),
+            *epoch,
+        ),
+    };
     let prior_offset = prior.map_or(0, TokenizedTextCursorState::next_offset);
     let digest = *plan_hash.as_bytes();
     let commit_epoch = CommitSequence::new(epoch.max(1))
@@ -515,9 +532,9 @@ pub(crate) fn execute_projected_table_page<'a>(
     let snapshot = riffdb_query_executor::execute_projected_table_rows(
         program,
         &adjusted_params,
-        candidate_rows,
+        candidate_rows_ref,
         application_head,
-        epoch_key,
+        epoch_key_ref.to_owned(),
         epoch,
     )
     .map_err(|error| execution_failure(service, OPERATION, error))?;
@@ -542,6 +559,22 @@ pub(crate) fn execute_projected_table_page<'a>(
     }
     let next_offset = prior_offset.saturating_add(returned);
     let cursor_guard = if has_more {
+        let retained_snapshot = match rows_source {
+            ProjectedRowsSource::Retained(retained) => Some(retained),
+            ProjectedRowsSource::Fresh {
+                candidate_rows,
+                application_head,
+                epoch_key,
+                epoch,
+                policy_candidates,
+            } => Some(Arc::new(crate::cursor::RetainedProjectedTableSnapshotV1 {
+                candidate_rows,
+                application_head,
+                epoch_key,
+                epoch,
+                policy_candidates,
+            })),
+        };
         match service.cursors.register_tokenized_text_unpublished(
             context.principal().principal_id(),
             cursor_lookup,
@@ -974,7 +1007,7 @@ query QuerySpanAnalytics(
         let event_snapshot = riffdb_query_executor::execute_projected_table_rows(
             event_program,
             &event_params,
-            event_candidates,
+            &event_candidates,
             42,
             "HourlyModelRollup".to_owned(),
             42,
@@ -1080,7 +1113,7 @@ query QuerySpanAnalytics(
         let col_snapshot = riffdb_query_executor::execute_projected_table_rows(
             col_program,
             &col_params,
-            col_candidates,
+            &col_candidates,
             55,
             "SpanAnalytics".to_owned(),
             55,

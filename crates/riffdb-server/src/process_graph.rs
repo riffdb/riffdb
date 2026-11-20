@@ -636,10 +636,14 @@ impl ProductionGraphBuilder {
             Arc::new(ProductionEventLeaseTokenSource);
         let hosted_request_ids = identifiers.request_ids();
         let incident_ids: Arc<dyn IncidentIdSource> = Arc::new(identifiers.incident_ids());
-        let observability = Arc::new(
-            Observability::new_production(Arc::clone(&incident_ids))
-                .map_err(ProductionGraphBuildError::Observability)?,
-        );
+        let observability = match Observability::new_production(Arc::clone(&incident_ids)) {
+            Ok(observability) => Arc::new(observability),
+            Err(source) => {
+                let _ = notifications.shutdown();
+                let _ = blocking.shutdown_and_drain();
+                return Err(ProductionGraphBuildError::Observability(source));
+            }
+        };
         for component in [
             AuthoritativeComponent::Storage,
             AuthoritativeComponent::Catalog,
@@ -1041,8 +1045,22 @@ impl ProductionGraphBuilder {
                 );
                 if record.attempt().request().lossless_switchover() {
                     let (_, bytes) =
-                        riffdb_storage_redb::encode_committed_promotion_anchor_receipt(&record)
-                            .map_err(|_| ProductionGraphBuildError::CurrentView)?;
+                        match riffdb_storage_redb::encode_committed_promotion_anchor_receipt(
+                            &record,
+                        ) {
+                            Ok(encoded) => encoded,
+                            Err(_) => {
+                                let _ = cleanup_unpublished_graph(
+                                    exact_worker,
+                                    columnar_worker,
+                                    projection_worker,
+                                    coordinator,
+                                    blocking,
+                                    &notifications,
+                                );
+                                return Err(ProductionGraphBuildError::CurrentView);
+                            }
+                        };
                     svc = svc.with_handoff_promotion_receipt(bytes);
                 }
                 Some(Arc::new(svc) as Arc<dyn riffdb_service::FollowerPromotionApplication>)
@@ -1183,7 +1201,7 @@ impl ProductionGraphBuilder {
         let hosted_service: Arc<dyn ApplicationService> =
             Arc::new(LifecycleApplicationService::new(lifecycle_for_hosted));
 
-        let saga_worker = match crate::saga_worker::RunningSagaWorker::start(
+        let mut saga_worker = match crate::saga_worker::RunningSagaWorker::start(
             storage.clone(),
             saga_service,
             saga_clock,
@@ -1205,14 +1223,14 @@ impl ProductionGraphBuilder {
                 return Err(ProductionGraphBuildError::SagaWorker { source, cleanup });
             }
         };
-        let archive_workers = crate::archive_worker::RunningArchiveWorkers::start(
+        let mut archive_workers = crate::archive_worker::RunningArchiveWorkers::start(
             archives,
             backup_root,
             archive_publications,
             archive_engine_custody,
         );
         archive_workers.register_status(&archive_status);
-        let registration_worker =
+        let mut registration_worker =
             crate::replication_registration_worker::RunningRegistrationMaintenance::start(
                 registration_publications,
                 coordinator.control_plane_executor(),
@@ -1221,41 +1239,111 @@ impl ProductionGraphBuilder {
         // background scrub driving the complete exact-end validation over a
         // least-authority MVCC reader. It holds no mutation lease, advances
         // under its rows-per-step bound, and is cancelled by shutdown.
-        let (scrub_worker, retention_validation_inputs) = {
-            let capability_inventory = riffdb_storage_api::ReadableCapabilityDigestInventory::new(
-                capability_keys
-                    .readable_key_ids()
-                    .map(ReadableDigestKey::v1)
-                    .collect(),
-            )
-            .map_err(ProductionGraphBuildError::ReadableIdempotencyDigests)?;
+        let (mut scrub_worker, retention_validation_inputs) = {
+            let capability_inventory =
+                match riffdb_storage_api::ReadableCapabilityDigestInventory::new(
+                    capability_keys
+                        .readable_key_ids()
+                        .map(ReadableDigestKey::v1)
+                        .collect(),
+                ) {
+                    Ok(inventory) => inventory,
+                    Err(source) => {
+                        lifecycle.stop();
+                        registration_worker.shutdown();
+                        saga_worker.shutdown();
+                        archive_workers.shutdown();
+                        let _ = cleanup_unpublished_graph(
+                            exact_worker,
+                            columnar_worker,
+                            projection_worker,
+                            coordinator,
+                            blocking,
+                            &notifications,
+                        );
+                        return Err(ProductionGraphBuildError::ReadableIdempotencyDigests(
+                            source,
+                        ));
+                    }
+                };
             let scrub_inputs = riffdb_storage_api::StartupValidationInputs::new(
                 scrub_authorization_time,
                 capability_inventory,
                 scrub_idempotency_digests,
             );
-            let worker = crate::scrub_worker::RunningScrubWorker::start(
+            let worker = match crate::scrub_worker::RunningScrubWorker::start(
                 storage.shared_read_ports(),
                 scrub_inputs.clone(),
                 scrub_status,
                 scrub_failure,
-            )
-            .map_err(|_| ProductionGraphBuildError::CurrentView)?;
+            ) {
+                Ok(worker) => worker,
+                Err(_) => {
+                    lifecycle.stop();
+                    registration_worker.shutdown();
+                    saga_worker.shutdown();
+                    archive_workers.shutdown();
+                    let _ = cleanup_unpublished_graph(
+                        exact_worker,
+                        columnar_worker,
+                        projection_worker,
+                        coordinator,
+                        blocking,
+                        &notifications,
+                    );
+                    return Err(ProductionGraphBuildError::CurrentView);
+                }
+            };
             (worker, scrub_inputs)
         };
         // ADR-0182 sections 6 and 7: the online retention lane, driven only
         // by this database's configuration. Its handle runs retention steps
         // and nothing else, each one queued on the sole ordered writer.
-        let retention_lane = crate::retention_worker::RunningRetentionLane::start_with_columnar(
-            retention,
-            storage
-                .online_retention_lane()
-                .map_err(|_| ProductionGraphBuildError::CurrentView)?,
-            retention_failure,
-            retention_validation_inputs,
-            Some(retention_columnar_runtime),
-        )
-        .map_err(|_| ProductionGraphBuildError::CurrentView)?;
+        let online_retention_lane = match storage.online_retention_lane() {
+            Ok(lane) => lane,
+            Err(_) => {
+                lifecycle.stop();
+                let _ = scrub_worker.shutdown();
+                registration_worker.shutdown();
+                saga_worker.shutdown();
+                archive_workers.shutdown();
+                let _ = cleanup_unpublished_graph(
+                    exact_worker,
+                    columnar_worker,
+                    projection_worker,
+                    coordinator,
+                    blocking,
+                    &notifications,
+                );
+                return Err(ProductionGraphBuildError::CurrentView);
+            }
+        };
+        let retention_lane =
+            match crate::retention_worker::RunningRetentionLane::start_with_columnar(
+                retention,
+                online_retention_lane,
+                retention_failure,
+                retention_validation_inputs,
+                Some(retention_columnar_runtime),
+            ) {
+                Ok(lane) => lane,
+                Err(_) => {
+                    lifecycle.stop();
+                    let _ = scrub_worker.shutdown();
+                    registration_worker.shutdown();
+                    saga_worker.shutdown();
+                    archive_workers.shutdown();
+                    let _ = cleanup_unpublished_graph(
+                        exact_worker,
+                        columnar_worker,
+                        projection_worker,
+                        coordinator,
+                        blocking,
+                        &notifications,
+                    );
+                    return Err(ProductionGraphBuildError::CurrentView);
+                }
+            };
         let outbox_worker = outbox_destination.map(|config| {
             crate::outbox_worker::RunningLocalOutbox::start(
                 config,
@@ -1404,6 +1492,50 @@ struct QuiescedCutoverState {
     projection: Option<ProjectionWorkerShutdownError>,
     notification_failed: bool,
     coordinator: Option<CoordinatorShutdownError>,
+}
+
+impl Drop for RunningProductionGraph {
+    fn drop(&mut self) {
+        if self.exact_worker.is_none()
+            && self.columnar_worker.is_none()
+            && self.projection_worker.is_none()
+            && self.coordinator.is_none()
+            && self.blocking.is_none()
+        {
+            return;
+        }
+        self.lifecycle.stop();
+        self.notify_replication_unavailable();
+        if let Some(monitor) = self.lease_monitor.take() {
+            monitor.abort();
+        }
+        if let Some(worker) = &mut self.outbox_worker {
+            worker.shutdown();
+        }
+        let _ = self.retention_lane.shutdown();
+        let _ = self.scrub_worker.shutdown();
+        drop(self.raw_service.take());
+        self.registration_worker.shutdown();
+        self.saga_worker.shutdown();
+        self.archive_workers.shutdown();
+        if let Some(worker) = self.exact_worker.take() {
+            let _ = worker.shutdown();
+        }
+        if let Some(worker) = self.columnar_worker.take() {
+            let _ = worker.shutdown();
+        }
+        if let Some(worker) = self.projection_worker.take() {
+            let _ = worker.shutdown();
+        }
+        let _ = self.notifications.shutdown();
+        if let Some(coordinator) = self.coordinator.take() {
+            let _ = coordinator.shutdown();
+        }
+        if let Some(blocking) = self.blocking.take() {
+            let _ = blocking.shutdown_and_drain();
+        }
+        self.telemetry_exporter.shutdown();
+    }
 }
 
 impl RunningProductionGraph {
@@ -2556,7 +2688,7 @@ mod tests {
             "SharedRedbOperationalPorts::new(",
             "BlockingPortDriver::with_limits(",
             "FirstCommitNotificationHub::from_retained_application_sequence(",
-            "Observability::new(",
+            "Observability::new_production(",
             "ShardedConflictManager::with_observer(",
             "RunningCommandCoordinator::start_with_telemetry(",
             "RunningProjectionWorker::start(",

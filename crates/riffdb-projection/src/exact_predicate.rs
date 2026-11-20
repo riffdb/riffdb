@@ -642,6 +642,10 @@ impl ExactPredicatePartitionIndexV4 {
         mutations: &[ExactPredicateIndexMutationV1],
     ) -> Result<(), ExactPredicateProviderErrorV1> {
         let next_binding = self.binding.advanced(epoch)?;
+        if mutations.is_empty() {
+            self.binding = next_binding;
+            return Ok(());
+        }
         let profiles = referenced_profiles(&self.program)?;
         let max_candidates = usize::try_from(self.program.provider_requirement().max_candidates())
             .map_err(|_| ExactPredicateProviderErrorV1::BoundExceeded)?;
@@ -946,6 +950,10 @@ impl ExactPredicatePartitionIndexV5 {
         mutations: &[ExactPredicateIndexMutationV1],
     ) -> Result<(), ExactPredicateProviderErrorV1> {
         let next_binding = self.binding.advanced(epoch)?;
+        if mutations.is_empty() {
+            self.binding = next_binding;
+            return Ok(());
+        }
         let profiles = referenced_profiles_v2(&self.program)?;
         let max_candidates = usize::try_from(self.program.provider_requirement().max_candidates())
             .map_err(|_| ExactPredicateProviderErrorV1::BoundExceeded)?;

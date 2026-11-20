@@ -830,7 +830,7 @@ class AsyncWoodpeckerSchedulerReactiveClient(AsyncWoodpeckerSchedulerClient):
         encoded = encode_reactive_record(parameters, PipelineTransitions_PARAMETER_SCHEMA)
         return await self._transport._negative_acknowledge_event(reactive_module_hash=PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="PipelineTransitions", parameters=encoded, consumer_name=consumer_name, event_id=delivery.event_id, lease_token=delivery.lease_token, history_incarnation=delivery.history_incarnation, retry_delay_nanos=retry_delay_nanos)
 
-    async def seek_pipeline_transitions(self, parameters: PipelineTransitionsParams, consumer_name: str, checkpoint: str = "before-first") -> str:
+    async def seek_pipeline_transitions(self, parameters: PipelineTransitionsParams, consumer_name: str, checkpoint: str) -> str:
         encoded = encode_reactive_record(parameters, PipelineTransitions_PARAMETER_SCHEMA)
         return await self._transport._seek_event_consumer(reactive_module_hash=PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="PipelineTransitions", parameters=encoded, consumer_name=consumer_name, checkpoint=checkpoint)
 

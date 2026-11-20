@@ -1,1 +1,1 @@
-{"schema":"riffdb.cli.output/v1","command":"contract.deploy","ok":true,"result":{"status":"bundle_conflict"}}
+{"schema":"riffdb.cli.output/v1","command":"contract.deploy","ok":false,"error":{"type":"domain","code":"bundle_conflict","message":"contract bundle conflicts with the active deployment","details":{"status":"bundle_conflict"}}}

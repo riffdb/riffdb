@@ -279,6 +279,67 @@ pub(crate) fn success<T: Serialize>(
     terminal
 }
 
+#[derive(Serialize)]
+struct DomainError<'a, T: Serialize> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    code: &'a str,
+    message: &'a str,
+    details: &'a T,
+}
+
+const fn domain_failure_message(code: &str) -> &'static str {
+    match code.as_bytes() {
+        b"invalid_syntax" => "contract source contains syntax diagnostics",
+        b"invalid_semantic" => "contract source contains semantic diagnostics",
+        b"incompatible_candidate" => "contract candidate is incompatible with the active contract",
+        b"migration_required" => "contract deployment requires a migration",
+        b"expected_version_mismatch" => {
+            "active contract version does not match the expected version"
+        }
+        b"bundle_conflict" => "contract bundle conflicts with the active deployment",
+        b"expected_application_identity_mismatch" => {
+            "application identity does not match the expected identity"
+        }
+        b"wait_timed_out" => "projection wait timed out before reaching the required frontier",
+        b"degraded" => "projection is degraded",
+        b"invalid" => "request or target state is invalid",
+        b"lagging" => "projection is lagging behind the required frontier",
+        b"building" => "projection is still building",
+        b"rebuilding" => "projection is rebuilding",
+        b"bootstrap_conflict" => {
+            "capability bootstrap has already been completed with different parameters"
+        }
+        b"capability_id_conflict" => {
+            "capability identifier already exists with different parameters"
+        }
+        b"capability_not_found" => "capability was not found",
+        _ => "command failed with a domain error",
+    }
+}
+
+pub(crate) fn domain_failure<T: Serialize>(
+    command: CommandIdentity,
+    code: &'static str,
+    details: &T,
+) -> Terminal {
+    let message = domain_failure_message(code);
+    let human = format!("{}: {code}: {message}", command.as_str());
+    Terminal::new(
+        command,
+        false,
+        &DomainError {
+            kind: "domain",
+            code,
+            message,
+            details,
+        },
+        human,
+        true,
+        1,
+    )
+}
+
 pub(crate) fn local_error(
     command: CommandIdentity,
     code: &'static str,
@@ -643,7 +704,7 @@ pub(crate) fn render_compilation_diagnostics(
 ) -> Terminal {
     use v1::compilation_diagnostics::Diagnostics;
     match diagnostics.diagnostics.as_ref() {
-        Some(Diagnostics::Syntax(list)) => success(
+        Some(Diagnostics::Syntax(list)) => domain_failure(
             command,
             "invalid_syntax",
             &SyntaxResult {
@@ -651,7 +712,7 @@ pub(crate) fn render_compilation_diagnostics(
                 diagnostics: SyntaxDiagnostics(&list.diagnostics),
             },
         ),
-        Some(Diagnostics::Semantic(list)) => success(
+        Some(Diagnostics::Semantic(list)) => domain_failure(
             command,
             "invalid_semantic",
             &SemanticResult {
@@ -685,7 +746,7 @@ pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> T
         Some(Result::InvalidSource(diagnostics)) => {
             render_compilation_diagnostics(CommandIdentity::ContractDeploy, diagnostics)
         }
-        Some(Result::IncompatibleCandidate(contract)) => success(
+        Some(Result::IncompatibleCandidate(contract)) => domain_failure(
             CommandIdentity::ContractDeploy,
             "incompatible_candidate",
             &IncompatibleContractResult {
@@ -693,7 +754,7 @@ pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> T
                 contract: ContractDescriptorWithCompatibilityDto(contract),
             },
         ),
-        Some(Result::MigrationRequired(contract)) => success(
+        Some(Result::MigrationRequired(contract)) => domain_failure(
             CommandIdentity::ContractDeploy,
             "migration_required",
             &IncompatibleContractResult {
@@ -701,7 +762,7 @@ pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> T
                 contract: ContractDescriptorWithCompatibilityDto(contract),
             },
         ),
-        Some(Result::ExpectedActiveVersionMismatch(mismatch)) => success(
+        Some(Result::ExpectedActiveVersionMismatch(mismatch)) => domain_failure(
             CommandIdentity::ContractDeploy,
             "expected_version_mismatch",
             &ExpectedVersionMismatch {
@@ -711,14 +772,14 @@ pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> T
                     .map(|value| value.to_string()),
             },
         ),
-        Some(Result::BundleConflict(_)) => success(
+        Some(Result::BundleConflict(_)) => domain_failure(
             CommandIdentity::ContractDeploy,
             "bundle_conflict",
             &StatusResult {
                 status: "bundle_conflict",
             },
         ),
-        Some(Result::ExpectedApplicationIdentityMismatch(_)) => success(
+        Some(Result::ExpectedApplicationIdentityMismatch(_)) => domain_failure(
             CommandIdentity::ContractDeploy,
             "expected_application_identity_mismatch",
             &StatusResult {
@@ -869,7 +930,7 @@ pub(crate) fn render_projection(response: &v1::QueryProjectionResponse) -> Termi
             )
         }
         Some(Result::WaitTimedOut(timeout)) => match timeout.current.as_ref() {
-            Some(current) => success(
+            Some(current) => domain_failure(
                 CommandIdentity::ProjectionQuery,
                 "wait_timed_out",
                 &ProjectionWait {
@@ -886,7 +947,7 @@ pub(crate) fn render_projection(response: &v1::QueryProjectionResponse) -> Termi
             else {
                 return rendering_failure(CommandIdentity::ProjectionQuery);
             };
-            success(
+            domain_failure(
                 CommandIdentity::ProjectionQuery,
                 "degraded",
                 &ProjectionDegraded {
@@ -897,7 +958,7 @@ pub(crate) fn render_projection(response: &v1::QueryProjectionResponse) -> Termi
             )
         }
         Some(Result::Invalid(invalid)) => match projection_failure(invalid.reason) {
-            Some(reason) => success(
+            Some(reason) => domain_failure(
                 CommandIdentity::ProjectionQuery,
                 "invalid",
                 &ProjectionInvalid {
@@ -939,7 +1000,7 @@ pub(crate) fn render_bootstrap(
                 bearer_retained,
             },
         ),
-        Some(BootstrapResult::BootstrapConflict(_)) => success(
+        Some(BootstrapResult::BootstrapConflict(_)) => domain_failure(
             CommandIdentity::CapabilityBootstrap,
             "bootstrap_conflict",
             &StatusResult {
@@ -998,7 +1059,7 @@ pub(crate) fn render_normal_create(
                 identity: CapabilityIdentityDto(identity),
             },
         ),
-        NormalCreateDisposition::Conflict => success(
+        NormalCreateDisposition::Conflict => domain_failure(
             command,
             "capability_id_conflict",
             &StatusResult {
@@ -1030,7 +1091,7 @@ pub(crate) fn render_revoke(
                 transition: CapabilityTransitionDto(transition),
             },
         ),
-        Some(Result::CapabilityNotFound(_)) => success(
+        Some(Result::CapabilityNotFound(_)) => domain_failure(
             command,
             "capability_not_found",
             &StatusResult {
@@ -4027,12 +4088,24 @@ mod tests {
     fn every_result_branch_matches_its_accepted_golden() {
         for name in RESULT_FIXTURES {
             let (bytes, document) = fixture(name);
-            let terminal = result_terminal(name, &document["result"]);
+            let payload = if document["ok"] == true {
+                &document["result"]
+            } else {
+                &document["error"]["details"]
+            };
+            let terminal = result_terminal(name, payload);
             assert_eq!(
                 terminal.json_bytes().expect("result renders"),
                 bytes,
                 "{name}"
             );
+            if document["ok"] == true {
+                assert_eq!(terminal.exit, 0, "{name}");
+                assert!(!terminal.failed, "{name}");
+            } else {
+                assert_eq!(terminal.exit, 1, "{name}");
+                assert!(terminal.failed, "{name}");
+            }
         }
     }
 
@@ -4535,7 +4608,8 @@ mod tests {
         let code = error["code"].as_str().expect("error code");
         if kind == "uncertain" || code == "outcome_unknown" {
             3
-        } else if kind == "public" || kind == "client" || code == "demo_failed" {
+        } else if kind == "public" || kind == "client" || kind == "domain" || code == "demo_failed"
+        {
             1
         } else {
             2

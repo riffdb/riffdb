@@ -1,1 +1,1 @@
-{"schema":"riffdb.cli.output/v1","command":"projection.query","ok":true,"result":{"status":"invalid","reason":"projection_state_integrity"}}
+{"schema":"riffdb.cli.output/v1","command":"projection.query","ok":false,"error":{"type":"domain","code":"invalid","message":"request or target state is invalid","details":{"status":"invalid","reason":"projection_state_integrity"}}}

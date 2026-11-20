@@ -181,6 +181,10 @@ impl ExactTextPartitionIndexV1 {
         if self.frontier.is_some_and(|frontier| epoch <= frontier) {
             return Err(ExactTextProviderErrorV1::NonAdvancingEpoch);
         }
+        if mutations.is_empty() {
+            self.frontier = Some(epoch);
+            return Ok(());
+        }
         let mut unique = BTreeSet::new();
         if mutations
             .iter()
@@ -629,6 +633,9 @@ impl ExactTextPartitionIndexV2 {
         epoch: CommitSequence,
         mutations: &[ExactTextIndexMutationV2],
     ) -> Result<(), ExactTextProviderErrorV1> {
+        if mutations.is_empty() {
+            return self.index.apply(epoch, &[]);
+        }
         let mut inner = Vec::with_capacity(mutations.len());
         let mut seen = BTreeMap::<EntityKeyHash, &EntityKey>::new();
         for mutation in mutations {
@@ -1022,6 +1029,9 @@ impl ExactTextPartitionIndexV3 {
         epoch: CommitSequence,
         mutations: &[ExactTextIndexMutationV3],
     ) -> Result<(), ExactTextProviderErrorV1> {
+        if mutations.is_empty() {
+            return self.base.apply(epoch, &[]);
+        }
         if mutations.len() > MAX_EXACT_TEXT_ROWS_PER_PARTITION_V1 * 2 {
             return Err(ExactTextProviderErrorV1::PartitionRowLimit);
         }

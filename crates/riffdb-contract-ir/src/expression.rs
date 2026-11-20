@@ -335,18 +335,34 @@ impl ExpressionArena {
 
     /// Computes the transitive dependency categories of one expression.
     pub fn dependencies(&self, id: ExprId) -> Result<ExpressionDependencies, IrValidationError> {
+        Self::dependencies_from_kinds(
+            self.nodes.len(),
+            |index| self.nodes.get(index).map(|node| &node.kind),
+            id,
+        )
+    }
+
+    /// Computes transitive dependency categories over any DAG-indexed slice of
+    /// [`ExpressionKind`] nodes without constructing an intermediate arena.
+    pub fn dependencies_from_kinds<'a>(
+        node_count: usize,
+        kind_at: impl Fn(usize) -> Option<&'a ExpressionKind>,
+        id: ExprId,
+    ) -> Result<ExpressionDependencies, IrValidationError> {
         let target = id.get() as usize;
-        if target >= self.nodes.len() {
+        if target >= node_count {
             return Err(IrValidationError::InvalidReference { kind: "expression" });
         }
         let mut result = ExpressionDependencies::default();
-        let mut needed = vec![false; target + 1];
-        needed[target] = true;
-        for index in (0..=target).rev() {
-            if !needed[index] {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![target];
+        while let Some(index) = stack.pop() {
+            if !visited.insert(index) {
                 continue;
             }
-            match &self.nodes[index].kind {
+            let kind =
+                kind_at(index).ok_or(IrValidationError::InvalidReference { kind: "expression" })?;
+            match kind {
                 ExpressionKind::Constant(_) => {}
                 ExpressionKind::InputField(field) => {
                     result.input_fields.insert(*field);
@@ -378,10 +394,21 @@ impl ExpressionArena {
                 }
                 ExpressionKind::TransactionTime => result.transaction_time = true,
                 ExpressionKind::TransactionDate => result.transaction_date = true,
-                ExpressionKind::Unary { operand, .. } => needed[operand.get() as usize] = true,
+                ExpressionKind::Unary { operand, .. } => {
+                    let child = operand.get() as usize;
+                    if child >= index {
+                        return Err(IrValidationError::InvalidReference { kind: "expression" });
+                    }
+                    stack.push(child);
+                }
                 ExpressionKind::Binary { left, right, .. } => {
-                    needed[left.get() as usize] = true;
-                    needed[right.get() as usize] = true;
+                    let left_index = left.get() as usize;
+                    let right_index = right.get() as usize;
+                    if left_index >= index || right_index >= index {
+                        return Err(IrValidationError::InvalidReference { kind: "expression" });
+                    }
+                    stack.push(left_index);
+                    stack.push(right_index);
                 }
             }
         }

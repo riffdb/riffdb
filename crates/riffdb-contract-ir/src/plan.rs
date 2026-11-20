@@ -2835,6 +2835,7 @@ fn validate_command_decisions(
         Instruction::Return(outcome) => outcome.clone(),
         _ => unreachable!("validated decision command terminal return"),
     };
+    let initial_fields = initial_binding_fields(bindings, schema);
     for decision in decisions {
         for arm in decision.when_arms() {
             let dependencies = arena.dependencies(arm.predicate())?;
@@ -2916,7 +2917,7 @@ fn validate_command_decisions(
                             field.expression(),
                             bindings,
                             schema,
-                            &initial_binding_fields(bindings, schema),
+                            &initial_fields,
                         )?;
                     }
                 }
@@ -2927,7 +2928,7 @@ fn validate_command_decisions(
                             field.expression(),
                             bindings,
                             schema,
-                            &initial_binding_fields(bindings, schema),
+                            &initial_fields,
                         )?;
                     }
                 }

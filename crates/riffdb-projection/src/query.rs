@@ -14,7 +14,8 @@ use riffdb_types::{
 
 use crate::{
     ProjectionCoreError, ProjectionCoreErrorKind, ProjectionNotifier, ProjectionSchemaRegistry,
-    ProjectionWaitCancellation, ProjectionWake, RegisteredProjectionObservation,
+    ProjectionWaitCancellation, ProjectionWaitRegistration, ProjectionWake,
+    RegisteredProjectionObservation,
 };
 
 /// One bounded lower projection observation between service policy safe points.
@@ -127,7 +128,96 @@ where
             .query_projection(&request)
             .map_err(ProjectionCoreError::from)
     }
+}
 
+/// Non-blocking step outcome for async projection waiting.
+pub enum ProjectionAsyncStep {
+    /// The observation settled without waiting.
+    Complete(ProjectionReadOutcome),
+    /// The frontier lags `required_sequence`; await notification asynchronously
+    /// using the retained registration without holding a blocking thread.
+    Wait {
+        /// Active bounded waiter registration installed before the storage read.
+        registration: ProjectionWaitRegistration,
+        /// Generation observed in the pre-wait storage snapshot.
+        generation: ProjectionGeneration,
+        /// Frontier observed in the pre-wait storage snapshot.
+        frontier: FrontierPosition,
+    },
+}
+
+impl<R: ProjectionQueryReader> ProjectionReadSource<R> {
+    /// Performs the registration and initial atomic storage read without
+    /// blocking on the condition variable when the frontier lags.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_step_nonblocking(
+        &self,
+        identity: &ProjectionIdentity,
+        leading_components: Vec<CanonicalValue>,
+        required_sequence: Option<CommitSequence>,
+        limit: NonZeroU16,
+        continuation: Option<ProjectionLowerContinuation>,
+    ) -> Result<ProjectionAsyncStep, ProjectionCoreError> {
+        let request =
+            self.query_request(identity, leading_components, None, limit, continuation)?;
+        let registration = self.notifier.register(identity.clone())?;
+        let observed = self
+            .reader
+            .query_projection(&request)
+            .map_err(ProjectionCoreError::from)?;
+        let Some(required) = required_sequence else {
+            return Ok(ProjectionAsyncStep::Complete(map_complete_observation(
+                observed,
+            )));
+        };
+        let ProjectionQueryResult::Ready {
+            generation,
+            frontier,
+            rows,
+            next,
+        } = observed
+        else {
+            return Ok(ProjectionAsyncStep::Complete(map_complete_observation(
+                observed,
+            )));
+        };
+        if frontier >= FrontierPosition::AppliedThrough(required) {
+            return Ok(ProjectionAsyncStep::Complete(
+                ProjectionReadOutcome::Ready {
+                    generation,
+                    frontier,
+                    rows,
+                    next,
+                },
+            ));
+        }
+        Ok(ProjectionAsyncStep::Wait {
+            registration,
+            generation,
+            frontier,
+        })
+    }
+
+    /// Performs the single final atomic reread after an async wait deadline elapses.
+    pub fn finish_timeout_observation(
+        &self,
+        identity: &ProjectionIdentity,
+        leading_components: Vec<CanonicalValue>,
+        required_sequence: CommitSequence,
+        limit: NonZeroU16,
+        continuation: Option<ProjectionLowerContinuation>,
+    ) -> Result<ProjectionReadOutcome, ProjectionCoreError> {
+        let request =
+            self.query_request(identity, leading_components, None, limit, continuation)?;
+        let final_observed = self
+            .reader
+            .query_projection(&request)
+            .map_err(ProjectionCoreError::from)?;
+        Ok(map_timeout_observation(required_sequence, final_observed))
+    }
+}
+
+impl<R: ProjectionQueryReader> ProjectionReadSource<R> {
     /// Performs one bounded read/wait observation for `after_sequence`.
     ///
     /// Registration precedes the first atomic storage read. A durable wake

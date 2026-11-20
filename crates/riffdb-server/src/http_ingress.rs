@@ -113,7 +113,7 @@ type DirectTlsHttpHandshake =
 
 struct DirectTlsHttpListener {
     tcp: tokio::net::TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
+    tls_identity: crate::daemon::ReloadableHttp1TlsIdentity,
     handshake_timeout: Duration,
     idle_timeout: Duration,
     pre_auth_timeout: Duration,
@@ -128,7 +128,7 @@ struct DirectTlsHttpListener {
 impl DirectTlsHttpListener {
     fn new(
         tcp: tokio::net::TcpListener,
-        acceptor: tokio_rustls::TlsAcceptor,
+        tls_identity: crate::daemon::ReloadableHttp1TlsIdentity,
         handshake_timeout: Duration,
         idle_timeout: Duration,
         maximum_connections: usize,
@@ -136,7 +136,7 @@ impl DirectTlsHttpListener {
     ) -> Self {
         Self {
             tcp,
-            acceptor,
+            tls_identity,
             handshake_timeout,
             idle_timeout,
             pre_auth_timeout: crate::connection_auth::pre_auth_timeout(idle_timeout),
@@ -294,7 +294,7 @@ impl axum::serve::Listener for DirectTlsHttpListener {
                                 drop(tcp_stream);
                                 continue;
                             };
-                            let acceptor = self.acceptor.clone();
+                            let acceptor = self.tls_identity.acceptor_for_new_handshake();
                             let timeout = self.handshake_timeout;
                             let idle_timeout = self.idle_timeout;
                             let pre_auth_timeout = self.pre_auth_timeout;
@@ -408,13 +408,13 @@ impl HostedHttp {
                 if tls_listener.listen_address().port() == 0 {
                     return Err(HostedHttpStartError::Configuration);
                 }
-                let acceptor = crate::daemon::load_http1_tls_acceptor(tls_listener)
+                let tls_identity = crate::daemon::ReloadableHttp1TlsIdentity::load(tls_listener)
                     .map_err(|_| HostedHttpStartError::Tls)?;
                 (
                     tls_listener.listen_address(),
                     true,
                     tls_listener.bounds(),
-                    Some(acceptor),
+                    Some(tls_identity),
                 )
             }
         };
@@ -3283,8 +3283,8 @@ extent_profile = "compact"
             ListenerBounds::alpha_default(),
         )
         .expect("direct tls listener config");
-        let acceptor =
-            crate::daemon::load_http1_tls_acceptor(&listener_cfg).expect("load tls acceptor");
+        let acceptor = crate::daemon::ReloadableHttp1TlsIdentity::load(&listener_cfg)
+            .expect("load tls acceptor");
 
         let mut tls_listener = DirectTlsHttpListener::new(
             tcp_listener,

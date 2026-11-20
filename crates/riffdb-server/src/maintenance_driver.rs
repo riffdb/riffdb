@@ -1784,6 +1784,28 @@ fn validate_and_authorize_stage(
 /// recovery), authorization falls back to the immutable backup snapshot and
 /// maps missing/unreadable backups to `StagedAuthorizationFailed` so backup
 /// names remain indistinguishable without authority (F-42).
+pub(crate) fn preauthorize_live_target_if_present(
+    storage: &riffdb_storage_redb::RedbMaintenanceStorage,
+    credential: &RetainedOpaqueCredential,
+    operation_id: OfflineMaintenanceOperationId,
+    input_hash: riffdb_types::OfflineMaintenanceInputHash,
+    dependencies: &MaintenanceDriverDependencies<'_>,
+) -> Result<(), OfflineMaintenanceReceiptFailureV1> {
+    if let Ok(Some((live_database_id, live_snapshot))) =
+        storage.open_configured_target_authorization_snapshot()
+    {
+        authorize_staged_restore_borrowed(
+            live_snapshot,
+            live_database_id,
+            credential,
+            operation_id,
+            input_hash,
+            dependencies,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn preauthorize_recovery_restore(
     storage: &riffdb_storage_redb::RedbMaintenanceStorage,
     backup_name: &riffdb_types::BackupNameV1,

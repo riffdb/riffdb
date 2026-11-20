@@ -1995,7 +1995,7 @@ class AsyncTicketDeskLifecycleReactiveClient(AsyncTicketDeskLifecycleClient):
         encoded = encode_reactive_record(parameters, TicketEvents_PARAMETER_SCHEMA)
         return await self._transport._negative_acknowledge_event(reactive_module_hash=TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="TicketEvents", parameters=encoded, consumer_name=consumer_name, event_id=delivery.event_id, lease_token=delivery.lease_token, history_incarnation=delivery.history_incarnation, retry_delay_nanos=retry_delay_nanos)
 
-    async def seek_ticket_events(self, parameters: TicketEventsParams, consumer_name: str, checkpoint: str = "before-first") -> str:
+    async def seek_ticket_events(self, parameters: TicketEventsParams, consumer_name: str, checkpoint: str) -> str:
         encoded = encode_reactive_record(parameters, TicketEvents_PARAMETER_SCHEMA)
         return await self._transport._seek_event_consumer(reactive_module_hash=TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="TicketEvents", parameters=encoded, consumer_name=consumer_name, checkpoint=checkpoint)
 

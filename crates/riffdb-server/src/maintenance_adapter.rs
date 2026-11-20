@@ -5,9 +5,10 @@
 
 //! Receipt-backed admission for the private offline-maintenance driver.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::mpsc as sync_mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use riffdb_catalog::{ValidatedContractBundle, ValidatedMigrationPlan};
@@ -343,6 +344,8 @@ impl fmt::Debug for RecoveryMaintenanceCompletion {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RecoveryMaintenanceCompletionError;
 
+const MAX_CACHED_OBSERVATIONS: usize = 256;
+
 /// Process-wide maintenance authority reused across fresh graph generations.
 #[derive(Clone)]
 pub(crate) struct MaintenanceController {
@@ -353,6 +356,9 @@ pub(crate) struct MaintenanceController {
     migration_exclusion: Arc<MigrationProcessExclusion>,
     active_online_worker: Arc<Mutex<Option<Arc<OnlineWorkerSyncHandle>>>>,
     cutover_finished: Arc<(Mutex<u64>, Condvar)>,
+    observation_cache: Arc<
+        RwLock<BTreeMap<OfflineMaintenanceOperationId, OfflineMaintenanceOperationObservation>>,
+    >,
 }
 
 impl MaintenanceController {
@@ -384,7 +390,29 @@ impl MaintenanceController {
             migration_exclusion,
             active_online_worker: Arc::new(Mutex::new(None)),
             cutover_finished: Arc::new((Mutex::new(0), Condvar::new())),
+            observation_cache: Arc::new(RwLock::new(BTreeMap::new())),
         }
+    }
+
+    fn cache_observation(&self, observation: OfflineMaintenanceOperationObservation) {
+        if let Ok(mut cache) = self.observation_cache.write() {
+            if cache.len() >= MAX_CACHED_OBSERVATIONS
+                && !cache.contains_key(&observation.operation_id())
+            {
+                let _ = cache.pop_first();
+            }
+            cache.insert(observation.operation_id(), observation);
+        }
+    }
+
+    fn cached_observation(
+        &self,
+        operation_id: OfflineMaintenanceOperationId,
+    ) -> Option<OfflineMaintenanceOperationObservation> {
+        self.observation_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&operation_id).cloned())
     }
 
     /// Registers the synchronization handle for the currently running background online migration worker.
@@ -703,7 +731,13 @@ impl fmt::Debug for ServerRecoveryOfflineMaintenanceCoordinator {
 impl ServerOfflineMaintenanceCoordinator {
     fn new(controller: MaintenanceController, driver: &BlockingPortDriver) -> Self {
         let observation_controller = controller.clone();
-        let start = driver.executor(move |request| admit_start(&controller, request));
+        let start = driver.executor(move |request| {
+            let result = admit_start(&controller, request);
+            if let Ok(ref started) = result {
+                controller.cache_observation(started.operation().clone());
+            }
+            result
+        });
         let observation =
             driver.executor(move |request| observe_receipt(&observation_controller, request));
         Self { start, observation }
@@ -2372,9 +2406,18 @@ fn observe_receipt(
         return Err(OfflineMaintenanceObservationPortError::Integrity);
     }
 
-    let mut storage_slot = match controller.storage.lock() {
+    let mut storage_slot = match controller.storage.try_lock() {
         Ok(storage) => storage,
-        Err(poisoned) => {
+        Err(TryLockError::WouldBlock) => {
+            if !controller.lifecycle.ordinary_admission_available() {
+                return Err(OfflineMaintenanceObservationPortError::Unavailable);
+            }
+            return match controller.cached_observation(operation_id) {
+                Some(observation) => Ok(Some(observation)),
+                None => Err(OfflineMaintenanceObservationPortError::Unavailable),
+            };
+        }
+        Err(TryLockError::Poisoned(poisoned)) => {
             drop(poisoned.into_inner());
             controller.lifecycle.fail_closed(operation_id);
             return Err(OfflineMaintenanceObservationPortError::Integrity);
@@ -2386,31 +2429,34 @@ fn observe_receipt(
     if !controller.lifecycle.ordinary_admission_available() {
         return Err(OfflineMaintenanceObservationPortError::Unavailable);
     }
-    if let Some(receipt) = storage
+    let observed = if let Some(receipt) = storage
         .read_receipt(operation_id)
         .map_err(|error| map_observation_error(controller, operation_id, error))?
     {
-        return receipt_observation(&receipt).map(Some);
-    }
-    if let Some(receipt) = storage
+        Some(receipt_observation(&receipt)?)
+    } else if let Some(receipt) = storage
         .read_retire_receipt(operation_id)
         .map_err(|error| map_observation_error(controller, operation_id, error))?
     {
-        return retire_receipt_observation(&receipt).map(Some);
-    }
-    if let Some(receipt) = storage
+        Some(retire_receipt_observation(&receipt)?)
+    } else if let Some(receipt) = storage
         .read_scrub_receipt(operation_id)
         .map_err(|error| map_observation_error(controller, operation_id, error))?
     {
-        return scrub::observation(&receipt).map(Some);
+        Some(scrub::observation(&receipt)?)
+    } else {
+        use riffdb_storage_api::OfflineArchiveReceiptPersistencePort;
+        storage
+            .read_archive_receipt(operation_id)
+            .map_err(|error| map_observation_error(controller, operation_id, error))?
+            .as_ref()
+            .map(archive::observation)
+            .transpose()?
+    };
+    if let Some(ref observation) = observed {
+        controller.cache_observation(observation.clone());
     }
-    use riffdb_storage_api::OfflineArchiveReceiptPersistencePort;
-    storage
-        .read_archive_receipt(operation_id)
-        .map_err(|error| map_observation_error(controller, operation_id, error))?
-        .as_ref()
-        .map(archive::observation)
-        .transpose()
+    Ok(observed)
 }
 
 pub(crate) fn start_result(

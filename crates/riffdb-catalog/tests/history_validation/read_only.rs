@@ -43,6 +43,12 @@ impl ReadOnlyCatalogHistoryEvidenceV1 for Reader {
     ) -> Result<UniqueOccupancyKind, StorageError> {
         self.0.read_integrity_unique_occupancy(target)
     }
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError> {
+        self.0.read_integrity_secondary_index_entry(key)
+    }
 }
 
 fn complete(fault: CursorFault) -> (FakeSession, ContractBundleHash) {
@@ -133,7 +139,7 @@ contract IndexedMigration version 1 {
     let stored = stored_bundle(&bundle);
     let (key, _) = migration_index_key_and_partition(&bundle);
     let build = || {
-        session(
+        let mut s = session(
             vec![
                 vec![HistoricalSemanticEvidence::Bundle(stored.clone())],
                 vec![active(&bundle)],
@@ -141,7 +147,9 @@ contract IndexedMigration version 1 {
             ],
             vec![stored.clone()],
             CursorFault::None,
-        )
+        );
+        s.entities.push(migration_row_entity(&bundle, 42));
+        s
     };
     let mut normal = build();
     let ordinary = validate_catalog_history(&mut normal).unwrap();

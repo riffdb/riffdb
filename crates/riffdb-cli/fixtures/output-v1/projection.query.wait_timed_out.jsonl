@@ -1,1 +1,1 @@
-{"schema":"riffdb.cli.output/v1","command":"projection.query","ok":true,"result":{"status":"wait_timed_out","required_sequence":"43","current":{"type":"applied_through","sequence":"42"}}}
+{"schema":"riffdb.cli.output/v1","command":"projection.query","ok":false,"error":{"type":"domain","code":"wait_timed_out","message":"projection wait timed out before reaching the required frontier","details":{"status":"wait_timed_out","required_sequence":"43","current":{"type":"applied_through","sequence":"42"}}}}

@@ -541,3 +541,59 @@ fn bounded_batch_round_trip_retains_independent_items_and_checkpoint() {
         request
     );
 }
+
+#[test]
+fn response_rows_above_input_collection_bound_succeed_while_request_inputs_stay_capped() {
+    let row_count = 5_000_usize;
+    let compact = DriverResponse::CompactQueryResult {
+        request_id: "wide-compact".to_owned(),
+        outcome: "Found".to_owned(),
+        result_name: "rows".to_owned(),
+        entity: "Ticket".to_owned(),
+        fields: vec!["id".to_owned()],
+        rows: vec![vec![DriverValue::I64("1".to_owned())]; row_count],
+        application_head: 17,
+        cursor: None,
+    };
+    let encoded = FrameCodec::encode_response(&compact).expect("encode 5000 compact rows");
+    assert_eq!(
+        FrameCodec::decode_response(&encoded).expect("decode 5000 compact rows"),
+        compact
+    );
+
+    let list_result = DriverResponse::Result {
+        request_id: "wide-list".to_owned(),
+        value: DriverValue::List(vec![DriverValue::Null; row_count]),
+        application_head: Some(17),
+        cursor: None,
+        replayed: false,
+    };
+    let encoded_list = FrameCodec::encode_response(&list_result).expect("encode 5000 list items");
+    assert_eq!(
+        FrameCodec::decode_response(&encoded_list).expect("decode 5000 list items"),
+        list_result
+    );
+
+    let oversized_input = DriverRequest::Invoke {
+        request_id: "oversized-input".to_owned(),
+        operation: "ticketdesk_list".to_owned(),
+        input_schema_hash: HASH.to_owned(),
+        input: BTreeMap::from([(
+            "ids".to_owned(),
+            DriverValue::List(vec![DriverValue::Null; 4_097]),
+        )]),
+        options: InvokeOptions {
+            deadline_millis: 30_000,
+            maximum_attempts: 1,
+            read_after_commit: None,
+            cursor: None,
+            query_consistency: None,
+            accept_compact_result: false,
+            accept_packed_result: false,
+        },
+    };
+    assert_eq!(
+        FrameCodec::encode_request(&oversized_input),
+        Err(ProtocolError::InvalidBounds)
+    );
+}

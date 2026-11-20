@@ -74,6 +74,28 @@ macro_rules! admitted_rebuild {
                 budget: &ProviderBudget,
             ) -> Result<ProviderAllocationOwner<Self>, ExactPredicateAdmissionErrorV1> {
                 let mut scratch = budget.reserve(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)?;
+                if mutations.is_empty() {
+                    let report = OwnedCapacityInspectionV1::preview_with(
+                        scratch.inspection_scope()?,
+                        |inspection| inspection.visit(self),
+                    )
+                    .map_err(|_| BudgetUnavailable)?;
+                    if !report.shared_allocations().is_empty() {
+                        return Err(BudgetUnavailable.into());
+                    }
+                    let maximum = report
+                        .unshared_bytes()
+                        .checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+                        .ok_or(BudgetUnavailable)?;
+                    drop(report);
+                    drop(scratch);
+                    let work = budget.reserve(maximum)?;
+                    let mut value = self.clone();
+                    value
+                        .apply(epoch, mutations)
+                        .map_err(ExactPredicateAdmissionErrorV1::Provider)?;
+                    return work.settle_owned_value(value).map_err(Into::into);
+                }
                 let profiles =
                     $profiles(&self.program).map_err(ExactPredicateAdmissionErrorV1::Provider)?;
                 let count = self

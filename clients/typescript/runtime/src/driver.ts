@@ -10,6 +10,7 @@ const SAFE_INTEGER_DIGITS = 15;
 const MIN_SAFE_INTEGER_EXACT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_INTEGER_EXACT = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_COLLECTION_ITEMS = 4_096;
+const MAX_RESPONSE_ROWS = 65_534;
 const MAX_VALUE_DEPTH = 32;
 const HASH = /^[0-9a-f]{64}$/;
 const SYMBOL = /^[A-Za-z0-9_.-]{1,256}$/;
@@ -929,7 +930,7 @@ class ExactJsonParser {
     if (this.source[this.#position] === "]") { this.#position += 1; return output; }
     for (;;) {
       output.push(this.#value(depth));
-      if (output.length > MAX_COLLECTION_ITEMS) throw new Error("RiffDB driver collection exceeds its bound");
+      if (output.length > MAX_RESPONSE_ROWS + 1) throw new Error("RiffDB driver collection exceeds its bound");
       this.#space();
       const separator = this.source[this.#position];
       this.#position += 1;
@@ -1036,7 +1037,7 @@ function decodeResult(response: DriverResponse): DriverResult {
     if (!Array.isArray(response.fields) || response.fields.length < 1
         || response.fields.length > MAX_COLLECTION_ITEMS
         || !Number.isInteger(response.row_count) || (response.row_count as number) < 0
-        || (response.row_count as number) > MAX_COLLECTION_ITEMS
+        || (response.row_count as number) > MAX_RESPONSE_ROWS
         || !Array.isArray(response.columns) || response.columns.length !== response.fields.length) {
       throw new Error("RiffDB driver returned an invalid packed result");
     }
@@ -1067,7 +1068,7 @@ function decodeResult(response: DriverResponse): DriverResult {
     const entity = boundedPattern(response.entity, SYMBOL);
     if (!Array.isArray(response.fields) || response.fields.length < 1
         || response.fields.length > MAX_COLLECTION_ITEMS
-        || !Array.isArray(response.rows) || response.rows.length > MAX_COLLECTION_ITEMS) {
+        || !Array.isArray(response.rows) || response.rows.length > MAX_RESPONSE_ROWS) {
       throw new Error("RiffDB driver returned an invalid compact result");
     }
     const fields = response.fields.map((field) => boundedPattern(field, SYMBOL));
@@ -1091,7 +1092,7 @@ function decodeResult(response: DriverResponse): DriverResult {
     };
   }
   if (response.type !== "result") throw new Error("RiffDB driver returned an invalid result");
-  const value = validateDriverValue(response.value, 0);
+  const value = validateDriverValue(response.value, 0, MAX_RESPONSE_ROWS);
   const head = optionalNonnegativeBigInt(response.application_head);
   const cursor = optionalBoundedString(response.cursor, 16_384);
   if (typeof response.replayed !== "boolean") throw new Error("RiffDB driver returned an invalid result");
@@ -1333,15 +1334,23 @@ function validateOperation(operation: DriverOperation): void {
   }
 }
 
-function validateDriverRecord(value: Readonly<Record<string, DriverValue>>, depth = 0): void {
+function validateDriverRecord(
+  value: Readonly<Record<string, DriverValue>>,
+  depth = 0,
+  maxListItems = MAX_COLLECTION_ITEMS,
+): void {
   if (Object.keys(value).length > MAX_COLLECTION_ITEMS) throw new Error("invalid generated RiffDB input");
   for (const [name, field] of Object.entries(value)) {
     if (!SYMBOL.test(name)) throw new Error("invalid generated RiffDB input");
-    validateDriverValue(field, depth);
+    validateDriverValue(field, depth, maxListItems);
   }
 }
 
-function validateDriverValue(value: unknown, depth: number): DriverValue {
+function validateDriverValue(
+  value: unknown,
+  depth: number,
+  maxListItems = MAX_COLLECTION_ITEMS,
+): DriverValue {
   if (depth > MAX_VALUE_DEPTH) throw new Error("RiffDB driver value exceeds the depth bound");
   const item = exactObject(value);
   const type = item.type;
@@ -1377,13 +1386,13 @@ function validateDriverValue(value: unknown, depth: number): DriverValue {
     vector.component_bits.forEach((bits) => boundedInteger(bits, 0, 4_294_967_295));
     return item as unknown as DriverValue;
   }
-  if (type === "list" && Array.isArray(item.value) && item.value.length <= MAX_COLLECTION_ITEMS) {
-    item.value.forEach((entry) => validateDriverValue(entry, depth + 1));
+  if (type === "list" && Array.isArray(item.value) && item.value.length <= maxListItems) {
+    item.value.forEach((entry) => validateDriverValue(entry, depth + 1, maxListItems));
     return item as unknown as DriverValue;
   }
   if (type === "record") {
     const record = exactObject(item.value);
-    validateDriverRecord(record as Readonly<Record<string, DriverValue>>, depth + 1);
+    validateDriverRecord(record as Readonly<Record<string, DriverValue>>, depth + 1, maxListItems);
     return item as unknown as DriverValue;
   }
   throw new Error("RiffDB driver returned an invalid value");

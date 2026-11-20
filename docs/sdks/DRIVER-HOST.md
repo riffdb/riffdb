@@ -11,7 +11,11 @@ being sent remotely and rejected after the fact.
 The host is not a generic gRPC proxy. Its local protocol cannot express kernel
 entity/index reads, administration, contract deployment, ad-hoc RiffQL, raw
 Protobuf, credentials, remote endpoints, numeric compiler IDs, field masks, or
-arbitrary methods.
+arbitrary methods. Request input collections remain bounded at 4,096 items,
+while query response payloads (`compact_query_result`, `packed_query_result`,
+and response lists) accept up to 65,534 rows within the unchanged 8 MiB frame
+ceiling. Generated TypeScript and Python reactive `seek*` methods require an
+explicit checkpoint argument rather than defaulting to `"before-first"`.
 
 ## Configuration
 

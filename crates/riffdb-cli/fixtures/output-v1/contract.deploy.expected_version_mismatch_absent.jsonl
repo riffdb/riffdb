@@ -1,1 +1,1 @@
-{"schema":"riffdb.cli.output/v1","command":"contract.deploy","ok":true,"result":{"status":"expected_version_mismatch"}}
+{"schema":"riffdb.cli.output/v1","command":"contract.deploy","ok":false,"error":{"type":"domain","code":"expected_version_mismatch","message":"active contract version does not match the expected version","details":{"status":"expected_version_mismatch"}}}

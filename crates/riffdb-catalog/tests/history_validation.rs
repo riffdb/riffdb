@@ -121,6 +121,7 @@ struct FakeSession {
     bundle_reads: usize,
     entities: Vec<StoredEntityRecordV1>,
     unique_state: FakeUniqueState,
+    secondary_index_present: bool,
     fault: CursorFault,
 }
 
@@ -259,6 +260,13 @@ impl StructuralEvidenceSession for FakeSession {
         }
     }
 
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        _key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError> {
+        Ok(self.secondary_index_present)
+    }
+
     fn finish(
         self,
         _structural_end: Self::StructuralEnd,
@@ -304,6 +312,7 @@ fn session(
         bundle_reads: 0,
         entities: Vec::new(),
         unique_state: FakeUniqueState::Vacant,
+        secondary_index_present: true,
         fault,
     }
 }
@@ -1130,6 +1139,7 @@ contract IndexedMigration version 1 {
         vec![stored.clone()],
         CursorFault::None,
     );
+    legacy.entities.push(migration_row_entity(&bundle, 42));
     let legacy = validate_catalog_history(&mut legacy).expect("valid V1 history");
     let CatalogHistoryOutcome::MigrationRequired(context) = legacy.outcome() else {
         panic!("a checked V1 row must not produce readiness");
@@ -1154,6 +1164,7 @@ contract IndexedMigration version 1 {
         vec![stored.clone()],
         CursorFault::None,
     );
+    current.entities.push(migration_row_entity(&bundle, 42));
     let current = validate_catalog_history(&mut current).expect("valid V2 history");
     assert!(matches!(current.outcome(), CatalogHistoryOutcome::Ready(_)));
 
@@ -1301,6 +1312,21 @@ fn migration_context(
     stored: &HistoricalBundleEvidence,
     key: riffdb_types::IndexEntryKey,
 ) -> CatalogIndexMigrationContext {
+    let entity = bundle.bundle().schema().entities().first().expect("entity");
+    let index = entity.indexes().first().expect("index");
+    let decoded = index
+        .key_schema()
+        .decode_index(&key)
+        .expect("decode index key");
+    let id = match entity
+        .primary_key()
+        .decode_entity(decoded.entity_key())
+        .expect("decode entity key")
+        .as_slice()
+    {
+        [CanonicalValue::U64(id)] => *id,
+        other => panic!("unexpected entity key components: {other:?}"),
+    };
     let mut startup = session(
         vec![
             vec![HistoricalSemanticEvidence::Bundle(stored.clone())],
@@ -1310,6 +1336,7 @@ fn migration_context(
         vec![stored.clone()],
         CursorFault::None,
     );
+    startup.entities.push(migration_row_entity(bundle, id));
     let validation = validate_catalog_history(&mut startup).expect("valid V1 history");
     let (outcome, _) = validation.into_parts();
     let CatalogHistoryOutcome::MigrationRequired(context) = outcome else {
@@ -1350,6 +1377,7 @@ contract IndexedMigrationLinear version 1 {
         vec![stored.clone()],
         CursorFault::None,
     );
+    session.entities.push(migration_row_entity(&bundle, 42));
     let validation = validate_catalog_history(&mut session).expect("valid V1 history");
     let (outcome, _) = validation.into_parts();
     let CatalogHistoryOutcome::MigrationRequired(context) = outcome else {
@@ -1553,6 +1581,9 @@ contract Indexed version 1 {
         vec![stored.clone()],
         CursorFault::None,
     );
+    valid_session
+        .entities
+        .push(migration_row_entity(&bundle, 42));
     assert!(validate_catalog_history(&mut valid_session).is_ok());
 
     let mut invalid_session = session(
@@ -1628,6 +1659,110 @@ fn migration_index_key_and_partition(
     bundle: &ValidatedContractBundle,
 ) -> (riffdb_types::IndexEntryKey, PartitionKey) {
     migration_index_key_and_partition_for(bundle, 42)
+}
+
+fn migration_row_entity(bundle: &ValidatedContractBundle, id: u64) -> StoredEntityRecordV1 {
+    let entity = bundle.bundle().schema().entities().first().expect("entity");
+    let entity_key = entity
+        .primary_key()
+        .encode_entity(&[CanonicalValue::U64(id)])
+        .expect("entity key");
+    let field = |name: &str| {
+        entity
+            .record()
+            .fields()
+            .iter()
+            .find(|field| field.name() == name)
+            .expect("field")
+            .id()
+    };
+    let fields = riffdb_types::CanonicalRecord::new(vec![
+        (field("id"), CanonicalValue::U64(id)),
+        (field("name"), CanonicalValue::string("name").expect("name")),
+    ])
+    .expect("canonical record");
+    let binding = DurableKeySchemaBindingV1::new(
+        bundle.lineage().clone(),
+        bundle.contract_version(),
+        bundle.bundle_hash(),
+    );
+    let target = EntityTarget::new(entity.id(), entity_key).expect("entity target");
+    StoredEntityRecordV1::new(
+        target,
+        riffdb_types::EntityVersion::first(),
+        bundle.contract_version(),
+        binding,
+        fields,
+    )
+    .expect("stored entity record")
+}
+
+#[test]
+fn non_unique_secondary_index_reciprocity_rejects_dangling_and_missing_rows() {
+    const INDEXED: &str = r#"
+contract NonUniqueReciprocity version 1 {
+  entity Row {
+    key (id: u64)
+    field name: string<8>
+    index ByName(name)
+  }
+  aggregate Rows {
+    root Row
+    partition_by id
+    conflict_key (id)
+  }
+}
+"#;
+    let bundle = ValidatedContractBundle::from_compiler_bundle(
+        compile_contract_source(INDEXED).expect("contract"),
+    )
+    .expect("validated bundle");
+    let stored = stored_bundle(&bundle);
+    let (index_key, partition) = migration_index_key_and_partition(&bundle);
+    let entity = migration_row_entity(&bundle, 42);
+    let persisted_entity = entity_key_evidence(&bundle, entity.target().key().clone());
+
+    // 1. Dangling non-unique index row with missing target entity must fail closed.
+    let mut dangling = session(
+        vec![
+            vec![HistoricalSemanticEvidence::Bundle(stored.clone())],
+            vec![active(&bundle)],
+            vec![migration_v2_evidence(
+                &bundle,
+                index_key.clone(),
+                partition.clone(),
+            )],
+        ],
+        vec![stored.clone()],
+        CursorFault::None,
+    );
+    assert_eq!(
+        validate_catalog_history(&mut dangling)
+            .err()
+            .expect("dangling non-unique index row must fail")
+            .kind(),
+        CatalogErrorKind::InvalidHistoricalEvidence
+    );
+
+    // 2. Entity whose derived non-unique secondary index row is missing must fail closed.
+    let mut missing_index = session(
+        vec![
+            vec![HistoricalSemanticEvidence::Bundle(stored.clone())],
+            vec![active(&bundle)],
+            vec![HistoricalSemanticEvidence::PersistedKey(persisted_entity)],
+        ],
+        vec![stored],
+        CursorFault::None,
+    );
+    missing_index.entities.push(entity);
+    missing_index.secondary_index_present = false;
+    assert_eq!(
+        validate_catalog_history(&mut missing_index)
+            .err()
+            .expect("missing non-unique secondary index row must fail")
+            .kind(),
+        CatalogErrorKind::InvalidHistoricalEvidence
+    );
 }
 
 fn unique_recovery_fixture() -> (

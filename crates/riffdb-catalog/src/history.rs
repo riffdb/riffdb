@@ -1304,6 +1304,11 @@ fn validate_index_migration_row<S: ReadOnlyCatalogHistoryEvidenceV1>(
             CatalogErrorKind::InvalidHistoricalEvidence,
         ));
     }
+    let target = riffdb_storage_api::EntityTarget::new(entity.id(), decoded.entity_key().clone())
+        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalKey))?;
+    let record = session
+        .read_integrity_entity(&target)?
+        .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
     if let Some(unique) = bundle
         .bundle()
         .schema()
@@ -1311,17 +1316,23 @@ fn validate_index_migration_row<S: ReadOnlyCatalogHistoryEvidenceV1>(
         .iter()
         .find(|unique| unique.index_id() == index.id())
     {
-        let target =
-            riffdb_storage_api::EntityTarget::new(entity.id(), decoded.entity_key().clone())
-                .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalKey))?;
-        let record = session
-            .read_integrity_entity(&target)?
-            .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
         let expected =
             derive_unique_target(bundle.bundle().schema(), entity, index, unique, &record)?;
         if expected.expected_entry() != evidence.physical_key()
             || session.read_integrity_unique_occupancy(&expected)? != UniqueOccupancyKind::Owned
         {
+            return Err(CatalogError::new(
+                CatalogErrorKind::InvalidHistoricalEvidence,
+            ));
+        }
+    } else {
+        let values = riffdb_contract_ir::encode_operational_index_values_v1(index, record.fields())
+            .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+        let expected = index
+            .key_schema()
+            .encode_index(&values, decoded.entity_key().clone())
+            .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalKey))?;
+        if &expected != evidence.physical_key() {
             return Err(CatalogError::new(
                 CatalogErrorKind::InvalidHistoricalEvidence,
             ));
@@ -1478,14 +1489,7 @@ fn validate_persisted_key<S: ReadOnlyCatalogHistoryEvidenceV1>(
             if entity.primary_key().decode_entity(key).is_err() {
                 return Err(CatalogError::new(CatalogErrorKind::InvalidHistoricalKey));
             }
-            let unique_keys = bundle
-                .bundle()
-                .schema()
-                .unique_keys()
-                .iter()
-                .filter(|unique| unique.source_entity() == entity.id())
-                .collect::<Vec<_>>();
-            if unique_keys.is_empty() {
+            if entity.indexes().is_empty() {
                 return Ok(());
             }
             let target = riffdb_storage_api::EntityTarget::new(*entity_type_id, key.clone())
@@ -1498,7 +1502,14 @@ fn validate_persisted_key<S: ReadOnlyCatalogHistoryEvidenceV1>(
                     CatalogErrorKind::InvalidHistoricalEvidence,
                 ));
             }
-            for unique in unique_keys {
+            let unique_keys = bundle
+                .bundle()
+                .schema()
+                .unique_keys()
+                .iter()
+                .filter(|unique| unique.source_entity() == entity.id())
+                .collect::<Vec<_>>();
+            for unique in &unique_keys {
                 let index = entity
                     .indexes()
                     .iter()
@@ -1509,6 +1520,28 @@ fn validate_persisted_key<S: ReadOnlyCatalogHistoryEvidenceV1>(
                 let target =
                     derive_unique_target(bundle.bundle().schema(), entity, index, unique, &record)?;
                 if session.read_integrity_unique_occupancy(&target)? != UniqueOccupancyKind::Owned {
+                    return Err(CatalogError::new(
+                        CatalogErrorKind::InvalidHistoricalEvidence,
+                    ));
+                }
+            }
+            for index in entity.indexes() {
+                if unique_keys
+                    .iter()
+                    .any(|unique| unique.index_id() == index.id())
+                {
+                    continue;
+                }
+                let values =
+                    riffdb_contract_ir::encode_operational_index_values_v1(index, record.fields())
+                        .map_err(|_| {
+                            CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence)
+                        })?;
+                let expected = index
+                    .key_schema()
+                    .encode_index(&values, key.clone())
+                    .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalKey))?;
+                if !session.read_integrity_secondary_index_entry(&expected)? {
                     return Err(CatalogError::new(
                         CatalogErrorKind::InvalidHistoricalEvidence,
                     ));

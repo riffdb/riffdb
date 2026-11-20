@@ -110,7 +110,9 @@ pub trait CapabilityTokenIssuer: Send + Sync {
 struct PortCompletionState<T, E> {
     result: Option<Result<T, E>>,
     sender_alive: bool,
+    receiver_alive: bool,
     waiter: Option<Waker>,
+    cancel_waiter: Option<Waker>,
 }
 
 /// Sender retained only by an independently owned consumer-port driver.
@@ -120,6 +122,41 @@ pub struct PortCompletionSender<T, E> {
 }
 
 impl<T, E> PortCompletionSender<T, E> {
+    /// Reports whether the owning receipt has been dropped.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.state.as_ref().is_none_or(|state| {
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !state.receiver_alive
+        })
+    }
+
+    /// Resolves once the owning [`PortReceipt`] is dropped.
+    pub async fn closed(&self) {
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        std::future::poll_fn(|context| {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.receiver_alive {
+                return Poll::Ready(());
+            }
+            if guard
+                .cancel_waiter
+                .as_ref()
+                .is_none_or(|waiter| !waiter.will_wake(context.waker()))
+            {
+                guard.cancel_waiter = Some(context.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+
     /// Publishes the one terminal result and wakes the service-owned job.
     pub fn complete(mut self, result: Result<T, E>) {
         let state = self
@@ -199,6 +236,21 @@ impl<T, E> Future for PortReceipt<T, E> {
     }
 }
 
+impl<T, E> Drop for PortReceipt<T, E> {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.receiver_alive = false;
+        let cancel_waiter = state.cancel_waiter.take();
+        drop(state);
+        if let Some(waiter) = cancel_waiter {
+            waiter.wake();
+        }
+    }
+}
+
 impl<T, E> std::fmt::Debug for PortReceipt<T, E> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("PortReceipt([REDACTED])")
@@ -210,7 +262,9 @@ pub fn port_completion_channel<T, E>() -> (PortCompletionSender<T, E>, PortRecei
     let state = Arc::new(Mutex::new(PortCompletionState {
         result: None,
         sender_alive: true,
+        receiver_alive: true,
         waiter: None,
+        cancel_waiter: None,
     }));
     (
         PortCompletionSender {

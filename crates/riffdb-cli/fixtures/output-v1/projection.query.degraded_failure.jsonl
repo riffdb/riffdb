@@ -1,1 +1,1 @@
-{"schema":"riffdb.cli.output/v1","command":"projection.query","ok":true,"result":{"status":"degraded","current":{"type":"applied_through","sequence":"42"},"reason":{"type":"failure","code":"missing_commit"}}}
+{"schema":"riffdb.cli.output/v1","command":"projection.query","ok":false,"error":{"type":"domain","code":"degraded","message":"projection is degraded","details":{"status":"degraded","current":{"type":"applied_through","sequence":"42"},"reason":{"type":"failure","code":"missing_commit"}}}}

@@ -2343,7 +2343,7 @@ async fn run_multi_database_server(
                         .await;
                     for graph in &graphs {
                         if let Some(maintenance) = graph.maintenance.as_ref()
-                            && let Ok(slot) = maintenance.storage().lock()
+                            && let Ok(slot) = maintenance.storage().try_lock()
                             && let Ok(ordinary) = slot.ordinary_ref()
                         {
                             graph.maintenance_lifecycle.set_online_execution_enabled(
@@ -4797,6 +4797,14 @@ async fn supervise_ready_process(
     // Live diagnostic copies survive a later harness/daemon failure. They do
     // not run on the writer, change checkpoint selection, or replace the final
     // shutdown census. Preserve the same observer settings in compared arms.
+    enum OnlineMaintenanceBackgroundOutcome {
+        Completed,
+        ScrubFailed,
+        RestoreReady(Box<PreparedOnlineRestore>),
+    }
+    let mut online_maintenance_task: Option<
+        tokio::task::JoinHandle<Result<OnlineMaintenanceBackgroundOutcome, DaemonError>>,
+    > = None;
     let mut checkpoint_progress = checkpoint_progress::CheckpointProgress::new(
         std::env::var_os("RIFFDB_WRITER_BATCH_DIAGNOSTICS").is_some_and(|value| value == "1"),
     );
@@ -4816,6 +4824,27 @@ async fn supervise_ready_process(
             },
             completion = wait_for_hosted_http(&mut hosted_http) => {
                 Some(ReadyProcessTrigger::HttpTransport(completion))
+            },
+            maintenance_outcome = async {
+                match online_maintenance_task.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                online_maintenance_task = None;
+                match maintenance_outcome {
+                    Ok(Ok(OnlineMaintenanceBackgroundOutcome::Completed)) => None,
+                    Ok(Ok(OnlineMaintenanceBackgroundOutcome::ScrubFailed)) => {
+                        graph.record_online_scrub_failure();
+                        None
+                    }
+                    Ok(Ok(OnlineMaintenanceBackgroundOutcome::RestoreReady(prepared))) => {
+                        Some(ReadyProcessTrigger::OnlineRestoreCutover(prepared))
+                    }
+                    Ok(Err(_)) | Err(_) => Some(ReadyProcessTrigger::Runtime(
+                        RuntimeStopReason::SupervisionStateCorrupted,
+                    )),
+                }
             },
             worker_outcome = wait_for_online_migration_worker(&mut online_migration_worker) => {
                 online_migration_worker = None;
@@ -4851,7 +4880,7 @@ async fn supervise_ready_process(
                     }
                 }
             },
-            trigger = maintenance_receiver.recv() => {
+            trigger = maintenance_receiver.recv(), if online_maintenance_task.is_none() => {
                 match trigger {
                     Some(mut trigger @ MaintenanceTrigger::OnlineContractMigrationApply { .. })
                         if maintenance_lifecycle.online_execution_enabled() =>
@@ -4889,7 +4918,7 @@ async fn supervise_ready_process(
                         let shared_ports = graph.shared_read_ports();
                         let storage = maintenance.storage();
                         let lifecycle = Arc::clone(maintenance_lifecycle);
-                        let online_result = tokio::task::spawn_blocking(move || {
+                        online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let mut storage_slot =
                                 storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
                             let mut storage = storage_slot
@@ -4901,16 +4930,10 @@ async fn supervise_ready_process(
                                 &lifecycle,
                                 operation_id,
                             )
-                            .map_err(|_| DaemonError::MaintenanceDriver)
-                        })
-                        .await
-                        .map_err(|_| DaemonError::MaintenanceDriver)?;
-                        match online_result {
-                            Ok(()) => None,
-                            Err(_) => Some(ReadyProcessTrigger::Runtime(
-                                RuntimeStopReason::SupervisionStateCorrupted,
-                            )),
-                        }
+                            .map_err(|_| DaemonError::MaintenanceDriver)?;
+                            Ok(OnlineMaintenanceBackgroundOutcome::Completed)
+                        }));
+                        None
                     }
                     Some(mut trigger @ MaintenanceTrigger::StorageScrub { .. })
                         if maintenance_lifecycle.online_execution_enabled() =>
@@ -4927,33 +4950,27 @@ async fn supervise_ready_process(
                         let shared_ports = graph.shared_read_ports();
                         let storage = maintenance.storage();
                         let lifecycle = Arc::clone(maintenance_lifecycle);
-                        let online_result = tokio::task::spawn_blocking(move || {
+                        online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let mut storage_slot =
                                 storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
                             let mut storage = storage_slot
                                 .ordinary_mut()
                                 .map_err(|_| DaemonError::MaintenanceDriver)?;
-                            run_online_storage_scrub(
+                            let passed = run_online_storage_scrub(
                                 &mut storage,
                                 &shared_ports,
                                 &lifecycle,
                                 startup_inputs,
                                 operation_id,
                             )
-                            .map_err(|_| DaemonError::MaintenanceDriver)
-                        })
-                        .await
-                        .map_err(|_| DaemonError::MaintenanceDriver)?;
-                        match online_result {
-                            Ok(true) => None,
-                            Ok(false) => {
-                                graph.record_online_scrub_failure();
-                                None
-                            }
-                            Err(_) => Some(ReadyProcessTrigger::Runtime(
-                                RuntimeStopReason::SupervisionStateCorrupted,
-                            )),
-                        }
+                            .map_err(|_| DaemonError::MaintenanceDriver)?;
+                            Ok(if passed {
+                                OnlineMaintenanceBackgroundOutcome::Completed
+                            } else {
+                                OnlineMaintenanceBackgroundOutcome::ScrubFailed
+                            })
+                        }));
+                        None
                     }
                     Some(
                         mut trigger @ (MaintenanceTrigger::RestoreBackup { .. }
@@ -4979,7 +4996,7 @@ async fn supervise_ready_process(
                         let retained_target_history_incarnation =
                             graph.retained_history_incarnation();
                         let retained_metrics = Some(graph.metrics());
-                        let online_result = tokio::task::spawn_blocking(move || {
+                        online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let recovery = MaintenanceRecoveryController::disabled();
                             let mut storage_slot =
                                 storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -4997,26 +5014,24 @@ async fn supervise_ready_process(
                                 retained_target_history_incarnation,
                                 retained_metrics,
                             )?;
-                            prepare_online_restore_stage(
+                            match prepare_online_restore_stage(
                                 &mut storage,
                                 &lifecycle,
                                 &dependencies,
                                 operation_id,
                                 credential,
                             )
-                            .map_err(|_| DaemonError::MaintenanceDriver)
-                        })
-                        .await
-                        .map_err(|_| DaemonError::MaintenanceDriver)?;
-                        match online_result {
-                            Ok(OnlineRestorePreparation::FailedReady) => None,
-                            Ok(OnlineRestorePreparation::ReadyForCutover(prepared)) => {
-                                Some(ReadyProcessTrigger::OnlineRestoreCutover(prepared))
+                            .map_err(|_| DaemonError::MaintenanceDriver)?
+                            {
+                                OnlineRestorePreparation::FailedReady => {
+                                    Ok(OnlineMaintenanceBackgroundOutcome::Completed)
+                                }
+                                OnlineRestorePreparation::ReadyForCutover(prepared) => Ok(
+                                    OnlineMaintenanceBackgroundOutcome::RestoreReady(prepared),
+                                ),
                             }
-                            Err(_) => Some(ReadyProcessTrigger::Runtime(
-                                RuntimeStopReason::SupervisionStateCorrupted,
-                            )),
-                        }
+                        }));
+                        None
                     }
                     Some(trigger) => Some(ReadyProcessTrigger::Maintenance(trigger)),
                     None => Some(ReadyProcessTrigger::Runtime(
@@ -5056,6 +5071,9 @@ async fn supervise_ready_process(
             break trigger;
         }
     };
+    if let Some(task) = online_maintenance_task.take() {
+        let _ = task.await;
+    }
     if let Some(worker) = online_migration_worker.take() {
         worker.cancel_and_join().await;
     }
@@ -6260,11 +6278,18 @@ struct TlsFilePairIdentity {
     client_ca: Option<TransportFileIdentity>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TlsAlpnProfile {
+    Http2,
+    Http1Tls13,
+}
+
 struct ReloadableTlsIdentity {
     certificate_path: PathBuf,
     private_key_path: PathBuf,
     client_ca_path: Option<PathBuf>,
     expected_identity: TlsServerIdentity,
+    alpn_profile: TlsAlpnProfile,
     current_files: TlsFilePairIdentity,
     current: Arc<tokio_rustls::rustls::ServerConfig>,
     signal: Arc<TlsReloadSignal>,
@@ -6275,6 +6300,13 @@ struct ReloadableTlsIdentity {
 
 impl ReloadableTlsIdentity {
     fn load(listener: &DirectTlsListenerConfig) -> Result<Self, DaemonError> {
+        Self::load_with_profile(listener, TlsAlpnProfile::Http2)
+    }
+
+    fn load_with_profile(
+        listener: &DirectTlsListenerConfig,
+        alpn_profile: TlsAlpnProfile,
+    ) -> Result<Self, DaemonError> {
         ensure_auto_issued_tls_files(listener)?;
         let certificate_path = listener.tls().certificate_chain().as_path().to_path_buf();
         let private_key_path = listener.tls().private_key().as_path().to_path_buf();
@@ -6288,12 +6320,14 @@ impl ReloadableTlsIdentity {
             &private_key_path,
             client_ca_path.as_deref(),
             &expected_identity,
+            alpn_profile,
         )?;
         Ok(Self {
             certificate_path,
             private_key_path,
             client_ca_path,
             expected_identity,
+            alpn_profile,
             current_files,
             current,
             signal: TlsReloadSignal::new(),
@@ -6329,6 +6363,7 @@ impl ReloadableTlsIdentity {
             &self.private_key_path,
             self.client_ca_path.as_deref(),
             &self.expected_identity,
+            self.alpn_profile,
         ) {
             Ok((snapshot, files)) => {
                 self.current = snapshot;
@@ -6357,6 +6392,28 @@ impl ReloadableTlsIdentity {
     }
 }
 
+pub(crate) struct ReloadableHttp1TlsIdentity(ReloadableTlsIdentity);
+
+impl ReloadableHttp1TlsIdentity {
+    pub(crate) fn load(listener: &DirectTlsListenerConfig) -> Result<Self, HostedMcpStartError> {
+        ReloadableTlsIdentity::load_with_profile(listener, TlsAlpnProfile::Http1Tls13)
+            .map(Self)
+            .map_err(|_| HostedMcpStartError::Tls)
+    }
+
+    pub(crate) fn acceptor_for_new_handshake(&mut self) -> TlsAcceptor {
+        TlsAcceptor::from(self.0.snapshot_for_new_handshake().config)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn load_http1_tls_acceptor(
+    listener: &DirectTlsListenerConfig,
+) -> Result<TlsAcceptor, HostedMcpStartError> {
+    let mut identity = ReloadableHttp1TlsIdentity::load(listener)?;
+    Ok(identity.acceptor_for_new_handshake())
+}
+
 pub(crate) fn ensure_auto_issued_tls_files(
     listener: &DirectTlsListenerConfig,
 ) -> Result<(), DaemonError> {
@@ -6378,7 +6435,14 @@ pub(crate) fn ensure_auto_issued_tls_files(
         && ca_cert_path.exists()
         && ca_key_path.exists()
         && client_ca_path.is_none_or(Path::exists)
-        && load_tls_snapshot(cert_path, key_path, client_ca_path, expected_identity).is_ok()
+        && load_tls_snapshot(
+            cert_path,
+            key_path,
+            client_ca_path,
+            expected_identity,
+            TlsAlpnProfile::Http2,
+        )
+        .is_ok()
         && verify_auto_issued_cert_not_expired(cert_path, ca_cert_path).is_ok();
     if existing_valid {
         return Ok(());
@@ -6456,6 +6520,7 @@ fn load_tls_snapshot(
     private_key_path: &Path,
     client_ca_path: Option<&Path>,
     expected_identity: &TlsServerIdentity,
+    alpn_profile: TlsAlpnProfile,
 ) -> Result<(Arc<tokio_rustls::rustls::ServerConfig>, TlsFilePairIdentity), DaemonError> {
     let (certificate_chain, certificate_identity) =
         read_transport_file(certificate_path, MAX_CERTIFICATE_CHAIN_BYTES, false)?;
@@ -6473,9 +6538,18 @@ fn load_tls_snapshot(
     let private_key = PrivateKeyDer::from_pem_reader(io::Cursor::new(private_key.as_slice()))
         .map_err(|_| DaemonError::TlsConfiguration)?;
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let builder = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| DaemonError::TlsConfiguration)?;
+    let builder = match alpn_profile {
+        TlsAlpnProfile::Http2 => {
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| DaemonError::TlsConfiguration)?
+        }
+        TlsAlpnProfile::Http1Tls13 => {
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+                .map_err(|_| DaemonError::TlsConfiguration)?
+        }
+    };
     let (mut config, client_ca_identity) = match client_ca_path {
         Some(ca_path) => {
             let (root_store, ca_identity) = load_client_ca_root_store(ca_path)?;
@@ -6500,7 +6574,10 @@ fn load_tls_snapshot(
             (cfg, None)
         }
     };
-    config.alpn_protocols.push(b"h2".to_vec());
+    match alpn_profile {
+        TlsAlpnProfile::Http2 => config.alpn_protocols.push(b"h2".to_vec()),
+        TlsAlpnProfile::Http1Tls13 => config.alpn_protocols.push(b"http/1.1".to_vec()),
+    }
     Ok((
         Arc::new(config),
         TlsFilePairIdentity {
@@ -6509,63 +6586,6 @@ fn load_tls_snapshot(
             client_ca: client_ca_identity,
         },
     ))
-}
-
-pub(crate) fn load_http1_tls_acceptor(
-    listener: &DirectTlsListenerConfig,
-) -> Result<TlsAcceptor, HostedMcpStartError> {
-    ensure_auto_issued_tls_files(listener).map_err(|_| HostedMcpStartError::Tls)?;
-    let certificate_path = listener.tls().certificate_chain().as_path();
-    let private_key_path = listener.tls().private_key().as_path();
-    let client_ca_path = listener
-        .tls()
-        .client_ca_certificate()
-        .map(riffdb_config::ProtectedFilePath::as_path);
-    let expected_identity = listener.public_endpoint().identity();
-    let (certificate_chain, _) =
-        read_transport_file(certificate_path, MAX_CERTIFICATE_CHAIN_BYTES, false)
-            .map_err(|_| HostedMcpStartError::Tls)?;
-    let (private_key, _) = read_transport_file(private_key_path, MAX_PRIVATE_KEY_BYTES, true)
-        .map_err(|_| HostedMcpStartError::Tls)?;
-    verify_certificate_identity(&certificate_chain, expected_identity)
-        .map_err(|_| HostedMcpStartError::Tls)?;
-    let mut certificate_reader = io::Cursor::new(&certificate_chain);
-    let certificates = CertificateDer::pem_reader_iter(&mut certificate_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| HostedMcpStartError::Tls)?;
-    if certificates.is_empty() {
-        return Err(HostedMcpStartError::Tls);
-    }
-    let private_key = Zeroizing::new(private_key);
-    let private_key = PrivateKeyDer::from_pem_reader(io::Cursor::new(private_key.as_slice()))
-        .map_err(|_| HostedMcpStartError::Tls)?;
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let builder = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
-        .map_err(|_| HostedMcpStartError::Tls)?;
-    let mut config = match client_ca_path {
-        Some(ca_path) => {
-            let (root_store, _) =
-                load_client_ca_root_store(ca_path).map_err(|_| HostedMcpStartError::Tls)?;
-            let verifier =
-                tokio_rustls::rustls::server::WebPkiClientVerifier::builder_with_provider(
-                    Arc::new(root_store),
-                    provider,
-                )
-                .build()
-                .map_err(|_| HostedMcpStartError::Tls)?;
-            builder
-                .with_client_cert_verifier(verifier)
-                .with_single_cert(certificates, private_key)
-                .map_err(|_| HostedMcpStartError::Tls)?
-        }
-        None => builder
-            .with_no_client_auth()
-            .with_single_cert(certificates, private_key)
-            .map_err(|_| HostedMcpStartError::Tls)?,
-    };
-    config.alpn_protocols.push(b"http/1.1".to_vec());
-    Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 pub(crate) fn read_transport_file(

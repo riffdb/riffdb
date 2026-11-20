@@ -1249,6 +1249,13 @@ pub trait StructuralEvidenceSession: Sized {
         target: &crate::UniqueIndexTarget,
     ) -> Result<crate::UniqueOccupancyKind, StorageError>;
 
+    /// Reports whether one exact secondary-index physical entry exists inside
+    /// the immutable startup view.
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError>;
+
     /// Consumes a completely scanned session into exactly one startup outcome.
     fn finish(
         self,

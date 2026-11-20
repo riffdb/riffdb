@@ -1021,6 +1021,9 @@ impl PublicGrpcMcpBackend {
                         return Err(McpBackendError::TargetUnavailable);
                     }
                 }
+                if let Some(candidate) = matched {
+                    return Ok(candidate);
+                }
             }
             let page =
                 tool_page_from_public(response).map_err(|_| McpBackendError::TargetUnavailable)?;
@@ -1031,9 +1034,9 @@ impl PublicGrpcMcpBackend {
                 return Err(McpBackendError::TargetUnavailable);
             }
             cursor = page.next_cursor();
-            let Some(_) = cursor else {
-                return matched.ok_or(McpBackendError::TargetUnavailable);
-            };
+            if cursor.is_none() {
+                return Err(McpBackendError::TargetUnavailable);
+            }
             if total == MAX_INITIAL_DISCOVERY_ITEMS || page_index + 1 == MAX_INITIAL_DISCOVERY_PAGES
             {
                 return Err(McpBackendError::TargetUnavailable);

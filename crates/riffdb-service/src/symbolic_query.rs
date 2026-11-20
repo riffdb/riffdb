@@ -4909,9 +4909,42 @@ async fn fetch_columnar_projection_candidate_rows(
     }
     let max_candidates =
         usize::try_from(riffdb_query_executor::MAX_QUERY_SCANNED_ROWS).unwrap_or(1_024);
+    let selected_fields = if program.surface().aggregates().is_empty() {
+        let mut needed = BTreeSet::new();
+        for name in step.selected_fields() {
+            if let Some(fid) = access.internal_field_id(name) {
+                needed.insert(fid);
+            }
+        }
+        for predicate in step.predicates() {
+            if let Some(fid) = access.internal_field_id(predicate.field()) {
+                needed.insert(fid);
+            }
+        }
+        if let QueryAccessKind::Index { fields, .. } = step.access() {
+            for name in fields {
+                if let Some(fid) = access.internal_field_id(name) {
+                    needed.insert(fid);
+                }
+            }
+        }
+        let narrowed = definition
+            .projected_fields()
+            .iter()
+            .copied()
+            .filter(|fid| needed.contains(fid))
+            .collect::<Vec<_>>();
+        if narrowed.is_empty() {
+            definition.projected_fields().to_vec()
+        } else {
+            narrowed
+        }
+    } else {
+        definition.projected_fields().to_vec()
+    };
     let engine_request = riffdb_columnar::ColumnarQueryRequest {
         org_scope: partition_value.clone(),
-        select: definition.projected_fields().to_vec(),
+        select: selected_fields,
         predicates: pushed_predicates,
         order: Vec::new(),
         limit: Some(max_candidates.saturating_add(1)),
