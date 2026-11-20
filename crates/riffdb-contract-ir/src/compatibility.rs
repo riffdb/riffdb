@@ -273,6 +273,8 @@ impl StableAffectedPath {
             let kind = match prefix {
                 "saga" => Some("saga"),
                 "workflow" => Some("workflow"),
+                "role" => Some("role"),
+                "row_policy" => Some("row_policy"),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -502,6 +504,7 @@ pub struct ContractCandidateV1<'a> {
     projections: &'a [ProjectionPlan],
     mcp_names: &'a McpCommandNameRegistryV2,
     workflows: &'a [crate::WorkflowSchema],
+    row_policies: Option<&'a [crate::RowPolicyPlanV1]>,
 }
 
 impl<'a> ContractCandidateV1<'a> {
@@ -560,6 +563,7 @@ impl<'a> ContractCandidateV1<'a> {
             projections,
             mcp_names,
             workflows: &[],
+            row_policies: None,
         };
         let identities = candidate_identities(candidate)?;
         let mut unique_identities = BTreeSet::new();
@@ -607,6 +611,13 @@ impl<'a> ContractCandidateV1<'a> {
         self
     }
 
+    /// Attaches the candidate's checked row-policy plans for successor comparison (`F-54`).
+    #[must_use]
+    pub const fn with_row_policies(mut self, row_policies: &'a [crate::RowPolicyPlanV1]) -> Self {
+        self.row_policies = Some(row_policies);
+        self
+    }
+
     /// Candidate workflow declarations.
     #[must_use]
     pub const fn workflows(self) -> &'a [crate::WorkflowSchema] {
@@ -645,6 +656,13 @@ pub fn compare_successor(
         next.workflows,
         &mut findings,
     );
+    if let Some(next_row_policies) = next.row_policies {
+        compare_row_policies(
+            parent.row_policies().policies(),
+            next_row_policies,
+            &mut findings,
+        );
+    }
     CompatibilityReport::successor(
         findings
             .into_iter()
@@ -981,7 +999,43 @@ fn compare_schema(
             ),
         }
     }
+    let next_roles = next
+        .role_specs()
+        .iter()
+        .map(|role| (role.name(), role))
+        .collect::<BTreeMap<_, _>>();
+    for old_role in parent.role_specs() {
+        match next_roles.get(old_role.name()) {
+            Some(next_role) if *next_role == old_role => {}
+            _ => add(
+                findings,
+                CompatibilityCode::ExistingPlanChange,
+                format!("role:{}", old_role.name()),
+            ),
+        }
+    }
     compatible
+}
+
+fn compare_row_policies(
+    parent: &[crate::RowPolicyPlanV1],
+    next: &[crate::RowPolicyPlanV1],
+    findings: &mut BTreeSet<(CompatibilityCode, String)>,
+) {
+    let next_policies = next
+        .iter()
+        .map(|policy| (policy.name(), policy))
+        .collect::<BTreeMap<_, _>>();
+    for old_policy in parent {
+        match next_policies.get(old_policy.name()) {
+            Some(next_policy) if *next_policy == old_policy => {}
+            _ => add(
+                findings,
+                CompatibilityCode::ExistingPlanChange,
+                format!("row_policy:{}", old_policy.name()),
+            ),
+        }
+    }
 }
 
 fn compare_invariants(
@@ -1168,6 +1222,32 @@ fn compare_outcomes(
     }
 }
 
+fn secret_reveals_compatible(
+    old: &CommandPlan,
+    next: &CommandPlan,
+) -> Result<bool, IrValidationError> {
+    let old_reveals = old.secret_reveals();
+    let next_reveals = next.secret_reveals();
+    if old_reveals.len() != next_reveals.len() {
+        return Ok(false);
+    }
+    for (left, right) in old_reveals.iter().zip(next_reveals) {
+        if left.source_binding() != right.source_binding()
+            || left.source_field() != right.source_field()
+            || left.destination() != right.destination()
+            || !expression_trees_equal(
+                old.expressions(),
+                left.expression(),
+                next.expressions(),
+                right.expression(),
+            )?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn command_semantics_compatible(
     old: &CommandPlan,
     next: &CommandPlan,
@@ -1183,7 +1263,7 @@ fn command_semantics_compatible(
         || old.service_values() != next.service_values()
         || old.delete_checks() != next.delete_checks()
         || old.collection_expansion() != next.collection_expansion()
-        || old.secret_reveals() != next.secret_reveals()
+        || !secret_reveals_compatible(old, next)?
         || old.decisions().len() != next.decisions().len()
         || old.bindings().len() != next.bindings().len()
         || old.root_validation_reads().len() != next.root_validation_reads().len()

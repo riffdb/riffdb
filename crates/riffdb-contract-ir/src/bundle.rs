@@ -1799,12 +1799,47 @@ impl ContractBundle {
     }
 }
 
+fn is_command_mutating_plan(plan: &CommandPlan) -> bool {
+    if plan
+        .bindings()
+        .iter()
+        .any(|binding| binding.mode() != crate::BindingMode::Read)
+    {
+        return true;
+    }
+    if plan.instructions().iter().any(|instruction| {
+        !matches!(
+            instruction,
+            crate::Instruction::Require { .. } | crate::Instruction::Return(_)
+        )
+    }) {
+        return true;
+    }
+    plan.decisions().iter().any(|decision| {
+        let arm_mutates = |action: &crate::CommandDecisionActionV1| {
+            !action.bindings().is_empty()
+                || action.instructions().iter().any(|instruction| {
+                    !matches!(
+                        instruction,
+                        crate::Instruction::Require { .. } | crate::Instruction::Return(_)
+                    )
+                })
+        };
+        decision
+            .when_arms()
+            .iter()
+            .any(|arm| arm_mutates(arm.action()))
+            || arm_mutates(decision.else_action())
+    })
+}
+
 fn validate_saga_plans_against_commands(
     schema: &SchemaIr,
     commands: &[CommandPlan],
 ) -> Result<(), IrValidationError> {
     for saga in schema.saga_plans() {
-        for step in saga.steps() {
+        let steps = saga.steps();
+        for step in steps {
             let forward = commands
                 .binary_search_by_key(
                     &step.forward_command().command_id(),
@@ -1815,15 +1850,26 @@ fn validate_saga_plans_against_commands(
                 .ok_or(IrValidationError::InvalidReference {
                     kind: "saga step forward command",
                 })?;
-            if let Some(compensation) = step.compensation()
-                && commands
-                    .binary_search_by_key(&compensation.command_id(), CommandPlan::command_id)
-                    .is_err()
-            {
+            if forward.invocation_class() != crate::CommandInvocationClass::Application {
                 return Err(IrValidationError::InvalidReference {
-                    kind: "saga step compensation command",
+                    kind: "saga step forward command invocation class",
                 });
             }
+            if let Some(compensation) = step.compensation() {
+                let comp = commands
+                    .binary_search_by_key(&compensation.command_id(), CommandPlan::command_id)
+                    .ok()
+                    .map(|idx| &commands[idx])
+                    .ok_or(IrValidationError::InvalidReference {
+                        kind: "saga step compensation command",
+                    })?;
+                if comp.invocation_class() != crate::CommandInvocationClass::Application {
+                    return Err(IrValidationError::InvalidReference {
+                        kind: "saga step compensation command invocation class",
+                    });
+                }
+            }
+            let forward_mutates = is_command_mutating_plan(forward);
             for branch in step.branches() {
                 if forward
                     .outcomes()
@@ -1832,6 +1878,17 @@ fn validate_saga_plans_against_commands(
                 {
                     return Err(IrValidationError::InvalidReference {
                         kind: "saga step outcome branch",
+                    });
+                }
+                let expected_effect =
+                    if branch.outcome_id() == forward.success_outcome() && forward_mutates {
+                        crate::SagaOutcomeEffectClassV1::Effectful
+                    } else {
+                        crate::SagaOutcomeEffectClassV1::NoEffect
+                    };
+                if branch.effect_class() != expected_effect {
+                    return Err(IrValidationError::InvalidInstructionStream {
+                        reason: "saga step branch effect_class does not match command plan",
                     });
                 }
             }
@@ -1847,6 +1904,68 @@ fn validate_saga_plans_against_commands(
                 }
             }
         }
+        // F-171: 2-pass DAG verification over topologically ordered steps:
+        // (1) every effectful step that can reach Compensate MUST declare compensation;
+        // (2) AbortClean is forbidden once any prior or current effectful branch ran.
+        let n = steps.len();
+        let mut can_reach_compensate = vec![false; n];
+        for idx in (0..n).rev() {
+            for branch in steps[idx].branches() {
+                let reaches = match branch.transition() {
+                    crate::SagaBranchTransitionV1::Compensate(_) => true,
+                    crate::SagaBranchTransitionV1::Next(next) => {
+                        can_reach_compensate[*next as usize]
+                    }
+                    crate::SagaBranchTransitionV1::Complete(_)
+                    | crate::SagaBranchTransitionV1::AbortClean(_)
+                    | crate::SagaBranchTransitionV1::AbortUncompensated(_) => false,
+                };
+                if reaches {
+                    can_reach_compensate[idx] = true;
+                }
+            }
+        }
+        let mut can_reach_with_prior_effect = vec![false; n];
+        for (idx, step) in steps.iter().enumerate() {
+            let prior_effect = can_reach_with_prior_effect[idx];
+            for branch in step.branches() {
+                let branch_effectful =
+                    branch.effect_class() == crate::SagaOutcomeEffectClassV1::Effectful;
+                let has_effect = prior_effect || branch_effectful;
+                match branch.transition() {
+                    crate::SagaBranchTransitionV1::Next(next) => {
+                        let next_idx = *next as usize;
+                        if has_effect {
+                            can_reach_with_prior_effect[next_idx] = true;
+                        }
+                        if branch_effectful
+                            && can_reach_compensate[next_idx]
+                            && step.compensation().is_none()
+                        {
+                            return Err(IrValidationError::InvalidInstructionStream {
+                                reason: "effectful saga step reaching compensation lacks compensation command",
+                            });
+                        }
+                    }
+                    crate::SagaBranchTransitionV1::Compensate(_) => {
+                        if branch_effectful && step.compensation().is_none() {
+                            return Err(IrValidationError::InvalidInstructionStream {
+                                reason: "effectful saga step reaching compensation lacks compensation command",
+                            });
+                        }
+                    }
+                    crate::SagaBranchTransitionV1::AbortClean(_) => {
+                        if has_effect {
+                            return Err(IrValidationError::InvalidInstructionStream {
+                                reason: "saga AbortClean branch is reachable after an effectful step",
+                            });
+                        }
+                    }
+                    crate::SagaBranchTransitionV1::Complete(_)
+                    | crate::SagaBranchTransitionV1::AbortUncompensated(_) => {}
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1855,6 +1974,63 @@ fn validate_operational_index_layouts(schema: &SchemaIr) -> Result<(), IrValidat
     for entity in schema.entities() {
         for index in entity.indexes() {
             let _ = crate::compute_index_layout_epoch_v1(schema, entity, index)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_workflow_initial_field_value(
+    workflow: &crate::WorkflowSchema,
+    field: FieldId,
+    value: crate::ExprId,
+    expressions: &crate::ExpressionArena,
+) -> Result<(), IrValidationError> {
+    if field == workflow.state_field() {
+        let Some(initial) = workflow.initial_state() else {
+            return Err(IrValidationError::InvalidInstructionStream {
+                reason: "workflow create sets state field without declared initial state",
+            });
+        };
+        let is_initial = matches!(
+            expressions.get(value).map(crate::TypedExpression::kind),
+            Some(crate::ExpressionKind::Constant(
+                riffdb_types::CanonicalValue::Enum {
+                    type_id,
+                    variant_id,
+                }
+            )) if *type_id == workflow.state_enum() && *variant_id == initial
+        );
+        if !is_initial {
+            return Err(IrValidationError::InvalidInstructionStream {
+                reason: "workflow create state field must equal declared initial state",
+            });
+        }
+        return Ok(());
+    }
+    if let Some(lease) = workflow.lease() {
+        let kind = expressions.get(value).map(crate::TypedExpression::kind);
+        if field == lease.owner_field() || field == lease.expiry_field() {
+            if !matches!(
+                kind,
+                Some(crate::ExpressionKind::Constant(
+                    riffdb_types::CanonicalValue::Null
+                ))
+            ) {
+                return Err(IrValidationError::InvalidInstructionStream {
+                    reason: "workflow create lease owner/expiry must be neutral null",
+                });
+            }
+        } else if (field == lease.fencing_token_field() || lease.attempt_field() == Some(field))
+            && !matches!(
+                kind,
+                Some(crate::ExpressionKind::Constant(
+                    riffdb_types::CanonicalValue::U64(0)
+                ))
+            )
+        {
+            return Err(IrValidationError::InvalidInstructionStream {
+                reason: "workflow create lease fencing_token/attempt must be zero",
+            });
         }
     }
     Ok(())
@@ -1872,16 +2048,91 @@ fn validate_commands_against_workflows(
             continue;
         }
         let bindings = command.bindings();
-        validate_workflow_instructions(command.instructions(), bindings, workflows)?;
+        let expressions = command.expressions();
+        // F-100: validate binding initializers (InitOrMutate / ObserveOrInitialize)
+        // against declared workflow state/lease invariants.
+        for binding in bindings {
+            if let Some(workflow) = workflows.for_entity(binding.entity_type()) {
+                for init in binding.initializer() {
+                    validate_workflow_initial_field_value(
+                        workflow,
+                        init.field_id(),
+                        init.expression(),
+                        expressions,
+                    )?;
+                }
+            }
+        }
+        validate_workflow_instructions(command.instructions(), bindings, expressions, workflows)?;
         for decision in command.decisions() {
             for arm in decision.when_arms() {
-                validate_workflow_instructions(arm.action().instructions(), bindings, workflows)?;
+                validate_workflow_instructions(
+                    arm.action().instructions(),
+                    bindings,
+                    expressions,
+                    workflows,
+                )?;
             }
             validate_workflow_instructions(
                 decision.else_action().instructions(),
                 bindings,
+                expressions,
                 workflows,
             )?;
+        }
+        // F-100: every mutating binding on a lease-protected workflow entity
+        // must be guarded by a WorkflowLease instruction on every active path.
+        let top_leased: BTreeSet<crate::BindingId> = command
+            .instructions()
+            .iter()
+            .filter_map(|inst| match inst {
+                crate::Instruction::WorkflowLease { binding, .. } => Some(*binding),
+                _ => None,
+            })
+            .collect();
+        for binding in bindings {
+            let needs_lease = matches!(
+                binding.mode(),
+                crate::BindingMode::Mutate
+                    | crate::BindingMode::InitOrMutate
+                    | crate::BindingMode::ObserveOrInitialize
+            ) && workflows
+                .for_entity(binding.entity_type())
+                .is_some_and(|workflow| workflow.lease().is_some());
+            if !needs_lease || top_leased.contains(&binding.id()) {
+                continue;
+            }
+            if command.decisions().is_empty() {
+                return Err(IrValidationError::InvalidInstructionStream {
+                    reason: "mutating binding on lease-protected workflow entity lacks WorkflowLease",
+                });
+            }
+            let action_guards = |action: &crate::CommandDecisionActionV1| {
+                let touches = action.bindings().contains(&binding.id())
+                    || action.instructions().iter().any(|inst| match inst {
+                        crate::Instruction::SetField { binding: b, .. }
+                        | crate::Instruction::WorkflowTransition { binding: b, .. } => {
+                            *b == binding.id()
+                        }
+                        _ => false,
+                    });
+                !touches
+                    || action.instructions().iter().any(|inst| {
+                        matches!(inst, crate::Instruction::WorkflowLease { binding: b, .. } if *b == binding.id())
+                    })
+            };
+            for decision in command.decisions() {
+                let all_guarded = decision
+                    .when_arms()
+                    .iter()
+                    .all(|arm| action_guards(arm.action()))
+                    && action_guards(decision.else_action());
+                if !all_guarded {
+                    return Err(IrValidationError::InvalidInstructionStream {
+                        reason: "mutating binding on lease-protected workflow entity lacks WorkflowLease",
+                    });
+                }
+            }
         }
     }
     Ok(())
@@ -1890,20 +2141,32 @@ fn validate_commands_against_workflows(
 fn validate_workflow_instructions(
     instructions: &[crate::Instruction],
     bindings: &[crate::BindingPlan],
+    expressions: &crate::ExpressionArena,
     workflows: &WorkflowCatalog,
 ) -> Result<(), IrValidationError> {
     for instruction in instructions {
         match instruction {
-            crate::Instruction::SetField { binding, field, .. } => {
+            crate::Instruction::SetField {
+                binding,
+                field,
+                value,
+                ..
+            } => {
                 let Some(binding_plan) = bindings.get(binding.get() as usize) else {
                     return Err(IrValidationError::InvalidReference {
                         kind: "workflow set binding",
                     });
                 };
-                if binding_plan.mode() == crate::BindingMode::Create {
-                    continue;
-                }
                 if let Some(workflow) = workflows.for_entity(binding_plan.entity_type()) {
+                    if binding_plan.mode() == crate::BindingMode::Create {
+                        validate_workflow_initial_field_value(
+                            workflow,
+                            *field,
+                            *value,
+                            expressions,
+                        )?;
+                        continue;
+                    }
                     let is_workflow_field = *field == workflow.state_field()
                         || workflow.lease().is_some_and(|lease| {
                             *field == lease.owner_field()

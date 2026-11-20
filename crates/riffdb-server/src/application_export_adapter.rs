@@ -389,13 +389,17 @@ fn start_or_replay(
             Some(manifest) => {
                 manifest
                     .validate_compiled_contract(bundle.bundle())
-                    .map_err(|_| ApplicationExportMutationPortErrorV1::InputMismatch)?;
+                    .map_err(|_| {
+                        ApplicationExportMutationPortErrorV1::InvalidPortabilityManifest
+                    })?;
                 (
                     Some(manifest.identity()),
                     portability_workflows(manifest, &bundle)?,
                     manifest
                         .compiled_reimport_entity_schedule(bundle.bundle())
-                        .map_err(|_| ApplicationExportMutationPortErrorV1::InputMismatch)?,
+                        .map_err(|_| {
+                            ApplicationExportMutationPortErrorV1::InvalidPortabilityManifest
+                        })?,
                 )
             }
             None => (None, Vec::new(), Vec::new()),

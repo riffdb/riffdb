@@ -473,6 +473,7 @@ pub fn generate_mcp_reactive_tools(
                 snake(operation.name().as_str()),
                 action
             );
+            validate_generated_mcp_tool_name(&name)?;
             if !names.insert(name.clone()) {
                 return Err(McpToolGenerationError::NameCollision);
             }
@@ -846,6 +847,7 @@ pub fn generate_vector_inspection_tools(
                 snake(&facade.field),
                 suffix,
             );
+            validate_generated_mcp_tool_name(&name)?;
             if !names.insert(name.clone()) {
                 return Err(McpToolGenerationError::NameCollision);
             }
@@ -940,6 +942,20 @@ fn vector_model_versions_result_schema() -> Value {
     })
 }
 
+fn validate_generated_mcp_tool_name(name: &str) -> Result<(), McpToolGenerationError> {
+    let valid_start = name.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
+    if !valid_start
+        || name.len() > 128
+        || name.starts_with("riffdb_")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(McpToolGenerationError::NameCollision);
+    }
+    Ok(())
+}
+
 fn generate_all_query_tools(
     module: &QueryModule,
 ) -> Result<Vec<GeneratedMcpTool>, McpToolGenerationError> {
@@ -949,6 +965,7 @@ fn generate_all_query_tools(
         .iter()
         .map(|query| {
             let name = format!("{}_{}", snake(module.name().as_str()), snake(query.name()));
+            validate_generated_mcp_tool_name(&name)?;
             if !names.insert(name.clone()) {
                 return Err(McpToolGenerationError::NameCollision);
             }
@@ -1135,6 +1152,7 @@ pub fn generate_mcp_commands(
         .filter(|command| !command.is_reimport())
         .collect::<Vec<_>>();
     commands.sort_by(|left, right| left.name().cmp(right.name()));
+    let mut seen_names = BTreeSet::new();
     let mut out = commands
         .into_iter()
         .map(|command| {
@@ -1255,14 +1273,19 @@ pub fn generate_mcp_commands(
                 .get(command.command_id())
                 .filter(|entry| entry.source_command_name() == command.name())
                 .ok_or(McpToolGenerationError::InvalidSchema)?;
+            let tool_name = format!(
+                "{}_{}",
+                snake(module.name().as_str()),
+                snake(command.name())
+            );
+            validate_generated_mcp_tool_name(&tool_name)?;
+            if !seen_names.insert(tool_name.clone()) {
+                return Err(McpToolGenerationError::NameCollision);
+            }
             Ok(GeneratedMcpCommand {
                 command_id: command.command_id().get(),
                 operation_name: command.name().to_owned(),
-                name: format!(
-                    "{}_{}",
-                    snake(module.name().as_str()),
-                    snake(command.name())
-                ),
+                name: tool_name,
                 title: format!("Run {}", command.name()),
                 description: format!(
                     "Execute the exact {} compiled command from contract {}.",

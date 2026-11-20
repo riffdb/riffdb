@@ -885,6 +885,8 @@ pub enum ApplicationExportMutationPortErrorV1 {
     LimitExceeded,
     /// Portability proof found an active or partially cleared workflow lease.
     WorkflowNotQuiescent,
+    /// Portability manifest does not match the active contract or cannot be scheduled (`F-175`).
+    InvalidPortabilityManifest,
 }
 
 /// Closed failure while resolving or observing an export operation.

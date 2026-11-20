@@ -1370,12 +1370,24 @@ fn shape_explanation(
     else {
         return Ok(ExplainCommandResult::NotFound);
     };
-    let input_schema = bundle
-        .schema_artifacts()
-        .iter()
-        .find(|artifact| artifact.key() == SchemaArtifactKey::CommandInput(command_id))
-        .cloned()
-        .ok_or(())?;
+    let input_schema = if let Some(expansion) = plan.collection_expansion() {
+        let min_items = u16::try_from(expansion.minimum_elements()).map_err(|_| ())?;
+        riffdb_contract_ir::GeneratedSchemaArtifact::command_input_for_mcp_tool(
+            command_id,
+            plan.input().record(),
+            bundle.schema(),
+            plan.idempotency_input(),
+            Some((expansion.input_field(), min_items)),
+        )
+        .map_err(|_| ())?
+    } else {
+        bundle
+            .schema_artifacts()
+            .iter()
+            .find(|artifact| artifact.key() == SchemaArtifactKey::CommandInput(command_id))
+            .cloned()
+            .ok_or(())?
+    };
     let outcome_schema = bundle
         .schema_artifacts()
         .iter()

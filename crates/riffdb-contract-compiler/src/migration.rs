@@ -83,7 +83,11 @@ pub fn compile_migration_source(
         candidate.projections(),
         candidate.mcp_command_names(),
     )
-    .map(|direct| direct.with_workflows(candidate.workflows().workflows()))
+    .map(|direct| {
+        direct
+            .with_workflows(candidate.workflows().workflows())
+            .with_row_policies(candidate.row_policies().policies())
+    })
     .and_then(|direct| compare_successor(parent, direct))
     .map_err(|_| semantic_error(CompilerDiagnosticCode::InvalidIr, document.migration.span))?;
     if !supported_gate_c_schema_diff(parent, candidate)
