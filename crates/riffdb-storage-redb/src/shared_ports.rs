@@ -115,6 +115,55 @@ impl RedbSharedPorts {
         let access = self.operational().begin_composite_read()?;
         crate::changelog_v3_cursor::capture_history_position_v1(&access)
     }
+
+    /// Proves that every local V3 receipt strictly after `handoff_point` through
+    /// `local_tail` is strictly a non-mutating hold, primary fence, or standalone
+    /// service-audit receipt (zero divergent commands, sagas, outbox transitions,
+    /// consumer mutations, or administrative state changes).
+    #[doc(hidden)]
+    pub fn verify_post_handoff_receipts_hold_or_fence_only_v3(
+        &self,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        handoff_point: riffdb_storage_api::ChangelogHistoryPointV3,
+        local_tail: riffdb_storage_api::ChangelogHistoryPointV3,
+    ) -> Result<bool, StorageError> {
+        use riffdb_storage_api::ChangelogAttributionV3;
+        if local_tail.sequence() == handoff_point.sequence() {
+            return Ok(local_tail == handoff_point);
+        }
+        if local_tail.sequence() < handoff_point.sequence()
+            || local_tail.frontier().application() != handoff_point.frontier().application()
+        {
+            return Ok(false);
+        }
+        let pin = self.operational().published_changelog_snapshot_v3()?;
+        let mut cursor = match pin.changelog_receipts_v3(lineage, handoff_point) {
+            Ok(cursor) => cursor,
+            Err(riffdb_storage_api::ChangelogCursorErrorV3::Storage(err)) => return Err(err),
+            Err(_) => return Ok(false),
+        };
+        let mut saw_tail = false;
+        while let Some(receipt) = match cursor.next_receipt() {
+            Ok(receipt) => receipt,
+            Err(riffdb_storage_api::ChangelogCursorErrorV3::Storage(err)) => return Err(err),
+            Err(_) => return Ok(false),
+        } {
+            let allowed = matches!(
+                receipt.attribution(),
+                ChangelogAttributionV3::ReplicationSourceHold
+                    | ChangelogAttributionV3::PrimaryFence
+                    | ChangelogAttributionV3::JournaledServiceAudit
+            );
+            if !allowed {
+                return Ok(false);
+            }
+            if receipt.binding().sequence == local_tail.sequence() {
+                saw_tail = true;
+                break;
+            }
+        }
+        Ok(saw_tail)
+    }
 }
 
 impl RedbSharedPorts {
@@ -1285,4 +1334,73 @@ impl OutboxRepository for RedbSharedPorts {
 
 fn shared_ports_mutation_denied() -> StorageError {
     StorageError::new(StorageErrorKind::InvariantViolation, None)
+}
+
+#[cfg(test)]
+mod post_handoff_tests {
+    use riffdb_storage_api::{
+        ChangelogAttributionV3, ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1,
+        ReplicationSourceHoldV1,
+    };
+
+    #[test]
+    fn post_handoff_verification_accepts_hold_only_and_refuses_frontier_neutral_outbox_mutation() {
+        let (_scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+        let shared = ports.shared_ports();
+        let before = shared.read_current_history_state_v3().unwrap();
+        let handoff = before.tail();
+
+        // Registering a replication hold advances sequence without advancing
+        // application or administration frontiers; post-handoff check accepts it.
+        let hold = ReplicationSourceHoldV1::new(
+            ReplicationSourceHoldIdV1::new([0xA7; 16]).unwrap(),
+            ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+            before.lineage(),
+            handoff,
+        );
+        shared.register_replication_source_hold_v3(hold).unwrap();
+        let after_hold = shared.read_current_history_state_v3().unwrap();
+        assert_eq!(after_hold.tail().frontier(), handoff.frontier());
+        assert!(after_hold.tail().sequence() > handoff.sequence());
+        assert!(
+            shared
+                .verify_post_handoff_receipts_hold_or_fence_only_v3(
+                    after_hold.lineage(),
+                    handoff,
+                    after_hold.tail(),
+                )
+                .unwrap(),
+            "hold-only post-handoff suffix must be admitted"
+        );
+
+        // Appending a frontier-neutral non-hold mutation (OutboxTransition)
+        // leaves both application and administration frontiers equal to handoff,
+        // yet MUST be refused so divergent state is never silently abandoned.
+        let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+            &ports.shared.database,
+            crate::RedbCommitProfile::Standard,
+            ChangelogAttributionV3::OutboxTransition,
+        )
+        .unwrap();
+        write
+            .open_table(crate::layout::OUTBOX_STATUS)
+            .unwrap()
+            .insert(b"post-handoff-divergent".as_slice(), b"value".as_slice())
+            .unwrap();
+        write.finish().unwrap().commit(&ports.shared).unwrap();
+
+        let after_outbox = shared.read_current_history_state_v3().unwrap();
+        assert_eq!(after_outbox.tail().frontier(), handoff.frontier());
+        assert!(after_outbox.tail().sequence() > after_hold.tail().sequence());
+        assert!(
+            !shared
+                .verify_post_handoff_receipts_hold_or_fence_only_v3(
+                    after_outbox.lineage(),
+                    handoff,
+                    after_outbox.tail(),
+                )
+                .unwrap(),
+            "frontier-neutral non-hold post-handoff mutation must be refused"
+        );
+    }
 }

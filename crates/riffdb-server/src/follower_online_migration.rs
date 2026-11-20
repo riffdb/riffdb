@@ -218,6 +218,7 @@ impl FollowerOnlineMigrationTracker {
         }
 
         let Some((cutover_idx, cutover)) = cutover_in_frame else {
+            let pre_frame_point = applier.durable_position()?;
             let applied = applier.apply_frame(bytes)?;
             check_cancel(cancellation)?;
 
@@ -226,7 +227,8 @@ impl FollowerOnlineMigrationTracker {
                     abort_idx > prep_idx && op_id == prepare.operation_id()
                 });
                 if !aborted_after_prepare {
-                    let mut stage = open_or_create_follower_stage(&applier, prepare, applied)?;
+                    let (mut stage, _) =
+                        open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)?;
                     match advance_follower_backfill(
                         &mut stage,
                         cancellation,
@@ -271,15 +273,22 @@ impl FollowerOnlineMigrationTracker {
                 return Ok((applier, applied, false));
             }
 
+            let mut resumed_already_covers_frame = false;
             if self.active.is_none()
                 && let Ok(active_prepares) = applier.read_active_online_migration_prepares_sync()
                 && let Some(prepare) = active_prepares.into_iter().next()
                 && !abort_in_frame.is_some_and(|(_, op_id)| op_id == prepare.operation_id())
-                && let Ok(stage) = open_or_create_follower_stage(&applier, prepare, applied)
+                && let Ok((stage, already_covers_applied)) =
+                    open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)
             {
                 // Proactively resume bounded incremental backfill after a
                 // follower restart instead of deferring all work to cutover (F-48).
+                resumed_already_covers_frame = already_covers_applied;
                 self.active = Some(stage);
+            }
+
+            if resumed_already_covers_frame {
+                return Ok((applier, applied, false));
             }
 
             if let Some(active) = self.active.as_mut() {
@@ -305,8 +314,8 @@ impl FollowerOnlineMigrationTracker {
                                 applier.database_path(),
                                 op_id,
                             )?;
-                            if let Ok(reanchored) =
-                                open_or_create_follower_stage(&applier, prepare, applied)
+                            if let Ok((reanchored, _)) =
+                                open_or_create_follower_stage(&applier, prepare, applied, applied)
                             {
                                 self.active = Some(reanchored);
                             }
@@ -365,14 +374,16 @@ impl FollowerOnlineMigrationTracker {
         let follower_db_path = applier.database_path().to_path_buf();
 
         if self.active.is_none() {
+            let pre_cutover_point = applier.durable_position()?;
+            let prefix_receipts_slice = &frame.receipts()[..cutover_idx];
             let prefix_applied = if cutover_idx > 0 {
-                let prefix_receipts = frame.receipts()[..cutover_idx].to_vec();
-                let prefix_frame = ChangelogFrameV3::new(frame.binding(), prefix_receipts)
-                    .map_err(|_| corrupt())?;
+                let prefix_frame =
+                    ChangelogFrameV3::new(frame.binding(), prefix_receipts_slice.to_vec())
+                        .map_err(|_| corrupt())?;
                 let prefix_bytes = prefix_frame.encode().map_err(|_| corrupt())?;
                 applier.apply_frame(&prefix_bytes)?
             } else {
-                applier.durable_position()?
+                pre_cutover_point
             };
             let prepare = match prepare_in_frame {
                 Some((prep_idx, prep)) => {
@@ -385,10 +396,30 @@ impl FollowerOnlineMigrationTracker {
                     .read_online_migration_prepare_sync(cutover.operation_id())?
                     .ok_or_else(corrupt)?,
             };
-            // F-48: Resume any valid on-disk stage at the exact durable anchor
-            // instead of discarding durable backfill progress.
-            let mut active_stage =
-                open_or_create_follower_stage(&applier, prepare, prefix_applied)?;
+            // F-48: Resume any valid on-disk stage at either the pre-frame or
+            // post-prefix durable point instead of discarding completed backfill.
+            let (mut active_stage, already_covers_prefix) = open_or_create_follower_stage(
+                &applier,
+                prepare,
+                pre_cutover_point,
+                prefix_applied,
+            )?;
+            if !already_covers_prefix && !prefix_receipts_slice.is_empty() {
+                if active_stage.backfill_complete {
+                    if !replay_receipts_onto_follower_stage(
+                        &mut active_stage,
+                        prefix_receipts_slice,
+                        cancellation,
+                    )? {
+                        let op_id = active_stage.prepare.operation_id();
+                        drop(active_stage);
+                        let _ = discard_follower_online_migration_stage(&follower_db_path, op_id);
+                        return Err(corrupt());
+                    }
+                } else {
+                    active_stage.buffer_delta_receipts(prefix_receipts_slice)?;
+                }
+            }
             match advance_follower_backfill(&mut active_stage, cancellation, None)? {
                 BackfillAdvanceOutcome::ReadyForCatchUp => {}
                 BackfillAdvanceOutcome::InProgress => return Err(corrupt()),
@@ -515,8 +546,9 @@ impl FollowerOnlineMigrationTracker {
 fn open_or_create_follower_stage(
     applier: &RedbFollowerApplier,
     prepare: OnlineMigrationPrepareV1,
-    anchor_point: ChangelogHistoryPointV3,
-) -> Result<ActiveFollowerMigrationStage, StorageError> {
+    pre_frame_point: ChangelogHistoryPointV3,
+    applied_point: ChangelogHistoryPointV3,
+) -> Result<(ActiveFollowerMigrationStage, bool), StorageError> {
     let candidate =
         ValidatedContractBundle::decode(prepare.candidate_bundle()).map_err(|_| corrupt())?;
     let migration = MigrationBundleV1::decode(prepare.migration_bundle()).map_err(|_| corrupt())?;
@@ -525,6 +557,9 @@ fn open_or_create_follower_stage(
             .map_err(|_| corrupt())?;
 
     let mut stage = None;
+    let mut already_covers_applied = true;
+    let mut backfill_complete = false;
+    let mut required_projections = Vec::new();
     if let Some((resumed_path, resolved_anchor)) =
         try_resume_follower_online_migration_stage(applier.database_path(), &prepare)?
     {
@@ -536,9 +571,19 @@ fn open_or_create_follower_stage(
             .map_err(|_| corrupt())?
             .sequence();
         // Followers do not retain the source-only HISTORY table, so an on-disk
-        // stage resumed across a restart can only be reused when its durable
-        // V3 point still matches the follower's current anchor point.
-        if stage_seq == anchor_point.sequence() {
+        // stage resumed across a restart can be reused when its durable V3 point
+        // matches either the pre-frame position (allowing the incoming frame's
+        // receipts to be replayed/buffered onto the resumed stage) or the
+        // already-applied position (F-48).
+        if stage_seq == pre_frame_point.sequence() || stage_seq == applied_point.sequence() {
+            already_covers_applied = stage_seq == applied_point.sequence();
+            if let Some(journal) = candidate_stage.durable_online_journal()?
+                && journal.step()
+                    == riffdb_storage_api::ContractMigrationJournalStepV1::ReadyForCutover
+            {
+                backfill_complete = true;
+                required_projections = journal.required_projections().to_vec();
+            }
             stage = Some(candidate_stage);
         } else {
             let _ = candidate_stage.into_ports();
@@ -551,23 +596,27 @@ fn open_or_create_follower_stage(
     let stage = match stage {
         Some(resumed) => resumed,
         None => {
+            already_covers_applied = true;
             let created = snapshot_follower_for_online_migration(
                 applier.database_path(),
                 prepare.operation_id(),
             )?;
             let store = RedbFollowerStore::open(&created)?;
-            RedbContractMigrationStage::open_follower_online(store, &prepare, anchor_point)?
+            RedbContractMigrationStage::open_follower_online(store, &prepare, applied_point)?
         }
     };
-    Ok(ActiveFollowerMigrationStage {
-        prepare,
-        plan,
-        stage,
-        required_projections: Vec::new(),
-        backfill_complete: false,
-        pending_delta_receipts: Vec::new(),
-        pending_delta_bytes: 0,
-    })
+    Ok((
+        ActiveFollowerMigrationStage {
+            prepare,
+            plan,
+            stage,
+            required_projections,
+            backfill_complete,
+            pending_delta_receipts: Vec::new(),
+            pending_delta_bytes: 0,
+        },
+        already_covers_applied,
+    ))
 }
 
 fn advance_follower_backfill(

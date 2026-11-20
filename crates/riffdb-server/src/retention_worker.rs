@@ -504,6 +504,7 @@ pub(crate) fn format_retention_refusal(
         K::InvariantViolation => 6,
         K::SequenceExhausted => 7,
         K::HistoryPruned => 8,
+        K::RequestConflict => 9,
     };
     format!("riffdb-retention-refusal-v1\tphase={phase}\tkind={kind}\tsite={site}")
 }

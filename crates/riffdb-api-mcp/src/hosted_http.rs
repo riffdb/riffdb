@@ -529,6 +529,14 @@ where
                 return unauthenticated(allowed_origin);
             }
         };
+        if !matches!(
+            self.shared
+                .pre_authentication_admission
+                .is_unauthenticated_exhausted(self.peer_ip),
+            Ok(false)
+        ) {
+            return rejection(StatusCode::TOO_MANY_REQUESTS, allowed_origin, None);
+        }
         let suspended = self
             .shared
             .suspended

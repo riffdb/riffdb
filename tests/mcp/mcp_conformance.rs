@@ -889,3 +889,62 @@ async fn hosted_http_does_not_negotiate_a_nonbaseline_protocol() {
     assert!(!response.wire.contains(INTERNAL_CANARY));
     registration.shutdown();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn hosted_http_rate_limits_credential_guessing_before_authenticator_lookup() {
+    let backend = ConformanceBackend::default();
+    let (registration, authenticator) =
+        hosted_registration(TEST_AUTHORITY.parse().expect("test address"), backend);
+    let connection = registration
+        .service_for_peer("127.0.0.1:40199".parse().expect("loopback peer"))
+        .expect("hosted loopback connection");
+    let mut client = HostedClient::new(connection);
+
+    let mut hit_limit = false;
+    for attempt in 0..256 {
+        let response = client
+            .post(
+                Some(WRONG_CAPABILITY_TOKEN),
+                json!({"id": attempt, "jsonrpc": "2.0", "method": "initialize", "params": {
+                    "capabilities": {},
+                    "clientInfo": {"name": "guess", "version": "1"},
+                    "protocolVersion": MCP_PROTOCOL_VERSION
+                }}),
+                false,
+                None,
+            )
+            .await;
+        if response.status == StatusCode::TOO_MANY_REQUESTS {
+            hit_limit = true;
+            break;
+        }
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(
+        hit_limit,
+        "repeated invalid credentials must exhaust per-IP rate limit"
+    );
+
+    let calls_at_limit = authenticator.calls();
+    for attempt in 0..5 {
+        let response = client
+            .post(
+                Some(WRONG_CAPABILITY_TOKEN),
+                json!({"id": 1000 + attempt, "jsonrpc": "2.0", "method": "initialize", "params": {
+                    "capabilities": {},
+                    "clientInfo": {"name": "guess", "version": "1"},
+                    "protocolVersion": MCP_PROTOCOL_VERSION
+                }}),
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(
+        authenticator.calls(),
+        calls_at_limit,
+        "exhausted per-IP bucket must reject credential guesses before invoking authenticate()"
+    );
+    registration.shutdown();
+}

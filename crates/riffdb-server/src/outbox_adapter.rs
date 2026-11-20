@@ -288,7 +288,8 @@ fn map_source_error(error: OutboxStatusSourceError) -> OutboxStatusPortError {
             | StorageErrorKind::LimitExceeded
             | StorageErrorKind::InvariantViolation
             | StorageErrorKind::SequenceExhausted
-            | StorageErrorKind::HistoryPruned => OutboxStatusPortError::Integrity,
+            | StorageErrorKind::HistoryPruned
+            | StorageErrorKind::RequestConflict => OutboxStatusPortError::Integrity,
         },
     }
 }

@@ -84,7 +84,8 @@ impl From<StorageError> for ProjectionCoreError {
             | StorageErrorKind::IncompatibleFormat
             | StorageErrorKind::InvariantViolation
             | StorageErrorKind::SequenceExhausted
-            | StorageErrorKind::HistoryPruned => ProjectionCoreErrorKind::Integrity,
+            | StorageErrorKind::HistoryPruned
+            | StorageErrorKind::RequestConflict => ProjectionCoreErrorKind::Integrity,
         };
         Self::new(kind)
     }

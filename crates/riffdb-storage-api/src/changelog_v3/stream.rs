@@ -26,7 +26,8 @@ impl From<ChangelogCursorErrorV3> for ReplicationStreamErrorV3 {
                 StorageErrorKind::CorruptData
                 | StorageErrorKind::InvariantViolation
                 | StorageErrorKind::LimitExceeded
-                | StorageErrorKind::SequenceExhausted => Self::CorruptHistory,
+                | StorageErrorKind::SequenceExhausted
+                | StorageErrorKind::RequestConflict => Self::CorruptHistory,
             },
         }
     }

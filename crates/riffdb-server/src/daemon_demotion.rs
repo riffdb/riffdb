@@ -265,6 +265,27 @@ fn resolve_attachment_source_config(
     Ok((source_cfg, persisted))
 }
 
+/// Proves that every local receipt strictly after `handoff_point` through
+/// `local_tail` on the demoted primary is strictly a non-mutating hold, fence,
+/// or standalone service-audit receipt (zero divergent commands, sagas, outbox
+/// transitions, consumer mutations, or administrative state changes).
+fn verify_post_handoff_receipts_are_hold_or_fence_only(
+    ports: &riffdb_storage_redb::RedbSharedPorts,
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+    handoff_point: ChangelogHistoryPointV3,
+    local_tail: ChangelogHistoryPointV3,
+) -> Result<(), PrimaryDemotionPortError> {
+    match ports.verify_post_handoff_receipts_hold_or_fence_only_v3(
+        lineage,
+        handoff_point,
+        local_tail,
+    ) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(PrimaryDemotionPortError::SelectionConflict),
+        Err(_) => Err(PrimaryDemotionPortError::Unavailable),
+    }
+}
+
 /// Validates Phase 1 local durable `DemotedStandby` evidence and structurally
 /// binds `handoff_promotion_receipt` to the local store's handoff point (`ADR-0359`, F-08).
 fn validate_phase1_standby_and_promotion_receipt(
@@ -273,7 +294,7 @@ fn validate_phase1_standby_and_promotion_receipt(
     expected_handoff: ChangelogHistoryPointV3,
     new_leadership_epoch: riffdb_storage_api::LeadershipEpochV1,
     handoff_promotion_receipt: &[u8],
-) -> Result<ChangelogHistoryPointV3, PrimaryDemotionPortError> {
+) -> Result<(ChangelogHistoryPointV3, ChangelogHistoryPointV3), PrimaryDemotionPortError> {
     let target = request.target();
     let expected_db_id = format_uuid_hyphenated(target.database_id().as_bytes());
     let expected_fence_op = format_uuid_hyphenated(request.fence_operation_id().as_bytes());
@@ -328,8 +349,14 @@ fn validate_phase1_standby_and_promotion_receipt(
     {
         return Err(PrimaryDemotionPortError::SelectionConflict);
     }
-    ChangelogHistoryPointV3::from_receipt(&promotion_receipt)
-        .map_err(|_| PrimaryDemotionPortError::SelectionConflict)
+    let handoff_point = ChangelogHistoryPointV3::new(
+        handoff_seq,
+        promotion_receipt.binding().prior_history_hash,
+        promotion_receipt.binding().predecessor_frontier,
+    );
+    let anchor_point = ChangelogHistoryPointV3::from_receipt(&promotion_receipt)
+        .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
+    Ok((handoff_point, anchor_point))
 }
 
 /// Connects to the configured successor peer over verified TLS with the protected
@@ -648,33 +675,48 @@ pub(super) async fn run_multi(
             }
         };
 
-    let expected_handoff = match generation
+    let local_history = match generation
         .graph
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?
         .shared_read_ports()
         .read_current_history_state_v3()
     {
-        Ok(state) => state.tail(),
+        Ok(state) => state,
         Err(_) => {
             completion.complete(Err(PrimaryDemotionPortError::Unavailable));
             return Ok(false);
         }
     };
+    let expected_handoff = local_history.tail();
 
-    let expected_anchor = match validate_phase1_standby_and_promotion_receipt(
-        &database_snapshot,
-        &request,
+    let (promotion_handoff_point, expected_anchor) =
+        match validate_phase1_standby_and_promotion_receipt(
+            &database_snapshot,
+            &request,
+            expected_handoff,
+            new_leadership_epoch,
+            &handoff_promotion_receipt,
+        ) {
+            Ok(points) => points,
+            Err(err) => {
+                completion.complete(Err(err));
+                return Ok(false);
+            }
+        };
+    if let Err(err) = verify_post_handoff_receipts_are_hold_or_fence_only(
+        &generation
+            .graph
+            .as_ref()
+            .ok_or(DaemonError::MaintenanceDriver)?
+            .shared_read_ports(),
+        local_history.lineage(),
+        promotion_handoff_point,
         expected_handoff,
-        new_leadership_epoch,
-        &handoff_promotion_receipt,
     ) {
-        Ok(anchor) => anchor,
-        Err(err) => {
-            completion.complete(Err(err));
-            return Ok(false);
-        }
-    };
+        completion.complete(Err(err));
+        return Ok(false);
+    }
     if let Err(err) = verify_successor_attachment_proof(&source_cfg, expected_anchor).await {
         completion.complete(Err(err));
         return Ok(false);
@@ -985,13 +1027,14 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
             }
         };
 
-    let expected_handoff = match graph.shared_read_ports().read_current_history_state_v3() {
-        Ok(state) => state.tail(),
+    let local_history = match graph.shared_read_ports().read_current_history_state_v3() {
+        Ok(state) => state,
         Err(_) => {
             completion.complete(Err(PrimaryDemotionPortError::Unavailable));
             return Err(DaemonError::MaintenanceDriver);
         }
     };
+    let expected_handoff = local_history.tail();
 
     let keep_primary_generation =
         |graph: RunningProductionGraph,
@@ -1016,25 +1059,35 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
             )))
         };
 
-    let expected_anchor = match validate_phase1_standby_and_promotion_receipt(
-        &database_snapshot,
-        &request,
+    let (promotion_handoff_point, expected_anchor) =
+        match validate_phase1_standby_and_promotion_receipt(
+            &database_snapshot,
+            &request,
+            expected_handoff,
+            new_leadership_epoch,
+            &handoff_promotion_receipt,
+        ) {
+            Ok(points) => points,
+            Err(err) => {
+                completion.complete(Err(err));
+                return keep_primary_generation(
+                    graph,
+                    cutover_route,
+                    transport,
+                    hosted_mcp,
+                    hosted_http,
+                );
+            }
+        };
+    if let Err(err) = verify_post_handoff_receipts_are_hold_or_fence_only(
+        &graph.shared_read_ports(),
+        local_history.lineage(),
+        promotion_handoff_point,
         expected_handoff,
-        new_leadership_epoch,
-        &handoff_promotion_receipt,
     ) {
-        Ok(anchor) => anchor,
-        Err(err) => {
-            completion.complete(Err(err));
-            return keep_primary_generation(
-                graph,
-                cutover_route,
-                transport,
-                hosted_mcp,
-                hosted_http,
-            );
-        }
-    };
+        completion.complete(Err(err));
+        return keep_primary_generation(graph, cutover_route, transport, hosted_mcp, hosted_http);
+    }
     if let Err(err) = verify_successor_attachment_proof(&source_cfg, expected_anchor).await {
         completion.complete(Err(err));
         return keep_primary_generation(graph, cutover_route, transport, hosted_mcp, hosted_http);

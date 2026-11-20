@@ -523,7 +523,8 @@ where
                     | StorageErrorKind::CommitStatusUnknown
                     | StorageErrorKind::LimitExceeded
                     | StorageErrorKind::SequenceExhausted
-                    | StorageErrorKind::HistoryPruned => {
+                    | StorageErrorKind::HistoryPruned
+                    | StorageErrorKind::RequestConflict => {
                         AuthenticationDefect::RepositoryUnavailable
                     }
                 };

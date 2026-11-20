@@ -2449,7 +2449,8 @@ const fn map_port_storage(error: StorageError) -> ColumnarPortError {
         | StorageErrorKind::LimitExceeded
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
-        | StorageErrorKind::HistoryPruned => ColumnarPortError::Integrity,
+        | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::RequestConflict => ColumnarPortError::Integrity,
     }
 }
 

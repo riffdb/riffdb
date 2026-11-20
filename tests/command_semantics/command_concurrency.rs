@@ -2198,6 +2198,75 @@ fn framework_profile_declared_refusal_commits_terminally_on_the_v9_bundle() {
         .expect("drain declared-refusal coordinator");
 }
 
+#[test]
+fn duplicate_request_id_in_group_isolates_offending_command_as_request_conflict() {
+    let database = BudgetDatabase::create("duplicate-request-id-group-isolation");
+    let ports = database.open();
+    let first = database.prepare_budget_for_request(&ports, [0x81; 16], 0x51, 0x51);
+    let duplicate_req = database.prepare_budget_for_request(&ports, [0x82; 16], 0x52, 0x51);
+    let innocent = database.prepare_budget_for_request(&ports, [0x83; 16], 0x53, 0x53);
+    let survivor = database.prepare_budget_for_request(&ports, [0x84; 16], 0x54, 0x54);
+    let notifications = Arc::new(RecordingApplicationCommitNotifications::default());
+    let coordinator = start_group_coordinator_with_notifications(
+        ports,
+        Arc::new(FixedAdmissionClock::new(command_timestamp())),
+        Arc::new(IncrementingProvenanceSource::new(0xb1)),
+        notifications,
+    );
+    let executor = coordinator.command_executor();
+
+    let (first_res, dup_res, innocent_res, survivor_res) = runtime().block_on(async {
+        let first_res = executor
+            .reserve_capacity()
+            .await
+            .unwrap()
+            .submit(first)
+            .unwrap()
+            .completion()
+            .await;
+        // Submit the duplicate-request-id command and an innocent peer together
+        // so both enter the coordinator's grouped commit path.
+        let dup_permit = executor.reserve_capacity().await.unwrap();
+        let innocent_permit = executor.reserve_capacity().await.unwrap();
+        let dup_receipt = dup_permit.submit(duplicate_req).unwrap();
+        let innocent_receipt = innocent_permit.submit(innocent).unwrap();
+        let (dup_res, innocent_res) =
+            tokio::join!(dup_receipt.completion(), innocent_receipt.completion());
+        let survivor_res = executor
+            .reserve_capacity()
+            .await
+            .unwrap()
+            .submit(survivor)
+            .unwrap()
+            .completion()
+            .await;
+        (first_res, dup_res, innocent_res, survivor_res)
+    });
+
+    assert!(
+        matches!(first_res, Ok(CommandExecutionResult::Committed(_))),
+        "initial command must commit: {first_res:?}"
+    );
+    assert_eq!(
+        dup_res
+            .expect_err("reused request_id must fail with non-retryable RequestConflict")
+            .kind(),
+        riffdb_commit::CommandExecutionErrorKind::RequestConflict
+    );
+    assert!(
+        matches!(innocent_res, Ok(CommandExecutionResult::Committed(_))),
+        "innocent peer in the same commit group must still commit: {innocent_res:?}"
+    );
+    assert!(
+        matches!(survivor_res, Ok(CommandExecutionResult::Committed(_))),
+        "coordinator must remain Accepting after RequestConflict: {survivor_res:?}"
+    );
+    drop(executor);
+    coordinator
+        .shutdown()
+        .expect("drain duplicate-request-id coordinator");
+}
+
 #[cfg(feature = "test-fixtures")]
 fn start_parallel_group_coordinator(
     ports: riffdb_storage_redb::RedbOperationalPorts,

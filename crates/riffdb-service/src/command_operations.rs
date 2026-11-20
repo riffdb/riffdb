@@ -3479,7 +3479,8 @@ fn map_command_execution(
             TerminalKind::Ordinary,
         ),
         CommandExecutionErrorKind::CommitCheckRejected
-        | CommandExecutionErrorKind::DuplicateTarget => (
+        | CommandExecutionErrorKind::DuplicateTarget
+        | CommandExecutionErrorKind::RequestConflict => (
             PublicError::validation(ValidationIssues::one(ValidationIssue::new(
                 ValidationCode::InvalidValue,
                 ValidationPath::root(),

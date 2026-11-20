@@ -933,6 +933,9 @@ pub enum CommandExecutionErrorKind {
     CommitCheckRejected,
     /// Two mutable write bindings or collection elements targeted the same entity row.
     DuplicateTarget,
+    /// The request identity conflicted with an existing durable audit lifecycle
+    /// (for example, reusing a `request_id` on a fresh fused audit start).
+    RequestConflict,
     /// Command snapshot or scan materialization exceeded a fixed storage resource limit.
     ResourceLimit,
     /// A descendant writer committed a schema value valid in `active_contract_version`
@@ -963,6 +966,9 @@ impl CommandExecutionErrorKind {
             Self::CommitCheckRejected => "command commit check was rejected",
             Self::DuplicateTarget => {
                 "command attempts to mutate the same entity target more than once"
+            }
+            Self::RequestConflict => {
+                "command request identity conflicts with an existing audit lifecycle"
             }
             Self::ResourceLimit => "command exceeded a fixed resource limit",
             Self::ContractMismatch { .. } => "command execution requires refreshing the contract",
@@ -2331,13 +2337,17 @@ where
     );
     commit_transaction_local_serial_group(
         port,
+        conflicts,
         administration_clock,
+        provenance,
+        durability,
         lifecycle,
         telemetry,
         use_deferred_tail,
         staged,
         indices,
     )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3953,13 +3963,17 @@ where
 
     let group_result = commit_transaction_local_serial_group(
         port,
+        conflicts,
         administration_clock,
+        provenance,
+        durability,
         lifecycle,
         telemetry,
         use_deferred_tail && carry_over.is_empty(),
         staged,
         staged_indices,
-    );
+    )
+    .await;
     if carry_over.is_empty() {
         return group_result;
     }
@@ -4001,9 +4015,12 @@ fn record_transaction_local_serial_pipeline_stages(
     });
 }
 
-fn commit_transaction_local_serial_group<P, B>(
+async fn commit_transaction_local_serial_group<P, B>(
     port: &P,
+    conflicts: &dyn ConflictManager,
     administration_clock: &dyn crate::AdministrationClock,
+    provenance: &dyn ProvenanceIdSource,
+    durability: CoordinatorDurability,
     lifecycle: &dyn CommandExecutionLifecycle,
     telemetry: &dyn CommitTelemetry,
     use_deferred_tail: bool,
@@ -4011,7 +4028,10 @@ fn commit_transaction_local_serial_group<P, B>(
     staged_indices: Vec<usize>,
 ) -> IndexedCommandGroupDriveResult
 where
-    P: AdmissionRepository,
+    P: AdmissionRepository
+        + SnapshotReader
+        + ApplicationCommandTransactionPort
+        + ExecutionFailureTransitionPort,
     B: NonEmptyCommandBatch + DeferredNonEmptyCommandBatch,
     <B::Epoch as DeferredCommandEpoch>::Fence: 'static,
 {
@@ -4149,6 +4169,28 @@ where
         elapsed: commit_started_at.elapsed(),
         batch_size: u16::try_from(batch_size).expect("group cap fits u16"),
     });
+    if let CheckedCommandGroupCommitResult::ProvenAbort { cause, retries } = &commit_result
+        && cause.kind() == StorageErrorKind::RequestConflict
+        && staged_indices.len() > 1
+        && retries.len() == staged_indices.len()
+    {
+        let CheckedCommandGroupCommitResult::ProvenAbort { retries, .. } = commit_result else {
+            unreachable!();
+        };
+        let isolated = staged_indices.into_iter().zip(retries).collect();
+        return drive_pending_items(
+            port,
+            conflicts,
+            administration_clock,
+            provenance,
+            durability,
+            lifecycle,
+            telemetry,
+            isolated,
+        )
+        .await
+        .into();
+    }
     complete_indexed_group_commit(port, lifecycle, telemetry, staged_indices, commit_result).into()
 }
 
@@ -4173,6 +4215,7 @@ where
             let kind = match cause.kind() {
                 StorageErrorKind::Unavailable => CommandExecutionErrorKind::StorageUnavailable,
                 StorageErrorKind::LimitExceeded => CommandExecutionErrorKind::ResourceLimit,
+                StorageErrorKind::RequestConflict => CommandExecutionErrorKind::RequestConflict,
                 _ => {
                     lifecycle.stop();
                     CommandExecutionErrorKind::InternalDefect
@@ -4898,13 +4941,37 @@ where
         elapsed: commit_started_at.elapsed(),
         batch_size: u16::try_from(batch_size).expect("group cap fits u16"),
     });
-    completed.extend(complete_indexed_group_commit(
-        port,
-        lifecycle,
-        telemetry,
-        staged_indices,
-        commit_result,
-    ));
+    if let CheckedCommandGroupCommitResult::ProvenAbort { cause, retries } = &commit_result
+        && cause.kind() == StorageErrorKind::RequestConflict
+        && staged_indices.len() > 1
+        && retries.len() == staged_indices.len()
+    {
+        let CheckedCommandGroupCommitResult::ProvenAbort { retries, .. } = commit_result else {
+            unreachable!();
+        };
+        let isolated = staged_indices.into_iter().zip(retries).collect();
+        completed.extend(
+            drive_pending_items(
+                port,
+                conflicts,
+                administration_clock,
+                provenance,
+                durability,
+                lifecycle,
+                telemetry,
+                isolated,
+            )
+            .await,
+        );
+    } else {
+        completed.extend(complete_indexed_group_commit(
+            port,
+            lifecycle,
+            telemetry,
+            staged_indices,
+            commit_result,
+        ));
+    }
     if !carry_over.is_empty() {
         completed.extend(
             drive_pending_items(
@@ -4948,6 +5015,7 @@ fn group_peer_terminal_error(error: &CommandExecutionError) -> Option<CommandExe
         | CommandExecutionErrorKind::RetryBudgetExhausted
         | CommandExecutionErrorKind::CommitCheckRejected
         | CommandExecutionErrorKind::DuplicateTarget
+        | CommandExecutionErrorKind::RequestConflict
         | CommandExecutionErrorKind::ResourceLimit
         | CommandExecutionErrorKind::ContractMismatch { .. }
         | CommandExecutionErrorKind::StorageUnavailable => None,
@@ -6204,6 +6272,9 @@ fn proven_storage_failure(
         StorageErrorKind::LimitExceeded => CommandDriverContinuation::Failed(
             CommandExecutionError::with_storage(CommandExecutionErrorKind::ResourceLimit, error),
         ),
+        StorageErrorKind::RequestConflict => CommandDriverContinuation::Failed(
+            CommandExecutionError::with_storage(CommandExecutionErrorKind::RequestConflict, error),
+        ),
         _ => {
             lifecycle.stop();
             CommandDriverContinuation::Failed(CommandExecutionError::with_storage(
@@ -6264,6 +6335,9 @@ fn storage_error(
         ),
         StorageErrorKind::LimitExceeded => {
             CommandExecutionError::with_storage(CommandExecutionErrorKind::ResourceLimit, error)
+        }
+        StorageErrorKind::RequestConflict => {
+            CommandExecutionError::with_storage(CommandExecutionErrorKind::RequestConflict, error)
         }
         _ => {
             lifecycle.stop();
@@ -6579,6 +6653,7 @@ mod tests {
             StorageErrorKind::CorruptData,
             StorageErrorKind::IncompatibleFormat,
             StorageErrorKind::LimitExceeded,
+            StorageErrorKind::RequestConflict,
             StorageErrorKind::InvariantViolation,
             StorageErrorKind::SequenceExhausted,
         ];
@@ -6589,6 +6664,9 @@ mod tests {
             let (expected, expected_stops) = match kind {
                 StorageErrorKind::Unavailable => (CommandExecutionErrorKind::StorageUnavailable, 0),
                 StorageErrorKind::LimitExceeded => (CommandExecutionErrorKind::ResourceLimit, 0),
+                StorageErrorKind::RequestConflict => {
+                    (CommandExecutionErrorKind::RequestConflict, 0)
+                }
                 _ => (CommandExecutionErrorKind::InternalDefect, 1),
             };
             assert_eq!(error.kind(), expected);

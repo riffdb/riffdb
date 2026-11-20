@@ -1780,25 +1780,51 @@ impl AdministrationApplication for ProductionApplicationService {
         {
             return unavailable();
         }
-        let await_quorum = matches!(invocation, CreateCapabilityInvocation::Normal { .. })
-            && match self.primary_lease.as_ref() {
-                Some(lease) => !lease.is_awaiting_initial_lease(),
-                None => match self.commit_acknowledgement {
-                    crate::config::CommitAcknowledgementMode::Quorum {
-                        required_followers, ..
-                    } => self
+        let is_initial_replication_bootstrap = matches!(
+            &invocation,
+            CreateCapabilityInvocation::Normal { request, .. }
+                if !request.requested().grant().permissions().as_slice().is_empty()
+                    && request.requested().grant().permissions().as_slice().iter().all(
+                        |permission| {
+                            matches!(
+                                permission,
+                                riffdb_types::CapabilityPermissionV1::Unparameterized(
+                                    riffdb_types::CapabilityPermissionKindV1::ReplicateChangelog
+                                )
+                            )
+                        }
+                    )
+        );
+        let (await_quorum, quorum_reachable) = match &invocation {
+            CreateCapabilityInvocation::Bootstrap { .. } => (false, true),
+            CreateCapabilityInvocation::Normal { .. } => match self.commit_acknowledgement {
+                crate::config::CommitAcknowledgementMode::Local => (false, true),
+                crate::config::CommitAcknowledgementMode::Quorum {
+                    required_followers, ..
+                } => {
+                    let registered_followers = self
                         .storage
                         .shared_read_ports()
                         .observe_replication_source_progress_for_voters_v3(
                             self.quorum_voters.as_deref(),
                         )
-                        .is_ok_and(|progress| {
-                            progress.follower_count() >= required_followers.get()
-                        }),
-                    crate::config::CommitAcknowledgementMode::Local => false,
-                },
-            };
-        if await_quorum && !self.ensure_primary_lease_valid() {
+                        .map(|progress| progress.follower_count())
+                        .unwrap_or(0);
+                    match self.primary_lease.as_ref() {
+                        Some(lease) if lease.is_awaiting_initial_lease() => (false, true),
+                        Some(_) => (true, registered_followers >= required_followers.get()),
+                        None if is_initial_replication_bootstrap && registered_followers == 0 => {
+                            (false, true)
+                        }
+                        None => (true, registered_followers >= required_followers.get()),
+                    }
+                }
+            },
+        };
+        // Pre-check both lease validity and quorum reachability before committing
+        // locally so a one-time secret token is never committed and dropped when
+        // quorum acknowledgement cannot succeed.
+        if await_quorum && (!quorum_reachable || !self.ensure_primary_lease_valid()) {
             return unavailable();
         }
         Box::pin(async move {
@@ -1844,10 +1870,6 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: riffdb_service::RetireFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RetireFollowerResult> {
-        // Retiring a dead/unreachable follower must remain permitted even when
-        // the quorum lease is degraded or expired (only a permanently fenced
-        // primary refuses), and must not block waiting for a quorum ack from
-        // the follower being retired.
         if self
             .primary_lease
             .as_ref()
@@ -1855,7 +1877,31 @@ impl AdministrationApplication for ProductionApplicationService {
         {
             return unavailable();
         }
-        self.service.retire_follower(context, request)
+        // Only bypass lease/quorum gating when retiring the target follower would
+        // leave fewer than `required_followers` active followers (e.g., retiring
+        // a dead sole follower in a 2-node cluster so recovery does not deadlock).
+        // When enough other followers remain to satisfy quorum, enforce both
+        // lease validity and quorum acknowledgement.
+        let await_quorum = match self.commit_acknowledgement {
+            crate::config::CommitAcknowledgementMode::Local => false,
+            crate::config::CommitAcknowledgementMode::Quorum {
+                required_followers, ..
+            } => self
+                .storage
+                .shared_read_ports()
+                .observe_replication_source_progress_for_voters_v3(self.quorum_voters.as_deref())
+                .is_ok_and(|progress| progress.follower_count() > required_followers.get()),
+        };
+        if await_quorum && !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self.service.retire_follower(context, request).await?;
+            if await_quorum {
+                self.wait_for_current_changelog_quorum().await?;
+            }
+            Ok(result)
+        })
     }
 
     fn revoke_capability(

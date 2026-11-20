@@ -3819,7 +3819,7 @@ pub(crate) fn stage_command_service_audit_group_in_write(
         .map(|transition| transition.terminal().request_id())
         .collect::<BTreeSet<_>>();
     if request_ids.len() != transitions.len() {
-        return Err(storage_error(StorageErrorKind::Unavailable));
+        return Err(storage_error(StorageErrorKind::RequestConflict));
     }
     let sequences_by_request = access.service_audit_sequences_for(&request_ids)?;
     let allocator = validate_administration_tail(access)?;
@@ -3891,7 +3891,7 @@ pub(crate) fn stage_command_service_audit_group_in_write(
                 && started.link() == ServiceAuditLinkV1::None
                 && terminal.phase() == ServiceAuditPhaseV1::Succeeded =>
             {
-                return Err(storage_error(StorageErrorKind::Unavailable));
+                return Err(storage_error(StorageErrorKind::RequestConflict));
             }
             _ => return Err(storage_error(StorageErrorKind::InvariantViolation)),
         }

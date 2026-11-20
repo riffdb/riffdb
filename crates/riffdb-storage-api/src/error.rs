@@ -24,6 +24,9 @@ pub enum StorageErrorKind {
     SequenceExhausted,
     /// Requested history was retired by retention and is no longer retained.
     HistoryPruned,
+    /// A request-scoped identity conflicted with an existing durable lifecycle
+    /// (for example, a duplicate `request_id` on an audit transition).
+    RequestConflict,
 }
 
 impl StorageErrorKind {
@@ -39,6 +42,7 @@ impl StorageErrorKind {
             Self::InvariantViolation => "storage invariant violated",
             Self::SequenceExhausted => "storage sequence is exhausted",
             Self::HistoryPruned => "requested history has been pruned",
+            Self::RequestConflict => "request identity conflicts with an existing lifecycle",
         }
     }
 }

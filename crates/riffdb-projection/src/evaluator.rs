@@ -732,7 +732,8 @@ pub(crate) fn map_storage_error(error: StorageError) -> ProjectionEvaluationErro
         | StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
-        | StorageErrorKind::HistoryPruned => {
+        | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::RequestConflict => {
             ProjectionEvaluationErrorKind::ProjectionStateIntegrity
         }
     })

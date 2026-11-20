@@ -1799,7 +1799,8 @@ fn map_query_module_storage(error: StorageError) -> QueryModuleReadError {
         StorageErrorKind::CorruptData
         | StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::InvariantViolation
-        | StorageErrorKind::SequenceExhausted => QueryModuleReadError::Integrity,
+        | StorageErrorKind::SequenceExhausted
+        | StorageErrorKind::RequestConflict => QueryModuleReadError::Integrity,
         StorageErrorKind::Unavailable
         | StorageErrorKind::CommitStatusUnknown
         | StorageErrorKind::LimitExceeded
@@ -1816,7 +1817,8 @@ fn map_reactive_module_storage(error: StorageError) -> ReactiveModuleReadError {
         StorageErrorKind::CorruptData
         | StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::InvariantViolation
-        | StorageErrorKind::SequenceExhausted => ReactiveModuleReadError::Integrity,
+        | StorageErrorKind::SequenceExhausted
+        | StorageErrorKind::RequestConflict => ReactiveModuleReadError::Integrity,
         StorageErrorKind::Unavailable
         | StorageErrorKind::CommitStatusUnknown
         | StorageErrorKind::LimitExceeded
@@ -1881,7 +1883,8 @@ fn map_storage_kind(kind: StorageErrorKind) -> AuthoritativeReadError {
         | StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::LimitExceeded
         | StorageErrorKind::InvariantViolation
-        | StorageErrorKind::SequenceExhausted => AuthoritativeReadError::Integrity,
+        | StorageErrorKind::SequenceExhausted
+        | StorageErrorKind::RequestConflict => AuthoritativeReadError::Integrity,
         // Retired-history reads surface the typed pruned outcome
         // (RDB-HISTORY-0102), never a corruption classification.
         StorageErrorKind::HistoryPruned => AuthoritativeReadError::HistoryPruned,

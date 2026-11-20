@@ -1746,7 +1746,8 @@ fn classify_write_error(
         | StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
-        | StorageErrorKind::HistoryPruned => {
+        | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::RequestConflict => {
             lifecycle.stop();
             ControlPlaneExecutionError {
                 kind: ControlPlaneExecutionErrorKind::InternalDefect,

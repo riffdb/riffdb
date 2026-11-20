@@ -769,7 +769,8 @@ const fn storage_query_fault(error: &StorageError) -> QueryBackendFault {
         | StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
-        | StorageErrorKind::HistoryPruned => QueryBackendFault::Integrity,
+        | StorageErrorKind::HistoryPruned
+        | StorageErrorKind::RequestConflict => QueryBackendFault::Integrity,
     }
 }
 
