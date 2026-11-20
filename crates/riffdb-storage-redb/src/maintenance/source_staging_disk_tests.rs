@@ -73,7 +73,7 @@ fn ext4_staging_unsupported_geometry_overflow_and_initial_charge_refuse_before_i
 
 #[test]
 fn ext4_staging_worker_claim_and_control_refusal_precede_directory_or_inode_changes() {
-    let scope = crate::test_path::ScopedDirectory::new("source-disk-refusal");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-disk-refusal");
     let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
     let budget = engine.source_working_budget();
     let before = budget.observation().unwrap();
@@ -117,7 +117,7 @@ fn ext4_staging_worker_claim_and_control_refusal_precede_directory_or_inode_chan
 #[test]
 fn ext4_staging_preallocates_full_admitted_prefix_and_removes_exact_private_custody() {
     use rustix::fs::{fstatfs, ioctl_getflags};
-    let scope = crate::test_path::ScopedDirectory::new("source-disk-full-ext4");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-disk-full-ext4");
     let parent = scope.join("owned-parent");
     std::fs::create_dir(&parent).unwrap();
     assert_eq!(
@@ -155,7 +155,7 @@ fn ext4_staging_preallocates_full_admitted_prefix_and_removes_exact_private_cust
 #[test]
 fn ext4_staging_refuses_inherited_file_and_preserves_all_original_bytes_and_flags() {
     use rustix::fs::ioctl_getflags;
-    let scope = crate::test_path::ScopedDirectory::new("source-disk-inherited-refusal");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-disk-inherited-refusal");
     let path = scope.join("existing.redb");
     std::fs::write(&path, b"already-owned-material").unwrap();
     let file = std::fs::OpenOptions::new()
@@ -177,7 +177,7 @@ fn ext4_staging_refuses_inherited_file_and_preserves_all_original_bytes_and_flag
 #[cfg(target_os = "linux")]
 #[test]
 fn ext4_staging_cancellation_after_actual_first_block_releases_partial_inode_and_claim() {
-    let scope = crate::test_path::ScopedDirectory::new("source-disk-partial-cancel");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-disk-partial-cancel");
     let parent = scope.join("owned-parent");
     std::fs::create_dir(&parent).unwrap();
     let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();

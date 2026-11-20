@@ -910,11 +910,13 @@ fn private_owned_read_crash_child() {
         let _ = crate::history_stub::private_read_probe::<()>(&fixture.resolver, || {
             let frame = crate::history_stub::read_private_frame_probe(&stub)?;
             assert_eq!(frame, expected);
-            std::process::abort()
+            crate::hooks::abort_without_core_dump()
         });
     } else {
         assert_eq!(phase, "hydrate");
-        crate::history_stub::set_hydration_commit_hook(Box::new(|| std::process::abort()));
+        crate::history_stub::set_hydration_commit_hook(Box::new(|| {
+            crate::hooks::abort_without_core_dump()
+        }));
         crate::history_stub::hydrate_surviving_command_stubs_owned(
             &fixture.engine,
             &fixture.resolver,
@@ -985,7 +987,7 @@ fn private_owned_read_process_crashes_preserve_originals_and_uncommitted_hydrati
                 child.wait().unwrap();
                 panic!("bounded private read crash child did not finish");
             }
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(2));
         };
         assert_eq!(
             status.signal(),

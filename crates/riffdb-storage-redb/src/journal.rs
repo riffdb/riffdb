@@ -7121,7 +7121,7 @@ pub(crate) fn renew_hydrated_restore_extent_with_media(
                 .map_err(|e| classify_extent_creation_error(&e))?;
             #[cfg(test)]
             if std::env::var_os("RIFFDB_TEST_PRIVATE_CAPACITY_ABORT").is_some() {
-                std::process::abort();
+                crate::hooks::abort_without_core_dump();
             }
             unsynced = 0;
         }

@@ -195,7 +195,7 @@ fn outbox_group_crash_child() {
     drop(archive);
     drop(ports);
     if mode == "accepted" {
-        std::process::abort();
+        crate::hooks::abort_without_core_dump();
     }
     let controller = match mode.as_str() {
         "before" => {
@@ -252,7 +252,7 @@ fn outbox_completion_group_crash_redelivers_without_losing_archive_records() {
                 break status;
             }
             assert!(Instant::now() < deadline, "bounded crash child deadline");
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(
             status.signal(),
@@ -322,7 +322,7 @@ impl OutboxFailpoints for AbortBeforeConnector {
         if failpoint == OutboxFailpoint::DeliveryAfterClaimBeforeConnector
             && event_id == Some(self.0)
         {
-            std::process::abort();
+            crate::hooks::abort_without_core_dump();
         }
         false
     }
@@ -381,7 +381,7 @@ fn outbox_claim_group_crash_redelivers_without_losing_archive_records() {
                 break status;
             }
             assert!(Instant::now() < deadline, "bounded crash child deadline");
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(
             status.signal(),

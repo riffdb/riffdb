@@ -190,6 +190,22 @@ enum FailpointAction {
     ArmExternalKillAfterEngineSync,
 }
 
+/// Terminates a deliberate crash-test child via `SIGABRT` without triggering
+/// system core-dump collection (`RLIMIT_CORE = 0`).
+pub(crate) fn abort_without_core_dump() -> ! {
+    #[cfg(unix)]
+    {
+        let _ = rustix::process::setrlimit(
+            rustix::process::Resource::Core,
+            rustix::process::Rlimit {
+                current: Some(0),
+                maximum: None,
+            },
+        );
+    }
+    std::process::abort()
+}
+
 impl RedbTestController {
     /// Observes bounded migration control flow without arming a failure.
     #[must_use]
@@ -574,7 +590,7 @@ impl RedbTestController {
                 FailpointAction::ReturnBeforeCommit => {
                     return Err(StorageError::new(StorageErrorKind::Unavailable, None));
                 }
-                FailpointAction::AbortProcess => std::process::abort(),
+                FailpointAction::AbortProcess => abort_without_core_dump(),
                 #[cfg(feature = "test-fixtures")]
                 FailpointAction::WaitForExternalKillBeforeCommit => {
                     self.publish_external_kill_barrier()
@@ -602,7 +618,7 @@ impl RedbTestController {
                         None,
                     ));
                 }
-                FailpointAction::AbortProcess => std::process::abort(),
+                FailpointAction::AbortProcess => abort_without_core_dump(),
                 FailpointAction::ReturnBeforeCommit => {}
                 #[cfg(feature = "test-fixtures")]
                 FailpointAction::WaitForExternalKillBeforeCommit

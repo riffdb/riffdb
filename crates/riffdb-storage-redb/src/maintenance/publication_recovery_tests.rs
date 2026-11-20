@@ -351,7 +351,7 @@ fn run_child(root: &Path, mode: usize, selection: usize) {
             child.wait().unwrap();
             panic!("native transfer crash child exceeded its deadline");
         }
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(2));
     };
     assert_eq!(
         status.signal(),

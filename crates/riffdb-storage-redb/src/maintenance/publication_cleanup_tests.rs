@@ -65,7 +65,7 @@ fn abort_cleanup_child(root: &Path, selection: usize) {
             child.wait().unwrap();
             panic!("native cleanup child exceeded its deadline");
         }
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(2));
     };
     assert_eq!(
         status.signal(),

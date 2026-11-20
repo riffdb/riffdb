@@ -49,7 +49,7 @@ fn source_bridge_count_sum_filter_and_empty_commands_match_ordinary_rows_and_pro
             .capture_projection_source_admitted_v1(fixture.schema.identity(), &budget)
             .unwrap();
         let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-        let scope = crate::test_path::ScopedDirectory::new("source-bridge-parity");
+        let scope = crate::test_path::ScopedDirectory::new_on_disk("source-bridge-parity");
         let parent = scope.join("parent");
         std::fs::create_dir(&parent).unwrap();
         let (captured, slot) = work.split_for_stage();
@@ -117,7 +117,7 @@ fn source_bridge_chunks_129_groups_without_advancing_partial_command_progress() 
         .capture_projection_source_admitted_v1(fixture.schema.identity(), &budget)
         .unwrap();
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let scope = crate::test_path::ScopedDirectory::new("source-bridge-chunks");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-bridge-chunks");
     let parent = scope.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let (captured, slot) = work.split_for_stage();
@@ -180,7 +180,8 @@ fn source_bridge_preserves_complete_command_overflow_association() {
         .capture_projection_source_admitted_v1(fixture.schema.identity(), &budget)
         .unwrap();
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let scope = crate::test_path::ScopedDirectory::new("source-bridge-overflow-association");
+    let scope =
+        crate::test_path::ScopedDirectory::new_on_disk("source-bridge-overflow-association");
     let parent = scope.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let (captured, slot) = work.split_for_stage();
@@ -246,7 +247,7 @@ fn source_bridge_foreign_capture_and_source_pressure_retire_without_progress_or_
             .unwrap();
         let before = budget.observation().unwrap();
         let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-        let scope = crate::test_path::ScopedDirectory::new("source-bridge-refusal");
+        let scope = crate::test_path::ScopedDirectory::new_on_disk("source-bridge-refusal");
         let parent = scope.join("parent");
         std::fs::create_dir(&parent).unwrap();
         let (captured, slot) = work.split_for_stage();
@@ -298,7 +299,7 @@ fn source_bridge_checked_arithmetic_failure_retires_without_candidate_progress()
         .capture_projection_source_admitted_v1(fixture.schema.identity(), &budget)
         .unwrap();
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let scope = crate::test_path::ScopedDirectory::new("source-bridge-arithmetic-failure");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-bridge-arithmetic-failure");
     let parent = scope.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let (captured, slot) = work.split_for_stage();
@@ -340,7 +341,8 @@ fn source_bridge_real_overflow_after_committed_partial_chunk_retires_and_release
         .unwrap();
     let before = budget.observation().unwrap();
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let scope = crate::test_path::ScopedDirectory::new("source-bridge-real-partial-overflow");
+    let scope =
+        crate::test_path::ScopedDirectory::new_on_disk("source-bridge-real-partial-overflow");
     let parent = scope.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let (captured, slot) = work.split_for_stage();

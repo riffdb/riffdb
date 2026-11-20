@@ -49,7 +49,7 @@ fn original_work_staging_slot_reuses_claim_and_keeps_prefix_readable_through_phy
     let mut job = SourceStagingDiskJob::from_slot(slot).unwrap();
     assert_eq!(captured.captured_through().get(), 2);
     assert!(budget.try_acquire_worker().is_err());
-    let parent_scope = crate::test_path::ScopedDirectory::new("source-slot-real-disk");
+    let parent_scope = crate::test_path::ScopedDirectory::new_on_disk("source-slot-real-disk");
     let parent = parent_scope.join("owned-parent");
     std::fs::create_dir(&parent).unwrap();
     let disk = job.prepare(&parent).unwrap();
@@ -122,7 +122,7 @@ fn original_work_staging_slot_panic_destroys_backend_and_disk_before_releasing_s
     let budget = prefix.originating_budget().clone();
     let before = budget.observation().unwrap();
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let parent_scope = crate::test_path::ScopedDirectory::new("source-slot-panic-disk");
+    let parent_scope = crate::test_path::ScopedDirectory::new_on_disk("source-slot-panic-disk");
     let parent = parent_scope.join("owned-parent");
     std::fs::create_dir(&parent).unwrap();
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

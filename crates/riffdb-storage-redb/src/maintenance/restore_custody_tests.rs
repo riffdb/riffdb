@@ -51,7 +51,7 @@ pub(crate) fn probe(path: &Path, held: bool) {
             child.wait().expect("join bounded native probe");
             panic!("independent native custody probe exceeded its bound");
         }
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

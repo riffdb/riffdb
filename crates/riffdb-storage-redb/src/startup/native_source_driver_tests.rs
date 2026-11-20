@@ -166,7 +166,7 @@ fn source_driver_repeats_same_input_after_physical_first_pass_teardown() {
     // either complete evaluation. Both passes reuse the identical Original pin.
     native_source_command_fixture::append_source_projection_journaled(&ports, 3).unwrap();
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let directory = crate::test_path::ScopedDirectory::new("source-driver-same-slot");
+    let directory = crate::test_path::ScopedDirectory::new_on_disk("source-driver-same-slot");
     let parent = directory.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let before = budget.observation().unwrap();
@@ -225,7 +225,7 @@ fn source_driver_rejects_fabricated_and_cross_backend_input() {
         SourceEvaluationWorkOwner::new(left_prefix, Arc::new(AtomicBool::new(false)));
     let mut right_work =
         SourceEvaluationWorkOwner::new(right_prefix, Arc::new(AtomicBool::new(false)));
-    let directory = crate::test_path::ScopedDirectory::new("source-driver-crossed");
+    let directory = crate::test_path::ScopedDirectory::new_on_disk("source-driver-crossed");
     let left_parent = directory.join("left");
     let right_parent = directory.join("right");
     std::fs::create_dir(&left_parent).unwrap();

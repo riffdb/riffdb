@@ -418,7 +418,7 @@ fn native_publication_intent_store_process_cuts_preserve_prior_or_next_phase_wit
                 child.wait().unwrap();
                 panic!("bounded intent-store child exceeded its deadline");
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(2));
         };
         #[cfg(unix)]
         {

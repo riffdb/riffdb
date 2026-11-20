@@ -623,7 +623,7 @@ fn native_publication_startup_process_child() {
             OfflineMaintenanceReceiptPhaseV1::Validating
         );
         let _retain_session = session;
-        std::process::abort();
+        crate::hooks::abort_without_core_dump();
     }
     if selection == CONSUMED_CUTS.len() + 1 {
         let _retain_validated_engine = finish_native_session(session);
@@ -635,7 +635,7 @@ fn native_publication_startup_process_child() {
                 .current_phase(),
             OfflineMaintenanceReceiptPhaseV1::Validating
         );
-        std::process::abort();
+        crate::hooks::abort_without_core_dump();
     }
     panic!("native startup child must abort at the selected boundary");
 }
@@ -664,7 +664,7 @@ fn abort_startup_child_with_original(root: &Path, selection: usize, original: bo
             child.wait().unwrap();
             panic!("native startup child exceeded its deadline");
         }
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(2));
     };
     assert_eq!(
         status.signal(),

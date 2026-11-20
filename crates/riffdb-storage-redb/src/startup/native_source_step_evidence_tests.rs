@@ -213,7 +213,8 @@ fn native_prepared_progress_owns_fresh_postimage_without_adopting_catalog_identi
         .unwrap();
     let plan = SourceDriverPlan::new(&capture);
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let directory = crate::test_path::ScopedDirectory::new("step-evidence-fresh-postimage-stage");
+    let directory =
+        crate::test_path::ScopedDirectory::new_on_disk("step-evidence-fresh-postimage-stage");
     let parent = directory.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let pre_adapter_baseline = budget.observation().unwrap();
@@ -429,7 +430,7 @@ fn native_step_progress_rejects_foreign_intent_and_unequal_postimage() {
         SourceEvaluationWorkOwner::new(left_prefix, Arc::new(AtomicBool::new(false)));
     let mut right_work =
         SourceEvaluationWorkOwner::new(right_prefix, Arc::new(AtomicBool::new(false)));
-    let directory = crate::test_path::ScopedDirectory::new("step-evidence-reject-stages");
+    let directory = crate::test_path::ScopedDirectory::new_on_disk("step-evidence-reject-stages");
     let left_parent = directory.join("left");
     let right_parent = directory.join("right");
     std::fs::create_dir(&left_parent).unwrap();
@@ -817,7 +818,8 @@ fn native_step_evidence_requires_actual_same_intent_exact_after() {
         SourceEvaluationWorkOwner::new(left_prefix, Arc::new(AtomicBool::new(false)));
     let mut right_work =
         SourceEvaluationWorkOwner::new(right_prefix, Arc::new(AtomicBool::new(false)));
-    let directory = crate::test_path::ScopedDirectory::new("step-evidence-exact-after-stages");
+    let directory =
+        crate::test_path::ScopedDirectory::new_on_disk("step-evidence-exact-after-stages");
     let left_parent = directory.join("left");
     let right_parent = directory.join("right");
     std::fs::create_dir(&left_parent).unwrap();

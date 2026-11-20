@@ -610,8 +610,7 @@ impl SimDisk {
         // not acknowledged and its mutations stay torn-write candidates.
         inner.fault_gate(true)?;
         let state = inner.files.entry(file.to_owned()).or_default();
-        state.durable = state.volatile.clone();
-        state.unsynced.clear();
+        flush_unsynced_to_durable(state);
         inner.counters.syncs += 1;
         inner.trace.fold_u64(TRACE_SYNC);
         inner.fold_name(file);
@@ -1009,8 +1008,7 @@ impl SimDisk {
         check_epoch(&mut inner, epoch, file, TRACE_MEDIA_SYNC)?;
         inner.fault_gate(true)?;
         if let Some(state) = inner.files.get_mut(file) {
-            state.durable = state.volatile.clone();
-            state.unsynced.clear();
+            flush_unsynced_to_durable(state);
         }
         inner.counters.syncs += 1;
         inner.trace.fold_u64(TRACE_MEDIA_SYNC);
@@ -1018,6 +1016,24 @@ impl SimDisk {
         inner.trace.fold_u64(u64::from(all));
         Ok(())
     }
+}
+
+/// Applies the pending unsynced mutations into `state.durable` in place instead
+/// of cloning the entire volatile file buffer on every sync.
+fn flush_unsynced_to_durable(state: &mut SimFile) {
+    for mutation in state.unsynced.drain(..) {
+        match mutation {
+            Mutation::SetLen { len } => {
+                let target = usize::try_from(len).expect("set_len accepted within capacity");
+                state.durable.resize(target, 0);
+            }
+            Mutation::Write { offset, data } => {
+                let start = usize::try_from(offset).expect("bounded by volatile length");
+                state.durable[start..start + data.len()].copy_from_slice(&data);
+            }
+        }
+    }
+    debug_assert_eq!(state.durable.len(), state.volatile.len());
 }
 
 /// Applies the kept portion of one recovered mutation to the durable image and

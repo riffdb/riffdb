@@ -83,7 +83,7 @@ fn original_map_whole_redb_admission_refuses_before_header_write_and_releases_cu
     let budget = prefix.originating_budget().clone();
     let baseline = budget.observation().unwrap();
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let scope = crate::test_path::ScopedDirectory::new("source-map-memory-refusal");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-map-memory-refusal");
     let parent = scope.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let (captured, slot) = work.split_for_stage();
@@ -122,7 +122,7 @@ fn original_map_chunk_progress_current_replace_and_canonical_cursor_preserve_exa
     let prefix = ports.capture_original_prefix_retention().unwrap();
     let budget = prefix.originating_budget().clone();
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let scope = crate::test_path::ScopedDirectory::new("source-map-canonical-progress");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-map-canonical-progress");
     let parent = scope.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let (captured, slot) = work.split_for_stage();
@@ -206,7 +206,7 @@ fn original_map_unwind_and_incomplete_progress_release_whole_reservation_after_n
     let budget = prefix.originating_budget().clone();
     let baseline = budget.observation().unwrap();
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::new(AtomicBool::new(false)));
-    let scope = crate::test_path::ScopedDirectory::new("source-map-unwind");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-map-unwind");
     let parent = scope.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let schema = stage_schema();
@@ -248,7 +248,7 @@ fn original_map_exact_capture_binding_refuses_another_engine_before_whole_memory
     let (_second_directory, second_ports) = super::native_source_staging_slot::fixture();
     let second = second_ports.capture_original_prefix_retention().unwrap();
     let mut work = SourceEvaluationWorkOwner::new(first, Arc::new(AtomicBool::new(false)));
-    let scope = crate::test_path::ScopedDirectory::new("source-map-capture-mismatch");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-map-capture-mismatch");
     let parent = scope.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let schema = stage_schema();
@@ -271,7 +271,7 @@ fn original_map_step_refusal_cancellation_and_foreign_input_retire_private_datab
     let budget = prefix.originating_budget().clone();
     let cancellation = Arc::new(AtomicBool::new(false));
     let mut work = SourceEvaluationWorkOwner::new(prefix, Arc::clone(&cancellation));
-    let scope = crate::test_path::ScopedDirectory::new("source-map-step-refusal");
+    let scope = crate::test_path::ScopedDirectory::new_on_disk("source-map-step-refusal");
     let parent = scope.join("parent");
     std::fs::create_dir(&parent).unwrap();
     let (captured, slot) = work.split_for_stage();

@@ -40,7 +40,7 @@ fn native_publication_step_requires_same_exact_after_without_synthetic_progress(
         SourceEvaluationWorkOwner::new(left_prefix, Arc::new(AtomicBool::new(false)));
     let mut right_work =
         SourceEvaluationWorkOwner::new(right_prefix, Arc::new(AtomicBool::new(false)));
-    let directory = crate::test_path::ScopedDirectory::new("step-evidence-publish-stages");
+    let directory = crate::test_path::ScopedDirectory::new_on_disk("step-evidence-publish-stages");
     let left_parent = directory.join("left");
     let right_parent = directory.join("right");
     std::fs::create_dir(&left_parent).unwrap();

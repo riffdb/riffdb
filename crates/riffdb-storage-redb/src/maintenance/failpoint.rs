@@ -190,7 +190,7 @@ impl RedbMaintenanceTestController {
             } else {
                 StorageErrorKind::Unavailable
             })),
-            FailpointAction::AbortProcess => std::process::abort(),
+            FailpointAction::AbortProcess => crate::hooks::abort_without_core_dump(),
         }
     }
 }

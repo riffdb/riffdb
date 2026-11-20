@@ -470,7 +470,7 @@ async fn wait_for_commit(fixture: &Fixture, metadata: &CallMetadata, expected: u
                 return;
             }
             observed = stats.last_commit_sequence;
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
     .await

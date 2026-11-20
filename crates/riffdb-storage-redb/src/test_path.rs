@@ -82,17 +82,23 @@ fn namespace_root(root: &Path, namespace: &Path) -> PathBuf {
 pub(crate) struct ScopedDirectory(PathBuf);
 
 impl ScopedDirectory {
-    /// Creates a fresh scope after sweeping dead-pid siblings.
+    /// Creates a fresh scope under the configured test scratch root (RAM when
+    /// `RIFFDB_TEST_DATA_ROOT` points to tmpfs) after sweeping dead-pid siblings.
     pub(crate) fn new(label: &str) -> Self {
+        Self::create_in(root(), label)
+    }
+
+    /// Creates a fresh scope forced onto real disk (ext4/local FS), for tests
+    /// that exercise filesystem-specific ioctls such as `SourceStagingDiskJob`.
+    pub(crate) fn new_on_disk(label: &str) -> Self {
+        Self::create_in(disk_root(), label)
+    }
+
+    fn create_in(root: PathBuf, label: &str) -> Self {
         #[cfg(unix)]
         {
             let _ = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
         }
-        let root = if label.starts_with("source-") || label.starts_with("step-evidence-") {
-            disk_root()
-        } else {
-            root()
-        };
         sweep_stale_scopes(&root);
         // Retry on AlreadyExists: after pid reuse a stale scope carrying our
         // pid survives the sweep, and inheriting it would make a test

@@ -427,6 +427,6 @@ fn edge(_name: &str) {
         .as_deref()
         == Some(_name)
     {
-        std::process::abort();
+        crate::hooks::abort_without_core_dump();
     }
 }
