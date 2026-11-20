@@ -1143,6 +1143,8 @@ pub(crate) enum CommandAttemptError {
     RetryBudgetExhausted,
     /// Three snapshot-materialization attempt slots ended in a commit-check rejection.
     CommitCheckRejected,
+    /// Two mutable bindings or collection elements targeted the same entity row.
+    DuplicateTarget,
     /// A descendant writer committed a schema value valid in `active_contract_version`
     /// that is unrepresentable in the executing predecessor plan.
     ContractMismatch {
@@ -1175,6 +1177,7 @@ impl Error for CommandAttemptError {
             | Self::DeadlineExceeded
             | Self::RetryBudgetExhausted
             | Self::CommitCheckRejected
+            | Self::DuplicateTarget
             | Self::ContractMismatch { .. }
             | Self::EvaluationPanicked
             | Self::Integrity => None,
@@ -1613,6 +1616,9 @@ fn finish_acquired_evaluation(
                 lease,
                 evidence: ResourceLimitFaultEvidence::Runtime(snapshot),
             })
+        }
+        Err(ExecutionFault::DuplicateTarget) => {
+            return Err(CommandAttemptError::DuplicateTarget);
         }
         Ok(ExecutionResult::ReadOnly(_)) | Err(ExecutionFault::Integrity) => {
             return Err(CommandAttemptError::Integrity);

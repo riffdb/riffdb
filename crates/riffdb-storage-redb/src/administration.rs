@@ -3362,14 +3362,32 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         &mut self,
         started: &ServiceAuditAppendIntentV1,
         terminal: &ServiceAuditAppendIntentV1,
-    ) -> Result<(), StorageError> {
+    ) -> Result<ServiceAuditAppendResult, StorageError> {
         let access = self.begin_attributed_write(
             riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
         )?;
-        let _records =
+        // A reused client request_id already carrying any durable service-audit
+        // lifecycle is a call-scoped phase conflict, not a storage invariant
+        // breach (ADR-0370).
+        if started.phase() == ServiceAuditPhaseV1::Started
+            && started.request_id() == terminal.request_id()
+        {
+            let distinct = BTreeSet::from([started.request_id()]);
+            let sequences_by_request = access.service_audit_sequences_for(&distinct)?;
+            if sequences_by_request
+                .get(&started.request_id())
+                .is_some_and(|sequences| !sequences.is_empty())
+            {
+                return Ok(ServiceAuditAppendResult::PhaseConflict);
+            }
+        }
+        let mut records =
             stage_service_audit_group_in_write(&access, &[started.clone(), terminal.clone()])?;
+        let terminal_record = records
+            .pop()
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
         access.commit_for(RedbTestOperation::ServiceAudit)?;
-        Ok(())
+        Ok(ServiceAuditAppendResult::Appended(terminal_record))
     }
 
     fn append_service_audit_group(
@@ -6032,10 +6050,10 @@ mod tests {
         let before = audit_count(&ports);
         let again_started = command_audit(2, ServiceAuditPhaseV1::Started, 3);
         let terminal = command_audit(2, ServiceAuditPhaseV1::Failed, 4);
-        let err = ports
+        let result = ports
             .append_service_audit_fused_pair(&again_started, &terminal)
-            .expect_err("pair against existing Started must fail closed");
-        assert_eq!(err.kind(), StorageErrorKind::InvariantViolation);
+            .expect("pair against existing Started must classify as PhaseConflict");
+        assert_eq!(result, ServiceAuditAppendResult::PhaseConflict);
         assert_eq!(audit_count(&ports), before);
     }
 

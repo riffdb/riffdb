@@ -816,10 +816,11 @@ impl LifecycleModel {
     const fn bootstrap_available(self) -> bool {
         match self.stage {
             LifecycleStage::BootstrapRequired | LifecycleStage::DeploymentRequired => true,
-            // Exact retained-token replay is available after restart. Its completion
-            // preserves the already observed active catalog.
-            LifecycleStage::Ready => true,
-            LifecycleStage::InitializingValidation
+            // Once an active contract is serving (`Ready`), bootstrap is closed:
+            // rejecting immediately prevents loopback calls from suspending or
+            // stopping a live Ready route (ADR-0370).
+            LifecycleStage::Ready
+            | LifecycleStage::InitializingValidation
             | LifecycleStage::Exhausted
             | LifecycleStage::BootstrapInFlight
             | LifecycleStage::Stopped => false,
@@ -889,7 +890,18 @@ impl LifecycleModel {
                 | LifecycleStage::Exhausted
                 | LifecycleStage::Stopped => self.stop(),
             },
-            GrpcDeploymentCompletion::OutcomeUnknown | GrpcDeploymentCompletion::Abandoned => {
+            GrpcDeploymentCompletion::Abandoned => match self.stage {
+                // A cancelled or timed-out deploy on a Ready or DeploymentRequired
+                // route preserves the route stage rather than stopping it (ADR-0370);
+                // only OutcomeUnknown or an invalid stage stops routing.
+                LifecycleStage::DeploymentRequired | LifecycleStage::Ready => {}
+                LifecycleStage::InitializingValidation
+                | LifecycleStage::BootstrapRequired
+                | LifecycleStage::BootstrapInFlight
+                | LifecycleStage::Exhausted
+                | LifecycleStage::Stopped => self.stop(),
+            },
+            GrpcDeploymentCompletion::OutcomeUnknown => {
                 self.stop();
             }
         }
@@ -1562,8 +1574,10 @@ mod tests {
             ValidatedStartupLifecycle::ActiveContract,
             ValidatedAllocatorCapacity::Available,
         );
-        assert!(active.begin_bootstrap());
-        active.finish_bootstrap(GrpcBootstrapCompletion::Conflict);
+        assert!(
+            !active.begin_bootstrap(),
+            "Ready route rejects Bootstrap without mutating stage (ADR-0370)"
+        );
         assert_eq!(active.stage, LifecycleStage::Ready);
 
         let mut concurrent = model(
@@ -1578,17 +1592,23 @@ mod tests {
     }
 
     #[test]
-    fn deployment_results_never_demote_an_observed_active_catalog() {
+    fn deployment_results_never_demote_or_stop_an_observed_active_catalog_unless_unknown() {
         let mut deployment = model(
             ValidatedStartupLifecycle::DeploymentRequired,
             ValidatedAllocatorCapacity::Available,
         );
+        deployment.finish_deployment(GrpcDeploymentCompletion::Abandoned);
+        assert_eq!(deployment.stage, LifecycleStage::DeploymentRequired);
         deployment.finish_deployment(GrpcDeploymentCompletion::Activated);
         assert_eq!(deployment.stage, LifecycleStage::Ready);
         deployment.finish_deployment(GrpcDeploymentCompletion::NotActivated);
         assert_eq!(deployment.stage, LifecycleStage::Ready);
+        deployment.finish_deployment(GrpcDeploymentCompletion::Abandoned);
+        assert_eq!(deployment.stage, LifecycleStage::Ready);
         deployment.finish_deployment(GrpcDeploymentCompletion::AlreadyActive);
         assert_eq!(deployment.stage, LifecycleStage::Ready);
+        deployment.finish_deployment(GrpcDeploymentCompletion::OutcomeUnknown);
+        assert_eq!(deployment.stage, LifecycleStage::Stopped);
     }
 
     #[test]

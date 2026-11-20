@@ -3565,6 +3565,79 @@ fn multiple_mutations_are_canonical_even_when_binding_order_is_not() {
 }
 
 #[test]
+fn duplicate_mutable_write_targets_fail_as_duplicate_target_not_integrity() {
+    let bundle = compile_contract_source(ROOT_VALIDATION_SOURCE).expect("root contract compiles");
+    let plan = command(&bundle, "ChangeChildren");
+    // Passing identical child IDs to two mutable bindings must fail as a typed
+    // DuplicateTarget fault rather than Integrity (ADR-0370 / F-111).
+    let input = root_validation_input_with(plan, [0x42; 16], [0x42; 16]);
+    let bindings = plan
+        .bindings()
+        .iter()
+        .enumerate()
+        .map(|(index, binding)| {
+            let target = derive_binding_target(plan, &input, index);
+            let key_values = binding
+                .key_schema()
+                .decode_entity(target.key())
+                .expect("child key");
+            let entity = bundle
+                .schema()
+                .entity(binding.entity_type())
+                .expect("child entity");
+            EntityObservation::Present(stored_record(
+                &bundle,
+                plan,
+                target,
+                input_record(
+                    entity.record(),
+                    [
+                        ("tenant", key_values[0].clone()),
+                        ("root_id", key_values[1].clone()),
+                        ("child_id", key_values[2].clone()),
+                        ("amount", CanonicalValue::I64(index as i64)),
+                    ],
+                ),
+            ))
+        })
+        .collect();
+    let root_target = derive_root_target(plan, &input, 0);
+    let root_read = &plan.root_validation_reads()[0];
+    let root_entity = bundle
+        .schema()
+        .entity(root_read.entity_type())
+        .expect("root entity");
+    let key_values = root_read
+        .key_schema()
+        .decode_entity(root_target.key())
+        .expect("root key");
+    let root = EntityObservation::Present(stored_record(
+        &bundle,
+        plan,
+        root_target,
+        input_record(
+            root_entity.record(),
+            [
+                ("tenant", key_values[0].clone()),
+                ("root_id", key_values[1].clone()),
+                ("total", CanonicalValue::I64(0)),
+            ],
+        ),
+    ));
+    let snapshot = snapshot_with_roots(plan_ref(&bundle, plan), bindings, vec![root]);
+    let context = context(
+        &bundle,
+        plan,
+        &input,
+        LogicalTime::new(Timestamp::new(63, 0).expect("timestamp")),
+    );
+    assert_eq!(
+        execute_command(&bundle, &input, &snapshot, &context, EvaluationBudget::v1()),
+        Err(ExecutionFault::DuplicateTarget)
+    );
+}
+
+#[test]
 fn context_partition_mismatch_is_integrity_and_debug_is_redacted() {
     let bundle = budget_bundle();
     let plan = command(&bundle, "CreateBudget");

@@ -3479,11 +3479,19 @@ fn map_command_execution(
             PublicError::concurrency_deadline_exceeded().into(),
             TerminalKind::Ordinary,
         ),
-        CommandExecutionErrorKind::CommitCheckRejected => (
+        CommandExecutionErrorKind::CommitCheckRejected
+        | CommandExecutionErrorKind::DuplicateTarget => (
             PublicError::validation(ValidationIssues::one(ValidationIssue::new(
                 ValidationCode::InvalidValue,
                 ValidationPath::root(),
             )))
+            .into(),
+            TerminalKind::Ordinary,
+        ),
+        CommandExecutionErrorKind::ResourceLimit => (
+            PublicError::command_execution_failed(
+                riffdb_types::ExecutionFailureCode::ResourceLimit,
+            )
             .into(),
             TerminalKind::Ordinary,
         ),

@@ -164,6 +164,8 @@ pub enum ExecutionFault {
     Arithmetic,
     /// A fixed accepted runtime or semantic-output budget was exceeded.
     ResourceLimit,
+    /// Two mutable write bindings or collection elements targeted the same entity row.
+    DuplicateTarget,
     /// The checked bundle, context, snapshot, or produced value is inconsistent.
     Integrity,
 }
@@ -173,6 +175,9 @@ impl fmt::Display for ExecutionFault {
         formatter.write_str(match self {
             Self::Arithmetic => "command arithmetic failed",
             Self::ResourceLimit => "command evaluation exceeded a fixed limit",
+            Self::DuplicateTarget => {
+                "command attempts to mutate the same entity target more than once"
+            }
             Self::Integrity => "command evaluation detected inconsistent checked state",
         })
     }
@@ -769,6 +774,13 @@ fn execute_decision_command(
         })
         .collect::<Result<Vec<_>, _>>()?;
     mutations.sort_unstable_by_key(|mutation| mutation_order_key(mutation.target()));
+    let mut mutation_targets = BTreeSet::new();
+    if mutations
+        .iter()
+        .any(|mutation| !mutation_targets.insert(mutation.target()))
+    {
+        return Err(ExecutionFault::DuplicateTarget);
+    }
     finish_declared(
         plan,
         snapshot,
@@ -1404,7 +1416,7 @@ fn execute_collection_decision_command(
         .iter()
         .any(|mutation| !mutation_targets.insert(mutation.target()))
     {
-        return Err(ExecutionFault::Integrity);
+        return Err(ExecutionFault::DuplicateTarget);
     }
     let outcome = match evaluate_decision_common_suffix(
         bundle,
@@ -3245,7 +3257,7 @@ fn execute_collection_command(
         .iter()
         .any(|mutation| !mutation_targets.insert(mutation.target()))
     {
-        return Err(ExecutionFault::Integrity);
+        return Err(ExecutionFault::DuplicateTarget);
     }
     let return_instruction = plan
         .instructions()
@@ -3937,7 +3949,7 @@ fn push_mutations(
         .windows(2)
         .any(|pair| pair[0].0 == pair[1].0)
     {
-        return Err(ExecutionFault::Integrity);
+        return Err(ExecutionFault::DuplicateTarget);
     }
 
     for (_, index) in mutable_bindings {

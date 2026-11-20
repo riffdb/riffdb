@@ -1280,7 +1280,7 @@ impl ServiceAuditAppendRepository for SharedRedbOperationalPorts {
         &mut self,
         started: &ServiceAuditAppendIntentV1,
         terminal: &ServiceAuditAppendIntentV1,
-    ) -> Result<(), StorageError> {
+    ) -> Result<ServiceAuditAppendResult, StorageError> {
         self.cell.with_mut(|ports| {
             ServiceAuditAppendRepository::append_service_audit_fused_pair(ports, started, terminal)
         })

@@ -2161,21 +2161,22 @@ async fn execute_or_resolve_saga_step(
         Ok(CoordinatorCommandResult::PreparationChanged) => Ok(
             StepExecutionOutcome::RetryableTransient("command preparation changed".to_owned()),
         ),
-        Err(error) => {
-            if matches!(
-                error.kind(),
-                riffdb_commit::CommandExecutionErrorKind::AuthorizationDenied
-            ) {
+        Err(error) => match error.kind() {
+            riffdb_commit::CommandExecutionErrorKind::AuthorizationDenied => {
                 Ok(StepExecutionOutcome::BlockedAuthority(
                     "saga step denied by post-evaluation row policy or revoked capability"
                         .to_owned(),
                 ))
-            } else {
-                Ok(StepExecutionOutcome::RetryableTransient(
-                    "command execution transient contention or timeout".to_owned(),
+            }
+            riffdb_commit::CommandExecutionErrorKind::ResourceLimit => {
+                Ok(StepExecutionOutcome::ExecutionFailed(
+                    riffdb_types::ExecutionFailureCode::ResourceLimit,
                 ))
             }
-        }
+            _ => Ok(StepExecutionOutcome::RetryableTransient(
+                "command execution transient contention or timeout".to_owned(),
+            )),
+        },
     }
 }
 

@@ -1965,6 +1965,12 @@ impl RiffDbServiceInner {
                 self.audit_failures.reset();
                 Ok(())
             }
+            Err(AdministrationAuditExecutionError::PhaseConflict) => {
+                Err(AuditAppendFailure::request_conflict())
+            }
+            Err(error) if error.is_transient_storage_unavailable() => {
+                Err(AuditAppendFailure::request_scoped())
+            }
             Err(error) => {
                 let fenced = matches!(error, AdministrationAuditExecutionError::CoordinatorFenced)
                     || self
@@ -2135,6 +2141,7 @@ impl RiffDbServiceInner {
                     );
                 }
             }
+            AuditFailureCause::RequestConflict => {}
         }
     }
 }
@@ -2163,6 +2170,12 @@ impl AuditAppendFailure {
         }
     }
 
+    pub(crate) const fn request_conflict() -> Self {
+        Self {
+            cause: AuditFailureCause::RequestConflict,
+        }
+    }
+
     pub(crate) const fn cause(self) -> AuditFailureCause {
         self.cause
     }
@@ -2173,8 +2186,10 @@ impl AuditAppendFailure {
 pub(crate) enum AuditFailureCause {
     /// Coordinator stopped/draining/fenced or an unknown audit outcome.
     SubsystemUnavailable,
-    /// Deadline, cancellation, or capacity for this request only.
+    /// Deadline, cancellation, transient storage unavailability, or capacity for this request only.
     RequestScoped,
+    /// Caller reused an already-recorded `request_id`; never stops readiness.
+    RequestConflict,
 }
 
 /// Consecutive request-scoped audit failures before permanent readiness stop.

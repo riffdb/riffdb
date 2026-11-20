@@ -226,9 +226,15 @@ where
 
     let snapshot_request = derive_snapshot_request(&resolved_plan, &input_facts)?;
     check_request_control(deadline, &cancellation)?;
-    let raw_snapshot = snapshots
-        .read_snapshot(snapshot_request.clone())
-        .map_err(ReadOnlyExecutionCoreError::storage)?;
+    let raw_snapshot = match snapshots.read_snapshot(snapshot_request.clone()) {
+        Ok(snapshot) => snapshot,
+        Err(error) if error.kind() == StorageErrorKind::LimitExceeded => {
+            return Ok(ReadOnlyExecutionResult::ExecutionFailed(
+                ExecutionFailureCode::ResourceLimit,
+            ));
+        }
+        Err(error) => return Err(ReadOnlyExecutionCoreError::storage(error)),
+    };
     check_request_control(deadline, &cancellation)?;
     if !snapshot_matches_request(&snapshot_request, &raw_snapshot) {
         return Err(ReadOnlyExecutionCoreError::integrity());
@@ -297,7 +303,8 @@ fn finish_runtime_execution(
         Err(ExecutionFault::ResourceLimit) => Ok(ReadOnlyExecutionResult::ExecutionFailed(
             ExecutionFailureCode::ResourceLimit,
         )),
-        Ok(ExecutionResult::CommitRequired(_)) | Err(ExecutionFault::Integrity) => {
+        Ok(ExecutionResult::CommitRequired(_))
+        | Err(ExecutionFault::DuplicateTarget | ExecutionFault::Integrity) => {
             Err(ReadOnlyExecutionCoreError::integrity())
         }
     }

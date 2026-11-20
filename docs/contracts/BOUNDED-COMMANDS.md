@@ -212,10 +212,13 @@ before the commit coordinator derives the ordinary tombstones, index removals, p
 changelog, and commit records. Crash recovery, idempotent replay, backup/restore, and follower
 application therefore use the same paths as any other bounded collection delete.
 
-Duplicate collection keys reject the whole command. All expanded effects, the typed outcome,
-events, provenance, idempotency record, and commit record are one atomic command result. A crash
-or retry can expose only the complete persisted result or complete absence; an element-level
-partial result is not part of the protocol.
+Duplicate collection keys or distinct mutable bindings resolving to the same entity target reject
+the whole command with a typed validation error without stopping the commit coordinator. Commands
+whose materialized read state or scan page exceeds the fixed storage size limits fail with
+`ExecutionFailureCode::ResourceLimit` rather than stopping the coordinator. All expanded effects,
+the typed outcome, events, provenance, idempotency record, and commit record are one atomic command
+result. A crash or retry can expose only the complete persisted result or complete absence; an
+element-level partial result is not part of the protocol.
 
 External adapters can exercise this surface through generated Rust, Go, TypeScript, and Python
 clients while retaining their own identity, session, and application models. RiffDB supplies only

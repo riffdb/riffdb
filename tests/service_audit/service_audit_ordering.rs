@@ -426,13 +426,10 @@ fn production_actor_persists_fifo_order_without_timestamp_order_or_sequence_gaps
     );
     assert_eq!(
         executor.lifecycle_state(),
-        CoordinatorLifecycleState::Stopped,
-        "a checked phase conflict fails authoritative readiness"
+        CoordinatorLifecycleState::Accepting,
+        "a checked phase conflict keeps the coordinator accepting (ADR-0370)"
     );
-    assert!(matches!(
-        block_on(executor.reserve_capacity()),
-        Err(AdministrationAuditAdmissionError::Stopped)
-    ));
+    assert!(block_on(executor.reserve_capacity()).is_ok());
     running.shutdown().expect("drain and join coordinator");
     assert_eq!(clock.calls(), 5, "each attempted append samples once");
 

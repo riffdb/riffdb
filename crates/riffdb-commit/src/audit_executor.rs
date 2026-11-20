@@ -101,6 +101,18 @@ pub enum AdministrationAuditExecutionError {
     CoordinatorFenced,
 }
 
+impl AdministrationAuditExecutionError {
+    /// Returns whether this error is a proven transient storage unavailability
+    /// that did not stop or fence the coordinator.
+    #[must_use]
+    pub fn is_transient_storage_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(error) if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
+        )
+    }
+}
+
 impl fmt::Display for AdministrationAuditExecutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -256,9 +268,15 @@ fn append_administration_audit_fused_pair(
 ) -> Result<(), AdministrationAuditExecutionError> {
     let started_intent = prepare_administration_audit(clock, started)?;
     let terminal_intent = prepare_administration_audit(clock, terminal)?;
-    repository
+    match repository
         .append_service_audit_fused_pair(&started_intent, &terminal_intent)
-        .map_err(AdministrationAuditExecutionError::Storage)
+        .map_err(AdministrationAuditExecutionError::Storage)?
+    {
+        ServiceAuditAppendResult::Appended(_) => Ok(()),
+        ServiceAuditAppendResult::PhaseConflict => {
+            Err(AdministrationAuditExecutionError::PhaseConflict)
+        }
+    }
 }
 
 fn append_administration_audit_group(
@@ -4164,7 +4182,9 @@ impl CommandWriter {
     ) {
         let result = self.operations.append_audit(input.as_ref());
         match &result {
-            Ok(()) => {}
+            Ok(()) | Err(AdministrationAuditExecutionError::PhaseConflict) => {}
+            Err(AdministrationAuditExecutionError::Storage(error))
+                if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable => {}
             Err(AdministrationAuditExecutionError::Storage(error))
                 if error.kind() == riffdb_storage_api::StorageErrorKind::CommitStatusUnknown =>
             {
@@ -4201,8 +4221,9 @@ impl CommandWriter {
                 other => other,
             };
             match &result {
-                Ok(()) => {}
-                Err(AdministrationAuditExecutionError::PhaseConflict) => {}
+                Ok(()) | Err(AdministrationAuditExecutionError::PhaseConflict) => {}
+                Err(AdministrationAuditExecutionError::Storage(error))
+                    if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable => {}
                 Err(AdministrationAuditExecutionError::Storage(error))
                     if error.kind()
                         == riffdb_storage_api::StorageErrorKind::CommitStatusUnknown =>
@@ -4275,7 +4296,9 @@ impl CommandWriter {
         }
         for (completion, result) in completions.into_iter().zip(results) {
             match &result {
-                Ok(()) => {}
+                Ok(()) | Err(AdministrationAuditExecutionError::PhaseConflict) => {}
+                Err(AdministrationAuditExecutionError::Storage(error))
+                    if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable => {}
                 Err(AdministrationAuditExecutionError::Storage(error))
                     if error.kind()
                         == riffdb_storage_api::StorageErrorKind::CommitStatusUnknown =>

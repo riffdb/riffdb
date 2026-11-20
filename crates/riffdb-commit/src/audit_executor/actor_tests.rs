@@ -933,7 +933,7 @@ fn proven_clock_audit_failure_stops_all_admission_without_retry() {
 
 #[test]
 fn proven_storage_audit_failure_stops_before_completion_and_rejects_queued_work() {
-    let expected = StorageError::new(StorageErrorKind::Unavailable, None);
+    let expected = StorageError::new(StorageErrorKind::CorruptData, None);
     let (entered_sender, entered_receiver) = std_mpsc::sync_channel(1);
     let (release_sender, release_receiver) = std_mpsc::sync_channel(0);
     let clock = TestClock::fixed(fixed_timestamp());
@@ -988,7 +988,47 @@ fn proven_storage_audit_failure_stops_before_completion_and_rejects_queued_work(
 }
 
 #[test]
-fn invalid_or_phase_conflicting_audit_attempt_stops_readiness() {
+fn transient_unavailable_audit_append_keeps_coordinator_accepting() {
+    let expected = StorageError::new(StorageErrorKind::Unavailable, None);
+    let (entered_sender, entered_receiver) = std_mpsc::sync_channel(1);
+    let (release_sender, release_receiver) = std_mpsc::sync_channel(0);
+    let clock = TestClock::fixed(fixed_timestamp());
+    let probe = Probe::new();
+    let running = RunningCommandCoordinator::start_audit_only(
+        capacity(2),
+        BlockingFailureRepository {
+            probe: probe.clone(),
+            entered: entered_sender,
+            release: Some(release_receiver),
+            error: expected.clone(),
+        },
+        clock,
+    )
+    .expect("start coordinator");
+    let executor = running.administration_audit_executor();
+    let command_executor = running.command_executor();
+    let first = block_on(executor.reserve_capacity())
+        .expect("first workload slot")
+        .submit(input(0x76))
+        .expect("accepted unavailable attempt");
+    entered_receiver.recv().expect("unavailable append entered");
+    release_sender.send(()).expect("release unavailable append");
+    assert_eq!(
+        block_on(first.completion()),
+        Err(AdministrationAuditExecutionError::Storage(expected))
+    );
+    assert_eq!(
+        executor.lifecycle_state(),
+        CoordinatorLifecycleState::Accepting
+    );
+    assert!(block_on(executor.reserve_capacity()).is_ok());
+    assert!(block_on(command_executor.reserve_capacity()).is_ok());
+    running.shutdown().expect("clean shutdown");
+    assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn invalid_audit_stops_readiness_while_phase_conflict_keeps_coordinator_accepting() {
     let probe = Probe::new();
     let running = RunningCommandCoordinator::start_audit_only(
         capacity(1),
@@ -1036,9 +1076,12 @@ fn invalid_or_phase_conflicting_audit_attempt_stops_readiness() {
     );
     assert_eq!(
         executor.lifecycle_state(),
-        CoordinatorLifecycleState::Stopped
+        CoordinatorLifecycleState::Accepting
     );
-    running.shutdown().expect("join stopped coordinator");
+    assert!(block_on(executor.reserve_capacity()).is_ok());
+    running
+        .shutdown()
+        .expect("clean shutdown after phase conflict");
     assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
 }
 

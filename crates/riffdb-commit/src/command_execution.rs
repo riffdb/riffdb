@@ -411,6 +411,38 @@ impl CommandEvaluationPool {
                                                     Err(CommandAttemptError::Integrity)
                                                 })
                                                 .collect(),
+                                            Err(error)
+                                                if error.kind()
+                                                    == riffdb_storage_api::StorageErrorKind::LimitExceeded
+                                                    && attempts.len() > 1 =>
+                                            {
+                                                // Isolate per-command read limits so one oversized
+                                                // snapshot does not fail healthy peers in the same group.
+                                                attempts
+                                                    .into_iter()
+                                                    .map(|(attempt, durable)| {
+                                                        let request = attempt
+                                                            .transaction_local_snapshot_request();
+                                                        match repository.read_snapshot(request) {
+                                                            Ok(snapshot) => {
+                                                                evaluate_acquired_command_attempt_after_lookup_and_snapshot(
+                                                                    attempt,
+                                                                    durable,
+                                                                    snapshot,
+                                                                    repository.as_ref(),
+                                                                )
+                                                                .and_then(prepare_evaluated_resolution)
+                                                            }
+                                                            Err(single_error) => {
+                                                                drop(attempt);
+                                                                Err(CommandAttemptError::SnapshotRead(
+                                                                    single_error,
+                                                                ))
+                                                            }
+                                                        }
+                                                    })
+                                                    .collect()
+                                            }
                                             Err(error) => attempts
                                                 .into_iter()
                                                 .map(|(attempt, _)| {
@@ -899,6 +931,10 @@ pub enum CommandExecutionErrorKind {
     RetryBudgetExhausted,
     /// Three complete evaluation attempt slots ended in a commit-check rejection.
     CommitCheckRejected,
+    /// Two mutable write bindings or collection elements targeted the same entity row.
+    DuplicateTarget,
+    /// Command snapshot or scan materialization exceeded a fixed storage resource limit.
+    ResourceLimit,
     /// A descendant writer committed a schema value valid in `active_contract_version`
     /// that is unrepresentable in the executing predecessor plan.
     ContractMismatch {
@@ -925,6 +961,10 @@ impl CommandExecutionErrorKind {
             Self::DeadlineExceeded => "command execution deadline elapsed",
             Self::RetryBudgetExhausted => "command reevaluation budget was exhausted",
             Self::CommitCheckRejected => "command commit check was rejected",
+            Self::DuplicateTarget => {
+                "command attempts to mutate the same entity target more than once"
+            }
+            Self::ResourceLimit => "command exceeded a fixed resource limit",
             Self::ContractMismatch { .. } => "command execution requires refreshing the contract",
             Self::StorageUnavailable => "command storage is unavailable",
             Self::OutcomeUnknown => "command outcome is not yet known",
@@ -4905,6 +4945,8 @@ fn group_peer_terminal_error(error: &CommandExecutionError) -> Option<CommandExe
         | CommandExecutionErrorKind::DeadlineExceeded
         | CommandExecutionErrorKind::RetryBudgetExhausted
         | CommandExecutionErrorKind::CommitCheckRejected
+        | CommandExecutionErrorKind::DuplicateTarget
+        | CommandExecutionErrorKind::ResourceLimit
         | CommandExecutionErrorKind::ContractMismatch { .. }
         | CommandExecutionErrorKind::StorageUnavailable => None,
     }
@@ -6150,17 +6192,23 @@ fn proven_storage_failure(
     error: StorageError,
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> CommandDriverContinuation {
-    if error.kind() == StorageErrorKind::Unavailable {
-        CommandDriverContinuation::Failed(CommandExecutionError::with_storage(
-            CommandExecutionErrorKind::StorageUnavailable,
-            error,
-        ))
-    } else {
-        lifecycle.stop();
-        CommandDriverContinuation::Failed(CommandExecutionError::with_storage(
-            CommandExecutionErrorKind::InternalDefect,
-            error,
-        ))
+    match error.kind() {
+        StorageErrorKind::Unavailable => {
+            CommandDriverContinuation::Failed(CommandExecutionError::with_storage(
+                CommandExecutionErrorKind::StorageUnavailable,
+                error,
+            ))
+        }
+        StorageErrorKind::LimitExceeded => CommandDriverContinuation::Failed(
+            CommandExecutionError::with_storage(CommandExecutionErrorKind::ResourceLimit, error),
+        ),
+        _ => {
+            lifecycle.stop();
+            CommandDriverContinuation::Failed(CommandExecutionError::with_storage(
+                CommandExecutionErrorKind::InternalDefect,
+                error,
+            ))
+        }
     }
 }
 
@@ -6180,6 +6228,9 @@ pub(super) fn command_attempt_failure(
         }
         CommandAttemptError::CommitCheckRejected => {
             CommandExecutionError::without_detail(CommandExecutionErrorKind::CommitCheckRejected)
+        }
+        CommandAttemptError::DuplicateTarget => {
+            CommandExecutionError::without_detail(CommandExecutionErrorKind::DuplicateTarget)
         }
         CommandAttemptError::ContractMismatch {
             active_contract_version,
@@ -6204,11 +6255,18 @@ fn storage_error(
     error: StorageError,
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> CommandExecutionError {
-    if error.kind() == StorageErrorKind::Unavailable {
-        CommandExecutionError::with_storage(CommandExecutionErrorKind::StorageUnavailable, error)
-    } else {
-        lifecycle.stop();
-        CommandExecutionError::with_storage(CommandExecutionErrorKind::InternalDefect, error)
+    match error.kind() {
+        StorageErrorKind::Unavailable => CommandExecutionError::with_storage(
+            CommandExecutionErrorKind::StorageUnavailable,
+            error,
+        ),
+        StorageErrorKind::LimitExceeded => {
+            CommandExecutionError::with_storage(CommandExecutionErrorKind::ResourceLimit, error)
+        }
+        _ => {
+            lifecycle.stop();
+            CommandExecutionError::with_storage(CommandExecutionErrorKind::InternalDefect, error)
+        }
     }
 }
 
@@ -6512,7 +6570,7 @@ mod tests {
     }
 
     #[test]
-    fn only_proven_storage_unavailability_keeps_the_coordinator_live() {
+    fn only_proven_storage_unavailability_and_resource_limits_keep_the_coordinator_live() {
         let kinds = [
             StorageErrorKind::Unavailable,
             StorageErrorKind::CommitStatusUnknown,
@@ -6526,18 +6584,21 @@ mod tests {
         for kind in kinds {
             let lifecycle = RecordingLifecycle::default();
             let error = storage_error(StorageError::new(kind, None), &lifecycle);
-            let expected = if kind == StorageErrorKind::Unavailable {
-                CommandExecutionErrorKind::StorageUnavailable
-            } else {
-                CommandExecutionErrorKind::InternalDefect
+            let (expected, expected_stops) = match kind {
+                StorageErrorKind::Unavailable => (CommandExecutionErrorKind::StorageUnavailable, 0),
+                StorageErrorKind::LimitExceeded => (CommandExecutionErrorKind::ResourceLimit, 0),
+                _ => (CommandExecutionErrorKind::InternalDefect, 1),
             };
             assert_eq!(error.kind(), expected);
             assert_eq!(lifecycle.fences.load(Ordering::Relaxed), 0);
-            assert_eq!(
-                lifecycle.stops.load(Ordering::Relaxed),
-                usize::from(kind != StorageErrorKind::Unavailable)
-            );
+            assert_eq!(lifecycle.stops.load(Ordering::Relaxed), expected_stops);
         }
+
+        let lifecycle = RecordingLifecycle::default();
+        let error = command_attempt_failure(CommandAttemptError::DuplicateTarget, &lifecycle);
+        assert_eq!(error.kind(), CommandExecutionErrorKind::DuplicateTarget);
+        assert_eq!(lifecycle.fences.load(Ordering::Relaxed), 0);
+        assert_eq!(lifecycle.stops.load(Ordering::Relaxed), 0);
     }
 
     #[test]

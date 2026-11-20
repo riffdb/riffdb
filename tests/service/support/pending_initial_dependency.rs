@@ -125,9 +125,13 @@ impl ServiceAuditAppendRepository for PendingAuditRepository {
         &mut self,
         started: &ServiceAuditAppendIntentV1,
         terminal: &ServiceAuditAppendIntentV1,
-    ) -> Result<(), StorageError> {
-        self.0.append(&[started.clone(), terminal.clone()])?;
-        Ok(())
+    ) -> Result<ServiceAuditAppendResult, StorageError> {
+        Ok(ServiceAuditAppendResult::Appended(
+            self.0
+                .append(&[started.clone(), terminal.clone()])?
+                .pop()
+                .unwrap(),
+        ))
     }
 }
 #[derive(Default)]

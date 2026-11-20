@@ -744,7 +744,7 @@ pub trait ServiceAuditAppendRepository {
         &mut self,
         started: &ServiceAuditAppendIntentV1,
         terminal: &ServiceAuditAppendIntentV1,
-    ) -> Result<(), StorageError> {
+    ) -> Result<ServiceAuditAppendResult, StorageError> {
         let _ = (started, terminal);
         // Call-scoped unsupported: LimitExceeded does not fence or stop the
         // coordinator (mapped to PhaseConflict on the fused path). InvariantViolation
