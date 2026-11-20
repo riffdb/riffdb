@@ -137,13 +137,18 @@ impl DriverPool {
             return Ok(self);
         }
         let mut updated = Vec::with_capacity(self.clients.len());
-        for client in self.clients.iter() {
-            updated.push(
-                client
-                    .clone()
-                    .with_standby_clients(standby_clients.clone())
-                    .map_err(|_| DriverHostError::InvalidConfiguration)?,
-            );
+        let mut clients = self.clients.iter();
+        if let Some(first) = clients.next() {
+            let first = first
+                .clone()
+                .with_standby_clients(standby_clients)
+                .map_err(|_| DriverHostError::InvalidConfiguration)?;
+            for client in clients {
+                let mut cloned = client.clone();
+                cloned.share_topology_from(&first);
+                updated.push(cloned);
+            }
+            updated.insert(0, first);
         }
         self.clients = Arc::new(updated);
         Ok(self)
@@ -159,13 +164,18 @@ impl DriverPool {
             return Ok(self);
         }
         let mut updated = Vec::with_capacity(self.clients.len());
-        for client in self.clients.iter() {
-            updated.push(
-                client
-                    .clone()
-                    .with_read_replica_clients(read_replica_clients.clone())
-                    .map_err(|_| DriverHostError::InvalidConfiguration)?,
-            );
+        let mut clients = self.clients.iter();
+        if let Some(first) = clients.next() {
+            let first = first
+                .clone()
+                .with_read_replica_clients(read_replica_clients)
+                .map_err(|_| DriverHostError::InvalidConfiguration)?;
+            for client in clients {
+                let mut cloned = client.clone();
+                cloned.share_topology_from(&first);
+                updated.push(cloned);
+            }
+            updated.insert(0, first);
         }
         self.clients = Arc::new(updated);
         Ok(self)

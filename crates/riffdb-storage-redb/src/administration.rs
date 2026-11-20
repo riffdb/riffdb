@@ -2088,6 +2088,8 @@ impl RedbOperationalPorts {
         if modules.len().map_err(precommit_storage_error)?
             == u64::try_from(MAX_RETAINED_REACTIVE_MODULES).map_err(|_| invariant())?
         {
+            drop(modules);
+            access.abort()?;
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
         drop(modules);

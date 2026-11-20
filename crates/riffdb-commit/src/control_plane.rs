@@ -773,6 +773,8 @@ pub enum ControlPlaneExecutionErrorKind {
     AuthorizationDenied,
     /// A clock or proven-not-committed storage dependency was unavailable.
     StorageUnavailable,
+    /// A declared storage resource or retention cap was reached without corruption.
+    ResourceLimit,
     /// Storage could not distinguish a committed transition from rollback.
     OutcomeUnknown,
     /// Checked internal state was contradictory or corrupt.
@@ -788,6 +790,7 @@ impl ControlPlaneExecutionErrorKind {
         match self {
             Self::AuthorizationDenied => "control-plane operation is not authorized",
             Self::StorageUnavailable => "control-plane storage is unavailable",
+            Self::ResourceLimit => "control-plane storage resource limit exceeded",
             Self::OutcomeUnknown => "control-plane outcome is not yet known",
             Self::InternalDefect => "control-plane execution encountered an internal defect",
             Self::CoordinatorStopped => "command coordinator stopped",
@@ -1729,12 +1732,14 @@ fn classify_write_error(
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> ControlPlaneExecutionError {
     match error.kind() {
-        StorageErrorKind::Unavailable | StorageErrorKind::LimitExceeded => {
-            ControlPlaneExecutionError {
-                kind: ControlPlaneExecutionErrorKind::StorageUnavailable,
-                detail: ControlPlaneExecutionErrorDetail::Storage(error),
-            }
-        }
+        StorageErrorKind::Unavailable => ControlPlaneExecutionError {
+            kind: ControlPlaneExecutionErrorKind::StorageUnavailable,
+            detail: ControlPlaneExecutionErrorDetail::Storage(error),
+        },
+        StorageErrorKind::LimitExceeded => ControlPlaneExecutionError {
+            kind: ControlPlaneExecutionErrorKind::ResourceLimit,
+            detail: ControlPlaneExecutionErrorDetail::Storage(error),
+        },
         StorageErrorKind::CommitStatusUnknown => {
             lifecycle.fence();
             ControlPlaneExecutionError {

@@ -89,6 +89,12 @@ pub(crate) async fn execute(
                     ServiceAuditPhaseV1::OutcomeUncertain,
                     PublicError::outcome_unknown(),
                 ),
+                ControlPlaneExecutionErrorKind::ResourceLimit => (
+                    ServiceAuditPhaseV1::Failed,
+                    PublicError::command_execution_failed(
+                        riffdb_types::ExecutionFailureCode::ResourceLimit,
+                    ),
+                ),
                 _ => (
                     ServiceAuditPhaseV1::Failed,
                     PublicError::storage_unavailable(),

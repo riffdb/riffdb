@@ -436,6 +436,16 @@ fn drive_projection(
             }
             ProjectionLifecycleV1::Degraded => {
                 state.validated.remove(&identity);
+                if status
+                    .failure()
+                    .is_some_and(|failure| failure.code() == ProjectionFailureCodeV1::MissingCommit)
+                    && commit_one_is_pruned(controller.repository())?
+                {
+                    let _ = controller
+                        .mark_invalid(&identity)
+                        .map_err(ProjectionWorkerError::Projection)?;
+                    continue;
+                }
                 let _ = controller
                     .recover_degraded(&identity)
                     .map_err(ProjectionWorkerError::Projection)?;
@@ -458,6 +468,16 @@ fn validate_retained_generations(
     status: &riffdb_storage_api::ProjectionStatus,
 ) -> Result<ValidationProgress, ProjectionWorkerError> {
     if status.lifecycle() == ProjectionLifecycleV1::Degraded {
+        if status
+            .failure()
+            .is_some_and(|failure| failure.code() == ProjectionFailureCodeV1::MissingCommit)
+            && commit_one_is_pruned(controller.repository())?
+        {
+            let _ = controller
+                .mark_invalid(status.identity())
+                .map_err(ProjectionWorkerError::Projection)?;
+            return Ok(ValidationProgress::StateChanged);
+        }
         let _ = controller
             .recover_degraded(status.identity())
             .map_err(ProjectionWorkerError::Projection)?;
@@ -484,14 +504,31 @@ fn validate_retained_generations(
             status.authoritative_head(),
             generation,
             limit,
-        )
-        .map_err(ProjectionWorkerError::Recovery)?
-        {
-            ProjectionRecoveryOutcome::Clean(_) => {}
-            ProjectionRecoveryOutcome::FenceChanged
-            | ProjectionRecoveryOutcome::RebuildAllocated { .. } => {
+        ) {
+            Ok(ProjectionRecoveryOutcome::Clean(_)) => {}
+            Ok(
+                ProjectionRecoveryOutcome::FenceChanged
+                | ProjectionRecoveryOutcome::RebuildAllocated { .. },
+            ) => {
                 return Ok(ValidationProgress::StateChanged);
             }
+            Err(error)
+                if error.kind()
+                    == riffdb_projection::ProjectionRecoveryErrorKind::Evaluation(
+                        riffdb_projection::ProjectionEvaluationErrorKind::MissingCommit,
+                    ) =>
+            {
+                let _ = controller
+                    .record_failure(
+                        schema.identity(),
+                        generation,
+                        ProjectionFailureCodeV1::MissingCommit,
+                        None,
+                    )
+                    .map_err(ProjectionWorkerError::Projection)?;
+                return Ok(ValidationProgress::StateChanged);
+            }
+            Err(error) => return Err(ProjectionWorkerError::Recovery(error)),
         }
     }
     Ok(ValidationProgress::Clean)
@@ -846,11 +883,40 @@ fn apply_generation(
                 return if frontier == inclusive_upper {
                     Ok(ApplyProgress::CaughtUp)
                 } else {
-                    Err(ProjectionWorkerError::Integrity)
+                    let missing_sequence = match frontier {
+                        FrontierPosition::BeforeFirst => CommitSequence::first(),
+                        FrontierPosition::AppliedThrough(previous) => {
+                            previous.checked_next().unwrap_or(previous)
+                        }
+                    };
+                    record_generation_failure(
+                        controller,
+                        schema.identity(),
+                        generation,
+                        ProjectionFailureCodeV1::MissingCommit,
+                        missing_sequence,
+                    )
                 };
             }
         }
     }
+}
+
+fn commit_one_is_pruned(
+    repository: &ProjectionWorkerRepository<SharedRedbOperationalPorts>,
+) -> Result<bool, ProjectionWorkerError> {
+    let one = StorageScanLimit::new(1).ok_or(ProjectionWorkerError::Integrity)?;
+    let page = repository
+        .scan_commits(CommitScanRequest::initial(one))
+        .map_err(ProjectionWorkerError::Storage)?;
+    if page.inclusive_upper() == FrontierPosition::BeforeFirst {
+        return Ok(false);
+    }
+    Ok(page
+        .records()
+        .first()
+        .map(|record| record.value().commit_sequence())
+        != Some(CommitSequence::first()))
 }
 
 fn flush_projection_batch<R: ProjectionMutationRepository + ProjectionQueryReader>(

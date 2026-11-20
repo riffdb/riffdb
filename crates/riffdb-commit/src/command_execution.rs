@@ -2126,6 +2126,7 @@ where
 {
     let command_count = evaluated.len();
     let mut detached = Vec::with_capacity(command_count);
+    let mut carry_over: Vec<(usize, PendingCommandAttempts)> = Vec::new();
     let detach_started = crate::writer_census::stage_start();
     while let Some((index, attempt)) = evaluated.pop_front() {
         match detach_evaluated_command_on_empty(
@@ -2137,9 +2138,46 @@ where
             telemetry,
             attempt,
         ) {
-            Ok((prior, candidate)) => {
+            Ok(DetachEvaluatedOutcome::Detached(prior, candidate)) => {
                 empty = prior;
-                detached.push((index, candidate));
+                detached.push((index, *candidate));
+            }
+            Ok(DetachEvaluatedOutcome::BatchFull { prior, retry }) if !detached.is_empty() => {
+                // F-71: commit the non-empty detached prefix and carry the rest over.
+                empty = prior;
+                carry_over.push((index, *retry));
+                carry_over.extend(
+                    evaluated
+                        .into_iter()
+                        .map(|(index, attempt)| (index, attempt.into_pending_without_commit())),
+                );
+                break;
+            }
+            Ok(DetachEvaluatedOutcome::BatchFull { prior, retry }) => {
+                prior.rollback();
+                drop(retry);
+                let mut completed = vec![(
+                    index,
+                    terminal_continuation(capacity_unavailable(), lifecycle),
+                )];
+                let fallback = evaluated
+                    .into_iter()
+                    .map(|(index, attempt)| (index, attempt.into_pending_without_commit()))
+                    .collect();
+                completed.extend(
+                    drive_pending_items(
+                        port,
+                        conflicts,
+                        administration_clock,
+                        provenance,
+                        durability,
+                        lifecycle,
+                        telemetry,
+                        fallback,
+                    )
+                    .await,
+                );
+                return completed.into();
             }
             Err(continuation) => {
                 let mut completed = Vec::new();
@@ -2192,6 +2230,7 @@ where
             lifecycle.stop();
             return command_indices
                 .into_iter()
+                .chain(carry_over.into_iter().map(|(index, _)| index))
                 .enumerate()
                 .map(|(position, index)| {
                     if position == 0 {
@@ -2226,12 +2265,15 @@ where
         empty.rollback();
         lifecycle.stop();
         let failed = prepared.iter().position(Result::is_err).unwrap_or(0);
+        for command in prepared {
+            drop(command);
+        }
+        drop(retained);
         return command_indices
             .into_iter()
-            .zip(prepared)
+            .chain(carry_over.into_iter().map(|(index, _)| index))
             .enumerate()
-            .map(|(position, (index, command))| {
-                drop(command);
+            .map(|(position, index)| {
                 if position == failed {
                     (index, Err(internal_defect_error()))
                 } else {
@@ -2263,6 +2305,7 @@ where
             lifecycle.stop();
             return command_indices
                 .into_iter()
+                .chain(carry_over.into_iter().map(|(index, _)| index))
                 .enumerate()
                 .map(|(position, index)| {
                     if position == 0 {
@@ -2293,28 +2336,44 @@ where
         Ok(staged) => staged,
         Err(error) => {
             drop(entries);
-            if error.kind() == StorageErrorKind::Unavailable {
-                return indices
+            let kind = classify_proven_storage_error_kind(&error, lifecycle);
+            if kind != CommandExecutionErrorKind::InternalDefect {
+                let mut completed: Vec<_> = indices
                     .into_iter()
                     .map(|index| {
                         (
                             index,
-                            Err(CommandExecutionError::with_storage(
-                                CommandExecutionErrorKind::StorageUnavailable,
-                                error.clone(),
-                            )),
+                            Err(CommandExecutionError::with_storage(kind, error.clone())),
                         )
                     })
-                    .collect::<Vec<_>>()
-                    .into();
+                    .collect();
+                if !carry_over.is_empty() {
+                    completed.extend(
+                        drive_pending_items(
+                            port,
+                            conflicts,
+                            administration_clock,
+                            provenance,
+                            durability,
+                            lifecycle,
+                            telemetry,
+                            carry_over,
+                        )
+                        .await,
+                    );
+                }
+                return completed.into();
             }
             let first = indices.first().copied().unwrap_or(0);
-            lifecycle.stop();
             return indices
                 .into_iter()
+                .chain(carry_over.into_iter().map(|(index, _)| index))
                 .map(|index| {
                     if index == first {
-                        (index, Err(storage_error(error.clone(), lifecycle)))
+                        (
+                            index,
+                            Err(CommandExecutionError::with_storage(kind, error.clone())),
+                        )
                     } else {
                         (
                             index,
@@ -2334,6 +2393,7 @@ where
             lifecycle.stop();
             return indices
                 .into_iter()
+                .chain(carry_over.into_iter().map(|(index, _)| index))
                 .map(|index| (index, Err(internal_defect_error())))
                 .collect::<Vec<_>>()
                 .into();
@@ -2346,7 +2406,7 @@ where
         evaluation_elapsed,
         serial_started.elapsed(),
     );
-    commit_transaction_local_serial_group(
+    let group_result = commit_transaction_local_serial_group(
         port,
         conflicts,
         administration_clock,
@@ -2354,11 +2414,32 @@ where
         durability,
         lifecycle,
         telemetry,
-        use_deferred_tail,
+        use_deferred_tail && carry_over.is_empty(),
         staged,
         indices,
     )
-    .await
+    .await;
+    if carry_over.is_empty() {
+        return group_result;
+    }
+    let mut completed = match group_result {
+        IndexedCommandGroupDriveResult::Complete(completed) => completed,
+        IndexedCommandGroupDriveResult::Submitted { completed, .. } => completed,
+    };
+    completed.extend(
+        drive_pending_items(
+            port,
+            conflicts,
+            administration_clock,
+            provenance,
+            durability,
+            lifecycle,
+            telemetry,
+            carry_over,
+        )
+        .await,
+    );
+    completed.into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2971,6 +3052,7 @@ where
         }
     }
 
+    let mut carry_over: Vec<(usize, PendingCommandAttempts)> = Vec::new();
     let (mut staged, mut staged_indices) = if pre_evaluated.len() >= 2
         && let Some(pool) = evaluation_pool
     {
@@ -2988,9 +3070,49 @@ where
                 telemetry,
                 attempt,
             ) {
-                Ok((prior, candidate)) => {
+                Ok(DetachEvaluatedOutcome::Detached(prior, candidate)) => {
                     empty = prior;
-                    detached.push((index, candidate));
+                    detached.push((index, *candidate));
+                }
+                Ok(DetachEvaluatedOutcome::BatchFull { prior, retry }) if !detached.is_empty() => {
+                    // F-71: commit the non-empty detached prefix and carry the rest over.
+                    empty = prior;
+                    carry_over.push((index, *retry));
+                    carry_over.extend(
+                        pre_evaluated
+                            .drain(..)
+                            .map(|(index, attempt)| (index, attempt.into_pending_without_commit())),
+                    );
+                    break;
+                }
+                Ok(DetachEvaluatedOutcome::BatchFull { prior, retry }) => {
+                    prior.rollback();
+                    drop(retry);
+                    let mut completed = vec![(
+                        index,
+                        terminal_continuation(capacity_unavailable(), lifecycle),
+                    )];
+                    let mut fallback: Vec<_> = pre_evaluated
+                        .into_iter()
+                        .map(|(index, attempt)| (index, attempt.into_pending_without_commit()))
+                        .collect();
+                    fallback.extend(acquired.into_iter().map(|(index, attempt)| {
+                        (index, attempt.into_pending_without_evaluation())
+                    }));
+                    completed.extend(
+                        drive_pending_items(
+                            port,
+                            conflicts,
+                            administration_clock,
+                            provenance,
+                            durability,
+                            lifecycle,
+                            telemetry,
+                            fallback,
+                        )
+                        .await,
+                    );
+                    return completed.into();
                 }
                 Err(continuation) => {
                     let mut completed = Vec::new();
@@ -3045,6 +3167,7 @@ where
                 lifecycle.stop();
                 return command_indices
                     .into_iter()
+                    .chain(carry_over.into_iter().map(|(index, _)| index))
                     .chain(acquired.into_iter().map(|(index, attempt)| {
                         drop(attempt);
                         index
@@ -3088,6 +3211,7 @@ where
             drop(retained);
             return command_indices
                 .into_iter()
+                .chain(carry_over.into_iter().map(|(index, _)| index))
                 .chain(acquired.into_iter().map(|(index, attempt)| {
                     drop(attempt);
                     index
@@ -3125,6 +3249,7 @@ where
                 lifecycle.stop();
                 return command_indices
                     .into_iter()
+                    .chain(carry_over.into_iter().map(|(index, _)| index))
                     .chain(acquired.into_iter().map(|(index, attempt)| {
                         drop(attempt);
                         index
@@ -3159,36 +3284,52 @@ where
             Ok(staged) => staged,
             Err(error) => {
                 drop(entries);
-                if error.kind() == StorageErrorKind::Unavailable {
-                    return indices
+                let kind = classify_proven_storage_error_kind(&error, lifecycle);
+                if kind != CommandExecutionErrorKind::InternalDefect {
+                    let mut completed: Vec<_> = indices
                         .into_iter()
-                        .chain(acquired.into_iter().map(|(index, attempt)| {
-                            drop(attempt);
-                            index
-                        }))
                         .map(|index| {
                             (
                                 index,
-                                Err(CommandExecutionError::with_storage(
-                                    CommandExecutionErrorKind::StorageUnavailable,
-                                    error.clone(),
-                                )),
+                                Err(CommandExecutionError::with_storage(kind, error.clone())),
                             )
                         })
-                        .collect::<Vec<_>>()
-                        .into();
+                        .collect();
+                    let mut remaining = carry_over;
+                    remaining.extend(acquired.into_iter().map(|(index, attempt)| {
+                        (index, attempt.into_pending_without_evaluation())
+                    }));
+                    if !remaining.is_empty() {
+                        completed.extend(
+                            drive_pending_items(
+                                port,
+                                conflicts,
+                                administration_clock,
+                                provenance,
+                                durability,
+                                lifecycle,
+                                telemetry,
+                                remaining,
+                            )
+                            .await,
+                        );
+                    }
+                    return completed.into();
                 }
                 let first = indices.first().copied().unwrap_or(0);
-                lifecycle.stop();
                 return indices
                     .into_iter()
+                    .chain(carry_over.into_iter().map(|(index, _)| index))
                     .chain(acquired.into_iter().map(|(index, attempt)| {
                         drop(attempt);
                         index
                     }))
                     .map(|index| {
                         if index == first {
-                            (index, Err(storage_error(error.clone(), lifecycle)))
+                            (
+                                index,
+                                Err(CommandExecutionError::with_storage(kind, error.clone())),
+                            )
                         } else {
                             (
                                 index,
@@ -3436,7 +3577,6 @@ where
         (staged, vec![first_index])
     };
 
-    let mut carry_over: Vec<(usize, PendingCommandAttempts)> = Vec::new();
     loop {
         if pre_evaluated.is_empty()
             && acquired.len() >= 2
@@ -5574,6 +5714,14 @@ where
     )
 }
 
+enum DetachEvaluatedOutcome<B> {
+    Detached(B, Box<DetachedCheckedCommitCandidate>),
+    BatchFull {
+        prior: B,
+        retry: Box<PendingCommandAttempts>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detach_evaluated_command_on_empty<P>(
     port: &P,
@@ -5584,10 +5732,7 @@ fn detach_evaluated_command_on_empty<P>(
     telemetry: &dyn CommitTelemetry,
     attempt: EvaluatedCommandAttempt,
 ) -> Result<
-    (
-        <P as ApplicationCommandTransactionPort>::EmptyBatch,
-        DetachedCheckedCommitCandidate,
-    ),
+    DetachEvaluatedOutcome<<P as ApplicationCommandTransactionPort>::EmptyBatch>,
     CommandDriverContinuation,
 >
 where
@@ -5685,7 +5830,19 @@ where
             return Err(proven_storage_failure(error, lifecycle));
         }
     };
-    let reserved = resolve_checked_reserve_decision(indexed.reserve_capacity(), lifecycle)?;
+    let reserved = match indexed.reserve_capacity() {
+        CheckedReserveDecision::Reserved(reserved) => reserved,
+        CheckedReserveDecision::CapacityUnavailable => return Err(capacity_unavailable()),
+        CheckedReserveDecision::BatchFull { prior, retry } => {
+            return Ok(DetachEvaluatedOutcome::BatchFull { prior, retry });
+        }
+        CheckedReserveDecision::StorageFailure(error) => {
+            return Err(proven_storage_failure(error, lifecycle));
+        }
+        CheckedReserveDecision::ProvenanceIdCollision
+        | CheckedReserveDecision::EpochExhausted
+        | CheckedReserveDecision::Integrity => return Err(internal_defect(lifecycle)),
+    };
     let assigned = match reserved.assign_sequence() {
         CheckedAssignDecision::Assigned(assigned) => assigned,
         CheckedAssignDecision::StorageFailure(error) => {
@@ -5694,7 +5851,9 @@ where
         CheckedAssignDecision::Integrity => return Err(internal_defect(lifecycle)),
     };
     match assigned.detach() {
-        CheckedCandidateDetach::Detached { prior, candidate } => Ok((prior, *candidate)),
+        CheckedCandidateDetach::Detached { prior, candidate } => {
+            Ok(DetachEvaluatedOutcome::Detached(prior, candidate))
+        }
         CheckedCandidateDetach::StorageFailure(error) => {
             Err(proven_storage_failure(error, lifecycle))
         }

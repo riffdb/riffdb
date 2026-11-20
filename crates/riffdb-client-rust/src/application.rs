@@ -459,12 +459,18 @@ impl PeerClient {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorOrigin {
+    Primary,
+    Replica(usize),
+}
+
 struct TopologyState {
     initial_active: PeerClient,
     promoted_active: Option<PeerClient>,
     standby: Vec<PeerClient>,
     pinned_contract: Option<PinnedContractIdentity>,
-    cursor_affinity: std::collections::VecDeque<(String, usize)>,
+    cursor_affinity: std::collections::VecDeque<(String, CursorOrigin)>,
 }
 
 struct ClientTopology {
@@ -478,6 +484,33 @@ impl ClientTopology {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lookup_cursor_affinity(&self, cursor: Option<&str>) -> Option<CursorOrigin> {
+        let cursor = cursor.filter(|cursor| !cursor.is_empty())?;
+        self.lock_state()
+            .cursor_affinity
+            .iter()
+            .rev()
+            .find_map(|(stored, origin)| (stored == cursor).then_some(*origin))
+    }
+
+    fn record_cursor_affinity(&self, cursor: Option<&str>, origin: CursorOrigin) {
+        let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) else {
+            return;
+        };
+        let mut state = self.lock_state();
+        if let Some(pos) = state
+            .cursor_affinity
+            .iter()
+            .position(|(stored, _)| stored == cursor)
+        {
+            state.cursor_affinity.remove(pos);
+        }
+        if state.cursor_affinity.len() >= 1_024 {
+            state.cursor_affinity.pop_front();
+        }
+        state.cursor_affinity.push_back((cursor.to_owned(), origin));
     }
 }
 
@@ -886,6 +919,14 @@ impl StableApplicationClient {
             .map_or(0, |topology| topology.read_replicas.len())
     }
 
+    /// Shares the topology state (failover active peer, read-replica round-robin,
+    /// and cursor affinity) from `template` while keeping this client's own
+    /// underlying primary channel for steady-state pooled concurrency.
+    #[doc(hidden)]
+    pub fn share_topology_from(&mut self, template: &Self) {
+        self.topology = template.topology.clone();
+    }
+
     fn sync_active_from_topology(&mut self) {
         if let Some(topology) = &self.topology {
             let state = topology.lock_state();
@@ -1148,53 +1189,67 @@ impl StableApplicationClient {
                 .execute_named_application_query_wire_with_retry(query, metadata)
                 .await;
         }
+        let cursor_affinity = self
+            .topology
+            .as_ref()
+            .and_then(|topology| topology.lookup_cursor_affinity(query.cursor.as_deref()));
         if !query.admission_head_consistency
             && let Some(topology) = &self.topology
             && !topology.read_replicas.is_empty()
         {
             let replicas = &topology.read_replicas;
-            let affinity = query.cursor.as_deref().and_then(|cursor| {
-                topology
-                    .lock_state()
-                    .cursor_affinity
-                    .iter()
-                    .rev()
-                    .find_map(|(stored, idx)| (stored == cursor).then_some(*idx))
-            });
-            let start = affinity.unwrap_or_else(|| {
-                topology.next_replica.fetch_add(1, Ordering::Relaxed) % replicas.len()
-            });
             let pinned = topology
                 .lock_state()
                 .pinned_contract
                 .clone()
                 .or_else(|| self.pinned_contract.clone());
-            for offset in 0..replicas.len() {
-                let replica_idx = (start + offset) % replicas.len();
-                let mut replica = replicas[replica_idx].clone();
-                match replica
-                    .execute_named_application_query_wire(query.clone(), metadata)
-                    .await
-                {
-                    Ok(response) => {
-                        if let Some(pinned) = &pinned {
-                            validate_pinned_query_response(&response, pinned)?;
-                        }
-                        if let Some(next_cursor) = response.next_cursor.as_deref()
-                            && !next_cursor.is_empty()
-                        {
-                            let mut state = topology.lock_state();
-                            if state.cursor_affinity.len() >= 1_024 {
-                                state.cursor_affinity.pop_front();
-                            }
-                            state
-                                .cursor_affinity
-                                .push_back((next_cursor.to_owned(), replica_idx));
-                        }
-                        return Ok(response);
+            match cursor_affinity {
+                Some(CursorOrigin::Primary) => {
+                    // Cursor was minted by the primary; do not route to a read
+                    // replica where it would fail with CursorInvalid.
+                }
+                Some(CursorOrigin::Replica(replica_idx)) if replica_idx < replicas.len() => {
+                    // Cursor was minted by `replicas[replica_idx]`. Never fall
+                    // back to a different replica or primary on error (F-179):
+                    // doing so converts a retryable error into CursorInvalid.
+                    let mut replica = replicas[replica_idx].clone();
+                    let response = replica
+                        .execute_named_application_query_wire(query, metadata)
+                        .await?;
+                    if let Some(pinned) = &pinned {
+                        validate_pinned_query_response(&response, pinned)?;
                     }
-                    Err(error) if application_query_error_allows_replica_fallback(&error) => {}
-                    Err(error) => return Err(error),
+                    topology.record_cursor_affinity(
+                        response.next_cursor.as_deref(),
+                        CursorOrigin::Replica(replica_idx),
+                    );
+                    return Ok(response);
+                }
+                _ => {
+                    let start =
+                        topology.next_replica.fetch_add(1, Ordering::Relaxed) % replicas.len();
+                    for offset in 0..replicas.len() {
+                        let replica_idx = (start + offset) % replicas.len();
+                        let mut replica = replicas[replica_idx].clone();
+                        match replica
+                            .execute_named_application_query_wire(query.clone(), metadata)
+                            .await
+                        {
+                            Ok(response) => {
+                                if let Some(pinned) = &pinned {
+                                    validate_pinned_query_response(&response, pinned)?;
+                                }
+                                topology.record_cursor_affinity(
+                                    response.next_cursor.as_deref(),
+                                    CursorOrigin::Replica(replica_idx),
+                                );
+                                return Ok(response);
+                            }
+                            Err(error)
+                                if application_query_error_allows_replica_fallback(&error) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
                 }
             }
         }
@@ -1203,7 +1258,15 @@ impl StableApplicationClient {
             .execute_named_application_query_wire_with_retry(query.clone(), metadata)
             .await
         {
-            Ok(response) => Ok(response),
+            Ok(response) => {
+                if let Some(topology) = &self.topology {
+                    topology.record_cursor_affinity(
+                        response.next_cursor.as_deref(),
+                        CursorOrigin::Primary,
+                    );
+                }
+                Ok(response)
+            }
             Err(primary_error) => {
                 let (standby, pinned) = self.standby_candidates();
                 if !standby.is_empty()
@@ -1247,6 +1310,12 @@ impl StableApplicationClient {
                             {
                                 Ok(response) => {
                                     self.promote_standby_candidate(candidate);
+                                    if let Some(topology) = &self.topology {
+                                        topology.record_cursor_affinity(
+                                            response.next_cursor.as_deref(),
+                                            CursorOrigin::Primary,
+                                        );
+                                    }
                                     return Ok(response);
                                 }
                                 Err(ApplicationClientError::Client(ref error))
@@ -5784,6 +5853,124 @@ mod tests {
                 .await
                 .is_err()
             );
+        });
+    }
+
+    // req: DRV-007, REP-003
+    #[test]
+    fn replica_cursor_affinity_pins_origin_across_shared_topology_without_misrouting() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let active_contract = v1::GetActiveContractResponse {
+                result: Some(v1::get_active_contract_response::Result::Present(
+                    v1::ContractDescriptor {
+                        contract_lineage: "TicketDesk".to_owned(),
+                        contract_version: 1,
+                        bundle_hash: vec![7; 32],
+                        ..v1::ContractDescriptor::default()
+                    },
+                )),
+                database_alias: "default".to_owned(),
+            };
+            let query_response =
+                |outcome: &str, cursor: Option<&str>| app_v1::ExecuteQueryResponse {
+                    identity: Some(app_v1::QueryIdentity {
+                        contract_lineage: "TicketDesk".to_owned(),
+                        contract_version: 1,
+                        contract_bundle_hash: vec![7; 32],
+                        query_name: Some("TicketPage".to_owned()),
+                        plan_hash: vec![2; 32],
+                        module_hash: Some(vec![3; 32]),
+                    }),
+                    outcome: outcome.to_owned(),
+                    application_head: 10,
+                    fields: Vec::new(),
+                    next_cursor: cursor.map(str::to_owned),
+                    selected_result_encoding: app_v1::NamedResultEncoding::LegacyRecords as i32,
+                    compact_result: None,
+                    packed_result: None,
+                };
+            let make_query = |cursor: Option<&str>, admission_head: bool| {
+                let mut query = NamedQuery::new(
+                    ApplicationContract::Exact {
+                        lineage: "TicketDesk".to_owned(),
+                        version: 1,
+                        bundle_hash: Some([7; 32]),
+                    },
+                    "TicketPage",
+                    Some([3; 32]),
+                    BTreeMap::new(),
+                    cursor.map(str::to_owned),
+                )
+                .expect("query");
+                if admission_head {
+                    query.admission_head_consistency = true;
+                }
+                query
+            };
+
+            let primary = StableApplicationClient::scripted_for_test(active_contract.clone())
+                .push_scripted_query(Ok(query_response("PrimaryPage1", Some("cursor-primary-1"))))
+                .push_scripted_query(Ok(query_response("PrimaryPage2", None)));
+            let replica_a = StableApplicationClient::scripted_for_test(active_contract.clone())
+                .push_scripted_query(Ok(query_response("ReplicaAPage1", Some("cursor-a-1"))))
+                .push_scripted_query(Ok(query_response("ReplicaAPage2", Some("cursor-a-2"))))
+                .push_scripted_query(Err(ClientError::Public(
+                    riffdb_errors::PublicError::storage_unavailable(),
+                )));
+            let replica_b = StableApplicationClient::scripted_for_test(active_contract)
+                .push_scripted_query(Ok(query_response("ReplicaBUnexpected", None)));
+
+            let mut client_slot_0 = primary
+                .clone()
+                .with_read_replica_clients(vec![replica_a, replica_b])
+                .expect("two read replicas");
+            let mut client_slot_1 = primary;
+            client_slot_1.share_topology_from(&client_slot_0);
+
+            let metadata = CallMetadata::default();
+
+            // Page 1 starts on replica A via slot 0.
+            let page1 = client_slot_0
+                .execute_named_query_wire(make_query(None, false), &metadata)
+                .await
+                .expect("page 1");
+            assert_eq!(page1.outcome, "ReplicaAPage1");
+            assert_eq!(page1.next_cursor.as_deref(), Some("cursor-a-1"));
+
+            // Page 2 executes via slot 1 (simulating pooled DriverPool) and must stay pinned to replica A.
+            let page2 = client_slot_1
+                .execute_named_query_wire(make_query(Some("cursor-a-1"), false), &metadata)
+                .await
+                .expect("page 2 on replica A");
+            assert_eq!(page2.outcome, "ReplicaAPage2");
+            assert_eq!(page2.next_cursor.as_deref(), Some("cursor-a-2"));
+
+            // Page 3 encounters a transient error on replica A; must NOT fall back to replica B or primary.
+            let page3_err = client_slot_0
+                .execute_named_query_wire(make_query(Some("cursor-a-2"), false), &metadata)
+                .await
+                .expect_err("pinned replica error must not fall back");
+            assert!(matches!(
+                page3_err,
+                ApplicationClientError::Client(ClientError::Public(ref error))
+                    if error.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable
+            ));
+
+            // A cursor minted by the primary stays pinned to the primary even on non-head reads.
+            let primary_page1 = client_slot_0
+                .execute_named_query_wire(make_query(None, true), &metadata)
+                .await
+                .expect("primary page 1");
+            assert_eq!(primary_page1.outcome, "PrimaryPage1");
+            let primary_page2 = client_slot_1
+                .execute_named_query_wire(make_query(Some("cursor-primary-1"), false), &metadata)
+                .await
+                .expect("primary page 2 stays on primary");
+            assert_eq!(primary_page2.outcome, "PrimaryPage2");
         });
     }
 }

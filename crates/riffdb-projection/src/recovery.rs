@@ -257,11 +257,23 @@ where
             ProjectionRecoveryErrorKind::Integrity,
         ));
     }
+    let requires_mean_accumulators =
+        resolved.projection_plan().measures().iter().any(|measure| {
+            measure.aggregation() == riffdb_contract_ir::ProjectionAggregation::Mean
+        });
     let checkpoint = repository
         .read_projection_recovery_checkpoint(&schema, generation)
         .map_err(map_storage_error)?
         .and_then(|(seq, rows)| {
             if FrontierPosition::AppliedThrough(seq) > retained_frontier {
+                return None;
+            }
+            // Legacy V1 checkpoints without exact mean accumulators cannot
+            // certify exact mean totals (`ADR-0360`); discard the checkpoint
+            // and fall back to full replay from commit 1.
+            if requires_mean_accumulators
+                && rows.iter().any(|row| row.mean_accumulators().is_empty())
+            {
                 return None;
             }
             let mut map = BTreeMap::new();

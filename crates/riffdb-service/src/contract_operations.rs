@@ -1683,6 +1683,13 @@ async fn finish_control_plane_execution_failure(
                 InternalDefect::LowerIntegrity,
             ),
         ),
+        ControlPlaneExecutionErrorKind::ResourceLimit => (
+            ServiceAuditPhaseV1::Failed,
+            PublicError::command_execution_failed(
+                riffdb_types::ExecutionFailureCode::ResourceLimit,
+            )
+            .into(),
+        ),
         ControlPlaneExecutionErrorKind::StorageUnavailable
         | ControlPlaneExecutionErrorKind::CoordinatorStopped
         | ControlPlaneExecutionErrorKind::CoordinatorFenced => (

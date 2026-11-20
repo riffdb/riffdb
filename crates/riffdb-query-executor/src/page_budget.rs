@@ -6,13 +6,84 @@ use riffdb_query_ir::{
     QueryPredicateValue, candidate_source_binding_name,
 };
 use riffdb_riffql_syntax::Cardinality;
-use riffdb_types::{CanonicalValue, ServiceIngressKindV1};
+use riffdb_types::{CanonicalValue, QueryCostVectorV1, ServiceIngressKindV1};
 
-use crate::{QueryAggregateCell, QueryAggregateRow, QueryResultValue, QueryRow};
+use crate::{
+    QueryAggregateCell, QueryAggregateRow, QueryExecutionError, QueryResultValue, QueryRow,
+};
 
-const MCP_OUTBOUND_FRAME_MAX_BYTES: usize = 4_194_304;
-const MCP_ENVELOPE_FRAMING_RESERVE_BYTES: usize = 16_384;
-const WORST_CASE_CONTROL_CHAR_MCP_MULTIPLIER: usize = 13;
+/// Move-only decrementing work allowance for one exact compiled query.
+///
+/// Fuel is created from the plan-hashed cost vector inside the closed executor
+/// and is never serialized into a cursor or returned with a result.
+pub struct QueryExecutionFuel {
+    access_steps: u64,
+    scanned_index_rows: u64,
+    pub(crate) point_reads: u64,
+    dependent_keys: u64,
+    pub(crate) intermediate_rows: u64,
+    projected_values: u64,
+    encoded_result_bytes: u64,
+}
+
+impl std::fmt::Debug for QueryExecutionFuel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("QueryExecutionFuel([REDACTED])")
+    }
+}
+
+impl QueryExecutionFuel {
+    pub(crate) fn from_cost(cost: QueryCostVectorV1) -> Self {
+        let scan_headroom = cost.access_steps();
+        Self {
+            access_steps: cost.access_steps(),
+            scanned_index_rows: cost.scanned_index_rows().saturating_add(scan_headroom),
+            point_reads: cost.point_reads(),
+            dependent_keys: cost.dependent_keys(),
+            intermediate_rows: cost.intermediate_rows(),
+            projected_values: cost.projected_values(),
+            encoded_result_bytes: cost.encoded_result_bytes(),
+        }
+    }
+
+    pub(crate) fn step(&mut self) -> Result<(), QueryExecutionError> {
+        burn(&mut self.access_steps, 1)
+    }
+
+    pub(crate) fn scans(&mut self, amount: u64) -> Result<(), QueryExecutionError> {
+        burn(&mut self.scanned_index_rows, amount)
+    }
+
+    pub(crate) fn points(&mut self, amount: u64) -> Result<(), QueryExecutionError> {
+        burn(&mut self.point_reads, amount)
+    }
+
+    pub(crate) fn dependent_keys(&mut self, amount: u64) -> Result<(), QueryExecutionError> {
+        burn(&mut self.dependent_keys, amount)
+    }
+
+    pub(crate) fn intermediates(&mut self, amount: u64) -> Result<(), QueryExecutionError> {
+        burn(&mut self.intermediate_rows, amount)
+    }
+
+    pub(crate) fn projected_values(&mut self, amount: u64) -> Result<(), QueryExecutionError> {
+        burn(&mut self.projected_values, amount)
+    }
+
+    pub(crate) fn encoded_result(&mut self, amount: u64) -> Result<(), QueryExecutionError> {
+        burn(&mut self.encoded_result_bytes, amount)
+    }
+}
+
+fn burn(remaining: &mut u64, amount: u64) -> Result<(), QueryExecutionError> {
+    *remaining = remaining
+        .checked_sub(amount)
+        .ok_or(QueryExecutionError::FuelExhausted)?;
+    Ok(())
+}
+
+pub(crate) const MCP_OUTBOUND_FRAME_MAX_BYTES: usize = 4_194_304;
+pub(crate) const MCP_ENVELOPE_FRAMING_RESERVE_BYTES: usize = 16_384;
 
 thread_local! {
     static ACTIVE_QUERY_PAGE_INGRESS_V1: Cell<ServiceIngressKindV1> =
@@ -171,10 +242,10 @@ fn step_references_any_binding(
 pub(crate) fn ordered_steps_for_paged_budget(
     program: &QueryAccessProgramV1,
     aggregates: &[OperationalAggregateV1],
-) -> (Vec<usize>, Option<usize>, usize) {
+) -> (Vec<usize>, Option<usize>, bool) {
     let steps = program.steps();
     let Some(paged_idx) = steps.iter().position(is_cursor_paginated_result_step_v1) else {
-        return ((0..steps.len()).collect(), None, 0);
+        return ((0..steps.len()).collect(), None, false);
     };
 
     let mut dep_bindings = BTreeSet::from([steps[paged_idx].binding()]);
@@ -202,31 +273,8 @@ pub(crate) fn ordered_steps_for_paged_budget(
                     .parent_binding()
                     .is_some_and(|p| dep_bindings.contains(p))
         });
-    let post_paged_worst_case_bytes = if has_post_paged_work {
-        let step = &steps[paged_idx];
-        let binary_budget = step
-            .internal_page_byte_budget()
-            .and_then(|b| usize::try_from(b).ok())
-            .unwrap_or(0);
-        let fields_overhead = step.selected_fields().iter().fold(0usize, |acc, field| {
-            acc.saturating_add(field.len()).saturating_add(32)
-        });
-        let result_names_overhead = step.result_names().iter().fold(128usize, |acc, name| {
-            acc.saturating_add(name.len()).saturating_add(32)
-        });
-        let own_framing = fields_overhead.saturating_add(result_names_overhead);
-        // Reserve dual-JSON expansion (2x) for dependent post-paged work without
-        // applying the 13x control-char worst case to `own_framing` or
-        // already-measured independent siblings (F-98).
-        MCP_OUTBOUND_FRAME_MAX_BYTES
-            .saturating_sub(binary_budget)
-            .saturating_sub(own_framing)
-            .saturating_mul(2)
-    } else {
-        0
-    };
 
-    (order, Some(paged_idx), post_paged_worst_case_bytes)
+    (order, Some(paged_idx), has_post_paged_work)
 }
 
 #[doc(hidden)]
@@ -248,25 +296,15 @@ pub fn step_page_byte_budget_v1(step: &QueryAccessStep) -> Option<usize> {
     }
 
     // Standalone unit-test fallback outside executor sibling tracking:
-    // fail closed against worst-case 13x control-character sibling expansion.
+    // preserve the step's own binary budget capped at the 4 MiB MCP frame limit
+    // instead of applying a flat worst-case multiplier that collapses multi-step
+    // queries to 1 row per page (F-98).
+    let max_frame = MCP_OUTBOUND_FRAME_MAX_BYTES.saturating_sub(MCP_ENVELOPE_FRAMING_RESERVE_BYTES);
     if let Some(budget) = step.internal_page_byte_budget() {
         let binary_budget = usize::try_from(budget).ok()?;
-        let fields_overhead = step.selected_fields().iter().fold(0usize, |acc, field| {
-            acc.saturating_add(field.len()).saturating_add(32)
-        });
-        let result_names_overhead = step.result_names().iter().fold(128usize, |acc, name| {
-            acc.saturating_add(name.len()).saturating_add(32)
-        });
-        let own_framing = fields_overhead.saturating_add(result_names_overhead);
-        let raw_other = MCP_OUTBOUND_FRAME_MAX_BYTES
-            .saturating_sub(binary_budget)
-            .saturating_sub(own_framing);
-        let reserved = raw_other
-            .saturating_mul(WORST_CASE_CONTROL_CHAR_MCP_MULTIPLIER)
-            .saturating_add(MCP_ENVELOPE_FRAMING_RESERVE_BYTES);
-        Some(MCP_OUTBOUND_FRAME_MAX_BYTES.saturating_sub(reserved))
+        Some(binary_budget.min(max_frame))
     } else {
-        Some(MCP_OUTBOUND_FRAME_MAX_BYTES.saturating_sub(MCP_ENVELOPE_FRAMING_RESERVE_BYTES))
+        Some(max_frame)
     }
 }
 
@@ -383,6 +421,45 @@ pub(crate) fn estimated_result_fields_mcp_bytes_v1(
         };
         acc.saturating_add(key_overhead).saturating_add(payload)
     })
+}
+
+pub(crate) fn run_adaptive_paged_execution(
+    can_adaptive_shrink: bool,
+    mut execute_with_cap: impl FnMut(
+        Option<u64>,
+    ) -> Result<
+        (crate::QueryOwnedSnapshot, usize, usize),
+        crate::QueryExecutionError,
+    >,
+) -> Result<crate::QueryOwnedSnapshot, crate::QueryExecutionError> {
+    if !can_adaptive_shrink {
+        return execute_with_cap(None).map(|(snapshot, _, _)| snapshot);
+    }
+    const MAX_ADAPTIVE_PAGE_SHRINK_ATTEMPTS: usize = 12;
+    let mut paged_row_cap: Option<u64> = None;
+    for attempt in 0..MAX_ADAPTIVE_PAGE_SHRINK_ATTEMPTS {
+        let (snapshot, paged_rows, independent_bytes) = execute_with_cap(paged_row_cap)?;
+        let actual_total = estimated_result_fields_mcp_bytes_v1(snapshot.fields.as_ref())
+            .saturating_add(MCP_ENVELOPE_FRAMING_RESERVE_BYTES);
+        if actual_total <= MCP_OUTBOUND_FRAME_MAX_BYTES || paged_rows <= 1 {
+            return Ok(snapshot);
+        }
+        let allowed_post = MCP_OUTBOUND_FRAME_MAX_BYTES
+            .saturating_sub(MCP_ENVELOPE_FRAMING_RESERVE_BYTES)
+            .saturating_sub(independent_bytes);
+        let actual_post = actual_total
+            .saturating_sub(MCP_ENVELOPE_FRAMING_RESERVE_BYTES)
+            .saturating_sub(independent_bytes)
+            .max(1);
+        let estimated = ((paged_rows as u128).saturating_mul(allowed_post as u128)
+            / (actual_post as u128)) as usize;
+        let mut next_cap = estimated.min(paged_rows.saturating_sub(1)).max(1);
+        if attempt >= 1 {
+            next_cap = next_cap.min((paged_rows / 2).max(1));
+        }
+        paged_row_cap = Some(next_cap as u64);
+    }
+    execute_with_cap(Some(1)).map(|(snapshot, _, _)| snapshot)
 }
 
 #[doc(hidden)]

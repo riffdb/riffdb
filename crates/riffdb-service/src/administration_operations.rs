@@ -1475,6 +1475,10 @@ fn bootstrap_execution_failure(
         ControlPlaneExecutionErrorKind::InternalDefect => {
             lower_integrity_failure(service, ServiceOperationV1::CreateCapability)
         }
+        ControlPlaneExecutionErrorKind::ResourceLimit => {
+            PublicError::command_execution_failed(riffdb_types::ExecutionFailureCode::ResourceLimit)
+                .into()
+        }
         ControlPlaneExecutionErrorKind::StorageUnavailable => {
             // Bootstrap's compound transition includes its principal-less start.
             // A proven-abort dependency failure therefore also fails the required
@@ -1546,6 +1550,13 @@ async fn finish_control_plane_execution(
         ControlPlaneExecutionErrorKind::InternalDefect => (
             ServiceAuditPhaseV1::Failed,
             lower_integrity_failure(service, operation),
+        ),
+        ControlPlaneExecutionErrorKind::ResourceLimit => (
+            ServiceAuditPhaseV1::Failed,
+            PublicError::command_execution_failed(
+                riffdb_types::ExecutionFailureCode::ResourceLimit,
+            )
+            .into(),
         ),
         ControlPlaneExecutionErrorKind::StorageUnavailable
         | ControlPlaneExecutionErrorKind::CoordinatorStopped

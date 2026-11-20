@@ -2985,6 +2985,12 @@ async fn deploy_module(
                 ControlPlaneExecutionErrorKind::AuthorizationDenied => {
                     PublicError::authorization_denied().into()
                 }
+                ControlPlaneExecutionErrorKind::ResourceLimit => {
+                    PublicError::command_execution_failed(
+                        riffdb_types::ExecutionFailureCode::ResourceLimit,
+                    )
+                    .into()
+                }
                 ControlPlaneExecutionErrorKind::StorageUnavailable
                 | ControlPlaneExecutionErrorKind::CoordinatorStopped
                 | ControlPlaneExecutionErrorKind::CoordinatorFenced => {
@@ -3150,6 +3156,12 @@ async fn deploy_reactive_module(
                 }
                 ControlPlaneExecutionErrorKind::AuthorizationDenied => {
                     PublicError::authorization_denied().into()
+                }
+                ControlPlaneExecutionErrorKind::ResourceLimit => {
+                    PublicError::command_execution_failed(
+                        riffdb_types::ExecutionFailureCode::ResourceLimit,
+                    )
+                    .into()
                 }
                 ControlPlaneExecutionErrorKind::StorageUnavailable
                 | ControlPlaneExecutionErrorKind::CoordinatorStopped
