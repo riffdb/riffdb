@@ -98,6 +98,10 @@ struct OnlineUpgradeSwapJournalV1 {
     phase: SwapJournalPhaseV1,
     completed_predecessor_count: usize,
     completed_successor_count: usize,
+    #[serde(default)]
+    original_uid: Option<u32>,
+    #[serde(default)]
+    original_gid: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -786,6 +790,24 @@ pub(crate) async fn online_storage_upgrade(
             );
         }
     };
+
+    // F-09 / F-49: Before reading the predecessor journal (which may already
+    // have been moved into `retained_dir` during an interrupted swap), scan
+    // for an existing resumable swap journal or promoted-stopped stage for
+    // this database and resume completion idempotently.
+    if let Some(resumed) = try_resume_interrupted_online_upgrade_swap(
+        identity,
+        db_parent,
+        &database_path,
+        db_file_name_str,
+        &parsed_server.primary_backup_root,
+        args.predecessor_pid,
+        args.predecessor_systemd,
+    )
+    .await
+    {
+        return resumed;
+    }
 
     let database_id_typed = match riffdb_storage_redb::read_live_journal_database_id(&database_path)
     {
@@ -2616,6 +2638,8 @@ fn resume_online_upgrade_swap_journal(
     if journal.phase == SwapJournalPhaseV1::Completed {
         return Ok(journal);
     }
+    #[cfg(unix)]
+    let effective_owner = original_owner.or_else(|| journal.original_uid.zip(journal.original_gid));
     let source_name = journal
         .target_db
         .file_name()
@@ -2659,7 +2683,7 @@ fn resume_online_upgrade_swap_journal(
                 &staged,
                 &dst,
                 #[cfg(unix)]
-                original_owner,
+                effective_owner,
             )?;
             journal.completed_successor_count = index + 1;
             write_swap_journal(journal_path, &journal)?;
@@ -2761,6 +2785,14 @@ fn swap_promoted_store_into_place_journaled(
         let _ = std::os::unix::fs::chown(retained_dir, Some(uid), Some(gid));
     }
 
+    #[cfg(unix)]
+    let (original_uid, original_gid) = match original_owner {
+        Some((uid, gid)) => (Some(uid), Some(gid)),
+        None => (None, None),
+    };
+    #[cfg(not(unix))]
+    let (original_uid, original_gid) = (None, None);
+
     let journal = OnlineUpgradeSwapJournalV1 {
         schema: SWAP_JOURNAL_SCHEMA_V1.to_owned(),
         database_id: database_id.to_owned(),
@@ -2774,6 +2806,8 @@ fn swap_promoted_store_into_place_journaled(
         phase: SwapJournalPhaseV1::ReceiptsCopied,
         completed_predecessor_count: 0,
         completed_successor_count: 0,
+        original_uid,
+        original_gid,
     };
     write_swap_journal(&journal_path, &journal)?;
     let _ = resume_online_upgrade_swap_journal(
@@ -2782,6 +2816,165 @@ fn swap_promoted_store_into_place_journaled(
         original_owner,
     )?;
     Ok(())
+}
+
+fn read_stage_meta(path: &Path) -> Option<OnlineUpgradeStageMetaV1> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_STAGE_META_BYTES {
+        return None;
+    }
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+async fn try_resume_interrupted_online_upgrade_swap(
+    identity: CommandIdentity,
+    db_parent: &Path,
+    database_path: &Path,
+    db_file_name_str: &str,
+    primary_backup_root: &Path,
+    predecessor_pid: Option<u32>,
+    predecessor_systemd: Option<crate::cli::PredecessorSystemdScope>,
+) -> Option<Terminal> {
+    let entries = fs::read_dir(db_parent).ok()?;
+    let mut stage_dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(STAGE_DIR_PREFIX))
+        })
+        .map(|entry| entry.path())
+        .take(MAX_STAGE_SWEEP_DIRS)
+        .collect();
+    stage_dirs.sort();
+    for stage_root in stage_dirs {
+        let journal_path = stage_root.join(SWAP_JOURNAL_FILE);
+        let stage_meta_path = stage_root.join(STAGE_META_FILE);
+        if journal_path.is_file() {
+            let Ok(journal) = read_swap_journal(&journal_path) else {
+                continue;
+            };
+            if journal.target_db != database_path || journal.phase == SwapJournalPhaseV1::Completed
+            {
+                continue;
+            }
+            if resume_online_upgrade_swap_journal(
+                &journal_path,
+                #[cfg(unix)]
+                None,
+            )
+            .is_err()
+            {
+                return Some(local_error(
+                    identity,
+                    "online_swap_resume_failed",
+                    "failed to resume interrupted online upgrade swap journal; inspect stage directory before retrying",
+                ));
+            }
+            let (history_incarnation, final_seq) = read_stage_meta(&stage_meta_path)
+                .map(|mut meta| {
+                    let inc = meta.history_incarnation;
+                    let seq = meta.final_application_sequence;
+                    meta.observed_phase = Some("completed".to_owned());
+                    let _ = write_stage_meta(&stage_meta_path, &meta);
+                    (inc, seq)
+                })
+                .unwrap_or((0, None));
+            return Some(success(
+                identity,
+                "upgraded_online",
+                &OnlineStorageUpgradeView {
+                    status: "upgraded_online",
+                    database_id: journal.database_id,
+                    history_incarnation: (history_incarnation + 1).to_string(),
+                    promoted_database_path: database_path.display().to_string(),
+                    retained_predecessor_dir: Some(journal.retained_dir.display().to_string()),
+                    final_application_sequence: final_seq.map(|s| s.to_string()),
+                },
+            ));
+        }
+        if stage_meta_path.is_file() {
+            let Some(mut meta) = read_stage_meta(&stage_meta_path) else {
+                continue;
+            };
+            if !meta.promoted
+                || meta.observed_phase.as_deref() != Some("promoted_stopped")
+                || meta.database_file_name.as_deref() != Some(db_file_name_str)
+            {
+                continue;
+            }
+            let stage_db_path = stage_root.join(db_file_name_str);
+            if !stage_db_path.is_file() {
+                continue;
+            }
+            let retained_predecessor_dir = stage_root.join("predecessor");
+            let stage_backups_dir = stage_root.join("backups");
+            let swap_requested = if let Some(pid) = predecessor_pid {
+                if stop_predecessor_process(pid).await.is_err() {
+                    return Some(local_error(
+                        identity,
+                        "predecessor_stop_failed",
+                        "failed to stop --predecessor-pid cleanly before resuming database swap",
+                    ));
+                }
+                true
+            } else if let Some(scope) = predecessor_systemd {
+                if stop_predecessor_systemd_unit(scope).await.is_err() {
+                    return Some(local_error(
+                        identity,
+                        "predecessor_stop_failed",
+                        "failed to stop systemd riffdbd.service cleanly before resuming database swap",
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+            if swap_requested {
+                let fence_id = meta.fence_operation_id.clone().unwrap_or_default();
+                let promote_id = meta.promote_operation_id.clone().unwrap_or_default();
+                if swap_promoted_store_into_place_journaled(
+                    &meta.database_id,
+                    &fence_id,
+                    &promote_id,
+                    database_path,
+                    &stage_db_path,
+                    &retained_predecessor_dir,
+                    &stage_backups_dir,
+                    primary_backup_root,
+                )
+                .is_err()
+                {
+                    return Some(local_error(
+                        identity,
+                        "online_swap_failed",
+                        "failed to swap promoted successor database into configured path during resume; swap journal and predecessor artifacts remain in stage directory",
+                    ));
+                }
+                meta.observed_phase = Some("completed".to_owned());
+                let _ = write_stage_meta(&stage_meta_path, &meta);
+                return Some(success(
+                    identity,
+                    "upgraded_online",
+                    &OnlineStorageUpgradeView {
+                        status: "upgraded_online",
+                        database_id: meta.database_id,
+                        history_incarnation: (meta.history_incarnation + 1).to_string(),
+                        promoted_database_path: database_path.display().to_string(),
+                        retained_predecessor_dir: Some(
+                            retained_predecessor_dir.display().to_string(),
+                        ),
+                        final_application_sequence: meta
+                            .final_application_sequence
+                            .map(|s| s.to_string()),
+                    },
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn with_sidecar_suffix(base: &Path, suffix: &str) -> PathBuf {
@@ -2876,7 +3069,7 @@ fn validate_online_upgrade_promotion_receipt(
     let Some(receipt) = promote_resp.receipt.as_ref() else {
         return Err((
             "stage_promotion_missing_receipt",
-            "stage follower promotion returned no promotion receipt; predecessor database remains untouched",
+            "stage follower promotion returned no promotion receipt; the primary was already fenced, so inspect stage state before retrying",
         ));
     };
     let promoted_seq = extract_frontier_seq(receipt.applied_application_frontier.as_ref());
@@ -2888,7 +3081,7 @@ fn validate_online_upgrade_promotion_receipt(
     let Some(min_promotion_admin_seq) = fence_admin_seq.checked_add(3) else {
         return Err((
             "stage_promotion_rpo_nonzero",
-            "stage follower promotion did not reach the primary's final fenced frontier; predecessor database remains untouched",
+            "stage follower promotion did not reach the primary's final fenced frontier; the primary was already fenced, so inspect stage state before retrying",
         ));
     };
     if receipt.application_rpo != 0
@@ -2897,7 +3090,7 @@ fn validate_online_upgrade_promotion_receipt(
     {
         return Err((
             "stage_promotion_rpo_nonzero",
-            "stage follower promotion did not reach the primary's final fenced frontier; predecessor database remains untouched",
+            "stage follower promotion did not reach the primary's final fenced frontier; the primary was already fenced, so inspect stage state before retrying",
         ));
     }
     Ok(())
@@ -3113,6 +3306,8 @@ mod tests {
             phase: SwapJournalPhaseV1::MovingPredecessor,
             completed_predecessor_count: 1,
             completed_successor_count: 0,
+            original_uid: None,
+            original_gid: None,
         };
         write_swap_journal(&journal_path, &journal).unwrap();
 

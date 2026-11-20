@@ -2353,13 +2353,17 @@ impl RedbReadAccess {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         if let Self::Composite(view) = self {
+            let tombstones = view
+                .overlay()
+                .table_tombstone_count(table.composite())
+                .max(riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS);
             return view
                 .merge_bounded(
                     table.composite(),
                     start_inclusive,
                     end_exclusive,
                     max_rows,
-                    max_rows.saturating_add(riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS),
+                    max_rows.saturating_add(tombstones),
                 )
                 .map(|page| page.rows().to_vec());
         }
@@ -2393,13 +2397,17 @@ impl RedbReadAccess {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         if let Self::Composite(view) = self {
+            let tombstones = view
+                .overlay()
+                .table_tombstone_count(table.composite())
+                .max(riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS);
             return view
                 .merge_bounded_reverse(
                     table.composite(),
                     start_inclusive,
                     Some(end_exclusive),
                     max_rows,
-                    max_rows.saturating_add(riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS),
+                    max_rows.saturating_add(tombstones),
                 )
                 .map(|page| page.rows().to_vec());
         }

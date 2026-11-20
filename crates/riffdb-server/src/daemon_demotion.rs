@@ -183,10 +183,10 @@ fn voter_matches_successor_attachment(
         voter_hold_id == target_hold_id
             && voter_endpoint
                 .as_ref()
-                .is_none_or(|endpoint| endpoint == &requested_endpoint)
+                .is_some_and(|endpoint| endpoint == &requested_endpoint)
             && voter_server_name
                 .as_ref()
-                .is_none_or(|server_name| server_name == &requested_server_name)
+                .is_some_and(|server_name| server_name == &requested_server_name)
     }))
 }
 

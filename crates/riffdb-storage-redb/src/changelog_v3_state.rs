@@ -193,6 +193,11 @@ impl StateCursor {
                 let (_, key, value) = row.into_parts();
                 Ok((key, value))
             });
+            let max_inspected = view
+                .overlay()
+                .table_tombstone_count(journal_table.composite())
+                .max(MAX_COMPOSITE_OVERLAY_TRANSITIONS)
+                .saturating_add(2);
             let page = view
                 .overlay()
                 .merge_bounded(
@@ -201,7 +206,7 @@ impl StateCursor {
                     &start,
                     None,
                     1,
-                    MAX_COMPOSITE_OVERLAY_TRANSITIONS + 2,
+                    max_inspected,
                 )
                 .map_err(|_| super::corrupt())?;
             // An overlay row may be a history stub for an uncheckpointed frame.

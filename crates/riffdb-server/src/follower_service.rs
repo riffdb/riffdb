@@ -203,25 +203,35 @@ impl ReplicationEpochVoteHandler for FollowerEpochVoteService {
                 let proposed = request.proposed_epoch();
                 let candidate_pos = request.candidate_applied();
                 let up_to_date = candidate_pos.is_at_least_as_up_to_date_as(voter_applied);
-                let excluded = voter_exclusion.as_ref().is_some_and(|fence| {
-                    fence.is_vote_excluded(proposed.get(), std::time::Instant::now())
-                });
-                let (granted, effective_epoch) =
-                    if excluded || !up_to_date || proposed < current_promised {
-                        (false, current_promised.max(proposed))
+                let (granted, effective_epoch) = if !up_to_date || proposed < current_promised {
+                    (false, current_promised.max(proposed))
+                } else {
+                    let admission = if let Some(fence) = &voter_exclusion {
+                        fence.try_admit_vote(proposed.get(), std::time::Instant::now(), || {
+                            owner
+                                .ordinary_ref()
+                                .persist_promised_leadership_epoch(proposed, target.hold_id())
+                                .map_err(|_| PublicError::storage_unavailable())
+                        })?
+                    } else if owner
+                        .ordinary_ref()
+                        .persist_promised_leadership_epoch(proposed, target.hold_id())
+                        .map_err(|_| PublicError::storage_unavailable())?
+                    {
+                        crate::replication_source::VoteAdmission::Granted
                     } else {
-                        let ok = owner
-                            .ordinary_ref()
-                            .persist_promised_leadership_epoch(proposed, target.hold_id())
-                            .map_err(|_| PublicError::storage_unavailable())?;
-                        if ok {
+                        crate::replication_source::VoteAdmission::Rejected
+                    };
+                    match admission {
+                        crate::replication_source::VoteAdmission::Granted => {
                             promised_epoch
                                 .fetch_max(proposed.get(), std::sync::atomic::Ordering::SeqCst);
-                            if let Some(fence) = &voter_exclusion {
-                                fence.record_promised_epoch(proposed.get());
-                            }
                             (true, proposed)
-                        } else {
+                        }
+                        crate::replication_source::VoteAdmission::Excluded => {
+                            (false, current_promised.max(proposed))
+                        }
+                        crate::replication_source::VoteAdmission::Rejected => {
                             let refreshed = owner
                                 .ordinary_ref()
                                 .read_promised_leadership_epoch()
@@ -232,7 +242,8 @@ impl ReplicationEpochVoteHandler for FollowerEpochVoteService {
                                 .fetch_max(refreshed.get(), std::sync::atomic::Ordering::SeqCst);
                             (false, refreshed.max(proposed))
                         }
-                    };
+                    }
+                };
                 let effective_epoch = LeadershipEpochV1::new(
                     effective_epoch
                         .get()

@@ -126,6 +126,32 @@ impl RedbMaintenanceStorage {
         {
             return Err(corrupt());
         }
+        // F-08: Verify `promotion_receipt` is byte-for-byte identical to the
+        // canonical `promotion_cutover::receipt(&record)` derived from its
+        // `StoredPromotionAdministrationV1` record (blocking arbitrary entity,
+        // capability, or contract mutations injected via Phase 2 demotion).
+        let promotion_record = promotion_receipt
+            .mutations()
+            .iter()
+            .filter(|mutation| mutation.namespace() == N::Audit)
+            .find_map(|mutation| {
+                mutation
+                    .value()
+                    .and_then(|bytes| decode_promotion_administration_v1(bytes).ok())
+                    .map(|decoded| decoded.value().clone())
+            })
+            .ok_or_else(corrupt)?;
+        let promotion_selection = promotion_record.attempt().selection().ok_or_else(corrupt)?;
+        if !promotion_selection.is_lossless_switchover()
+            || promotion_selection.published_lineage() != new_lineage
+            || promotion_selection.applied() != handoff_point
+        {
+            return Err(corrupt());
+        }
+        let expected_promotion_receipt = crate::promotion_cutover::receipt(&promotion_record)?;
+        if promotion_receipt != expected_promotion_receipt {
+            return Err(corrupt());
+        }
 
         // Rewind any fenced-only ServiceAudit / SourceOnly / lifecycle receipts appended
         // on the former primary after the promoted follower's handoff point (for example,
@@ -594,6 +620,32 @@ impl RedbMaintenanceStorage {
             || handoff_seq > before.tail().sequence()
             || handoff_point.frontier().application() != before.tail().frontier().application()
         {
+            return Err(corrupt());
+        }
+        // F-08: Verify `promotion_receipt` is byte-for-byte identical to the
+        // canonical `promotion_cutover::receipt(&record)` derived from its
+        // `StoredPromotionAdministrationV1` record (blocking arbitrary entity,
+        // capability, or contract mutations injected via Phase 2 demotion).
+        let promotion_record = promotion_receipt
+            .mutations()
+            .iter()
+            .filter(|mutation| mutation.namespace() == N::Audit)
+            .find_map(|mutation| {
+                mutation
+                    .value()
+                    .and_then(|bytes| decode_promotion_administration_v1(bytes).ok())
+                    .map(|decoded| decoded.value().clone())
+            })
+            .ok_or_else(corrupt)?;
+        let promotion_selection = promotion_record.attempt().selection().ok_or_else(corrupt)?;
+        if !promotion_selection.is_lossless_switchover()
+            || promotion_selection.published_lineage() != new_lineage
+            || promotion_selection.applied() != handoff_point
+        {
+            return Err(corrupt());
+        }
+        let expected_promotion_receipt = crate::promotion_cutover::receipt(&promotion_record)?;
+        if promotion_receipt != expected_promotion_receipt {
             return Err(corrupt());
         }
 

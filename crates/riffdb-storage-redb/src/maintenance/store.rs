@@ -1049,6 +1049,10 @@ impl RedbMaintenanceStorage {
         remove_regular_file_if_present(&target_locator)?;
         remove_regular_file_if_present(&target_checkpoint_journal)?;
         remove_regular_file_if_present(&target_spare_journal)?;
+        // F-65: discard the replaced derived sidecar BEFORE syncing and
+        // publishing the rolled-back authoritative files so a crash after
+        // database/marker rename cannot leave a stale derived sidecar behind.
+        crate::store::discard_replaced_derived_sidecar(&self.database_file)?;
         self.database_parent_guard.sync()?;
         // Restore/rebase the journal to the backup's frontier before replacing
         // the database file so a post-publish open that advanced the journal
@@ -1060,7 +1064,6 @@ impl RedbMaintenanceStorage {
         }
         fs::rename(&rollback, &self.database_file).map_err(io_unavailable)?;
         fs::rename(&rollback_format_marker, &target_format_marker).map_err(io_unavailable)?;
-        crate::store::discard_replaced_derived_sidecar(&self.database_file)?;
         self.database_parent_guard.sync()?;
         self.verify_path_ownership()
     }
@@ -1762,6 +1765,7 @@ impl RedbMaintenanceStorage {
                             | OfflineMaintenanceReceiptPhaseV1::ArtifactPublished
                             | OfflineMaintenanceReceiptPhaseV1::Validating
                             | OfflineMaintenanceReceiptPhaseV1::Succeeded
+                            | OfflineMaintenanceReceiptPhaseV1::FailedClosed
                     )
                 });
             if receipt.manifest_identity().is_some()
@@ -3233,7 +3237,11 @@ fn reconcile_retired_artifact(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(io_unavailable(error)),
         Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
-            if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Validating {
+            if matches!(
+                receipt.current_phase(),
+                OfflineMaintenanceReceiptPhaseV1::Validating
+                    | OfflineMaintenanceReceiptPhaseV1::FailedClosed
+            ) {
                 validate_retired_stage_inventory(retired_stage, true)?;
             } else {
                 let (_, identity) = validate_immutable_backup(retired_stage)?;
@@ -3272,7 +3280,12 @@ fn reconcile_retired_artifact(
             }
         }
         OfflineMaintenanceReceiptPhaseV1::FailedClosed => {
-            if !named_exists || stage_exists {
+            // F-139: FailedClosed may be entered from Accepted/Draining
+            // (backup still in named location), Offline/ArtifactPublished
+            // (backup moved to retired stage), or Validating (retired stage
+            // partially or fully deleted). Only reject impossible states where
+            // both the live named backup and the retired stage exist together.
+            if named_exists && stage_exists {
                 return Err(corrupt());
             }
         }

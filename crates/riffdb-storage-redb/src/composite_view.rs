@@ -532,7 +532,11 @@ impl RedbCompositeMutationStage {
                 start_inclusive,
                 end_exclusive,
                 max_rows,
-                max_inspected.saturating_add(riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS),
+                max_inspected.saturating_add(
+                    self.stage
+                        .table_tombstone_count(table)
+                        .max(riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS),
+                ),
             )
             .map_err(corrupt_value)
     }

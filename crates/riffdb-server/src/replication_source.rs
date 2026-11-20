@@ -4,7 +4,9 @@ mod bootstrap;
 #[path = "replication_lease.rs"]
 pub(crate) mod lease;
 use crate::replication_bootstrap::BootstrapSourceJobs;
-pub(crate) use lease::{AutoFailoverCoordinator, PrimaryQuorumLeaseTracker, VoterExclusionFence};
+pub(crate) use lease::{
+    AutoFailoverCoordinator, PrimaryQuorumLeaseTracker, VoteAdmission, VoterExclusionFence,
+};
 
 use crate::replication_publication::ReplicationPublishedSnapshots;
 use riffdb_service::{

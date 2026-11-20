@@ -285,6 +285,22 @@ impl PrimaryQuorumLeaseTracker {
     }
 }
 
+/// Bounded relative clock-rate skew safety divisor (5% of lease duration) added
+/// to voter exclusion windows so relative monotonic clock drift cannot let a
+/// voter grant a higher-epoch vote while the predecessor primary's lease is live (`F-05`).
+const VOTER_EXCLUSION_CLOCK_SKEW_DIVISOR: u32 = 20;
+
+/// Atomic admission result from `VoterExclusionFence::try_admit_vote`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VoteAdmission {
+    /// Blocked by an active lower-epoch renewal exclusion window.
+    Excluded,
+    /// Persistence rejected the promise (e.g., concurrent higher promise).
+    Rejected,
+    /// Vote persisted and promised epoch recorded atomically under the fence.
+    Granted,
+}
+
 /// Serializes a voter follower's lease-acknowledgement exclusion window against
 /// higher-epoch vote admission (`ADR-0358` Decision 3).
 pub(crate) struct VoterExclusionFence {
@@ -299,10 +315,15 @@ struct VoterExclusionState {
 }
 
 impl VoterExclusionFence {
+    fn effective_exclusion_duration(lease_duration: Duration) -> Duration {
+        let skew_margin = lease_duration / VOTER_EXCLUSION_CLOCK_SKEW_DIVISOR;
+        lease_duration.saturating_add(skew_margin)
+    }
+
     /// Creates a voter exclusion fence. When `conservative_startup_exclusion`
     /// is true, the voter conservatively blocks higher-epoch votes for one full
-    /// `lease_duration` after restart so a pre-restart acknowledgement cannot
-    /// overlap with a newly granted vote.
+    /// `lease_duration` (+ clock-rate skew margin) after restart so a pre-restart
+    /// acknowledgement cannot overlap with a newly granted vote.
     pub(crate) fn new(
         lease_duration: Duration,
         initial_epoch: u64,
@@ -310,7 +331,8 @@ impl VoterExclusionFence {
         started_at: Instant,
         conservative_startup_exclusion: bool,
     ) -> Arc<Self> {
-        let excluded_until = conservative_startup_exclusion.then(|| started_at + lease_duration);
+        let effective = Self::effective_exclusion_duration(lease_duration);
+        let excluded_until = conservative_startup_exclusion.then(|| started_at + effective);
         Arc::new(Self {
             lease_duration,
             state: Mutex::new(VoterExclusionState {
@@ -321,7 +343,7 @@ impl VoterExclusionFence {
         })
     }
 
-    /// Records a lease exclusion window `[now, now + lease_duration]` BEFORE
+    /// Records a lease exclusion window `[now, now + lease_duration + skew]` BEFORE
     /// transmitting an authenticated renewal or acknowledgement for `epoch`.
     /// Returns `false` if this voter has already promised a strictly higher
     /// epoch (the caller must refuse to transmit the renewal).
@@ -332,7 +354,7 @@ impl VoterExclusionFence {
         if state.promised_epoch > epoch {
             return false;
         }
-        let until = now + self.lease_duration;
+        let until = now + Self::effective_exclusion_duration(self.lease_duration);
         if epoch > state.excluded_epoch {
             state.excluded_epoch = epoch;
             state.excluded_until = Some(until);
@@ -346,8 +368,36 @@ impl VoterExclusionFence {
         true
     }
 
+    /// Atomically checks exclusion, persists the higher-epoch vote promise via
+    /// `persist`, and records `promised_epoch` under a single mutex hold so no
+    /// concurrent lower-epoch lease renewal can race between exclusion check
+    /// and promise persistence (`F-05`).
+    pub(crate) fn try_admit_vote<E>(
+        &self,
+        proposed_epoch: u64,
+        now: Instant,
+        persist: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<VoteAdmission, E> {
+        let Ok(mut state) = self.state.lock() else {
+            return Ok(VoteAdmission::Excluded);
+        };
+        if state
+            .excluded_until
+            .is_some_and(|until| now < until && proposed_epoch > state.excluded_epoch)
+        {
+            return Ok(VoteAdmission::Excluded);
+        }
+        if persist()? {
+            state.promised_epoch = state.promised_epoch.max(proposed_epoch);
+            Ok(VoteAdmission::Granted)
+        } else {
+            Ok(VoteAdmission::Rejected)
+        }
+    }
+
     /// Returns `true` if a vote for `proposed_epoch` is blocked by an active
     /// exclusion window at `now`.
+    #[cfg(test)]
     pub(crate) fn is_vote_excluded(&self, proposed_epoch: u64, now: Instant) -> bool {
         let Ok(state) = self.state.lock() else {
             return true;
@@ -359,6 +409,7 @@ impl VoterExclusionFence {
 
     /// Records a persisted higher-epoch vote promise so no subsequent renewal
     /// for any lower epoch may be transmitted.
+    #[cfg(test)]
     pub(crate) fn record_promised_epoch(&self, epoch: u64) {
         if let Ok(mut state) = self.state.lock() {
             state.promised_epoch = state.promised_epoch.max(epoch);

@@ -998,6 +998,12 @@ impl CompositeMutationStage {
         resolve_overlay_point(&self.tables, base, table, key)
     }
 
+    /// Returns the number of tombstones currently staged in `table` in O(1) (`F-66`).
+    #[must_use]
+    pub fn table_tombstone_count(&self, table: CompositeTableV1) -> usize {
+        self.tables[table.index()].tombstone_count
+    }
+
     /// Canonically merges one bounded checkpoint range with private staged
     /// values for transaction-current validation.
     pub fn merge_bounded<I>(
@@ -1241,6 +1247,12 @@ impl FrozenCompositeOverlay {
     ) -> Result<Option<Vec<u8>>, StorageValueError> {
         validate_overlay_family(&self.tables)?;
         resolve_overlay_point(&self.tables, base, table, key)
+    }
+
+    /// Returns the number of tombstones currently present in `table` in O(1) (`F-66`).
+    #[must_use]
+    pub fn table_tombstone_count(&self, table: CompositeTableV1) -> usize {
+        self.tables[table.index()].tombstone_count
     }
 
     /// Canonically merges a sorted checkpoint range with this overlay without
@@ -1816,6 +1828,7 @@ fn resolve_overlay_point(
 struct PersistentOverlayMap {
     family: Option<riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily>,
     root: Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>,
+    tombstone_count: usize,
 }
 
 struct OverlayNode {
@@ -1928,6 +1941,7 @@ impl PersistentOverlayMap {
         let mut admission =
             OverlayNodeAdmission::try_new(family, usize::from(overlay_height(&self.root)))?;
         self.family = Some((family).clone());
+        let new_is_tombstone = matches!(value, OverlayValue::Tombstone);
         let mut prior = None;
         self.root = Some(insert_overlay_node(
             self.root.take(),
@@ -1936,6 +1950,12 @@ impl PersistentOverlayMap {
             &mut prior,
             &mut admission,
         )?);
+        let old_is_tombstone = matches!(prior, Some(OverlayValue::Tombstone));
+        if new_is_tombstone && !old_is_tombstone {
+            self.tombstone_count = self.tombstone_count.saturating_add(1);
+        } else if !new_is_tombstone && old_is_tombstone {
+            self.tombstone_count = self.tombstone_count.saturating_sub(1);
+        }
         Ok(prior)
     }
     #[expect(
@@ -1947,10 +1967,15 @@ impl PersistentOverlayMap {
         family: riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily,
     ) -> Result<Self, StorageValueError> {
         let len = entries.len();
+        let tombstone_count = entries
+            .values()
+            .filter(|value| matches!(value, OverlayValue::Tombstone))
+            .count();
         let mut entries = entries.into_iter();
         Ok(Self {
             root: build_balanced_overlay(&mut entries, len, &family)?,
             family: Some(family),
+            tombstone_count,
         })
     }
     fn range<'map>(

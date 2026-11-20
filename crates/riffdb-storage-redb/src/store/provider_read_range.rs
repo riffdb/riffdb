@@ -78,8 +78,11 @@ pub(crate) fn copy_provider_range_v1(
         .peekable();
     let mut after = None;
     let mut inspected = 0;
+    let extra_tombstones = overlay
+        .map_or(0, |(overlay, table)| overlay.table_tombstone_count(table))
+        .max(MAX_COMPOSITE_OVERLAY_TRANSITIONS);
     let maximum_inspected = max_rows
-        .checked_add(MAX_COMPOSITE_OVERLAY_TRANSITIONS)
+        .checked_add(extra_tombstones)
         .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
     while rows.len() < max_rows {
         let overlay_next = overlay.and_then(|(overlay, id)| {

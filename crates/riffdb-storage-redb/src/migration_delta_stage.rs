@@ -1193,6 +1193,9 @@ pub fn publish_follower_online_migration_stage(
     } else {
         crate::locator_snapshot::discard_locator_snapshot_files(follower_db_path);
     }
+    // F-65: sync parent directory before renaming the format marker so the
+    // marker cannot become durable ahead of derived-sidecar replacement.
+    crate::backup::sync_parent(follower_db_path)?;
     std::fs::rename(&stage_marker, &target_marker)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     crate::backup::sync_parent(follower_db_path)?;

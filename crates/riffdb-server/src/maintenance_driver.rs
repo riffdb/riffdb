@@ -417,17 +417,34 @@ pub(crate) fn mark_draining(
                     OfflineMaintenanceReceiptFailureV1::InternalFailure,
                 )
             })?;
-        if !matches!(
-            retirement.current_phase(),
+        match retirement.current_phase() {
+            OfflineMaintenanceReceiptPhaseV1::Accepted => {
+                let mut retirement = retirement;
+                if let Err(fault) = advance_retire_receipt(
+                    storage,
+                    &mut retirement,
+                    OfflineMaintenanceReceiptPhaseV1::Draining,
+                ) {
+                    lifecycle.fail_closed(operation_id);
+                    return Err(fail_retire_receipt(
+                        storage,
+                        lifecycle,
+                        retirement,
+                        fault.failure(),
+                    ));
+                }
+            }
             OfflineMaintenanceReceiptPhaseV1::Draining
-                | OfflineMaintenanceReceiptPhaseV1::Offline
-                | OfflineMaintenanceReceiptPhaseV1::ArtifactPublished
-                | OfflineMaintenanceReceiptPhaseV1::Validating
-        ) {
-            return Err(MaintenanceDriverFailure::without_receipt(
-                operation_id,
-                OfflineMaintenanceReceiptFailureV1::InternalFailure,
-            ));
+            | OfflineMaintenanceReceiptPhaseV1::Offline
+            | OfflineMaintenanceReceiptPhaseV1::ArtifactPublished
+            | OfflineMaintenanceReceiptPhaseV1::Validating => {}
+            OfflineMaintenanceReceiptPhaseV1::Succeeded
+            | OfflineMaintenanceReceiptPhaseV1::FailedClosed => {
+                return Err(MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    OfflineMaintenanceReceiptFailureV1::InternalFailure,
+                ));
+            }
         }
         return Ok(());
     };
@@ -700,6 +717,7 @@ fn run_retirement(
         if storage.publish_backup_retirement(operation_id).is_err() {
             return Err(fail_retire_receipt(
                 storage,
+                lifecycle,
                 receipt,
                 OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
             ));
@@ -724,6 +742,7 @@ fn run_retirement(
         {
             return Err(fail_retire_receipt(
                 storage,
+                lifecycle,
                 receipt,
                 OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
             ));
@@ -731,6 +750,7 @@ fn run_retirement(
         if mark_lifecycle_validating(lifecycle, operation_id).is_err() {
             return Err(fail_retire_receipt(
                 storage,
+                lifecycle,
                 receipt,
                 OfflineMaintenanceReceiptFailureV1::InternalFailure,
             ));
@@ -740,6 +760,7 @@ fn run_retirement(
             Err(_) => {
                 return Err(fail_retire_receipt(
                     storage,
+                    lifecycle,
                     receipt,
                     OfflineMaintenanceReceiptFailureV1::ValidationFailed,
                 ));
@@ -748,6 +769,7 @@ fn run_retirement(
         if startup.database_id() != receipt.retirement().manifest_identity().database_id() {
             return Err(fail_retire_receipt(
                 storage,
+                lifecycle,
                 receipt,
                 OfflineMaintenanceReceiptFailureV1::ValidationFailed,
             ));
@@ -764,6 +786,7 @@ fn run_retirement(
     }
     Err(fail_retire_receipt(
         storage,
+        lifecycle,
         receipt,
         OfflineMaintenanceReceiptFailureV1::InternalFailure,
     ))
@@ -771,10 +794,12 @@ fn run_retirement(
 
 fn fail_retire_receipt(
     storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
+    lifecycle: &MaintenanceLifecycle,
     receipt: OfflineMaintenanceReceiptV2,
     failure: OfflineMaintenanceReceiptFailureV1,
 ) -> MaintenanceDriverFailure {
     let operation_id = receipt.operation_id();
+    lifecycle.fail_closed(operation_id);
     if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::FailedClosed
         || receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Succeeded
     {

@@ -613,9 +613,13 @@ impl RedbMaintenanceStorage {
         } else {
             remove_regular_file_if_present(&target_locator)?;
         }
+        // F-65: sync parent directory before renaming the format marker so a
+        // crash cannot publish the new marker ahead of derived-sidecar replacement.
+        self.database_parent_guard.sync()?;
         if stage_format_marker.try_exists().map_err(io_unavailable)? {
             fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
         }
+        self.database_parent_guard.sync()?;
         Ok(())
     }
 

@@ -447,14 +447,20 @@ impl RedbOfflineRetention {
             if first > target_inclusive {
                 break;
             }
-            let ceiling = target_inclusive.min(max_perm);
+            let ceiling = align_prune_ceiling_down_to_segment_boundary(
+                &transaction,
+                target_inclusive.min(max_perm),
+            )?;
+            if current >= ceiling {
+                break;
+            }
             let raw_last = first
                 .saturating_add(RETENTION_PRUNE_SUBRANGE_SEQUENCES.saturating_sub(1))
                 .min(ceiling);
             let last =
                 align_prune_subrange_to_segment_boundary(&transaction, first, raw_last, ceiling)?;
             if last < first {
-                return Err(storage_error(StorageErrorKind::InvariantViolation));
+                break;
             }
             let previous_hash = load_last_tombstone_hash(&transaction)?;
             drop(transaction);
@@ -1764,6 +1770,55 @@ impl RetainedPrunePlanBudget {
         self.entries = entries;
         self.bytes = bytes;
         Ok(())
+    }
+}
+
+/// Aligns a prune ceiling down to `seg_first - 1` whenever `ceiling` falls
+/// strictly inside a multi-command segment `[seg_first..=seg_last]` (`F-64`),
+/// matching online retention and never splitting segments mid-way.
+fn align_prune_ceiling_down_to_segment_boundary(
+    read: &redb::ReadTransaction,
+    ceiling: u64,
+) -> Result<u64, StorageError> {
+    let Some(ceiling_seq) = CommitSequence::new(ceiling) else {
+        return Ok(ceiling);
+    };
+    let table = match read.open_table(COMMITS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(ceiling),
+        Err(error) => return Err(table_error(error)),
+    };
+    let end_key = encode_application_sequence_key(ceiling_seq);
+    let Some(entry) = table
+        .range::<&[u8]>(..=end_key.as_slice())
+        .map_err(precommit_storage_error)?
+        .next_back()
+    else {
+        return Ok(ceiling);
+    };
+    let (key, value) = entry.map_err(precommit_storage_error)?;
+    let physical_sequence = decode_application_sequence_key(key.value())
+        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+    match crate::history_stub::decode_segment_value(value.value()) {
+        Ok(segment) => {
+            let segment = segment.into_parts().0;
+            if segment.first_commit_sequence() != physical_sequence {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            let seg_first = segment.first_commit_sequence().get();
+            let seg_last = segment.last_commit_sequence().get();
+            if seg_first <= ceiling && ceiling < seg_last {
+                Ok(seg_first.saturating_sub(1))
+            } else {
+                Ok(ceiling)
+            }
+        }
+        Err(error)
+            if error.kind() == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
+        {
+            Ok(ceiling)
+        }
+        Err(error) => Err(crate::error::codec_error(error)),
     }
 }
 

@@ -295,6 +295,11 @@ impl ValidationSource {
                     value.value().to_vec().into_boxed_slice(),
                 ))
             });
+        let extra_tombstones = view
+            .overlay()
+            .table_tombstone_count(riffdb_storage_api::CompositeTableV1::Audit)
+            .max(riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS)
+            .saturating_add(1);
         let page = view
             .overlay()
             .merge_bounded(
@@ -303,7 +308,7 @@ impl ValidationSource {
                 &start,
                 None,
                 remaining,
-                remaining.saturating_add(riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS + 1),
+                remaining.saturating_add(extra_tombstones),
             )
             .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
         let exhausted = page.rows().len() < remaining;

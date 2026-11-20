@@ -726,11 +726,6 @@ pub(crate) async fn collect_quorum_fence_evidence(
         applied.frontier(),
     );
     let self_vote = {
-        if voter_exclusion.is_some_and(|fence| {
-            fence.is_vote_excluded(proposed_epoch.get(), std::time::Instant::now())
-        }) {
-            return Err(Failure::FenceUnavailable);
-        }
         let mut slot = owner.lock().map_err(|_| Failure::StorageUnavailable)?;
         let storage = slot
             .ordinary_mut()
@@ -745,15 +740,30 @@ pub(crate) async fn collect_quorum_fence_evidence(
         if !can_self_promise {
             return Err(Failure::FenceInvalid);
         }
-        let ok = storage
+        let admission = if let Some(fence) = voter_exclusion {
+            fence.try_admit_vote(proposed_epoch.get(), std::time::Instant::now(), || {
+                storage
+                    .ordinary_ref()
+                    .persist_promised_leadership_epoch(proposed_epoch, source.hold)
+                    .map_err(|_| Failure::StorageUnavailable)
+            })?
+        } else if storage
             .ordinary_ref()
             .persist_promised_leadership_epoch(proposed_epoch, source.hold)
-            .map_err(|_| Failure::StorageUnavailable)?;
-        if !ok {
-            return Err(Failure::FenceInvalid);
-        }
-        if let Some(fence) = voter_exclusion {
-            fence.record_promised_epoch(proposed_epoch.get());
+            .map_err(|_| Failure::StorageUnavailable)?
+        {
+            crate::replication_source::VoteAdmission::Granted
+        } else {
+            crate::replication_source::VoteAdmission::Rejected
+        };
+        match admission {
+            crate::replication_source::VoteAdmission::Granted => {}
+            crate::replication_source::VoteAdmission::Excluded => {
+                return Err(Failure::FenceUnavailable);
+            }
+            crate::replication_source::VoteAdmission::Rejected => {
+                return Err(Failure::FenceInvalid);
+            }
         }
         riffdb_types::ReplicationEpochVoteV1::new(
             source.hold,
