@@ -422,10 +422,13 @@ Automatic collection is enabled by the optional `backup` name in a configured
 archive entry; see [Named archive directories](configuration.md#named-archive-directories).
 The collector starts from the verified backup fence or the last confirmed
 archive frame, validates retained history, and writes outside command
-acknowledgement. Collection failures stop the collector and leave primary writes
-available; monitor the redacted `riffdb-archive-v1` diagnostics. A stopped
-collector needs a database restart after the cause is corrected. It cannot bridge
-a history gap already pruned from the source. The live sink-loss acceptance case
+acknowledgement. Transient sink unavailability keeps primary writes available,
+fences online retention at the last confirmed archive sequence, reports degraded
+collector status, and retries with bounded exponential backoff (1 s up to 60 s)
+so collection resumes automatically when the sink returns. Permanent integrity
+faults or a history gap already pruned from the source stop the collector;
+monitor the redacted `riffdb-archive-v1` diagnostics and re-seed from a fresh
+full backup after correcting a permanent gap. The live sink-loss acceptance case
 withdraws the archive directory after confirmed collection, checks that primary
 writes still succeed after the collector stops, then restores only the confirmed
 prefix after the directory is returned. This proves write availability and prefix

@@ -222,6 +222,15 @@ impl PrimaryQuorumLeaseTracker {
         state.phase == PrimaryLeasePhase::Fenced
     }
 
+    /// Returns whether this tracker is still awaiting initial voter enrollment
+    /// (before the first quorum lease has been established).
+    pub(crate) fn is_awaiting_initial_lease(&self) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        state.phase == PrimaryLeasePhase::AwaitingInitialLease
+    }
+
     /// Background monitor tick. Returns `false` only after permanent fencing.
     fn monitor_tick(&self, now: Instant) -> bool {
         if !self.routing.is_routing_allowed() {

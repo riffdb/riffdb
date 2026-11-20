@@ -525,21 +525,18 @@ impl RedbMaintenanceStorage {
             &self.database_file,
         ))?;
         remove_regular_file_if_present(&crate::journal::spare_journal_path(&self.database_file))?;
+        remove_regular_file_if_present(&crate::journal::preparing_spare_journal_path(
+            &self.database_file,
+        ))?;
         crate::backup::remove_sealed_extents_beside(&self.database_file)?;
         remove_regular_file_if_present(&crate::journal::checkpoint_journal_path(&stage))?;
         remove_regular_file_if_present(&crate::journal::sealing_journal_path(&stage))?;
         remove_regular_file_if_present(&crate::journal::recycled_journal_path(&stage))?;
         remove_regular_file_if_present(&crate::journal::spare_journal_path(&stage))?;
+        remove_regular_file_if_present(&crate::journal::preparing_spare_journal_path(&stage))?;
         crate::backup::remove_sealed_extents_beside(&stage)?;
-        self.database_parent_guard.sync()?;
-        fs::rename(&stage, &self.database_file).map_err(io_unavailable)?;
-        // Move the stage's clean-close journal into place (F-142) so no 320 MiB
-        // stage journal leaks and the post-cutover open can verify the clean-close
-        // journal boundary.
-        if stage_has_journal {
-            fs::rename(&stage_journal, &target_journal).map_err(io_unavailable)?;
-        }
-        fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
+        // Discard stale predecessor derived sidecar and stage locator updates
+        // before publishing the successor format marker (F-130/F-131).
         let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
         let stage_has_locator = stage_locator.try_exists().map_err(io_unavailable)?;
         let target_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
@@ -550,6 +547,14 @@ impl RedbMaintenanceStorage {
         };
         crate::store::discard_replaced_derived_sidecar(&self.database_file)?;
         let stage_derived = crate::store::derived_store_path(&stage);
+        self.database_parent_guard.sync()?;
+        fs::rename(&stage, &self.database_file).map_err(io_unavailable)?;
+        // Move the stage's clean-close journal into place (F-142) so no 320 MiB
+        // stage journal leaks and the post-cutover open can verify the clean-close
+        // journal boundary.
+        if stage_has_journal {
+            fs::rename(&stage_journal, &target_journal).map_err(io_unavailable)?;
+        }
         if stage_derived.try_exists().map_err(io_unavailable)? {
             let target_derived = crate::store::derived_store_path(&self.database_file);
             fs::rename(&stage_derived, &target_derived).map_err(io_unavailable)?;
@@ -560,6 +565,7 @@ impl RedbMaintenanceStorage {
         } else if let Some(bytes) = saved_target_locator {
             let _ = fs::write(&target_locator, bytes);
         }
+        fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
         self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
         self.database_parent_guard.sync()?;
         self.hit(RedbMaintenanceFailpoint::AfterTargetParentSync, true)?;

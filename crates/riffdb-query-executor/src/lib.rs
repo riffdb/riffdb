@@ -43,8 +43,8 @@ use riffdb_types::{
     CommitSequence, CompiledLongPatternV1, ContractLineage, Date, EmbeddingMetadata, EntityKey,
     EntityTypeId, FieldId, PartitionKey, PartitionKeyHash, ProjectionGeneration,
     ProjectionProviderDescriptorHash, QueryCostVectorV1, Timestamp, canonical_value_encoded_len,
-    decode_canonical_value, encode_canonical_value, encode_canonical_value_into,
-    hash_partition_key, hash_partition_set_observation,
+    encode_canonical_value, encode_canonical_value_into, hash_partition_key,
+    hash_partition_set_observation,
 };
 
 #[cfg(feature = "test-fixtures")]
@@ -1865,6 +1865,21 @@ pub trait QueryExecutionPort: Send + Sync {
         Err(QueryExecutionError::InvalidProgram)
     }
 
+    /// Reads up to `max_candidates` vector evidence candidates in one snapshot.
+    fn inspect_vector_evidence_bounded(
+        &self,
+        target: &VectorInspectionTargetV1,
+        max_candidates: usize,
+        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    ) -> Result<Vec<VectorInspectionSnapshotV1>, QueryExecutionError> {
+        storage_executor::inspect_vector_evidence_bounded_default(
+            self,
+            target,
+            max_candidates,
+            policy,
+        )
+    }
+
     /// Executes one compiler-produced program against one checked parameter set.
     fn execute_query(
         &self,
@@ -1874,6 +1889,8 @@ pub trait QueryExecutionPort: Send + Sync {
         self.execute_query_page(program, parameters, None)
     }
 }
+
+pub use storage_executor::coerce_point_key_component_value;
 
 /// One borrowed exact program and parameter set in a contextual hydration group.
 #[derive(Clone, Copy)]
@@ -2999,12 +3016,17 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                     partition_set_step_routes(program, step, fields, parameters, &predicates)?;
                 let prior_marker = after
                     .map(|lower| {
-                        decode_partition_set_marker(lower, order.len() + 1 + key_fields.len())
+                        storage_executor::decode_partition_set_marker(
+                            lower,
+                            order.len() + 1 + key_fields.len(),
+                        )
                     })
                     .transpose()?;
                 let merge_limit =
                     usize::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;
-                let uniform_order = order.iter().all(|term| term.direction() == *direction);
+                let (_, mixed_order) =
+                    storage_executor::partition_set_stream_flags(step, fields, order, *direction);
+                let uniform_order = !mixed_order;
                 let (mut merged, observations, mut has_more) = if uniform_order {
                     execute_partition_set_uniform_merge(
                         view,
@@ -8196,20 +8218,6 @@ fn partition_set_marker(
     encode_canonical_value(&value).map_err(|_| QueryExecutionError::BoundExceeded)
 }
 
-fn decode_partition_set_marker(
-    marker: &[u8],
-    expected: usize,
-) -> Result<Vec<CanonicalValue>, QueryExecutionError> {
-    let CanonicalValue::List(values) =
-        decode_canonical_value(marker).map_err(|_| QueryExecutionError::InvalidContinuation)?
-    else {
-        return Err(QueryExecutionError::InvalidContinuation);
-    };
-    (values.values().len() == expected)
-        .then(|| values.values().to_vec())
-        .ok_or(QueryExecutionError::InvalidContinuation)
-}
-
 // Uniform streams inherit the direction and the length-delimited root key
 // of their physical index. Mixed directions still use their logical sort.
 type PartitionSetRootKeyOrder<'a> = Option<(&'a riffdb_contract_ir::KeySchema, AccessDirection)>;
@@ -9207,8 +9215,10 @@ fn execute_partition_set_stream<V: QueryReadView>(
     policy: Option<&AuthorizedQueryRowPolicyContextV1>,
 ) -> Result<(Vec<QueryRow>, u64, bool), QueryExecutionError> {
     let pred_positions = prepared_step.and_then(|ps| ps.predicate_positions.as_deref());
-    let mixed = order.iter().any(|term| term.direction() != direction);
+    let (first_non_native_nulls, mixed) =
+        storage_executor::partition_set_stream_flags(step, fields, order, direction);
     let mut resume = prior_marker
+        .filter(|_| !first_non_native_nulls)
         .map(|marker| {
             if mixed {
                 partition_set_group_resume(
@@ -9329,7 +9339,7 @@ fn execute_partition_set_stream<V: QueryReadView>(
         let Some(next_physical) = next else {
             break;
         };
-        if visible.len() > limit as usize {
+        if !first_non_native_nulls && visible.len() > limit as usize {
             let cutoff = visible
                 .get(limit as usize)
                 .and_then(|row| row.field(order[0].field()))

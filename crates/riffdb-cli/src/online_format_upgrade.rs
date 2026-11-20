@@ -45,7 +45,7 @@ const SWAP_JOURNAL_FILE: &str = "swap-journal.json";
 const SWAP_JOURNAL_SCHEMA_V1: &str = "riffdb.online-upgrade.swap-journal/v1";
 const MAX_STAGE_SWEEP_DIRS: usize = 64;
 const MAX_STAGE_META_BYTES: u64 = 4_096;
-const MAX_SWAP_JOURNAL_BYTES: u64 = 16_384;
+const MAX_SWAP_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,8 +96,8 @@ struct OnlineUpgradeSwapJournalV1 {
     predecessor_suffixes: Vec<String>,
     successor_suffixes: Vec<String>,
     phase: SwapJournalPhaseV1,
-    completed_predecessor_renames: Vec<String>,
-    completed_successor_renames: Vec<String>,
+    completed_predecessor_count: usize,
+    completed_successor_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -1483,14 +1483,15 @@ pub(crate) async fn online_storage_upgrade(
         );
     };
     let final_seq = extract_frontier_seq(fence_receipt.final_application_frontier.as_ref());
+    let target_app_seq = final_seq.unwrap_or(0);
+    let target_admin_seq = fence_receipt.administration_sequence;
 
     // Wait for the stage follower's live stream to drain every transaction committed before
     // `PrimaryFence` (both application AND pre-fence administration commits, `RPO = 0`).
-    // Once the follower applies `final_seq` and encounters the terminal `PrimaryFence`
-    // frame, its read snapshot marks `Health` as `storage_unavailable` while awaiting
-    // `promote_follower`. Never break early on a single transient error or before the
-    // terminal `PrimaryFence` withdrawal (M-2).
-    if let Some(target_seq) = final_seq {
+    // Drain completes as soon as the follower reports both `applied_frontier.application >= target_app_seq`
+    // and `applied_frontier.administration >= target_admin_seq` (or sustained withdrawal after
+    // reaching `target_app_seq`), never breaking early on a single transient blip (F-83).
+    {
         let drain_deadline = Instant::now() + STAGE_FENCE_DRAIN_TIMEOUT;
         let mut drain_state = FencedStageDrainState::default();
         loop {
@@ -1520,7 +1521,7 @@ pub(crate) async fn online_storage_upgrade(
                     &metadata,
                 )
                 .await;
-            if drain_state.observe(target_seq, &health_outcome) {
+            if drain_state.observe(target_app_seq, target_admin_seq, &health_outcome) {
                 break;
             }
             if Instant::now() >= drain_deadline {
@@ -1817,6 +1818,10 @@ fn extract_primary_app_seq(health: &v1::HealthResponse) -> u64 {
 }
 
 fn extract_follower_applied_seq(health: &v1::HealthResponse) -> Option<u64> {
+    extract_follower_applied_frontiers(health).map(|(app_seq, _)| app_seq)
+}
+
+fn extract_follower_applied_frontiers(health: &v1::HealthResponse) -> Option<(u64, u64)> {
     let v1::health_response::Result::Authenticated(auth) = health.result.as_ref()? else {
         return None;
     };
@@ -1827,12 +1832,17 @@ fn extract_follower_applied_seq(health: &v1::HealthResponse) -> Option<u64> {
     if v1::ReplicationRole::try_from(repl.role) != Ok(v1::ReplicationRole::Follower) {
         return None;
     }
-    Some(
-        repl.applied_frontier
-            .as_ref()
-            .and_then(|f| extract_frontier_seq(f.application.as_ref()))
-            .unwrap_or(0),
-    )
+    let app_seq = repl
+        .applied_frontier
+        .as_ref()
+        .and_then(|f| extract_frontier_seq(f.application.as_ref()))
+        .unwrap_or(0);
+    let admin_seq = repl
+        .applied_frontier
+        .as_ref()
+        .and_then(|f| extract_frontier_seq(f.administration.as_ref()))
+        .unwrap_or(0);
+    Some((app_seq, admin_seq))
 }
 
 fn extract_frontier_seq(frontier: Option<&v1::FrontierPosition>) -> Option<u64> {
@@ -2524,7 +2534,7 @@ fn query_systemd_main_pid(is_user: bool) -> Option<u32> {
 }
 
 fn write_swap_journal(path: &Path, journal: &OnlineUpgradeSwapJournalV1) -> io::Result<()> {
-    let mut encoded = serde_json::to_vec_pretty(journal)
+    let mut encoded = serde_json::to_vec(journal)
         .map_err(|_| io::Error::other("serialize online upgrade swap journal"))?;
     encoded.push(b'\n');
     if encoded.len() as u64 > MAX_SWAP_JOURNAL_BYTES {
@@ -2619,7 +2629,10 @@ fn resume_online_upgrade_swap_journal(
     ) {
         journal.phase = SwapJournalPhaseV1::MovingPredecessor;
         write_swap_journal(journal_path, &journal)?;
-        for suffix in journal.predecessor_suffixes.clone() {
+        for (index, suffix) in journal.predecessor_suffixes.clone().into_iter().enumerate() {
+            if index < journal.completed_predecessor_count {
+                continue;
+            }
             let src = with_sidecar_suffix(&journal.target_db, &suffix);
             let retained = with_sidecar_suffix(&retained_database, &suffix);
             execute_resumable_swap_step(
@@ -2628,17 +2641,18 @@ fn resume_online_upgrade_swap_journal(
                 #[cfg(unix)]
                 None,
             )?;
-            if !journal.completed_predecessor_renames.contains(&suffix) {
-                journal.completed_predecessor_renames.push(suffix);
-                write_swap_journal(journal_path, &journal)?;
-            }
+            journal.completed_predecessor_count = index + 1;
+            write_swap_journal(journal_path, &journal)?;
         }
         journal.phase = SwapJournalPhaseV1::MovingSuccessor;
         write_swap_journal(journal_path, &journal)?;
     }
 
     if journal.phase == SwapJournalPhaseV1::MovingSuccessor {
-        for suffix in journal.successor_suffixes.clone() {
+        for (index, suffix) in journal.successor_suffixes.clone().into_iter().enumerate() {
+            if index < journal.completed_successor_count {
+                continue;
+            }
             let staged = with_sidecar_suffix(&journal.stage_db, &suffix);
             let dst = with_sidecar_suffix(&journal.target_db, &suffix);
             execute_resumable_swap_step(
@@ -2647,10 +2661,8 @@ fn resume_online_upgrade_swap_journal(
                 #[cfg(unix)]
                 original_owner,
             )?;
-            if !journal.completed_successor_renames.contains(&suffix) {
-                journal.completed_successor_renames.push(suffix);
-                write_swap_journal(journal_path, &journal)?;
-            }
+            journal.completed_successor_count = index + 1;
+            write_swap_journal(journal_path, &journal)?;
         }
         sync_directory(&journal.retained_dir)?;
         if let Some(parent) = journal.stage_db.parent() {
@@ -2760,8 +2772,8 @@ fn swap_promoted_store_into_place_journaled(
         predecessor_suffixes: predecessor,
         successor_suffixes: successor,
         phase: SwapJournalPhaseV1::ReceiptsCopied,
-        completed_predecessor_renames: Vec::new(),
-        completed_successor_renames: Vec::new(),
+        completed_predecessor_count: 0,
+        completed_successor_count: 0,
     };
     write_swap_journal(&journal_path, &journal)?;
     let _ = resume_online_upgrade_swap_journal(
@@ -2828,19 +2840,21 @@ struct FencedStageDrainState {
 impl FencedStageDrainState {
     fn observe(
         &mut self,
-        target_seq: u64,
+        target_app_seq: u64,
+        target_admin_seq: u64,
         health_outcome: &Result<v1::HealthResponse, ClientError>,
     ) -> bool {
         match health_outcome {
             Ok(f_health) => {
                 self.consecutive_unavailable = 0;
-                if target_seq > 0
-                    && extract_follower_applied_seq(f_health).is_some_and(|s| s >= target_seq)
-                {
-                    self.seen_target_app_seq = true;
+                if let Some((app_seq, admin_seq)) = extract_follower_applied_frontiers(f_health) {
+                    if app_seq >= target_app_seq {
+                        self.seen_target_app_seq = true;
+                    }
+                    if app_seq >= target_app_seq && admin_seq >= target_admin_seq {
+                        return true;
+                    }
                 }
-                // Wait for terminal `PrimaryFence` snapshot withdrawal so any
-                // pre-fence administration commits after `target_seq` also apply.
                 false
             }
             Err(ClientError::Public(public))
@@ -2888,11 +2902,16 @@ mod tests {
     use super::*;
     use riffdb_client_rust::PublicError;
 
-    fn follower_health_at(seq: u64) -> v1::HealthResponse {
-        let app_pos = if seq == 0 {
+    fn follower_health_at(app_seq: u64, admin_seq: u64) -> v1::HealthResponse {
+        let app_pos = if app_seq == 0 {
             v1::frontier_position::Position::BeforeFirst(v1::Unit {})
         } else {
-            v1::frontier_position::Position::AppliedThrough(seq)
+            v1::frontier_position::Position::AppliedThrough(app_seq)
+        };
+        let admin_pos = if admin_seq == 0 {
+            v1::frontier_position::Position::BeforeFirst(v1::Unit {})
+        } else {
+            v1::frontier_position::Position::AppliedThrough(admin_seq)
         };
         v1::HealthResponse {
             database_alias: "default".to_owned(),
@@ -2902,7 +2921,7 @@ mod tests {
                     database_lineage: None,
                     status: v1::HealthStatus::Ready as i32,
                     active_contract_version: Some(1),
-                    last_commit_sequence: (seq > 0).then_some(seq),
+                    last_commit_sequence: (app_seq > 0).then_some(app_seq),
                     components: vec![v1::HealthComponent {
                         component: v1::HealthComponentKind::Replication as i32,
                         status: v1::HealthComponentStatus::Healthy as i32,
@@ -2913,7 +2932,9 @@ mod tests {
                                 application: Some(v1::FrontierPosition {
                                     position: Some(app_pos),
                                 }),
-                                administration: None,
+                                administration: Some(v1::FrontierPosition {
+                                    position: Some(admin_pos),
+                                }),
                             }),
                             acknowledged_frontier: None,
                             registered_followers: None,
@@ -2934,36 +2955,37 @@ mod tests {
     fn fenced_stage_drain_waits_past_lagging_and_transient_errors_until_target_or_fence_withdrawal()
     {
         let mut state = FencedStageDrainState::default();
-        assert!(!state.observe(95, &Ok(follower_health_at(94))));
+        assert!(!state.observe(95, 10, &Ok(follower_health_at(94, 9))));
         // A single transient StorageUnavailable while still lagging must NOT satisfy drain.
         assert!(!state.observe(
             95,
+            10,
             &Err(ClientError::Public(PublicError::storage_unavailable()))
         ));
-        assert!(!state.observe(95, &Err(ClientError::Public(PublicError::overloaded()))));
-        assert!(!state.observe(95, &Err(ClientError::ConnectionFailure)));
-        // Reaching target app seq alone still waits for terminal PrimaryFence withdrawal
-        // so pre-fence administration commits after target_seq are also applied.
-        assert!(!state.observe(95, &Ok(follower_health_at(95))));
-        assert!(state.observe(
-            95,
-            &Err(ClientError::Public(PublicError::storage_unavailable()))
-        ));
+        assert!(!state.observe(95, 10, &Err(ClientError::Public(PublicError::overloaded()))));
+        assert!(!state.observe(95, 10, &Err(ClientError::ConnectionFailure)));
+        // Reaching target app seq while admin frontier still lags waits for fence admin seq.
+        assert!(!state.observe(95, 10, &Ok(follower_health_at(95, 9))));
+        // Once both app and admin frontiers reach the fenced targets, drain completes immediately.
+        assert!(state.observe(95, 10, &Ok(follower_health_at(95, 10))));
 
         // Already-withdrawn stage (including empty application frontier `0`) requires
         // sustained StorageUnavailable polls so one transient blip cannot cut over early.
         let mut withdrawn = FencedStageDrainState::default();
-        assert!(!withdrawn.observe(0, &Ok(follower_health_at(0))));
+        assert!(!withdrawn.observe(1, 5, &Ok(follower_health_at(0, 4))));
         assert!(!withdrawn.observe(
-            0,
+            1,
+            5,
             &Err(ClientError::Public(PublicError::storage_unavailable()))
         ));
         assert!(!withdrawn.observe(
-            0,
+            1,
+            5,
             &Err(ClientError::Public(PublicError::storage_unavailable()))
         ));
         assert!(withdrawn.observe(
-            0,
+            1,
+            5,
             &Err(ClientError::Public(PublicError::storage_unavailable()))
         ));
     }
@@ -3071,8 +3093,8 @@ mod tests {
             predecessor_suffixes: vec![String::new(), ".riffdb-format".to_owned()],
             successor_suffixes: vec![String::new(), ".riffdb-format".to_owned()],
             phase: SwapJournalPhaseV1::MovingPredecessor,
-            completed_predecessor_renames: vec![String::new()],
-            completed_successor_renames: Vec::new(),
+            completed_predecessor_count: 1,
+            completed_successor_count: 0,
         };
         write_swap_journal(&journal_path, &journal).unwrap();
 

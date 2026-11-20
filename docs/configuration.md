@@ -368,9 +368,11 @@ for named databases, configures either:
   `bearer_token_path`, `timeout_seconds` (`1..=300`, default `5`), and
   `max_attempts` (`1..=64`, default `32`). Webhook deliveries always execute
   outside the authoritative command commit transaction, carry the hex-encoded
-  12-byte `EventId` in `Idempotency-Key` and `X-RiffDB-Event-Id`, retry `408`,
-  `429`, `5xx`, and transport errors after delays that double from one second
-  up to five minutes. Permanent `4xx` rejections go directly to the dead-letter
+  12-byte `EventId` in `Idempotency-Key` and `X-RiffDB-Event-Id`, retry `401`,
+  `403`, `408`, `429`, `5xx`, and transport errors after delays that double from
+  one second up to five minutes (`401` and `403` are retried through `max_attempts`
+  before dead-lettering so transient webhook credential-rotation windows do not
+  drop events). Other permanent `4xx` rejections go directly to the dead-letter
   state.
 
 Configuration is restart-applied and refused on followers. When online sequence

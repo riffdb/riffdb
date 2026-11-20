@@ -186,7 +186,15 @@ fn decide_delete(
     let mut prefix = IndexRangePrefixBuilder::new(index.id());
     prefix.push_uuid(&[0x81; 16]).unwrap();
     prefix.push_uuid(&[0x82; 16]).unwrap();
-    let range = IndexRangeTarget::new(facts.partition_key().clone(), prefix.finish());
+    let child_owner = bundle
+        .schema()
+        .aggregate_for_entity(child_entity.id())
+        .unwrap();
+    let child_partition = bundle
+        .schema()
+        .rebind_partition_key(facts.partition_key(), child_owner.id())
+        .unwrap();
+    let range = IndexRangeTarget::new(child_partition, prefix.finish());
     let entries = if covered {
         let index_key = index
             .key_schema()

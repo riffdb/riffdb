@@ -1729,9 +1729,14 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
                 .service
                 .execute_contextual_reaction(context, request)
                 .await?;
-            if let ExecuteCommandResult::Journaled(ref journaled) = result {
-                self.wait_for_commit_quorum(journaled.commit_sequence())
-                    .await?;
+            match result {
+                ExecuteCommandResult::Journaled(ref journaled) => {
+                    self.wait_for_commit_quorum(journaled.commit_sequence())
+                        .await?;
+                }
+                ExecuteCommandResult::ReadOnlyExecuted(_) => {
+                    self.wait_for_current_changelog_quorum().await?;
+                }
             }
             Ok(result)
         })
@@ -1775,7 +1780,21 @@ impl AdministrationApplication for ProductionApplicationService {
         {
             return unavailable();
         }
-        self.service.create_capability(invocation)
+        let await_quorum = matches!(invocation, CreateCapabilityInvocation::Normal { .. })
+            && self
+                .primary_lease
+                .as_ref()
+                .is_none_or(|lease| !lease.is_awaiting_initial_lease());
+        if await_quorum && !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self.service.create_capability(invocation).await?;
+            if await_quorum {
+                self.wait_for_current_changelog_quorum().await?;
+            }
+            Ok(result)
+        })
     }
 
     fn register_follower(
@@ -1791,7 +1810,20 @@ impl AdministrationApplication for ProductionApplicationService {
         {
             return unavailable();
         }
-        self.service.register_follower(context, request)
+        let await_quorum = self
+            .primary_lease
+            .as_ref()
+            .is_some_and(|lease| !lease.is_awaiting_initial_lease());
+        if await_quorum && !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self.service.register_follower(context, request).await?;
+            if await_quorum {
+                self.wait_for_current_changelog_quorum().await?;
+            }
+            Ok(result)
+        })
     }
 
     fn retire_follower(
@@ -1799,14 +1831,14 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: riffdb_service::RetireFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RetireFollowerResult> {
-        if self
-            .primary_lease
-            .as_ref()
-            .is_some_and(|lease| lease.is_permanently_fenced())
-        {
+        if !self.ensure_primary_lease_valid() {
             return unavailable();
         }
-        self.service.retire_follower(context, request)
+        Box::pin(async move {
+            let result = self.service.retire_follower(context, request).await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
     }
 
     fn revoke_capability(

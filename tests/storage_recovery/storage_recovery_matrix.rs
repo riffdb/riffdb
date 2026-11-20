@@ -6561,8 +6561,8 @@ fn retention_pruned_route_resolution_yields_typed_pruned_via_event_replay() {
         key
     };
     assert!(
-        retention_raw_row_present(&path.0, "event_routes", &route_key),
-        "event routes must be RETAINED under prune"
+        !retention_raw_row_present(&path.0, "event_routes", &route_key),
+        "event routes below the watermark are pruned under ADR-0371"
     );
 
     let ports = open_operational(RedbStore::open(&path.0).expect("operational reopen"));

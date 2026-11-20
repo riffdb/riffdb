@@ -175,6 +175,19 @@ async fn real_riffdbd_restart_preserves_budget_and_bootstrap_replay() -> TestRes
     .await?;
     let bootstrap_transition = created_bootstrap_transition(bootstrap_created)?;
 
+    // Retained bootstrap replay succeeds while the server is still in
+    // `DeploymentRequired` before contract activation.
+    let bootstrap_replayed = bounded_rpc(
+        "retained bootstrap replay before activation",
+        first_client.create_bootstrap_capability(
+            bootstrap_request(&retained_bootstrap)?,
+            &bootstrap_metadata(&retained_bootstrap)?,
+        ),
+    )
+    .await?;
+    let replayed_transition = replayed_bootstrap_transition(bootstrap_replayed)?;
+    assert_eq!(replayed_transition, bootstrap_transition);
+
     assert_principal_less_liveness(&mut first_client).await?;
 
     let deployment_health = bounded_rpc(
@@ -352,23 +365,25 @@ async fn real_riffdbd_restart_preserves_budget_and_bootstrap_replay() -> TestRes
     )?;
     assert_eq!(outcome_after_restart, outcome_before_restart);
 
-    for line in second_process.stderr_lines() {
-        eprintln!("DBG {line}");
-    }
-    let bootstrap_replayed = bounded_rpc(
-        "retained bootstrap replay after restart",
+    // Per ADR-0370 (F-115), once the database is `Ready`, loopback bootstrap
+    // calls are rejected immediately without suspending or stopping the route.
+    let ready_bootstrap_error = tokio::time::timeout(
+        Duration::from_secs(10),
         second_client.create_bootstrap_capability(
             bootstrap_request(&retained_bootstrap)?,
             &bootstrap_metadata(&retained_bootstrap)?,
         ),
     )
-    .await?;
-    let replayed_transition = replayed_bootstrap_transition(bootstrap_replayed)?;
-    assert_eq!(replayed_transition, bootstrap_transition);
-
-    for line in second_process.stderr_lines() {
-        eprintln!("DBG2 {line}");
-    }
+    .await
+    .map_err(|_| test_failure("timed out waiting for Ready bootstrap refusal".to_owned()))?
+    .expect_err("Ready route must refuse bootstrap without mutating route state");
+    assert!(
+        matches!(
+            ready_bootstrap_error,
+            ClientError::Public(ref public) if public.kind() == PublicErrorKind::StorageUnavailable
+        ),
+        "Ready route must refuse bootstrap with StorageUnavailable, got {ready_bootstrap_error:?}"
+    );
     let mut live_subscription = bounded_rpc(
         "live commit subscription before clean shutdown",
         second_client.subscribe_commits(

@@ -62,6 +62,16 @@ contract RedbMigration version 1 {
     partition_by id
     conflict_key (id)
   }
+
+  command CreateRow {
+    input req_id: uuid
+    input id: u64
+    input value: u64
+    idempotency_key req_id
+    create Row(id) as row else AlreadyExists {}
+    set row.value = value
+    return Created {}
+  }
 }
 "#;
 const SCRUB_OWNER_CHILD_PATH: &str = "RIFFDB_SCRUB_OWNER_CHILD_PATH";
@@ -222,6 +232,163 @@ fn compiled_migration_legacy_row(value: u64) -> StoredIndexEntryV1 {
         CanonicalRecord::new(Vec::new()).expect("covered values"),
     )
     .expect("legacy migration row")
+}
+
+fn compiled_migration_entity_row(value: u64) -> StoredEntityRecordV1 {
+    let bundle = validated_migration_bundle();
+    let entity_schema = bundle
+        .bundle()
+        .schema()
+        .entities()
+        .first()
+        .expect("migration entity");
+    let mut entity = EntityKeyBuilder::new(entity_schema.id());
+    entity.push_u64(value).expect("entity key component");
+    let target = EntityTarget::new(entity_schema.id(), entity.finish().expect("entity key"))
+        .expect("migration entity target");
+    let fields = entity_schema
+        .record()
+        .fields()
+        .iter()
+        .map(|field| (field.id(), CanonicalValue::U64(value)))
+        .collect::<Vec<_>>();
+    StoredEntityRecordV1::new(
+        target,
+        EntityVersion::first(),
+        bundle.contract_version(),
+        DurableKeySchemaBindingV1::new(
+            bundle.lineage().clone(),
+            bundle.contract_version(),
+            bundle.bundle_hash(),
+        ),
+        CanonicalRecord::new(fields).expect("migration entity fields"),
+    )
+    .expect("migration entity record")
+}
+
+fn seed_migration_entities(write: &redb::WriteTransaction, id: DatabaseId, values: &[u64]) {
+    let bundle = validated_migration_bundle();
+    let command = bundle
+        .bundle()
+        .commands()
+        .first()
+        .expect("migration command");
+    let plan = ExecutablePlanRef::new(
+        bundle.lineage().clone(),
+        bundle.contract_version(),
+        bundle.bundle_hash(),
+        command.command_id(),
+        command.plan_hash(),
+    );
+    let mut built = Vec::with_capacity(values.len());
+    {
+        let mut entities = write.open_table(ENTITIES).expect("entities table");
+        let mut heads = write
+            .open_table(crate::layout::ENTITY_CHAIN_HEADS)
+            .expect("entity chain heads table");
+        for (ordinal, &value) in values.iter().enumerate() {
+            let entity = compiled_migration_entity_row(value);
+            let encoded = codec::encode_entity_record_v1(&entity).expect("encode migration entity");
+            entities
+                .insert(entity.target().key().as_bytes(), encoded.as_bytes())
+                .expect("insert migration entity");
+            let head = test_genesis_entity_head(&entity, CommitSequence::first(), ordinal);
+            let encoded_head = riffdb_storage_api::encode_entity_chain_head_v1(&head)
+                .expect("encode migration entity head");
+            heads
+                .insert(entity.target().key().as_bytes(), encoded_head.as_bytes())
+                .expect("insert migration entity head");
+            built.push(entity);
+        }
+    }
+    let refs: Vec<&StoredEntityRecordV1> = built.iter().collect();
+    let commit = history_commit(CommitSequence::first(), plan, &refs);
+    {
+        let mut commits_table = write.open_table(COMMITS).expect("commits");
+        let mut outcomes = write.open_table(IDEMPOTENCY).expect("idempotency");
+        let mut provenance_table = write.open_table(PROVENANCE).expect("provenance");
+        let key = keys::encode_application_sequence_key(commit.commit_sequence());
+        let encoded = codec::encode_commit_record_v1(&commit).expect("encode commit");
+        commits_table
+            .insert(key.as_slice(), encoded.as_bytes())
+            .expect("insert commit");
+        let identity = IdempotencyIdentity::new(
+            id,
+            Environment::new("test").expect("environment"),
+            TenantScope::Global,
+            commit.actor().principal_id().clone(),
+            commit.plan().contract_lineage().clone(),
+            commit.plan().command_id(),
+            IdempotencyKeyDigest::from_hmac_bytes(
+                DigestKeyId::new(1).expect("digest key"),
+                [0x31u8; 32],
+            ),
+        );
+        let outcome = StoredOutcomeV1::new(
+            identity.clone(),
+            commit.commit_sequence(),
+            commit.admission_request_id(),
+            commit.plan().clone(),
+            commit.canonical_input_hash(),
+            commit.actor().clone(),
+            commit.logical_time(),
+            compiled_migration_partition(1),
+            commit.partition_hash(),
+            commit.conflict_hashes().to_vec(),
+            commit.declared_outcome().clone(),
+            StoredAdmittedProvenanceClaimsV1::default(),
+            commit.provenance_id(),
+            commit.durability_mode(),
+        )
+        .expect("outcome");
+        let affected = commit
+            .entity_references()
+            .iter()
+            .map(|reference| {
+                AffectedEntityV1::from_stored_parts(
+                    reference.target().clone(),
+                    reference.entity_version(),
+                )
+            })
+            .collect();
+        let provenance = StoredProvenanceRecordV1::new(
+            commit.provenance_id(),
+            commit.commit_sequence(),
+            identity,
+            commit.admission_request_id(),
+            commit.plan().clone(),
+            commit.canonical_input_hash(),
+            commit.actor().clone(),
+            commit.logical_time(),
+            commit.partition_hash(),
+            commit.conflict_hashes().to_vec(),
+            commit.declared_outcome().outcome_id(),
+            affected,
+            commit.outbox_event_ids().to_vec(),
+            StoredAdmittedProvenanceClaimsV1::default(),
+        )
+        .expect("provenance");
+        let outcome_encoded = codec::encode_stored_outcome_v1(&outcome).expect("encode outcome");
+        let identity_key = outcome.identity().storage_key().expect("identity key");
+        outcomes
+            .insert(identity_key.as_bytes(), outcome_encoded.as_bytes())
+            .expect("insert outcome");
+        let provenance_encoded =
+            codec::encode_provenance_record_v1(&provenance).expect("encode provenance");
+        let provenance_key = keys::encode_provenance_key(commit.provenance_id());
+        provenance_table
+            .insert(provenance_key.as_slice(), provenance_encoded.as_bytes())
+            .expect("insert provenance");
+    }
+    let next = commit.commit_sequence().checked_next().expect("next seq");
+    let encoded_alloc =
+        codec::encode_application_sequence_allocator_v1(ApplicationSequenceAllocator::Next(next))
+            .expect("allocator");
+    write
+        .open_table(META)
+        .expect("meta")
+        .insert(META_APPLICATION_SEQUENCE, encoded_alloc.as_bytes())
+        .expect("update allocator");
 }
 
 fn compiled_migration_partition(value: u64) -> riffdb_types::PartitionKey {
@@ -1451,6 +1618,7 @@ fn migration_compare_mismatch_rolls_back_the_complete_catalog_batch() {
         .begin_write()
         .expect("seed migration transaction");
     {
+        seed_migration_entities(&write, id, &[1, 2]);
         let mut table = write
             .open_table(SECONDARY_INDEXES)
             .expect("secondary index table");

@@ -3039,10 +3039,13 @@ async fn finish_failure_with_link(
         // ADR-0205 Decision 7: preserve the terminal-audit append's exact cause
         // instead of replacing it with an unconditional subsystem cause.
         service.note_audit_failure_with_cause(begun.operation(), audit_failure.cause());
-        // Never rewrite a typed capacity rejection or non-retryable internal
-        // defect into retryable storage_unavailable: when a command triggers a
-        // coordinator stop, the terminal audit append fails for the same reason
-        // and rewriting it to Retry creates deterministic client crash loops.
+        // F-108: an already-durable or outcome-uncertain command MUST report
+        // `outcome_unknown` if its terminal audit fails; otherwise preserve
+        // typed capacity overload and non-retryable internal defects so a
+        // coordinator stop is never rewritten into a retryable loop.
+        if terminal.audit_failure_is_outcome_unknown() {
+            return PublicError::outcome_unknown().into();
+        }
         if is_capacity_overload(&failure)
             || failure
                 .public_error()
@@ -3050,11 +3053,7 @@ async fn finish_failure_with_link(
         {
             return failure;
         }
-        return if terminal.audit_failure_is_outcome_unknown() {
-            PublicError::outcome_unknown().into()
-        } else {
-            PublicError::storage_unavailable().into()
-        };
+        return PublicError::storage_unavailable().into();
     }
     failure
 }

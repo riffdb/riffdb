@@ -423,6 +423,9 @@ fn compile_metadata(
             })?;
         for term in &mut binding.order {
             term.direction.value = Direction::Ascending;
+            if let Some(placement) = &mut term.null_placement {
+                placement.value = riffdb_riffql_syntax::NullPlacement::First;
+            }
         }
         if let Some(take) = &mut binding.take {
             take.offset = None;

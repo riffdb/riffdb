@@ -45,8 +45,9 @@ Later messages use the closed update vocabulary:
   top-level collection.
 - `Reset`: a complete result after an outcome change or a diff that exceeds
   the patch bound.
-- `Checkpoint`: the result is unchanged, but the authoritative frontier and
-  cursor advanced.
+- `Checkpoint`: the result is unchanged, while either the authoritative
+  frontier and cursor advanced on unrelated commits or a periodic idle keepalive
+  (every 10 seconds without intervening commits) confirmed stream liveness.
 - `Terminal`: the watch is closed and carries no result payload.
 
 A patch key contains only the complete explicitly selected public key fields.

@@ -1,11 +1,11 @@
 ---
 adr: "0357"
 title: Request Level Idempotency Collision Rejection
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-18
-accepted: null
-acceptance: null
+accepted: 2026-11-19
+acceptance: "Delegated human approval (pre-release review remediation); exact text subject to pre-merge human review."
 requires: [ADR-0005]
 amends: []
 supersedes: []

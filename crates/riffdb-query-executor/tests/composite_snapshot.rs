@@ -1190,3 +1190,196 @@ fn report_only_board_scale_materialize_project_loop() {
         elapsed.as_nanos() as f64 / 450.0
     );
 }
+
+#[test]
+fn non_native_presence_null_placement_executes_and_paginates_without_integrity_error() {
+    let contract = r#"
+contract NullableOrder version 1 {
+  entity Item {
+    key (org_id: u64, item_id: u64)
+    field observed_at: optional<u64>
+    index by_observed (org_id, observed_at, item_id) presence(observed_at)
+  }
+  aggregate Items {
+    root Item
+    partition_by org_id
+    conflict_key (org_id, item_id)
+  }
+}
+"#;
+    let bundle = compile_contract_source(contract).expect("contract");
+    let catalog = SymbolicCatalog::from_bundle(&bundle).expect("catalog");
+
+    let asc_nulls_last = r#"
+query ItemsAscNullsLast($org_id: Item.org_id, $after: Cursor, $limit: Limit<10> = 2) {
+    many items from Item
+        where org_id == $org_id
+        order by observed_at asc nulls last, item_id asc
+        take $limit
+        after $after
+    return Found { items: items { item_id observed_at } }
+    outcomes Found
+}
+"#;
+    let desc_nulls_first = r#"
+query ItemsDescNullsFirst($org_id: Item.org_id, $after: Cursor, $limit: Limit<10> = 2) {
+    many items from Item
+        where org_id == $org_id
+        order by observed_at desc nulls first, item_id asc
+        take $limit
+        after $after
+    return Found { items: items { item_id observed_at } }
+    outcomes Found
+}
+"#;
+
+    // Physical Forward order on a Presence index is [NULL, 10, 20];
+    // Physical Reverse order is [20, 10, NULL].
+    struct PhysicalPresenceView {
+        physical_rows: Vec<QueryRow>,
+    }
+    impl QueryReadView for PhysicalPresenceView {
+        type Error = ();
+        fn fault(&self, _error: &Self::Error) -> riffdb_query_executor::QueryBackendFault {
+            riffdb_query_executor::QueryBackendFault::Unavailable
+        }
+        fn application_head(&self) -> u64 {
+            1
+        }
+        fn point(
+            &mut self,
+            _step: &QueryAccessStep,
+            _predicates: &[BoundPredicate],
+            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        ) -> Result<Option<QueryRow>, Self::Error> {
+            Err(())
+        }
+        fn dependent_point_batch(
+            &mut self,
+            _step: &QueryAccessStep,
+            _predicates: &[Vec<BoundPredicate>],
+            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
+            Err(())
+        }
+        fn scan(
+            &mut self,
+            _step: &QueryAccessStep,
+            _predicates: &[BoundPredicate],
+            limit: u64,
+            after: Option<&[u8]>,
+            _after_inclusive: bool,
+            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        ) -> Result<QueryScanPage, Self::Error> {
+            let start = after.map_or(0, |bytes| usize::from(bytes[0]));
+            let end = (start + usize::try_from(limit).unwrap_or(0)).min(self.physical_rows.len());
+            let slice = self.physical_rows[start..end].to_vec();
+            if end < self.physical_rows.len() {
+                QueryScanPage::continued(slice, 1, (end - start + 1) as u64, vec![end as u8])
+                    .ok_or(())
+            } else {
+                Ok(QueryScanPage::exact_end(slice, 1))
+            }
+        }
+        fn nearest(
+            &mut self,
+            _step: &QueryAccessStep,
+            _predicates: &[BoundPredicate],
+            _k: u32,
+            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        ) -> Result<QueryNearestPage, Self::Error> {
+            Err(())
+        }
+    }
+
+    let make_row = |id: u64, obs: CanonicalValue| {
+        row(
+            "Item",
+            [
+                ("org_id", CanonicalValue::U64(7)),
+                ("item_id", CanonicalValue::U64(id)),
+                ("observed_at", obs),
+            ],
+        )
+    };
+    let forward_physical = vec![
+        make_row(1, CanonicalValue::Null),
+        make_row(2, CanonicalValue::U64(10)),
+        make_row(3, CanonicalValue::U64(20)),
+    ];
+    let reverse_physical = vec![
+        make_row(3, CanonicalValue::U64(20)),
+        make_row(2, CanonicalValue::U64(10)),
+        make_row(1, CanonicalValue::Null),
+    ];
+
+    let params = QueryParameters::checked(BTreeMap::from([
+        ("org_id".to_owned(), CanonicalValue::U64(7)),
+        ("limit".to_owned(), CanonicalValue::U64(2)),
+    ]))
+    .expect("params");
+    let extract_ids = |snap: &riffdb_query_executor::QueryOwnedSnapshot| -> Vec<u64> {
+        let Some(QueryResultValue::Many(rows)) = snap.fields().get("items") else {
+            panic!("expected items");
+        };
+        rows.iter()
+            .map(|r| match r.field("item_id") {
+                Some(CanonicalValue::U64(id)) => *id,
+                other => panic!("expected u64 item_id, got {other:?}"),
+            })
+            .collect()
+    };
+
+    // F-156: asc nulls last -> logical order [10 (id 2), 20 (id 3), NULL (id 1)]
+    let asc_program =
+        compile_query(&parse_query(asc_nulls_last).expect("asc query"), &catalog).expect("asc");
+    let mut view = PhysicalPresenceView {
+        physical_rows: forward_physical.clone(),
+    };
+    let page1 = execute_page_in_snapshot(&asc_program, &params, None, &mut view).expect("page1");
+    assert_eq!(extract_ids(&page1), vec![2, 3]);
+    let cursor = QueryContinuation::checked(
+        "items".to_owned(),
+        page1
+            .continuation()
+            .expect("continuation for null tail")
+            .to_vec(),
+        page1.index_epochs().clone(),
+    )
+    .expect("continuation");
+    let mut view2 = PhysicalPresenceView {
+        physical_rows: forward_physical,
+    };
+    let page2 =
+        execute_page_in_snapshot(&asc_program, &params, Some(&cursor), &mut view2).expect("page2");
+    assert_eq!(extract_ids(&page2), vec![1]);
+    assert!(page2.continuation().is_none());
+
+    // F-156: desc nulls first -> logical order [NULL (id 1), 20 (id 3), 10 (id 2)]
+    let desc_program = compile_query(
+        &parse_query(desc_nulls_first).expect("desc query"),
+        &catalog,
+    )
+    .expect("desc");
+    let mut view3 = PhysicalPresenceView {
+        physical_rows: reverse_physical.clone(),
+    };
+    let page1 = execute_page_in_snapshot(&desc_program, &params, None, &mut view3).expect("page1");
+    assert_eq!(extract_ids(&page1), vec![1, 3]);
+    let cursor = QueryContinuation::checked(
+        "items".to_owned(),
+        page1
+            .continuation()
+            .expect("continuation for non-null tail")
+            .to_vec(),
+        page1.index_epochs().clone(),
+    )
+    .expect("continuation");
+    let mut view4 = PhysicalPresenceView {
+        physical_rows: reverse_physical,
+    };
+    let page2 =
+        execute_page_in_snapshot(&desc_program, &params, Some(&cursor), &mut view4).expect("page2");
+    assert_eq!(extract_ids(&page2), vec![2]);
+    assert!(page2.continuation().is_none());
+}

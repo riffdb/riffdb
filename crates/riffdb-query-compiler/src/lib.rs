@@ -919,6 +919,9 @@ fn rewrite_exact_metadata(document: &mut Document, exact_field: &str, needle_par
         // normalize this non-executable proof to an index-checkable direction.
         for term in &mut binding.order {
             term.direction.value = Direction::Ascending;
+            if let Some(placement) = &mut term.null_placement {
+                placement.value = NullPlacement::First;
+            }
         }
         if let Some(take) = &mut binding.take {
             take.offset = None;

@@ -615,13 +615,28 @@ impl TokenizedTextEpochs {
     ) -> Option<AdmittedTokenizedProvider> {
         match pinned {
             None => self.providers.back().cloned(),
-            Some((epoch, generation)) => self
-                .providers
-                .iter()
-                .find(|provider| {
-                    provider.frontier() == Some(epoch) && provider.generation() == generation
-                })
-                .cloned(),
+            Some((epoch, generation)) => {
+                let latest_unchanged = self.observed_unchanged_head;
+                let latest_idx = self.providers.len().saturating_sub(1);
+                self.providers
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, provider)| {
+                        if provider.generation() != generation {
+                            return false;
+                        }
+                        let Some(frontier) = provider.frontier() else {
+                            return false;
+                        };
+                        if frontier == epoch {
+                            return true;
+                        }
+                        *idx == latest_idx
+                            && latest_unchanged
+                                .is_some_and(|unchanged| epoch > frontier && epoch <= unchanged)
+                    })
+                    .map(|(_, provider)| provider.clone())
+            }
         }
     }
 
@@ -639,6 +654,7 @@ impl TokenizedTextEpochs {
 // metadata allocation and its accounting Arc need an additional admission.
 struct RetainedTokenizedEpoch {
     provider: AdmittedTokenizedProvider,
+    observed_epoch: CommitSequence,
     slot: CapturedProviderSlot<TokenizedTextSlot>,
     // Last: retained data and explicit capture pin drop before accounting.
     _charge: riffdb_types::exact_provider_budget_v1::SharedOwnershipCharge,
@@ -648,11 +664,7 @@ impl RetainedTokenizedEpoch {
     fn matches(&self, slot: &TokenizedTextSlot, request: &TokenizedTextProjectionRequest) -> bool {
         self.slot.owner.same_owner(&slot.owner)
             && self.slot.registration.matches(request)
-            && request.pinned_snapshot()
-                == self
-                    .provider
-                    .frontier()
-                    .map(|epoch| (epoch, self.provider.generation()))
+            && request.pinned_snapshot() == Some((self.observed_epoch, self.provider.generation()))
     }
 }
 
@@ -2147,7 +2159,9 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
         let provider_epoch = provider
             .frontier()
             .ok_or(ExactTextProjectionPortError::Integrity)?;
-        let negotiated_epoch = if request.pinned_snapshot().is_none() && fresh_at_head {
+        let negotiated_epoch = if let Some((pinned_epoch, _)) = request.pinned_snapshot() {
+            pinned_epoch
+        } else if fresh_at_head {
             head
         } else {
             provider_epoch
@@ -2234,6 +2248,7 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
                 riffdb_service::ProviderEpochLeaseV1::from_shared(
                     riffdb_types::OwnedCapacitySharedV1::new(RetainedTokenizedEpoch {
                         provider,
+                        observed_epoch: negotiated_epoch,
                         slot,
                         _charge: charge,
                     }),
@@ -2243,7 +2258,7 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
         Ok(ExactTextProjectionResult::new_tokenized(
             rows,
             u64::from(page.exact_total()),
-            page.epoch(),
+            negotiated_epoch,
             page.generation(),
             descriptor.digest(),
             self.history_incarnation,
@@ -3038,18 +3053,20 @@ fn rebuild_long_pattern_partition(
             .pin_admitted_v1(&runtime.ownership_graph.budget)
             .map_err(|_| RebuildFailure::Transient)?
             .read_provider_entity_partition_records_v1(&request, &runtime.ownership_graph.budget)
-            .map_err(|_| RebuildFailure::Transient)?;
+            .map_err(|error| map_provider_policy_admission_error(error, generation))?;
         if page.application_head() != FrontierPosition::AppliedThrough(expected_head) {
             return Err(RebuildFailure::Transient);
         }
         for item in page.records() {
             let record = item.value();
-            if records.len() >= pattern.bounds().rows() as usize
-                || records
-                    .insert(record.target().key().clone(), record.clone())
-                    .is_some()
-            {
+            if records.len() >= pattern.bounds().rows() as usize {
                 return Err(RebuildFailure::Capacity(generation));
+            }
+            if records
+                .insert(record.target().key().clone(), record.clone())
+                .is_some()
+            {
+                return Err(RebuildFailure::Integrity);
             }
         }
         let Some(next) = page.next_after().cloned() else {
@@ -5564,6 +5581,7 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
         )
         .unwrap();
         let retained = RetainedTokenizedEpoch {
+            observed_epoch: provider.frontier().unwrap(),
             provider,
             slot: CapturedProviderSlot::capture(&slot).unwrap(),
             _charge: budget

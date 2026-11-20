@@ -86,6 +86,12 @@ macro_rules! admitted_rebuild {
                     let maximum = report
                         .unshared_bytes()
                         .checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+                        .and_then(|bytes| {
+                            bytes.checked_add(
+                                ProviderAllocationOwner::<Self>::settlement_root_capacity_upper_bound()
+                                    .ok()?,
+                            )
+                        })
                         .ok_or(BudgetUnavailable)?;
                     drop(report);
                     drop(scratch);

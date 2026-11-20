@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -389,7 +390,21 @@ func DefaultIdempotencyKey(value string) string {
 	if value != "" {
 		return value
 	}
-	return fmt.Sprintf("riffdb-auto-%d-%d", time.Now().UnixNano(), nextSession.Add(1))
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("riffdb-auto-%d-%d", time.Now().UnixNano(), nextSession.Add(1))
+	}
+	ms := uint64(time.Now().UnixMilli())
+	raw[0] = byte(ms >> 40)
+	raw[1] = byte(ms >> 32)
+	raw[2] = byte(ms >> 24)
+	raw[3] = byte(ms >> 16)
+	raw[4] = byte(ms >> 8)
+	raw[5] = byte(ms)
+	raw[6] = (raw[6] & 0x0f) | 0x70
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
 }
 func TimestampFrom(value Instant) Value {
 	return Value{Type: "timestamp", Value: Timestamp{Seconds: strconv.FormatInt(value.Seconds, 10), Nanos: value.Nanos}}

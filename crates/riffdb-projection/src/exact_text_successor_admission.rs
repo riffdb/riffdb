@@ -43,6 +43,12 @@ impl ExactTextPartitionIndexV2 {
             report
                 .unshared_bytes()
                 .checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        ProviderAllocationOwner::<Self>::settlement_root_capacity_upper_bound()
+                            .ok()?,
+                    )
+                })
                 .ok_or(BudgetUnavailable)?
         } else {
             successor_maximum(
@@ -156,6 +162,12 @@ impl ExactTextPartitionIndexV3 {
             report
                 .unshared_bytes()
                 .checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        ProviderAllocationOwner::<Self>::settlement_root_capacity_upper_bound()
+                            .ok()?,
+                    )
+                })
                 .ok_or(BudgetUnavailable)?
         } else {
             filtered_successor_maximum(scratch.inspection_scope()?, self, mutations)

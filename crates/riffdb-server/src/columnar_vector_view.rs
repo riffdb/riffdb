@@ -66,46 +66,50 @@ pub(super) fn execute(
     let candidate_ceiling =
         production_vector_candidate_ceiling(observation.definition(), request.field());
     let page_limit = std::num::NonZeroU16::new(500).expect("fixed inspection bound is nonzero");
-    let max_pages = candidate_ceiling
-        .div_ceil(usize::from(page_limit.get()))
-        .max(1);
-    let mut after: Option<EntityKey> = None;
+    let target = riffdb_query_executor::VectorInspectionTargetV1::new(
+        request.lineage().clone(),
+        request.partition().clone(),
+        request.entity(),
+        request.field(),
+        None,
+        page_limit,
+    );
+    let evidence_pages =
+        riffdb_query_executor::QueryExecutionPort::inspect_vector_evidence_bounded(
+            executor,
+            &target,
+            candidate_ceiling,
+            request.row_policy().map(|policy| policy.as_ref()),
+        )
+        .map_err(map_vector_execution_error)?;
     let mut evidence_frontier: Option<CommitSequence> = None;
-    let mut total_stale_entities: u64 = 0;
+    let mut observed_stale_entities: Option<u64> = None;
     let mut all_candidates = BTreeSet::new();
     let mut current = BTreeSet::new();
     let mut retained_evidences = Vec::new();
     let mut saw_policy_admission = false;
     let mut reached_exact_end = false;
 
-    for _ in 0..max_pages {
-        let target = riffdb_query_executor::VectorInspectionTargetV1::new(
-            request.lineage().clone(),
-            request.partition().clone(),
-            request.entity(),
-            request.field(),
-            after.take(),
-            page_limit,
-        );
-        let evidence = riffdb_query_executor::QueryExecutionPort::inspect_vector_evidence(
-            executor,
-            &target,
-            request.row_policy().map(|policy| policy.as_ref()),
-        )
-        .map_err(map_vector_execution_error)?;
+    for evidence in evidence_pages {
         let Some(page_frontier) = evidence.frontier() else {
             return Err(VectorProjectionPortError::FreshnessUnsatisfied);
         };
         if let Some(expected) = evidence_frontier {
             if page_frontier != expected {
-                // Fail closed if an authoritative commit advanced between pages
-                // so we never mix evidence across snapshots.
                 return Err(VectorProjectionPortError::FreshnessUnsatisfied);
             }
         } else {
             evidence_frontier = Some(page_frontier);
         }
-        total_stale_entities = total_stale_entities.saturating_add(evidence.stale_entities());
+        // `evidence.stale_entities()` is the partition-wide stale count from the
+        // single snapshot; record it once instead of multiplying by page count (F-153).
+        if let Some(expected_stale) = observed_stale_entities {
+            if evidence.stale_entities() != expected_stale {
+                return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+            }
+        } else {
+            observed_stale_entities = Some(evidence.stale_entities());
+        }
         let mut page_keys = BTreeSet::new();
         for candidate in evidence.candidates() {
             let key = candidate.entity_key().clone();
@@ -127,7 +131,6 @@ pub(super) fn execute(
             return Err(VectorProjectionPortError::Integrity);
         }
         let exact_end = evidence.exact_end();
-        let next_cursor = evidence.continuation().cloned();
         if saw_policy_admission {
             retained_evidences.push(evidence);
         }
@@ -138,11 +141,9 @@ pub(super) fn execute(
             reached_exact_end = true;
             break;
         }
-        let Some(next) = next_cursor else {
-            return Err(VectorProjectionPortError::Integrity);
-        };
-        after = Some(next);
     }
+
+    let total_stale_entities = observed_stale_entities.unwrap_or(0);
 
     let Some(evidence_head) = evidence_frontier else {
         return Err(VectorProjectionPortError::FreshnessUnsatisfied);

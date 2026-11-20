@@ -42,6 +42,7 @@ fn migration_store_with_confirmation(
         })
         .collect::<Vec<_>>();
     {
+        seed_migration_entities(&write, id, &[1, 2]);
         let mut indexes = write.open_table(SECONDARY_INDEXES).unwrap();
         for (row, bytes) in rows.iter().zip(&before) {
             indexes

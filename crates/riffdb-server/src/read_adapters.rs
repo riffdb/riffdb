@@ -195,18 +195,35 @@ fn read_active_catalog_cached<R: CatalogRepository>(
     let mut cache = cache
         .write()
         .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
-    if let Some(snapshot) = cache.get(durable_pointer.as_ref(), durable_floor) {
+    let pointer_before = repository.read_active_catalog()?;
+    let floor_before = match pointer_before.as_ref() {
+        Some(pointer) => repository.read_serving_floor_version(pointer.lineage())?,
+        None => None,
+    };
+    if let Some(snapshot) = cache.get(pointer_before.as_ref(), floor_before) {
         return Ok(snapshot.map(|shared| ActiveCatalogSnapshot::clone(shared.as_ref())));
     }
     let snapshot = ActiveCatalogSnapshot::read(repository)?;
-    let observed_floor = match snapshot.as_ref() {
+    let pointer_after = repository.read_active_catalog()?;
+    let floor_after = match snapshot.as_ref() {
         Some(active) => repository.read_serving_floor_version(active.pointer().lineage())?,
         None => None,
     };
-    let pointer_after = repository.read_active_catalog()?;
-    if pointer_after.as_ref() == snapshot.as_ref().map(ActiveCatalogSnapshot::pointer) {
+    // F-168: an in-place serving-floor advance mutates the floor without
+    // changing the active pointer. Require both pointer and floor stability
+    // across `ActiveCatalogSnapshot::read` (plus snapshot agreement) before
+    // publishing to the cache.
+    let pointer_matches = pointer_before.as_ref()
+        == snapshot.as_ref().map(ActiveCatalogSnapshot::pointer)
+        && pointer_after.as_ref() == snapshot.as_ref().map(ActiveCatalogSnapshot::pointer);
+    let floor_matches = floor_before == floor_after
+        && snapshot.as_ref().is_none_or(|active| {
+            floor_after.unwrap_or_else(|| active.pointer().contract_version())
+                == active.serving_floor_version()
+        });
+    if pointer_matches && floor_matches {
         let published = snapshot.as_ref().map(|value| Arc::new(value.clone()));
-        cache.replace(published, observed_floor);
+        cache.replace(published, floor_after);
     }
     Ok(snapshot)
 }
@@ -1616,7 +1633,7 @@ fn read_reactive_event_window(
     .map_err(|_| AuthoritativeReadError::Integrity)?;
     let mut position = riffdb_catalog::EventReplayPosition::Initial { after };
     let mut selected = Vec::with_capacity(usize::from(limit));
-    let mut last_observed_upper = None;
+    let mut last_scanned_upper = None;
 
     for _ in 0..MAX_REACTIVE_EVENT_WINDOW_ROUTE_PAGES {
         let page = match stream.replay_page(storage, position, route_limit, history_incarnation) {
@@ -1639,27 +1656,38 @@ fn read_reactive_event_window(
             Err(error) => return Err(map_event_replay_error(error.kind())),
         };
         let observed_upper = page.observed_upper();
-        if observed_upper.is_some() {
-            last_observed_upper = observed_upper;
-        }
         let continuation = page.continuation();
+        if let Some(cont) = continuation {
+            // F-123: track only the last route actually scanned on this page,
+            // never the unscanned frozen partition tail (`observed_upper`).
+            last_scanned_upper = Some(cont.after());
+        } else {
+            // ExactEnd: the scan genuinely inspected every route up to the
+            // frozen partition frontier.
+            last_scanned_upper = observed_upper;
+        }
         for event in page.into_items() {
             if selected.len() == usize::from(limit) {
                 break;
             }
             selected.push(event);
         }
-        if selected.len() == usize::from(limit) || continuation.is_none() {
+        if continuation.is_none() {
             return AuthoritativeReactiveEventWindow::new(selected, observed_upper)
+                .ok_or(AuthoritativeReadError::Integrity);
+        }
+        if selected.len() == usize::from(limit) {
+            return AuthoritativeReactiveEventWindow::new(selected, None)
                 .ok_or(AuthoritativeReadError::Integrity);
         }
         position = riffdb_catalog::EventReplayPosition::Continue(
             continuation.ok_or(AuthoritativeReadError::Integrity)?,
         );
     }
-    // F-123: return the bounded scan progress (matching events found so far and
-    // the scanned upper bound) instead of discarding 256 pages with Unavailable.
-    AuthoritativeReactiveEventWindow::new(selected, last_observed_upper)
+    // F-123: return bounded scan progress using `last_scanned_upper` (the last
+    // actually scanned route key) so checkpoints advance only over the verified
+    // non-matching prefix and never skip matching events past page 256.
+    AuthoritativeReactiveEventWindow::new(selected, last_scanned_upper)
         .ok_or(AuthoritativeReadError::Integrity)
 }
 

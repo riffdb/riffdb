@@ -81,19 +81,19 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV1",
-        "e2f77b4765244f2bfb02e19b808b977f7d183375b96557ae4f3fe2a784e13e16",
+        "ad58a38c24a95af7e26f6c805b82b4cf14de7f069179ddd00fa3c6d1a92bc71f",
     ),
     (
         "riffdb.storage.v1.CapabilityTokenLookupV1",
-        "9a036d3d3e69eb2b02600cd9ac20722f855737e0a9f0e3f9af836a27c45ef0a0",
+        "61a81704fcef2ce524d481344081eedb6a5bc97650b9af0e79bf287298c01f45",
     ),
     (
         "riffdb.storage.v1.CapabilityBootstrapMarkerV1",
-        "272645dd41ac1b5821b508968120ae0240094956dca0534700241c4ef13553ef",
+        "84370570780cc1b96f130faeabd6df70ac52faa3e9a6c44e9491df7a59c98930",
     ),
     (
         "riffdb.storage.v1.CapabilityAdministrationAuditV1",
-        "f62793a4018c4c71f5740ac59a94fe2061525a97906418aa6ae4d425e0edbe69",
+        "b82f2ab639bcafc3908bb583bdd8b5a61ec975cb2dd4c60011fe4e3849847a94",
     ),
     (
         "riffdb.storage.v1.ServiceAuditRecordV1",
@@ -181,7 +181,7 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV2",
-        "2c272df752f4b06b213c507cfbc3cf8dd8d2aea86243d5691a1d1c159c1cacc1",
+        "9e237ec019f029755c309446394dbf3e1490ba699bcac632414aa388dbbbbf60",
     ),
     (
         "riffdb.storage.v1.StoredValidatedPrefixCheckpointV1",
@@ -309,11 +309,11 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV3",
-        "183591cb380017c0d3a88e3f79826f9ed55f6b74427965f9e3b1108d0c75ffc8",
+        "e98386c93a80c43998c634e669c3f6a97436d9fb9268cb351f429109ef67a51e",
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV4",
-        "c08ba0d37775c3038168215112c67f0d2383facd48c0ec9be40a4db2c5ade487",
+        "02a75385e0d826584a9457fd0376336a36330023e594c3fa867ae020926691b7",
     ),
     (
         "riffdb.storage.v1.StoredDurableEventV2",
@@ -321,7 +321,7 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV5",
-        "73c424dc844675828b20864d66db4c7769a907c54d8a918c986db0d7760cad26",
+        "6368c4999afa60d1f8470c293381a4c10710055bb2b3d85cadd57f8517b4f33c",
     ),
     (
         "riffdb.storage.v1.StoredApplicationExportOperationV1",
@@ -337,15 +337,15 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV6",
-        "736a878b90b593fda25c515cc4b5f758daddb76fefcf5bd7868d8ea6bc248630",
+        "b399d346b88bc1ff1d4a0cf7ced4f30a4e0198122605b5491f8c9cfeb9d4b87a",
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV7",
-        "9bccde62d7d63f5ca3777f5ad0a19709df572ed5977d6bbb94081dcddc4b8f13",
+        "e002e7b79aeae8981ad8cc101081ebeeebe00446c7ffd2df95dbb54c289917a3",
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV8",
-        "ff4fcbb031676932d6ab40e02b288e21fbb3c196034445c897f5170ff121aef9",
+        "af33449dcf687289918484349e27ae8e2c3d1a6f4926d87a03d7c5b758fc3406",
     ),
     (
         "riffdb.storage.v1.StoredVectorEvidenceV1",
@@ -552,19 +552,19 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV1",
-        "e2f77b4765244f2bfb02e19b808b977f7d183375b96557ae4f3fe2a784e13e16",
+        "ad58a38c24a95af7e26f6c805b82b4cf14de7f069179ddd00fa3c6d1a92bc71f",
     ),
     (
         "riffdb.storage.v1.CapabilityTokenLookupV1",
-        "9a036d3d3e69eb2b02600cd9ac20722f855737e0a9f0e3f9af836a27c45ef0a0",
+        "61a81704fcef2ce524d481344081eedb6a5bc97650b9af0e79bf287298c01f45",
     ),
     (
         "riffdb.storage.v1.CapabilityBootstrapMarkerV1",
-        "272645dd41ac1b5821b508968120ae0240094956dca0534700241c4ef13553ef",
+        "84370570780cc1b96f130faeabd6df70ac52faa3e9a6c44e9491df7a59c98930",
     ),
     (
         "riffdb.storage.v1.CapabilityAdministrationAuditV1",
-        "f62793a4018c4c71f5740ac59a94fe2061525a97906418aa6ae4d425e0edbe69",
+        "b82f2ab639bcafc3908bb583bdd8b5a61ec975cb2dd4c60011fe4e3849847a94",
     ),
     (
         "riffdb.storage.v1.ServiceAuditRecordV2",
@@ -628,7 +628,7 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV2",
-        "2c272df752f4b06b213c507cfbc3cf8dd8d2aea86243d5691a1d1c159c1cacc1",
+        "9e237ec019f029755c309446394dbf3e1490ba699bcac632414aa388dbbbbf60",
     ),
     (
         "riffdb.storage.v1.StoredRetentionWatermarkV1",
@@ -704,15 +704,15 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV3",
-        "183591cb380017c0d3a88e3f79826f9ed55f6b74427965f9e3b1108d0c75ffc8",
+        "e98386c93a80c43998c634e669c3f6a97436d9fb9268cb351f429109ef67a51e",
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV4",
-        "c08ba0d37775c3038168215112c67f0d2383facd48c0ec9be40a4db2c5ade487",
+        "02a75385e0d826584a9457fd0376336a36330023e594c3fa867ae020926691b7",
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV5",
-        "73c424dc844675828b20864d66db4c7769a907c54d8a918c986db0d7760cad26",
+        "6368c4999afa60d1f8470c293381a4c10710055bb2b3d85cadd57f8517b4f33c",
     ),
     (
         "riffdb.storage.v1.StoredApplicationExportOperationV1",
@@ -728,15 +728,15 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV6",
-        "736a878b90b593fda25c515cc4b5f758daddb76fefcf5bd7868d8ea6bc248630",
+        "b399d346b88bc1ff1d4a0cf7ced4f30a4e0198122605b5491f8c9cfeb9d4b87a",
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV7",
-        "9bccde62d7d63f5ca3777f5ad0a19709df572ed5977d6bbb94081dcddc4b8f13",
+        "e002e7b79aeae8981ad8cc101081ebeeebe00446c7ffd2df95dbb54c289917a3",
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV8",
-        "ff4fcbb031676932d6ab40e02b288e21fbb3c196034445c897f5170ff121aef9",
+        "af33449dcf687289918484349e27ae8e2c3d1a6f4926d87a03d7c5b758fc3406",
     ),
     (
         "riffdb.storage.v1.StoredRecordRegistryV2",

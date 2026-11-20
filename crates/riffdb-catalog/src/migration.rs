@@ -954,9 +954,33 @@ impl ValidatedMigrationPlan {
                 MigrationFinding::new(migration_finding_code::INVALID_ROW).entity(entity_id)
             })?;
         let parent_fields = self.materialize_parent_fields(&row, parent_entity)?;
+        // F-92: Migration expressions (`require`, `set`, `rekey`) compile enum
+        // literals against candidate symbols. Project `enum_maps` onto a
+        // separate parent-view copy so parent enum reads observe candidate
+        // variants while raw `parent_fields` stays intact for obsolete index
+        // derivation.
+        let mapped_parent_fields = if self.enum_maps.is_empty() {
+            None
+        } else {
+            let mut mapped_fields = parent_fields.fields().to_vec();
+            let mut any_mapped = false;
+            for (_, value) in &mut mapped_fields {
+                if apply_enum_maps(value, &self.enum_maps)? {
+                    any_mapped = true;
+                }
+            }
+            if any_mapped {
+                Some(CanonicalRecord::new(mapped_fields).map_err(|_| {
+                    MigrationFinding::new(migration_finding_code::INVALID_ROW).entity(entity_id)
+                })?)
+            } else {
+                None
+            }
+        };
+        let expression_parent_fields = mapped_parent_fields.as_ref().unwrap_or(&parent_fields);
         if let Some(requirements) = self.requirements.get(&entity_id) {
             let values = SchemaRowValues {
-                row: &parent_fields,
+                row: expression_parent_fields,
             };
             for predicate in requirements {
                 if !evaluate_predicate(predicate.arena(), predicate.result(), &values).map_err(
@@ -1031,7 +1055,7 @@ impl ValidatedMigrationPlan {
         }
         if let Some(fields) = self.set_fields.get(&entity_id) {
             let values = SchemaRowValues {
-                row: &parent_fields,
+                row: expression_parent_fields,
             };
             for (field, expression) in fields {
                 let value = evaluate_expression(expression.arena(), expression.result(), &values)
@@ -1066,7 +1090,7 @@ impl ValidatedMigrationPlan {
 
         let target = if let Some(components) = self.rekeys.get(&entity_id) {
             let values = SchemaRowValues {
-                row: &parent_fields,
+                row: expression_parent_fields,
             };
             let components = components
                 .iter()

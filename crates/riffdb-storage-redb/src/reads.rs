@@ -420,6 +420,20 @@ impl PartitionEventRouteReader for RedbOperationalPorts {
         &self,
         request: EventRouteScanRequestV1,
     ) -> Result<EventRouteScanV1, StorageError> {
+        let watermark = self.shared.retention_watermark();
+        if watermark > 0
+            && (request
+                .after()
+                .is_none_or(|after| after.commit_sequence().get() < watermark)
+                || request.inclusive_upper().is_some_and(|upper| {
+                    crate::retention::sequence_covered_by_watermark(
+                        upper.commit_sequence().get(),
+                        watermark,
+                    )
+                }))
+        {
+            return Err(StorageError::new(StorageErrorKind::HistoryPruned, None));
+        }
         let wanted = usize::from(request.limit().get().get());
         let (inclusive_upper, routes, mut has_more) = self.partition_event_route_page(
             request.partition_hash(),

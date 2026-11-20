@@ -11,7 +11,6 @@ spec:
   selector:
     matchLabels:
       {{- include "riffdb.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: server
   template:
     metadata:
       labels:

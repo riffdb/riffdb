@@ -339,6 +339,56 @@ impl ServiceHarness {
         Self::compose(read_mode, allow_read_commit, false, false, false, false)
     }
 
+    /// Variant of [`Self::new`] that persists the harness policy principal's
+    /// capability row in authoritative redb storage before catalog activation,
+    /// matching production deployments where the caller's capability exists in
+    /// `CAPABILITIES` during in-transaction deploy authorization (ADR-0369 D-10).
+    pub(crate) fn new_with_persisted_policy_capability(
+        read_mode: ReadCommitMode,
+        allow_read_commit: bool,
+    ) -> Self {
+        let mut harness = Self::compose(read_mode, allow_read_commit, false, false, false, false);
+        harness.recreate_database_with_persisted_policy_capability(allow_read_commit);
+        harness
+    }
+
+    fn recreate_database_with_persisted_policy_capability(&mut self, allow_read_commit: bool) {
+        self.stop_coordinator();
+        let principal = self.policy.principal();
+        let database = AuditDatabase::create_from_source_with_capability(
+            self.database.source.clone(),
+            Some(&principal),
+        );
+        let operational = database.open();
+        let coordinator = start_coordinator_with_capacity(operational, 8);
+        let composition = HarnessCompositionOptions {
+            fail_incident_source: false,
+            broad_operations: false,
+            workload_capacity: 8,
+            direct_empty_idempotency: false,
+            telemetry_override: None,
+            query_executor: None,
+            query_modules: None,
+            reactive_modules: None,
+            live_query_clock: None,
+        };
+        let _ = allow_read_commit;
+        let (service, pre_bootstrap) = Self::compose_service_for_coordinator(
+            &self.ports,
+            &self.policy,
+            &self.telemetry,
+            &self.health,
+            &self.deadline_scheduler,
+            &self.cursor_tokens,
+            &coordinator,
+            &composition,
+        );
+        self.service = service;
+        self.pre_bootstrap = pre_bootstrap;
+        self.coordinator = Some(coordinator);
+        self.database = database;
+    }
+
     pub(crate) fn command() -> Self {
         Self::compose(
             ReadCommitMode::ImmediateNotFound,
@@ -2135,6 +2185,13 @@ impl AuditDatabase {
     }
 
     fn create_from_source(source: String) -> Self {
+        Self::create_from_source_with_capability(source, None)
+    }
+
+    fn create_from_source_with_capability(
+        source: String,
+        persisted_principal: Option<&AuthenticatedPrincipal>,
+    ) -> Self {
         let scope = new_database_scope();
         let path = scope.path().join("database.redb");
         let mut store = RedbStore::open(&path).expect("create service harness database");
@@ -2149,6 +2206,74 @@ impl AuditDatabase {
         )
         .expect("validate budget contract");
         let mut ports = open_operational(store);
+        if let Some(principal) = persisted_principal {
+            use riffdb_storage_api::{
+                BootstrapDigestCandidatesV1, BootstrapServiceAuditStartV1,
+                CapabilityBootstrapAdministrationRepository, CapabilityBootstrapIntentV1,
+                CapabilityBootstrapResult, CapabilityRequestedRecordV1,
+            };
+            let bootstrap_grant = CapabilityGrantV1::new(
+                TenantScope::Global,
+                PartitionScopeV1::All,
+                CapabilityPermissionsV1::new(vec![
+                    CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::ReadHealth)
+                        .expect("read health permission"),
+                    CapabilityPermissionV1::unparameterized(
+                        CapabilityPermissionKindV1::AdministerCapabilities,
+                    )
+                    .expect("administer permission"),
+                    CapabilityPermissionV1::unparameterized(
+                        CapabilityPermissionKindV1::DeployContract,
+                    )
+                    .expect("deploy permission"),
+                ])
+                .expect("bootstrap permissions"),
+                Vec::new(),
+                NonZeroU16::new(100).expect("nonzero row limit"),
+                Vec::new(),
+            )
+            .expect("bootstrap grant");
+            let token_digest = riffdb_types::CapabilityTokenDigest::from_hmac_bytes(
+                riffdb_types::DigestKeyId::new(1).expect("digest key id"),
+                [0x5au8; 32],
+            );
+            let bootstrap_intent = CapabilityBootstrapIntentV1::new(
+                principal.capability_id(),
+                CapabilityRequestedRecordV1::new(
+                    database_id(),
+                    environment(),
+                    principal.principal_id().clone(),
+                    principal.actor_kind(),
+                    NonZeroU32::new(1_000).expect("nonzero lifetime"),
+                    vec![audience()],
+                    bootstrap_grant,
+                )
+                .expect("requested bootstrap record"),
+                BootstrapDigestCandidatesV1::new(vec![token_digest], token_digest)
+                    .expect("bootstrap digest candidates"),
+                timestamp(BASE_SECONDS),
+                timestamp(BASE_SECONDS + 1_000),
+                BootstrapServiceAuditStartV1::new(
+                    request_id(0x60),
+                    timestamp(BASE_SECONDS),
+                    ServiceIngressKindV1::Grpc,
+                    ServiceAuditTargetsV1::new([ServiceAuditTargetV1::Capability(
+                        principal.capability_id(),
+                    )])
+                    .expect("bootstrap target"),
+                    None,
+                )
+                .expect("bootstrap audit start"),
+            )
+            .expect("bootstrap intent");
+            let created = ports
+                .bootstrap_capability(&bootstrap_intent)
+                .expect("bootstrap harness policy capability");
+            assert!(matches!(
+                created,
+                CapabilityBootstrapResult::BootstrapCreated { .. }
+            ));
+        }
         let stored_bundle = checked_bundle.to_stored().expect("encode budget bundle");
         let activation = ports
             .activate_catalog(&CatalogActivationIntentV1::new(

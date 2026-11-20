@@ -510,6 +510,7 @@ async fn start_saga_with_version_impl(
             (StartSagaDisposition::Admitted, *admitted)
         }
         SagaAdmissionStorageOutcomeV1::Replayed(existing) => {
+            authorize_existing_saga(&service, context, &existing).await?;
             (StartSagaDisposition::Replayed, *existing)
         }
         SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(_)
@@ -767,15 +768,41 @@ async fn resume_saga_impl(
 
     authorize_existing_saga(&service, context, &current).await?;
     let now = sample_logical_now(context.principal());
-    let fresh_authority = SagaRetainedAuthorityV1::new(
-        context.principal().capability_id(),
-        context.principal().capability_revision(),
-        context.principal().principal_id().clone(),
-        context.principal().actor_kind(),
-        context.principal().audience().clone(),
-        context.principal().tenant_scope().clone(),
-        context.principal().authenticated_at(),
+    let same_owner =
+        context.principal().principal_id() == current.retained_authority().principal_id();
+    let both_unscoped = matches!(
+        context.principal().tenant_scope(),
+        riffdb_types::TenantScope::Global
+    ) && matches!(
+        current.retained_authority().tenant_scope(),
+        riffdb_types::TenantScope::Global
     );
+    // F-76: never let a different principal widen a scoped owner's
+    // `retained_authority` or lock out a scoped owner. Unscoped orchestrator
+    // handoff is allowed only when both principals are unscoped (`Global`) and
+    // the saga is `BlockedAuthority`; non-owner resumes on other states keep
+    // the original `retained_authority`.
+    if !same_owner
+        && !both_unscoped
+        && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority
+    {
+        return Err(PublicError::authorization_denied().into());
+    }
+    let next_authority = if same_owner
+        || (both_unscoped && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority)
+    {
+        SagaRetainedAuthorityV1::new(
+            context.principal().capability_id(),
+            context.principal().capability_revision(),
+            context.principal().principal_id().clone(),
+            context.principal().actor_kind(),
+            context.principal().audience().clone(),
+            context.principal().tenant_scope().clone(),
+            context.principal().authenticated_at(),
+        )
+    } else {
+        current.retained_authority().clone()
+    };
 
     for _ in 0..8 {
         // A known failed compensation cannot be retried under a new command
@@ -821,7 +848,7 @@ async fn resume_saga_impl(
             current.delegated_actor_id().clone(),
             current.partition_hash(),
             current.caller_idempotency_key().clone(),
-            fresh_authority.clone(),
+            next_authority.clone(),
             next_revision,
             next_fencing,
             next_status,

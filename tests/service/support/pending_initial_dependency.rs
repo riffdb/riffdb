@@ -67,7 +67,10 @@ impl PendingInitialDependency {
     ) -> Result<Vec<StoredServiceAuditRecordV1>, StorageError> {
         if !self.ready.load(Ordering::SeqCst) || self.fail_appends.load(Ordering::SeqCst) {
             self.refused_appends.fetch_add(1, Ordering::SeqCst);
-            return Err(StorageError::new(StorageErrorKind::Unavailable, None));
+            return Err(StorageError::new(
+                StorageErrorKind::CommitStatusUnknown,
+                None,
+            ));
         }
         assert!(!intents.is_empty() && intents.len() <= 2);
         let mut records = self.records.lock().unwrap();

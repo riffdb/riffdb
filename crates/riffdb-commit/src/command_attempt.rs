@@ -2008,11 +2008,13 @@ fn terminal_invocation_mismatch(
     found: &StoredAdmissionStateV1,
 ) -> bool {
     let pending = state.commit_context.pending();
-    let (plan, input_hash, causation, matches_input_facts) = match found {
+    let (plan, input_hash, causation, actor_and_claims_match, matches_input_facts) = match found {
         StoredAdmissionStateV1::StoredOutcome(outcome) => (
             outcome.plan(),
             outcome.canonical_input_hash(),
             outcome.causation(),
+            outcome.actor() == pending.actor()
+                && outcome.admitted_claims() == pending.provenance_claims(),
             outcome.partition_key() == pending.partition_key()
                 && outcome.partition_hash() == state.commit_context.partition_hash()
                 && outcome.conflict_hashes() == state.commit_context.conflict_hashes(),
@@ -2023,6 +2025,8 @@ fn terminal_invocation_mismatch(
                 failed.plan(),
                 failed.canonical_input_hash(),
                 failed.causation(),
+                failed.actor() == pending.actor()
+                    && failed.provenance_claims() == pending.provenance_claims(),
                 failed.partition_key() == pending.partition_key(),
             )
         }
@@ -2031,7 +2035,8 @@ fn terminal_invocation_mismatch(
     state.lookup_candidates.contains(found.identity())
         && plan == pending.plan()
         && (input_hash != pending.canonical_input_hash()
-            || (matches_input_facts && causation != pending.causation()))
+            || (matches_input_facts
+                && (causation != pending.causation() || !actor_and_claims_match)))
 }
 
 fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttempts) -> bool {
@@ -2042,6 +2047,8 @@ fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttemp
     state.lookup_candidates.contains(outcome.identity())
         && outcome.plan() == pending.plan()
         && outcome.canonical_input_hash() == pending.canonical_input_hash()
+        && outcome.actor() == pending.actor()
+        && outcome.admitted_claims() == pending.provenance_claims()
         && outcome.partition_key() == pending.partition_key()
         && outcome.partition_hash() == state.commit_context.partition_hash()
         && outcome.conflict_hashes() == state.commit_context.conflict_hashes()
@@ -2061,6 +2068,8 @@ fn failure_matches_state(
         .contains(failure.pending().identity())
         && failure.pending().plan() == pending.plan()
         && failure.pending().canonical_input_hash() == pending.canonical_input_hash()
+        && failure.pending().actor() == pending.actor()
+        && failure.pending().provenance_claims() == pending.provenance_claims()
         && failure.pending().partition_key() == pending.partition_key()
         && failure.pending().causation() == pending.causation()
 }

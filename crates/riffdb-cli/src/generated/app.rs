@@ -14190,11 +14190,11 @@ async fn capability_command(
                 }
                 match inventory_entry_to_create_request(&entry, new_capability_id.to_vec()) {
                     Ok(req) => req,
-                    Err(()) => {
+                    Err(message) => {
                         return local_error(
                             CommandIdentity::CapabilityRotate,
                             "capability_inventory_unavailable",
-                            "source capability grant requires --request or --database-path for parameterized permissions",
+                            message,
                         );
                     }
                 }
@@ -14243,10 +14243,24 @@ async fn capability_command(
             match (&disposition, token) {
                 (NormalCreateDisposition::Created(transition), Some(token)) => {
                     if replace_normal_token(&credential_output, token).is_err() {
-                        return local_error(
+                        let id = transition
+                            .identity
+                            .as_ref()
+                            .and_then(|ident| {
+                                <[u8; 16]>::try_from(ident.capability_id.as_slice()).ok()
+                            })
+                            .and_then(|bytes| CapabilityId::from_bytes(bytes).ok())
+                            .map(|id| id.to_string());
+                        return crate::output::local_error_with(
                             CommandIdentity::CapabilityRotate,
+                            &serde_json::json!({
+                                "code": "credential_retention_failed",
+                                "message": "credential retention failed",
+                                "created_capability_id": id,
+                            }),
                             "credential_retention_failed",
                             "credential retention failed",
+                            2,
                         );
                     }
                     let inventory_path = default_create_inventory_path(
@@ -14374,26 +14388,36 @@ fn stored_inspection_to_create_request(
 fn inventory_entry_to_create_request(
     entry: &OperatorCapabilityInventoryEntry,
     capability_id: Vec<u8>,
-) -> Result<v1::CreateCapabilityRequest, ()> {
+) -> Result<v1::CreateCapabilityRequest, &'static str> {
     // Refuse inventory-only rotation unless the inventory explicitly proved
     // global tenant scope and all-partition scope (F-181), so scoped
     // capabilities are never silently widened.
+    if entry.tenant_scope_global.is_none() || entry.partition_scope_all.is_none() {
+        return Err(
+            "inventory entry is missing explicit tenant/partition scope metadata; pass --request or --database-path to rotate safely",
+        );
+    }
+    if entry.tenant_scope_global != Some(true) || entry.partition_scope_all != Some(true) {
+        return Err(
+            "source capability has narrowed tenant or partition scope; pass --request or --database-path to preserve scope during rotation",
+        );
+    }
     if entry.field_visibility_count > 0
         || entry.approval_required_count > 0
         || entry.row_policy_count > 0
         || entry.export_application_count > 0
         || entry.reimport_granted
         || entry.vector_inspection_target_count > 0
-        || entry.tenant_scope_global != Some(true)
-        || entry.partition_scope_all != Some(true)
     {
-        return Err(());
+        return Err(
+            "source capability grant requires --request or --database-path for parameterized permissions",
+        );
     }
     let actor_kind = match entry.actor_kind.as_str() {
         "human" => v1::ActorKind::Human as i32,
         "agent" => v1::ActorKind::Agent as i32,
         "service" => v1::ActorKind::Service as i32,
-        _ => return Err(()),
+        _ => return Err("source capability inventory entry has an unknown actor kind"),
     };
     let mut permissions = Vec::with_capacity(entry.permissions.len());
     for label in &entry.permissions {
@@ -14418,7 +14442,11 @@ fn inventory_entry_to_create_request(
             "inspect_vector_state" => Permission::InspectVectorState(v1::Unit {}),
             "replicate_changelog" => Permission::ReplicateChangelog(v1::Unit {}),
             "fence_replication_primary" => Permission::FenceReplicationPrimary(v1::Unit {}),
-            _ => return Err(()),
+            _ => {
+                return Err(
+                    "source capability grant requires --request or --database-path for parameterized permissions",
+                );
+            }
         };
         permissions.push(v1::CapabilityPermission {
             permission: Some(perm),

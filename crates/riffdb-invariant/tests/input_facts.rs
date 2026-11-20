@@ -123,7 +123,7 @@ fn collection_facts_expand_only_the_compiler_owned_template_in_submitted_order()
     .expect("duplicate input");
     assert!(matches!(
         derive_input_command_facts(plan, duplicate),
-        Err(EvaluationError::Integrity)
+        Err(EvaluationError::InvalidInput)
     ));
 }
 

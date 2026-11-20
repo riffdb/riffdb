@@ -23,7 +23,7 @@ def _compact_tag(value: object, tag: str, keys: frozenset[str]) -> dict[str, obj
 CONTRACT_LINEAGE: Final[str] = "AdapterOperationalConformance"
 CONTRACT_VERSION: Final[int] = 1
 CONTRACT_BUNDLE_HASH: Final[str] = "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572"
-QUERY_MODULE_HASH: Final[str] = "b937025172686fd781445497a05efceb7111d22f4d923a268bccd9b430713e17"
+QUERY_MODULE_HASH: Final[str] = "62b72852c42c46d5e3cac959886d4d06e3cb7b4088171a7f3d87c143c59ab613"
 
 class AuthSessionState(StrEnum):
     AUTH_ACTIVE = "AuthActive"
@@ -321,7 +321,7 @@ class GetAuthSessionMissing:
 
 GetAuthSessionResult: TypeAlias = GetAuthSessionFound | GetAuthSessionMissing
 
-INVENTORY_BY_OBSERVED_ASC_NULLS_LAST_QUERY_PLAN_HASH: Final[str] = "30df8c9ed525746e1e942a54d5ec396d9192f5137033d697f541bfac6a7d7d55"
+INVENTORY_BY_OBSERVED_ASC_NULLS_LAST_QUERY_PLAN_HASH: Final[str] = "53d6bb8cb94488213b57ab22dbcdac376b0d739edd9bcaeb9a32d1885cecdb33"
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryByObservedAscNullsLastParams:
@@ -423,7 +423,7 @@ class InventoryBySubtitleAscNullsFirstFound:
 
 InventoryBySubtitleAscNullsFirstResult: TypeAlias = InventoryBySubtitleAscNullsFirstFound
 
-INVENTORY_BY_SUBTITLE_DESC_NULLS_LAST_QUERY_PLAN_HASH: Final[str] = "72b887d48f19159f245aa6bd83418d78d42b4965939dbd1803f8efdbfb3a05c6"
+INVENTORY_BY_SUBTITLE_DESC_NULLS_LAST_QUERY_PLAN_HASH: Final[str] = "e1567b78cc2bc794b52edb9797db696b1b4288ff5ffc7b4e13367b11e4f537bd"
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InventoryBySubtitleDescNullsLastParams:

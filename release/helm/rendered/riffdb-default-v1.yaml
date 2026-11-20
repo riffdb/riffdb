@@ -248,7 +248,6 @@ spec:
     matchLabels:
       app.kubernetes.io/name: riffdb
       app.kubernetes.io/instance: riffdb
-      app.kubernetes.io/component: server
   template:
     metadata:
       labels:

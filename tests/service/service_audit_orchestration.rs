@@ -574,7 +574,10 @@ fn known_command_and_control_plane_replays_keep_the_exact_succeeded_link() {
             assert_eq!(records[1].link(), expected_command_link);
         }
 
-        let mut deployment = ServiceHarness::new(ReadCommitMode::ImmediateNotFound, true);
+        let mut deployment = ServiceHarness::new_with_persisted_policy_capability(
+            ReadCommitMode::ImmediateNotFound,
+            true,
+        );
         for request_seed in [0xd2, 0xd3] {
             let (context, _cancellation) = deployment.context(request_seed);
             let result = deployment
@@ -654,7 +657,10 @@ fn candidate_preview_is_authorized_read_only_and_never_prepares_deployment() {
 #[test]
 fn exact_already_active_retry_recovers_success_without_second_activation() {
     run_async(async move {
-        let mut harness = ServiceHarness::new(ReadCommitMode::ImmediateNotFound, true);
+        let mut harness = ServiceHarness::new_with_persisted_policy_capability(
+            ReadCommitMode::ImmediateNotFound,
+            true,
+        );
         let (context, _cancellation) = harness.context(0xd6);
         let result = harness
             .service

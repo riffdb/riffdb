@@ -3846,10 +3846,18 @@ pub(crate) fn stage_command_service_audit_group_in_write(
             service_lifecycle_in_access(access, terminal.request_id(), sequences)?
         };
         match (transition, lifecycle) {
-            (CommandServiceAuditTransitionV1::StartedAndTerminal { started, terminal }, None) => {
-                if started.timestamp() > terminal.timestamp() {
-                    return Err(storage_error(StorageErrorKind::InvariantViolation));
-                }
+            (CommandServiceAuditTransitionV1::StartedAndTerminal { started, terminal }, None)
+                if started.request_id() == terminal.request_id()
+                    && started.operation() == terminal.operation()
+                    && started.principal() == terminal.principal()
+                    && started.ingress() == terminal.ingress()
+                    && started.targets() == terminal.targets()
+                    && started.approval_id() == terminal.approval_id()
+                    && started.principal().is_some()
+                    && started.phase() == ServiceAuditPhaseV1::Started
+                    && started.link() == ServiceAuditLinkV1::None
+                    && terminal.phase() == ServiceAuditPhaseV1::Succeeded =>
+            {
                 prior_starts.push(None);
             }
             (
@@ -3865,7 +3873,7 @@ pub(crate) fn stage_command_service_audit_group_in_write(
                 && started.targets() == terminal.targets()
                 && started.approval_id() == terminal.approval_id()
                 && started.principal().is_some()
-                && started.timestamp() <= terminal.timestamp() =>
+                && terminal.phase() == ServiceAuditPhaseV1::Succeeded =>
             {
                 prior_starts.push(Some(started));
             }

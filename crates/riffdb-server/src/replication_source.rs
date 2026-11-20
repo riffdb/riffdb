@@ -229,6 +229,13 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     _permit: permit,
                 }) as Box<dyn ReplicationItemSource>);
             }
+            if self
+                .lease_tracker
+                .as_ref()
+                .is_some_and(|tracker| tracker.is_permanently_fenced())
+            {
+                return Err(ReplicationFailure::Unavailable);
+            }
             let negotiated_catalog_version = handshake.effective_catalog_version();
             let cursor = bounded_read(Arc::clone(&permit), move || {
                 ChangelogFrameCursorV3::open(pin.as_ref(), handshake)
@@ -268,6 +275,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 pending: FrameBatch::default(),
                 expires,
                 idle_limit,
+                lease_tracker: self.lease_tracker.clone(),
                 negotiated_catalog_version,
                 permit,
             }) as Box<dyn ReplicationItemSource>)
@@ -312,6 +320,7 @@ struct PublishedFrames {
     pending: FrameBatch,
     expires: tokio::time::Instant,
     idle_limit: Duration,
+    lease_tracker: Option<Arc<PrimaryQuorumLeaseTracker>>,
     negotiated_catalog_version: u32,
     permit: Arc<OwnedSemaphorePermit>,
 }
@@ -324,6 +333,13 @@ impl ReplicationItemSource for PublishedFrames {
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
         Box::pin(async move {
             loop {
+                if self
+                    .lease_tracker
+                    .as_ref()
+                    .is_some_and(|tracker| tracker.is_permanently_fenced())
+                {
+                    return Err(ReplicationFailure::Unavailable);
+                }
                 if tokio::time::Instant::now() >= self.expires {
                     return Ok(None);
                 }
@@ -391,6 +407,13 @@ impl ReplicationItemSource for PublishedFrames {
                 {
                     Ok(result) => result.map_err(ReplicationFailure::Source)?,
                     Err(_) => {
+                        if self
+                            .lease_tracker
+                            .as_ref()
+                            .is_some_and(|tracker| tracker.is_permanently_fenced())
+                        {
+                            return Err(ReplicationFailure::Unavailable);
+                        }
                         return Ok(None);
                     }
                 };

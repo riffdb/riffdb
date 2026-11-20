@@ -412,174 +412,49 @@ impl QueryExecutionPort for RedbOperationalPorts {
         target: &VectorInspectionTargetV1,
         policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     ) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
-        let lower_target = VectorObservationTargetV1::new(
-            target.lineage().clone(),
-            target.partition().clone(),
-            target.entity(),
-            target.field(),
-        );
-        if target
-            .after()
-            .is_some_and(|after| after.entity_type_id() != target.entity())
-        {
-            return Err(QueryExecutionError::InvalidProgram);
-        }
         let transaction = self
             .begin_composite_read()
             .map_err(map_storage_query_error)?;
-        let frontier = transaction
-            .application_frontier()
-            .map_err(map_storage_query_error)?;
-        let observation_key = encode_vector_observation_key(&lower_target)
-            .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-        let observation = transaction
-            .read_value(JournalTable::VectorObservations, &observation_key)
-            .map_err(map_storage_query_error)?
-            .map(|bytes| {
-                decode_vector_observation_v1(&bytes)
-                    .map(|decoded| decoded.into_parts().0)
-                    .map_err(map_storage_query_error)
-            })
-            .transpose()?;
-        if observation
-            .as_ref()
-            .is_some_and(|observation| observation.target() != &lower_target)
-        {
-            return Err(QueryExecutionError::BackendIntegrity);
-        }
+        inspect_vector_evidence_in_transaction(&transaction, target, policy)
+    }
 
-        let prefix = encode_vector_evidence_index_prefix(&lower_target)
-            .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-        let upper = exclusive_prefix_end(&prefix).ok_or(QueryExecutionError::BackendIntegrity)?;
-        let start = target
-            .after()
-            .map_or_else(
-                || Ok(prefix.clone()),
-                |after| encode_vector_evidence_index_key(&lower_target, after),
-            )
-            .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-        let limit = usize::from(target.limit().get());
-        let rows = transaction
-            .read_range(
-                JournalTable::VectorEvidenceIndex,
-                &start,
-                &upper,
-                limit.saturating_add(2),
-            )
+    fn inspect_vector_evidence_bounded(
+        &self,
+        target: &VectorInspectionTargetV1,
+        max_candidates: usize,
+        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    ) -> Result<Vec<VectorInspectionSnapshotV1>, QueryExecutionError> {
+        let transaction = self
+            .begin_composite_read()
             .map_err(map_storage_query_error)?;
-        let mut candidates = Vec::with_capacity(limit);
-        let mut more = false;
-        for (key, value) in rows {
-            let (decoded_target, entity_key) = decode_vector_evidence_index_key(&key)
-                .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-            if target.after().is_some_and(|after| after == &entity_key) {
-                continue;
-            }
-            if candidates.len() == limit {
-                more = true;
+        let page_limit = usize::from(target.limit().get());
+        let max_pages = max_candidates.div_ceil(page_limit.max(1)).max(1);
+        let mut after = target.after().cloned();
+        let mut pages = Vec::with_capacity(max_pages.min(16));
+        let mut total_candidates = 0usize;
+        for _ in 0..max_pages {
+            let page_target = VectorInspectionTargetV1::new(
+                target.lineage().clone(),
+                target.partition().clone(),
+                target.entity(),
+                target.field(),
+                after.take(),
+                target.limit(),
+            );
+            let page = inspect_vector_evidence_in_transaction(&transaction, &page_target, policy)?;
+            let exact_end = page.exact_end();
+            let next = page.continuation().cloned();
+            total_candidates = total_candidates.saturating_add(page.candidates().len());
+            pages.push(page);
+            if exact_end || total_candidates > max_candidates {
                 break;
             }
-            let entry = decode_vector_evidence_index_v1(&value)
-                .map_err(map_storage_query_error)?
-                .into_parts()
-                .0;
-            if decoded_target != lower_target
-                || entry.target() != &lower_target
-                || entry.entity_key() != &entity_key
-            {
+            let Some(next) = next else {
                 return Err(QueryExecutionError::BackendIntegrity);
-            }
-            candidates.push(VectorInspectionCandidateV1::new(
-                entity_key,
-                entry.newest_source_write(),
-                entry
-                    .embedding_write()
-                    .map(|write| (write.sequence(), write.metadata().clone())),
-            ));
+            };
+            after = Some(next);
         }
-        let continuation = more.then(|| {
-            candidates
-                .last()
-                .expect("non-exact bounded vector page is nonempty")
-                .entity_key()
-                .clone()
-        });
-        let admission = match policy {
-            Some(policy) => {
-                let mut relationship_cache = BTreeMap::new();
-                let mut observations = Vec::with_capacity(candidates.len());
-                for candidate in &candidates {
-                    let key = candidate.entity_key();
-                    let entity_target = EntityTarget::new(target.entity(), key.clone())
-                        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-                    let Some(encoded) = transaction
-                        .read_value(JournalTable::Entities, encode_entity_key(key))
-                        .map_err(map_storage_query_error)?
-                    else {
-                        observations
-                            .push(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
-                        continue;
-                    };
-                    let record = decode_entity_record_v1(&encoded)
-                        .map_err(map_storage_query_error)?
-                        .into_parts()
-                        .0;
-                    if record.target() != &entity_target {
-                        return Err(QueryExecutionError::BackendIntegrity);
-                    }
-                    let lookups = policy
-                        .relationship_lookups(target.entity(), record.fields())
-                        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-                    let evidence = lookups
-                        .into_iter()
-                        .map(|lookup| {
-                            cached_authoritative_indexed_relationship_exists(
-                                &transaction,
-                                &mut relationship_cache,
-                                lookup,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(map_storage_query_error)?;
-                    observations.push(ProjectedPolicyCandidateObservationV1::current(
-                        key.clone(),
-                        record.fields().clone(),
-                        evidence,
-                    ));
-                }
-                Some(
-                    policy
-                        .authorize_projected_candidates(target.entity(), observations)
-                        .map_err(|_| QueryExecutionError::BackendIntegrity)?,
-                )
-            }
-            None => None,
-        };
-        let (total_entities, stale_entities, model_counts, revision) = observation.map_or_else(
-            || (0, 0, BTreeMap::new(), None),
-            |observation| {
-                (
-                    observation.total_entities(),
-                    observation.source_stale_entities(),
-                    observation
-                        .model_counts()
-                        .map(|(metadata, count)| (metadata.clone(), count))
-                        .collect(),
-                    Some(observation.revision()),
-                )
-            },
-        );
-        Ok(VectorInspectionSnapshotV1::new(
-            total_entities,
-            stale_entities,
-            model_counts,
-            revision,
-            frontier,
-            candidates,
-            continuation,
-            !more,
-            admission,
-        ))
+        Ok(pages)
     }
 
     fn execute_operational_query_page(
@@ -703,6 +578,177 @@ impl QueryExecutionPort for RedbOperationalPorts {
             batches,
         )
     }
+}
+
+fn inspect_vector_evidence_in_transaction(
+    transaction: &RedbReadAccess,
+    target: &VectorInspectionTargetV1,
+    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
+    let lower_target = VectorObservationTargetV1::new(
+        target.lineage().clone(),
+        target.partition().clone(),
+        target.entity(),
+        target.field(),
+    );
+    if target
+        .after()
+        .is_some_and(|after| after.entity_type_id() != target.entity())
+    {
+        return Err(QueryExecutionError::InvalidProgram);
+    }
+    let frontier = transaction
+        .application_frontier()
+        .map_err(map_storage_query_error)?;
+    let observation_key = encode_vector_observation_key(&lower_target)
+        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+    let observation = transaction
+        .read_value(JournalTable::VectorObservations, &observation_key)
+        .map_err(map_storage_query_error)?
+        .map(|bytes| {
+            decode_vector_observation_v1(&bytes)
+                .map(|decoded| decoded.into_parts().0)
+                .map_err(map_storage_query_error)
+        })
+        .transpose()?;
+    if observation
+        .as_ref()
+        .is_some_and(|observation| observation.target() != &lower_target)
+    {
+        return Err(QueryExecutionError::BackendIntegrity);
+    }
+
+    let prefix = encode_vector_evidence_index_prefix(&lower_target)
+        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+    let upper = exclusive_prefix_end(&prefix).ok_or(QueryExecutionError::BackendIntegrity)?;
+    let start = target
+        .after()
+        .map_or_else(
+            || Ok(prefix.clone()),
+            |after| encode_vector_evidence_index_key(&lower_target, after),
+        )
+        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+    let limit = usize::from(target.limit().get());
+    let rows = transaction
+        .read_range(
+            JournalTable::VectorEvidenceIndex,
+            &start,
+            &upper,
+            limit.saturating_add(2),
+        )
+        .map_err(map_storage_query_error)?;
+    let mut candidates = Vec::with_capacity(limit);
+    let mut more = false;
+    for (key, value) in rows {
+        let (decoded_target, entity_key) = decode_vector_evidence_index_key(&key)
+            .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+        if target.after().is_some_and(|after| after == &entity_key) {
+            continue;
+        }
+        if candidates.len() == limit {
+            more = true;
+            break;
+        }
+        let entry = decode_vector_evidence_index_v1(&value)
+            .map_err(map_storage_query_error)?
+            .into_parts()
+            .0;
+        if decoded_target != lower_target
+            || entry.target() != &lower_target
+            || entry.entity_key() != &entity_key
+        {
+            return Err(QueryExecutionError::BackendIntegrity);
+        }
+        candidates.push(VectorInspectionCandidateV1::new(
+            entity_key,
+            entry.newest_source_write(),
+            entry
+                .embedding_write()
+                .map(|write| (write.sequence(), write.metadata().clone())),
+        ));
+    }
+    let continuation = more.then(|| {
+        candidates
+            .last()
+            .expect("non-exact bounded vector page is nonempty")
+            .entity_key()
+            .clone()
+    });
+    let admission = match policy {
+        Some(policy) => {
+            let mut relationship_cache = BTreeMap::new();
+            let mut observations = Vec::with_capacity(candidates.len());
+            for candidate in &candidates {
+                let key = candidate.entity_key();
+                let entity_target = EntityTarget::new(target.entity(), key.clone())
+                    .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+                let Some(encoded) = transaction
+                    .read_value(JournalTable::Entities, encode_entity_key(key))
+                    .map_err(map_storage_query_error)?
+                else {
+                    observations.push(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
+                    continue;
+                };
+                let record = decode_entity_record_v1(&encoded)
+                    .map_err(map_storage_query_error)?
+                    .into_parts()
+                    .0;
+                if record.target() != &entity_target {
+                    return Err(QueryExecutionError::BackendIntegrity);
+                }
+                let lookups = policy
+                    .relationship_lookups(target.entity(), record.fields())
+                    .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+                let evidence = lookups
+                    .into_iter()
+                    .map(|lookup| {
+                        cached_authoritative_indexed_relationship_exists(
+                            transaction,
+                            &mut relationship_cache,
+                            lookup,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_storage_query_error)?;
+                observations.push(ProjectedPolicyCandidateObservationV1::current(
+                    key.clone(),
+                    record.fields().clone(),
+                    evidence,
+                ));
+            }
+            Some(
+                policy
+                    .authorize_projected_candidates(target.entity(), observations)
+                    .map_err(|_| QueryExecutionError::BackendIntegrity)?,
+            )
+        }
+        None => None,
+    };
+    let (total_entities, stale_entities, model_counts, revision) = observation.map_or_else(
+        || (0, 0, BTreeMap::new(), None),
+        |observation| {
+            (
+                observation.total_entities(),
+                observation.source_stale_entities(),
+                observation
+                    .model_counts()
+                    .map(|(metadata, count)| (metadata.clone(), count))
+                    .collect(),
+                Some(observation.revision()),
+            )
+        },
+    );
+    Ok(VectorInspectionSnapshotV1::new(
+        total_entities,
+        stale_entities,
+        model_counts,
+        revision,
+        frontier,
+        candidates,
+        continuation,
+        !more,
+        admission,
+    ))
 }
 
 fn map_storage_query_error(error: StorageError) -> QueryExecutionError {
@@ -1525,20 +1571,21 @@ impl RedbQueryView<'_> {
             }
             QueryAccessKind::Nearest { .. } => return Err(invariant()),
         };
-        let values = key_fields
-            .iter()
-            .map(|field| exact_value(predicates, field))
-            .collect::<Result<Vec<_>, _>>()?;
-        if values
-            .iter()
-            .any(|value| matches!(value, CanonicalValue::Null))
-        {
-            return Ok(None);
+        let key_schema = step.internal_entity_key_schema();
+        let mut values = Vec::with_capacity(key_fields.len());
+        for (pos, field) in key_fields.iter().enumerate() {
+            let value = exact_value(predicates, field)?;
+            if matches!(value, CanonicalValue::Null) {
+                return Ok(None);
+            }
+            let Some(coerced) =
+                riffdb_query_executor::coerce_point_key_component_value(key_schema, pos, value)
+            else {
+                return Ok(None);
+            };
+            values.push(coerced);
         }
-        let key = step
-            .internal_entity_key_schema()
-            .encode_entity(&values)
-            .map_err(|_| invariant())?;
+        let key = key_schema.encode_entity(&values).map_err(|_| invariant())?;
         let target = EntityTarget::new(step.internal_entity_id(), key).map_err(|_| invariant())?;
         let Some(record) = self.read_entity(&target)? else {
             return Ok(None);

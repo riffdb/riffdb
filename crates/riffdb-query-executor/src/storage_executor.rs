@@ -387,6 +387,160 @@ where
             .map_err(map_storage_error)?;
         inspect_vector(&snapshot, target, policy)
     }
+
+    fn inspect_vector_evidence_bounded(
+        &self,
+        target: &VectorInspectionTargetV1,
+        max_candidates: usize,
+        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    ) -> Result<Vec<VectorInspectionSnapshotV1>, QueryExecutionError> {
+        let snapshot = self
+            .storage
+            .open_owned_snapshot()
+            .map_err(map_storage_error)?;
+        let page_limit = usize::from(target.limit().get());
+        let max_pages = max_candidates.div_ceil(page_limit.max(1)).max(1);
+        let mut after = target.after().cloned();
+        let mut pages = Vec::with_capacity(max_pages.min(16));
+        let mut total_candidates = 0usize;
+        for _ in 0..max_pages {
+            let page_target = VectorInspectionTargetV1::new(
+                target.lineage().clone(),
+                target.partition().clone(),
+                target.entity(),
+                target.field(),
+                after.take(),
+                target.limit(),
+            );
+            let page = inspect_vector(&snapshot, &page_target, policy)?;
+            let exact_end = page.exact_end();
+            let next = page.continuation().cloned();
+            total_candidates = total_candidates.saturating_add(page.candidates().len());
+            pages.push(page);
+            if exact_end || total_candidates > max_candidates {
+                break;
+            }
+            let Some(next) = next else {
+                return Err(QueryExecutionError::BackendIntegrity);
+            };
+            after = Some(next);
+        }
+        Ok(pages)
+    }
+}
+
+/// Coerces an unsigned integer query literal (`CanonicalValue::U64`) to
+/// `CanonicalValue::I64` when the target entity key component has `i64` type
+/// (F-152). Returns `None` if an `i64` key component receives a `u64` value
+/// above `i64::MAX` (which can never match any stored `i64` key).
+#[must_use]
+pub fn coerce_point_key_component_value(
+    key_schema: &riffdb_contract_ir::KeySchema,
+    position: usize,
+    value: CanonicalValue,
+) -> Option<CanonicalValue> {
+    match (
+        key_schema
+            .components()
+            .get(position)
+            .map(|component| component.value_type().tag()),
+        value,
+    ) {
+        (Some(riffdb_contract_ir::ValueTypeTag::I64), CanonicalValue::U64(raw)) => {
+            i64::try_from(raw).ok().map(CanonicalValue::I64)
+        }
+        (_, other) => Some(other),
+    }
+}
+
+pub(crate) fn partition_set_term_has_non_native_null_placement(
+    step: &QueryAccessStep,
+    fields: &[String],
+    term: &riffdb_query_ir::QueryRootOrderTermV1,
+    direction: AccessDirection,
+) -> bool {
+    let Some(descriptor) = step.internal_operational_index_descriptor() else {
+        return direction == AccessDirection::Reverse && term.nulls_first();
+    };
+    let Some(position) = fields
+        .iter()
+        .position(|candidate| candidate == term.field())
+    else {
+        return false;
+    };
+    let Some(component) = descriptor.component(position, term.field()) else {
+        return false;
+    };
+    matches!(
+        component.encoding(),
+        riffdb_contract_ir::IndexFieldEncodingV1::Presence
+    ) && term.nulls_first() != (direction == AccessDirection::Forward)
+}
+
+pub(crate) fn partition_set_stream_flags(
+    step: &QueryAccessStep,
+    fields: &[String],
+    order: &[riffdb_query_ir::QueryRootOrderTermV1],
+    direction: AccessDirection,
+) -> (bool, bool) {
+    let first_non_native_nulls = order.first().is_some_and(|term| {
+        partition_set_term_has_non_native_null_placement(step, fields, term, direction)
+    });
+    let mixed = order.iter().any(|term| {
+        term.direction() != direction
+            || partition_set_term_has_non_native_null_placement(step, fields, term, direction)
+    });
+    (first_non_native_nulls, mixed)
+}
+
+pub(crate) fn decode_partition_set_marker(
+    marker: &[u8],
+    expected: usize,
+) -> Result<Vec<CanonicalValue>, QueryExecutionError> {
+    let CanonicalValue::List(values) = riffdb_types::decode_canonical_value(marker)
+        .map_err(|_| QueryExecutionError::InvalidContinuation)?
+    else {
+        return Err(QueryExecutionError::InvalidContinuation);
+    };
+    (values.values().len() == expected)
+        .then(|| values.values().to_vec())
+        .ok_or(QueryExecutionError::InvalidContinuation)
+}
+
+pub(crate) fn inspect_vector_evidence_bounded_default<P: QueryExecutionPort + ?Sized>(
+    port: &P,
+    target: &VectorInspectionTargetV1,
+    max_candidates: usize,
+    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+) -> Result<Vec<VectorInspectionSnapshotV1>, QueryExecutionError> {
+    let page_limit = usize::from(target.limit().get());
+    let max_pages = max_candidates.div_ceil(page_limit.max(1)).max(1);
+    let mut after = target.after().cloned();
+    let mut pages = Vec::with_capacity(max_pages.min(16));
+    let mut total_candidates = 0usize;
+    for _ in 0..max_pages {
+        let page_target = VectorInspectionTargetV1::new(
+            target.lineage().clone(),
+            target.partition().clone(),
+            target.entity(),
+            target.field(),
+            after.take(),
+            target.limit(),
+        );
+        let page = port.inspect_vector_evidence(&page_target, policy)?;
+        let exact_end = page.exact_end();
+        let next = page.continuation().cloned();
+        total_candidates = total_candidates.saturating_add(page.candidates().len());
+        pages.push(page);
+        if exact_end || total_candidates > max_candidates {
+            break;
+        }
+        let Some(next) = next else {
+            return Err(QueryExecutionError::BackendIntegrity);
+        };
+        after = Some(next);
+    }
+    Ok(pages)
 }
 
 struct StorageQueryView<'a, H> {
@@ -486,6 +640,7 @@ where
             _ => return Err(invariant()),
         };
         self.point_key_values_scratch.clear();
+        let key_schema = step.internal_entity_key_schema();
         if let Some(indices) = &plan.point_key_predicate_indices
             && indices.len() == key_fields.len()
             && indices.iter().all(|&idx| {
@@ -494,24 +649,32 @@ where
                     .is_some_and(|p| p.operator() == QueryPredicateOperator::Equal)
             })
         {
-            for &idx in indices {
+            for (pos, &idx) in indices.iter().enumerate() {
                 let value = predicates[idx].value();
                 if matches!(value, CanonicalValue::Null) {
                     return Ok(None);
                 }
-                self.point_key_values_scratch.push(value.clone());
+                let Some(coerced) =
+                    crate::coerce_point_key_component_value(key_schema, pos, value.clone())
+                else {
+                    return Ok(None);
+                };
+                self.point_key_values_scratch.push(coerced);
             }
         } else {
-            for field in key_fields {
+            for (pos, field) in key_fields.iter().enumerate() {
                 let value = exact_value(predicates, field)?;
                 if matches!(value, CanonicalValue::Null) {
                     return Ok(None);
                 }
-                self.point_key_values_scratch.push(value);
+                let Some(coerced) = crate::coerce_point_key_component_value(key_schema, pos, value)
+                else {
+                    return Ok(None);
+                };
+                self.point_key_values_scratch.push(coerced);
             }
         }
-        let key = step
-            .internal_entity_key_schema()
+        let key = key_schema
             .encode_entity(&self.point_key_values_scratch)
             .map_err(|_| invariant())?;
         let target = EntityTarget::new(step.internal_entity_id(), key).map_err(|_| invariant())?;

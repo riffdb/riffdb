@@ -155,7 +155,13 @@ impl FollowerColumnarRuntime {
         let controls = view
             .snapshot()
             .read_columnar_projection_controls()
-            .map_err(|_| ColumnarPortError::Integrity)?;
+            .map_err(|error| {
+                if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable {
+                    ColumnarPortError::Unavailable
+                } else {
+                    ColumnarPortError::Integrity
+                }
+            })?;
         validate_follower_columnar_controls(
             &self.bindings,
             &controls,
@@ -585,7 +591,10 @@ impl RunningFollowerColumnarWorker {
                         {
                             return worker.drained_result();
                         }
-                        Err(_) => {
+                        Err(ColumnarPortError::Integrity) => {
+                            return Err(ColumnarWorkerShutdownError);
+                        }
+                        Err(ColumnarPortError::Unavailable) => {
                             worker.runtime.wake.wait(epoch, Duration::from_millis(250));
                         }
                     }

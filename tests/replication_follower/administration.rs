@@ -61,14 +61,10 @@ async fn follower_lifecycle_public_retry_and_restart_preserve_exact_audit_linkag
         duplicate.public_error().map(|error| error.kind()),
         Some(PublicErrorKind::StorageUnavailable)
     );
-    // The existing audit failure boundary stops this source; reopening must
-    // retain exactly the original registration and permit a fresh-ID retry.
-    drop(client);
-    primary
-        .wait_for_exit(std::time::Duration::from_secs(30))
-        .unwrap();
-    primary = fixture.start("primary", None);
-    client = fixture.client("primary").await;
+    // Under ADR-0370 (F-109), a caller-induced duplicate request ID is a
+    // request-scoped phase conflict rather than a server-fatal audit error:
+    // the primary must stay healthy, retain the original registration, and
+    // accept a fresh-ID retry without restarting.
     assert!(first.administration_sequence > 0 && first.registration_generation > 0);
     let replay = receipt(
         client

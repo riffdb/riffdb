@@ -387,17 +387,17 @@ record with no front matter.
 | [0352](0352-resumable-online-catch-up-contract-migrations-and-zero-error-cutover-gate.md) | Resumable Online Catch-Up Contract Migrations And Zero-Error Cutover Gate | Accepted | guarantee |
 | [0353](0353-compatible-durable-format-evolution-lossless-switchover-and-rolling-binary-upgrades.md) | Compatible Durable Format Evolution Lossless Switchover And Rolling Binary Upgrades | Accepted | guarantee |
 | [0354](0354-journaled-standard-saga-transitions.md) | Journaled Standard Saga Transitions | Accepted | guarantee |
-| [0355](0355-saga-deadlock-resolution-and-lock-ordering.md) | Saga Deadlock Resolution and Lock Ordering | Proposed | surface |
-| [0356](0356-bounded-riffql-set-type-nesting.md) | Bounded RiffQL Set Type Nesting | Proposed | surface |
-| [0357](0357-request-level-idempotency-collision-rejection.md) | Request Level Idempotency Collision Rejection | Proposed | guarantee |
+| [0355](0355-saga-deadlock-resolution-and-lock-ordering.md) | Saga Deadlock Resolution and Lock Ordering | Accepted | surface |
+| [0356](0356-bounded-riffql-set-type-nesting.md) | Bounded RiffQL Set Type Nesting | Accepted | surface |
+| [0357](0357-request-level-idempotency-collision-rejection.md) | Request Level Idempotency Collision Rejection | Accepted | guarantee |
 | [0358](0358-quorum-lease-admission-and-voter-exclusion.md) | Quorum Lease Admission and Voter Exclusion | Accepted | guarantee |
 | [0359](0359-durable-replication-cutover-intent.md) | Durable Replication Cutover Intent | Accepted | guarantee |
 | [0360](0360-exact-durable-projection-mean-accumulators.md) | Exact Durable Projection Mean Accumulators | Accepted | guarantee |
 | [0361](0361-rest-ingress-audit-identity-and-admission.md) | REST Ingress Audit Identity and Admission | Accepted | guarantee |
-| [0362](0362-review-correctness-at-query-and-command-boundaries.md) | Review Correctness at Query and Command Boundaries | Proposed | guarantee |
+| [0362](0362-review-correctness-at-query-and-command-boundaries.md) | Review Correctness at Query and Command Boundaries | Accepted | guarantee |
 | [0363](0363-restrict-delete-policy-cross-aggregate.md) | Restrict Delete Policies Across Aggregate Namespaces | Accepted | guarantee |
 | [0364](0364-journal-recovery-after-a-discarded-tail.md) | Journal Recovery After a Discarded Tail | Accepted | guarantee |
-| [0365](0365-pre-release-application-and-operator-compatibility-repairs.md) | Pre-Release Application and Operator Compatibility Repairs | Proposed | surface |
+| [0365](0365-pre-release-application-and-operator-compatibility-repairs.md) | Pre-Release Application and Operator Compatibility Repairs | Accepted | surface |
 | [0366](0366-lease-and-commit-quorum-intersection.md) | Lease and Commit Quorum Intersection | Accepted | guarantee |
 | [0367](0367-correct-journal-inventory-for-online-upgrade.md) | Checked Store Inventory for Online Format Upgrade | Accepted | guarantee |
 | [0368](0368-preserve-row-and-vector-authority-in-subset-delegation.md) | Preserve Row and Vector Authority in Subset Delegation | Accepted | guarantee |

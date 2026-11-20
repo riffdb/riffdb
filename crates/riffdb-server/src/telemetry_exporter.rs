@@ -94,36 +94,66 @@ impl RunningTelemetryExporter {
         let mut flight_task = None;
 
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            if let Some(listen_addr) = metrics_listen_address
-                && listen_addr.ip().is_loopback()
-                && let Ok(std_listener) = std::net::TcpListener::bind(listen_addr)
-                && std_listener.set_nonblocking(true).is_ok()
-            {
-                local_address = std_listener.local_addr().ok();
-                let state = MetricsHttpState {
-                    observability: Arc::clone(&observability),
-                    database_path: database_path.clone(),
-                };
-                let mut rx = shutdown_rx.clone();
-                http_task = Some(runtime.spawn(async move {
-                    let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
-                        return;
-                    };
-                    let router = Router::new()
-                        .route("/metrics", get(handle_prometheus_metrics))
-                        .route("/v1/metrics", get(handle_otel_json_metrics))
-                        .with_state(state);
-                    let server = axum::serve(listener, router)
-                        .with_graceful_shutdown(async move {
-                            while !*rx.borrow_and_update() {
-                                if rx.changed().await.is_err() {
-                                    break;
+            if let Some(listen_addr) = metrics_listen_address {
+                if !listen_addr.ip().is_loopback() {
+                    tracing::warn!(
+                        %listen_addr,
+                        "refusing to start telemetry exporter on non-loopback address"
+                    );
+                } else {
+                    match std::net::TcpListener::bind(listen_addr).and_then(|listener| {
+                        listener.set_nonblocking(true)?;
+                        Ok(listener)
+                    }) {
+                        Ok(std_listener) => {
+                            local_address = std_listener.local_addr().ok();
+                            let state = MetricsHttpState {
+                                observability: Arc::clone(&observability),
+                                database_path: database_path.clone(),
+                            };
+                            let mut rx = shutdown_rx.clone();
+                            http_task = Some(runtime.spawn(async move {
+                                let listener = match tokio::net::TcpListener::from_std(std_listener)
+                                {
+                                    Ok(listener) => listener,
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            %error,
+                                            "telemetry exporter failed to adopt listener"
+                                        );
+                                        return;
+                                    }
+                                };
+                                let router = Router::new()
+                                    .route("/metrics", get(handle_prometheus_metrics))
+                                    .route("/v1/metrics", get(handle_otel_json_metrics))
+                                    .with_state(state);
+                                let server = axum::serve(listener, router)
+                                    .with_graceful_shutdown(async move {
+                                        while !*rx.borrow_and_update() {
+                                            if rx.changed().await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    })
+                                    .into_future();
+                                if let Err(error) = server.await {
+                                    tracing::warn!(
+                                        %error,
+                                        "telemetry exporter HTTP server exited with error"
+                                    );
                                 }
-                            }
-                        })
-                        .into_future();
-                    let _ = server.await;
-                }));
+                            }));
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %listen_addr,
+                                %error,
+                                "telemetry exporter failed to bind metrics listener"
+                            );
+                        }
+                    }
+                }
             }
 
             if let Some(path) = flight_recorder_path.clone() {

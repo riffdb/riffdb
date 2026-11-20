@@ -677,6 +677,15 @@ impl DriverHost {
         )
     }
 
+    pub(crate) fn is_mutating_operation(&self, operation: &str) -> bool {
+        self.inner.catalog.operation(operation).is_some_and(|spec| {
+            matches!(
+                spec.kind(),
+                OperationKind::Command | OperationKind::Reactive
+            )
+        })
+    }
+
     /// Executes one generated catalog operation with bounded admission and deadline.
     pub async fn invoke(&self, request: DriverRequest) -> DriverResponse {
         self.invoke_with_parent_cancellation(request, None).await
@@ -956,7 +965,7 @@ impl DriverHost {
                 .or_insert_with(|| DriverResponse::Error {
                     request_id: Some(format!("{prefix}.{index}")),
                     code: "RDB-UNCERTAIN-0101".to_owned(),
-                    category: "uncertain".to_owned(),
+                    category: "uncertainty".to_owned(),
                     operation: Some(operation.clone()),
                     symbol_path: Vec::new(),
                     authorization_diagnostic: None,

@@ -374,7 +374,7 @@ fn compatible_advance_refusal_upgrade_check_and_online_epoch_staging_end_to_end(
     // Phase 4: `cargo riffdb upgrade` (`scripts/release-source-upgrade --config-root`)
     // automates candidate preflight, compatible restart, and post-start health check (`AFC-014`).
     // -------------------------------------------------------------------------
-    let managed_root = work.join("managed-install");
+    let managed_root = primary_dir.clone();
     setup_managed_config_root(
         &managed_root,
         &bins,
@@ -2147,7 +2147,10 @@ fn setup_managed_config_root(
         fs::copy(path, &dst)?;
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
     }
-    fs::copy(server_cfg, managed_root.join("server.toml"))?;
+    let target_cfg = managed_root.join("server.toml");
+    if server_cfg != target_cfg {
+        fs::copy(server_cfg, &target_cfg)?;
+    }
     let client_toml = format!(
         "[client]\nendpoint = {endpoint:?}\ndatabase = \"default\"\ncredential_file = {cred:?}\ntls_trust_root = {ca:?}\ntls_server_name = \"127.0.0.1\"\n",
         cred = path_str(cred)?,

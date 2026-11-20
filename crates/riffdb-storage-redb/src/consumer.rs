@@ -704,6 +704,23 @@ impl PartitionEventRouteReader for ProtectedEventReplayReader<'_> {
         &self,
         request: EventRouteScanRequestV1,
     ) -> Result<EventRouteScanV1, StorageError> {
+        let watermark = {
+            let meta = self.transaction.open_table(META).map_err(table_error)?;
+            crate::retention::watermark_in_meta(&meta)?
+        };
+        if watermark > 0
+            && (request
+                .after()
+                .is_none_or(|after| after.commit_sequence().get() < watermark)
+                || request.inclusive_upper().is_some_and(|upper| {
+                    crate::retention::sequence_covered_by_watermark(
+                        upper.commit_sequence().get(),
+                        watermark,
+                    )
+                }))
+        {
+            return Err(StorageError::new(StorageErrorKind::HistoryPruned, None));
+        }
         let table = self
             .transaction
             .open_table(EVENT_ROUTES)

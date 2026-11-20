@@ -414,6 +414,8 @@ struct HostedSharedState {
 
 trait PreAuthenticationAdmission: Send + Sync {
     fn admit_unauthenticated(&self, peer: IpAddr) -> Result<(), ()>;
+
+    fn is_unauthenticated_exhausted(&self, peer: IpAddr) -> Result<bool, ()>;
 }
 
 impl<C> PreAuthenticationAdmission for McpRateLimiter<C>
@@ -422,6 +424,10 @@ where
 {
     fn admit_unauthenticated(&self, peer: IpAddr) -> Result<(), ()> {
         self.admit_pre_authentication(peer).map_err(|_| ())
+    }
+
+    fn is_unauthenticated_exhausted(&self, peer: IpAddr) -> Result<bool, ()> {
+        self.is_pre_authentication_exhausted(peer).map_err(|_| ())
     }
 }
 
@@ -502,6 +508,17 @@ where
         }
         if !valid_effective_authority(&request, &self.shared.authority) {
             return rejection(StatusCode::MISDIRECTED_REQUEST, allowed_origin, None);
+        }
+        // Reject peers whose unauthenticated failure bucket is already
+        // exhausted BEFORE invoking credential authentication, while leaving
+        // legitimate authenticated requests uncharged.
+        if !matches!(
+            self.shared
+                .pre_authentication_admission
+                .is_unauthenticated_exhausted(self.peer_ip),
+            Ok(false)
+        ) {
+            return rejection(StatusCode::TOO_MANY_REQUESTS, allowed_origin, None);
         }
 
         let (mut parts, body) = request.into_parts();

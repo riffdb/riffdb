@@ -879,7 +879,14 @@ fn run(
                         health.refresh(&storage);
                     }
                     initial_pass.notify();
-                    if error.is_some_and(refused) {
+                    if let Some(error) = error
+                        && refused(error)
+                    {
+                        crate::operational_logging::emit(
+                            crate::operational_logging::OperationalEvent::OutboxArchiveUnavailable {
+                                error,
+                            },
+                        );
                         return None;
                     }
                     if error.is_some() {

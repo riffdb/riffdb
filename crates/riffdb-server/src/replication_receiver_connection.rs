@@ -82,7 +82,7 @@ impl BootstrapReceiverJobs {
         })
         .await
         .map_err(storage)?;
-        let expected = owner
+        let mut expected = owner
             .value
             .as_ref()
             .map(|stage| stage.progress().manifest());
@@ -101,7 +101,14 @@ impl BootstrapReceiverJobs {
                     };
                 }
                 Err(Failure::Source(riffdb_errors::ReplicationStreamErrorV3::StaleEpoch))
-                    if self.repository.is_some() =>
+                    if self.repository.is_some()
+                        && manifest
+                            .fence()
+                            .history()
+                            .lineage()
+                            .leadership_epoch()
+                            .get()
+                            < request.leadership_epoch =>
                 {
                     // F-196: a partial bootstrap from a superseded leadership
                     // epoch can never complete; discard it and start fresh.
@@ -114,6 +121,7 @@ impl BootstrapReceiverJobs {
                     })
                     .await
                     .map_err(storage)?;
+                    expected = None;
                 }
                 Err(err) => return Err(err),
             }

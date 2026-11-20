@@ -4413,16 +4413,22 @@ async fn execute_projected_table_named_query(
 fn resolve_static_or_param_value(
     value: &QueryPredicateValue,
     parameters: &QueryParameters,
+    expected_tag: Option<riffdb_contract_ir::ValueTypeTag>,
 ) -> Option<CanonicalValue> {
     match value {
         QueryPredicateValue::Parameter(name) => parameters.get(name).cloned(),
         QueryPredicateValue::Literal(literal) => match literal {
             riffdb_query_ir::QueryLiteral::Boolean(b) => Some(CanonicalValue::Bool(*b)),
-            riffdb_query_ir::QueryLiteral::Unsigned(v) => v
-                .parse::<u64>()
-                .ok()
-                .map(CanonicalValue::U64)
-                .or_else(|| v.parse::<i64>().ok().map(CanonicalValue::I64)),
+            riffdb_query_ir::QueryLiteral::Unsigned(v) => {
+                if expected_tag == Some(riffdb_contract_ir::ValueTypeTag::I64) {
+                    v.parse::<i64>().ok().map(CanonicalValue::I64)
+                } else {
+                    v.parse::<u64>()
+                        .ok()
+                        .map(CanonicalValue::U64)
+                        .or_else(|| v.parse::<i64>().ok().map(CanonicalValue::I64))
+                }
+            }
             riffdb_query_ir::QueryLiteral::String(s) => {
                 riffdb_types::CanonicalString::new(s.clone())
                     .ok()
@@ -4495,13 +4501,17 @@ async fn fetch_event_projection_candidate_rows(
         _ => return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch)),
     };
     let mut leading_components = Vec::new();
-    for comp_name in group_key_names {
+    for (comp_index, comp_name) in group_key_names.iter().enumerate() {
         let Some(eq_pred) = step.predicates().iter().find(|pred| {
             pred.field() == comp_name && pred.operator() == QueryPredicateOperator::Equal
         }) else {
             break;
         };
-        let value = resolve_static_or_param_value(eq_pred.value(), parameters)
+        let expected_tag = projection
+            .group_components()
+            .get(comp_index)
+            .map(|component| component.value_type().tag());
+        let value = resolve_static_or_param_value(eq_pred.value(), parameters, expected_tag)
             .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?;
         leading_components.push(value);
     }
@@ -4899,7 +4909,14 @@ async fn fetch_columnar_projection_candidate_rows(
         if predicate.operator() == QueryPredicateOperator::Equal
             && let Some(field_id) = access.internal_field_id(predicate.field())
             && definition.projected_fields().contains(&field_id)
-            && let Some(value) = resolve_static_or_param_value(predicate.value(), parameters)
+            && let Some(value) = resolve_static_or_param_value(
+                predicate.value(),
+                parameters,
+                contract_entity
+                    .record()
+                    .field(field_id)
+                    .map(|field| field.value_type().tag()),
+            )
         {
             pushed_predicates.push(ColumnPredicate::Eq {
                 field: field_id,

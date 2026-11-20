@@ -176,28 +176,60 @@ fn peer_allowed(stream: &UnixStream, owner_uid: u32, allowed_peer_uids: &[u32]) 
 
 async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch::Receiver<bool>) {
     let (mut reader, mut writer) = stream.into_split();
-    let (responses, mut outbound) = mpsc::channel::<DriverResponse>(RESPONSE_QUEUE);
+    let (responses, mut outbound) = mpsc::channel::<(DriverResponse, bool)>(RESPONSE_QUEUE);
     let writer_task = tokio::spawn(async move {
-        while let Some(response) = outbound.recv().await {
+        while let Some((response, may_have_mutated)) = outbound.recv().await {
             match FrameCodec::write_response(&mut writer, &response).await {
                 Ok(()) => {}
                 Err(crate::protocol::ProtocolError::Io) => break,
                 Err(_) => {
-                    let fallback = DriverResponse::Error {
-                        request_id: response.request_id().map(ToOwned::to_owned),
-                        code: "RDB-LIMIT-0101".to_owned(),
-                        category: "limit_exceeded".to_owned(),
-                        operation: None,
-                        symbol_path: Vec::new(),
-                        authorization_diagnostic: None,
-                        contract_lineage: None,
-                        contract_version: None,
-                        trace_id: None,
-                        incident_id: None,
-                        message: "driver response exceeded protocol frame bounds".to_owned(),
-                        retryability: "not_retryable".to_owned(),
-                        recovery_action: "reduce_page_size_or_payload".to_owned(),
-                        outcome_uncertain: false,
+                    let already_uncertain = matches!(
+                        response,
+                        DriverResponse::Error {
+                            outcome_uncertain: true,
+                            ..
+                        }
+                    );
+                    let outcome_uncertain = already_uncertain
+                        || (may_have_mutated
+                            && matches!(
+                                response,
+                                DriverResponse::Result { .. } | DriverResponse::BatchResult { .. }
+                            ));
+                    let fallback = if outcome_uncertain {
+                        DriverResponse::Error {
+                            request_id: response.request_id().map(ToOwned::to_owned),
+                            code: "RDB-UNCERTAIN-0101".to_owned(),
+                            category: "uncertainty".to_owned(),
+                            operation: None,
+                            symbol_path: Vec::new(),
+                            authorization_diagnostic: None,
+                            contract_lineage: None,
+                            contract_version: None,
+                            trace_id: None,
+                            incident_id: None,
+                            message: "committed driver response exceeded protocol frame bounds; outcome must be resolved with the same idempotency key".to_owned(),
+                            retryability: "not_retryable".to_owned(),
+                            recovery_action: "resolve_with_same_idempotency_key".to_owned(),
+                            outcome_uncertain: true,
+                        }
+                    } else {
+                        DriverResponse::Error {
+                            request_id: response.request_id().map(ToOwned::to_owned),
+                            code: "RDB-LIMIT-0101".to_owned(),
+                            category: "limit_exceeded".to_owned(),
+                            operation: None,
+                            symbol_path: Vec::new(),
+                            authorization_diagnostic: None,
+                            contract_lineage: None,
+                            contract_version: None,
+                            trace_id: None,
+                            incident_id: None,
+                            message: "driver response exceeded protocol frame bounds".to_owned(),
+                            retryability: "not_retryable".to_owned(),
+                            recovery_action: "reduce_page_size_or_payload".to_owned(),
+                            outcome_uncertain: false,
+                        }
                     };
                     if FrameCodec::write_response(&mut writer, &fallback)
                         .await
@@ -231,12 +263,12 @@ async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch
         if let DriverResponse::Error { code, message, .. } = &handshake {
             eprintln!("riffdb-driverd: rejected local socket handshake ({code}): {message}");
         }
-        let _ = responses.send(handshake).await;
+        let _ = responses.send((handshake, false)).await;
         drop(responses);
         let _ = writer_task.await;
         return;
     };
-    if responses.send(handshake).await.is_err() {
+    if responses.send((handshake, false)).await.is_err() {
         drop(responses);
         let _ = writer_task.await;
         return;
@@ -274,7 +306,7 @@ async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch
                 &request,
                 "this driver protocol cannot negotiate the requested query feature",
             );
-            if responses.send(response).await.is_err() {
+            if responses.send((response, false)).await.is_err() {
                 break;
             }
             continue;
@@ -283,23 +315,29 @@ async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch
             DriverRequest::Invoke { .. } => {
                 let Ok(permit) = operation_admission.clone().try_acquire_owned() else {
                     let response = local_capacity_error(&request);
-                    if responses.send(response).await.is_err() {
+                    if responses.send((response, false)).await.is_err() {
                         break;
                     }
                     continue;
+                };
+                let may_have_mutated = match &request {
+                    DriverRequest::Invoke { operation, .. } => {
+                        host.is_mutating_operation(operation)
+                    }
+                    _ => false,
                 };
                 let host = host.clone();
                 let responses = responses.clone();
                 operations.spawn(async move {
                     let _permit = permit;
                     let response = host.invoke(request).await;
-                    let _ = responses.send(response).await;
+                    let _ = responses.send((response, may_have_mutated)).await;
                 });
             }
             DriverRequest::Batch { .. } => {
                 let Ok(permit) = operation_admission.clone().try_acquire_owned() else {
                     let response = local_capacity_error(&request);
-                    if responses.send(response).await.is_err() {
+                    if responses.send((response, false)).await.is_err() {
                         break;
                     }
                     continue;
@@ -309,7 +347,7 @@ async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch
                 operations.spawn(async move {
                     let _permit = permit;
                     let response = host.batch(request).await;
-                    let _ = responses.send(response).await;
+                    let _ = responses.send((response, true)).await;
                 });
             }
             DriverRequest::Cancel {
@@ -317,7 +355,7 @@ async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch
                 target_request_id,
             } => {
                 let response = host.cancel(request_id, target_request_id).await;
-                if responses.send(response).await.is_err() {
+                if responses.send((response, false)).await.is_err() {
                     break;
                 }
             }
@@ -338,7 +376,7 @@ async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch
                     recovery_action: "reconnect".to_owned(),
                     outcome_uncertain: false,
                 };
-                if responses.send(response).await.is_err() {
+                if responses.send((response, false)).await.is_err() {
                     break;
                 }
             }

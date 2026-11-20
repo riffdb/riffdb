@@ -477,7 +477,7 @@ impl FollowerReceiver {
                 };
                 TailStream {
                     source,
-                    deadline,
+                    deadline: open_deadline,
                     claim_pending: self.report_pending,
                     frames: 0,
                 }
@@ -552,6 +552,21 @@ impl FollowerReceiver {
         let Some(ReplicationItem::Frame(bytes)) = item else {
             if item.is_some() {
                 return Err(storage(corrupt()));
+            }
+            if self.lineage.leadership_epoch().get()
+                < self
+                    .promised_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(Failure::Source(
+                    riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
+                ));
+            }
+            // F-193: a verified clean EOF (Ok(None)) arrives only after the
+            // authenticated primary accepted the handshake and closed the idle
+            // stream cleanly (unlike HTTP/2 headers-only open or refusals).
+            if let Some(coord) = self.auto_failover.as_mut() {
+                coord.record_primary_activity(Instant::now().into());
             }
             if stream.claim_pending {
                 owner = retire_scratch(owner).await.map_err(storage)?;
@@ -656,7 +671,10 @@ impl FollowerReceiver {
         }
         self.report_pending |= meaningful;
         stream.frames = stream.frames.saturating_add(1).min(REPORT_FRAMES);
-        if !swapped_generation && (!self.report_pending || stream.frames < REPORT_FRAMES) {
+        if !swapped_generation
+            && Instant::now() < stream.deadline
+            && (!self.report_pending || stream.frames < REPORT_FRAMES)
+        {
             self.stream = Some(stream);
         }
         self.reads.publish(view, &changed).map_err(storage)?;

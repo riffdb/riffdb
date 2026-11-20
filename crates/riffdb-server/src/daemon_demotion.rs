@@ -164,6 +164,32 @@ pub(super) async fn execute_prepare_handoff(
     completion.complete(Ok(result));
 }
 
+fn voter_matches_successor_attachment(
+    configured_voters: &[String],
+    target_hold_id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    new_source_endpoint: &str,
+    new_source_server_name: &str,
+) -> Result<bool, PrimaryDemotionPortError> {
+    let requested_endpoint = riffdb_config::CanonicalHttpsEndpoint::parse(new_source_endpoint)
+        .map_err(|_| PrimaryDemotionPortError::Unavailable)?;
+    let requested_server_name = riffdb_config::TlsServerIdentity::parse(new_source_server_name)
+        .map_err(|_| PrimaryDemotionPortError::Unavailable)?;
+    Ok(configured_voters.iter().any(|voter| {
+        let Some((voter_hold_id, voter_endpoint, voter_server_name)) =
+            crate::daemon::promotion::parse_voter_entry(voter)
+        else {
+            return false;
+        };
+        voter_hold_id == target_hold_id
+            && voter_endpoint
+                .as_ref()
+                .is_none_or(|endpoint| endpoint == &requested_endpoint)
+            && voter_server_name
+                .as_ref()
+                .is_none_or(|server_name| server_name == &requested_server_name)
+    }))
+}
+
 fn resolve_attachment_source_config(
     database: &DatabaseConfig,
     request: &DemotePrimaryToFollowerRequest,
@@ -189,9 +215,12 @@ fn resolve_attachment_source_config(
     let configured_follower = database.follower();
     let configured_voters = &database.replication().voters;
     if !configured_voters.is_empty()
-        && !configured_voters
-            .iter()
-            .any(|voter| voter == new_source_endpoint)
+        && !voter_matches_successor_attachment(
+            configured_voters,
+            request.target().hold_id(),
+            new_source_endpoint,
+            new_source_server_name,
+        )?
     {
         return Err(PrimaryDemotionPortError::SelectionConflict);
     }
@@ -673,16 +702,6 @@ pub(super) async fn run_multi(
         expected_anchor,
         &handoff_promotion_receipt,
     );
-    if persist_attachment_intent(
-        database_snapshot.database_path(),
-        database_snapshot.alias(),
-        &attachment_intent,
-    )
-    .is_err()
-    {
-        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
-        return Ok(false);
-    }
 
     // Park and drain active transport routes before closing the primary graph.
     if let Some(cutover_route) = generation.cutover_route.as_ref() {
@@ -732,32 +751,59 @@ pub(super) async fn run_multi(
         }
     }
 
+    if persist_attachment_intent(
+        database_snapshot.database_path(),
+        database_snapshot.alias(),
+        &attachment_intent,
+    )
+    .is_err()
+    {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return Err(DaemonError::MaintenanceDriver);
+    }
+
     let owner = maintenance.storage();
     let new_lineage = source_cfg.lineage;
     let receipt_bytes = handoff_promotion_receipt;
     let anchor_res = tokio::task::spawn_blocking(move || {
         let mut slot = owner
             .lock()
-            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)?;
+            .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, false))?;
         let mut maint = slot
             .ordinary_mut()
-            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)?;
-        maint
-            .apply_demotion_to_attached_follower(
-                expected_handoff,
-                new_lineage,
-                new_follower_hold_id,
-                &receipt_bytes,
-            )
-            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)
+            .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, false))?;
+        match maint.apply_demotion_to_attached_follower(
+            expected_handoff,
+            new_lineage,
+            new_follower_hold_id,
+            &receipt_bytes,
+        ) {
+            Ok(pt) => Ok(pt),
+            Err(_) => {
+                // Only clear the attachment intent if the store definitively
+                // did not commit the follower attachment.
+                let committed = !matches!(maint.read_attached_follower_history_state(), Ok(None));
+                Err((PrimaryDemotionPortError::OutcomeUnknown, committed))
+            }
+        }
     })
     .await
-    .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)
+    .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, true))
     .and_then(|r| r);
 
     let anchor_point = match anchor_res {
-        Ok(pt) => pt,
-        Err(err) => {
+        Ok(pt) if pt == expected_anchor => pt,
+        Ok(_) => {
+            completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+        Err((err, committed)) => {
+            if !committed {
+                let _ = remove_attachment_intent(
+                    database_snapshot.database_path(),
+                    database_snapshot.alias(),
+                );
+            }
             completion.complete(Err(err));
             return Err(DaemonError::MaintenanceDriver);
         }
@@ -1009,16 +1055,6 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
         expected_anchor,
         &handoff_promotion_receipt,
     );
-    if persist_attachment_intent(
-        database_snapshot.database_path(),
-        database_snapshot.alias(),
-        &attachment_intent,
-    )
-    .is_err()
-    {
-        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
-        return keep_primary_generation(graph, cutover_route, transport, hosted_mcp, hosted_http);
-    }
 
     cutover_route.gate().begin_hold();
     cutover_route.gate().wait_for_in_flight_drain().await;
@@ -1034,31 +1070,58 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
         return Err(DaemonError::GraphShutdown(err));
     }
 
+    if persist_attachment_intent(
+        database_snapshot.database_path(),
+        database_snapshot.alias(),
+        &attachment_intent,
+    )
+    .is_err()
+    {
+        cutover_route.stop();
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return Err(DaemonError::MaintenanceDriver);
+    }
+
     let owner = maintenance.storage();
     let new_lineage = source_cfg.lineage;
     let anchor_res = tokio::task::spawn_blocking(move || {
         let mut slot = owner
             .lock()
-            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)?;
+            .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, false))?;
         let mut maint = slot
             .ordinary_mut()
-            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)?;
-        maint
-            .apply_demotion_to_attached_follower(
-                expected_handoff,
-                new_lineage,
-                new_follower_hold_id,
-                &handoff_promotion_receipt,
-            )
-            .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)
+            .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, false))?;
+        match maint.apply_demotion_to_attached_follower(
+            expected_handoff,
+            new_lineage,
+            new_follower_hold_id,
+            &handoff_promotion_receipt,
+        ) {
+            Ok(pt) => Ok(pt),
+            Err(_) => {
+                let committed = !matches!(maint.read_attached_follower_history_state(), Ok(None));
+                Err((PrimaryDemotionPortError::OutcomeUnknown, committed))
+            }
+        }
     })
     .await
-    .map_err(|_| PrimaryDemotionPortError::OutcomeUnknown)
+    .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, true))
     .and_then(|r| r);
 
     let anchor_point = match anchor_res {
-        Ok(pt) => pt,
-        Err(err) => {
+        Ok(pt) if pt == expected_anchor => pt,
+        Ok(_) => {
+            cutover_route.stop();
+            completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
+            return Err(DaemonError::MaintenanceDriver);
+        }
+        Err((err, committed)) => {
+            if !committed {
+                let _ = remove_attachment_intent(
+                    database_snapshot.database_path(),
+                    database_snapshot.alias(),
+                );
+            }
             cutover_route.stop();
             completion.complete(Err(err));
             return Err(DaemonError::MaintenanceDriver);
@@ -1275,4 +1338,61 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
         slot.shutdown().await?;
     }
     Ok(ReadyProcessCompletion::Stopped)
+}
+
+#[cfg(test)]
+mod voter_matching_tests {
+    use super::*;
+
+    #[test]
+    fn switchover_phase2_matches_formatted_voter_entries_and_rejects_mismatches() {
+        let target_hold_bytes = [0x11_u8; 16];
+        let target_hold = riffdb_storage_api::ReplicationSourceHoldIdV1::new(target_hold_bytes)
+            .expect("nonzero hold id");
+        let target_hold_hex = format_hex(&target_hold_bytes);
+        let other_hold_hex = format_hex(&[0x22_u8; 16]);
+        let voters = vec![
+            format!("{other_hold_hex}@https://198.51.100.2:7443#standby-b.example.com"),
+            format!("{target_hold_hex}@https://198.51.100.1:7443#standby-a.example.com"),
+        ];
+
+        assert_eq!(
+            voter_matches_successor_attachment(
+                &voters,
+                target_hold,
+                "https://198.51.100.1:7443",
+                "standby-a.example.com",
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            voter_matches_successor_attachment(
+                &voters,
+                target_hold,
+                "https://198.51.100.9:7443",
+                "standby-a.example.com",
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            voter_matches_successor_attachment(
+                &voters,
+                target_hold,
+                "https://198.51.100.1:7443",
+                "wrong.example.com",
+            ),
+            Ok(false)
+        );
+        let other_hold =
+            riffdb_storage_api::ReplicationSourceHoldIdV1::new([0x44_u8; 16]).expect("other hold");
+        assert_eq!(
+            voter_matches_successor_attachment(
+                &voters,
+                other_hold,
+                "https://198.51.100.1:7443",
+                "standby-a.example.com",
+            ),
+            Ok(false)
+        );
+    }
 }

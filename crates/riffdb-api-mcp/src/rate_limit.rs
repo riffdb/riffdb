@@ -329,6 +329,41 @@ where
         Some(Ok(()))
     }
 
+    /// Returns `Ok(true)` if an existing pre-authentication bucket for
+    /// `trusted_peer_ip` currently lacks credit (exhausted by prior auth
+    /// failures), without charging or allocating a bucket.
+    pub fn is_pre_authentication_exhausted(
+        &self,
+        trusted_peer_ip: IpAddr,
+    ) -> Result<bool, McpRateLimitError> {
+        let now = self
+            .clock
+            .now()
+            .map_err(|_| McpRateLimitError::ClockUnavailable)?;
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registry
+            .last_observed_time
+            .is_some_and(|previous| now < previous)
+        {
+            return Err(McpRateLimitError::ClockUnavailable);
+        }
+        registry.last_observed_time = Some(now);
+        let key = McpRateKey::PreAuthentication(trusted_peer_ip);
+        let Some(bucket) = registry.buckets.get_mut(&key) else {
+            return Ok(false);
+        };
+        refill_bucket(
+            bucket,
+            now,
+            self.config.pre_auth_burst,
+            self.config.pre_auth_refill_per_second,
+        )?;
+        Ok(bucket.credit < CREDIT_SCALE)
+    }
+
     /// Applies or upgrades the socket-peer-IP bucket after credential authentication
     /// succeeds, evicting an unauthenticated peer bucket if the registry is full.
     pub fn admit_authenticated_pre_authentication(
@@ -757,5 +792,24 @@ mod tests {
             Ok(())
         );
         assert_eq!(limiter.bucket_count(), MAX_MCP_RATE_BUCKETS);
+    }
+
+    #[test]
+    fn exhausted_pre_authentication_bucket_is_detected_before_charging() {
+        let clock = TestClock::new(0);
+        let config = McpRateLimitConfig::new(2, 1, 2, 1).expect("rate limit config");
+        let limiter = McpRateLimiter::new(clock, config);
+        let peer = IpAddr::from([198, 51, 100, 9]);
+
+        assert_eq!(limiter.is_pre_authentication_exhausted(peer), Ok(false));
+        assert_eq!(limiter.bucket_count(), 0);
+        assert_eq!(limiter.admit_pre_authentication(peer), Ok(()));
+        assert_eq!(limiter.is_pre_authentication_exhausted(peer), Ok(false));
+        assert_eq!(limiter.admit_pre_authentication(peer), Ok(()));
+        assert_eq!(limiter.is_pre_authentication_exhausted(peer), Ok(true));
+        assert_eq!(
+            limiter.admit_pre_authentication(peer),
+            Err(McpRateLimitError::RateLimited)
+        );
     }
 }

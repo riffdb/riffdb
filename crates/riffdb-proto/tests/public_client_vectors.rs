@@ -855,6 +855,11 @@ fn expected_enum_values() -> BTreeSet<String> {
             34,
             "CAPABILITY_PERMISSION_KIND_FENCE_REPLICATION_PRIMARY",
         ),
+        (
+            "riffdb.v1.CapabilityPermissionKind",
+            35,
+            "CAPABILITY_PERMISSION_KIND_EXECUTE_SAGA",
+        ),
         // Inherited-base completeness repair, not a WP-596 enum addition:
         // bac8c0db added this enum and its generated fixture rows before the
         // WP-596 base, but omitted them from this exhaustive expected set.
