@@ -1190,8 +1190,15 @@ pub fn discard_follower_online_migration_stage(
 }
 
 fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
+    let stage_copying = stage_path.with_extension("stage.copying");
+    match std::fs::remove_file(&stage_copying) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    }
     crate::store::discard_replaced_derived_sidecar(stage_path)?;
     crate::locator_snapshot::discard_locator_snapshot_files(stage_path);
+    crate::backup::remove_sealed_extents_beside(stage_path)?;
     for owned in crate::store::owned_store_files(stage_path) {
         match std::fs::remove_file(&owned) {
             Ok(()) => {}
@@ -1202,9 +1209,9 @@ fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Sweeps any orphaned `.{file_name}.follower-migration-*.stage` files and their
-/// sidecars in the follower's directory whose operation ID is not in
-/// `active_operation_ids` (F-48).
+/// Sweeps any orphaned `.{file_name}.follower-migration-*.stage` files and any
+/// orphaned `*.stage.*` sidecars in the follower's directory whose operation ID
+/// is not in `active_operation_ids` (F-48).
 pub fn sweep_orphaned_follower_online_migration_stages(
     follower_db_path: &Path,
     active_operation_ids: &[ContractMigrationOperationId],
@@ -1232,13 +1239,29 @@ pub fn sweep_orphaned_follower_online_migration_stages(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(&prefix) || !name_str.ends_with(".stage") {
+        if !name_str.starts_with(&prefix) {
             continue;
         }
-        if keep_names.contains(name_str) {
+        let Some(stage_pos) = name_str.find(".stage") else {
+            continue;
+        };
+        let stage_base_end = stage_pos + ".stage".len();
+        let rest = &name_str[stage_base_end..];
+        if !rest.is_empty() && !rest.starts_with('.') {
             continue;
         }
-        discard_follower_stage_path(&entry.path())?;
+        let base_name = &name_str[..stage_base_end];
+        if keep_names.contains(base_name) {
+            continue;
+        }
+        discard_follower_stage_path(&parent.join(base_name))?;
+        if !rest.is_empty() {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+            }
+        }
     }
     Ok(())
 }
@@ -1392,4 +1415,75 @@ fn stage_follower_roots_in_write(
             .map_err(|_| MigrationStageError::Integrity)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_orphaned_follower_stages_removes_orphan_sidecars_and_preserves_active_ones() {
+        let dir = tempfile::TempDir::with_prefix("riffdb-follower-stage-sweep-").expect("tmp");
+        let follower_db = dir.path().join("db.redb");
+        let active_op =
+            ContractMigrationOperationId::from_unix_milliseconds_and_random(10, [0x11; 10])
+                .expect("active op");
+        let orphan_op_with_base =
+            ContractMigrationOperationId::from_unix_milliseconds_and_random(11, [0x22; 10])
+                .expect("orphan op 1");
+        let orphan_op_sidecars_only =
+            ContractMigrationOperationId::from_unix_milliseconds_and_random(12, [0x33; 10])
+                .expect("orphan op 2");
+
+        let active_base = follower_online_migration_stage_path(&follower_db, active_op);
+        let orphan1_base = follower_online_migration_stage_path(&follower_db, orphan_op_with_base);
+        let orphan2_base =
+            follower_online_migration_stage_path(&follower_db, orphan_op_sidecars_only);
+
+        let sidecars = [
+            ".riffjournal",
+            ".riffdb-format",
+            ".derived.redb",
+            ".locator-snapshot",
+            ".copying",
+        ];
+        // Active operation has base + all sidecars.
+        std::fs::write(&active_base, b"active").unwrap();
+        for suffix in sidecars {
+            std::fs::write(format!("{}{suffix}", active_base.display()), b"active").unwrap();
+        }
+        // Orphan 1 has base + all sidecars.
+        std::fs::write(&orphan1_base, b"orphan1").unwrap();
+        for suffix in sidecars {
+            std::fs::write(format!("{}{suffix}", orphan1_base.display()), b"orphan1").unwrap();
+        }
+        // Orphan 2 has ONLY sidecars left behind (no primary `.stage` file!).
+        for suffix in sidecars {
+            std::fs::write(format!("{}{suffix}", orphan2_base.display()), b"orphan2").unwrap();
+        }
+
+        sweep_orphaned_follower_online_migration_stages(&follower_db, &[active_op])
+            .expect("sweep orphaned follower stages");
+
+        // Active base + sidecars are untouched.
+        assert!(active_base.exists(), "active stage base preserved");
+        for suffix in sidecars {
+            assert!(
+                PathBuf::from(format!("{}{suffix}", active_base.display())).exists(),
+                "active stage sidecar {suffix} preserved"
+            );
+        }
+        // Both orphans and ALL their sidecars are gone.
+        assert!(!orphan1_base.exists(), "orphan1 stage base removed");
+        for suffix in sidecars {
+            assert!(
+                !PathBuf::from(format!("{}{suffix}", orphan1_base.display())).exists(),
+                "orphan1 sidecar {suffix} removed"
+            );
+            assert!(
+                !PathBuf::from(format!("{}{suffix}", orphan2_base.display())).exists(),
+                "orphan2 sidecar {suffix} removed even when base .stage was absent"
+            );
+        }
+    }
 }

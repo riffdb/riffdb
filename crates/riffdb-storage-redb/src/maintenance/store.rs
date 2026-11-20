@@ -426,6 +426,10 @@ impl RedbMaintenanceStorage {
     /// successful join; this method cannot waive unresolved promotion evidence.
     pub fn reconcile_for_startup(&mut self) -> Result<RedbMaintenanceReconciliation, StorageError> {
         self.verify_path_ownership()?;
+        // Complete any online contract migration whose atomic `stage -> database_file`
+        // rename succeeded before a crash interrupted post-rename sidecar publication
+        // and predecessor journal/sealed-extent cleanup (F-130/F-131).
+        self.complete_interrupted_online_migration_cutover_if_needed()?;
         // Validate migration evidence without releasing reservations before
         // the whole maintenance owner (including native publication) is checked.
         let migration_receipts = self.validate_migration_inventory_mode(false)?;

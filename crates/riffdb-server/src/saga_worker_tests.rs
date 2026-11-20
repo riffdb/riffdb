@@ -2104,3 +2104,116 @@ async fn partition_scoped_principal_cannot_access_other_principals_saga_and_unau
         GetSagaResult::Found(_)
     ));
 }
+
+#[tokio::test]
+async fn unscoped_non_owner_cannot_hijack_partition_scoped_owners_blocked_authority_saga() {
+    let server = SagaTestServer::new("f76-blocked-scoped-owner");
+    let unscoped = server.issue_principal("unscoped-operator", 3600, 1);
+    let schema = server.bundle.bundle().schema();
+    let order_agg = schema.aggregates()[0].id();
+    let mut part_a_builder = riffdb_types::PartitionKeyBuilder::new(order_agg);
+    part_a_builder.push_u64(1).expect("part a");
+    let part_a = part_a_builder.finish().expect("part a");
+    let scoped_a_short = server.issue_principal_with_scope(
+        "scoped-owner",
+        60,
+        2,
+        PartitionScopeV1::Explicit(vec![riffdb_types::ScopedPartitionV1::new(
+            server.lineage.clone(),
+            part_a.clone(),
+        )]),
+        true,
+    );
+
+    let saga_id = SagaId::from_unix_milliseconds_and_random(702, [0x94; 10]).expect("saga id");
+    server
+        .service
+        .start_saga(
+            server.request_context(&scoped_a_short, 1),
+            StartSagaRequest::new(
+                saga_id,
+                server.lineage.clone(),
+                SourceName::new("CheckoutOrder").unwrap(),
+                submitted_record(vec![
+                    (
+                        "idempotency_key",
+                        SubmittedValue::string("checkout-f76-blocked-scoped").unwrap(),
+                    ),
+                    ("order_id", SubmittedValue::U64(708)),
+                    ("sku", SubmittedValue::U64(101)),
+                    ("user_id", SubmittedValue::U64(202)),
+                    ("quantity", SubmittedValue::U64(1)),
+                    ("amount", SubmittedValue::U64(10)),
+                    ("reject_order", SubmittedValue::Bool(false)),
+                ]),
+            ),
+        )
+        .await
+        .expect("scoped owner starts saga");
+
+    // Advance wall clock past the partition-scoped owner's 60s expiry so the saga
+    // enters `BlockedAuthority`.
+    server
+        .clock_seconds
+        .store(ISSUED_SECONDS + 120, Ordering::Release);
+    let awaited = server
+        .service
+        .await_saga(
+            server.request_context(&unscoped, 2),
+            AwaitSagaRequest::new(saga_id, Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .expect("await_saga returns BlockedAuthority");
+    let GetSagaResult::Found(blocked_view) = awaited else {
+        panic!("expected Found");
+    };
+    assert_eq!(
+        blocked_view.lifecycle_status(),
+        SagaLifecycleStatusV1::BlockedAuthority
+    );
+
+    // F-76: An unscoped non-owner MUST NOT be able to replace a partition-scoped
+    // owner's `retained_authority` via `resume_saga`, even when `BlockedAuthority`.
+    let hijack_err = server
+        .service
+        .resume_saga(
+            server.request_context(&unscoped, 3),
+            ResumeSagaRequest::new(saga_id),
+        )
+        .await
+        .expect_err("unscoped non-owner must be denied resuming partition-scoped owner's saga");
+    assert_eq!(
+        hijack_err
+            .public_error()
+            .map(riffdb_errors::PublicError::kind),
+        Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+        "expected AuthorizationDenied, got {hijack_err:?}"
+    );
+
+    // Same partition-scoped owner with a freshly renewed capability CAN resume its own saga.
+    let scoped_a_renewed = server.issue_principal_with_scope(
+        "scoped-owner",
+        3600,
+        3,
+        PartitionScopeV1::Explicit(vec![riffdb_types::ScopedPartitionV1::new(
+            server.lineage.clone(),
+            part_a,
+        )]),
+        true,
+    );
+    let resumed = server
+        .service
+        .resume_saga(
+            server.request_context(&scoped_a_renewed, 4),
+            ResumeSagaRequest::new(saga_id),
+        )
+        .await
+        .expect("same partition-scoped owner with renewed capability can resume");
+    let GetSagaResult::Found(resumed_view) = resumed else {
+        panic!("expected Found");
+    };
+    assert_eq!(
+        resumed_view.lifecycle_status(),
+        SagaLifecycleStatusV1::RunningForward
+    );
+}

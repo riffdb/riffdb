@@ -501,21 +501,11 @@ impl RedbMaintenanceStorage {
         if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
             return Err(corrupt());
         }
-        let stage_format_marker = crate::durable_format_marker_path(&stage);
         if crate::preflight_durable_format_path(&stage)
             != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
         {
             return Err(corrupt());
         }
-        let target_format_marker = crate::durable_format_marker_path(&self.database_file);
-        let target_journal = crate::journal::journal_path(&self.database_file);
-        let stage_journal = crate::journal::journal_path(&stage);
-        let stage_has_journal = stage_journal.try_exists().map_err(io_unavailable)?;
-        let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
-        let stage_has_locator = stage_locator.try_exists().map_err(io_unavailable)?;
-        let target_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
-        let stage_derived = crate::store::derived_store_path(&stage);
-        let stage_has_derived = stage_derived.try_exists().map_err(io_unavailable)?;
         self.hit(RedbMaintenanceFailpoint::BeforeTargetPublication, false)?;
         // Clean only stage-side temporary journal extents before swapping so
         // a crash prior to `fs::rename(&stage, &self.database_file)` leaves
@@ -537,6 +527,66 @@ impl RedbMaintenanceStorage {
         // can never collide with leftover sealed extents, F-130) and move the
         // stage's clean-close journal, derived sidecar, locator, and format
         // marker into place without unlinking the marker first (F-131/F-142).
+        self.finalize_published_online_contract_migration_sidecars(&stage)?;
+        self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
+        self.database_parent_guard.sync()?;
+        self.hit(RedbMaintenanceFailpoint::AfterTargetParentSync, true)?;
+        self.verify_path_ownership()
+    }
+
+    /// Completes post-rename sidecar publication and predecessor journal/extent
+    /// cleanup if a crash occurred in `CuttingOver` immediately after
+    /// `fs::rename(&stage, &self.database_file)` and before all stage sidecars
+    /// replaced the target sidecars (F-130/F-131).
+    pub fn complete_interrupted_online_migration_cutover_if_needed(
+        &self,
+    ) -> Result<bool, StorageError> {
+        self.verify_path_ownership()?;
+        let Some(receipt) = self.active_online_contract_migration_receipt()? else {
+            return Ok(false);
+        };
+        if receipt.current_phase() != OnlineMigrationPhaseV1::CuttingOver {
+            return Ok(false);
+        }
+        let stage = self.contract_migration_stage_path(receipt.operation_id())?;
+        if stage.try_exists().map_err(io_unavailable)? {
+            // Atomic target rename did not happen before the crash; leave `v1`
+            // and its sidecars untouched for fail-closed pre-publish recovery.
+            return Ok(false);
+        }
+        let stage_format_marker = crate::durable_format_marker_path(&stage);
+        let stage_journal = crate::journal::journal_path(&stage);
+        let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
+        let stage_derived = crate::store::derived_store_path(&stage);
+        let has_pending_stage_sidecar = stage_format_marker.try_exists().map_err(io_unavailable)?
+            || stage_journal.try_exists().map_err(io_unavailable)?
+            || stage_locator.try_exists().map_err(io_unavailable)?
+            || stage_derived.try_exists().map_err(io_unavailable)?;
+        if !has_pending_stage_sidecar {
+            return Ok(false);
+        }
+        if !self.database_file.try_exists().map_err(io_unavailable)? {
+            return Err(corrupt());
+        }
+        self.finalize_published_online_contract_migration_sidecars(&stage)?;
+        self.database_parent_guard.sync()?;
+        self.verify_path_ownership()?;
+        Ok(true)
+    }
+
+    fn finalize_published_online_contract_migration_sidecars(
+        &self,
+        stage: &Path,
+    ) -> Result<(), StorageError> {
+        let stage_format_marker = crate::durable_format_marker_path(stage);
+        let target_format_marker = crate::durable_format_marker_path(&self.database_file);
+        let stage_journal = crate::journal::journal_path(stage);
+        let target_journal = crate::journal::journal_path(&self.database_file);
+        let stage_locator = crate::locator_snapshot::locator_snapshot_path(stage);
+        let target_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
+        let stage_derived = crate::store::derived_store_path(stage);
+        let target_derived = crate::store::derived_store_path(&self.database_file);
+
         remove_regular_file_if_present(&crate::journal::checkpoint_journal_path(
             &self.database_file,
         ))?;
@@ -549,26 +599,24 @@ impl RedbMaintenanceStorage {
             &self.database_file,
         ))?;
         crate::backup::remove_sealed_extents_beside(&self.database_file)?;
-        if stage_has_journal {
+        if stage_journal.try_exists().map_err(io_unavailable)? {
             fs::rename(&stage_journal, &target_journal).map_err(io_unavailable)?;
         } else {
             remove_regular_file_if_present(&target_journal)?;
         }
         crate::store::discard_replaced_derived_sidecar(&self.database_file)?;
-        if stage_has_derived {
-            let target_derived = crate::store::derived_store_path(&self.database_file);
+        if stage_derived.try_exists().map_err(io_unavailable)? {
             fs::rename(&stage_derived, &target_derived).map_err(io_unavailable)?;
         }
-        if stage_has_locator {
+        if stage_locator.try_exists().map_err(io_unavailable)? {
             fs::rename(&stage_locator, &target_locator).map_err(io_unavailable)?;
         } else {
             remove_regular_file_if_present(&target_locator)?;
         }
-        fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
-        self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
-        self.database_parent_guard.sync()?;
-        self.hit(RedbMaintenanceFailpoint::AfterTargetParentSync, true)?;
-        self.verify_path_ownership()
+        if stage_format_marker.try_exists().map_err(io_unavailable)? {
+            fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
+        }
+        Ok(())
     }
 
     /// Deletes any sibling `.stage` and stage sidecars for a failed-closed or

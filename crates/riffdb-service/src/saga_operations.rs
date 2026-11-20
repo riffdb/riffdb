@@ -779,7 +779,43 @@ async fn resume_saga_impl(
     let now = sample_logical_now(context.principal());
     let same_owner =
         context.principal().principal_id() == current.retained_authority().principal_id();
+    let owner_capability_is_unscoped = if same_owner
+        || !caller_is_unscoped_role
+        || current.lifecycle_status() != SagaLifecycleStatusV1::BlockedAuthority
+    {
+        false
+    } else {
+        // F-76: verify the original owner's capability itself was unscoped
+        // (`TenantScope::Global`, `PartitionScopeV1::All`, and no row policy)
+        // before permitting a different unscoped operator to replace
+        // `retained_authority`. A partition-scoped or row-policy-scoped owner's
+        // `BlockedAuthority` saga may only be resumed by the same owner.
+        match wait_with_control(
+            context.control(),
+            service.providers.deadline_scheduler.as_ref(),
+            service
+                .providers
+                .authoritative
+                .read_capability_revoke_target(
+                    context.control(),
+                    current.retained_authority().capability_id(),
+                ),
+        )
+        .await
+        .map_err(map_wait_error)?
+        {
+            Ok(crate::CapabilityRevokeTargetSnapshot::Present(snapshot)) => {
+                let grant = snapshot.grant();
+                matches!(grant.tenant_scope(), riffdb_types::TenantScope::Global)
+                    && matches!(grant.partition_scope(), riffdb_types::PartitionScopeV1::All)
+                    && grant.internal_row_policy().is_none()
+            }
+            Ok(crate::CapabilityRevokeTargetSnapshot::Absent(_)) => false,
+            Err(_) => return Err(PublicError::storage_unavailable().into()),
+        }
+    };
     let both_unscoped = caller_is_unscoped_role
+        && owner_capability_is_unscoped
         && matches!(
             context.principal().tenant_scope(),
             riffdb_types::TenantScope::Global
@@ -790,11 +826,10 @@ async fn resume_saga_impl(
         );
     // F-76: never let a different principal widen a scoped owner's
     // `retained_authority` or lock out a scoped owner. Unscoped orchestrator
-    // handoff is allowed only when the caller holds an unscoped full-role
-    // grant (`PartitionScope::All`, no row policy, `TenantScope::Global`),
-    // the saga's retained authority is `TenantScope::Global`, and the saga is
-    // `BlockedAuthority`; non-owner resumes on other states keep the original
-    // `retained_authority`.
+    // handoff is allowed only when both the caller and the original owner hold
+    // an unscoped full-role grant (`PartitionScope::All`, no row policy,
+    // `TenantScope::Global`) and the saga is `BlockedAuthority`; non-owner
+    // resumes on other states keep the original `retained_authority`.
     if !same_owner
         && !both_unscoped
         && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority

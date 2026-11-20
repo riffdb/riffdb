@@ -1785,3 +1785,151 @@ fn invalid_predecessor_row_fails_closed_releases_hold_and_succeeds_after_v1_repa
         drive_one_backfill_step(&f.plan, &mut stage_good).expect("repaired backfill succeeds");
     assert!(done);
 }
+
+#[test]
+fn interrupted_post_rename_online_cutover_finishes_sidecars_and_cleans_predecessor_extents_on_reopen()
+ {
+    let root = TestRoot::new("post-rename-crash-window");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize_and_activate_v1(&database, primary_database_id());
+
+    let op_id = operation_id(0x44);
+    let f = fixtures();
+    let stage_path = {
+        let ports = open_operational_standard(&database, primary_database_id());
+        for row_id in 1..=5_u64 {
+            commit_v1_row(
+                &ports,
+                primary_database_id(),
+                RowWriteSpec {
+                    commit_ordinal: row_id,
+                    row_id,
+                    value: i64::try_from(row_id * 10).expect("i64"),
+                    prior: None,
+                },
+            );
+        }
+        let shared = ports.shared_ports();
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+        let init = build_online_receipt(primary_database_id(), op_id);
+        let _ = RedbOnlineMigrationController::accept_and_snapshot(
+            &maintenance,
+            &shared,
+            &init,
+            &f.candidate_bytes,
+            &f.migration_bytes,
+            &build_metadata(),
+        )
+        .expect("snapshot");
+        let mut stage = RedbOnlineMigrationController::open_stage(
+            &maintenance,
+            op_id,
+            RedbCommitProfile::Standard,
+        )
+        .expect("open stage");
+        let (done, digest) = loop {
+            let (done, digest) =
+                drive_one_backfill_step(&f.plan, &mut stage).expect("drive backfill");
+            if done {
+                break (done, digest);
+            }
+        };
+        assert!(done);
+        let _ = RedbOnlineMigrationController::transition_phase(
+            &maintenance,
+            op_id,
+            OnlineMigrationPhaseV1::CatchingUp,
+        )
+        .expect("CatchingUp");
+        let _ = RedbOnlineMigrationController::transition_phase(
+            &maintenance,
+            op_id,
+            OnlineMigrationPhaseV1::CuttingOver,
+        )
+        .expect("CuttingOver");
+        let candidate_stored = f.plan.candidate().to_stored().expect("candidate stored");
+        let cutover = MigrationCutover::new(
+            f.plan.parent_bundle_hash(),
+            candidate_stored,
+            f.plan.migration_bundle_hash(),
+            vec![],
+            f.plan.parent_lineage_hashes().to_vec(),
+            digest,
+        )
+        .with_serving_floor_preservation(f.plan.preserves_serving_floor(), f_migration_bytes());
+        stage.finalize_migration(cutover).expect("finalize stage");
+        let stage_ports = stage.into_ports();
+        let _ = stage_ports.complete_graceful_close();
+        drop(stage_ports);
+        let stage_path = maintenance
+            .online_contract_migration_stage_path(op_id)
+            .expect("stage path");
+        let _ = ports.complete_graceful_close();
+        drop(ports);
+        stage_path
+    };
+
+    // Simulate a crash immediately AFTER `fs::rename(&stage, &database)` and BEFORE
+    // predecessor sealed extents are removed or stage sidecars (`stage.riffdb-format`,
+    // `stage.riffjournal`, etc.) are moved into place (F-130/F-131).
+    let pred_sealed = PathBuf::from(format!(
+        "{}.riffjournal.sealed.00000000000000000001",
+        database.display()
+    ));
+    std::fs::write(&pred_sealed, b"stale-predecessor-sealed-extent").expect("write stale sealed");
+    let stage_format_marker = riffdb_storage_redb::durable_format_marker_path(&stage_path);
+    assert!(
+        stage_format_marker.is_file(),
+        "stage format marker exists prior to crash"
+    );
+    std::fs::rename(&stage_path, &database).expect("atomic rename stage -> database");
+    assert!(!stage_path.exists(), "stage file moved to target");
+    assert!(
+        stage_format_marker.exists(),
+        "stage format marker still stranded after simulated crash"
+    );
+    assert!(
+        pred_sealed.exists(),
+        "predecessor sealed extent still stranded after simulated crash"
+    );
+
+    // Reopen maintenance storage first (same startup sequence as daemon): must finish
+    // the interrupted post-rename sidecar publication and clean predecessor extents!
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("reopen maintenance");
+    assert!(
+        !pred_sealed.exists(),
+        "predecessor sealed extent must be cleaned on startup recovery"
+    );
+    assert!(
+        !stage_format_marker.exists(),
+        "stage format marker must be moved into place on startup recovery"
+    );
+    assert!(
+        riffdb_storage_redb::durable_format_marker_path(&database).is_file(),
+        "target format marker must exist after startup recovery"
+    );
+
+    // Opening the database and reconciling the online migration receipt must open v2 cleanly.
+    let ports = open_operational_standard(&database, primary_database_id());
+    let shared = ports.shared_ports();
+    let completed = RedbOnlineMigrationController::reconcile_after_reopen(
+        &maintenance,
+        &shared,
+        &build_metadata(),
+    )
+    .expect("reconcile post-rename crash")
+    .expect("completed receipt");
+    assert_eq!(completed.current_phase(), OnlineMigrationPhaseV1::Complete);
+    assert_eq!(
+        shared
+            .read_active_catalog()
+            .expect("active catalog")
+            .expect("pointer")
+            .bundle_hash(),
+        f.plan.candidate_bundle_hash(),
+        "v2 catalog is active after post-rename crash recovery"
+    );
+}
