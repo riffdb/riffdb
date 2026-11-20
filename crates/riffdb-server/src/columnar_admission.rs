@@ -160,14 +160,23 @@ pub(crate) fn validate_follower_columnar_admission(
     )
 }
 
-pub(super) fn validate_follower_columnar_controls(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FollowerColumnarControlValidationError {
+    /// A replicated catalog/spec change has not yet been followed by its
+    /// matching replicated `ColumnarProjectionControl` frame.
+    SpecLag,
+    /// Permanent structural or lineage corruption in replicated controls.
+    Integrity,
+}
+
+pub(super) fn validate_follower_columnar_controls_classified(
     bindings: &[ColumnarControlBinding],
     controls: &[StoredColumnarProjectionControlV1],
     history_incarnation: u64,
     applied: FrontierPosition,
-) -> Result<(), ColumnarRegistrationError> {
+) -> Result<(), FollowerColumnarControlValidationError> {
     if history_incarnation == 0 || bindings.len() > 256 || controls.len() > 256 {
-        return Err(ColumnarRegistrationError::synchronization());
+        return Err(FollowerColumnarControlValidationError::Integrity);
     }
     #[expect(
         clippy::mutable_key_type,
@@ -176,15 +185,9 @@ pub(super) fn validate_follower_columnar_controls(
     let mut by_source = BTreeMap::new();
     for control in controls {
         if by_source.insert(control.source(), control).is_some() {
-            return Err(ColumnarRegistrationError::synchronization());
+            return Err(FollowerColumnarControlValidationError::Integrity);
         }
-    }
-    for binding in bindings {
-        let control = by_source
-            .get(binding.spec.source())
-            .ok_or_else(ColumnarRegistrationError::synchronization)?;
-        if !common_control_matches(control, &binding.spec)
-            || !common_control_history_incarnation_matches(control, history_incarnation)
+        if !common_control_history_incarnation_matches(control, history_incarnation)
             || [
                 control.published(),
                 control.candidate(),
@@ -207,10 +210,28 @@ pub(super) fn validate_follower_columnar_controls(
                             ))
             })
         {
-            return Err(ColumnarRegistrationError::synchronization());
+            return Err(FollowerColumnarControlValidationError::Integrity);
+        }
+    }
+    for binding in bindings {
+        let Some(control) = by_source.get(binding.spec.source()) else {
+            return Err(FollowerColumnarControlValidationError::SpecLag);
+        };
+        if !common_control_matches(control, &binding.spec) {
+            return Err(FollowerColumnarControlValidationError::SpecLag);
         }
     }
     // A valid source artifact failure is not a failure of independently built
     // follower material. No source generation, frontier or checksum is selected.
     Ok(())
+}
+
+pub(super) fn validate_follower_columnar_controls(
+    bindings: &[ColumnarControlBinding],
+    controls: &[StoredColumnarProjectionControlV1],
+    history_incarnation: u64,
+    applied: FrontierPosition,
+) -> Result<(), ColumnarRegistrationError> {
+    validate_follower_columnar_controls_classified(bindings, controls, history_incarnation, applied)
+        .map_err(|_| ColumnarRegistrationError::synchronization())
 }

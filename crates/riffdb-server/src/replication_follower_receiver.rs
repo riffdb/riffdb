@@ -12,7 +12,7 @@ use riffdb_service::{
     ReplicationRequest, ReplicationSourcePort,
 };
 use riffdb_storage_api::{
-    ChangelogAttributionV3, ChangelogFrameV3, ChangelogHistoryPointV3 as Point, ChangelogLineageV3,
+    ChangelogFrameV3, ChangelogHistoryPointV3 as Point, ChangelogLineageV3,
     MAX_CHANGELOG_FRAME_BYTES, MAX_STAGED_COMMANDS, ReplicationSourceHoldIdV1 as HoldId,
 };
 pub use worker::RunningFollowerReceiver;
@@ -459,7 +459,7 @@ impl FollowerReceiver {
                 {
                     Some(lease) => deadline
                         .min(Instant::now() + ((lease * 2) / 3).max(Duration::from_millis(50))),
-                    None => deadline,
+                    None => deadline.min(Instant::now() + Duration::from_secs(30)),
                 };
                 let source = match stop
                     .network(async {
@@ -492,7 +492,7 @@ impl FollowerReceiver {
         let has_pending_backfill = self.online_migration.as_ref().is_some_and(
             crate::follower_online_migration::FollowerOnlineMigrationTracker::has_pending_backfill,
         );
-        let item_deadline = match self
+        let base_deadline = match self
             .auto_failover
             .as_ref()
             .map(crate::replication_source::AutoFailoverCoordinator::lease_duration)
@@ -504,9 +504,9 @@ impl FollowerReceiver {
             None => stream.deadline,
         };
         let item_deadline = if has_pending_backfill {
-            item_deadline.min(Instant::now() + Duration::from_millis(200))
+            base_deadline.min(Instant::now() + Duration::from_millis(200))
         } else {
-            item_deadline
+            base_deadline
         };
         let result = if Instant::now() >= item_deadline {
             None
@@ -519,9 +519,13 @@ impl FollowerReceiver {
         };
         let Some(result) = result else {
             // If an online migration stage still has pending backfill batches,
-            // advance one bounded slice here so work progresses incrementally
-            // while frame acknowledgements and lease renewals keep flowing (F-48).
+            // advance one bounded slice here while retaining the live stream
+            // (until `base_deadline`) so frame arrivals, acknowledgements, and
+            // lease renewals keep flowing without stream teardown churn (F-48).
             if has_pending_backfill {
+                if Instant::now() < base_deadline {
+                    self.stream = Some(stream);
+                }
                 owner.deadline = Instant::now() + LIFETIME;
                 let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
                 let returned = run_step(owner, move |applier, cancellation| {
@@ -624,9 +628,10 @@ impl FollowerReceiver {
                 return Err(corrupt());
             }
             validate_source_head(source_head, previous_head, covered)?;
-            let meaningful = frame.receipts().iter().any(|receipt| {
-                receipt.attribution() != ChangelogAttributionV3::ReplicationSourceHold
-            });
+            let meaningful = frame
+                .receipts()
+                .iter()
+                .any(crate::replication_source::receipt_requires_tail_ack_flush);
             let changes = projection.plan(&frame)?;
             check_cancel(cancellation)?;
             let (mut applier, applied, swapped_generation) = online_migration

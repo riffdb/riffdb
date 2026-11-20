@@ -6,6 +6,10 @@ impl SharedRedb {
     pub(crate) fn is_private_validation(&self) -> bool {
         self.open_mode.is_private_validation()
     }
+
+    pub(crate) fn can_run_background_scrub(&self) -> bool {
+        self.open_mode.is_source()
+    }
 }
 
 impl RedbStore {

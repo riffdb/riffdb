@@ -1835,8 +1835,8 @@ fn validate_saga_plans_against_commands(
             for outcome in forward.outcomes() {
                 if step
                     .branches()
-                    .binary_search_by_key(&outcome.id(), |branch| branch.outcome_id())
-                    .is_err()
+                    .iter()
+                    .all(|branch| branch.outcome_id() != outcome.id())
                 {
                     return Err(IrValidationError::InvalidReference {
                         kind: "saga step missing outcome branch",

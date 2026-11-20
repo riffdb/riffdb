@@ -702,11 +702,11 @@ impl SharedRedb {
     }
 
     pub(crate) fn is_source_mode(&self) -> bool {
-        self.open_mode.is_source()
+        self.open_mode == OpenMode::Source
     }
 
     pub(crate) fn cannot_serve_command_commit(&self) -> bool {
-        !self.open_mode.is_source()
+        self.open_mode != OpenMode::Source
     }
 
     pub(crate) fn derived_database(&self) -> Result<&Database, StorageError> {

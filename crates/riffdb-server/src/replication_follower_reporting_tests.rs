@@ -3,7 +3,8 @@
 // req: REP-002, REP-003, REC-001, PERF-007
 use super::*;
 use riffdb_storage_api::{
-    AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogFrameBindingV3,
+    AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
+    ChangelogFrameBindingV3,
 };
 use std::collections::VecDeque;
 

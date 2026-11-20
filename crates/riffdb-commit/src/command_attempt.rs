@@ -2008,13 +2008,11 @@ fn terminal_invocation_mismatch(
     found: &StoredAdmissionStateV1,
 ) -> bool {
     let pending = state.commit_context.pending();
-    let (plan, input_hash, causation, actor_and_claims_match, matches_input_facts) = match found {
+    let (plan, input_hash, causation, matches_input_facts) = match found {
         StoredAdmissionStateV1::StoredOutcome(outcome) => (
             outcome.plan(),
             outcome.canonical_input_hash(),
             outcome.causation(),
-            outcome.actor() == pending.actor()
-                && outcome.admitted_claims() == pending.provenance_claims(),
             outcome.partition_key() == pending.partition_key()
                 && outcome.partition_hash() == state.commit_context.partition_hash()
                 && outcome.conflict_hashes() == state.commit_context.conflict_hashes(),
@@ -2025,8 +2023,6 @@ fn terminal_invocation_mismatch(
                 failed.plan(),
                 failed.canonical_input_hash(),
                 failed.causation(),
-                failed.actor() == pending.actor()
-                    && failed.provenance_claims() == pending.provenance_claims(),
                 failed.partition_key() == pending.partition_key(),
             )
         }
@@ -2035,8 +2031,7 @@ fn terminal_invocation_mismatch(
     state.lookup_candidates.contains(found.identity())
         && plan == pending.plan()
         && (input_hash != pending.canonical_input_hash()
-            || (matches_input_facts
-                && (causation != pending.causation() || !actor_and_claims_match)))
+            || (matches_input_facts && causation != pending.causation()))
 }
 
 fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttempts) -> bool {
@@ -2047,8 +2042,6 @@ fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttemp
     state.lookup_candidates.contains(outcome.identity())
         && outcome.plan() == pending.plan()
         && outcome.canonical_input_hash() == pending.canonical_input_hash()
-        && outcome.actor() == pending.actor()
-        && outcome.admitted_claims() == pending.provenance_claims()
         && outcome.partition_key() == pending.partition_key()
         && outcome.partition_hash() == state.commit_context.partition_hash()
         && outcome.conflict_hashes() == state.commit_context.conflict_hashes()
@@ -2068,8 +2061,6 @@ fn failure_matches_state(
         .contains(failure.pending().identity())
         && failure.pending().plan() == pending.plan()
         && failure.pending().canonical_input_hash() == pending.canonical_input_hash()
-        && failure.pending().actor() == pending.actor()
-        && failure.pending().provenance_claims() == pending.provenance_claims()
         && failure.pending().partition_key() == pending.partition_key()
         && failure.pending().causation() == pending.causation()
 }
@@ -4859,6 +4850,72 @@ contract AttemptMaterialization version {version} {{
         assert_eq!(runtime.plan(), pending.plan());
         assert_eq!(runtime.tx_time(), pending.logical_time());
         assert_eq!(runtime.partition_key(), pending.partition_key());
+    }
+
+    #[test]
+    fn late_winner_terminal_replay_ignores_retry_actor_and_claims_metadata() {
+        let (mut state, _) = execution_fixture();
+        state.terminal_admission = true;
+        let pending = state.commit_context.pending();
+        let rotated_actor = riffdb_types::AdmittedActorContext::new(
+            pending.actor().principal_id().clone(),
+            riffdb_types::ActorKind::Agent,
+            pending.actor().tenant_scope().clone(),
+            Some(
+                riffdb_types::AgentSessionId::from_unix_milliseconds_and_random(200, [0x22; 10])
+                    .expect("session"),
+            ),
+        );
+        let original_claims = riffdb_storage_api::StoredAdmittedProvenanceClaimsV1::new(
+            None,
+            None,
+            Some(riffdb_types::ProvenanceReason::new("original-reason").expect("reason")),
+            None,
+        )
+        .expect("claims");
+        let original_outcome = StoredOutcomeV1::new(
+            pending.identity().clone(),
+            CommitSequence::new(1).expect("commit sequence"),
+            pending.admission_request_id(),
+            pending.plan().clone(),
+            pending.canonical_input_hash(),
+            rotated_actor.clone(),
+            pending.logical_time(),
+            pending.partition_key().clone(),
+            state.commit_context.partition_hash(),
+            state.commit_context.conflict_hashes().to_vec(),
+            DeclaredOutcome::new(
+                OutcomeId::first(),
+                CanonicalRecord::new(Vec::new()).expect("empty outcome"),
+            )
+            .expect("declared outcome"),
+            original_claims.clone(),
+            provenance_id(),
+            DurabilityMode::Memory,
+        )
+        .expect("stored outcome");
+        let found_outcome = StoredAdmissionStateV1::StoredOutcome(original_outcome.clone());
+        assert!(!terminal_invocation_mismatch(&state, &found_outcome));
+        assert!(outcome_matches_state(&original_outcome, &state));
+
+        let original_failed_pending = StoredPendingAdmissionV1::new(
+            pending.identity().clone(),
+            pending.canonical_input_hash(),
+            pending.admission_request_id(),
+            pending.plan().clone(),
+            pending.logical_time(),
+            rotated_actor,
+            pending.partition_key().clone(),
+            original_claims,
+        )
+        .expect("pending");
+        let original_failure = StoredExecutionFailedV1::new(
+            original_failed_pending,
+            ExecutionFailureCode::ArithmeticFault,
+        );
+        let found_failure = StoredAdmissionStateV1::ExecutionFailed(original_failure.clone());
+        assert!(!terminal_invocation_mismatch(&state, &found_failure));
+        assert!(failure_matches_state(&original_failure, &state));
     }
 
     #[test]

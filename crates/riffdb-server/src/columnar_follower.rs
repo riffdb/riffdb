@@ -2,7 +2,10 @@
 //! This owner has no primary storage, control writer or generation allocator.
 use super::{
     ColumnarActivationWake, ColumnarControlBinding, ColumnarRegistrationError,
-    admission::{resolve_columnar_bindings, validate_follower_columnar_controls},
+    admission::{
+        FollowerColumnarControlValidationError, resolve_columnar_bindings,
+        validate_follower_columnar_controls, validate_follower_columnar_controls_classified,
+    },
 };
 use crate::{
     clocks::ServerColumnarReplayClock,
@@ -50,6 +53,7 @@ enum State {
     Stopped,
 }
 struct Inventory {
+    bindings: Vec<ColumnarControlBinding>,
     states: Vec<State>,
     activations: u64,
     population_passes: u64,
@@ -57,7 +61,6 @@ struct Inventory {
 pub(crate) struct FollowerColumnarRuntime {
     reads: FollowerReadSnapshots,
     projections: Vec<ConfiguredProjection>,
-    bindings: Vec<ColumnarControlBinding>,
     database: DatabaseId,
     incarnation: u64,
     process: [u8; 16],
@@ -104,13 +107,13 @@ impl FollowerColumnarRuntime {
         Ok(Arc::new(Self {
             reads,
             projections: projections.to_vec(),
-            bindings,
             database: lineage.database_id(),
             incarnation: lineage.history_incarnation(),
             process,
             root: root.to_path_buf(),
             clock,
             inventory: Mutex::new(Inventory {
+                bindings,
                 states,
                 activations: 0,
                 population_passes: 0,
@@ -137,21 +140,18 @@ impl FollowerColumnarRuntime {
         {
             return Err(ColumnarPortError::Integrity);
         }
-        // Re-resolve the complete bounded set. A changed source specification
-        // cannot be served through a stale process-local registration.
-        let bindings = resolve_columnar_bindings(
-            &self.projections,
-            view.catalog().map(|c| c.bundle().bundle()),
-        )
-        .map_err(|_| ColumnarPortError::Integrity)?;
-        if bindings.len() != self.bindings.len()
-            || bindings
-                .iter()
-                .zip(&self.bindings)
-                .any(|(a, b)| a.name != b.name || a.spec != b.spec || a.is_vector != b.is_vector)
-        {
-            return Err(ColumnarPortError::Integrity);
-        }
+        // Re-resolve the complete bounded set. A replicated catalog/spec change
+        // must never be served through a stale registration and must rebind
+        // cleanly without terminating the follower columnar worker (F-197).
+        let catalog_bundle = view.catalog().map(|c| c.bundle().bundle());
+        let bindings =
+            resolve_columnar_bindings(&self.projections, catalog_bundle).map_err(|_| {
+                if catalog_bundle.is_none() {
+                    ColumnarPortError::Unavailable
+                } else {
+                    ColumnarPortError::Integrity
+                }
+            })?;
         let controls = view
             .snapshot()
             .read_columnar_projection_controls()
@@ -162,25 +162,97 @@ impl FollowerColumnarRuntime {
                     ColumnarPortError::Integrity
                 }
             })?;
-        validate_follower_columnar_controls(
-            &self.bindings,
+        validate_follower_columnar_controls_classified(
+            &bindings,
             &controls,
             self.incarnation,
             frontier(&view),
         )
-        .map_err(|_| ColumnarPortError::Integrity)?;
+        .map_err(|error| match error {
+            FollowerColumnarControlValidationError::SpecLag => ColumnarPortError::Unavailable,
+            FollowerColumnarControlValidationError::Integrity => ColumnarPortError::Integrity,
+        })?;
+        let mut rebound_names = Vec::new();
+        {
+            let mut inventory = self
+                .inventory
+                .lock()
+                .map_err(|_| ColumnarPortError::Unavailable)?;
+            let unchanged = inventory.bindings.len() == bindings.len()
+                && inventory.bindings.iter().zip(&bindings).all(|(a, b)| {
+                    a.name == b.name && a.spec == b.spec && a.is_vector == b.is_vector
+                });
+            if !unchanged {
+                let Inventory {
+                    bindings: current_bindings,
+                    states: current_states,
+                    ..
+                } = &mut *inventory;
+                let mut old_slots: Vec<Option<(ColumnarControlBinding, State)>> = current_bindings
+                    .drain(..)
+                    .zip(current_states.drain(..))
+                    .map(Some)
+                    .collect();
+                let mut next_states = Vec::with_capacity(bindings.len());
+                for binding in &bindings {
+                    let existing = old_slots.iter_mut().find_map(|slot| {
+                        if slot
+                            .as_ref()
+                            .is_some_and(|(old, _)| old.name == binding.name)
+                        {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    });
+                    let next_state = match existing {
+                        Some((old, state))
+                            if old.spec == binding.spec && old.is_vector == binding.is_vector =>
+                        {
+                            state
+                        }
+                        Some((_, State::Active(_) | State::Activating)) => {
+                            rebound_names.push(binding.name.clone());
+                            State::Activating
+                        }
+                        Some((_, State::Stopped)) => State::Stopped,
+                        _ => {
+                            rebound_names.push(binding.name.clone());
+                            State::Cold
+                        }
+                    };
+                    next_states.push(next_state);
+                }
+                self.notifier
+                    .synchronize_names(bindings.iter().map(|b| b.name.clone()))
+                    .map_err(|_| ColumnarPortError::Integrity)?;
+                inventory.bindings = bindings;
+                inventory.states = next_states;
+                self.wake.signal();
+            }
+        }
+        for name in rebound_names {
+            let _ = self.notifier.notify(&name);
+        }
         Ok(view)
     }
 
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        if let Ok(mut inventory) = self.inventory.lock() {
+        let names = if let Ok(mut inventory) = self.inventory.lock() {
             for state in &mut inventory.states {
                 *state = State::Stopped;
             }
-        }
-        for binding in &self.bindings {
-            let _ = self.notifier.notify(&binding.name);
+            inventory
+                .bindings
+                .iter()
+                .map(|b| b.name.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for name in names {
+            let _ = self.notifier.notify(&name);
         }
         self.wake.signal();
     }
@@ -225,15 +297,15 @@ impl FollowerColumnarRuntime {
         name: &str,
     ) -> Result<(ColumnarObservation, Option<ObservedVectorCache>), ColumnarPortError> {
         let view = self.current()?;
-        let index = self
-            .bindings
-            .iter()
-            .position(|b| b.name == name)
-            .ok_or(ColumnarPortError::Integrity)?;
         let mut inventory = self
             .inventory
             .lock()
             .map_err(|_| ColumnarPortError::Unavailable)?;
+        let index = inventory
+            .bindings
+            .iter()
+            .position(|b| b.name == name)
+            .ok_or(ColumnarPortError::Integrity)?;
         if matches!(inventory.states[index], State::Cold) {
             inventory.activations = inventory
                 .activations
@@ -269,9 +341,10 @@ impl FollowerColumnarRuntime {
                 return Err(ColumnarPortError::Unavailable);
             }
         };
+        let definition = inventory.bindings[index].definition.clone();
         Ok((
             ColumnarObservation::new(
-                self.bindings[index].definition.clone(),
+                definition,
                 snapshot.clone(),
                 ProjectionFrontier::new(self.incarnation, snapshot.visible_frontier),
                 ProjectionFrontier::new(self.incarnation, frontier(&view)),
@@ -289,7 +362,9 @@ impl ColumnarProjectionPort for FollowerColumnarRuntime {
     }
     fn definition(&self, name: &str) -> Option<RegisteredDefinition> {
         self.current().ok()?;
-        self.bindings
+        let inventory = self.inventory.lock().ok()?;
+        inventory
+            .bindings
             .iter()
             .find(|b| b.name == name)
             .map(|b| b.definition.clone())
@@ -301,7 +376,10 @@ impl ColumnarProjectionPort for FollowerColumnarRuntime {
         if self.current().is_err() {
             return Vec::new();
         }
-        self.bindings.iter().map(|b| b.name.clone()).collect()
+        let Ok(inventory) = self.inventory.lock() else {
+            return Vec::new();
+        };
+        inventory.bindings.iter().map(|b| b.name.clone()).collect()
     }
 }
 
@@ -311,11 +389,15 @@ impl riffdb_service::VectorProjectionPort for FollowerColumnarRuntime {
         request: riffdb_service::VectorProjectionRequest,
     ) -> Result<riffdb_service::VectorProjectionResult, riffdb_service::VectorProjectionPortError>
     {
-        if !self
+        self.current().map_err(super::map_vector_port_error)?;
+        let is_vector = self
+            .inventory
+            .lock()
+            .map_err(|_| riffdb_service::VectorProjectionPortError::Unavailable)?
             .bindings
             .iter()
-            .any(|binding| binding.name == request.source_name() && binding.is_vector)
-        {
+            .any(|binding| binding.name == request.source_name() && binding.is_vector);
+        if !is_vector {
             return Err(riffdb_service::VectorProjectionPortError::Integrity);
         }
         let (observation, cache) = self
@@ -404,19 +486,26 @@ impl FollowerColumnarWorker {
                 .inventory
                 .lock()
                 .map_err(|_| ColumnarPortError::Unavailable)?;
-            (0..inventory.states.len())
-                .map(|offset| (self.next_source + offset) % inventory.states.len())
-                .find(|index| match &inventory.states[*index] {
-                    State::Activating => true,
-                    State::Active(local) => local.snapshot.visible_frontier < frontier(&view),
-                    State::Cold | State::Failed | State::Stopped => false,
-                })
+            if inventory.states.is_empty() {
+                None
+            } else {
+                let len = inventory.states.len();
+                let start = self.next_source % len;
+                (0..len)
+                    .map(|offset| (start + offset) % len)
+                    .find(|index| match &inventory.states[*index] {
+                        State::Activating => true,
+                        State::Active(local) => local.snapshot.visible_frontier < frontier(&view),
+                        State::Cold | State::Failed | State::Stopped => false,
+                    })
+                    .map(|index| (index, len, inventory.bindings[index].clone()))
+            }
         };
-        let Some(index) = selected else {
+        let Some((index, len, binding)) = selected else {
             return Ok(false);
         };
-        self.next_source = (index + 1) % self.runtime.bindings.len();
-        let result = self.materialize(index, &view);
+        self.next_source = (index + 1) % len;
+        let result = self.materialize(&binding, &view);
         #[cfg(test)]
         if result.is_err() {
             self.before_install.take();
@@ -429,23 +518,28 @@ impl FollowerColumnarWorker {
         if self.runtime.stopped.load(Ordering::Acquire) {
             return Err(ColumnarPortError::Unavailable);
         }
-        // A failed local build is rowless. It never repairs or acknowledges the
-        // source control, and requests never retry a failed slot.
-        inventory.states[index] = match result {
-            Ok(local) => State::Active(local),
-            Err(_) => State::Failed,
-        };
+        // Only install if the binding was not superseded by a concurrent spec rebind.
+        let current_slot = inventory.bindings.iter().position(|candidate| {
+            candidate.name == binding.name
+                && candidate.spec == binding.spec
+                && candidate.is_vector == binding.is_vector
+        });
+        if let Some(slot_index) = current_slot {
+            // A failed local build is rowless. It never repairs or acknowledges the
+            // source control, and requests never retry a failed slot.
+            inventory.states[slot_index] = match result {
+                Ok(local) => State::Active(local),
+                Err(_) => State::Failed,
+            };
+        }
         drop(inventory);
-        self.runtime
-            .notifier
-            .notify(&self.runtime.bindings[index].name)
-            .map_err(|_| ColumnarPortError::Unavailable)?;
+        let _ = self.runtime.notifier.notify(&binding.name);
         Ok(true)
     }
 
     fn materialize(
         &mut self,
-        index: usize,
+        binding: &ColumnarControlBinding,
         view: &FollowerReadView,
     ) -> Result<LocalView, ColumnarPortError> {
         if self.scratch.is_none() {
@@ -479,7 +573,6 @@ impl FollowerColumnarWorker {
                 self.cleanup_failed = true;
                 ColumnarPortError::Unavailable
             })?;
-        let binding = &self.runtime.bindings[index];
         #[cfg(test)]
         if let Some((reached, resume)) = self.before_build.take() {
             reached

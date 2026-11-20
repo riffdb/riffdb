@@ -10,11 +10,13 @@ use riffdb_types::{
 use std::num::NonZeroU16;
 
 #[test]
-fn primary_fence_permission_is_distinct_from_replication_and_closed_at_tag_34() {
+fn primary_fence_permission_is_distinct_from_replication_and_closed_at_tag_35() {
     assert_eq!(Kind::FenceReplicationPrimary.tag(), 34);
     assert_eq!(Kind::from_tag(34), Some(Kind::FenceReplicationPrimary));
     assert_eq!(Kind::ReplicateChangelog.tag(), 33);
-    assert_eq!(Kind::from_tag(35), None);
+    assert_eq!(Kind::ExecuteSaga.tag(), 35);
+    assert_eq!(Kind::from_tag(35), Some(Kind::ExecuteSaga));
+    assert_eq!(Kind::from_tag(36), None);
     let fence = Permission::unparameterized(Kind::FenceReplicationPrimary).unwrap();
     assert_eq!(fence.canonical_key(), [34]);
     let streaming = Permissions::new(vec![

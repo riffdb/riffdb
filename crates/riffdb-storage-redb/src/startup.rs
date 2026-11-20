@@ -305,7 +305,7 @@ pub(crate) fn begin_background_scrub_on_shared(
     shared: &Arc<SharedRedb>,
     inputs: StartupValidationInputs,
 ) -> Result<RedbBackgroundScrubSession, StorageError> {
-    if !shared.is_source_mode() {
+    if !shared.can_run_background_scrub() {
         return Err(invariant());
     }
     let store = RedbStore {

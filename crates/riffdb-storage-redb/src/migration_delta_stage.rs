@@ -1176,6 +1176,7 @@ pub fn publish_follower_online_migration_stage(
     }
     std::fs::rename(&stage_marker, &target_marker)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    crate::backup::sync_parent(follower_db_path)?;
     Ok(())
 }
 

@@ -766,22 +766,26 @@ async fn resume_saga_impl(
         }
     };
 
-    authorize_existing_saga(&service, context, &current).await?;
+    let caller_is_unscoped_role = authorize_existing_saga(&service, context, &current).await?;
     let now = sample_logical_now(context.principal());
     let same_owner =
         context.principal().principal_id() == current.retained_authority().principal_id();
-    let both_unscoped = matches!(
-        context.principal().tenant_scope(),
-        riffdb_types::TenantScope::Global
-    ) && matches!(
-        current.retained_authority().tenant_scope(),
-        riffdb_types::TenantScope::Global
-    );
+    let both_unscoped = caller_is_unscoped_role
+        && matches!(
+            context.principal().tenant_scope(),
+            riffdb_types::TenantScope::Global
+        )
+        && matches!(
+            current.retained_authority().tenant_scope(),
+            riffdb_types::TenantScope::Global
+        );
     // F-76: never let a different principal widen a scoped owner's
     // `retained_authority` or lock out a scoped owner. Unscoped orchestrator
-    // handoff is allowed only when both principals are unscoped (`Global`) and
-    // the saga is `BlockedAuthority`; non-owner resumes on other states keep
-    // the original `retained_authority`.
+    // handoff is allowed only when the caller holds an unscoped full-role
+    // grant (`PartitionScope::All`, no row policy, `TenantScope::Global`),
+    // the saga's retained authority is `TenantScope::Global`, and the saga is
+    // `BlockedAuthority`; non-owner resumes on other states keep the original
+    // `retained_authority`.
     if !same_owner
         && !both_unscoped
         && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority
@@ -907,7 +911,7 @@ async fn authorize_existing_saga(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     instance: &StoredSagaInstanceV1,
-) -> ServiceResult<()> {
+) -> ServiceResult<bool> {
     if context.principal().tenant_scope() != instance.tenant_scope() {
         return Err(PublicError::authorization_denied().into());
     }
@@ -935,7 +939,7 @@ async fn authorize_existing_saga(
     {
         return Err(PublicError::authorization_denied().into());
     }
-    Ok(())
+    Ok(caller_is_unscoped)
 }
 
 async fn load_saga_bundle(

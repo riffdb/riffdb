@@ -265,6 +265,22 @@ impl StableAffectedPath {
                 segments: vec![StablePathSegment::literal("contract")],
             });
         }
+        if let Some((prefix, name)) = path.split_once(':')
+            && !path.contains('/')
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            let kind = match prefix {
+                "saga" => Some("saga"),
+                "workflow" => Some("workflow"),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                return Ok(Self {
+                    segments: vec![StablePathSegment::literal(kind)],
+                });
+            }
+        }
         let parts = path.split('/').collect::<Vec<_>>();
         let invalid = || IrValidationError::InvalidText {
             kind: "compatibility path",
@@ -447,6 +463,7 @@ impl CompatibilityReport {
                 .as_str()
                 .cmp(right.code.as_str())
                 .then_with(|| left.path_key.cmp(&right.path_key))
+                .then_with(|| left.affected_path.cmp(&right.affected_path))
         });
         if entries.windows(2).any(|pair| {
             pair[0].code == pair[1].code && pair[0].affected_path == pair[1].affected_path
@@ -3117,6 +3134,28 @@ mod tests {
                 4,
             ),
             "aggregate:13/invariant:4"
+        );
+    }
+
+    #[test]
+    fn compatibility_entry_accepts_saga_and_workflow_paths() {
+        let report = CompatibilityReport::successor(vec![
+            CompatibilityEntry::new(CompatibilityCode::ExistingPlanChange, "workflow:Orders")
+                .expect("workflow path"),
+            CompatibilityEntry::new(CompatibilityCode::ExistingPlanChange, "saga:CrossOrgCredit")
+                .expect("saga path"),
+            CompatibilityEntry::new(CompatibilityCode::ExistingPlanChange, "saga:AlphaSaga")
+                .expect("saga path"),
+        ])
+        .expect("successor report with saga and workflow paths");
+        let paths = report
+            .entries()
+            .iter()
+            .map(CompatibilityEntry::affected_path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            vec!["saga:AlphaSaga", "saga:CrossOrgCredit", "workflow:Orders"]
         );
     }
 

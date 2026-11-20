@@ -1309,6 +1309,17 @@ fn validate_index_migration_row<S: ReadOnlyCatalogHistoryEvidenceV1>(
     let record = session
         .read_integrity_entity(&target)?
         .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+    let materialized_record = if record.schema_binding().bundle_hash() != bundle.bundle_hash() {
+        let target_binding = riffdb_storage_api::DurableKeySchemaBindingV1::new(
+            bundle.lineage().clone(),
+            bundle.contract_version(),
+            bundle.bundle_hash(),
+        );
+        crate::materialization::materialize_derived_record(lineage_proof, &target_binding, record)
+            .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?
+    } else {
+        record
+    };
     if let Some(unique) = bundle
         .bundle()
         .schema()
@@ -1316,8 +1327,13 @@ fn validate_index_migration_row<S: ReadOnlyCatalogHistoryEvidenceV1>(
         .iter()
         .find(|unique| unique.index_id() == index.id())
     {
-        let expected =
-            derive_unique_target(bundle.bundle().schema(), entity, index, unique, &record)?;
+        let expected = derive_unique_target(
+            bundle.bundle().schema(),
+            entity,
+            index,
+            unique,
+            &materialized_record,
+        )?;
         if expected.expected_entry() != evidence.physical_key()
             || session.read_integrity_unique_occupancy(&expected)? != UniqueOccupancyKind::Owned
         {
@@ -1326,8 +1342,11 @@ fn validate_index_migration_row<S: ReadOnlyCatalogHistoryEvidenceV1>(
             ));
         }
     } else {
-        let values = riffdb_contract_ir::encode_operational_index_values_v1(index, record.fields())
-            .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+        let values = riffdb_contract_ir::encode_operational_index_values_v1(
+            index,
+            materialized_record.fields(),
+        )
+        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
         let expected = index
             .key_schema()
             .encode_index(&values, decoded.entity_key().clone())
@@ -1489,7 +1508,13 @@ fn validate_persisted_key<S: ReadOnlyCatalogHistoryEvidenceV1>(
             if entity.primary_key().decode_entity(key).is_err() {
                 return Err(CatalogError::new(CatalogErrorKind::InvalidHistoricalKey));
             }
-            if entity.indexes().is_empty() {
+            let active_bundle = lineage_proof.terminal();
+            let active_entity = active_bundle
+                .bundle()
+                .schema()
+                .entity(*entity_type_id)
+                .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
+            if active_entity.indexes().is_empty() {
                 return Ok(());
             }
             let target = riffdb_storage_api::EntityTarget::new(*entity_type_id, key.clone())
@@ -1502,41 +1527,62 @@ fn validate_persisted_key<S: ReadOnlyCatalogHistoryEvidenceV1>(
                     CatalogErrorKind::InvalidHistoricalEvidence,
                 ));
             }
-            let unique_keys = bundle
+            let materialized_record =
+                if record.schema_binding().bundle_hash() != active_bundle.bundle_hash() {
+                    let active_binding = riffdb_storage_api::DurableKeySchemaBindingV1::new(
+                        active_bundle.lineage().clone(),
+                        active_bundle.contract_version(),
+                        active_bundle.bundle_hash(),
+                    );
+                    crate::materialization::materialize_derived_record(
+                        lineage_proof,
+                        &active_binding,
+                        record,
+                    )
+                    .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?
+                } else {
+                    record
+                };
+            let unique_keys = active_bundle
                 .bundle()
                 .schema()
                 .unique_keys()
                 .iter()
-                .filter(|unique| unique.source_entity() == entity.id())
+                .filter(|unique| unique.source_entity() == active_entity.id())
                 .collect::<Vec<_>>();
             for unique in &unique_keys {
-                let index = entity
+                let index = active_entity
                     .indexes()
                     .iter()
                     .find(|index| index.id() == unique.index_id())
                     .ok_or_else(|| {
                         CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence)
                     })?;
-                let target =
-                    derive_unique_target(bundle.bundle().schema(), entity, index, unique, &record)?;
+                let target = derive_unique_target(
+                    active_bundle.bundle().schema(),
+                    active_entity,
+                    index,
+                    unique,
+                    &materialized_record,
+                )?;
                 if session.read_integrity_unique_occupancy(&target)? != UniqueOccupancyKind::Owned {
                     return Err(CatalogError::new(
                         CatalogErrorKind::InvalidHistoricalEvidence,
                     ));
                 }
             }
-            for index in entity.indexes() {
+            for index in active_entity.indexes() {
                 if unique_keys
                     .iter()
                     .any(|unique| unique.index_id() == index.id())
                 {
                     continue;
                 }
-                let values =
-                    riffdb_contract_ir::encode_operational_index_values_v1(index, record.fields())
-                        .map_err(|_| {
-                            CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence)
-                        })?;
+                let values = riffdb_contract_ir::encode_operational_index_values_v1(
+                    index,
+                    materialized_record.fields(),
+                )
+                .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
                 let expected = index
                     .key_schema()
                     .encode_index(&values, key.clone())

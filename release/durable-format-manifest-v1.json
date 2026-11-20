@@ -271,7 +271,7 @@
     {"record_type":"riffdb.storage.v1.ServiceAuditRecordV4","tag":22,"revision":4,"schema_hash":"244e2188ac2360f6fe53ff6beeec52147a34cfcf22a7b737a7ddd64e5282bf8c"},
     {"record_type":"riffdb.storage.v1.StoredProjectionStateV2","tag":24,"revision":2,"schema_hash":"6503657cdb66bd6a9301450c6853bb1a3cb72a645d3049713441564170d38726"}
   ],
-  "compatibility_fixture_digest": "b50b4b9fe5fede719c52e7089c0f45a16b466bda95f9c72e519eb110e45155c8",
+  "compatibility_fixture_digest": "704ea6ac33f75ad4eddd693a4d08f0b6a62e84d076fbffbca8fd16314796af48",
   "upgrade_table": "compatibility/release-pairs-v1.json",
   "physical_format_inventory": "compatibility/physical-formats-v1.json",
   "backup_required_before_upgrade": true,

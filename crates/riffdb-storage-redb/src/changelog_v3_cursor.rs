@@ -1194,7 +1194,7 @@ fn try_open_switchover_anchor(
         && after.sequence().get().saturating_sub(handoff_seq.get()) <= 4_096
     {
         after.frontier().application() == handoff_point.frontier().application()
-            && after.frontier().administration() > handoff_point.frontier().administration()
+            && after.frontier().administration() >= handoff_point.frontier().administration()
     } else {
         false
     };

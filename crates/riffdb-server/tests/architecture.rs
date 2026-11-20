@@ -150,7 +150,7 @@ fn production_vector_adapter_admits_current_authoritative_rows_before_ranking() 
         .expect("vector execution boundary")
         .0;
     let evidence = execution
-        .find("inspect_vector_evidence(")
+        .find("inspect_vector_evidence_bounded(")
         .expect("authoritative candidate and policy evidence");
     let admission = execution
         .find("ProductionVectorAdmission")

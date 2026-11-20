@@ -1521,7 +1521,7 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         QUERY_GET_V1,
         QUERY_LIST_V1,
         REACTIVE_V1,
-        &["OpenAccount", "CreditAccount"],
+        &["OpenAccount", "CreditAccount", "CrossOrgCredit"],
         None,
     )?;
     require_cli_success(
@@ -1695,7 +1695,7 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         QUERY_GET_V2,
         QUERY_LIST_V1,
         REACTIVE_V2,
-        &["OpenAccount", "CreditAccount"],
+        &["OpenAccount", "CreditAccount", "CrossOrgCredit"],
         Some(("v1-to-v2", V1_TO_V2_MIGRATION)),
     )?;
 
@@ -1963,8 +1963,8 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
     );
     assert_eq!(
         a3_rec.fields.get("tier_code"),
-        Some(&ApplicationValue::I64(360)),
-        "ForwardEntityShimV1 must recompute tier_code = 350 + 10 = 360 on v1 mutate"
+        Some(&ApplicationValue::I64(310)),
+        "ADR-0372 F-151: ForwardEntityShimV1 must preserve existing v2 tier_code = 310 on v1 mutate"
     );
     assert_eq!(
         a3_rec.fields.get("v2_memo"),
@@ -2257,7 +2257,7 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         Some(&ApplicationValue::String("completed".to_owned()))
     );
 
-    // Verify org_b/acc_2 reflects BOTH v1 sagas (200 + 35 + 15 = 250) and shimmed `tier_code = 260`!
+    // Verify org_b/acc_2 reflects BOTH v1 sagas (200 + 35 + 15 = 250) and preserves existing v2 `tier_code = 210` (ADR-0372 F-151)!
     let get_b2_v2 = execute_grpc_query(
         &mut grpc_v2,
         &meta_v2,
@@ -2281,7 +2281,7 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
     );
     assert_eq!(
         b2_rec.fields.get("tier_code"),
-        Some(&ApplicationValue::I64(260))
+        Some(&ApplicationValue::I64(210))
     );
 
     // =========================================================================
@@ -2297,7 +2297,7 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         QUERY_GET_V3,
         QUERY_LIST_V3,
         REACTIVE_V3,
-        &["OpenAccount", "AdjustAccount"],
+        &["OpenAccount", "AdjustAccount", "CrossOrgCredit"],
         Some(("v2-to-v3", V2_TO_V3_MIGRATION)),
     )?;
 
@@ -2847,7 +2847,7 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         QUERY_GET_V4,
         QUERY_LIST_V3,
         REACTIVE_V4,
-        &["OpenAccount", "AdjustAccount"],
+        &["OpenAccount", "AdjustAccount", "CrossOrgCredit"],
         Some(("v3-to-v4", V3_TO_V4_MIGRATION)),
     )?;
     // Read v4's proposed lock hash BEFORE push so `--accept-lock` authorizes the push ceremony!

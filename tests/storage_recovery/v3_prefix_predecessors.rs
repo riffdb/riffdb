@@ -770,10 +770,32 @@ fn follower_refuses_invalid_prior_index_even_when_next_command_keeps_its_bytes()
         }
         write.commit().unwrap();
         drop(database);
-        let mut applier = open_follower(&path);
-        assert!(applier.apply_frame(&frame).is_err(), "missing {missing}");
-        drop(applier);
-        assert_eq!(open_follower(&path).durable_history().unwrap(), baseline);
+        if missing {
+            // F-137: startup catalog validation refuses a live entity whose
+            // required secondary-index row is missing before apply_frame can run.
+            let mut session = RedbFollowerStore::open(&path)
+                .unwrap()
+                .begin_structural_evidence(inputs())
+                .unwrap();
+            let mut cursor =
+                StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+            while let StructuralEvidencePage::Page { findings, next, .. } = session
+                .read_structural_evidence(cursor, EvidencePageLimit::new(64).unwrap())
+                .unwrap()
+            {
+                assert!(findings.is_empty(), "{findings:?}");
+                cursor = next;
+            }
+            assert!(
+                validate_catalog_history(&mut session).is_err(),
+                "missing secondary index must be refused during startup validation"
+            );
+        } else {
+            let mut applier = open_follower(&path);
+            assert!(applier.apply_frame(&frame).is_err(), "missing {missing}");
+            drop(applier);
+            assert_eq!(open_follower(&path).durable_history().unwrap(), baseline);
+        }
     }
 }
 

@@ -1781,10 +1781,23 @@ impl AdministrationApplication for ProductionApplicationService {
             return unavailable();
         }
         let await_quorum = matches!(invocation, CreateCapabilityInvocation::Normal { .. })
-            && self
-                .primary_lease
-                .as_ref()
-                .is_none_or(|lease| !lease.is_awaiting_initial_lease());
+            && match self.primary_lease.as_ref() {
+                Some(lease) => !lease.is_awaiting_initial_lease(),
+                None => match self.commit_acknowledgement {
+                    crate::config::CommitAcknowledgementMode::Quorum {
+                        required_followers, ..
+                    } => self
+                        .storage
+                        .shared_read_ports()
+                        .observe_replication_source_progress_for_voters_v3(
+                            self.quorum_voters.as_deref(),
+                        )
+                        .is_ok_and(|progress| {
+                            progress.follower_count() >= required_followers.get()
+                        }),
+                    crate::config::CommitAcknowledgementMode::Local => false,
+                },
+            };
         if await_quorum && !self.ensure_primary_lease_valid() {
             return unavailable();
         }
@@ -1831,14 +1844,18 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: riffdb_service::RetireFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RetireFollowerResult> {
-        if !self.ensure_primary_lease_valid() {
+        // Retiring a dead/unreachable follower must remain permitted even when
+        // the quorum lease is degraded or expired (only a permanently fenced
+        // primary refuses), and must not block waiting for a quorum ack from
+        // the follower being retired.
+        if self
+            .primary_lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_permanently_fenced())
+        {
             return unavailable();
         }
-        Box::pin(async move {
-            let result = self.service.retire_follower(context, request).await?;
-            self.wait_for_current_changelog_quorum().await?;
-            Ok(result)
-        })
+        self.service.retire_follower(context, request)
     }
 
     fn revoke_capability(

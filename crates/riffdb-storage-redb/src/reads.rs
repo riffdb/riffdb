@@ -420,18 +420,20 @@ impl PartitionEventRouteReader for RedbOperationalPorts {
         &self,
         request: EventRouteScanRequestV1,
     ) -> Result<EventRouteScanV1, StorageError> {
+        let is_pruned = |watermark: u64| {
+            watermark > 0
+                && (request
+                    .after()
+                    .is_none_or(|after| after.commit_sequence().get() < watermark)
+                    || request.inclusive_upper().is_some_and(|upper| {
+                        crate::retention::sequence_covered_by_watermark(
+                            upper.commit_sequence().get(),
+                            watermark,
+                        )
+                    }))
+        };
         let watermark = self.shared.retention_watermark();
-        if watermark > 0
-            && (request
-                .after()
-                .is_none_or(|after| after.commit_sequence().get() < watermark)
-                || request.inclusive_upper().is_some_and(|upper| {
-                    crate::retention::sequence_covered_by_watermark(
-                        upper.commit_sequence().get(),
-                        watermark,
-                    )
-                }))
-        {
+        if is_pruned(watermark) {
             return Err(StorageError::new(StorageErrorKind::HistoryPruned, None));
         }
         let wanted = usize::from(request.limit().get().get());
@@ -441,6 +443,10 @@ impl PartitionEventRouteReader for RedbOperationalPorts {
             request.inclusive_upper(),
             wanted.saturating_add(1),
         )?;
+        let watermark_after = self.shared.retention_watermark();
+        if watermark_after > watermark && is_pruned(watermark_after) {
+            return Err(StorageError::new(StorageErrorKind::HistoryPruned, None));
+        }
         let EventRouteUpperFenceV1::Inclusive(upper) = inclusive_upper else {
             return EventRouteScanV1::exact_end(request, inclusive_upper, Vec::new())
                 .map_err(materialization_value);
