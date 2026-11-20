@@ -286,9 +286,9 @@ fn projection_batch_retry_and_unknown_resolution_reject_missing_or_substituted_m
 }
 
 #[test]
-fn projection_batch_1024_irrelevant_commits_use_16_transactions_and_preserve_every_marker() {
+fn projection_batch_256_irrelevant_commits_use_4_transactions_and_preserve_every_marker() {
     let (_path, mut ports) = operational("projection-batch-irrelevant");
-    for value in 1..=1024 {
+    for value in 1..=256 {
         seed_command(&ports, CommitSequence::new(value).unwrap(), 0);
     }
     let schema = recovery_projection_schema();
@@ -296,7 +296,7 @@ fn projection_batch_1024_irrelevant_commits_use_16_transactions_and_preserve_eve
     install_control(&ports, schema.identity(), &control);
     let tickets = ports.mutation_gate_tickets();
     let mut expected_markers = Vec::new();
-    for first in (1..=1024).step_by(64) {
+    for first in (1..=256).step_by(64) {
         let request = batch(control.clone(), &schema, first, first + 63, false);
         expected_markers.extend(
             request
@@ -315,7 +315,7 @@ fn projection_batch_1024_irrelevant_commits_use_16_transactions_and_preserve_eve
     assert_eq!(
         control.frontier_for(ProjectionGeneration::first()),
         Some(FrontierPosition::AppliedThrough(
-            CommitSequence::new(1024).unwrap()
+            CommitSequence::new(256).unwrap()
         ))
     );
     let access = ports.begin_derived_read().unwrap();

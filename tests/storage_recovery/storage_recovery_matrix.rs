@@ -3518,20 +3518,26 @@ fn commit_migration_entities(path: &Path, entity_values: &[u64]) {
         RedbStore::open_with_commit_profile(path, RedbCommitProfile::Standard)
             .expect("reopen migration fixture database"),
     );
-    for (offset, &entity_value) in entity_values.iter().enumerate() {
-        let ordinal = 2 + u64::try_from(offset).expect("bounded migration entity count");
-        let target_ordinal = entity_value
-            .checked_sub(6)
-            .expect("migration entity value >= 7");
-        let fixture = build_command_fixture_with_value(
-            ordinal,
-            target_ordinal,
-            None,
-            AdmissionShape::VacantTerminal,
-            false,
-            Some(10),
-        );
-        commit_command_fixture(&ports, &fixture);
+    let fixtures: Vec<CommandFixture> = entity_values
+        .iter()
+        .enumerate()
+        .map(|(offset, &entity_value)| {
+            let ordinal = 2 + u64::try_from(offset).expect("bounded migration entity count");
+            let target_ordinal = entity_value
+                .checked_sub(6)
+                .expect("migration entity value >= 7");
+            build_command_fixture_with_value(
+                ordinal,
+                target_ordinal,
+                None,
+                AdmissionShape::VacantTerminal,
+                false,
+                Some(10),
+            )
+        })
+        .collect();
+    for chunk in fixtures.chunks(64) {
+        commit_command_group(&ports, chunk);
     }
     drop(ports);
 }
@@ -5863,26 +5869,37 @@ fn retention_deliver_outbox_status_raw(path: &Path, sequence: u64) {
 }
 
 fn retention_deliver_outbox_status_at(database: &Database, sequence: u64) {
+    retention_deliver_outbox_status_batch(database, std::iter::once(sequence));
+}
+
+fn retention_deliver_outbox_status_batch(
+    database: &Database,
+    sequences: impl IntoIterator<Item = u64>,
+) {
     let write = database.begin_write().expect("write");
     {
         let mut statuses = write
             .open_table(TableDefinition::<&[u8], &[u8]>::new("outbox_status"))
             .expect("outbox_status");
-        let event_id = EventId::new(
-            CommitSequence::new(sequence).expect("delivered sequence"),
-            0,
-        );
-        let status = riffdb_storage_api::StoredOutboxStatusV1::delivered(
-            event_id,
-            std::num::NonZeroU32::MIN,
-            riffdb_storage_api::OutboxDestinationIdV1::new("dest-1").expect("dest"),
-            Timestamp::new(1_700_000_005, 0).expect("delivered at"),
-        );
-        let encoded = riffdb_storage_api::proto_codec::encode_outbox_status_v1(&status)
-            .expect("encode delivered status");
-        statuses
-            .insert(retention_event_key(sequence).as_slice(), encoded.as_bytes())
-            .expect("insert delivered status");
+        let destination = riffdb_storage_api::OutboxDestinationIdV1::new("dest-1").expect("dest");
+        let delivered_at = Timestamp::new(1_700_000_005, 0).expect("delivered at");
+        for sequence in sequences {
+            let event_id = EventId::new(
+                CommitSequence::new(sequence).expect("delivered sequence"),
+                0,
+            );
+            let status = riffdb_storage_api::StoredOutboxStatusV1::delivered(
+                event_id,
+                std::num::NonZeroU32::MIN,
+                destination.clone(),
+                delivered_at,
+            );
+            let encoded = riffdb_storage_api::proto_codec::encode_outbox_status_v1(&status)
+                .expect("encode delivered status");
+            statuses
+                .insert(retention_event_key(sequence).as_slice(), encoded.as_bytes())
+                .expect("insert delivered status");
+        }
     }
     write.commit().expect("commit delivered status");
 }

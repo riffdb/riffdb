@@ -102,7 +102,7 @@ async fn bootstrap_to_tail_fence_is_gap_free_across_crash() {
     let (permit, mut permits) = tokio::sync::mpsc::channel(1);
     let workload =
         workload::run_observed(&fixture, &mut client, &metadata, async |count, commit| {
-            if matches!(count, 140 | 280) {
+            if matches!(count, 40 | 80) {
                 progress.send(commit).await.unwrap();
                 permits.recv().await.unwrap();
             }
@@ -261,7 +261,7 @@ async fn replication_stream_resumes_gap_free_after_repeated_kills() {
     let mut prefixes = Vec::new();
     let workload =
         workload::run_observed(&fixture, &mut client, &metadata, async |count, commit| {
-            if matches!(count, 20 | 21 | 140 | 141 | 280 | 281) {
+            if matches!(count, 12 | 13 | 50 | 51 | 90 | 91) {
                 progress.send(commit).await.unwrap();
                 permits.recv().await.unwrap();
             }

@@ -225,13 +225,30 @@ fn promotion_cutover_atomically_stamps_lineage_audit_and_complete_anchor() {
     );
 }
 
+fn copy_dir_recursive(source: &std::path::Path, target: &std::path::Path) {
+    std::fs::create_dir_all(target).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let dst = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&entry.path(), &dst);
+        } else {
+            std::fs::copy(entry.path(), dst).unwrap();
+        }
+    }
+}
+
 #[test]
 fn promotion_cutover_refuses_missing_audit_indexes_or_substituted_anchor() {
     use redb::ReadableTable;
+    let base_scope = crate::test_path::ScopedDirectory::new("promotion-cutover-corruption-base");
+    let (base_path, mut base_owner, record, _) = fixture(&base_scope);
+    base_owner.apply_promotion_cutover(&record).unwrap();
+    drop(base_owner);
     for damage in 0..8 {
         let scope = crate::test_path::ScopedDirectory::new("promotion-cutover-corruption");
-        let (path, mut owner, record, _) = fixture(&scope);
-        owner.apply_promotion_cutover(&record).unwrap();
+        let path = scope.join("follower.redb");
+        std::fs::copy(&base_path, &path).unwrap();
         let database = redb::Database::open(&path).unwrap();
         let write = database.begin_write().unwrap();
         match damage {
@@ -315,9 +332,17 @@ fn promotion_cutover_refuses_missing_audit_indexes_or_substituted_anchor() {
 
 #[test]
 fn promotion_cutover_refuses_live_readers_missing_ledger_and_incompatible_marker() {
+    let base_scope = crate::test_path::ScopedDirectory::new("promotion-cutover-preflight-base");
+    let (_base_path, base_owner, record, before) = fixture(&base_scope);
+    drop(base_owner);
     for damage in 0..4 {
         let scope = crate::test_path::ScopedDirectory::new("promotion-cutover-preflight");
-        let (path, mut owner, record, before) = fixture(&scope);
+        copy_dir_recursive(&base_scope.join("candidate"), &scope.join("candidate"));
+        copy_dir_recursive(&base_scope.join("backups"), &scope.join("backups"));
+        let path = scope.join("candidate/follower.redb");
+        let mut owner =
+            RedbMaintenanceStorage::open_for_promotion_recovery(&path, scope.join("backups"))
+                .unwrap();
         let live = if damage == 0 {
             Some(crate::RedbFollowerStore::open(&path).unwrap())
         } else {

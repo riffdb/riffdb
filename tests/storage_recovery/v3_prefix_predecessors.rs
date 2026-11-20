@@ -557,39 +557,60 @@ fn contradictory_prefix(
     original
 }
 
+fn copy_database_with_sidecars(source: &std::path::Path, target: &std::path::Path) {
+    std::fs::copy(source, target).unwrap();
+    let source_marker = riffdb_storage_redb::durable_format_marker_path(source);
+    if source_marker.exists() {
+        std::fs::copy(
+            source_marker,
+            riffdb_storage_redb::durable_format_marker_path(target),
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn follower_joins_prefix_facts_to_physical_and_intra_group_predecessors() {
     for count in [1, 2, 4] {
+        let source = TestDatabasePath::new("prefix-prior-source");
+        install_fixture(&source.0);
+        let (ports, _receiver) = observed_ports(&source.0, RedbCommitProfile::Hardened);
+        let first = command_fixture_at(1);
+        commit_command_fixture(&ports, &first);
+        let base_follower_path = source.0.with_extension("follower.redb");
+        let baseline = bootstrap(&ports, &base_follower_path);
+        let second = superseding_command_fixture_at(2, 1, &first);
+        let third = deleting_command_fixture_at(3, &second);
+        let fourth =
+            build_command_fixture(4, 1, Some(&third), AdmissionShape::VacantTerminal, false);
+        let fifth = superseding_command_fixture_at(5, 1, &fourth);
+        let commands = [second, third, fourth, fifth];
+        commit_command_group(&ports, &commands[..count]);
+        let pin = ports.published_changelog_snapshot_v3().unwrap();
+        let mut cursor = pin
+            .changelog_receipts_v3(baseline.lineage(), baseline.tail())
+            .unwrap();
+        let mut base_receipts = Vec::new();
+        while let Some(receipt) = cursor.next_receipt().unwrap() {
+            assert!(base_receipts.len() < 16);
+            base_receipts.push(receipt);
+        }
+        drop(cursor);
+        drop(pin);
+        drop(_receiver);
+        drop(ports);
+
         for case in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
             // The other terminal steps delete the row or leave its bytes
             // unchanged, so there is no index put to substitute in those cases.
             if count != 1 && case >= 6 {
                 continue;
             }
-            let source = TestDatabasePath::new("prefix-prior-source");
-            install_fixture(&source.0);
-            let (ports, _receiver) = observed_ports(&source.0, RedbCommitProfile::Hardened);
-            let first = command_fixture_at(1);
-            commit_command_fixture(&ports, &first);
-            let path = source.0.with_extension("follower.redb");
-            let baseline = bootstrap(&ports, &path);
+            let case_db = TestDatabasePath::new("prefix-prior-follower-case");
+            let path = case_db.0.clone();
+            copy_database_with_sidecars(&base_follower_path, &path);
             let mut applier = open_follower(&path);
-            let second = superseding_command_fixture_at(2, 1, &first);
-            let third = deleting_command_fixture_at(3, &second);
-            let fourth =
-                build_command_fixture(4, 1, Some(&third), AdmissionShape::VacantTerminal, false);
-            let fifth = superseding_command_fixture_at(5, 1, &fourth);
-            let commands = [second, third, fourth, fifth];
-            commit_command_group(&ports, &commands[..count]);
-            let pin = ports.published_changelog_snapshot_v3().unwrap();
-            let mut cursor = pin
-                .changelog_receipts_v3(baseline.lineage(), baseline.tail())
-                .unwrap();
-            let mut receipts = Vec::new();
-            while let Some(receipt) = cursor.next_receipt().unwrap() {
-                assert!(receipts.len() < 16);
-                receipts.push(receipt);
-            }
+            let mut receipts = base_receipts.clone();
             let original = receipts.last_mut().unwrap();
             if case != 0 {
                 *original = contradictory_prefix(original, case);
@@ -635,32 +656,35 @@ fn follower_joins_prefix_facts_to_physical_and_intra_group_predecessors() {
 
 #[test]
 fn startup_refuses_resealed_epoch_priors_and_secondary_index_images() {
+    let base_source = TestDatabasePath::new("prefix-prior-startup-base");
+    let anchor = install_fixture(&base_source.0);
+    let (ports, _receiver) = observed_ports(&base_source.0, RedbCommitProfile::Hardened);
+    let first = command_fixture_at(1);
+    let second = superseding_command_fixture_at(2, 1, &first);
+    commit_command_group(&ports, &[first, second]);
+    let pin = ports.published_changelog_snapshot_v3().unwrap();
+    let mut cursor = pin
+        .changelog_receipts_v3(anchor.lineage(), anchor.tail())
+        .unwrap();
+    let receipt = loop {
+        let receipt = cursor.next_receipt().unwrap().unwrap();
+        if receipt
+            .mutations()
+            .iter()
+            .any(|m| m.namespace() == N::Commits)
+        {
+            break receipt;
+        }
+    };
+    drop(cursor);
+    drop(pin);
+    drop(_receiver);
+    drop(ports);
+
     for case in [13, 14, 15, 16, 3, 5, 6, 7, 8, 9, 10, 11, 12] {
         let source = TestDatabasePath::new("prefix-prior-startup");
-        let anchor = install_fixture(&source.0);
-        let (ports, _receiver) = observed_ports(&source.0, RedbCommitProfile::Hardened);
-        let first = command_fixture_at(1);
-        let second = superseding_command_fixture_at(2, 1, &first);
-        commit_command_group(&ports, &[first, second]);
-        let pin = ports.published_changelog_snapshot_v3().unwrap();
-        let mut cursor = pin
-            .changelog_receipts_v3(anchor.lineage(), anchor.tail())
-            .unwrap();
-        let receipt = loop {
-            let receipt = cursor.next_receipt().unwrap().unwrap();
-            if receipt
-                .mutations()
-                .iter()
-                .any(|m| m.namespace() == N::Commits)
-            {
-                break receipt;
-            }
-        };
+        copy_database_with_sidecars(&base_source.0, &source.0);
         let forged = contradictory_prefix(&receipt, case);
-        drop(cursor);
-        drop(pin);
-        drop(_receiver);
-        drop(ports);
         let database = Database::open(&source.0).unwrap();
         let write = database.begin_write().unwrap();
         for row in forged.mutations().iter().filter(|m| {

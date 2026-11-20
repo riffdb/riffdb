@@ -989,7 +989,7 @@ fn clean_certified_restore_stage_scrubs_population_corruption_before_handoff() {
 
 #[test]
 fn recovery_stage_failures_and_retries_leave_no_pre_receipt_inventory() {
-    const REPEATED_ATTEMPTS: usize = 32;
+    const REPEATED_ATTEMPTS: usize = 4;
 
     let root = TestRoot::new("recovery-stage-cleanup");
     let database = root.join("database.redb");

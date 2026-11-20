@@ -115,20 +115,25 @@ fn sweep_online_retention_windows(seed: u64) -> RetentionSweep {
         saw_before: false,
         saw_after: false,
     };
-    for window in (1..=160_u64).step_by(2) {
-        let disk = SimDisk::new(FaultConfig::quiet(seed));
-        let mut ports = prepare_simulated(&disk);
-        let fixtures = oracle_fixtures();
+    let fixtures = oracle_fixtures();
+    let base_disk = SimDisk::new(FaultConfig::quiet(seed));
+    {
+        let mut ports = prepare_simulated(&base_disk);
         let _ = commit_workload_with_model(&ports, &fixtures);
         deliver(&mut ports, &fixtures[0]);
         deliver(&mut ports, &fixtures[1]);
         assert!(ports.has_undelivered_outbox().expect("outbox state"));
+    }
+    for window in (1..=160_u64).step_by(2) {
+        let disk = base_disk.fork();
+        let ports = open_operational(open_simulated(&disk));
 
         disk.set_crash_after_operations(Some((window, window + 1)));
         let attempt = ports.online_retention_step(retain(), allowance());
         drop(ports);
         if !disk.is_crashed() {
-            // The window exceeded the whole step's operation count.
+            // The window exceeded the whole step's operation count; every later
+            // window will also complete uncrashed, so stop sweeping.
             assert_eq!(
                 attempt.expect("an uncrashed step completes"),
                 OnlineRetentionStep::Advanced {
@@ -136,7 +141,7 @@ fn sweep_online_retention_windows(seed: u64) -> RetentionSweep {
                     sequences: 2
                 }
             );
-            continue;
+            break;
         }
         sweep.crashed += 1;
         let unsynced = disk.unsynced_mutation_count();

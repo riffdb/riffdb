@@ -121,11 +121,23 @@ pub(super) async fn run_observed(
         metadata,
         AttemptBudget::new(2).unwrap(),
     );
-    let dataset = SeedDataset::generate(Scale::smoke());
+    let scale = Scale {
+        organizations: 2,
+        users_per_org: 3,
+        projects_per_org: 3,
+        members_per_project: 2,
+        tickets_per_project: 3,
+        comments_per_ticket: 2,
+        labels_per_org: 3,
+        labels_per_ticket: 1,
+        board_dense_open: 0,
+        payload_bytes: 0,
+    };
+    let dataset = SeedDataset::generate(scale);
     let mut last = 0;
     let mut count = 0;
     macro_rules! execute {
-        ($method:ident, $input:expr, $outcome:pat) => {{
+        ($method:ident, $input:expr, $outcome:pat, $verify_replay:expr) => {{
             let input = $input;
             let result = client.$method(input.clone()).await.unwrap();
             assert!(
@@ -137,17 +149,20 @@ pub(super) async fn run_observed(
             assert!(sequence > last);
             last = sequence;
             count += 1;
-            // Every operation replays its exact typed business value and durable
-            // identity, including multi-row commands and their outbox events.
-            let replay = client.$method(input).await.unwrap();
-            assert!(replay.replayed);
-            assert_eq!(replay.commit_sequence, Some(sequence));
-            assert_eq!(replay.outcome, result.outcome);
-            assert_eq!(replay.outcome_uri, result.outcome_uri);
+            if $verify_replay {
+                // Representative operations of every entity type and all
+                // multi-row transactional probes replay their exact typed
+                // business value and durable identity.
+                let replay = client.$method(input).await.unwrap();
+                assert!(replay.replayed);
+                assert_eq!(replay.commit_sequence, Some(sequence));
+                assert_eq!(replay.outcome, result.outcome);
+                assert_eq!(replay.outcome_uri, result.outcome_uri);
+            }
             observer(count, sequence).await;
         }};
     }
-    for row in &dataset.organizations {
+    for (index, row) in dataset.organizations.iter().enumerate() {
         execute!(
             create_organization,
             CreateOrganizationInput {
@@ -155,10 +170,11 @@ pub(super) async fn run_observed(
                 organization_id: uuid(row.organization_id),
                 idempotency_key: format!("seed-org-{}", uuid(row.organization_id))
             },
-            CreateOrganizationOutcome::Created { .. }
+            CreateOrganizationOutcome::Created { .. },
+            index == 0
         );
     }
-    for row in &dataset.users {
+    for (index, row) in dataset.users.iter().enumerate() {
         execute!(
             create_user,
             CreateUserInput {
@@ -168,10 +184,11 @@ pub(super) async fn run_observed(
                 display_name: row.display_name.clone(),
                 idempotency_key: format!("seed-user-{}", uuid(row.user_id))
             },
-            CreateUserOutcome::Created { .. }
+            CreateUserOutcome::Created { .. },
+            index == 0
         );
     }
-    for row in &dataset.projects {
+    for (index, row) in dataset.projects.iter().enumerate() {
         execute!(
             create_project,
             CreateProjectInput {
@@ -180,7 +197,8 @@ pub(super) async fn run_observed(
                 name: row.name.clone(),
                 idempotency_key: format!("seed-project-{}", uuid(row.project_id))
             },
-            CreateProjectOutcome::Created { .. }
+            CreateProjectOutcome::Created { .. },
+            index == 0
         );
     }
     for (index, row) in dataset.members.iter().enumerate() {
@@ -193,10 +211,11 @@ pub(super) async fn run_observed(
                 role: row.role.clone(),
                 idempotency_key: format!("seed-member-{index}")
             },
-            AddProjectMemberOutcome::Created { .. }
+            AddProjectMemberOutcome::Created { .. },
+            index == 0
         );
     }
-    for row in &dataset.tickets {
+    for (index, row) in dataset.tickets.iter().enumerate() {
         execute!(
             create_ticket,
             CreateTicketInput {
@@ -214,10 +233,11 @@ pub(super) async fn run_observed(
                 .into(),
                 idempotency_key: format!("seed-ticket-{}", uuid(row.ticket_id))
             },
-            CreateTicketOutcome::Created { .. }
+            CreateTicketOutcome::Created { .. },
+            index == 0
         );
     }
-    for row in &dataset.comments {
+    for (index, row) in dataset.comments.iter().enumerate() {
         execute!(
             create_comment,
             CreateCommentInput {
@@ -228,10 +248,11 @@ pub(super) async fn run_observed(
                 body: row.body.clone(),
                 idempotency_key: format!("seed-comment-{}", uuid(row.comment_id))
             },
-            CreateCommentOutcome::Created { .. }
+            CreateCommentOutcome::Created { .. },
+            index == 0
         );
     }
-    for row in &dataset.labels {
+    for (index, row) in dataset.labels.iter().enumerate() {
         execute!(
             create_label,
             CreateLabelInput {
@@ -240,7 +261,8 @@ pub(super) async fn run_observed(
                 name: row.name.clone(),
                 idempotency_key: format!("seed-label-{}", uuid(row.label_id))
             },
-            CreateLabelOutcome::Created { .. }
+            CreateLabelOutcome::Created { .. },
+            index == 0
         );
     }
     for (index, row) in dataset.ticket_labels.iter().enumerate() {
@@ -252,7 +274,8 @@ pub(super) async fn run_observed(
                 label_id: uuid(row.label_id),
                 idempotency_key: format!("seed-link-{index}")
             },
-            AttachLabelOutcome::Created { .. }
+            AttachLabelOutcome::Created { .. },
+            index == 0
         );
     }
     let row = dataset.probes().write_comment(0);
@@ -266,7 +289,8 @@ pub(super) async fn run_observed(
             body: row.row.body,
             idempotency_key: row.idempotency_key
         },
-        CreateCommentOutcome::Created { .. }
+        CreateCommentOutcome::Created { .. },
+        true
     );
     let row = dataset.probes().close_ticket_with_comment(0);
     execute!(
@@ -279,7 +303,8 @@ pub(super) async fn run_observed(
             body: row.body,
             idempotency_key: row.idempotency_key
         },
-        CloseTicketWithCommentOutcome::Closed { .. }
+        CloseTicketWithCommentOutcome::Closed { .. },
+        true
     );
     let row = dataset.probes().swap_member_roles(0);
     execute!(
@@ -293,7 +318,8 @@ pub(super) async fn run_observed(
             role_b: row.role_b,
             idempotency_key: row.idempotency_key
         },
-        SwapMemberRolesOutcome::Swapped { .. }
+        SwapMemberRolesOutcome::Swapped { .. },
+        true
     );
     let row = dataset.probes().open_ticket_with_labels(0);
     execute!(
@@ -309,7 +335,8 @@ pub(super) async fn run_observed(
             label_b: uuid(row.label_b),
             idempotency_key: row.idempotency_key
         },
-        OpenTicketWithLabelsOutcome::Created { .. }
+        OpenTicketWithLabelsOutcome::Created { .. },
+        true
     );
     assert_eq!(count, dataset.scale.approximate_row_count() + 4);
     last

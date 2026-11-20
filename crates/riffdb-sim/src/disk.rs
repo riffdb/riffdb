@@ -115,7 +115,7 @@ pub struct FaultCounters {
     pub torn_truncated: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Mutation {
     Write { offset: u64, data: Vec<u8> },
     SetLen { len: u64 },
@@ -128,7 +128,7 @@ enum RecoveryDecision {
     TornPrefix(u64),
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct SimFile {
     /// Contents as of the last acknowledged sync.
     durable: Vec<u8>,
@@ -139,7 +139,7 @@ struct SimFile {
     unsynced: Vec<Mutation>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct DiskInner {
     files: BTreeMap<String, SimFile>,
     config: FaultConfig,
@@ -307,6 +307,17 @@ impl SimDisk {
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.lock().epoch
+    }
+
+    /// Deep-copies the simulated disk (files, PRNG state, trace chain,
+    /// counters, and schedule) into an independent `SimDisk` instance so crash
+    /// sweeps can reuse an expensive fixture setup without sharing mutable state.
+    #[must_use]
+    pub fn fork(&self) -> Self {
+        let cloned = self.lock().clone();
+        Self {
+            inner: Arc::new(Mutex::new(cloned)),
+        }
     }
 
     /// Whether the disk is crashed and awaiting recovery.

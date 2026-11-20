@@ -360,9 +360,7 @@ fn production_receipt_continuation_survives_command_audit_materialization() {
     drop(schedule);
     {
         let database = Database::open(&path.0).unwrap();
-        for ordinal in 1..=600 {
-            retention_deliver_outbox_status_at(&database, ordinal);
-        }
+        retention_deliver_outbox_status_batch(&database, 1..=600);
     }
     let (controller, schedule) = RedbTestController::checkpoint_schedule();
     let ports = open_operational_completed_fixture(
@@ -435,9 +433,7 @@ fn logical_pruning_crosses_a_large_sealed_extent_in_bounded_steps() {
     );
     {
         let database = Database::open(&path.0).unwrap();
-        for sequence in 1..=257 {
-            retention_deliver_outbox_status_at(&database, sequence);
-        }
+        retention_deliver_outbox_status_batch(&database, 1..=257);
     }
     let ports = open_operational_completed_fixture(RedbStore::open(&path.0).unwrap());
     commit_command_group(&ports, &[command_fixture_at(258)]);
