@@ -4510,7 +4510,10 @@ async fn fetch_event_projection_candidate_rows(
         let expected_tag = projection
             .group_components()
             .get(comp_index)
-            .map(|component| component.value_type().tag());
+            .map(|component| {
+                let value_type = component.value_type();
+                value_type.optional_inner().unwrap_or(value_type).tag()
+            });
         let value = resolve_static_or_param_value(eq_pred.value(), parameters, expected_tag)
             .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?;
         leading_components.push(value);
@@ -4912,10 +4915,10 @@ async fn fetch_columnar_projection_candidate_rows(
             && let Some(value) = resolve_static_or_param_value(
                 predicate.value(),
                 parameters,
-                contract_entity
-                    .record()
-                    .field(field_id)
-                    .map(|field| field.value_type().tag()),
+                contract_entity.record().field(field_id).map(|field| {
+                    let value_type = field.value_type();
+                    value_type.optional_inner().unwrap_or(value_type).tag()
+                }),
             )
         {
             pushed_predicates.push(ColumnPredicate::Eq {

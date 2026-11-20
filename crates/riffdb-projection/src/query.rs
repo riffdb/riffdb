@@ -160,16 +160,20 @@ impl<R: ProjectionQueryReader> ProjectionReadSource<R> {
     ) -> Result<ProjectionAsyncStep, ProjectionCoreError> {
         let request =
             self.query_request(identity, leading_components, None, limit, continuation)?;
+        let Some(required) = required_sequence else {
+            let observed = self
+                .reader
+                .query_projection(&request)
+                .map_err(ProjectionCoreError::from)?;
+            return Ok(ProjectionAsyncStep::Complete(map_complete_observation(
+                observed,
+            )));
+        };
         let registration = self.notifier.register(identity.clone())?;
         let observed = self
             .reader
             .query_projection(&request)
             .map_err(ProjectionCoreError::from)?;
-        let Some(required) = required_sequence else {
-            return Ok(ProjectionAsyncStep::Complete(map_complete_observation(
-                observed,
-            )));
-        };
         let ProjectionQueryResult::Ready {
             generation,
             frontier,
@@ -275,6 +279,16 @@ impl<R: ProjectionQueryReader> ProjectionReadSource<R> {
             limit,
             continuation,
         )?;
+        let Some(required) = required_sequence else {
+            let observed = self
+                .reader
+                .query_projection(&request)
+                .map_err(ProjectionCoreError::from)?;
+            if cancellation.is_cancelled() {
+                return Ok(ProjectionReadOutcome::Cancelled);
+            }
+            return Ok(map_complete_observation(observed));
+        };
         let registration = self.notifier.register(identity.clone())?;
         let observed = self
             .reader
@@ -283,9 +297,6 @@ impl<R: ProjectionQueryReader> ProjectionReadSource<R> {
         if cancellation.is_cancelled() {
             return Ok(ProjectionReadOutcome::Cancelled);
         }
-        let Some(required) = required_sequence else {
-            return Ok(map_complete_observation(observed));
-        };
         let ProjectionQueryResult::Ready {
             generation,
             frontier,

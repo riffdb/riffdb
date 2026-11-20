@@ -824,9 +824,15 @@ where
         {
             (cached_target.clone(), *cached_epoch)
         } else {
+            let coerced_partition = coerce_point_key_component_value(
+                step.internal_partition_key_schema(),
+                0,
+                partition_value.clone(),
+            )
+            .ok_or_else(invariant)?;
             let partition = step
                 .internal_partition_key_schema()
-                .encode_partition(std::slice::from_ref(partition_value))
+                .encode_partition(std::slice::from_ref(&coerced_partition))
                 .map_err(|_| invariant())?;
             let target = PartitionIndexTarget::new(partition, index_id);
             let epoch = self.snapshot.index_epoch(&target)?;
@@ -1118,9 +1124,15 @@ where
             predicates,
             covered_plan.partition_predicate_index,
         )?;
+        let coerced_partition = coerce_point_key_component_value(
+            step.internal_partition_key_schema(),
+            0,
+            partition_value.clone(),
+        )
+        .ok_or_else(invariant)?;
         let partition = step
             .internal_partition_key_schema()
-            .encode_partition(std::slice::from_ref(partition_value))
+            .encode_partition(std::slice::from_ref(&coerced_partition))
             .map_err(|_| invariant())?;
         let index_id = step.internal_index_id().ok_or_else(invariant)?;
         let expected_index_binding =
@@ -1411,9 +1423,15 @@ where
         {
             (cached_target.clone(), *cached_epoch)
         } else {
+            let coerced_partition = coerce_point_key_component_value(
+                step.internal_partition_key_schema(),
+                0,
+                partition_value.clone(),
+            )
+            .ok_or_else(invariant)?;
             let partition = step
                 .internal_partition_key_schema()
-                .encode_partition(std::slice::from_ref(partition_value))
+                .encode_partition(std::slice::from_ref(&coerced_partition))
                 .map_err(|_| invariant())?;
             let target = PartitionIndexTarget::new(partition, index_id);
             let epoch = self.snapshot.index_epoch(&target)?;

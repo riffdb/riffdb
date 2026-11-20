@@ -1367,7 +1367,8 @@ async fn query_projection(
                 return Err(finish_failure(&service, &context, &begun, failure).await);
             }
             Ok(Err(PortDriverStopped)) => {
-                let failure = lower_integrity_failure(&service, OPERATION);
+                let failure =
+                    projection_failure(&service, OPERATION, ProjectionPortError::Unavailable);
                 return Err(finish_failure(&service, &context, &begun, failure).await);
             }
             Err(ProjectionOperationWaitError::Controlled(error)) => {
@@ -1781,7 +1782,7 @@ async fn get_projection_status(
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
         Ok(Err(PortDriverStopped)) => {
-            let failure = lower_integrity_failure(&service, OPERATION);
+            let failure = projection_failure(&service, OPERATION, ProjectionPortError::Unavailable);
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
         Err(error) => {

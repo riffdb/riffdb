@@ -400,24 +400,37 @@ pub fn bind_live_query_dependencies(
                 }) =>
             {
                 let predicates = bind_predicates(step, parameters, &empty_bindings, &[])?;
-                let values = key_fields
-                    .iter()
-                    .map(|field| {
-                        predicates
-                            .iter()
-                            .find(|predicate| {
-                                predicate.field() == field
-                                    && predicate.operator() == QueryPredicateOperator::Equal
-                            })
-                            .map(|predicate| predicate.value().clone())
-                            .ok_or(QueryExecutionError::InvalidProgram)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Some(
-                    step.internal_entity_key_schema()
-                        .encode_entity(&values)
-                        .map_err(|_| QueryExecutionError::InvalidProgram)?,
-                )
+                let mut coerced_values = Vec::with_capacity(key_fields.len());
+                let mut impossible_key = false;
+                for (position, field) in key_fields.iter().enumerate() {
+                    let raw_value = predicates
+                        .iter()
+                        .find(|predicate| {
+                            predicate.field() == field
+                                && predicate.operator() == QueryPredicateOperator::Equal
+                        })
+                        .map(|predicate| predicate.value().clone())
+                        .ok_or(QueryExecutionError::InvalidProgram)?;
+                    if let Some(coerced) = coerce_point_key_component_value(
+                        step.internal_entity_key_schema(),
+                        position,
+                        raw_value,
+                    ) {
+                        coerced_values.push(coerced);
+                    } else {
+                        impossible_key = true;
+                        break;
+                    }
+                }
+                if impossible_key {
+                    None
+                } else {
+                    Some(
+                        step.internal_entity_key_schema()
+                            .encode_entity(&coerced_values)
+                            .map_err(|_| QueryExecutionError::InvalidProgram)?,
+                    )
+                }
             }
             QueryAccessKind::Point { .. }
             | QueryAccessKind::DependentPointBatch { .. }
@@ -429,9 +442,16 @@ pub fn bind_live_query_dependencies(
             | QueryAccessKind::CandidateRootHydration { .. } => None,
         };
         for partition_value in partition_values {
+            let Some(coerced_partition) = coerce_point_key_component_value(
+                step.internal_partition_key_schema(),
+                0,
+                partition_value.clone(),
+            ) else {
+                continue;
+            };
             let partition = step
                 .internal_partition_key_schema()
-                .encode_partition(std::slice::from_ref(partition_value))
+                .encode_partition(std::slice::from_ref(&coerced_partition))
                 .map_err(|_| QueryExecutionError::InvalidProgram)?;
             dependencies.push(BoundLiveQueryDependency {
                 entity_type_id: step.internal_entity_id(),
@@ -2655,19 +2675,31 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                             operator: QueryPredicateOperator::Equal,
                             value: item.clone(),
                         };
-                        let key_values = key_fields
-                            .iter()
-                            .map(|field| {
-                                point_predicates
-                                    .iter()
-                                    .find(|predicate| {
-                                        predicate.field() == field
-                                            && predicate.operator() == QueryPredicateOperator::Equal
-                                    })
-                                    .map(|predicate| predicate.value().clone())
-                                    .ok_or(QueryExecutionError::InvalidProgram)
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
+                        let mut key_values = Vec::with_capacity(key_fields.len());
+                        let mut impossible_key = false;
+                        for (position, field) in key_fields.iter().enumerate() {
+                            let raw_value = point_predicates
+                                .iter()
+                                .find(|predicate| {
+                                    predicate.field() == field
+                                        && predicate.operator() == QueryPredicateOperator::Equal
+                                })
+                                .map(|predicate| predicate.value().clone())
+                                .ok_or(QueryExecutionError::InvalidProgram)?;
+                            if let Some(coerced) = coerce_point_key_component_value(
+                                step.internal_entity_key_schema(),
+                                position,
+                                raw_value,
+                            ) {
+                                key_values.push(coerced);
+                            } else {
+                                impossible_key = true;
+                                break;
+                            }
+                        }
+                        if impossible_key {
+                            continue;
+                        }
                         let encoded_key = step
                             .internal_entity_key_schema()
                             .encode_entity(&key_values)

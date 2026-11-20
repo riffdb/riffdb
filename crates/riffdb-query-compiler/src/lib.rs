@@ -5028,14 +5028,15 @@ fn predicate_operator(
 }
 
 fn literal_compatible(value_type: &ValueType, literal: &Literal) -> bool {
+    let inner = value_type.optional_inner().unwrap_or(value_type);
     match literal {
-        Literal::Unsigned(raw) => match value_type.tag() {
+        Literal::Unsigned(raw) => match inner.tag() {
             ValueTypeTag::U64 => raw.parse::<u64>().is_ok(),
             ValueTypeTag::I64 => raw.parse::<i64>().is_ok(),
             _ => false,
         },
-        Literal::String(_) => value_type.tag() == ValueTypeTag::String,
-        Literal::Boolean(_) => value_type.tag() == ValueTypeTag::Bool,
+        Literal::String(_) => inner.tag() == ValueTypeTag::String,
+        Literal::Boolean(_) => inner.tag() == ValueTypeTag::Bool,
         Literal::Null => value_type.is_optional(),
     }
 }

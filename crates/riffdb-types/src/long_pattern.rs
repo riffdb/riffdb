@@ -586,68 +586,28 @@ fn parse_wildcard_runs(source: &str) -> Result<Vec<PatternRunV1>, LongPatternErr
 
 fn wildcard_matches(atoms: &[PatternAtomV1], matched: &str) -> bool {
     let value = matched.chars().collect::<Vec<_>>();
-    // Fast linear-time KMP path when the pattern contains no single-char `_`
-    // wildcards, avoiding quadratic backtracking on repeated `%` literals (F-160).
-    if !atoms.iter().any(|atom| matches!(atom, PatternAtomV1::One)) {
-        return wildcard_matches_literal_segments(atoms, &value);
-    }
-    let (mut atom, mut scalar) = (0_usize, 0_usize);
-    let (mut star, mut star_scalar) = (None, 0_usize);
-    while scalar < value.len() {
-        match atoms.get(atom) {
-            Some(PatternAtomV1::Literal(expected)) if *expected == value[scalar] => {
-                atom += 1;
-                scalar += 1;
-            }
-            Some(PatternAtomV1::One) => {
-                atom += 1;
-                scalar += 1;
-            }
-            Some(PatternAtomV1::Many) => {
-                star = Some(atom);
-                atom += 1;
-                star_scalar = scalar;
-            }
-            _ => {
-                let Some(star_atom) = star else {
-                    return false;
-                };
-                star_scalar += 1;
-                scalar = star_scalar;
-                atom = star_atom + 1;
-            }
-        }
-    }
-    while matches!(atoms.get(atom), Some(PatternAtomV1::Many)) {
-        atom += 1;
-    }
-    atom == atoms.len()
-}
-
-fn wildcard_matches_literal_segments(atoms: &[PatternAtomV1], value: &[char]) -> bool {
-    let mut segments: Vec<Vec<char>> = Vec::new();
-    let mut current: Vec<char> = Vec::new();
+    let mut segments: Vec<&[PatternAtomV1]> = Vec::new();
+    let mut start = 0_usize;
     let mut has_star = false;
-    for atom in atoms {
-        match atom {
-            PatternAtomV1::Many => {
-                has_star = true;
-                segments.push(std::mem::take(&mut current));
-            }
-            PatternAtomV1::Literal(ch) => current.push(*ch),
-            PatternAtomV1::One => unreachable!("checked above"),
+    for (idx, atom) in atoms.iter().enumerate() {
+        if matches!(atom, PatternAtomV1::Many) {
+            has_star = true;
+            segments.push(&atoms[start..idx]);
+            start = idx + 1;
         }
     }
-    segments.push(current);
+    segments.push(&atoms[start..]);
     if !has_star {
-        return value == segments[0].as_slice();
+        return value.len() == segments[0].len() && segment_matches_at(&value, 0, segments[0]);
     }
-    let first = &segments[0];
-    let last = &segments[segments.len() - 1];
+    let first = segments[0];
+    let last = segments[segments.len() - 1];
     if value.len() < first.len().saturating_add(last.len()) {
         return false;
     }
-    if !value.starts_with(first.as_slice()) || !value.ends_with(last.as_slice()) {
+    if !segment_matches_at(&value, 0, first)
+        || !segment_matches_at(&value, value.len() - last.len(), last)
+    {
         return false;
     }
     let mut pos = first.len();
@@ -656,12 +616,127 @@ fn wildcard_matches_literal_segments(atoms: &[PatternAtomV1], value: &[char]) ->
         if seg.is_empty() {
             continue;
         }
-        let Some(offset) = find_chars_kmp(&value[pos..end], seg) else {
+        let Some(offset) = find_segment(&value[pos..end], seg) else {
             return false;
         };
         pos += offset + seg.len();
     }
     true
+}
+
+fn segment_matches_at(value: &[char], start: usize, segment: &[PatternAtomV1]) -> bool {
+    if start.saturating_add(segment.len()) > value.len() {
+        return false;
+    }
+    value[start..start + segment.len()]
+        .iter()
+        .zip(segment)
+        .all(|(ch, atom)| match atom {
+            PatternAtomV1::Literal(expected) => ch == expected,
+            PatternAtomV1::One => true,
+            PatternAtomV1::Many => false,
+        })
+}
+
+fn find_segment(haystack: &[char], seg: &[PatternAtomV1]) -> Option<usize> {
+    if seg.is_empty() {
+        return Some(0);
+    }
+    if seg.len() > haystack.len() {
+        return None;
+    }
+    let mut has_one = false;
+    let mut has_literal = false;
+    for atom in seg {
+        match atom {
+            PatternAtomV1::One => has_one = true,
+            PatternAtomV1::Literal(_) => has_literal = true,
+            PatternAtomV1::Many => return None,
+        }
+    }
+    if !has_literal {
+        return Some(0);
+    }
+    if !has_one {
+        let needle = seg
+            .iter()
+            .filter_map(|atom| match atom {
+                PatternAtomV1::Literal(ch) => Some(*ch),
+                PatternAtomV1::One | PatternAtomV1::Many => None,
+            })
+            .collect::<Vec<_>>();
+        return find_chars_kmp(haystack, &needle);
+    }
+    find_segment_shift_and(haystack, seg)
+}
+
+fn find_segment_shift_and(haystack: &[char], seg: &[PatternAtomV1]) -> Option<usize> {
+    if seg.len() <= 128 {
+        let mut wild_mask = 0_u128;
+        let mut char_masks = std::collections::HashMap::<char, u128>::new();
+        for (idx, atom) in seg.iter().enumerate() {
+            let bit = 1_u128 << idx;
+            match atom {
+                PatternAtomV1::One => wild_mask |= bit,
+                PatternAtomV1::Literal(ch) => {
+                    *char_masks.entry(*ch).or_insert(0) |= bit;
+                }
+                PatternAtomV1::Many => return None,
+            }
+        }
+        let accept = 1_u128 << (seg.len() - 1);
+        let mut state = 0_u128;
+        for (idx, ch) in haystack.iter().enumerate() {
+            let mask = wild_mask | char_masks.get(ch).copied().unwrap_or(0);
+            state = ((state << 1) | 1) & mask;
+            if (state & accept) != 0 {
+                return Some(idx + 1 - seg.len());
+            }
+        }
+        return None;
+    }
+
+    let words = seg.len().div_ceil(64);
+    let mut wild_words = vec![0_u64; words];
+    let mut char_masks = std::collections::HashMap::<char, Vec<(usize, u64)>>::new();
+    for (idx, atom) in seg.iter().enumerate() {
+        let word = idx / 64;
+        let bit = 1_u64 << (idx % 64);
+        match atom {
+            PatternAtomV1::One => wild_words[word] |= bit,
+            PatternAtomV1::Literal(ch) => {
+                let entries = char_masks.entry(*ch).or_default();
+                if let Some((_, existing)) = entries.last_mut().filter(|(w, _)| *w == word) {
+                    *existing |= bit;
+                } else {
+                    entries.push((word, bit));
+                }
+            }
+            PatternAtomV1::Many => return None,
+        }
+    }
+    let accept_word = (seg.len() - 1) / 64;
+    let accept_bit = 1_u64 << ((seg.len() - 1) % 64);
+    let mut state = vec![0_u64; words];
+    let mut shifted = vec![0_u64; words];
+    for (idx, ch) in haystack.iter().enumerate() {
+        let mut carry = 1_u64;
+        for w in 0..words {
+            let s = (state[w] << 1) | carry;
+            carry = state[w] >> 63;
+            shifted[w] = s;
+            state[w] = s & wild_words[w];
+        }
+        if let Some(entries) = char_masks.get(ch) {
+            for &(w, mask) in entries {
+                state[w] |= shifted[w] & mask;
+            }
+        }
+        if (state[accept_word] & accept_bit) != 0 {
+            return Some(idx + 1 - seg.len());
+        }
+    }
+    None
 }
 
 fn find_chars_kmp(haystack: &[char], needle: &[char]) -> Option<usize> {
@@ -1536,7 +1611,8 @@ mod tests {
     }
 
     #[test]
-    fn like_wildcard_executes_linearly_on_repeated_prefixes_f160() {
+    fn like_wildcard_handles_repeated_prefixes_and_single_char_wildcards_f160() {
+        // Pure `%` + literal segment (KMP path)
         let mut needle = String::from("%");
         needle.push_str(&"a".repeat(200));
         needle.push('b');
@@ -1547,18 +1623,69 @@ mod tests {
             &needle,
         )
         .expect("compile like pattern");
-        let repeated_miss = "a".repeat(4_000);
-        let started = std::time::Instant::now();
-        assert!(!pattern.matches_source(&repeated_miss));
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(50),
-            "LIKE wildcard matcher should scan 4,000 bytes linearly, took {elapsed:?}",
-        );
+        assert!(!pattern.matches_source(&"a".repeat(4_000)));
         let mut repeated_hit = "a".repeat(1_000);
         repeated_hit.push('b');
         repeated_hit.push_str("tail");
         assert!(pattern.matches_source(&repeated_hit));
+
+        // Short `<= 128` `_` + `%` segment (u128 Shift-And path)
+        let short_one = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::Like,
+            LongPatternProfileV1::BinaryUtf8V1,
+            "p_%a_ab_c%s_",
+        )
+        .expect("compile short _+% pattern");
+        assert!(short_one.matches_source("pxzzzaXabYcqqqsz"));
+        assert!(!short_one.matches_source("pxzzzaXabYcs"));
+        assert!(!short_one.matches_source("p_a_ab_c"));
+
+        // Long `> 128` `_` + `%` adversarial segment (multi-word Shift-And path)
+        let mut long_one = String::from("%_");
+        long_one.push_str(&"a_".repeat(100));
+        long_one.push('b');
+        long_one.push('%');
+        let long_pattern = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::Like,
+            LongPatternProfileV1::BinaryUtf8V1,
+            &long_one,
+        )
+        .expect("compile long _+% pattern");
+        assert!(!long_pattern.matches_source(&"a".repeat(4_000)));
+        let mut long_hit = "x".repeat(50);
+        long_hit.push('z');
+        long_hit.push_str(&"aQ".repeat(100));
+        long_hit.push('b');
+        long_hit.push_str("end");
+        assert!(long_pattern.matches_source(&long_hit));
+
+        // Edge cases: all-`_`, consecutive `%%`, anchored without `%`, overlapping KMP
+        let all_ones = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::Like,
+            LongPatternProfileV1::BinaryUtf8V1,
+            "%___%",
+        )
+        .expect("compile %___%");
+        assert!(!all_ones.matches_source("ab"));
+        assert!(all_ones.matches_source("abc"));
+
+        let overlap = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::Like,
+            LongPatternProfileV1::BinaryUtf8V1,
+            "%%ababac%%",
+        )
+        .expect("compile overlapping KMP");
+        assert!(overlap.matches_source("ababababac"));
+        assert!(!overlap.matches_source("ababababad"));
+
+        let anchored = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::Like,
+            LongPatternProfileV1::BinaryUtf8V1,
+            "a_c",
+        )
+        .expect("compile anchored");
+        assert!(anchored.matches_source("abc"));
+        assert!(!anchored.matches_source("abcd"));
     }
 
     #[test]

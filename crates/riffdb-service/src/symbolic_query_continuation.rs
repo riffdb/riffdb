@@ -546,7 +546,15 @@ pub(crate) fn execute_projected_table_page<'a>(
 
     let mut returned = 0u32;
     let mut has_more = false;
-    for value in snapshot.fields().values() {
+    for (name, value) in snapshot.fields() {
+        if program
+            .surface()
+            .aggregates()
+            .iter()
+            .any(|aggregate| aggregate.name() == name.as_str())
+        {
+            continue;
+        }
         if let QueryResultValue::Many(rows) = value {
             let total_matched = rows.len();
             let page_len = total_matched.saturating_sub(offset_usize).min(limit_usize);

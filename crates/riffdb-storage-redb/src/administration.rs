@@ -3819,7 +3819,7 @@ pub(crate) fn stage_command_service_audit_group_in_write(
         .map(|transition| transition.terminal().request_id())
         .collect::<BTreeSet<_>>();
     if request_ids.len() != transitions.len() {
-        return Err(storage_error(StorageErrorKind::InvariantViolation));
+        return Err(storage_error(StorageErrorKind::Unavailable));
     }
     let sequences_by_request = access.service_audit_sequences_for(&request_ids)?;
     let allocator = validate_administration_tail(access)?;
@@ -3876,6 +3876,22 @@ pub(crate) fn stage_command_service_audit_group_in_write(
                 && terminal.phase() == ServiceAuditPhaseV1::Succeeded =>
             {
                 prior_starts.push(Some(started));
+            }
+            (
+                CommandServiceAuditTransitionV1::StartedAndTerminal { started, terminal },
+                Some(_),
+            ) if started.request_id() == terminal.request_id()
+                && started.operation() == terminal.operation()
+                && started.principal() == terminal.principal()
+                && started.ingress() == terminal.ingress()
+                && started.targets() == terminal.targets()
+                && started.approval_id() == terminal.approval_id()
+                && started.principal().is_some()
+                && started.phase() == ServiceAuditPhaseV1::Started
+                && started.link() == ServiceAuditLinkV1::None
+                && terminal.phase() == ServiceAuditPhaseV1::Succeeded =>
+            {
+                return Err(storage_error(StorageErrorKind::Unavailable));
             }
             _ => return Err(storage_error(StorageErrorKind::InvariantViolation)),
         }

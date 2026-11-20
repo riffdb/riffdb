@@ -511,10 +511,19 @@ async fn start_saga_with_version_impl(
         }
         SagaAdmissionStorageOutcomeV1::Replayed(existing) => {
             authorize_existing_saga(&service, context, &existing).await?;
+            if context.principal().principal_id() != existing.retained_authority().principal_id() {
+                return Err(PublicError::authorization_denied().into());
+            }
             (StartSagaDisposition::Replayed, *existing)
         }
-        SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(_)
-        | SagaAdmissionStorageOutcomeV1::ConflictingInstanceId => {
+        SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(existing) => {
+            authorize_existing_saga(&service, context, &existing).await?;
+            if context.principal().principal_id() != existing.retained_authority().principal_id() {
+                return Err(PublicError::authorization_denied().into());
+            }
+            return Err(PublicError::idempotency_key_reuse().into());
+        }
+        SagaAdmissionStorageOutcomeV1::ConflictingInstanceId => {
             return Err(PublicError::idempotency_key_reuse().into());
         }
     };

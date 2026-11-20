@@ -4170,11 +4170,13 @@ where
             .collect(),
         CheckedCommandGroupCommitResult::ProvenAbort { cause, retries } => {
             drop(retries);
-            let kind = if cause.kind() == StorageErrorKind::Unavailable {
-                CommandExecutionErrorKind::StorageUnavailable
-            } else {
-                lifecycle.stop();
-                CommandExecutionErrorKind::InternalDefect
+            let kind = match cause.kind() {
+                StorageErrorKind::Unavailable => CommandExecutionErrorKind::StorageUnavailable,
+                StorageErrorKind::LimitExceeded => CommandExecutionErrorKind::ResourceLimit,
+                _ => {
+                    lifecycle.stop();
+                    CommandExecutionErrorKind::InternalDefect
+                }
             };
             staged_indices
                 .into_iter()
