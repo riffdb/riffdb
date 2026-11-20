@@ -134,6 +134,8 @@ pub struct ProtectedEventConsumerLeaseV1 {
     pub expires_at: Timestamp,
     /// Complete catalog-selected event window in exact order.
     pub selected_events: Vec<EventId>,
+    /// Verified upper bound of an empty scanned prefix for bounded progress (F-123).
+    pub scanned_upper: Option<EventId>,
     /// Fresh opaque tokens for every possible visible lease.
     pub tokens: Vec<EventLeaseToken>,
     /// Maximum events returned by this call.
@@ -552,9 +554,39 @@ impl RedbOperationalPorts {
             )
             .map_err(state_error)?,
         };
-        let (checkpoint, sparse) =
+        let empty_prefix_target = if candidates.is_empty() && request.selected_events.is_empty() {
+            request.scanned_upper.filter(|&upper| {
+                current.as_ref().is_none_or(|snapshot| {
+                    snapshot.consumer().checkpoint().precedes(upper)
+                        && !snapshot.deliveries().iter().any(|row| {
+                            row.event_id() <= upper
+                                && matches!(
+                                    row.state(),
+                                    ConsumerDeliveryStateV1::Leased { .. }
+                                        | ConsumerDeliveryStateV1::Retry { .. }
+                                )
+                        })
+                })
+            })
+        } else {
+            None
+        };
+
+        let (checkpoint, sparse) = if let Some(upper) = empty_prefix_target {
+            let retained = base
+                .sparse_resolutions()
+                .iter()
+                .copied()
+                .filter(|res| res.event_id() > upper)
+                .collect();
+            (
+                riffdb_storage_api::ConsumerCheckpointV1::After(upper),
+                retained,
+            )
+        } else {
             resolve_policy_hidden_state(&base, &request.selected_events, &visible_events)
-                .map_err(state_error)?;
+                .map_err(state_error)?
+        };
         if current.is_some()
             && candidates.is_empty()
             && checkpoint == base.checkpoint()
@@ -582,15 +614,30 @@ impl RedbOperationalPorts {
             )
             .map_err(state_error)?,
         };
-        let transition = EventConsumerTransitionV1::PolicySelect {
-            consumer_identity_hash: identity_hash,
-            expected_revision: current
-                .as_ref()
-                .map(|snapshot| snapshot.consumer().revision()),
-            replacement_consumer,
-            candidates,
-            examined_events: request.selected_events,
-            visible_events,
+        let transition = if empty_prefix_target.is_some() {
+            match current.as_ref() {
+                None => EventConsumerTransitionV1::CreateAndLease {
+                    consumer: replacement_consumer,
+                    candidates,
+                },
+                Some(snapshot) => EventConsumerTransitionV1::Lease {
+                    consumer_identity_hash: identity_hash,
+                    expected_revision: snapshot.consumer().revision(),
+                    replacement_consumer,
+                    candidates,
+                },
+            }
+        } else {
+            EventConsumerTransitionV1::PolicySelect {
+                consumer_identity_hash: identity_hash,
+                expected_revision: current
+                    .as_ref()
+                    .map(|snapshot| snapshot.consumer().revision()),
+                replacement_consumer,
+                candidates,
+                examined_events: request.selected_events,
+                visible_events,
+            }
         };
         let evaluated =
             evaluate_event_consumer_transition(current.clone(), transition).map_err(state_error)?;

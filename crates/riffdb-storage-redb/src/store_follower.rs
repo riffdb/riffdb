@@ -360,6 +360,43 @@ impl RedbFollowerApplier {
         }
     }
 
+    /// Reads all active `OnlineMigrationPrepareV1` sync records currently
+    /// persisted in `CONTRACT_MIGRATION_JOURNAL` so follower startup can sweep
+    /// orphaned stages and resume bounded incremental backfill after restart (F-48).
+    pub fn read_active_online_migration_prepares_sync(
+        &self,
+    ) -> Result<Vec<riffdb_storage_api::OnlineMigrationPrepareV1>, StorageError> {
+        let read = self
+            .shared
+            .database
+            .begin_read()
+            .map_err(transaction_error)?;
+        let table = match read.open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(crate::error::table_error(err)),
+        };
+        let mut prepares = Vec::new();
+        for entry in table
+            .iter()
+            .map_err(crate::error::precommit_storage_error)?
+        {
+            let (key, value) = entry.map_err(crate::error::precommit_storage_error)?;
+            if !crate::keys::is_online_migration_sync_key(key.value()) {
+                continue;
+            }
+            if let riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(prepare) =
+                riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(
+                    value.value(),
+                )
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?
+            {
+                prepares.push(prepare);
+            }
+        }
+        Ok(prepares)
+    }
+
     pub(super) fn from_validated_shared(shared: Arc<SharedRedb>) -> Result<Self, StorageError> {
         if shared.open_mode != OpenMode::Follower {
             return Err(storage_error(StorageErrorKind::InvariantViolation));

@@ -2833,7 +2833,6 @@ const SUSTAINED_FENCE_WITHDRAWAL_POLLS: u32 = 3;
 
 #[derive(Default)]
 struct FencedStageDrainState {
-    seen_target_app_seq: bool,
     consecutive_unavailable: u32,
 }
 
@@ -2847,13 +2846,11 @@ impl FencedStageDrainState {
         match health_outcome {
             Ok(f_health) => {
                 self.consecutive_unavailable = 0;
-                if let Some((app_seq, admin_seq)) = extract_follower_applied_frontiers(f_health) {
-                    if app_seq >= target_app_seq {
-                        self.seen_target_app_seq = true;
-                    }
-                    if app_seq >= target_app_seq && admin_seq >= target_admin_seq {
-                        return true;
-                    }
+                if let Some((app_seq, admin_seq)) = extract_follower_applied_frontiers(f_health)
+                    && app_seq >= target_app_seq
+                    && admin_seq >= target_admin_seq
+                {
+                    return true;
                 }
                 false
             }
@@ -2861,8 +2858,7 @@ impl FencedStageDrainState {
                 if public.kind() == riffdb_client_rust::PublicErrorKind::StorageUnavailable =>
             {
                 self.consecutive_unavailable = self.consecutive_unavailable.saturating_add(1);
-                self.seen_target_app_seq
-                    || self.consecutive_unavailable >= SUSTAINED_FENCE_WITHDRAWAL_POLLS
+                self.consecutive_unavailable >= SUSTAINED_FENCE_WITHDRAWAL_POLLS
             }
             Err(_) => {
                 self.consecutive_unavailable = 0;
@@ -2884,9 +2880,20 @@ fn validate_online_upgrade_promotion_receipt(
         ));
     };
     let promoted_seq = extract_frontier_seq(receipt.applied_application_frontier.as_ref());
+    // V3 catalog-bound follower promotion allocates 4 consecutive administration
+    // sequences after the follower's pre-promotion applied admin frontier
+    // (inheritance = +1, started = +2, promotion record = +3, succeeded = +4),
+    // so reaching `fence_admin_seq` before promotion requires
+    // `receipt.administration_sequence >= fence_admin_seq + 3` (F-83).
+    let Some(min_promotion_admin_seq) = fence_admin_seq.checked_add(3) else {
+        return Err((
+            "stage_promotion_rpo_nonzero",
+            "stage follower promotion did not reach the primary's final fenced frontier; predecessor database remains untouched",
+        ));
+    };
     if receipt.application_rpo != 0
         || final_seq.is_some_and(|expected| promoted_seq != Some(expected))
-        || receipt.administration_sequence < fence_admin_seq
+        || receipt.administration_sequence < min_promotion_admin_seq
     {
         return Err((
             "stage_promotion_rpo_nonzero",
@@ -2964,8 +2971,14 @@ mod tests {
         ));
         assert!(!state.observe(95, 10, &Err(ClientError::Public(PublicError::overloaded()))));
         assert!(!state.observe(95, 10, &Err(ClientError::ConnectionFailure)));
-        // Reaching target app seq while admin frontier still lags waits for fence admin seq.
+        // Reaching target app seq while admin frontier still lags must wait for
+        // fence admin seq AND must not exit on a single transient StorageUnavailable.
         assert!(!state.observe(95, 10, &Ok(follower_health_at(95, 9))));
+        assert!(!state.observe(
+            95,
+            10,
+            &Err(ClientError::Public(PublicError::storage_unavailable()))
+        ));
         // Once both app and admin frontiers reach the fenced targets, drain completes immediately.
         assert!(state.observe(95, 10, &Ok(follower_health_at(95, 10))));
 
@@ -3024,21 +3037,26 @@ mod tests {
             Err("stage_promotion_rpo_nonzero")
         );
 
-        let lagging_admin_receipt = v1::PromoteFollowerResponse {
-            receipt: Some(v1::FollowerPromotionReceipt {
-                applied_application_frontier: Some(v1::FrontierPosition {
-                    position: Some(v1::frontier_position::Position::AppliedThrough(95)),
+        // V3 promotion allocates administration_sequence = pre_promotion_admin + 3,
+        // so fence_admin_seq = 4 requires receipt.administration_sequence >= 7.
+        for lagging_admin_seq in [3_u64, 4, 5, 6] {
+            let lagging_admin_receipt = v1::PromoteFollowerResponse {
+                receipt: Some(v1::FollowerPromotionReceipt {
+                    applied_application_frontier: Some(v1::FrontierPosition {
+                        position: Some(v1::frontier_position::Position::AppliedThrough(95)),
+                    }),
+                    application_rpo: 0,
+                    administration_sequence: lagging_admin_seq,
+                    ..lagging_receipt.receipt.clone().unwrap()
                 }),
-                application_rpo: 0,
-                administration_sequence: 3,
-                ..lagging_receipt.receipt.clone().unwrap()
-            }),
-        };
-        assert_eq!(
-            validate_online_upgrade_promotion_receipt(&lagging_admin_receipt, Some(95), 4)
-                .map_err(|(code, _)| code),
-            Err("stage_promotion_rpo_nonzero")
-        );
+            };
+            assert_eq!(
+                validate_online_upgrade_promotion_receipt(&lagging_admin_receipt, Some(95), 4)
+                    .map_err(|(code, _)| code),
+                Err("stage_promotion_rpo_nonzero"),
+                "administration_sequence {lagging_admin_seq} lags fence_admin_seq 4"
+            );
+        }
 
         let exact_receipt = v1::PromoteFollowerResponse {
             receipt: Some(v1::FollowerPromotionReceipt {
@@ -3046,7 +3064,7 @@ mod tests {
                     position: Some(v1::frontier_position::Position::AppliedThrough(95)),
                 }),
                 application_rpo: 0,
-                administration_sequence: 5,
+                administration_sequence: 7,
                 ..lagging_receipt.receipt.unwrap()
             }),
         };

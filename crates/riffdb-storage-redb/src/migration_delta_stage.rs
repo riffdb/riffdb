@@ -1186,14 +1186,59 @@ pub fn discard_follower_online_migration_stage(
     operation_id: ContractMigrationOperationId,
 ) -> Result<(), StorageError> {
     let stage_path = follower_online_migration_stage_path(follower_db_path, operation_id);
-    crate::store::discard_replaced_derived_sidecar(&stage_path)?;
-    crate::locator_snapshot::discard_locator_snapshot_files(&stage_path);
-    for owned in crate::store::owned_store_files(&stage_path) {
+    discard_follower_stage_path(&stage_path)
+}
+
+fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
+    crate::store::discard_replaced_derived_sidecar(stage_path)?;
+    crate::locator_snapshot::discard_locator_snapshot_files(stage_path);
+    for owned in crate::store::owned_store_files(stage_path) {
         match std::fs::remove_file(&owned) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
         }
+    }
+    Ok(())
+}
+
+/// Sweeps any orphaned `.{file_name}.follower-migration-*.stage` files and their
+/// sidecars in the follower's directory whose operation ID is not in
+/// `active_operation_ids` (F-48).
+pub fn sweep_orphaned_follower_online_migration_stages(
+    follower_db_path: &Path,
+    active_operation_ids: &[ContractMigrationOperationId],
+) -> Result<(), StorageError> {
+    let Some(parent) = follower_db_path.parent() else {
+        return Ok(());
+    };
+    let file_name = follower_db_path.file_name().map_or_else(
+        || "db.redb".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let prefix = format!(".{file_name}.follower-migration-");
+    let keep_names: std::collections::BTreeSet<String> = active_operation_ids
+        .iter()
+        .map(|op_id| format!("{prefix}{op_id}.stage"))
+        .collect();
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) || !name_str.ends_with(".stage") {
+            continue;
+        }
+        if keep_names.contains(name_str) {
+            continue;
+        }
+        discard_follower_stage_path(&entry.path())?;
     }
     Ok(())
 }

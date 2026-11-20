@@ -143,6 +143,7 @@ impl FollowerOnlineMigrationTracker {
         &mut self,
         applier: &RedbFollowerApplier,
         cancellation: &Arc<AtomicBool>,
+        max_step_budget: Duration,
     ) -> Result<bool, StorageError> {
         let Some(active) = self.active.as_mut() else {
             return Ok(false);
@@ -150,13 +151,13 @@ impl FollowerOnlineMigrationTracker {
         if active.backfill_complete {
             return Ok(false);
         }
+        let step_budget = FOLLOWER_BACKFILL_STEP_TIME_BUDGET
+            .min(max_step_budget)
+            .max(Duration::from_millis(25));
         match advance_follower_backfill(
             active,
             cancellation,
-            Some((
-                MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
-                FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
-            )),
+            Some((MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP, step_budget)),
         )? {
             BackfillAdvanceOutcome::InProgress => Ok(true),
             BackfillAdvanceOutcome::ReadyForCatchUp => {
@@ -170,7 +171,9 @@ impl FollowerOnlineMigrationTracker {
             }
             BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
                 if is_transient_or_resource_finding(code) {
-                    return Err(classify_follower_migration_finding(code));
+                    // Retain the stage and yield until the next tick instead of
+                    // dropping the follower applier on a transient finding (F-48).
+                    return Ok(false);
                 }
                 let op_id = active.prepare.operation_id();
                 self.active = None;
@@ -250,8 +253,10 @@ impl FollowerOnlineMigrationTracker {
                         }
                         BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
                             if is_transient_or_resource_finding(code) {
+                                // Frame is already durably applied; retain stage
+                                // so subsequent ticks retry bounded backfill (F-48).
                                 self.active = Some(stage);
-                                return Err(classify_follower_migration_finding(code));
+                                return Ok((applier, applied, false));
                             }
                             let op_id = stage.prepare.operation_id();
                             drop(stage);
@@ -266,6 +271,17 @@ impl FollowerOnlineMigrationTracker {
                 return Ok((applier, applied, false));
             }
 
+            if self.active.is_none()
+                && let Ok(active_prepares) = applier.read_active_online_migration_prepares_sync()
+                && let Some(prepare) = active_prepares.into_iter().next()
+                && !abort_in_frame.is_some_and(|(_, op_id)| op_id == prepare.operation_id())
+                && let Ok(stage) = open_or_create_follower_stage(&applier, prepare, applied)
+            {
+                // Proactively resume bounded incremental backfill after a
+                // follower restart instead of deferring all work to cutover (F-48).
+                self.active = Some(stage);
+            }
+
             if let Some(active) = self.active.as_mut() {
                 if abort_in_frame.is_some_and(|(_, op_id)| op_id == active.prepare.operation_id()) {
                     let op_id = active.prepare.operation_id();
@@ -277,17 +293,23 @@ impl FollowerOnlineMigrationTracker {
                     // Buffer replicated receipts in memory while backfill spans
                     // multiple frames so delta catch-up never queries the
                     // source-only HISTORY table on followers. If the in-memory
-                    // delta buffer reaches its ceiling under heavy load, discard
-                    // the background stage cleanly and fall back to a fresh
-                    // snapshot at cutover instead of fusing replication.
+                    // delta buffer reaches its ceiling under heavy load, re-anchor
+                    // a fresh bounded background stage at `applied` so incremental
+                    // backfill continues instead of deferring everything to cutover.
                     if let Err(err) = active.buffer_delta_receipts(frame.receipts()) {
                         if err.kind() == StorageErrorKind::LimitExceeded {
-                            let op_id = active.prepare.operation_id();
+                            let prepare = active.prepare.clone();
+                            let op_id = prepare.operation_id();
                             self.active = None;
                             discard_follower_online_migration_stage(
                                 applier.database_path(),
                                 op_id,
                             )?;
+                            if let Ok(reanchored) =
+                                open_or_create_follower_stage(&applier, prepare, applied)
+                            {
+                                self.active = Some(reanchored);
+                            }
                             return Ok((applier, applied, false));
                         }
                         return Err(err);
@@ -313,7 +335,9 @@ impl FollowerOnlineMigrationTracker {
                         }
                         BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
                             if is_transient_or_resource_finding(code) {
-                                return Err(classify_follower_migration_finding(code));
+                                // Frame is already durably applied; retain stage
+                                // so subsequent ticks retry bounded backfill (F-48).
+                                return Ok((applier, applied, false));
                             }
                             let op_id = active.prepare.operation_id();
                             self.active = None;

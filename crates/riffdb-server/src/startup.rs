@@ -875,6 +875,14 @@ pub(crate) fn open_redb_follower_startup_cancellable(
     let (lifecycle, allocator_capacity) =
         validate_ready_join(&catalog_history, database_id, session, &retained_metadata)?;
     let applier = dormant.into_follower_after_catalog_validation_cancellable(&cancellation)?;
+    if let Ok(active_prepares) = applier.read_active_online_migration_prepares_sync() {
+        let active_ops: Vec<_> = active_prepares
+            .iter()
+            .map(riffdb_storage_api::OnlineMigrationPrepareV1::operation_id)
+            .collect();
+        let _ =
+            riffdb_storage_redb::sweep_orphaned_follower_online_migration_stages(path, &active_ops);
+    }
     Ok(CheckedRedbFollowerStartup {
         database_id,
         retained_metadata,

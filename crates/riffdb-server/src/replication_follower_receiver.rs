@@ -523,21 +523,46 @@ impl FollowerReceiver {
             // (until `base_deadline`) so frame arrivals, acknowledgements, and
             // lease renewals keep flowing without stream teardown churn (F-48).
             if has_pending_backfill {
-                if Instant::now() < base_deadline {
-                    self.stream = Some(stream);
-                }
+                let remaining_until_base = base_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(2));
+                let lease_cap = self
+                    .auto_failover
+                    .as_ref()
+                    .map(crate::replication_source::AutoFailoverCoordinator::lease_duration)
+                    .or(self.lease_duration)
+                    .map_or(Duration::from_secs(2), |lease| lease / 3);
+                let step_budget = remaining_until_base
+                    .min(lease_cap)
+                    .max(Duration::from_millis(25));
                 owner.deadline = Instant::now() + LIFETIME;
                 let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
-                let returned = run_step(owner, move |applier, cancellation| {
-                    let _ =
-                        online_migration.advance_pending_backfill_step(&applier, cancellation)?;
-                    Ok((applier, online_migration))
+                let returned = run_step(owner, move |applier, cancellation| match online_migration
+                    .advance_pending_backfill_step(&applier, cancellation, step_budget)
+                {
+                    Ok(_) => Ok((applier, (online_migration, Ok(())))),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            riffdb_storage_api::StorageErrorKind::Unavailable
+                                | riffdb_storage_api::StorageErrorKind::LimitExceeded
+                        ) =>
+                    {
+                        Ok((applier, (online_migration, Err(err))))
+                    }
+                    Err(err) => Err(err),
                 })
                 .await
                 .map_err(storage)?;
-                let (next_owner, online_migration) = returned.separate();
+                let (next_owner, (online_migration, step_outcome)) = returned.separate();
                 self.online_migration = Some(online_migration);
                 self.owner = Some(next_owner);
+                // Only retain the open stream if `base_deadline` has not elapsed
+                // during the backfill slice; otherwise let the next iteration
+                // reconnect promptly so verified primary liveness refreshes (F-48).
+                if Instant::now() < base_deadline && step_outcome.is_ok() {
+                    self.stream = Some(stream);
+                }
                 publication_attempt.complete();
                 return Ok(None);
             }

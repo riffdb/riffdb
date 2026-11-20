@@ -726,6 +726,8 @@ pub enum EventConsumerPortRequest {
         expires_at: Timestamp,
         /// Complete catalog-selected event window in exact order.
         selected_events: Vec<EventId>,
+        /// Verified upper bound of an empty scanned prefix for bounded progress (F-123).
+        scanned_upper: Option<EventId>,
         /// Fresh opaque tokens for every possible visible lease.
         tokens: Vec<EventLeaseToken>,
         /// Maximum visible events returned by this operation.
@@ -1741,6 +1743,7 @@ async fn submit_protected_consumer_lease(
     observed_at: Timestamp,
     expires_at: Timestamp,
     selected_events: Vec<EventId>,
+    scanned_upper: Option<EventId>,
     tokens: Vec<EventLeaseToken>,
     batch_limit: u8,
     in_flight_limit: u8,
@@ -1776,6 +1779,7 @@ async fn submit_protected_consumer_lease(
             observed_at,
             expires_at,
             selected_events,
+            scanned_upper,
             tokens,
             batch_limit,
             in_flight_limit,
@@ -2104,6 +2108,10 @@ async fn consume_dispatch(
                         return Err(finish_failure(&service, &context, &begun, failure).await);
                     }
                 };
+            let scanned_upper = event_ids
+                .is_empty()
+                .then(|| window.observed_upper())
+                .flatten();
             submit_protected_consumer_lease(
                 &service,
                 &context,
@@ -2113,6 +2121,7 @@ async fn consume_dispatch(
                 observed_at,
                 expires_at,
                 event_ids,
+                scanned_upper,
                 tokens,
                 batch_limit,
                 in_flight_limit,
