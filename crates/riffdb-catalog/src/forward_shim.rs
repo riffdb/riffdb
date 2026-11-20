@@ -109,7 +109,7 @@ impl ForwardEntityShimV1 {
         }
 
         for (field_id, expression) in &self.set_fields {
-            if enforce_requirements || !fields.contains_key(field_id) {
+            if !fields.contains_key(field_id) {
                 let value = match evaluate_expression(&expression.arena, expression.result, &values)
                 {
                     Ok(value) => value,

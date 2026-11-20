@@ -325,14 +325,18 @@ enum ThompsonStateV1 {
     Jump {
         target: usize,
     },
+    AssertStart {
+        out: usize,
+    },
+    AssertEnd {
+        out: usize,
+    },
     Accept,
 }
 
 /// Backtracking-free Thompson NFA compiled from a bounded regular expression (`ADR-0339`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CompiledThompsonNfaV1 {
-    anchored_start: bool,
-    anchored_end: bool,
     start_state: usize,
     states: Vec<ThompsonStateV1>,
 }
@@ -702,6 +706,8 @@ fn find_chars_kmp(haystack: &[char], needle: &[char]) -> Option<usize> {
 #[derive(Clone, Debug)]
 enum RegexAstV1 {
     Empty,
+    AssertStart,
+    AssertEnd,
     Matcher(RegexCharMatcherV1),
     Seq(Vec<RegexAstV1>),
     Alt(Vec<RegexAstV1>),
@@ -716,20 +722,7 @@ fn compile_thompson_regex_v1(
     source: &str,
     profile: LongPatternProfileV1,
 ) -> Result<(CompiledThompsonNfaV1, Vec<[u8; 3]>), LongPatternErrorV1> {
-    let mut trimmed = source;
-    let anchored_start = if let Some(rest) = trimmed.strip_prefix('^') {
-        trimmed = rest;
-        true
-    } else {
-        false
-    };
-    let anchored_end = if trimmed.ends_with('$') && !trimmed.ends_with(r"\$") {
-        trimmed = &trimmed[..trimmed.len() - 1];
-        true
-    } else {
-        false
-    };
-    let chars = trimmed.chars().collect::<Vec<_>>();
+    let chars = source.chars().collect::<Vec<_>>();
     let mut pos = 0_usize;
     let ast = parse_regex_alt(&chars, &mut pos, profile)?;
     if pos != chars.len() {
@@ -741,8 +734,6 @@ fn compile_thompson_regex_v1(
     let start_state = builder.compile_node(&ast, accept)?;
     Ok((
         CompiledThompsonNfaV1 {
-            anchored_start,
-            anchored_end,
             start_state,
             states: builder.states,
         },
@@ -767,17 +758,91 @@ fn parse_regex_alt(
     }
 }
 
+fn is_quantifier_start(ch: Option<&char>) -> bool {
+    matches!(ch, Some('*' | '+' | '?' | '{'))
+}
+
+fn flush_literal_run(
+    items: &mut Vec<RegexAstV1>,
+    literal_run: &mut String,
+    profile: LongPatternProfileV1,
+) {
+    if literal_run.is_empty() {
+        return;
+    }
+    let folded = profile.matched_form(literal_run);
+    for ch in folded.chars() {
+        items.push(RegexAstV1::Matcher(RegexCharMatcherV1::Exact(ch)));
+    }
+    literal_run.clear();
+}
+
 fn parse_regex_seq(
     chars: &[char],
     pos: &mut usize,
     profile: LongPatternProfileV1,
 ) -> Result<RegexAstV1, LongPatternErrorV1> {
     let mut items = Vec::new();
+    let mut literal_run = String::new();
     while *pos < chars.len() && !matches!(chars[*pos], '|' | ')') {
+        let ch = chars[*pos];
+        // Collect contiguous unquantified literal characters (including escaped
+        // literals) and fold them as one whole string so NFKC composition and
+        // multi-char folds match `profile.matched_form` identically (F-161).
+        if !matches!(
+            ch,
+            '(' | '[' | '.' | '^' | '$' | '*' | '+' | '?' | '{' | '}' | '\\'
+        ) {
+            *pos += 1;
+            if is_quantifier_start(chars.get(*pos)) {
+                flush_literal_run(&mut items, &mut literal_run, profile);
+                let atom = literal_char_ast(ch, profile);
+                let quantified = parse_regex_quantifier(chars, pos, atom)?;
+                items.push(quantified);
+            } else {
+                literal_run.push(ch);
+            }
+            continue;
+        }
+        if ch == '\\' {
+            let Some(&escaped) = chars.get(*pos + 1) else {
+                return Err(LongPatternErrorV1::InvalidRegex);
+            };
+            if matches!(
+                escaped,
+                '.' | '*'
+                    | '+'
+                    | '?'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '|'
+                    | '^'
+                    | '$'
+                    | '\\'
+                    | '-'
+            ) {
+                *pos += 2;
+                if is_quantifier_start(chars.get(*pos)) {
+                    flush_literal_run(&mut items, &mut literal_run, profile);
+                    let atom = literal_char_ast(escaped, profile);
+                    let quantified = parse_regex_quantifier(chars, pos, atom)?;
+                    items.push(quantified);
+                } else {
+                    literal_run.push(escaped);
+                }
+                continue;
+            }
+        }
+        flush_literal_run(&mut items, &mut literal_run, profile);
         let atom = parse_regex_atom(chars, pos, profile)?;
         let quantified = parse_regex_quantifier(chars, pos, atom)?;
         items.push(quantified);
     }
+    flush_literal_run(&mut items, &mut literal_run, profile);
     if items.is_empty() {
         Ok(RegexAstV1::Empty)
     } else if items.len() == 1 {
@@ -796,6 +861,14 @@ fn parse_regex_atom(
         return Err(LongPatternErrorV1::InvalidRegex);
     };
     match ch {
+        '^' => {
+            *pos += 1;
+            Ok(RegexAstV1::AssertStart)
+        }
+        '$' => {
+            *pos += 1;
+            Ok(RegexAstV1::AssertEnd)
+        }
         '(' => {
             *pos += 1;
             let inner = parse_regex_alt(chars, pos, profile)?;
@@ -815,18 +888,18 @@ fn parse_regex_atom(
             };
             let mut ranges = Vec::new();
             while *pos < chars.len() && chars[*pos] != ']' {
-                let start = parse_class_char(chars, pos, profile)?;
+                let start_raw = parse_raw_class_char(chars, pos)?;
                 if chars.get(*pos) == Some(&'-')
                     && chars.get(*pos + 1).is_some_and(|&next| next != ']')
                 {
                     *pos += 1;
-                    let end = parse_class_char(chars, pos, profile)?;
-                    if start > end {
+                    let end_raw = parse_raw_class_char(chars, pos)?;
+                    if start_raw > end_raw {
                         return Err(LongPatternErrorV1::InvalidRegex);
                     }
-                    ranges.push((start, end));
+                    push_folded_class_range(&mut ranges, start_raw, end_raw, profile)?;
                 } else {
-                    ranges.push((start, start));
+                    push_folded_class_char(&mut ranges, start_raw, profile)?;
                 }
             }
             if chars.get(*pos) != Some(&']') || ranges.is_empty() {
@@ -857,7 +930,7 @@ fn parse_regex_atom(
                 _ => Err(LongPatternErrorV1::InvalidRegex),
             }
         }
-        '*' | '+' | '?' | '{' | '}' | '^' | '$' => Err(LongPatternErrorV1::InvalidRegex),
+        '*' | '+' | '?' | '{' | '}' => Err(LongPatternErrorV1::InvalidRegex),
         literal => {
             *pos += 1;
             Ok(literal_char_ast(literal, profile))
@@ -880,24 +953,26 @@ fn literal_char_ast(ch: char, profile: LongPatternProfileV1) -> RegexAstV1 {
     }
 }
 
-fn parse_class_char(
-    chars: &[char],
-    pos: &mut usize,
-    profile: LongPatternProfileV1,
-) -> Result<char, LongPatternErrorV1> {
+fn parse_raw_class_char(chars: &[char], pos: &mut usize) -> Result<char, LongPatternErrorV1> {
     let Some(&ch) = chars.get(*pos) else {
         return Err(LongPatternErrorV1::InvalidRegex);
     };
     *pos += 1;
-    let raw = if ch == '\\' {
+    if ch == '\\' {
         let Some(&esc) = chars.get(*pos) else {
             return Err(LongPatternErrorV1::InvalidRegex);
         };
         *pos += 1;
-        esc
+        Ok(esc)
     } else {
-        ch
-    };
+        Ok(ch)
+    }
+}
+
+fn fold_single_class_char(
+    raw: char,
+    profile: LongPatternProfileV1,
+) -> Result<char, LongPatternErrorV1> {
     let mut buf = [0_u8; 4];
     let folded = profile.matched_form(raw.encode_utf8(&mut buf));
     let mut iter = folded.chars();
@@ -908,11 +983,74 @@ fn parse_class_char(
     Ok(first)
 }
 
+fn push_folded_class_char(
+    ranges: &mut Vec<(char, char)>,
+    raw: char,
+    profile: LongPatternProfileV1,
+) -> Result<(), LongPatternErrorV1> {
+    let folded = fold_single_class_char(raw, profile)?;
+    ranges.push((folded, folded));
+    Ok(())
+}
+
+fn push_folded_class_range(
+    ranges: &mut Vec<(char, char)>,
+    start_raw: char,
+    end_raw: char,
+    profile: LongPatternProfileV1,
+) -> Result<(), LongPatternErrorV1> {
+    if profile == LongPatternProfileV1::BinaryUtf8V1 {
+        ranges.push((start_raw, end_raw));
+        return Ok(());
+    }
+    // Under UnicodeFoldV1, split ASCII/small ranges by folding each scalar so
+    // ranges crossing uppercase/punctuation boundaries (e.g. [A-_], [Z-a], [0-Z])
+    // never invert or silently absorb unrelated characters (F-161).
+    let span = u32::from(end_raw).saturating_sub(u32::from(start_raw));
+    if span <= 256 {
+        let mut folded_chars = Vec::new();
+        for code in u32::from(start_raw)..=u32::from(end_raw) {
+            if let Some(ch) = char::from_u32(code) {
+                let mut buf = [0_u8; 4];
+                let folded = profile.matched_form(ch.encode_utf8(&mut buf));
+                let mut iter = folded.chars();
+                if let (Some(first), None) = (iter.next(), iter.next()) {
+                    folded_chars.push(first);
+                }
+            }
+        }
+        folded_chars.sort_unstable();
+        folded_chars.dedup();
+        for ch in folded_chars {
+            if let Some((_, last_end)) = ranges.last_mut()
+                && u32::from(*last_end).saturating_add(1) == u32::from(ch)
+            {
+                *last_end = ch;
+            } else {
+                ranges.push((ch, ch));
+            }
+        }
+        return Ok(());
+    }
+    let start = fold_single_class_char(start_raw, profile)?;
+    let end = fold_single_class_char(end_raw, profile)?;
+    if start > end {
+        return Err(LongPatternErrorV1::InvalidRegex);
+    }
+    ranges.push((start, end));
+    Ok(())
+}
+
 fn parse_regex_quantifier(
     chars: &[char],
     pos: &mut usize,
     atom: RegexAstV1,
 ) -> Result<RegexAstV1, LongPatternErrorV1> {
+    if matches!(atom, RegexAstV1::AssertStart | RegexAstV1::AssertEnd)
+        && is_quantifier_start(chars.get(*pos))
+    {
+        return Err(LongPatternErrorV1::InvalidRegex);
+    }
     match chars.get(*pos) {
         Some('*') => {
             *pos += 1;
@@ -995,6 +1133,7 @@ fn extract_mandatory_grams_from_ast(ast: &RegexAstV1) -> Vec<[u8; 3]> {
             let mut current_literal = String::new();
             for item in items {
                 match item {
+                    RegexAstV1::AssertStart | RegexAstV1::AssertEnd => {}
                     RegexAstV1::Matcher(RegexCharMatcherV1::Exact(ch)) => {
                         current_literal.push(*ch);
                     }
@@ -1059,6 +1198,8 @@ impl ThompsonBuilderV1 {
     fn compile_node(&mut self, ast: &RegexAstV1, out: usize) -> Result<usize, LongPatternErrorV1> {
         match ast {
             RegexAstV1::Empty => Ok(out),
+            RegexAstV1::AssertStart => self.push(ThompsonStateV1::AssertStart { out }),
+            RegexAstV1::AssertEnd => self.push(ThompsonStateV1::AssertEnd { out }),
             RegexAstV1::Matcher(matcher) => self.push(ThompsonStateV1::Match {
                 matcher: matcher.clone(),
                 next: out,
@@ -1126,43 +1267,43 @@ impl CompiledThompsonNfaV1 {
         let mut stack: Vec<usize> = Vec::with_capacity(self.states.len());
         let mut best_match: Option<(usize, usize)> = None;
 
-        let record_accepts = |active: &[Option<usize>],
-                              end_byte: usize,
-                              at_end: bool,
-                              best: &mut Option<(usize, usize)>| {
-            if self.anchored_end && !at_end {
-                return;
-            }
-            for (idx, start_opt) in active.iter().enumerate() {
-                if let Some(start_byte) = *start_opt
-                    && matches!(self.states[idx], ThompsonStateV1::Accept)
-                {
-                    match *best {
-                        None => *best = Some((start_byte, end_byte)),
-                        Some((best_start, best_end)) => {
-                            if start_byte < best_start
-                                || (start_byte == best_start && end_byte > best_end)
-                            {
-                                *best = Some((start_byte, end_byte));
+        let record_accepts =
+            |active: &[Option<usize>], end_byte: usize, best: &mut Option<(usize, usize)>| {
+                for (idx, start_opt) in active.iter().enumerate() {
+                    if let Some(start_byte) = *start_opt
+                        && matches!(self.states[idx], ThompsonStateV1::Accept)
+                    {
+                        match *best {
+                            None => *best = Some((start_byte, end_byte)),
+                            Some((best_start, best_end)) => {
+                                if start_byte < best_start
+                                    || (start_byte == best_start && end_byte > best_end)
+                                {
+                                    *best = Some((start_byte, end_byte));
+                                }
                             }
                         }
                     }
                 }
-            }
-        };
+            };
 
-        for (pos, (here_byte, ch)) in text.char_indices().enumerate() {
-            if (pos == 0 || !self.anchored_start) && best_match.is_none() {
+        let end_byte = text.len();
+        for (here_byte, ch) in text.char_indices() {
+            if best_match.is_none() {
                 self.add_epsilon_closure_tagged(
                     self.start_state,
                     here_byte,
+                    here_byte == 0,
+                    false,
                     &mut current,
                     &mut stack,
                 );
             }
-            record_accepts(&current, here_byte, false, &mut best_match);
+            record_accepts(&current, here_byte, &mut best_match);
 
             next.fill(None);
+            let next_byte = here_byte + ch.len_utf8();
+            let next_at_end = next_byte == end_byte;
             let mut any_active = false;
             for (state_id, start_opt) in current.iter().enumerate() {
                 let Some(start_byte) = *start_opt else {
@@ -1176,21 +1317,34 @@ impl CompiledThompsonNfaV1 {
                 if let ThompsonStateV1::Match { matcher, next: dst } = &self.states[state_id]
                     && matcher.matches(ch)
                 {
-                    self.add_epsilon_closure_tagged(*dst, start_byte, &mut next, &mut stack);
+                    self.add_epsilon_closure_tagged(
+                        *dst,
+                        start_byte,
+                        false,
+                        next_at_end,
+                        &mut next,
+                        &mut stack,
+                    );
                     any_active = true;
                 }
             }
             std::mem::swap(&mut current, &mut next);
-            if !any_active && (self.anchored_start || best_match.is_some()) {
+            if !any_active && best_match.is_some() {
                 break;
             }
         }
 
-        let end_byte = text.len();
-        if (text.is_empty() || !self.anchored_start) && best_match.is_none() {
-            self.add_epsilon_closure_tagged(self.start_state, end_byte, &mut current, &mut stack);
+        if best_match.is_none() {
+            self.add_epsilon_closure_tagged(
+                self.start_state,
+                end_byte,
+                text.is_empty(),
+                true,
+                &mut current,
+                &mut stack,
+            );
         }
-        record_accepts(&current, end_byte, true, &mut best_match);
+        record_accepts(&current, end_byte, &mut best_match);
         best_match
     }
 
@@ -1198,6 +1352,8 @@ impl CompiledThompsonNfaV1 {
         &self,
         start: usize,
         start_byte: usize,
+        at_start: bool,
+        at_end: bool,
         active: &mut [Option<usize>],
         stack: &mut Vec<usize>,
     ) {
@@ -1217,6 +1373,16 @@ impl CompiledThompsonNfaV1 {
                 }
                 ThompsonStateV1::Jump { target } => {
                     stack.push(*target);
+                }
+                ThompsonStateV1::AssertStart { out } => {
+                    if at_start {
+                        stack.push(*out);
+                    }
+                }
+                ThompsonStateV1::AssertEnd { out } => {
+                    if at_end {
+                        stack.push(*out);
+                    }
                 }
                 ThompsonStateV1::Match { .. } | ThompsonStateV1::Accept => {}
             }
@@ -1393,5 +1559,79 @@ mod tests {
         repeated_hit.push('b');
         repeated_hit.push_str("tail");
         assert!(pattern.matches_source(&repeated_hit));
+    }
+
+    #[test]
+    fn regex_anchor_alternation_precedence_and_whole_string_unicode_fold_f161() {
+        let alt_start = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::MatchesRegex,
+            LongPatternProfileV1::BinaryUtf8V1,
+            "^a|b",
+        )
+        .expect("^a|b compiles");
+        assert!(alt_start.matches_source("a"));
+        assert!(alt_start.matches_source("xb"));
+        assert!(!alt_start.matches_source("xa"));
+
+        let alt_end = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::MatchesRegex,
+            LongPatternProfileV1::BinaryUtf8V1,
+            "a|b$",
+        )
+        .expect("a|b$ compiles");
+        assert!(alt_end.matches_source("ax"));
+        assert!(alt_end.matches_source("xb"));
+        assert!(!alt_end.matches_source("bx"));
+
+        let escaped_backslash_dollar = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::MatchesRegex,
+            LongPatternProfileV1::BinaryUtf8V1,
+            r"foo\\$",
+        )
+        .expect(r"foo\\$ compiles");
+        assert!(escaped_backslash_dollar.matches_source(r"foo\"));
+        assert!(!escaped_backslash_dollar.matches_source(r"foo\x"));
+
+        // Whole-string NFKC + UnicodeFoldV1 literal folding matches composed and decomposed forms.
+        let decomposed = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::MatchesRegex,
+            LongPatternProfileV1::UnicodeFoldV1,
+            "cafe\u{0301}",
+        )
+        .expect("decomposed cafe compiles");
+        assert!(decomposed.matches_source("café"));
+        assert!(decomposed.matches_source("CAFE\u{0301}"));
+
+        // Multi-char fold preserves cross-boundary mandatory trigrams.
+        let strasse = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::MatchesRegex,
+            LongPatternProfileV1::UnicodeFoldV1,
+            "straße",
+        )
+        .expect("straße compiles");
+        assert!(strasse.matches_source("STRASSE"));
+        assert!(strasse.mandatory_grams().contains(b"ass"));
+        assert!(strasse.mandatory_grams().contains(b"sse"));
+
+        // Character class ranges crossing uppercase/punctuation fold accurately.
+        let class_cross = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::MatchesRegex,
+            LongPatternProfileV1::UnicodeFoldV1,
+            "[A-_]",
+        )
+        .expect("[A-_] compiles under UnicodeFoldV1");
+        assert!(class_cross.matches_source("a"));
+        assert!(class_cross.matches_source("_"));
+        assert!(!class_cross.matches_source("0"));
+
+        let class_digits_upper = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::MatchesRegex,
+            LongPatternProfileV1::UnicodeFoldV1,
+            "^[0-Z]$",
+        )
+        .expect("^[0-Z]$ compiles");
+        assert!(class_digits_upper.matches_source("5"));
+        assert!(class_digits_upper.matches_source("z"));
+        assert!(!class_digits_upper.matches_source("_"));
     }
 }

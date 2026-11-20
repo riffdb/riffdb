@@ -3099,9 +3099,35 @@ impl<'a> Planner<'a> {
                     .iter()
                     .any(|term| term.direction.value != first.direction.value)
             });
+            // Physical Presence keys sort missing/null before present values
+            // (Forward = nulls first, Reverse = nulls last). Route queries whose
+            // explicit null placement opposes the index scan direction through
+            // PartitionSetIndex so nulls_first/nulls_last is enforced (F-156).
+            let has_non_native_null_placement = binding.order.iter().any(|term| {
+                let field_name = path_field(&term.path.value);
+                let present_only = field_name.is_some_and(|field_name| {
+                    comparisons.iter().any(|comparison| {
+                        comparison.field == field_name
+                            && comparison.operator
+                                == SourcePredicateOperator::Unary(UnaryOperator::IsNotNull)
+                    })
+                });
+                !present_only
+                    && matches!(
+                        (
+                            term.direction.value,
+                            term.null_placement
+                                .as_ref()
+                                .map(|placement| placement.value),
+                        ),
+                        (Direction::Ascending, Some(NullPlacement::Last))
+                            | (Direction::Descending, Some(NullPlacement::First))
+                    )
+            });
             if projected_table_source.is_none()
                 && (finite_partition_route
                     || non_partition_in_parameter.is_some()
+                    || has_non_native_null_placement
                     || (binding.cardinality.value == Cardinality::Many && has_mixed_binding_order))
             {
                 let route_maximum = if finite_partition_route {

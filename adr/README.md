@@ -404,6 +404,7 @@ record with no front matter.
 | [0369](0369-security-hardening-reactive-policies-secrets-sagas-and-mcp.md) | Security Hardening for Reactive Row Policies, Secret Non-Disclosure, Saga Least Privilege, In-Transaction Deploy Auth, and MCP Namespace Reservation | Accepted | guarantee |
 | [0370](0370-coordinator-and-route-stop-class-policy.md) | Coordinator and route stop-class policy for request-shaped and transient failures | Accepted | guarantee |
 | [0371](0371-event-routes-retention-pruning.md) | Reclaim EVENT_ROUTES rows during history retention pruning | Accepted | guarantee |
+| [0372](0372-migration-shim-vector-query-and-ir-semantics.md) | Migration forward-shim preservation, paginated vector evidence, null placement, regex semantics, and decision-arm IR derivation | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

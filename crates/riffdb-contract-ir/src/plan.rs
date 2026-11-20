@@ -4639,138 +4639,238 @@ const INDEX_ENTRY_V2_PARTITION_LENGTH_SEMANTIC_BYTES: usize = 4;
 const MAX_INDEX_ENTRY_V2_PARTITION_SEMANTIC_BYTES: usize =
     MAX_COMMAND_INDEX_DELTAS_V1 * (INDEX_ENTRY_V2_PARTITION_LENGTH_SEMANTIC_BYTES + MAX_KEY_BYTES);
 
+struct CommandEffectPath<'a> {
+    accessible_bindings: BTreeSet<BindingId>,
+    active_bindings: BTreeSet<BindingId>,
+    writes: BTreeMap<(BindingId, FieldId), ExprId>,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+fn collect_command_effect_paths<'a>(
+    bindings: &[BindingPlan],
+    instructions: &'a [Instruction],
+    decisions: &'a [CommandDecisionPlanV1],
+) -> Vec<CommandEffectPath<'a>> {
+    let record_writes =
+        |slice: &[Instruction], writes: &mut BTreeMap<(BindingId, FieldId), ExprId>| {
+            for instruction in slice {
+                match instruction {
+                    Instruction::SetField {
+                        binding,
+                        field,
+                        value,
+                        ..
+                    }
+                    | Instruction::SetEmbedding {
+                        binding,
+                        field,
+                        value,
+                        ..
+                    } => {
+                        writes.insert((*binding, *field), *value);
+                    }
+                    Instruction::Require { .. }
+                    | Instruction::WorkflowTransition { .. }
+                    | Instruction::WorkflowLease { .. }
+                    | Instruction::EmitEvent(_)
+                    | Instruction::Return(_) => {}
+                }
+            }
+        };
+
+    if decisions.is_empty() {
+        let all = bindings
+            .iter()
+            .map(BindingPlan::id)
+            .collect::<BTreeSet<_>>();
+        let mut writes = BTreeMap::new();
+        record_writes(instructions, &mut writes);
+        return vec![CommandEffectPath {
+            accessible_bindings: all.clone(),
+            active_bindings: all,
+            writes,
+            _marker: std::marker::PhantomData,
+        }];
+    }
+
+    let branch_local_all = decisions
+        .iter()
+        .flat_map(|decision| {
+            decision
+                .when_arms()
+                .iter()
+                .map(CommandDecisionArmV1::action)
+                .chain(std::iter::once(decision.else_action()))
+                .flat_map(|action| action.bindings().iter().copied())
+        })
+        .collect::<BTreeSet<_>>();
+    let shared_bindings = bindings
+        .iter()
+        .map(BindingPlan::id)
+        .filter(|id| !branch_local_all.contains(id))
+        .collect::<BTreeSet<_>>();
+
+    let mut paths = Vec::new();
+    for decision in decisions {
+        for action in decision
+            .when_arms()
+            .iter()
+            .map(CommandDecisionArmV1::action)
+            .chain(std::iter::once(decision.else_action()))
+        {
+            let CommandDecisionActionV1::Apply {
+                bindings: arm_bindings,
+                instructions: arm_instructions,
+            } = action
+            else {
+                continue;
+            };
+            let mut accessible = shared_bindings.clone();
+            accessible.extend(arm_bindings.iter().copied());
+            let mut writes = BTreeMap::new();
+            record_writes(instructions, &mut writes);
+            record_writes(arm_instructions.as_slice(), &mut writes);
+            paths.push(CommandEffectPath {
+                active_bindings: accessible.clone(),
+                accessible_bindings: accessible,
+                writes,
+                _marker: std::marker::PhantomData,
+            });
+        }
+    }
+    if paths.is_empty() {
+        let mut writes = BTreeMap::new();
+        record_writes(instructions, &mut writes);
+        paths.push(CommandEffectPath {
+            active_bindings: shared_bindings.clone(),
+            accessible_bindings: shared_bindings,
+            writes,
+            _marker: std::marker::PhantomData,
+        });
+    }
+    paths
+}
+
 fn derive_relationship_checks(
     expressions: &ExpressionArena,
     bindings: &[BindingPlan],
     instructions: &[Instruction],
+    decisions: &[CommandDecisionPlanV1],
     schema: &SchemaIr,
 ) -> Result<Vec<RelationshipCheckPlan>, IrValidationError> {
-    let writes = instructions
-        .iter()
-        .filter_map(|instruction| match instruction {
-            Instruction::SetField {
-                binding,
-                field,
-                value,
-                ..
-            } => Some(((*binding, *field), *value)),
-            Instruction::SetEmbedding {
-                binding,
-                field,
-                value,
-                ..
-            } => Some(((*binding, *field), *value)),
-            Instruction::Require { .. }
-            | Instruction::WorkflowTransition { .. }
-            | Instruction::WorkflowLease { .. }
-            | Instruction::EmitEvent(_)
-            | Instruction::Return(_) => None,
-        })
-        .collect::<BTreeMap<_, _>>();
+    let paths = collect_command_effect_paths(bindings, instructions, decisions);
     let mut checks = Vec::new();
-    for source_binding in bindings.iter().filter(|binding| {
-        matches!(
-            binding.mode(),
-            BindingMode::Create
-                | BindingMode::Mutate
-                | BindingMode::InitOrMutate
-                | BindingMode::ObserveOrInitialize
-        )
-    }) {
-        let source_entity = schema.entity(source_binding.entity_type()).ok_or(
-            IrValidationError::InvalidReference {
-                kind: "relationship source entity",
-            },
-        )?;
-        for relationship in schema
-            .relationships()
-            .iter()
-            .filter(|relationship| relationship.source_entity() == source_binding.entity_type())
-        {
-            let changes = matches!(
-                source_binding.mode(),
-                BindingMode::Create | BindingMode::InitOrMutate | BindingMode::ObserveOrInitialize
-            ) || relationship
-                .source_fields()
+    for path in &paths {
+        for source_binding in bindings.iter().filter(|binding| {
+            path.active_bindings.contains(&binding.id())
+                && matches!(
+                    binding.mode(),
+                    BindingMode::Create
+                        | BindingMode::Mutate
+                        | BindingMode::InitOrMutate
+                        | BindingMode::ObserveOrInitialize
+                )
+        }) {
+            let source_entity = schema.entity(source_binding.entity_type()).ok_or(
+                IrValidationError::InvalidReference {
+                    kind: "relationship source entity",
+                },
+            )?;
+            for relationship in schema
+                .relationships()
                 .iter()
-                .any(|field| writes.contains_key(&(source_binding.id(), *field)));
-            if !changes {
-                continue;
-            }
-            let resulting = relationship
-                .source_fields()
-                .iter()
-                .map(|field| {
-                    writes
-                        .get(&(source_binding.id(), *field))
-                        .copied()
-                        .or_else(|| {
-                            source_binding
-                                .initializer()
-                                .iter()
-                                .find(|initialized| initialized.field_id() == *field)
-                                .map(|initialized| initialized.expression())
-                        })
-                        .or_else(|| {
-                            source_entity
-                                .primary_key_fields()
-                                .iter()
-                                .position(|key| key == field)
-                                .and_then(|position| {
-                                    source_binding.key_expressions().get(position).copied()
-                                })
-                        })
-                })
-                .collect::<Option<Vec<_>>>()
-                .ok_or(IrValidationError::InvalidDependency {
-                    reason: "relationship target key is not statically visible",
-                })?;
-            let mut matching = None;
-            for target in bindings {
-                if target.id() >= source_binding.id()
-                    || !matches!(
-                        target.mode(),
-                        BindingMode::Read
-                            | BindingMode::Mutate
-                            | BindingMode::Create
-                            | BindingMode::InitOrMutate
-                            | BindingMode::ObserveOrInitialize
-                    )
-                    || target.entity_type() != relationship.target_entity()
-                    || target.key_expressions().len() != resulting.len()
-                {
+                .filter(|relationship| relationship.source_entity() == source_binding.entity_type())
+            {
+                let changes = matches!(
+                    source_binding.mode(),
+                    BindingMode::Create
+                        | BindingMode::InitOrMutate
+                        | BindingMode::ObserveOrInitialize
+                ) || relationship
+                    .source_fields()
+                    .iter()
+                    .any(|field| path.writes.contains_key(&(source_binding.id(), *field)));
+                if !changes {
                     continue;
                 }
-                let exact = target
-                    .key_expressions()
+                let resulting = relationship
+                    .source_fields()
                     .iter()
-                    .zip(&resulting)
-                    .map(|(left, right)| {
-                        expression_trees_equal(expressions, *left, expressions, *right)
+                    .map(|field| {
+                        path.writes
+                            .get(&(source_binding.id(), *field))
+                            .copied()
+                            .or_else(|| {
+                                source_binding
+                                    .initializer()
+                                    .iter()
+                                    .find(|initialized| initialized.field_id() == *field)
+                                    .map(|initialized| initialized.expression())
+                            })
+                            .or_else(|| {
+                                source_entity
+                                    .primary_key_fields()
+                                    .iter()
+                                    .position(|key| key == field)
+                                    .and_then(|position| {
+                                        source_binding.key_expressions().get(position).copied()
+                                    })
+                            })
                     })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .all(|equal| equal);
-                if exact {
-                    matching = Some(target.id());
-                    break;
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(IrValidationError::InvalidDependency {
+                        reason: "relationship target key is not statically visible",
+                    })?;
+                let mut matching = None;
+                for target in bindings {
+                    if !path.accessible_bindings.contains(&target.id())
+                        || target.id() >= source_binding.id()
+                        || !matches!(
+                            target.mode(),
+                            BindingMode::Read
+                                | BindingMode::Mutate
+                                | BindingMode::Create
+                                | BindingMode::InitOrMutate
+                                | BindingMode::ObserveOrInitialize
+                        )
+                        || target.entity_type() != relationship.target_entity()
+                        || target.key_expressions().len() != resulting.len()
+                    {
+                        continue;
+                    }
+                    let exact = target
+                        .key_expressions()
+                        .iter()
+                        .zip(&resulting)
+                        .map(|(left, right)| {
+                            expression_trees_equal(expressions, *left, expressions, *right)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                        .into_iter()
+                        .all(|equal| equal);
+                    if exact {
+                        matching = Some(target.id());
+                        break;
+                    }
                 }
+                let target_binding = matching.ok_or(IrValidationError::InvalidDependency {
+                    reason: "relationship change lacks dominating exact target binding",
+                })?;
+                checks.push(RelationshipCheckPlan {
+                    relationship_name: relationship.name().to_owned(),
+                    source_binding: source_binding.id(),
+                    target_binding,
+                });
             }
-            let target_binding = matching.ok_or(IrValidationError::InvalidDependency {
-                reason: "relationship change lacks dominating exact target binding",
-            })?;
-            checks.push(RelationshipCheckPlan {
-                relationship_name: relationship.name().to_owned(),
-                source_binding: source_binding.id(),
-                target_binding,
-            });
         }
     }
     checks.sort_unstable_by(|left, right| {
         left.source_binding
             .cmp(&right.source_binding)
             .then_with(|| left.relationship_name.cmp(&right.relationship_name))
+            .then_with(|| left.target_binding.cmp(&right.target_binding))
     });
+    checks.dedup();
     Ok(checks)
 }
 
@@ -4813,130 +4913,116 @@ fn derive_unique_conflicts(
     expressions: &ExpressionArena,
     bindings: &[BindingPlan],
     instructions: &[Instruction],
+    decisions: &[CommandDecisionPlanV1],
     schema: &SchemaIr,
 ) -> Result<Vec<UniqueConflictPlan>, IrValidationError> {
-    let writes = instructions
-        .iter()
-        .filter_map(|instruction| match instruction {
-            Instruction::SetField {
-                binding,
-                field,
-                value,
-                ..
-            } => Some(((*binding, *field), *value)),
-            Instruction::SetEmbedding {
-                binding,
-                field,
-                value,
-                ..
-            } => Some(((*binding, *field), *value)),
-            Instruction::Require { .. }
-            | Instruction::WorkflowTransition { .. }
-            | Instruction::WorkflowLease { .. }
-            | Instruction::EmitEvent(_)
-            | Instruction::Return(_) => None,
-        })
-        .collect::<BTreeMap<_, _>>();
+    let paths = collect_command_effect_paths(bindings, instructions, decisions);
     let mut conflicts = Vec::new();
-    for binding in bindings.iter().filter(|binding| {
-        matches!(
-            binding.mode(),
-            BindingMode::Create
-                | BindingMode::Mutate
-                | BindingMode::InitOrMutate
-                | BindingMode::ObserveOrInitialize
-        )
-    }) {
-        let entity =
-            schema
-                .entity(binding.entity_type())
-                .ok_or(IrValidationError::InvalidReference {
+    for path in &paths {
+        for binding in bindings.iter().filter(|binding| {
+            path.active_bindings.contains(&binding.id())
+                && matches!(
+                    binding.mode(),
+                    BindingMode::Create
+                        | BindingMode::Mutate
+                        | BindingMode::InitOrMutate
+                        | BindingMode::ObserveOrInitialize
+                )
+        }) {
+            let entity = schema.entity(binding.entity_type()).ok_or(
+                IrValidationError::InvalidReference {
                     kind: "unique conflict source entity",
-                })?;
-        let aggregate = schema.aggregate_for_entity(entity.id()).ok_or(
-            IrValidationError::InvalidReference {
-                kind: "unique conflict aggregate",
-            },
-        )?;
-        for unique in schema
-            .unique_keys()
-            .iter()
-            .filter(|unique| unique.source_entity() == entity.id())
-        {
-            let changes = matches!(
-                binding.mode(),
-                BindingMode::Create | BindingMode::InitOrMutate | BindingMode::ObserveOrInitialize
-            ) || unique
-                .fields()
-                .iter()
-                .any(|field| writes.contains_key(&(binding.id(), *field)));
-            if !changes {
-                continue;
-            }
-            let resulting = unique
-                .fields()
-                .iter()
-                .map(|field| {
-                    writes
-                        .get(&(binding.id(), *field))
-                        .copied()
-                        .or_else(|| {
-                            binding
-                                .initializer()
-                                .iter()
-                                .find(|initialized| initialized.field_id() == *field)
-                                .map(|initialized| initialized.expression())
-                        })
-                        .or_else(|| {
-                            entity
-                                .primary_key_fields()
-                                .iter()
-                                .position(|key| key == field)
-                                .and_then(|position| {
-                                    binding.key_expressions().get(position).copied()
-                                })
-                        })
-                })
-                .collect::<Option<Vec<_>>>()
-                .ok_or(IrValidationError::InvalidDependency {
-                    reason: "unique conflict value is not statically visible",
-                })?;
-            let index = entity
-                .indexes()
-                .iter()
-                .find(|index| index.id() == unique.index_id())
-                .ok_or(IrValidationError::InvalidReference {
-                    kind: "unique conflict backing index",
-                })?;
-            let conflict_schema = KeySchema::new(
-                KeyPurpose::Conflict(aggregate.id()),
-                index.key_schema().components().to_vec(),
+                },
             )?;
-            for (expression, component) in resulting.iter().zip(conflict_schema.components()) {
-                if expressions
-                    .get(*expression)
-                    .is_none_or(|node| node.result_type() != component.value_type())
-                    || !expressions.dependencies(*expression)?.is_input_computable()
-                {
-                    return Err(IrValidationError::InvalidDependency {
-                        reason: "unique conflict value is not input-computable",
-                    });
+            let aggregate = schema.aggregate_for_entity(entity.id()).ok_or(
+                IrValidationError::InvalidReference {
+                    kind: "unique conflict aggregate",
+                },
+            )?;
+            for unique in schema
+                .unique_keys()
+                .iter()
+                .filter(|unique| unique.source_entity() == entity.id())
+            {
+                let changes = matches!(
+                    binding.mode(),
+                    BindingMode::Create
+                        | BindingMode::InitOrMutate
+                        | BindingMode::ObserveOrInitialize
+                ) || unique
+                    .fields()
+                    .iter()
+                    .any(|field| path.writes.contains_key(&(binding.id(), *field)));
+                if !changes {
+                    continue;
                 }
+                let resulting = unique
+                    .fields()
+                    .iter()
+                    .map(|field| {
+                        path.writes
+                            .get(&(binding.id(), *field))
+                            .copied()
+                            .or_else(|| {
+                                binding
+                                    .initializer()
+                                    .iter()
+                                    .find(|initialized| initialized.field_id() == *field)
+                                    .map(|initialized| initialized.expression())
+                            })
+                            .or_else(|| {
+                                entity
+                                    .primary_key_fields()
+                                    .iter()
+                                    .position(|key| key == field)
+                                    .and_then(|position| {
+                                        binding.key_expressions().get(position).copied()
+                                    })
+                            })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(IrValidationError::InvalidDependency {
+                        reason: "unique conflict value is not statically visible",
+                    })?;
+                let index = entity
+                    .indexes()
+                    .iter()
+                    .find(|index| index.id() == unique.index_id())
+                    .ok_or(IrValidationError::InvalidReference {
+                        kind: "unique conflict backing index",
+                    })?;
+                let conflict_schema = KeySchema::new(
+                    KeyPurpose::Conflict(aggregate.id()),
+                    index.key_schema().components().to_vec(),
+                )?;
+                for (expression, component) in resulting.iter().zip(conflict_schema.components()) {
+                    if expressions
+                        .get(*expression)
+                        .is_none_or(|node| node.result_type() != component.value_type())
+                        || !expressions.dependencies(*expression)?.is_input_computable()
+                    {
+                        return Err(IrValidationError::InvalidDependency {
+                            reason: "unique conflict value is not input-computable",
+                        });
+                    }
+                }
+                conflicts.push(UniqueConflictPlan {
+                    unique_name: unique.name().to_owned(),
+                    index_id: unique.index_id(),
+                    source_binding: binding.id(),
+                    schema: conflict_schema,
+                    expressions: resulting,
+                });
             }
-            conflicts.push(UniqueConflictPlan {
-                unique_name: unique.name().to_owned(),
-                index_id: unique.index_id(),
-                source_binding: binding.id(),
-                schema: conflict_schema,
-                expressions: resulting,
-            });
         }
     }
     conflicts.sort_unstable_by(|left, right| {
         left.source_binding
             .cmp(&right.source_binding)
             .then_with(|| left.index_id.cmp(&right.index_id))
+            .then_with(|| left.expressions.cmp(&right.expressions))
     });
+    conflicts.dedup();
     checked_len(
         "command unique conflict derivations",
         conflicts.len(),

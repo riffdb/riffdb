@@ -63,60 +63,125 @@ pub(super) fn execute(
     } else {
         0
     };
-    let target = riffdb_query_executor::VectorInspectionTargetV1::new(
-        request.lineage().clone(),
-        request.partition().clone(),
-        request.entity(),
-        request.field(),
-        None,
-        std::num::NonZeroU16::new(500).expect("fixed inspection bound is nonzero"),
-    );
-    let evidence = riffdb_query_executor::QueryExecutionPort::inspect_vector_evidence(
-        executor,
-        &target,
-        request.row_policy().map(|policy| policy.as_ref()),
-    )
-    .map_err(map_vector_execution_error)?;
+    let candidate_ceiling =
+        production_vector_candidate_ceiling(observation.definition(), request.field());
+    let page_limit = std::num::NonZeroU16::new(500).expect("fixed inspection bound is nonzero");
+    let max_pages = candidate_ceiling
+        .div_ceil(usize::from(page_limit.get()))
+        .max(1);
+    let mut after: Option<EntityKey> = None;
+    let mut evidence_frontier: Option<CommitSequence> = None;
+    let mut total_stale_entities: u64 = 0;
+    let mut all_candidates = BTreeSet::new();
+    let mut current = BTreeSet::new();
+    let mut retained_evidences = Vec::new();
+    let mut saw_policy_admission = false;
+    let mut reached_exact_end = false;
+
+    for _ in 0..max_pages {
+        let target = riffdb_query_executor::VectorInspectionTargetV1::new(
+            request.lineage().clone(),
+            request.partition().clone(),
+            request.entity(),
+            request.field(),
+            after.take(),
+            page_limit,
+        );
+        let evidence = riffdb_query_executor::QueryExecutionPort::inspect_vector_evidence(
+            executor,
+            &target,
+            request.row_policy().map(|policy| policy.as_ref()),
+        )
+        .map_err(map_vector_execution_error)?;
+        let Some(page_frontier) = evidence.frontier() else {
+            return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+        };
+        if let Some(expected) = evidence_frontier {
+            if page_frontier != expected {
+                // Fail closed if an authoritative commit advanced between pages
+                // so we never mix evidence across snapshots.
+                return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+            }
+        } else {
+            evidence_frontier = Some(page_frontier);
+        }
+        total_stale_entities = total_stale_entities.saturating_add(evidence.stale_entities());
+        let mut page_keys = BTreeSet::new();
+        for candidate in evidence.candidates() {
+            let key = candidate.entity_key().clone();
+            page_keys.insert(key.clone());
+            all_candidates.insert(key.clone());
+            if candidate
+                .embedding_write()
+                .is_some_and(|(_, metadata)| metadata == request.current_model())
+            {
+                current.insert(key);
+            }
+        }
+        if let Some(admission) = evidence.admission() {
+            if !admission.covers(request.entity(), &page_keys) {
+                return Err(VectorProjectionPortError::Integrity);
+            }
+            saw_policy_admission = true;
+        } else if saw_policy_admission || request.row_policy().is_some() {
+            return Err(VectorProjectionPortError::Integrity);
+        }
+        let exact_end = evidence.exact_end();
+        let next_cursor = evidence.continuation().cloned();
+        if saw_policy_admission {
+            retained_evidences.push(evidence);
+        }
+        if all_candidates.len() > candidate_ceiling {
+            return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+        }
+        if exact_end {
+            reached_exact_end = true;
+            break;
+        }
+        let Some(next) = next_cursor else {
+            return Err(VectorProjectionPortError::Integrity);
+        };
+        after = Some(next);
+    }
+
+    let Some(evidence_head) = evidence_frontier else {
+        return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+    };
+    if evidence_head < epoch {
+        return Err(VectorProjectionPortError::Integrity);
+    }
+    let effective_lag_commits =
+        observed_lag_commits.max(evidence_head.get().saturating_sub(epoch.get()));
+    let effective_lag_ms = if request.max_lag_ms().is_some() {
+        observed_lag_ms.max(trusted_commit_lag_ms(storage, epoch, evidence_head)?)
+    } else {
+        0
+    };
+    let allows_lag = request.max_lag_commits().is_some() || request.max_lag_ms().is_some();
     let staleness = riffdb_columnar::VectorStalenessThresholdsV1 {
         stale_entity_threshold: request.stale_entity_threshold(),
         max_lag_commits: request.max_lag_commits(),
         max_lag_ms: request.max_lag_ms(),
     };
-    if !evidence.exact_end()
-        || evidence.frontier() != Some(epoch)
+    if !reached_exact_end
+        || (!allows_lag && evidence_head != epoch)
         || !staleness.is_satisfied(
-            evidence.stale_entities(),
-            observed_lag_commits,
-            observed_lag_ms,
+            total_stale_entities,
+            effective_lag_commits,
+            effective_lag_ms,
         )
     {
         return Err(VectorProjectionPortError::FreshnessUnsatisfied);
     }
-    let candidates = evidence
-        .candidates()
+    let policy_pages = retained_evidences
         .iter()
-        .map(|candidate| candidate.entity_key().clone())
-        .collect::<BTreeSet<_>>();
-    if let Some(admission) = evidence.admission()
-        && !admission.covers(request.entity(), &candidates)
-    {
-        return Err(VectorProjectionPortError::Integrity);
-    }
-    let current = evidence
-        .candidates()
-        .iter()
-        .filter(|candidate| {
-            candidate
-                .embedding_write()
-                .is_some_and(|(_, metadata)| metadata == request.current_model())
-        })
-        .map(|candidate| candidate.entity_key().clone())
-        .collect::<BTreeSet<_>>();
+        .filter_map(|evidence| evidence.admission())
+        .collect::<Vec<_>>();
     let mut admission = ProductionVectorAdmission {
         entity: request.entity(),
         key_schema: observation.definition().primary_key_schema(),
         current,
-        policy: evidence.admission(),
+        policy_pages: saw_policy_admission.then_some(policy_pages.as_slice()),
     };
     let nearest_request = NearestQueryRequest {
         org_scope: request.partition_value().clone(),
@@ -126,10 +191,7 @@ pub(super) fn execute(
         metric: request.metric(),
         predicates: request.predicates().to_vec(),
         budget: QueryBudget {
-            max_scanned_rows: production_vector_candidate_ceiling(
-                observation.definition(),
-                request.field(),
-            ),
+            max_scanned_rows: candidate_ceiling,
             max_group_cardinality: 1,
         },
     };

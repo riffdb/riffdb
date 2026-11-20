@@ -296,3 +296,11 @@ directory capability of the captured authoritative source. A completed directory
 stays usable across that derived-only write. A Pending directory remains Pending
 and cannot establish command absence; replay does not manufacture completion or
 replace the required startup validation.
+
+## Operational scale ceilings (v0.2.x)
+
+Single-stream follower bootstrap currently operates within a 15-minute stream
+budget and a hard ceiling of 268,435,456 (`2^28`) transferred rows per bootstrap
+session. Deployments approaching those limits should seed followers from a
+verified backup or run online history retention before bootstrapping new
+followers; resumable multi-stream bootstrap V2 is tracked as follow-up work.

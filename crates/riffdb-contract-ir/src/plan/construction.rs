@@ -434,13 +434,15 @@ impl CommandPlan {
         let relationship_checks = derive_relationship_checks(
             &expressions,
             &bindings,
-            &union_instructions,
+            &instructions,
+            &decisions,
             contract_schema,
         )?;
         let unique_conflicts = derive_unique_conflicts(
             &expressions,
             &bindings,
-            &union_instructions,
+            &instructions,
+            &decisions,
             contract_schema,
         )?;
         if let Some(expansion) = collection_expansion.as_ref() {
@@ -655,6 +657,7 @@ fn source_decision_stream_clone_bound(
 // borrows canonical semantic values; it does not reimplement the validators.
 fn source_derived_command_outputs_bound(
     bindings: &[BindingPlan],
+    decisions: &[CommandDecisionPlanV1],
     schema: &SchemaIr,
 ) -> Result<(u64, u64), riffdb_types::exact_provider_budget_v1::BudgetUnavailable> {
     use crate::bundle::source_decode_sink::{
@@ -667,7 +670,35 @@ fn source_derived_command_outputs_bound(
     let mut relationships = 0usize;
     let mut uniques = 0usize;
     let mut maximum_mode_clone = 0u64;
+    let branch_local = decisions
+        .iter()
+        .flat_map(|decision| {
+            decision
+                .when_arms()
+                .iter()
+                .map(CommandDecisionArmV1::action)
+                .chain(std::iter::once(decision.else_action()))
+                .flat_map(|action| action.bindings().iter().copied())
+        })
+        .collect::<BTreeSet<_>>();
+    let apply_paths = decisions
+        .iter()
+        .flat_map(|decision| {
+            decision
+                .when_arms()
+                .iter()
+                .map(CommandDecisionArmV1::action)
+                .chain(std::iter::once(decision.else_action()))
+        })
+        .filter(|action| matches!(action, CommandDecisionActionV1::Apply { .. }))
+        .count()
+        .max(1);
     for binding in bindings {
+        let path_multiplicity = if branch_local.contains(&binding.id) {
+            1
+        } else {
+            apply_paths
+        };
         if binding.mode != BindingMode::Read
             && let Some(policy) = schema.delete_policy(binding.entity_type)
         {
@@ -697,10 +728,15 @@ fn source_derived_command_outputs_bound(
             .iter()
             .filter(|value| value.source_entity() == binding.entity_type)
         {
-            relationships = relationships.checked_add(1).ok_or(BudgetUnavailable)?;
+            relationships = relationships
+                .checked_add(path_multiplicity)
+                .ok_or(BudgetUnavailable)?;
+            let per_entry = source_fixed_vector_bound::<u8>(relationship.name().len())?;
             retained = add(
                 retained,
-                source_fixed_vector_bound::<u8>(relationship.name().len())?,
+                per_entry
+                    .checked_mul(u64::try_from(path_multiplicity).map_err(|_| BudgetUnavailable)?)
+                    .ok_or(BudgetUnavailable)?,
             )?;
         }
         let Some(entity) = schema.entity(binding.entity_type) else {
@@ -720,20 +756,19 @@ fn source_derived_command_outputs_bound(
             else {
                 continue;
             };
-            uniques = uniques.checked_add(1).ok_or(BudgetUnavailable)?;
-            retained = add(
-                retained,
-                source_fixed_vector_bound::<u8>(unique.name().len())?,
-            )?;
+            uniques = uniques
+                .checked_add(path_multiplicity)
+                .ok_or(BudgetUnavailable)?;
+            let mut per_entry = source_fixed_vector_bound::<u8>(unique.name().len())?;
             // collect::<Option<Vec<_>>>() can grow geometrically; unlike an
             // exact-capacity clone, pricing only fields.len() is insufficient.
-            retained = add(
-                retained,
+            per_entry = add(
+                per_entry,
                 source_growing_vector_bound::<ExprId>(unique.fields().len())?,
             )?;
             let components = index.key_schema().components();
-            retained = add(
-                retained,
+            per_entry = add(
+                per_entry,
                 source_fixed_vector_bound::<crate::KeyComponentSchema>(components.len())?,
             )?;
             for component in components {
@@ -741,11 +776,17 @@ fn source_derived_command_outputs_bound(
                 // authoritative scalars, so ValueType here owns no nested Box.
                 // KeySchema::new receives components only, not the index's
                 // separately boxed entity-key suffix.
-                retained = add(
-                    retained,
+                per_entry = add(
+                    per_entry,
                     source_fixed_vector_bound::<EnumVariantId>(component.enum_variants().len())?,
                 )?;
             }
+            retained = add(
+                retained,
+                per_entry
+                    .checked_mul(u64::try_from(path_multiplicity).map_err(|_| BudgetUnavailable)?)
+                    .ok_or(BudgetUnavailable)?,
+            )?;
         }
     }
     retained = add(
@@ -1566,7 +1607,7 @@ fn source_command_constructor_heap_bound(
     use riffdb_types::exact_provider_budget_v1::BudgetUnavailable;
     let add = |left: u64, right: u64| left.checked_add(right).ok_or(BudgetUnavailable);
     let (mut retained, maximum_mode_clone) =
-        source_derived_command_outputs_bound(bindings, schema)?;
+        source_derived_command_outputs_bound(bindings, decisions, schema)?;
     retained = add(
         retained,
         riffdb_types::OwnedCapacityLifecycleV1::control_allocation_upper_bound()

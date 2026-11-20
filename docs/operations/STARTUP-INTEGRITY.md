@@ -426,3 +426,12 @@ add operator tuning or weaken recovery checks.
 If a journal flush left an incomplete tail, recovery clears the discarded
 suffix before reusing that extent position. A frame with a current footer
 and a failed checksum still prevents startup.
+
+## Complete-walk scale ceilings (v0.2.x)
+
+Complete structural validation (background and offline scrubs) keeps
+cross-table reference sets in memory during a full walk, which bounds practical
+single-pass complete walks to roughly 10 million retained commands per database
+under standard host memory budgets. Configure online history retention to keep
+the retained command window bounded; disk-spilling complete validation is
+tracked as follow-up work.

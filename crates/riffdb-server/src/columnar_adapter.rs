@@ -2137,7 +2137,7 @@ struct ProductionVectorAdmission<'a> {
     entity: riffdb_types::EntityTypeId,
     key_schema: &'a riffdb_contract_ir::KeySchema,
     current: BTreeSet<EntityKey>,
-    policy: Option<&'a riffdb_policy::AuthorizedProjectedRowAdmissionV1>,
+    policy_pages: Option<&'a [&'a riffdb_policy::AuthorizedProjectedRowAdmissionV1]>,
 }
 
 impl NearestCandidateAdmission for ProductionVectorAdmission<'_> {
@@ -2151,7 +2151,10 @@ impl NearestCandidateAdmission for ProductionVectorAdmission<'_> {
             .key_schema
             .encode_entity(candidate.primary_key())
             .map_err(|_| ())?;
-        Ok(self.current.contains(&key) && self.policy.is_none_or(|policy| policy.admits(&key)))
+        Ok(self.current.contains(&key)
+            && self
+                .policy_pages
+                .is_none_or(|pages| pages.iter().any(|policy| policy.admits(&key))))
     }
 }
 
