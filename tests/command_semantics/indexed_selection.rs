@@ -309,7 +309,7 @@ fn uncertain_selection_commit_resolves_identity_before_another_allocation() {
         .wait_for_exact_locator_fixture_completion()
         .expect("complete the exact reopened fixture source");
     let preparation = prepare(&database, &ports, "Allocate", 101, 101, 0, 1);
-    let coordinator = start_coordinator(
+    let coordinator = super::start_sync_coordinator(
         ports,
         Arc::new(FixedAdmissionClock::new(command_timestamp())),
         Arc::new(IncrementingProvenanceSource::new(100)),
@@ -597,11 +597,11 @@ fn selection_process_crash_recovers_atomic_effects_and_exact_replay() {
         };
         let controller = if std::env::var(CHILD_PHASE).expect("phase") == "before" {
             RedbTestController::abort_before_commit(
-                riffdb_storage_redb::RedbTestOperation::CommandBatch,
+                riffdb_storage_redb::RedbTestOperation::CommandEpochTail,
             )
         } else {
             RedbTestController::abort_after_commit(
-                riffdb_storage_redb::RedbTestOperation::CommandBatch,
+                riffdb_storage_redb::RedbTestOperation::CommandEpochTail,
             )
         };
         let ports = database.open_with_controller(controller);

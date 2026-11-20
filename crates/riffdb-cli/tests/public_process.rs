@@ -341,10 +341,52 @@ impl Binaries {
     }
 }
 
+fn resolve_riffdbd_binary() -> TestResult<PathBuf> {
+    if let Ok(path) = std::env::var(SERVER_ENV) {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let cli = PathBuf::from(env!("CARGO_BIN_EXE_riffdb"));
+    if let Some(sibling) = cli.parent().map(|dir| dir.join("riffdbd"))
+        && sibling.is_file()
+    {
+        return Ok(sibling);
+    }
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("failed to locate workspace root")?;
+    let target_dir = workspace_root.join("target/public-process-riffdbd");
+    let status = Command::new(env!("CARGO"))
+        .current_dir(workspace_root)
+        .args([
+            "build",
+            "--locked",
+            "--quiet",
+            "-p",
+            "riffdb-server",
+            "--bin",
+            "riffdbd",
+            "--target-dir",
+        ])
+        .arg(&target_dir)
+        .status()?;
+    if !status.success() {
+        return Err(format!("cargo build riffdbd failed with {status}").into());
+    }
+    let built = target_dir.join("debug").join("riffdbd");
+    if built.is_file() {
+        Ok(built)
+    } else {
+        Err(format!("expected riffdbd binary at {}", built.display()).into())
+    }
+}
+
 #[test]
-#[ignore = "requires RIFFDB_TEST_RIFFDBD_BIN"]
 fn capability_json_canonicalizes_permissions_for_bootstrap_and_create() -> TestResult<()> {
-    let mut harness = Harness::start(&required_binary(SERVER_ENV)?)?;
+    let mut harness = Harness::start(&resolve_riffdbd_binary()?)?;
     assert_status(
         &harness
             .bootstrap_and_deploy_with_request(&scrambled_permissions(&bootstrap_request())?)?,
@@ -361,9 +403,8 @@ fn capability_json_canonicalizes_permissions_for_bootstrap_and_create() -> TestR
 
 // req: REP-001
 #[test]
-#[ignore = "requires RIFFDB_TEST_RIFFDBD_BIN"]
 fn operator_status_reports_database_and_leadership_identity() -> TestResult<()> {
-    let mut harness = Harness::start(&required_binary(SERVER_ENV)?)?;
+    let mut harness = Harness::start(&resolve_riffdbd_binary()?)?;
     harness.bootstrap_and_deploy()?;
     let health = harness.authenticated(&["server", "health"])?;
     let status = harness.authenticated(&["follower", "status"])?;

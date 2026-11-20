@@ -70,7 +70,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[test]
-#[ignore = "spawns the real riffdbd process and atomically replaces a staged database"]
 fn accepted_migration_recovers_to_one_fully_validated_successor() -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;
     let database = temporary.path().join("riffdb.redb");
@@ -222,7 +221,6 @@ fn accepted_migration_recovers_to_one_fully_validated_successor() -> TestResult<
 }
 
 #[test]
-#[ignore = "spawns the real riffdbd process and proves preflight failure reopens the predecessor"]
 fn artifact_mismatch_fails_closed_and_restores_predecessor_readiness() -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;
     let database = temporary.path().join("riffdb.redb");
@@ -314,7 +312,6 @@ fn artifact_mismatch_fails_closed_and_restores_predecessor_readiness() -> TestRe
 }
 
 #[test]
-#[ignore = "spawns the real riffdbd process and automatically restores a failed publication"]
 fn invalid_published_successor_rolls_back_before_readiness() -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;
     let database = temporary.path().join("riffdb.redb");

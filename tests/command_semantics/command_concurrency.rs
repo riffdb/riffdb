@@ -32,7 +32,7 @@ use support::{
     IncrementingProvenanceSource, PanickingApplicationCommitNotifications,
     RecordingApplicationCommitNotifications, UniqueUserDatabase, command_timestamp, runtime,
     start_coordinator_with_notifications, start_group_coordinator_with_commit_telemetry,
-    start_group_coordinator_with_notifications,
+    start_group_coordinator_with_notifications, start_sync_coordinator_with_notifications,
 };
 
 const CROSS_AGGREGATE_WITH_DYNAMIC_CONFLICT: &str = r"
@@ -1120,7 +1120,7 @@ fn hardened_audited_group_stays_direct_and_keeps_independent_results() {
     let admission_clock = Arc::new(admission_clock);
     let provenance_source = Arc::new(IncrementingProvenanceSource::new(0xa1));
     let notifications = Arc::new(RecordingApplicationCommitNotifications::default());
-    let coordinator = start_coordinator_with_notifications(
+    let coordinator = start_sync_coordinator_with_notifications(
         ports,
         Arc::clone(&admission_clock),
         provenance_source,

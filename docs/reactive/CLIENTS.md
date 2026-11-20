@@ -80,7 +80,8 @@ Generated watch methods return the closed `Snapshot`, `Patch`, `Reset`,
 - Replace local state with a `Snapshot` or `Reset` result.
 - Apply every operation in one `Patch` atomically to the named result field.
 - Persist the cursor after the corresponding state update is durable.
-- Advance only cursor and frontier on `Checkpoint`.
+- Update cursor and frontier on `Checkpoint` (idle keepalive checkpoints retain
+  the previous frontier).
 - Clear all retained result state and stop on `Terminal`.
 
 Cursors are opaque evidence, not authority. Rust persists their bytes without

@@ -2645,6 +2645,40 @@ where
         admission_clock,
         provenance_source,
         notifications,
+        CoordinatorDurability::Group,
+    )
+}
+
+pub(crate) fn start_sync_coordinator<P>(
+    ports: RedbOperationalPorts,
+    admission_clock: Arc<FixedAdmissionClock>,
+    provenance_source: Arc<P>,
+) -> RunningCommandCoordinator
+where
+    P: ProvenanceIdSource + 'static,
+{
+    start_sync_coordinator_with_notifications(
+        ports,
+        admission_clock,
+        provenance_source,
+        Arc::new(DiscardApplicationCommitNotifications),
+    )
+}
+
+pub(crate) fn start_sync_coordinator_with_notifications<P>(
+    ports: RedbOperationalPorts,
+    admission_clock: Arc<FixedAdmissionClock>,
+    provenance_source: Arc<P>,
+    notifications: Arc<dyn ApplicationCommitNotificationSink>,
+) -> RunningCommandCoordinator
+where
+    P: ProvenanceIdSource + 'static,
+{
+    start_coordinator_with_durability(
+        ports,
+        admission_clock,
+        provenance_source,
+        notifications,
         CoordinatorDurability::Sync,
     )
 }

@@ -345,11 +345,15 @@ to a different backup or history incarnation. Use a new directory for a new base
 
 Collection runs independently of command acknowledgement and the write gate.
 Each collector buffers at most one uncertain frame and retries those exact bytes
-up to three attempts. A missing or invalid backup, unavailable startup sink,
-pruned history gap, changed lineage, or exhausted append retries stops that
-collector with a redacted diagnostic. It does not stop primary writes. Correct
-the cause and restart the database to revalidate and resume. Shutdown joins all
-collectors before closing storage. The `0.2.x` release supports local filesystem sinks;
+up to three attempts. Transient runtime sink unavailability keeps primary writes
+available, fences online retention at the last confirmed archive sequence,
+reports degraded collector status, and retries with bounded exponential backoff
+(1 s up to 60 s) so collection resumes automatically when the sink returns. A
+missing or invalid backup, unavailable startup sink, pruned history gap, changed
+lineage, or permanent integrity fault stops that collector with a redacted
+diagnostic without stopping primary writes; correct the cause and restart or
+re-seed from a fresh backup to resume. Shutdown joins all collectors before
+closing storage. The `0.2.x` release supports local filesystem sinks;
 `operator_managed` encryption must be supplied outside RiffDB.
 See [Backup and Restore](backup-restore.md).
 

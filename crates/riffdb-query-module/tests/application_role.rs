@@ -761,7 +761,7 @@ reactive DocActivity version 1 {
     )
     .expect("compile reactive");
 
-    let role_manifest = |row_policies: &str| {
+    let role_manifest_with = |event_streams: &str, watch_queries: &str, row_policies: &str| {
         format!(
             r#"{{
   "schema": "riffdb.application-source/v6",
@@ -778,8 +778,8 @@ reactive DocActivity version 1 {
       "tenant_scope": "global",
       "commands": ["UpdateDocSaga"],
       "queries": [],
-      "event_streams": ["DocEvents"],
-      "watch_queries": ["DocWatch"],
+      "event_streams": {event_streams},
+      "watch_queries": {watch_queries},
       "agent_subscriptions": [],
       "row_policies": {row_policies}
     }}
@@ -788,26 +788,41 @@ reactive DocActivity version 1 {
 }}"#
         )
     };
+    let role_manifest = |row_policies: &str| {
+        role_manifest_with(r#"["DocEvents"]"#, r#"["DocWatch"]"#, row_policies)
+    };
 
-    // F-164: omitting row_policies MUST fail closed with PolicyCoverage.
-    let missing_manifest = ApplicationSourceManifest::parse(&role_manifest("[]"))
-        .expect("parse missing")
-        .exact_manifest_v2(
+    // F-164: omitting row_policies MUST fail closed with PolicyCoverage for
+    // event_streams-only, watch_queries-only, and combined reactive roles.
+    for (label, events, watches) in [
+        ("event_streams-only", r#"["DocEvents"]"#, "[]"),
+        ("watch_queries-only", "[]", r#"["DocWatch"]"#),
+        ("combined", r#"["DocEvents"]"#, r#"["DocWatch"]"#),
+    ] {
+        let missing_manifest =
+            ApplicationSourceManifest::parse(&role_manifest_with(events, watches, "[]"))
+                .expect("parse missing")
+                .exact_manifest_v2(
+                    &contract,
+                    std::slice::from_ref(&query_module),
+                    std::slice::from_ref(&reactive_module),
+                )
+                .expect("exact manifest");
+        let err = riffdb_query_module::compile_application_role_v2(
+            &missing_manifest,
+            "DocWorker",
+            None,
             &contract,
             std::slice::from_ref(&query_module),
             std::slice::from_ref(&reactive_module),
         )
-        .expect("exact manifest");
-    let err = riffdb_query_module::compile_application_role_v2(
-        &missing_manifest,
-        "DocWorker",
-        None,
-        &contract,
-        std::slice::from_ref(&query_module),
-        std::slice::from_ref(&reactive_module),
-    )
-    .expect_err("reactive role without row_policies must fail closed (F-164)");
-    assert_eq!(err.kind(), ApplicationRoleErrorKind::PolicyCoverage);
+        .expect_err("reactive role without row_policies must fail closed (F-164)");
+        assert_eq!(
+            err.kind(),
+            ApplicationRoleErrorKind::PolicyCoverage,
+            "expected PolicyCoverage for {label} reactive role without row_policies"
+        );
+    }
 
     // With DocumentAccess declared, role compiles and grants ExecuteSaga WITHOUT InvokeCommand (D-13).
     let valid_manifest = ApplicationSourceManifest::parse(&role_manifest(r#"["DocumentAccess"]"#))

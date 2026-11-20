@@ -430,9 +430,10 @@ faults or a history gap already pruned from the source stop the collector;
 monitor the redacted `riffdb-archive-v1` diagnostics and re-seed from a fresh
 full backup after correcting a permanent gap. The live sink-loss acceptance case
 withdraws the archive directory after confirmed collection, checks that primary
-writes still succeed after the collector stops, then restores only the confirmed
-prefix after the directory is returned. This proves write availability and prefix
-recovery for that failure; acknowledgement latency is measured separately.
+writes still succeed after the collector reports sink unavailability (degraded
+backoff), then restores only the confirmed prefix after the directory is
+returned. This proves write availability and prefix recovery for that failure;
+acknowledgement latency is measured separately.
 
 Filesystem archive files are immutable. The collector may publish `CURRENT`
 as a checked hard link to the durable manifest, retaining the same selector

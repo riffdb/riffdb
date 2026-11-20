@@ -269,7 +269,7 @@ async fn scenario(
         process
             .wait_for_readiness("riffdb-archive-failed-v1\tclass=sink-unavailable", TIMEOUT)
             .unwrap();
-        // A further acknowledged write proves the stopped collector is not a write gate.
+        // A further acknowledged write proves the degraded collector is not a write gate.
         workload::allocate(&mut client, &writer, 5).await;
         assert_ne!(workload::entity(&mut client, &writer).await, entity_third);
         5

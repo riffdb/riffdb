@@ -989,6 +989,40 @@ fn proven_storage_audit_failure_stops_before_completion_and_rejects_queued_work(
 
 #[test]
 fn transient_unavailable_audit_append_keeps_coordinator_accepting() {
+    struct FailOnceRepository {
+        probe: Probe,
+        entered: std_mpsc::SyncSender<()>,
+        release: Option<std_mpsc::Receiver<()>>,
+        error: Option<StorageError>,
+    }
+
+    impl ServiceAuditAppendRepository for FailOnceRepository {
+        fn append_service_audit(
+            &mut self,
+            intent: &ServiceAuditAppendIntentV1,
+        ) -> Result<ServiceAuditAppendResult, StorageError> {
+            self.probe.calls.fetch_add(1, Ordering::Relaxed);
+            self.probe
+                .intents
+                .lock()
+                .expect("intent probe")
+                .push(intent.clone());
+            if let Some(release) = self.release.take() {
+                self.entered.send(()).expect("report failed append entry");
+                release.recv().expect("release failed append");
+            }
+            if let Some(error) = self.error.take() {
+                return Err(error);
+            }
+            Ok(ServiceAuditAppendResult::Appended(
+                StoredServiceAuditRecordV1::from_intent(
+                    AdministrationSequence::new(1).expect("nonzero sequence"),
+                    intent,
+                ),
+            ))
+        }
+    }
+
     let expected = StorageError::new(StorageErrorKind::Unavailable, None);
     let (entered_sender, entered_receiver) = std_mpsc::sync_channel(1);
     let (release_sender, release_receiver) = std_mpsc::sync_channel(0);
@@ -996,11 +1030,11 @@ fn transient_unavailable_audit_append_keeps_coordinator_accepting() {
     let probe = Probe::new();
     let running = RunningCommandCoordinator::start_audit_only(
         capacity(2),
-        BlockingFailureRepository {
+        FailOnceRepository {
             probe: probe.clone(),
             entered: entered_sender,
             release: Some(release_receiver),
-            error: expected.clone(),
+            error: Some(expected.clone()),
         },
         clock,
     )
@@ -1012,19 +1046,23 @@ fn transient_unavailable_audit_append_keeps_coordinator_accepting() {
         .submit(input(0x76))
         .expect("accepted unavailable attempt");
     entered_receiver.recv().expect("unavailable append entered");
+    let second = block_on(executor.reserve_capacity())
+        .expect("second workload slot while first is blocked")
+        .submit(input(0x77))
+        .expect("accepted subsequent attempt");
     release_sender.send(()).expect("release unavailable append");
     assert_eq!(
         block_on(first.completion()),
         Err(AdministrationAuditExecutionError::Storage(expected))
     );
+    assert_eq!(block_on(second.completion()), Ok(()));
     assert_eq!(
         executor.lifecycle_state(),
         CoordinatorLifecycleState::Accepting
     );
-    assert!(block_on(executor.reserve_capacity()).is_ok());
     assert!(block_on(command_executor.reserve_capacity()).is_ok());
     running.shutdown().expect("clean shutdown");
-    assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]

@@ -595,10 +595,47 @@ mod tests {
 
     static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(1);
 
+    #[cfg(unix)]
     #[test]
     fn verified_tls_channels_have_a_bounded_request_lifetime() {
         assert_eq!(DEFAULT_REQUEST_TIMEOUT, Duration::from_secs(30));
         assert_eq!(MAX_REQUEST_TIMEOUT, Duration::from_secs(310));
+
+        let unique = NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::current_dir()
+            .expect("test current directory")
+            .join("target/client-tls-tests")
+            .join(format!("timeout-{}-{unique}", std::process::id()));
+        fs::create_dir_all(root.parent().expect("test root parent"))
+            .expect("create TLS test parent");
+        fs::create_dir(&root).expect("create TLS test root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("protect root");
+        let trust = root.join("ca.pem");
+        let valid = include_bytes!("../../riffdb-server/tests/fixtures/test-ca.pem");
+        fs::write(&trust, valid).expect("write trust root");
+        fs::set_permissions(&trust, fs::Permissions::from_mode(0o600)).expect("protect trust root");
+
+        let mut connector =
+            VerifiedTlsConnector::new(config(trust.clone())).expect("initial trust root is valid");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let zero = runtime.block_on(connector.connect_with_request_timeout(Duration::ZERO));
+        assert!(matches!(
+            zero,
+            Err(ClientError::Tls(TlsClientFailure::InvalidConfiguration))
+        ));
+        let oversized = runtime.block_on(
+            connector.connect_with_request_timeout(MAX_REQUEST_TIMEOUT + Duration::from_secs(1)),
+        );
+        assert!(matches!(
+            oversized,
+            Err(ClientError::Tls(TlsClientFailure::InvalidConfiguration))
+        ));
+
+        fs::remove_file(&trust).expect("remove trust root");
+        fs::remove_dir(&root).expect("remove TLS test root");
     }
 
     fn config(path: PathBuf) -> TlsClientConfig {

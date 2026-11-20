@@ -84,7 +84,6 @@ const FIXED_MCP_REGISTRY: &str =
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "spawns the real riffdbd process and performs destructive offline restore"]
 async fn public_backup_restore_preserves_identity_and_rewinds_authoritative_history()
 -> TestResult<()> {
     assert_no_mcp_maintenance_surface()?;
@@ -473,7 +472,6 @@ async fn public_backup_restore_preserves_identity_and_rewinds_authoritative_hist
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "spawns real riffdbd processes and replaces absent and corrupt database targets"]
 async fn staged_only_recovery_denies_bad_credentials_and_restores_empty_or_corrupt_targets()
 -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;

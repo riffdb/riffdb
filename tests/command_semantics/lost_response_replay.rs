@@ -14,7 +14,7 @@ use riffdb_storage_redb::{RedbTestController, RedbTestOperation, RedbTestPhase};
 
 use support::{
     BudgetDatabase, CountingProvenanceSource, FixedAdmissionClock, UniqueUserDatabase,
-    command_timestamp, runtime, start_coordinator,
+    command_timestamp, runtime, start_coordinator, start_sync_coordinator,
 };
 
 #[test]
@@ -26,7 +26,7 @@ fn committed_unknown_response_replays_exactly_after_reopen() {
     let preparation = database.prepare(&ports, 12_500, 0x31);
     let admission_clock = Arc::new(FixedAdmissionClock::new(command_timestamp()));
     let provenance_source = Arc::new(CountingProvenanceSource::new(0x41));
-    let coordinator = start_coordinator(
+    let coordinator = start_sync_coordinator(
         ports,
         Arc::clone(&admission_clock),
         Arc::clone(&provenance_source),
@@ -143,7 +143,7 @@ fn committed_unique_entity_and_index_reopen_as_one_reciprocal_state() {
         0x66,
         0x58,
     );
-    let coordinator = start_coordinator(
+    let coordinator = start_sync_coordinator(
         ports,
         Arc::new(FixedAdmissionClock::new(command_timestamp())),
         Arc::new(CountingProvenanceSource::new(0x47)),

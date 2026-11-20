@@ -2498,6 +2498,24 @@ async fn test_switchover_crash_recovery_and_idempotent_retry_across_all_phases()
         leadership_epoch: 1,
         hold_id: hex_decode_16(HOLD_NODE1).to_vec(),
     };
+    let node1_before = require_cli_ok(
+        invoke_cli(
+            [
+                "--config".into(),
+                node1.client_config_path.as_os_str().to_os_string(),
+                "--output".into(),
+                "json".into(),
+                "follower".into(),
+                "status".into(),
+            ],
+            None,
+        )?,
+        "node1 status before phase1 fence",
+    )?;
+    let node1_admin_before =
+        parse_frontier_seq(&node1_before["result"]["applied_frontier"]["administration"])
+            .ok_or("missing node1 administration frontier before phase1 fence")?;
+
     let phase1_resp = raw_client0
         .demote_primary_to_follower(
             riffdb_client_rust::v1::DemotePrimaryToFollowerRequest {
@@ -2524,8 +2542,35 @@ async fn test_switchover_crash_recovery_and_idempotent_retry_across_all_phases()
     ));
     drop(raw_client0);
 
-    // Wait for `node1` to catch up the `PrimaryFence` frame before SIGKILLing `node0`.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait for `node1` to apply the replicated `PrimaryFence` frame before SIGKILLing `node0`.
+    let fence_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let exit = invoke_cli(
+            [
+                "--config".into(),
+                node1.client_config_path.as_os_str().to_os_string(),
+                "--output".into(),
+                "json".into(),
+                "follower".into(),
+                "status".into(),
+            ],
+            None,
+        )?;
+        if exit.status.success()
+            && let Ok(json) = serde_json::from_slice::<Value>(&exit.stdout)
+            && parse_frontier_seq(&json["result"]["applied_frontier"]["administration"])
+                .is_some_and(|seq| seq > node1_admin_before)
+        {
+            break;
+        }
+        if Instant::now() >= fence_deadline {
+            return Err(format!(
+                "timed out waiting for node1 administration frontier to advance past {node1_admin_before} after phase1 fence"
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     proc0.kill_immediate()?;
     proc0 = NodeProcess::spawn(&node0.server_config_path, node0.grpc_port)?;
 

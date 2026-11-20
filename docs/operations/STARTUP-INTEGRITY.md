@@ -437,8 +437,9 @@ retained commands per database under standard host memory budgets. Configure
 online history retention to keep the retained command window bounded;
 disk-spilling complete validation is tracked as follow-up work.
 
-Similarly, live follower bootstrap transfers (`F-88`, `F-128`) stream the base
-snapshot in bounded pages and verify the full transferred database before
-attachment; databases exceeding the per-transfer page or snapshot size ceiling
-should seed new followers from a verified offline or online full backup before
-attaching live changelog replication.
+Similarly, live follower bootstrap transfers stream the base snapshot in bounded
+pages (up to 1,048,576 pages / 2^28 transferred rows within the 15-minute stream
+budget) and verify the full transferred database before attachment; databases
+exceeding those ceilings should seed new followers from a verified offline or
+online full backup before attaching live changelog replication. See
+[Follower Administration](FOLLOWER-ADMINISTRATION.md#operational-scale-ceilings-v02x).
