@@ -172,3 +172,12 @@ opt-level = 2
 
 [profile.test.package.riffdb-sim]
 opt-level = 2
+
+# Storage-backed tests spend substantial CPU inside redb B-tree operations in
+# unoptimized dev/test builds. Optimizing only redb keeps first-party product
+# crates on the standard debug profile while accelerating every storage test.
+[profile.dev.package.redb]
+opt-level = 2
+
+[profile.test.package.redb]
+opt-level = 2

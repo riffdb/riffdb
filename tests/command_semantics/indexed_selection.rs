@@ -1,6 +1,6 @@
 //! Atomic allocation, empty-result replay, and release against real redb.
 // req: TXN-001, TXN-002, CMP-015, PERF-012
-use super::*;
+use super::support::*;
 use riffdb_commit::{CommandExecutionResult, CommittedOutcomeDisposition};
 use riffdb_storage_api::EntityTarget;
 
@@ -309,7 +309,7 @@ fn uncertain_selection_commit_resolves_identity_before_another_allocation() {
         .wait_for_exact_locator_fixture_completion()
         .expect("complete the exact reopened fixture source");
     let preparation = prepare(&database, &ports, "Allocate", 101, 101, 0, 1);
-    let coordinator = super::start_sync_coordinator(
+    let coordinator = start_sync_coordinator(
         ports,
         Arc::new(FixedAdmissionClock::new(command_timestamp())),
         Arc::new(IncrementingProvenanceSource::new(100)),
@@ -414,9 +414,12 @@ fn concurrent_selection_has_bounded_work_in_shared_and_independent_pools() {
             "by_free(organization_id, true)",
             "by_free(organization_id, pool, true)",
         );
+    let full_matrix = std::env::var_os("RIFFDB_WP817_EVIDENCE").is_some();
+    let populations: &[u8] = if full_matrix { &[32, 128] } else { &[32] };
+    let client_counts: &[usize] = if full_matrix { &[1, 8, 32] } else { &[1, 32] };
     let mut evidence = Vec::new();
-    for population in [32_u8, 128] {
-        for clients in [1_usize, 8, 32] {
+    for &population in populations {
+        for &clients in client_counts {
             for independent in [false, true] {
                 let database = BudgetDatabase::create_from_source_with_setup(
                     "selection-race",

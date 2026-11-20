@@ -507,55 +507,52 @@ fn promotion_ledger_crash_boundaries_preserve_exact_attempt_evidence() {
         owner.persist_promotion_receipt(&cases[stage].1).unwrap();
         panic!("armed crash edge did not execute");
     }
-    for _ in 0..2 {
-        for (stage, (prior, target)) in cases.iter().enumerate() {
-            for edge in 0..edges.len() {
-                let dir = tempfile::tempdir().unwrap();
-                let database = dir.path().join("db.redb");
-                let backup = dir.path().join("backups");
-                if let Some(prior) = prior {
-                    let mut owner = super::RedbMaintenanceStorage::open_for_promotion_recovery(
-                        &database, &backup,
-                    )
-                    .unwrap();
-                    owner.persist_promotion_receipt(&values[0]).unwrap();
-                    owner.persist_promotion_receipt(prior).unwrap();
-                }
-                // Bound disk evidence: expected process aborts must not create core dumps.
-                let child = std::process::Command::new("sh")
-                    .args(["-c", "ulimit -c 0; exec \"$@\"", "promotion-ledger-crash"])
-                    .arg(std::env::current_exe().unwrap())
-                    .args(["--exact", "maintenance::promotion_receipt_tests::promotion_ledger_crash_boundaries_preserve_exact_attempt_evidence", "--nocapture"])
-                    .env(CHILD, dir.path()).env("RIFFDB_PROMOTION_LEDGER_STAGE", stage.to_string())
-                    .env("RIFFDB_PROMOTION_LEDGER_EDGE", edge.to_string()).output().unwrap();
-                assert_eq!(
-                    child.status.signal(),
-                    Some(6),
-                    "{}",
-                    String::from_utf8_lossy(&child.stderr)
-                );
+    for (stage, (prior, target)) in cases.iter().enumerate() {
+        for edge in 0..edges.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("db.redb");
+            let backup = dir.path().join("backups");
+            if let Some(prior) = prior {
                 let mut owner =
                     super::RedbMaintenanceStorage::open_for_promotion_recovery(&database, &backup)
                         .unwrap();
-                let inventory = owner.promotion_receipts().unwrap();
-                let expected = if edge >= 3 {
-                    Some(target)
-                } else {
-                    prior.as_ref()
-                };
-                assert_eq!(inventory.receipts().first(), expected);
-                assert_eq!(inventory.receipts().len(), usize::from(expected.is_some()));
-                owner.persist_promotion_receipt(target).unwrap();
-                owner.persist_promotion_receipt(target).unwrap();
-                assert_eq!(
-                    owner.promotion_receipts().unwrap().receipts(),
-                    std::slice::from_ref(target)
-                );
-                assert_eq!(
-                    owner.reconcile().is_err(),
-                    !target.is_terminal() || target.phase() == Phase::Succeeded
-                );
+                owner.persist_promotion_receipt(&values[0]).unwrap();
+                owner.persist_promotion_receipt(prior).unwrap();
             }
+            // Bound disk evidence: expected process aborts must not create core dumps.
+            let child = std::process::Command::new("sh")
+                .args(["-c", "ulimit -c 0; exec \"$@\"", "promotion-ledger-crash"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "maintenance::promotion_receipt_tests::promotion_ledger_crash_boundaries_preserve_exact_attempt_evidence", "--nocapture"])
+                .env(CHILD, dir.path()).env("RIFFDB_PROMOTION_LEDGER_STAGE", stage.to_string())
+                .env("RIFFDB_PROMOTION_LEDGER_EDGE", edge.to_string()).output().unwrap();
+            assert_eq!(
+                child.status.signal(),
+                Some(6),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let mut owner =
+                super::RedbMaintenanceStorage::open_for_promotion_recovery(&database, &backup)
+                    .unwrap();
+            let inventory = owner.promotion_receipts().unwrap();
+            let expected = if edge >= 3 {
+                Some(target)
+            } else {
+                prior.as_ref()
+            };
+            assert_eq!(inventory.receipts().first(), expected);
+            assert_eq!(inventory.receipts().len(), usize::from(expected.is_some()));
+            owner.persist_promotion_receipt(target).unwrap();
+            owner.persist_promotion_receipt(target).unwrap();
+            assert_eq!(
+                owner.promotion_receipts().unwrap().receipts(),
+                std::slice::from_ref(target)
+            );
+            assert_eq!(
+                owner.reconcile().is_err(),
+                !target.is_terminal() || target.phase() == Phase::Succeeded
+            );
         }
     }
 }

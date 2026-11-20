@@ -2,15 +2,17 @@
 
 //! Shared real-redb fixtures for command-semantic integration tests.
 
-use std::collections::BTreeMap;
-use std::num::{NonZeroU16, NonZeroU64};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+pub(crate) use std::collections::BTreeMap;
+pub(crate) use std::num::{NonZeroU16, NonZeroU64};
+pub(crate) use std::path::{Path, PathBuf};
+pub(crate) use std::sync::atomic::{AtomicUsize, Ordering};
+pub(crate) use std::sync::{Arc, Mutex};
+pub(crate) use std::time::{Duration, Instant};
 
-use riffdb_catalog::{ValidatedContractBundle, resolve_executable_plan, validate_catalog_history};
-use riffdb_commit::{
+pub(crate) use riffdb_catalog::{
+    ValidatedContractBundle, resolve_executable_plan, validate_catalog_history,
+};
+pub(crate) use riffdb_commit::{
     AdministrationAuditInputView, AdministrationClock, AdministrationClockError, AdmissionClock,
     AdmissionClockError, ApplicationCommitNotificationError, ApplicationCommitNotificationSink,
     CommandExecutionPreparation, CommandRequestControl, CommitTelemetry, CoordinatorDurability,
@@ -18,20 +20,20 @@ use riffdb_commit::{
     ProvenanceIdSource, ProvenanceIdSourceError, RunningCommandCoordinator, ServiceUuidV7Source,
     ServiceUuidV7SourceError,
 };
-use riffdb_conflict::{ConflictManager, ConflictManagerConfig, ShardedConflictManager};
-use riffdb_contract_compiler::compile_contract_source;
-use riffdb_contract_ir::{CommandPlan, RecordSchema};
-use riffdb_idempotency::{
+pub(crate) use riffdb_conflict::{ConflictManager, ConflictManagerConfig, ShardedConflictManager};
+pub(crate) use riffdb_contract_compiler::compile_contract_source;
+pub(crate) use riffdb_contract_ir::{CommandPlan, RecordSchema};
+pub(crate) use riffdb_idempotency::{
     CommandIdempotencyScopeV1, IdempotencyDigestCandidatesV1, IdempotencyDigestError,
     IdempotencyDigestProvider, IdempotencyInspectionExecutor, prepare_idempotency_lookup,
 };
-use riffdb_invariant::derive_input_command_facts;
-use riffdb_policy::{
+pub(crate) use riffdb_invariant::derive_input_command_facts;
+pub(crate) use riffdb_policy::{
     AgentSessionAdmissionPolicy, AuthorizationClock, AuthorizationClockError,
     AuthorizedCommandExecution, CommandExecutionClass, CurrentAuthorizer, Decision,
     NoopAuthorizationTelemetry, OperationRequest, UntrustedInvocationClaims,
 };
-use riffdb_storage_api::{
+pub(crate) use riffdb_storage_api::{
     ActiveCatalogPointerV1, AuditPrincipalV1, AuthoritativePointReader, CatalogActivationIntentV1,
     CatalogActivationResult, CatalogAdministrationRepository, DatabaseInitializationPort,
     EvidencePageLimit, ExecutablePlanRef, IdempotencyKeyDigest, ReadableCapabilityDigestInventory,
@@ -39,12 +41,14 @@ use riffdb_storage_api::{
     StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
     StructuralEvidenceSession,
 };
-use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbStore, RedbTestController};
-use riffdb_testkit::authorization::{
+pub(crate) use riffdb_storage_redb::{
+    RedbDormantPorts, RedbOperationalPorts, RedbStore, RedbTestController,
+};
+pub(crate) use riffdb_testkit::authorization::{
     AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes,
 };
-use riffdb_testkit::scratch::ScratchDir;
-use riffdb_types::{
+pub(crate) use riffdb_testkit::scratch::ScratchDir;
+pub(crate) use riffdb_types::{
     ActorId, ActorKind, ApprovalId, Audience, CanonicalList, CanonicalRecord, CanonicalValue,
     CapabilityGrantV1, CapabilityId, CapabilityPermissionV1, CapabilityPermissionsV1,
     CommitSequence, ContractLineage, DatabaseId, Decimal, DecimalSpec, DigestKeyId,
@@ -267,8 +271,8 @@ const FRAMEWORK_PROFILE_SOURCE: &str =
     include_str!("../../fixtures/adapters/framework-profile/riffdb/contract.riff");
 const PRINCIPAL: &str = "command-semantics-agent";
 const CALLER_KEY: &str = "command-semantics-idempotency-key";
-const ORGANIZATION_ID: [u8; 16] = [0x31; 16];
-const FISCAL_YEAR: i64 = 2026;
+pub(crate) const ORGANIZATION_ID: [u8; 16] = [0x31; 16];
+pub(crate) const FISCAL_YEAR: i64 = 2026;
 const ENVIRONMENT: &str = "integration";
 
 struct StartedCommandAuditInput {
@@ -364,11 +368,11 @@ impl PostEvaluationCommandAuthorizer for FixedPostEvaluationCommandAuthorizer {
 }
 
 pub(crate) struct BudgetDatabase {
-    path: PathBuf,
-    checked_bundle: ValidatedContractBundle,
-    target_entity_type: EntityTypeId,
-    approved_amount_field: FieldId,
-    _scratch: ScratchDir,
+    pub(crate) path: PathBuf,
+    pub(crate) checked_bundle: ValidatedContractBundle,
+    pub(crate) target_entity_type: EntityTypeId,
+    pub(crate) approved_amount_field: FieldId,
+    pub(crate) _scratch: ScratchDir,
 }
 
 pub(crate) struct UniqueUserDatabase {
@@ -2191,7 +2195,7 @@ impl BudgetDatabase {
         Self::create_from_source_with_setup(label, BUDGET_SOURCE, setup)
     }
 
-    fn create_from_source_with_setup(
+    pub(crate) fn create_from_source_with_setup(
         label: &str,
         source: &str,
         setup: impl FnOnce(&mut RedbOperationalPorts, DatabaseId),
@@ -2359,7 +2363,7 @@ impl BudgetDatabase {
         self.prepare_plan(ports, plan, input, &key, seed, request_seed)
     }
 
-    fn prepare_plan(
+    pub(crate) fn prepare_plan(
         &self,
         ports: &RedbOperationalPorts,
         plan: &CommandPlan,
@@ -2499,7 +2503,7 @@ impl BudgetDatabase {
             .expect("CreateBudget command plan")
     }
 
-    fn entity_target(&self) -> riffdb_storage_api::EntityTarget {
+    pub(crate) fn entity_target(&self) -> riffdb_storage_api::EntityTarget {
         let mut key = EntityKeyBuilder::new(self.target_entity_type);
         key.push_uuid(&ORGANIZATION_ID)
             .expect("organization key component");
@@ -2766,7 +2770,7 @@ where
     .expect("start group coordinator with commit telemetry")
 }
 
-struct DiscardApplicationCommitNotifications;
+pub(crate) struct DiscardApplicationCommitNotifications;
 
 impl ApplicationCommitNotificationSink for DiscardApplicationCommitNotifications {
     fn publish_first_commit(
@@ -2936,7 +2940,7 @@ fn input_record<const N: usize>(
     .expect("canonical command input")
 }
 
-fn decimal(coefficient: i128) -> CanonicalValue {
+pub(crate) fn decimal(coefficient: i128) -> CanonicalValue {
     CanonicalValue::Decimal(
         Decimal::new(
             DecimalSpec::new(28, 2).expect("budget decimal spec"),
@@ -3059,9 +3063,3 @@ fn uuid_bytes(fill: u8) -> [u8; 16] {
     bytes[8] = 0x80 | (fill & 0x3f);
     bytes
 }
-
-#[path = "write_evidence.rs"]
-mod write_evidence;
-
-#[path = "indexed_selection.rs"]
-mod indexed_selection;

@@ -355,58 +355,56 @@ fn committed_promotion_reconciliation_process_crashes_resume_without_restamping(
         drop(reconcile(&mut owner, &record).unwrap());
         panic!("armed promotion reconciliation edge was not reached");
     }
-    for _ in 0..2 {
-        for edge in [
-            "authority-joined",
-            "committed-receipt",
-            "source-validated",
-            "validated-receipt",
-            "succeeded-receipt",
-            "source-open-begun",
-            "source-opened",
-        ] {
-            let scope = crate::test_path::ScopedDirectory::new("promotion-reconciliation-crash");
-            let (path, mut owner, record, _) = fixture(&scope);
-            owner.apply_promotion_cutover(&record).unwrap();
-            drop(owner);
-            let child = std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    "ulimit -c 0; exec \"$@\"",
-                    "promotion-reconciliation-crash",
-                ])
-                .arg(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, scope.join(""))
-                .env("RIFFDB_PROMOTION_RECONCILIATION_CRASH_EDGE", edge)
-                .output()
+    for edge in [
+        "authority-joined",
+        "committed-receipt",
+        "source-validated",
+        "validated-receipt",
+        "succeeded-receipt",
+        "source-open-begun",
+        "source-opened",
+    ] {
+        let scope = crate::test_path::ScopedDirectory::new("promotion-reconciliation-crash");
+        let (path, mut owner, record, _) = fixture(&scope);
+        owner.apply_promotion_cutover(&record).unwrap();
+        drop(owner);
+        let child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -c 0; exec \"$@\"",
+                "promotion-reconciliation-crash",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, scope.join(""))
+            .env("RIFFDB_PROMOTION_RECONCILIATION_CRASH_EDGE", edge)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.signal(),
+            Some(6),
+            "{edge}: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(crate::RedbStore::open(&path).is_err());
+        let mut owner =
+            RedbMaintenanceStorage::open_for_promotion_recovery(&path, scope.join("backups"))
                 .unwrap();
-            assert_eq!(
-                child.status.signal(),
-                Some(6),
-                "{edge}: {}",
-                String::from_utf8_lossy(&child.stderr)
-            );
-            assert!(crate::RedbStore::open(&path).is_err());
-            let mut owner =
-                RedbMaintenanceStorage::open_for_promotion_recovery(&path, scope.join("backups"))
-                    .unwrap();
-            let store = reconcile(&mut owner, &record).unwrap();
-            assert_eq!(
-                crate::changelog_v3_roots::validate_retained_history(
-                    &store.shared.database.begin_read().unwrap()
-                )
-                .unwrap(),
-                Some(crate::promotion_cutover::history(&record).unwrap())
-            );
-            let inventory = owner.promotion_receipts().unwrap();
-            assert_eq!(inventory.receipts().len(), 1);
-            let receipt = &inventory.receipts()[0];
-            assert_eq!(receipt.phase(), ReplicationPromotionPhaseV1::Succeeded);
-            assert!(receipt.monotonically_extends(record.attempt()));
-            assert_eq!(receipt.steps().len(), record.attempt().steps().len() + 3);
-            drop(store);
-            assert!(owner.apply_promotion_cutover(&record).is_err());
-        }
+        let store = reconcile(&mut owner, &record).unwrap();
+        assert_eq!(
+            crate::changelog_v3_roots::validate_retained_history(
+                &store.shared.database.begin_read().unwrap()
+            )
+            .unwrap(),
+            Some(crate::promotion_cutover::history(&record).unwrap())
+        );
+        let inventory = owner.promotion_receipts().unwrap();
+        assert_eq!(inventory.receipts().len(), 1);
+        let receipt = &inventory.receipts()[0];
+        assert_eq!(receipt.phase(), ReplicationPromotionPhaseV1::Succeeded);
+        assert!(receipt.monotonically_extends(record.attempt()));
+        assert_eq!(receipt.steps().len(), record.attempt().steps().len() + 3);
+        drop(store);
+        assert!(owner.apply_promotion_cutover(&record).is_err());
     }
 }

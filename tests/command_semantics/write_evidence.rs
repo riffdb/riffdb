@@ -1,6 +1,6 @@
 //! Durable outcomes for distinct write evidence, using the authorized command coordinator.
 // req: CMP-015, CMP-013
-use super::*;
+use super::support::*;
 use riffdb_commit::{CommandExecutionResult, CommittedOutcomeDisposition};
 
 const SOURCE: &str = r"

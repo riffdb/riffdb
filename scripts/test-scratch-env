@@ -21,13 +21,23 @@ set -euo pipefail
 
 min_free_bytes=$((8 * 1024 * 1024 * 1024))
 root="${RIFFDB_TEST_DATA_ROOT:-}"
+scratch_reason="caller-provided RIFFDB_TEST_DATA_ROOT"
 if [[ -z "$root" ]]; then
   if [[ -d /dev/shm ]] && [[ "$(stat -f -c %T /dev/shm 2>/dev/null)" == "tmpfs" ]]; then
     free_bytes="$(df -P -B1 /dev/shm 2>/dev/null | awk 'NR == 2 { print $4 }')"
     if [[ "$free_bytes" =~ ^[0-9]+$ ]] && (( free_bytes >= min_free_bytes )); then
       root=/dev/shm/riffdb-tests
+      scratch_reason="tmpfs /dev/shm (${free_bytes} bytes free)"
+    else
+      scratch_reason="disk default (/dev/shm has ${free_bytes:-unknown} bytes free < ${min_free_bytes})"
     fi
+  else
+    scratch_reason="disk default (/dev/shm is not tmpfs)"
   fi
+fi
+
+if [[ -n "${NEXTEST_ENV:-}" ]]; then
+  printf 'test-scratch-env: root=%s (%s)\n' "${root:-<disk-default>}" "$scratch_reason" >&2
 fi
 
 lines=()

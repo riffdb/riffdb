@@ -126,9 +126,16 @@ jobs:
       - name: Run whole-target partition
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
-          RIFFDB_TEST_DATA_ROOT: /tmp/t
         run: |
-          mkdir -p /tmp/t
+          if [[ -d /dev/shm ]] && [[ "$(stat -f -c %T /dev/shm 2>/dev/null)" == "tmpfs" ]]; then
+            free_bytes="$(df -P -B1 /dev/shm 2>/dev/null | awk 'NR == 2 { print $4 }')"
+            if [[ "$free_bytes" =~ ^[0-9]+$ ]] && (( free_bytes >= 4 * 1024 * 1024 * 1024 )); then
+              export RIFFDB_TEST_DATA_ROOT=/dev/shm/t
+            fi
+          fi
+          export RIFFDB_TEST_DATA_ROOT="${RIFFDB_TEST_DATA_ROOT:-/tmp/t}"
+          mkdir -p "$RIFFDB_TEST_DATA_ROOT"
+          echo "CI test scratch root: $RIFFDB_TEST_DATA_ROOT"
           ./scripts/run-test-partition --mode whole-target --partition "${{ matrix.partition }}"
           find target/debug/deps -maxdepth 1 -type f -executable ! -name '*.so' -delete || true
 

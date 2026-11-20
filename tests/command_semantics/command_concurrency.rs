@@ -3,7 +3,11 @@
 //! Real-redb command serialization and idempotency evidence.
 
 mod checkpoint_pipeline;
+#[path = "indexed_selection.rs"]
+mod indexed_selection;
 mod support;
+#[path = "write_evidence.rs"]
+mod write_evidence;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
