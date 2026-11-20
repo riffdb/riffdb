@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 usage() {
-    printf '%s\n' 'usage: install-riffdb --distribution DIRECTORY --target TARGET --prefix DIRECTORY' >&2
+    printf '%s\n' 'usage: install-riffdb --distribution DIRECTORY --target TARGET --prefix DIRECTORY --allowed-signers FILE --identity ID' >&2
 }
 
 sha256_hex() {
@@ -17,11 +17,15 @@ sha256_hex() {
 distribution=
 target=
 prefix=
+allowed_signers=
+identity=
 while (($#)); do
     case "$1" in
         --distribution) distribution="${2:-}"; shift 2 ;;
         --target) target="${2:-}"; shift 2 ;;
         --prefix) prefix="${2:-}"; shift 2 ;;
+        --allowed-signers) allowed_signers="${2:-}"; shift 2 ;;
+        --identity) identity="${2:-}"; shift 2 ;;
         *) usage; exit 2 ;;
     esac
 done
@@ -33,6 +37,32 @@ done
 [[ "$prefix" == /* && -d "$prefix" && ! -L "$prefix" ]] || {
     echo 'prefix must be an existing absolute real directory' >&2
     exit 2
+}
+[[ "$allowed_signers" == /* && -f "$allowed_signers" && ! -L "$allowed_signers" ]] || {
+    echo 'allowed-signers must be an existing absolute regular file' >&2
+    exit 2
+}
+[[ "$identity" =~ ^[A-Za-z0-9._@-]{1,128}$ ]] || {
+    echo 'identity must be a non-empty bounded signer identity' >&2
+    exit 2
+}
+[[ -f "$distribution/checksums.sha256" && ! -L "$distribution/checksums.sha256" ]] || {
+    echo 'RiffDB signed checksum inventory is absent or unsafe' >&2
+    exit 1
+}
+[[ -f "$distribution/checksums.sha256.sig" && ! -L "$distribution/checksums.sha256.sig" ]] || {
+    echo 'RiffDB checksum inventory signature is absent or unsafe' >&2
+    exit 1
+}
+# F-188: Verify detached SSH signature over checksums.sha256 before reading it.
+ssh-keygen -Y verify \
+    -f "$allowed_signers" \
+    -I "$identity" \
+    -n riffdb-driver-distribution-v1 \
+    -s "$distribution/checksums.sha256.sig" \
+    <"$distribution/checksums.sha256" >/dev/null 2>&1 || {
+    echo 'RiffDB checksum inventory signature verification failed' >&2
+    exit 1
 }
 case "$target" in
     x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;

@@ -88,10 +88,15 @@ impl InstallationMigrationReceiptReader {
         &self,
         operation_id: ContractMigrationOperationId,
     ) -> Result<Option<ContractMigrationReceiptV1>, StorageError> {
-        let slot = self
-            .storage
-            .lock()
-            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+        let slot = match self.storage.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(StorageError::new(StorageErrorKind::Unavailable, None));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(StorageError::new(StorageErrorKind::CorruptData, None));
+            }
+        };
         let maintenance = slot.ordinary_ref()?;
         read_any_contract_migration_receipt(maintenance, operation_id)
     }
@@ -451,10 +456,15 @@ impl MaintenanceController {
                 .map(|g| *g)
                 .map_err(|_| ContractMigrationControlPortError::Integrity)?;
             {
-                let maintenance_slot = self
-                    .storage
-                    .lock()
-                    .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+                let maintenance_slot = match self.storage.try_lock() {
+                    Ok(slot) => slot,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Err(ContractMigrationControlPortError::Unavailable);
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(ContractMigrationControlPortError::Integrity);
+                    }
+                };
                 let maintenance = maintenance_slot
                     .ordinary_ref()
                     .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -919,10 +929,15 @@ fn admit_contract_migration_start(
         return Err(ContractMigrationStartPortError::Integrity);
     }
 
-    let maintenance_slot = controller
-        .storage
-        .lock()
-        .map_err(|_| ContractMigrationStartPortError::Integrity)?;
+    let maintenance_slot = match controller.storage.try_lock() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(ContractMigrationStartPortError::Unavailable);
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return Err(ContractMigrationStartPortError::Integrity);
+        }
+    };
     let maintenance = maintenance_slot
         .ordinary_ref()
         .map_err(|_| ContractMigrationStartPortError::Unavailable)?;
@@ -1264,10 +1279,15 @@ fn resolve_contract_migration_lineage(
     )>,
     ContractMigrationObservationPortError,
 > {
-    let maintenance_slot = controller
-        .storage
-        .lock()
-        .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
+    let maintenance_slot = match controller.storage.try_lock() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(ContractMigrationObservationPortError::Unavailable);
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return Err(ContractMigrationObservationPortError::Integrity);
+        }
+    };
     let maintenance = maintenance_slot
         .ordinary_ref()
         .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
@@ -1307,10 +1327,15 @@ fn observe_contract_migration(
     observation: AuthorizedContractMigrationObservation,
 ) -> Result<Option<ContractMigrationOperationObservation>, ContractMigrationObservationPortError> {
     let (operation_id, authorization) = observation.into_parts();
-    let maintenance_slot = controller
-        .storage
-        .lock()
-        .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
+    let maintenance_slot = match controller.storage.try_lock() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(ContractMigrationObservationPortError::Unavailable);
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return Err(ContractMigrationObservationPortError::Integrity);
+        }
+    };
     let maintenance = maintenance_slot
         .ordinary_ref()
         .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
@@ -1354,10 +1379,15 @@ fn control_contract_migration(
 
     // First inspect lineage and current online phase under maintenance lock.
     let mut current_phase = {
-        let maintenance_slot = controller
-            .storage
-            .lock()
-            .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+        let maintenance_slot = match controller.storage.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(ContractMigrationControlPortError::Unavailable);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(ContractMigrationControlPortError::Integrity);
+            }
+        };
         let maintenance = maintenance_slot
             .ordinary_ref()
             .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -1397,10 +1427,15 @@ fn control_contract_migration(
         ) => {
             controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause);
             let saw_cutting_over = {
-                let maintenance_slot = controller
-                    .storage
-                    .lock()
-                    .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+                let maintenance_slot = match controller.storage.try_lock() {
+                    Ok(slot) => slot,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Err(ContractMigrationControlPortError::Unavailable);
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(ContractMigrationControlPortError::Integrity);
+                    }
+                };
                 let maintenance = maintenance_slot
                     .ordinary_ref()
                     .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -1433,10 +1468,15 @@ fn control_contract_migration(
         ) => {}
         (ContractMigrationControlAction::Resume, O::Paused) => {
             controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause);
-            let maintenance_slot = controller
-                .storage
-                .lock()
-                .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+            let maintenance_slot = match controller.storage.try_lock() {
+                Ok(slot) => slot,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(ContractMigrationControlPortError::Unavailable);
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(ContractMigrationControlPortError::Integrity);
+                }
+            };
             let maintenance = maintenance_slot
                 .ordinary_ref()
                 .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -1476,10 +1516,15 @@ fn control_contract_migration(
             let mut aborted_now = false;
             let mut saw_cutting_over = false;
             {
-                let maintenance_slot = controller
-                    .storage
-                    .lock()
-                    .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+                let maintenance_slot = match controller.storage.try_lock() {
+                    Ok(slot) => slot,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Err(ContractMigrationControlPortError::Unavailable);
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(ContractMigrationControlPortError::Integrity);
+                    }
+                };
                 let maintenance = maintenance_slot
                     .ordinary_ref()
                     .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -1515,10 +1560,15 @@ fn control_contract_migration(
         ) => {}
     }
 
-    let maintenance_slot = controller
-        .storage
-        .lock()
-        .map_err(|_| ContractMigrationControlPortError::Integrity)?;
+    let maintenance_slot = match controller.storage.try_lock() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(ContractMigrationControlPortError::Unavailable);
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return Err(ContractMigrationControlPortError::Integrity);
+        }
+    };
     let maintenance = maintenance_slot
         .ordinary_ref()
         .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -2573,9 +2623,12 @@ fn lock_start_storage(
     operation_id: OfflineMaintenanceOperationId,
 ) -> Result<std::sync::MutexGuard<'_, SourceOfflineStorageSlotV1>, OfflineMaintenanceStartPortError>
 {
-    match controller.storage.lock() {
+    match controller.storage.try_lock() {
         Ok(storage) => Ok(storage),
-        Err(poisoned) => {
+        Err(std::sync::TryLockError::WouldBlock) => {
+            Err(OfflineMaintenanceStartPortError::Unavailable)
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
             drop(poisoned.into_inner());
             controller.lifecycle.fail_closed(operation_id);
             Err(OfflineMaintenanceStartPortError::Integrity)

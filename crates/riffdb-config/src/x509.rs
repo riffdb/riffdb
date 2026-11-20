@@ -98,6 +98,11 @@ pub fn issue_tls_bundle_for_identities_from_seed(
     }
     let not_before = now_unix_seconds.saturating_sub(300);
     let not_after = now_unix_seconds.saturating_add(u64::from(validity_days) * 86_400);
+    // F-189: Give the auto-issued local CA a longer validity window than leaf
+    // certificates so routine leaf renewals preserve the CA certificate pinned
+    // by existing clients.
+    let ca_validity_days = u64::from(validity_days).saturating_mul(2).clamp(365, 3_650);
+    let ca_not_after = now_unix_seconds.saturating_add(ca_validity_days * 86_400);
 
     let ca_scalar = derive_nonzero_scalar(&seed, b"riffdb.x509.ca.key.v1");
     let ca_pub = p256_PublicKey::from_scalar(&ca_scalar);
@@ -108,7 +113,7 @@ pub fn issue_tls_bundle_for_identities_from_seed(
         "RiffDB Local CA",
         "RiffDB Local CA",
         not_before,
-        not_after,
+        ca_not_after,
         &ca_pub,
         &encode_ca_extensions(&ca_ski),
     );
@@ -219,6 +224,294 @@ pub fn issue_tls_bundle(
         validity_days,
         issue_client,
     )
+}
+
+/// Re-issues fresh server (and optional client) leaf certificates signed by an
+/// existing auto-issued PKCS#8 P-256 CA private key without rotating the CA
+/// certificate itself (`F-189`).
+pub fn reissue_leaf_bundle_from_ca_pem(
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+    endpoint: &CanonicalHttpsEndpoint,
+    validity_days: u16,
+    issue_client: bool,
+) -> Result<IssuedTlsBundle, RemoteConfigError> {
+    if validity_days == 0 || validity_days > 3_650 {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let ca_key_der = decode_first_pem_block(ca_key_pem, "PRIVATE KEY")?;
+    let ca_scalar = parse_pkcs8_p256_scalar(&ca_key_der)?;
+    let ca_pub = p256_PublicKey::from_scalar(&ca_scalar);
+    let ca_ski = key_identifier(&ca_pub);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::from_secs(1_767_225_600))
+        .as_secs();
+    let seed = read_os_entropy_seed(now)?;
+    let not_before = now.saturating_sub(300);
+    let not_after = now.saturating_add(u64::from(validity_days) * 86_400);
+    let identities = std::slice::from_ref(endpoint.identity());
+
+    let server_scalar = derive_nonzero_scalar(&seed, b"riffdb.x509.server.key.v1");
+    let server_pub = p256_PublicKey::from_scalar(&server_scalar);
+    let server_ski = key_identifier(&server_pub);
+    let server_serial = derive_serial(&seed, b"riffdb.x509.server.serial.v1");
+    let server_cn = identities[0].as_str();
+    let server_tbs = encode_tbs_certificate(
+        &server_serial,
+        "RiffDB Local CA",
+        &server_cn,
+        not_before,
+        not_after,
+        &server_pub,
+        &encode_server_extensions(&server_ski, &ca_ski, identities),
+    );
+    let server_sig =
+        ecdsa_p256_sign_deterministic(&ca_scalar, &server_tbs, b"riffdb.x509.server.sig.v1");
+    let server_cert_der = encode_signed_certificate(&server_tbs, &server_sig);
+    let server_key_der = encode_pkcs8_p256_private_key(&server_scalar, &server_pub);
+
+    let client = if issue_client {
+        let client_scalar = derive_nonzero_scalar(&seed, b"riffdb.x509.client.key.v1");
+        let client_pub = p256_PublicKey::from_scalar(&client_scalar);
+        let client_ski = key_identifier(&client_pub);
+        let client_serial = derive_serial(&seed, b"riffdb.x509.client.serial.v1");
+        let client_tbs = encode_tbs_certificate(
+            &client_serial,
+            "RiffDB Local CA",
+            "riffdb-mtls-client",
+            not_before,
+            not_after,
+            &client_pub,
+            &encode_client_extensions(&client_ski, &ca_ski),
+        );
+        let client_sig =
+            ecdsa_p256_sign_deterministic(&ca_scalar, &client_tbs, b"riffdb.x509.client.sig.v1");
+        let client_cert_der = encode_signed_certificate(&client_tbs, &client_sig);
+        let client_key_der = encode_pkcs8_p256_private_key(&client_scalar, &client_pub);
+        Some(IssuedTlsIdentityPem {
+            certificate_pem: encode_pem("CERTIFICATE", &client_cert_der),
+            private_key_pem: encode_pem("PRIVATE KEY", &client_key_der),
+        })
+    } else {
+        None
+    };
+
+    Ok(IssuedTlsBundle {
+        ca: IssuedTlsIdentityPem {
+            certificate_pem: ca_cert_pem.to_owned(),
+            private_key_pem: ca_key_pem.to_owned(),
+        },
+        server: IssuedTlsIdentityPem {
+            certificate_pem: encode_pem("CERTIFICATE", &server_cert_der),
+            private_key_pem: encode_pem("PRIVATE KEY", &server_key_der),
+        },
+        client,
+    })
+}
+
+/// Parses `(not_before_unix, not_after_unix)` from the first PEM-encoded X.509
+/// certificate in `cert_pem` (`F-189`).
+pub fn certificate_validity_window_unix(cert_pem: &str) -> Result<(u64, u64), RemoteConfigError> {
+    let cert_der = decode_first_pem_block(cert_pem, "CERTIFICATE")?;
+    let (cert_body, rest) = parse_der_tlv(&cert_der, 0x30)?;
+    if !rest.is_empty() {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let (tbs, _) = parse_der_tlv(cert_body, 0x30)?;
+    let mut cursor = tbs;
+    // Optional [0] EXPLICIT version
+    if cursor.first() == Some(&0xa0) {
+        let (_, next) = parse_der_tlv(cursor, 0xa0)?;
+        cursor = next;
+    }
+    // serialNumber INTEGER
+    let (_, cursor) = parse_der_tlv(cursor, 0x02)?;
+    // signature AlgorithmIdentifier SEQUENCE
+    let (_, cursor) = parse_der_tlv(cursor, 0x30)?;
+    // issuer Name SEQUENCE
+    let (_, cursor) = parse_der_tlv(cursor, 0x30)?;
+    // validity Validity SEQUENCE
+    let (validity, _) = parse_der_tlv(cursor, 0x30)?;
+    let (not_before, rest) = parse_der_time_unix(validity)?;
+    let (not_after, tail) = parse_der_time_unix(rest)?;
+    if !tail.is_empty() || not_after < not_before {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    Ok((not_before, not_after))
+}
+
+fn decode_first_pem_block(pem: &str, label: &str) -> Result<Vec<u8>, RemoteConfigError> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = pem.find(&begin).ok_or(RemoteConfigError::InvalidBound)? + begin.len();
+    let after = &pem[start..];
+    let stop = after.find(&end).ok_or(RemoteConfigError::InvalidBound)?;
+    let b64: Vec<u8> = after[..stop]
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if b64.is_empty() || !b64.len().is_multiple_of(4) || b64.len() > 65_536 {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let decode_char = |c: u8| -> Result<u8, RemoteConfigError> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(RemoteConfigError::InvalidBound),
+        }
+    };
+    let mut out = Vec::with_capacity((b64.len() / 4) * 3);
+    for (idx, chunk) in b64.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == b64.len();
+        let a = decode_char(chunk[0])?;
+        let b = decode_char(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(RemoteConfigError::InvalidBound);
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(RemoteConfigError::InvalidBound);
+            }
+            let c = decode_char(chunk[2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = decode_char(chunk[2])?;
+            let d = decode_char(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), RemoteConfigError> {
+    let (&tag, rest) = input.split_first().ok_or(RemoteConfigError::InvalidBound)?;
+    if tag != expected_tag {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let (&first_len, mut rest) = rest.split_first().ok_or(RemoteConfigError::InvalidBound)?;
+    let len = if first_len & 0x80 == 0 {
+        usize::from(first_len)
+    } else {
+        let count = usize::from(first_len & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return Err(RemoteConfigError::InvalidBound);
+        }
+        let mut acc = 0usize;
+        for &b in &rest[..count] {
+            acc = (acc << 8) | usize::from(b);
+        }
+        rest = &rest[count..];
+        acc
+    };
+    if rest.len() < len {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    Ok((&rest[..len], &rest[len..]))
+}
+
+fn parse_der_time_unix(input: &[u8]) -> Result<(u64, &[u8]), RemoteConfigError> {
+    let &tag = input.first().ok_or(RemoteConfigError::InvalidBound)?;
+    let (bytes, rest) = parse_der_tlv(input, tag)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| RemoteConfigError::InvalidBound)?;
+    let parse_two = |s: &str| -> Result<u64, RemoteConfigError> {
+        if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RemoteConfigError::InvalidBound);
+        }
+        s.parse::<u64>()
+            .map_err(|_| RemoteConfigError::InvalidBound)
+    };
+    let (year, tail) = match tag {
+        0x17 => {
+            // UTCTime: YYMMDDHHMMSSZ
+            if text.len() != 13 || !text.ends_with('Z') {
+                return Err(RemoteConfigError::InvalidBound);
+            }
+            let yy = parse_two(&text[0..2])?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &text[2..12])
+        }
+        0x18 => {
+            // GeneralizedTime: YYYYMMDDHHMMSSZ
+            if text.len() != 15 || !text.ends_with('Z') {
+                return Err(RemoteConfigError::InvalidBound);
+            }
+            let year = text[0..4]
+                .parse::<u64>()
+                .map_err(|_| RemoteConfigError::InvalidBound)?;
+            (year, &text[4..14])
+        }
+        _ => return Err(RemoteConfigError::InvalidBound),
+    };
+    let month = parse_two(&tail[0..2])?;
+    let day = parse_two(&tail[2..4])?;
+    let hour = parse_two(&tail[4..6])?;
+    let minute = parse_two(&tail[6..8])?;
+    let second = parse_two(&tail[8..10])?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    // Civil date to days since 1970-01-01 (Howard Hinnant algorithm).
+    let y = if month <= 2 { year - 1 } else { year } as i64;
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let days = u64::try_from(days).map_err(|_| RemoteConfigError::InvalidBound)?;
+    let secs = days
+        .saturating_mul(86_400)
+        .saturating_add(hour * 3_600)
+        .saturating_add(minute * 60)
+        .saturating_add(second);
+    Ok((secs, rest))
+}
+
+fn parse_pkcs8_p256_scalar(der: &[u8]) -> Result<U256, RemoteConfigError> {
+    let (pkcs8, rest) = parse_der_tlv(der, 0x30)?;
+    if !rest.is_empty() {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let (version, rest) = parse_der_tlv(pkcs8, 0x02)?;
+    if version != [0x00] {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let (alg_id, rest) = parse_der_tlv(rest, 0x30)?;
+    let (oid_ec, alg_rest) = parse_der_tlv(alg_id, 0x06)?;
+    let (oid_curve, alg_tail) = parse_der_tlv(alg_rest, 0x06)?;
+    if oid_ec != OID_EC_PUBLIC_KEY || oid_curve != OID_PRIME256V1 || !alg_tail.is_empty() {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let (ec_priv_octets, _) = parse_der_tlv(rest, 0x04)?;
+    let (ec_priv_seq, _) = parse_der_tlv(ec_priv_octets, 0x30)?;
+    let (ec_ver, ec_rest) = parse_der_tlv(ec_priv_seq, 0x02)?;
+    if ec_ver != [0x01] {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let (scalar_bytes, _) = parse_der_tlv(ec_rest, 0x04)?;
+    let scalar_arr: [u8; 32] = scalar_bytes
+        .try_into()
+        .map_err(|_| RemoteConfigError::InvalidBound)?;
+    let scalar = U256::from_be_bytes(&scalar_arr);
+    if scalar.is_zero() || scalar.to_be_bytes() >= P256_N.to_be_bytes() {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    Ok(scalar)
 }
 
 /// Atomically writes a PEM file with mode `0600` (when `private` is true) or `0644` (when false).

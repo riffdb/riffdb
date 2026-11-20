@@ -478,8 +478,8 @@ jobs:
             printf '%s\n' "${RIFFDB_RELEASE_SSH_KEY}" >"$key_dir/release-ed25519"
             chmod 0600 "$key_dir/release-ed25519"
             ssh-keygen -y -f "$key_dir/release-ed25519" >"$key_dir/release-ed25519.pub"
-          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            echo "error: RIFFDB_RELEASE_SSH_KEY secret is required for tagged release publishing (F-188)" >&2
+          elif [[ "${{ github.event_name }}" == "push" || "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "error: RIFFDB_RELEASE_SSH_KEY secret is required for push and tagged release publishing (F-188)" >&2
             exit 1
           else
             ssh-keygen -q -t ed25519 -N '' -C riffdb-release -f "$key_dir/release-ed25519"

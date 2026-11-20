@@ -234,14 +234,21 @@ pub(crate) async fn reconcile_multi_database_inventory(
     // any public route or deprovisioning any existing database.
     let mut prepared_additions = Vec::with_capacity(added_configs.len());
     for database in &added_configs {
-        match build_provisioned_database_graph(
-            &candidate_config,
-            database,
-            started_at,
-            migration_exclusion,
-        ) {
-            Ok(built) => prepared_additions.push(built),
-            Err(_) => {
+        let candidate_clone = candidate_config.clone();
+        let database_clone: DatabaseConfig = (*database).clone();
+        let migration_exclusion_clone = migration_exclusion.clone();
+        let build_result = tokio::task::spawn_blocking(move || {
+            build_provisioned_database_graph(
+                &candidate_clone,
+                &database_clone,
+                started_at,
+                &migration_exclusion_clone,
+            )
+        })
+        .await;
+        match build_result {
+            Ok(Ok(built)) => prepared_additions.push(built),
+            Ok(Err(_)) | Err(_) => {
                 for graph in prepared_additions {
                     stop_and_shutdown_graph(graph).await;
                 }

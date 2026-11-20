@@ -71,7 +71,8 @@ use crate::cli::{
 use crate::config::{EffectiveConfig, Environment, ProcessEnvironment, resolve};
 use crate::credential::{
     BootstrapGeneration, CredentialError, bootstrap_material, normal_credential,
-    replace_normal_token, retain_normal_token,
+    preflight_new_credential_output, preflight_replace_credential_output, replace_normal_token,
+    retain_normal_token,
 };
 use crate::input::{
     InputError, MAX_INPUT_BYTES, read_file, read_path_or_stdin, utf8, validate_path,
@@ -11717,6 +11718,13 @@ async fn create_compiled_role_binding(
     {
         return Err(invalid_input(identity));
     }
+    if preflight_new_credential_output(&credential_output).is_err() {
+        return Err(local_error(
+            identity,
+            "credential_output_unwritable",
+            "credential output path already exists or cannot be created safely",
+        ));
+    }
     let grant = match application_role_grant_to_proto(
         bound_grant
             .as_ref()
@@ -13641,6 +13649,13 @@ async fn capability_command(
             {
                 return invalid_input(CommandIdentity::CapabilityCreate);
             }
+            if preflight_new_credential_output(&credential_output).is_err() {
+                return local_error(
+                    CommandIdentity::CapabilityCreate,
+                    "credential_output_unwritable",
+                    "credential output path already exists or cannot be created safely",
+                );
+            }
             if let Some(inventory_path) = inventory_file.as_ref()
                 && (validate_path(inventory_path).is_err()
                     || inventory_path.as_encoded_bytes() == b"-")
@@ -14103,6 +14118,13 @@ async fn capability_command(
                 || credential_output.as_encoded_bytes() == b"-"
             {
                 return invalid_input(CommandIdentity::CapabilityRotate);
+            }
+            if preflight_replace_credential_output(&credential_output).is_err() {
+                return local_error(
+                    CommandIdentity::CapabilityRotate,
+                    "credential_output_unwritable",
+                    "credential output path is unsafe or cannot be written safely",
+                );
             }
             if let Some(inventory_path) = inventory_file.as_ref()
                 && (validate_path(inventory_path).is_err()

@@ -255,6 +255,10 @@ def main() -> int:
                 str(target),
                 "--prefix",
                 str(prefix),
+                "--allowed-signers",
+                str(arguments.allowed_signers),
+                "--identity",
+                arguments.identity,
             ],
             cwd=scratch,
         )

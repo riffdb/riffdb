@@ -427,13 +427,18 @@ install_binaries_into() {
 stop_pid_gracefully() {
     local pid="$1"
     [[ -n "$pid" ]] || return 0
+    local timeout_secs="${RIFFDB_UPGRADE_STOP_TIMEOUT_SECS:-60}"
+    if [[ ! "$timeout_secs" =~ ^[0-9]+$ || "$timeout_secs" -lt 1 ]]; then
+        timeout_secs=60
+    fi
+    local max_ticks=$((timeout_secs * 20))
     if pid_is_live "$pid"; then
         if ! pid_matches_riffdbd "$pid" "$server_toml"; then
             fail "refusing to signal PID $pid: process is no longer riffdbd for $server_toml"
         fi
         kill -TERM "$pid" 2>/dev/null || true
         local i
-        for ((i = 0; i < 600; i++)); do
+        for ((i = 0; i < max_ticks; i++)); do
             if ! pid_is_live "$pid"; then
                 return 0
             fi
@@ -468,16 +473,29 @@ start_config_root_daemon() {
         sleep 0.05
     done
     kill -TERM "$new_pid" 2>/dev/null || true
+    # F-68: Wait in a bounded loop for the failed candidate process to exit
+    # before returning so rollback start cannot race on database locks/ports.
+    for ((i = 0; i < 200; i++)); do
+        if ! pid_is_live "$new_pid"; then
+            break
+        fi
+        sleep 0.05
+    done
     return 1
 }
 
 if [[ "$scope" == "config_root" ]]; then
     mkdir -p -- "$bin_dir"
     was_running="$live_running"
-    if ((no_restart == 0 && live_running == 1)); then
-        stop_pid_gracefully "$running_pid"
-    fi
+    # F-68: Install candidate binaries BEFORE stopping the live daemon (atomic
+    # staged rename avoids ETXTBSY and keeps the live daemon running if install fails).
     install_binaries_into "$bin_dir" 0 || fail "failed to install candidate binaries; previous binaries preserved"
+    if ((no_restart == 0 && live_running == 1)); then
+        if ! stop_pid_gracefully "$running_pid"; then
+            rollback_binaries_in "$bin_dir" 0
+            fail "failed to stop predecessor riffdbd ($running_pid); rolled back binaries"
+        fi
+    fi
     if ((no_restart == 0)); then
         if ! start_config_root_daemon; then
             rollback_binaries_in "$bin_dir" 0

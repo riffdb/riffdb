@@ -102,7 +102,9 @@ jq -n \
 "$distribution/install/riffdb-install" \
     --distribution "$distribution" \
     --target "$(jq -er '.target' "$distribution/metadata/artifacts-v1.json")" \
-    --prefix "$legacy" >/dev/null
+    --prefix "$legacy" \
+    --allowed-signers "$allowed_signers" \
+    --identity "$identity" >/dev/null
 
 target="$(jq -er '.target' "$distribution/metadata/artifacts-v1.json")"
 case "$target" in

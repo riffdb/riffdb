@@ -81,7 +81,14 @@ if [[ -n "${RIFFDB_INSTALL_TEST_SYSTEM_ROOT:-}" ]]; then
 fi
 
 temporary_root="$(mktemp -d "${TMPDIR:-/tmp}/riffdb-add-database.XXXXXX")"
+was_active=0
+daemon_stopped=0
+mutated_live_layout=0
+simulated_interrupt=0
 cleanup() {
+    if ((daemon_stopped == 1 && was_active == 1 && no_start == 0 && simulated_interrupt == 0 && mutated_live_layout == 0)); then
+        "${service_arguments[@]}" start riffdbd.service >/dev/null 2>&1 || true
+    fi
     rm -rf -- "$temporary_root"
 }
 trap cleanup EXIT INT TERM
@@ -306,6 +313,7 @@ read_journal_field() {
 
 interrupt_after() {
     if [[ "${RIFFDB_INSTALL_TEST_INTERRUPT_AFTER:-}" == "$1" ]]; then
+        simulated_interrupt=1
         printf 'riffdb database add: simulated interruption after %s\n' "$1" >&2
         exit 86
     fi
@@ -363,6 +371,41 @@ else
     fi
 fi
 
+# F-186: Validate staging paths, backup directory types, and alias cap BEFORE
+# stopping riffdbd.service so validation refusals never leave the daemon down.
+[[ "$(managed_type "$journal_path.new")" == absent ]] \
+    || fail "refusing to overwrite existing staging file '$journal_path.new'"
+[[ "$(managed_type "$config_path.new")" == absent ]] \
+    || fail "refusing to overwrite existing staging file '$config_path.new'"
+if [[ "$mode" == legacy ]]; then
+    preflight_aliases=(default)
+    if [[ "$(managed_type "$data_root/backups/default")" != directory \
+        && "$(managed_type "$staged_backup_path")" == absent ]]
+    then
+        [[ "$(managed_type "$data_root/backups")" == directory ]] \
+            || fail 'legacy backup root is missing or unsafe'
+    fi
+else
+    copy_managed_to_local "$config_path" "$current_config"
+    mapfile -t preflight_aliases < <(
+        sed -n 's/^\[databases\.\([a-z][a-z0-9_-]\{0,63\}\)\]$/\1/p' \
+            "$current_config"
+    )
+    if ((${#preflight_aliases[@]} == 0)) && [[ -f "$temporary_root/named-migrated.toml" ]]; then
+        mapfile -t preflight_aliases < <(
+            sed -n 's/^\[databases\.\([a-z][a-z0-9_-]\{0,63\}\)\]$/\1/p' \
+                "$temporary_root/named-migrated.toml"
+        )
+    fi
+fi
+if [[ " ${preflight_aliases[*]} " != *" $alias "* ]]; then
+    preflight_aliases+=("$alias")
+fi
+((${#preflight_aliases[@]} <= 32)) || fail 'at most 32 databases may be configured'
+alias_backup_type="$(managed_type "$data_root/backups/$alias")"
+[[ "$alias_backup_type" == absent || "$alias_backup_type" == directory ]] \
+    || fail "backup path '$data_root/backups/$alias' is not a safe directory"
+
 was_active=0
 if "${service_arguments[@]}" --quiet is-active riffdbd.service; then
     was_active=1
@@ -370,6 +413,7 @@ if "${service_arguments[@]}" --quiet is-active riffdbd.service; then
         fail '--no-start requires riffdbd.service to already be inactive'
     fi
     "${service_arguments[@]}" stop riffdbd.service
+    daemon_stopped=1
 fi
 
 if (( ! resuming_journal )); then
@@ -403,6 +447,7 @@ if [[ "$mode" == legacy ]]; then
             [[ "$(managed_type "$data_root/backups")" == directory ]] \
                 || fail 'legacy backup root is missing or unsafe'
             managed_move "$data_root/backups" "$staged_backup_path"
+            mutated_live_layout=1
             managed_sync "$data_root"
             write_journal "$mode" legacy_backup_staged
             interrupt_after legacy_backup_staged
@@ -427,6 +472,7 @@ else
     render_config "$target_config" 0 "${aliases[@]}"
 fi
 publish_managed_file "$target_config" "$config_path"
+mutated_live_layout=1
 write_journal "$mode" config_published
 interrupt_after config_published
 managed_remove_file "$journal_path"
@@ -441,5 +487,6 @@ else
     else
         "${service_arguments[@]}" start riffdbd.service
     fi
+    daemon_stopped=0
     printf "Database '%s' added and riffdbd.service started.\n" "$alias"
 fi

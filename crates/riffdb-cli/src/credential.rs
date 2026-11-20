@@ -414,6 +414,57 @@ fn remove_existing_regular_file_if_forced(path: &Path, force: bool) -> Result<()
     }
 }
 
+pub(crate) fn preflight_new_credential_output(path: &OsString) -> Result<(), CredentialError> {
+    let target = checked_real_path(path)?;
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => return Err(CredentialError::Retention),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(CredentialError::Retention),
+    }
+    preflight_credential_parent_writable(&target)
+}
+
+pub(crate) fn preflight_replace_credential_output(path: &OsString) -> Result<(), CredentialError> {
+    let target = checked_real_path(path)?;
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(CredentialError::Retention);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(CredentialError::Retention),
+    }
+    preflight_credential_parent_writable(&target)
+}
+
+fn preflight_credential_parent_writable(target: &Path) -> Result<(), CredentialError> {
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|_| CredentialError::Retention)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(CredentialError::Retention);
+    }
+    let mut probe_os = target.as_os_str().to_os_string();
+    probe_os.push(format!(".preflight-{}", std::process::id()));
+    let probe = PathBuf::from(&probe_os);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&probe)
+        .map_err(|_| CredentialError::Retention)?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 pub(crate) fn retain_normal_token(path: &OsString, token: String) -> Result<(), CredentialError> {
     let path = checked_real_path(path)?;
     let token = Zeroizing::new(token);

@@ -139,7 +139,13 @@ def safe_extract_crate(archive_path: Path, destination: Path, expected_root: str
     return root
 
 
-def smoke_native(distribution: Path, target: str, scratch: Path) -> None:
+def smoke_native(
+    distribution: Path,
+    target: str,
+    scratch: Path,
+    allowed_signers: Path,
+    identity: str,
+) -> None:
     prefix = scratch / "native-prefix"
     prefix.mkdir()
     run(
@@ -151,6 +157,10 @@ def smoke_native(distribution: Path, target: str, scratch: Path) -> None:
             target,
             "--prefix",
             str(prefix),
+            "--allowed-signers",
+            str(allowed_signers),
+            "--identity",
+            identity,
         ],
         cwd=scratch,
     )
@@ -503,7 +513,12 @@ def main() -> int:
     checks: list[dict[str, object]] = []
     try:
         for name, operation in (
-            ("native", lambda: smoke_native(distribution, target, scratch)),
+            (
+                "native",
+                lambda: smoke_native(
+                    distribution, target, scratch, arguments.allowed_signers, arguments.identity
+                ),
+            ),
             (
                 "typescript",
                 lambda: smoke_typescript(

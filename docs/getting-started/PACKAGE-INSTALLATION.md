@@ -213,7 +213,9 @@ sha256sum --strict --check checksums.sha256
 /absolute/path/to/distribution/install/riffdb-install \
   --distribution /absolute/path/to/distribution \
   --target x86_64-unknown-linux-gnu \
-  --prefix "$HOME/.local"
+  --prefix "$HOME/.local" \
+  --allowed-signers /protected/riffdb-allowed-signers \
+  --identity riffdb-release
 ```
 
 Run both verification commands from the distribution root. They use only the

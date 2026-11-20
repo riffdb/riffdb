@@ -1449,6 +1449,12 @@ pub(crate) enum MultiDatabaseEvent {
         generation: u64,
         prepared: Box<crate::online_migration_driver::PreparedOnlineMigrationCutover>,
     },
+    OnlineMaintenanceCompleted {
+        database_index: usize,
+        generation: u64,
+        scrub_failed: bool,
+        failed: bool,
+    },
     RuntimeStopped {
         database_index: usize,
         generation: u64,
@@ -2598,10 +2604,136 @@ async fn run_multi_database_server(
                         }
                         continue;
                     }
+                    MultiDatabaseEvent::OnlineMaintenanceCompleted {
+                        database_index,
+                        generation: event_generation,
+                        scrub_failed,
+                        failed,
+                    } => {
+                        if let Some(entry) = graphs.get(database_index)
+                            && !entry.deprovisioned
+                            && entry.generation == event_generation
+                        {
+                            if failed {
+                                quarantine_multi_database_generation(
+                                    database_index,
+                                    &routes,
+                                    &hosted_mcp,
+                                    &hosted_http,
+                                    &mut graphs,
+                                )
+                                .await?;
+                            } else if scrub_failed && let Some(graph) = entry.graph.as_ref() {
+                                graph.record_online_scrub_failure();
+                            }
+                        }
+                        continue;
+                    }
                     MultiDatabaseEvent::Maintenance {
                         database_index,
                         mut trigger,
                     } => {
+                        if graphs.get(database_index).is_some_and(|g| {
+                            !g.deprovisioned
+                                && g.maintenance_lifecycle.online_execution_enabled()
+                                && matches!(
+                                    &trigger,
+                                    MaintenanceTrigger::CreateBackup { .. }
+                                        | MaintenanceTrigger::StorageScrub { .. }
+                                )
+                        }) {
+                            // F-144: Spawn multi-DB online backup/scrub asynchronously
+                            // instead of awaiting inline in the supervisor `select!` loop
+                            // so other databases' promotions/demotions/health stay responsive.
+                            let entry = &graphs[database_index];
+                            let event_generation = entry.generation;
+                            let shared_ports = entry.graph.as_ref().map(|g| g.shared_read_ports());
+                            let storage = entry.maintenance.as_ref().map(|m| m.storage());
+                            let maintenance_lifecycle = Arc::clone(&entry.maintenance_lifecycle);
+                            let config_clone = config.clone();
+                            let sender = event_sender.clone();
+                            monitors.push(tokio::spawn(async move {
+                                let (failed, scrub_failed) = if trigger
+                                    .wait_for_start_ready()
+                                    .await
+                                    .is_err()
+                                {
+                                    (true, false)
+                                } else {
+                                    let (Some(shared_ports), Some(storage)) =
+                                        (shared_ports, storage)
+                                    else {
+                                        let _ = sender
+                                            .send(MultiDatabaseEvent::OnlineMaintenanceCompleted {
+                                                database_index,
+                                                generation: event_generation,
+                                                scrub_failed: false,
+                                                failed: true,
+                                            })
+                                            .await;
+                                        return;
+                                    };
+                                    match trigger {
+                                        MaintenanceTrigger::CreateBackup { request, .. } => {
+                                            let op_id = request.operation_id();
+                                            let res = tokio::task::spawn_blocking(move || {
+                                                let mut slot = storage
+                                                    .lock()
+                                                    .map_err(|_| DaemonError::MaintenanceDriver)?;
+                                                let mut maint = slot
+                                                    .ordinary_mut()
+                                                    .map_err(|_| DaemonError::MaintenanceDriver)?;
+                                                run_online_create_backup(
+                                                    &mut maint,
+                                                    &shared_ports,
+                                                    &maintenance_lifecycle,
+                                                    op_id,
+                                                )
+                                                .map_err(|_| DaemonError::MaintenanceDriver)
+                                            })
+                                            .await;
+                                            (!matches!(res, Ok(Ok(()))), false)
+                                        }
+                                        MaintenanceTrigger::StorageScrub { request, .. } => {
+                                            let op_id = request.operation_id();
+                                            let res = tokio::task::spawn_blocking(move || {
+                                                let prepared =
+                                                    GenerationInputs::load(&config_clone)?;
+                                                let mut slot = storage
+                                                    .lock()
+                                                    .map_err(|_| DaemonError::MaintenanceDriver)?;
+                                                let mut maint = slot
+                                                    .ordinary_mut()
+                                                    .map_err(|_| DaemonError::MaintenanceDriver)?;
+                                                run_online_storage_scrub(
+                                                    &mut maint,
+                                                    &shared_ports,
+                                                    &maintenance_lifecycle,
+                                                    prepared.startup_inputs,
+                                                    op_id,
+                                                )
+                                                .map_err(|_| DaemonError::MaintenanceDriver)
+                                            })
+                                            .await;
+                                            match res {
+                                                Ok(Ok(clean)) => (false, !clean),
+                                                _ => (true, false),
+                                            }
+                                        }
+                                        _ => (true, false),
+                                    }
+                                };
+                                let _ = sender
+                                    .send(MultiDatabaseEvent::OnlineMaintenanceCompleted {
+                                        database_index,
+                                        generation: event_generation,
+                                        scrub_failed,
+                                        failed,
+                                    })
+                                    .await;
+                            }));
+                            continue;
+                        }
                         if graphs.get(database_index).is_some_and(|g| {
                             !g.deprovisioned
                                 && g.maintenance_lifecycle.online_execution_enabled()
@@ -6294,6 +6426,16 @@ enum TlsAlpnProfile {
     Http1Tls13,
 }
 
+struct AutoIssueRenewalState {
+    listener_endpoint: riffdb_config::CanonicalHttpsEndpoint,
+    ca_cert_path: PathBuf,
+    ca_key_path: PathBuf,
+    validity_days: u16,
+    issue_client: bool,
+    renew_at: std::time::SystemTime,
+    next_retry_at: Option<std::time::Instant>,
+}
+
 struct ReloadableTlsIdentity {
     certificate_path: PathBuf,
     private_key_path: PathBuf,
@@ -6306,6 +6448,17 @@ struct ReloadableTlsIdentity {
     drain_timeout: Duration,
     rejected_files: Option<TlsFilePairIdentity>,
     unavailable_reported: bool,
+    auto_issue_renewal: Option<AutoIssueRenewalState>,
+}
+
+fn compute_leaf_renewal_time(cert_path: &Path) -> Option<std::time::SystemTime> {
+    let (bytes, _) = read_transport_file(cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false).ok()?;
+    let pem = std::str::from_utf8(&bytes).ok()?;
+    let (not_before, not_after) = riffdb_config::certificate_validity_window_unix(pem).ok()?;
+    let lifetime = not_after.saturating_sub(not_before);
+    let lead = (lifetime / 3).min(30 * 86_400);
+    let renew_unix = not_after.saturating_sub(lead);
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(renew_unix))
 }
 
 impl ReloadableTlsIdentity {
@@ -6332,6 +6485,21 @@ impl ReloadableTlsIdentity {
             &expected_identity,
             alpn_profile,
         )?;
+        let auto_issue_renewal = listener.tls().auto_issue().and_then(|auto| {
+            let ca_cert_path = auto.ca_certificate().as_path().to_path_buf();
+            let ca_key_path = auto.ca_private_key().as_path().to_path_buf();
+            let issue_client = client_ca_path.as_deref() == Some(ca_cert_path.as_path());
+            let renew_at = compute_leaf_renewal_time(&certificate_path)?;
+            Some(AutoIssueRenewalState {
+                listener_endpoint: listener.public_endpoint().clone(),
+                ca_cert_path,
+                ca_key_path,
+                validity_days: auto.validity_days().get(),
+                issue_client,
+                renew_at,
+                next_retry_at: None,
+            })
+        });
         Ok(Self {
             certificate_path,
             private_key_path,
@@ -6344,10 +6512,61 @@ impl ReloadableTlsIdentity {
             drain_timeout: listener.bounds().drain_timeout(),
             rejected_files: None,
             unavailable_reported: false,
+            auto_issue_renewal,
         })
     }
 
+    fn maybe_renew_auto_issued_leaf(&mut self) {
+        let Some(renewal) = self.auto_issue_renewal.as_mut() else {
+            return;
+        };
+        if std::time::SystemTime::now() < renewal.renew_at {
+            return;
+        }
+        let now_mono = std::time::Instant::now();
+        if renewal.next_retry_at.is_some_and(|retry| now_mono < retry) {
+            return;
+        }
+        let renewed = renew_auto_issued_tls_files_at(
+            &self.certificate_path,
+            &self.private_key_path,
+            &renewal.ca_cert_path,
+            &renewal.ca_key_path,
+            self.client_ca_path.as_deref(),
+            &renewal.listener_endpoint,
+            renewal.validity_days,
+            renewal.issue_client,
+            true,
+        );
+        match renewed {
+            Ok(()) => {
+                if let Ok((snapshot, files)) = load_tls_snapshot(
+                    &self.certificate_path,
+                    &self.private_key_path,
+                    self.client_ca_path.as_deref(),
+                    &self.expected_identity,
+                    self.alpn_profile,
+                ) {
+                    self.current = snapshot;
+                    self.current_files = files;
+                    self.rejected_files = None;
+                    if let Some(next_renew) = compute_leaf_renewal_time(&self.certificate_path) {
+                        renewal.renew_at = next_renew;
+                    }
+                    renewal.next_retry_at = None;
+                    self.signal.publish_successor();
+                } else {
+                    renewal.next_retry_at = Some(now_mono + Duration::from_secs(30));
+                }
+            }
+            Err(_) => {
+                renewal.next_retry_at = Some(now_mono + Duration::from_secs(30));
+            }
+        }
+    }
+
     fn snapshot_for_new_handshake(&mut self) -> TlsHandshakeSnapshot {
+        self.maybe_renew_auto_issued_leaf();
         let observed = tls_file_pair_identity(
             &self.certificate_path,
             &self.private_key_path,
@@ -6438,9 +6657,35 @@ pub(crate) fn ensure_auto_issued_tls_files(
         .tls()
         .client_ca_certificate()
         .map(riffdb_config::ProtectedFilePath::as_path);
-    let expected_identity = listener.public_endpoint().identity();
+    let issue_client = client_ca_path == Some(ca_cert_path);
+    renew_auto_issued_tls_files_at(
+        cert_path,
+        key_path,
+        ca_cert_path,
+        ca_key_path,
+        client_ca_path,
+        listener.public_endpoint(),
+        auto.validity_days().get(),
+        issue_client,
+        false,
+    )
+}
 
-    let existing_valid = cert_path.exists()
+#[allow(clippy::too_many_arguments)]
+fn renew_auto_issued_tls_files_at(
+    cert_path: &Path,
+    key_path: &Path,
+    ca_cert_path: &Path,
+    ca_key_path: &Path,
+    client_ca_path: Option<&Path>,
+    endpoint: &riffdb_config::CanonicalHttpsEndpoint,
+    validity_days: u16,
+    issue_client: bool,
+    force_leaf_renewal: bool,
+) -> Result<(), DaemonError> {
+    let expected_identity = endpoint.identity();
+    if !force_leaf_renewal
+        && cert_path.exists()
         && key_path.exists()
         && ca_cert_path.exists()
         && ca_key_path.exists()
@@ -6453,26 +6698,68 @@ pub(crate) fn ensure_auto_issued_tls_files(
             TlsAlpnProfile::Http2,
         )
         .is_ok()
-        && verify_auto_issued_cert_not_expired(cert_path, ca_cert_path).is_ok();
-    if existing_valid {
-        return Ok(());
+    {
+        match verify_auto_issued_cert_status(cert_path, ca_cert_path) {
+            AutoIssuedCertStatus::Valid => return Ok(()),
+            // F-189: CertNotValidYet (e.g. clock skew) MUST fail closed
+            // without destructively regenerating CA or leaf files.
+            AutoIssuedCertStatus::NotValidYet => return Err(DaemonError::TlsConfiguration),
+            AutoIssuedCertStatus::ExpiredOrInvalid => {}
+        }
     }
 
     if let Some(client_ca) = client_ca_path.filter(|path| *path != ca_cert_path) {
         load_client_ca_root_store(client_ca)?;
     }
-    let issue_client = client_ca_path == Some(ca_cert_path);
-    let bundle = riffdb_config::issue_tls_bundle(
-        listener.public_endpoint(),
-        auto.validity_days().get(),
-        issue_client,
-    )
-    .map_err(|_| DaemonError::TlsConfiguration)?;
 
-    riffdb_config::write_protected_pem_file(ca_cert_path, bundle.ca().certificate_pem(), false)
-        .map_err(|_| DaemonError::TlsMaterial)?;
-    riffdb_config::write_protected_pem_file(ca_key_path, bundle.ca().private_key_pem(), true)
-        .map_err(|_| DaemonError::TlsMaterial)?;
+    // F-189: If the existing local CA certificate and key are present and the CA
+    // itself is still valid, re-issue ONLY the leaf certificates under the
+    // existing CA so existing clients pinning `ca.pem` do not break.
+    let mut reused_existing_ca = false;
+    let bundle = if ca_cert_path.exists() && ca_key_path.exists() {
+        let ca_valid = read_transport_file(ca_cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)
+            .ok()
+            .and_then(|(cert_bytes, _)| String::from_utf8(cert_bytes).ok())
+            .and_then(|ca_cert_pem| {
+                let (ca_nb, ca_na) =
+                    riffdb_config::certificate_validity_window_unix(&ca_cert_pem).ok()?;
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs();
+                if now_unix < ca_nb || now_unix >= ca_na {
+                    return None;
+                }
+                let (key_bytes, _) =
+                    read_transport_file(ca_key_path, MAX_PRIVATE_KEY_BYTES, true).ok()?;
+                let ca_key_pem = String::from_utf8(key_bytes).ok()?;
+                riffdb_config::reissue_leaf_bundle_from_ca_pem(
+                    &ca_cert_pem,
+                    &ca_key_pem,
+                    endpoint,
+                    validity_days,
+                    issue_client,
+                )
+                .ok()
+            });
+        if let Some(bundle) = ca_valid {
+            reused_existing_ca = true;
+            bundle
+        } else {
+            riffdb_config::issue_tls_bundle(endpoint, validity_days, issue_client)
+                .map_err(|_| DaemonError::TlsConfiguration)?
+        }
+    } else {
+        riffdb_config::issue_tls_bundle(endpoint, validity_days, issue_client)
+            .map_err(|_| DaemonError::TlsConfiguration)?
+    };
+
+    if !reused_existing_ca {
+        riffdb_config::write_protected_pem_file(ca_cert_path, bundle.ca().certificate_pem(), false)
+            .map_err(|_| DaemonError::TlsMaterial)?;
+        riffdb_config::write_protected_pem_file(ca_key_path, bundle.ca().private_key_pem(), true)
+            .map_err(|_| DaemonError::TlsMaterial)?;
+    }
     riffdb_config::write_protected_pem_file(cert_path, bundle.server().certificate_pem(), false)
         .map_err(|_| DaemonError::TlsMaterial)?;
     riffdb_config::write_protected_pem_file(key_path, bundle.server().private_key_pem(), true)
@@ -6668,39 +6955,50 @@ pub(crate) fn transport_file_identity(
     })
 }
 
-fn verify_auto_issued_cert_not_expired(
-    cert_path: &Path,
-    ca_cert_path: &Path,
-) -> Result<(), DaemonError> {
-    let (cert_bytes, _) = read_transport_file(cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)?;
-    let (ca_bytes, _) = read_transport_file(ca_cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)?;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AutoIssuedCertStatus {
+    Valid,
+    NotValidYet,
+    ExpiredOrInvalid,
+}
+
+fn verify_auto_issued_cert_status(cert_path: &Path, ca_cert_path: &Path) -> AutoIssuedCertStatus {
+    let Ok((cert_bytes, _)) = read_transport_file(cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)
+    else {
+        return AutoIssuedCertStatus::ExpiredOrInvalid;
+    };
+    let Ok((ca_bytes, _)) = read_transport_file(ca_cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)
+    else {
+        return AutoIssuedCertStatus::ExpiredOrInvalid;
+    };
     let mut cert_reader = io::Cursor::new(&cert_bytes);
-    let cert_der = CertificateDer::pem_reader_iter(&mut cert_reader)
-        .next()
-        .ok_or(DaemonError::TlsConfiguration)?
-        .map_err(|_| DaemonError::TlsConfiguration)?;
+    let Some(Ok(cert_der)) = CertificateDer::pem_reader_iter(&mut cert_reader).next() else {
+        return AutoIssuedCertStatus::ExpiredOrInvalid;
+    };
     let mut ca_reader = io::Cursor::new(&ca_bytes);
-    let ca_der = CertificateDer::pem_reader_iter(&mut ca_reader)
-        .next()
-        .ok_or(DaemonError::TlsConfiguration)?
-        .map_err(|_| DaemonError::TlsConfiguration)?;
-    let end_entity =
-        webpki::EndEntityCert::try_from(&cert_der).map_err(|_| DaemonError::TlsConfiguration)?;
-    let anchor =
-        webpki::anchor_from_trusted_cert(&ca_der).map_err(|_| DaemonError::TlsConfiguration)?;
+    let Some(Ok(ca_der)) = CertificateDer::pem_reader_iter(&mut ca_reader).next() else {
+        return AutoIssuedCertStatus::ExpiredOrInvalid;
+    };
+    let Ok(end_entity) = webpki::EndEntityCert::try_from(&cert_der) else {
+        return AutoIssuedCertStatus::ExpiredOrInvalid;
+    };
+    let Ok(anchor) = webpki::anchor_from_trusted_cert(&ca_der) else {
+        return AutoIssuedCertStatus::ExpiredOrInvalid;
+    };
     let now = tokio_rustls::rustls::pki_types::UnixTime::now();
-    end_entity
-        .verify_for_usage(
-            webpki::ALL_VERIFICATION_ALGS,
-            &[anchor],
-            &[],
-            now,
-            webpki::KeyUsage::server_auth(),
-            None,
-            None,
-        )
-        .map(|_| ())
-        .map_err(|_| DaemonError::TlsConfiguration)
+    match end_entity.verify_for_usage(
+        webpki::ALL_VERIFICATION_ALGS,
+        &[anchor],
+        &[],
+        now,
+        webpki::KeyUsage::server_auth(),
+        None,
+        None,
+    ) {
+        Ok(_) => AutoIssuedCertStatus::Valid,
+        Err(webpki::Error::CertNotValidYet { .. }) => AutoIssuedCertStatus::NotValidYet,
+        Err(_) => AutoIssuedCertStatus::ExpiredOrInvalid,
+    }
 }
 
 fn verify_certificate_identity(
