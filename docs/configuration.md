@@ -619,11 +619,11 @@ mode, mutual-TLS selector, cipher-suite selector, or provider selector. The
 certificate must contain the DNS/IP identity in `public_endpoint`; validation
 happens before bind. Certificate/key replacements are adopted atomically for
 new handshakes only after the complete pair validates. Unauthenticated
-connections on direct-TLS gRPC, HTTP/JSON, and hosted MCP listeners share a
-bounded pre-authentication slot pool (at most half of `max_connections`, capped
-at 64, minimum 1) and must complete cryptographic authentication within 15
-seconds (clamped to `idle_timeout_seconds`); transport keepalive traffic does
-not extend that pre-authentication deadline.
+connections on direct-TLS and cleartext gRPC, HTTP/JSON, and hosted MCP
+listeners share a bounded pre-authentication slot pool (at most half of
+`max_connections`, capped at 256, minimum 1) and must complete cryptographic
+authentication within 15 seconds (clamped to `idle_timeout_seconds`); transport
+keepalive traffic does not extend that pre-authentication deadline.
 
 The equivalent multi-database form is:
 

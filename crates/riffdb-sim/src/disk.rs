@@ -1176,4 +1176,98 @@ mod tests {
         not_found.fold_u64(TRACE_MEDIA_CREATE);
         assert_ne!(already_exists.digest(), not_found.digest());
     }
+
+    #[test]
+    fn incremental_sync_matches_full_volatile_image_across_writes_and_truncations() {
+        fn apply_mutation(file: &mut SimFile, mutation: Mutation) {
+            match &mutation {
+                Mutation::Write { offset, data } => {
+                    let start = usize::try_from(*offset).unwrap();
+                    let end = start + data.len();
+                    if file.volatile.len() < end {
+                        file.volatile.resize(end, 0);
+                        file.unsynced.push(Mutation::SetLen { len: end as u64 });
+                    }
+                    file.volatile[start..end].copy_from_slice(data);
+                }
+                Mutation::SetLen { len } => {
+                    file.volatile.resize(*len as usize, 0);
+                }
+            }
+            file.unsynced.push(mutation);
+        }
+
+        let mut file = SimFile::default();
+        apply_mutation(
+            &mut file,
+            Mutation::Write {
+                offset: 4,
+                data: b"alpha".to_vec(),
+            },
+        );
+        apply_mutation(
+            &mut file,
+            Mutation::Write {
+                offset: 20,
+                data: b"omega".to_vec(),
+            },
+        );
+        apply_mutation(&mut file, Mutation::SetLen { len: 12 });
+        apply_mutation(
+            &mut file,
+            Mutation::Write {
+                offset: 8,
+                data: b"beta-tail".to_vec(),
+            },
+        );
+        apply_mutation(&mut file, Mutation::SetLen { len: 32 });
+        let expected_before = file.volatile.clone();
+        flush_unsynced_to_durable(&mut file);
+        assert!(file.unsynced.is_empty());
+        assert_eq!(file.durable, expected_before);
+        assert_eq!(file.durable, file.volatile);
+
+        // Second sync cycle shrinking below previous durable length.
+        apply_mutation(&mut file, Mutation::SetLen { len: 6 });
+        apply_mutation(
+            &mut file,
+            Mutation::Write {
+                offset: 0,
+                data: b"Z".to_vec(),
+            },
+        );
+        let expected_after = file.volatile.clone();
+        flush_unsynced_to_durable(&mut file);
+        assert!(file.unsynced.is_empty());
+        assert_eq!(file.durable, expected_after);
+        assert_eq!(file.durable, file.volatile);
+    }
+
+    #[test]
+    fn fork_produces_completely_independent_disk_state() {
+        let base = SimDisk::new(FaultConfig::quiet(77));
+        let epoch = base.epoch();
+        let name = "/db/file";
+        base.media_create_new(epoch, name).unwrap();
+        base.media_write_at(epoch, name, 0, b"baseline-data")
+            .unwrap();
+        base.media_sync(epoch, name, true).unwrap();
+        let base_digest = base.trace_digest();
+        let base_counters = base.counters();
+
+        let forked = base.fork();
+        let fork_epoch = forked.epoch();
+        forked
+            .media_write_at(fork_epoch, name, 0, b"MUTATED!!")
+            .unwrap();
+        forked.media_sync(fork_epoch, name, true).unwrap();
+        forked.crash();
+
+        assert!(!base.is_crashed());
+        assert_eq!(base.trace_digest(), base_digest);
+        assert_eq!(base.counters(), base_counters);
+        let mut buf = [0u8; 13];
+        base.media_read_exact_at(epoch, name, 0, &mut buf).unwrap();
+        assert_eq!(&buf, b"baseline-data");
+    }
 }

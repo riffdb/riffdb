@@ -8,7 +8,7 @@
 # Rule (riffdb_bench_root::test_data_root reads the variable this sets):
 #   1. RIFFDB_TEST_DATA_ROOT, when set, is kept (set it to a disk path to force
 #      disk);
-#   2. else /dev/shm/riffdb-tests, when /dev/shm is tmpfs with at least 8 GiB
+#   2. else /dev/shm/riffdb-tests, when /dev/shm is tmpfs with at least 4 GiB
 #      free;
 #   3. else nothing is printed and tests keep their on-disk defaults.
 # TMPDIR is set below the chosen root only when the caller has not set it.
@@ -19,7 +19,7 @@
 # on tmpfs concurrent maintenance tests in one process collide on reopen.
 set -euo pipefail
 
-min_free_bytes=$((8 * 1024 * 1024 * 1024))
+min_free_bytes=$((4 * 1024 * 1024 * 1024))
 root="${RIFFDB_TEST_DATA_ROOT:-}"
 scratch_reason="caller-provided RIFFDB_TEST_DATA_ROOT"
 if [[ -z "$root" ]]; then

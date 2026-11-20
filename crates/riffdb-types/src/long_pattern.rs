@@ -1651,7 +1651,30 @@ mod tests {
             &long_one,
         )
         .expect("compile long _+% pattern");
+        let started = std::time::Instant::now();
         assert!(!long_pattern.matches_source(&"a".repeat(4_000)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "linear-time Thompson NFA must reject pathological input without backtracking (took {:?})",
+            started.elapsed()
+        );
+
+        // Classic exponential-backtracking `%a%a...%b` pattern against a long `a` run.
+        let mut adversarial = "%a".repeat(25);
+        adversarial.push_str("%b");
+        let adversarial_pattern = CompiledLongPatternV1::compile(
+            LongPatternOperatorV1::Like,
+            LongPatternProfileV1::BinaryUtf8V1,
+            &adversarial,
+        )
+        .expect("compile adversarial %a...%b pattern");
+        let adv_started = std::time::Instant::now();
+        assert!(!adversarial_pattern.matches_source(&"a".repeat(4_000)));
+        assert!(
+            adv_started.elapsed() < std::time::Duration::from_millis(200),
+            "adversarial backtracking pattern must execute in linear time (took {:?})",
+            adv_started.elapsed()
+        );
         let mut long_hit = "x".repeat(50);
         long_hit.push('z');
         long_hit.push_str(&"aQ".repeat(100));

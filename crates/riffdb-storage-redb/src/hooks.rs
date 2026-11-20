@@ -191,8 +191,13 @@ enum FailpointAction {
 }
 
 /// Terminates a deliberate crash-test child via `SIGABRT` without triggering
-/// system core-dump collection (`RLIMIT_CORE = 0`).
+/// system core-dump collection (`RLIMIT_CORE = 0` and Linux `PR_SET_DUMPABLE = 0`).
 pub(crate) fn abort_without_core_dump() -> ! {
+    #[cfg(target_os = "linux")]
+    {
+        let _ =
+            rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+    }
     #[cfg(unix)]
     {
         let _ = rustix::process::setrlimit(

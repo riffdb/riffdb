@@ -108,7 +108,7 @@ struct RetentionSweep {
     saw_after: bool,
 }
 
-fn sweep_online_retention_windows(seed: u64) -> RetentionSweep {
+fn sweep_online_retention_windows(seed: u64, reopen_from_fork: bool) -> RetentionSweep {
     let mut sweep = RetentionSweep {
         crashed: 0,
         torn: 0,
@@ -116,17 +116,29 @@ fn sweep_online_retention_windows(seed: u64) -> RetentionSweep {
         saw_after: false,
     };
     let fixtures = oracle_fixtures();
-    let base_disk = SimDisk::new(FaultConfig::quiet(seed));
-    {
-        let mut ports = prepare_simulated(&base_disk);
+    let base_disk = reopen_from_fork.then(|| {
+        let disk = SimDisk::new(FaultConfig::quiet(seed));
+        let mut ports = prepare_simulated(&disk);
         let _ = commit_workload_with_model(&ports, &fixtures);
         deliver(&mut ports, &fixtures[0]);
         deliver(&mut ports, &fixtures[1]);
         assert!(ports.has_undelivered_outbox().expect("outbox state"));
-    }
+        disk
+    });
     for window in (1..=160_u64).step_by(2) {
-        let disk = base_disk.fork();
-        let ports = open_operational(open_simulated(&disk));
+        let (disk, ports) = if let Some(base) = &base_disk {
+            let disk = base.fork();
+            let ports = open_operational(open_simulated(&disk));
+            (disk, ports)
+        } else {
+            let disk = SimDisk::new(FaultConfig::quiet(seed));
+            let mut ports = prepare_simulated(&disk);
+            let _ = commit_workload_with_model(&ports, &fixtures);
+            deliver(&mut ports, &fixtures[0]);
+            deliver(&mut ports, &fixtures[1]);
+            assert!(ports.has_undelivered_outbox().expect("outbox state"));
+            (disk, ports)
+        };
 
         disk.set_crash_after_operations(Some((window, window + 1)));
         let attempt = ports.online_retention_step(retain(), allowance());
@@ -208,8 +220,8 @@ fn sweep_online_retention_windows(seed: u64) -> RetentionSweep {
 fn every_online_retention_crash_window_recovers_to_a_valid_watermark() {
     let mut saw_before = false;
     let mut saw_after = false;
-    for seed in [0x51C_0761_u64, 0x51C_0762] {
-        let sweep = sweep_online_retention_windows(seed);
+    for (seed, reopen_from_fork) in [(0x51C_0761_u64, false), (0x51C_0762, true)] {
+        let sweep = sweep_online_retention_windows(seed, reopen_from_fork);
         assert!(sweep.crashed > 0, "no window crashed (seed {seed:#x})");
         assert!(
             sweep.torn > 0,

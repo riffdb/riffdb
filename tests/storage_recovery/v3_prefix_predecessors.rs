@@ -558,15 +558,35 @@ fn contradictory_prefix(
 }
 
 fn copy_database_with_sidecars(source: &std::path::Path, target: &std::path::Path) {
-    std::fs::copy(source, target).unwrap();
-    let source_marker = riffdb_storage_redb::durable_format_marker_path(source);
-    if source_marker.exists() {
-        std::fs::copy(
-            source_marker,
-            riffdb_storage_redb::durable_format_marker_path(target),
-        )
-        .unwrap();
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf-8 source database file name");
+    let target_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf-8 target database file name");
+    let source_dir = source.parent().expect("source database parent directory");
+    let target_dir = target.parent().expect("target database parent directory");
+    let mut copied_main = false;
+    for entry in std::fs::read_dir(source_dir).unwrap() {
+        let entry = entry.unwrap();
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if let Some(suffix) = name.strip_prefix(source_name)
+            && (suffix.is_empty() || suffix.starts_with('.'))
+            && entry.file_type().unwrap().is_file()
+        {
+            if suffix.is_empty() {
+                copied_main = true;
+            }
+            let dst = target_dir.join(format!("{target_name}{suffix}"));
+            std::fs::copy(entry.path(), dst).unwrap();
+        }
     }
+    assert!(copied_main, "main database file must be copied");
 }
 
 #[test]
@@ -680,6 +700,17 @@ fn startup_refuses_resealed_epoch_priors_and_secondary_index_images() {
     drop(pin);
     drop(_receiver);
     drop(ports);
+
+    // Positive control: an unforged copy (with all db.redb* sidecars) must be
+    // accepted so forged-case refusals cannot pass vacuously.
+    {
+        let control = TestDatabasePath::new("prefix-prior-startup-control");
+        copy_database_with_sidecars(&base_source.0, &control.0);
+        assert!(
+            super::super::bounded_dirty_startup::corruption_refusal(&control.0).is_none(),
+            "unforged copied database must open and scrub cleanly"
+        );
+    }
 
     for case in [13, 14, 15, 16, 3, 5, 6, 7, 8, 9, 10, 11, 12] {
         let source = TestDatabasePath::new("prefix-prior-startup");

@@ -415,7 +415,7 @@ fn concurrent_selection_has_bounded_work_in_shared_and_independent_pools() {
             "by_free(organization_id, pool, true)",
         );
     let full_matrix = std::env::var_os("RIFFDB_WP817_EVIDENCE").is_some();
-    let populations: &[u8] = if full_matrix { &[32, 128] } else { &[32] };
+    let populations: &[u8] = if full_matrix { &[32, 128] } else { &[128] };
     let client_counts: &[usize] = if full_matrix { &[1, 8, 32] } else { &[1, 32] };
     let mut evidence = Vec::new();
     for &population in populations {
