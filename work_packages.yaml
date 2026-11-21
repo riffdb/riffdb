@@ -36672,14 +36672,14 @@ work_packages:
   - Anything added by ADR-0378 becomes durable bytes, a wire field, or a changelog attribution.
   - Any builder-must-verify item in ADR-0378 Consequences proves false.
 - id: WP-952
-  name: Promotion anchor retirement in the source-only admission
+  name: Promotion retirement record as the last step of promotion
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0379. Add admission revision 3, its single dispatch and
-    registry role (decisions 2, 3, 9), retire in an audited receipt transaction
-    behind the reader floor, eagerly for new promotions and lazily for earlier
-    ones (4, 5, 6, 8, 11), admit a retired source through the ordinary open and
-    the retired ledger join (7, 10), and amend SPEC 13.5 as accepted (14).
+  objective: Implement ADR-0379. Add the retirement record and attribution and
+    write it as the last step of every promotion (decisions 1 to 4, 9), admit a
+    retired source through the ordinary open and the retired ledger join (5 to
+    8), add the lost-receipt finding (10), advance the format writer and refuse
+    earlier-release promotions typed (11), and amend SPEC 13.5 as accepted (12).
   requirements: [REP-005, REC-001, REC-004, STO-012, MIG-021, MIG-022]
   required_adrs: [ADR-0379, ADR-0325]
   allowed_paths:
@@ -36695,13 +36695,13 @@ work_packages:
   - clients/**
   - release/**
   deliverables:
-  - ReplicationPrimaryAdmissionV3 schema, codec, registry role, bounds, and frozen wire vectors.
-  - Retirement receipt transaction with the per-database reader floor and marker re-pinning.
-  - Ordinary source open, retired ledger join, and lazy retirement at online migration acceptance.
-  - Retirement record family 87 and attribution, follower reader negotiation, and the fail-closed retire gate.
+  - StoredPromotionRetirementAdministrationV1 (family 87), its attribution, registry role, bounds, and frozen vectors.
+  - Retirement receipt transaction at the end of reconcile_committed_promotion, with crash recovery.
+  - Ordinary source open by fixed-position lookup, and the retired ledger join at start and maintenance reopen.
   - Lost-receipt health component, RDB-LOG-0307, and the audited acknowledgement command and record.
+  - Format writer 3, and the typed refusal of online migration on an earlier-release promotion.
   - Real-daemon and process-crash tests for every ADR-0379 obligation, and compatibility fixtures.
-  - SPEC 13.5 amendment, handbook pages for promotion, upgrade, and downgrade limits, release notes.
+  - SPEC 13.5 amendment, handbook pages for promotion, upgrade, and the breaking changes, release notes.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-952
   - ./scripts/check-adr-form
@@ -36710,22 +36710,20 @@ work_packages:
   - ./scripts/check-requirement-coverage
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: ADR-0379 is accepted by the maintainer, the revision 3 fixtures are
+  exit_gate: ADR-0379 is accepted by the maintainer, the family 87 fixtures are
     human reviewed, every obligation resolves to a passing public-boundary test,
     and an online contract migration completes on a promoted node live and after restart.
   standing_design_tests:
     interface_safety: No public surface can request, skip, forge, or revert a
       retirement, and acknowledging a lost receipt never lifts a fence.
-    scale: Two point reads per source open and one row replace per promotion,
-      with no scan and no growth with history.
+    scale: Two point reads per source open and one receipt transaction per
+      promotion, with no scan and no growth with history.
   human_review_triggers:
-  - Retirement is written without a matching Succeeded receipt and complete validation in the same owner.
-  - The retirement becomes replicated bytes, a catalog namespace, or a transferred backup or bootstrap fact.
-  - An existing admission, fence, or promotion revision or frozen vector changes.
-  - Any builder-must-verify item in ADR-0379 Consequences proves false.
-  - A reconciled-open mode or other stop-gap for unretired promoted stores is added.
-  - A primary retires before every registered follower declared the retirement reader.
-
+  - A promotion reports success or readiness before its retirement record is durable.
+  - A retirement record is written anywhere but directly after its own promotion anchor.
+  - An existing admission, fence, or promotion record or frozen vector changes.
+  - Any verify-first item in ADR-0379 Consequences proves false.
+  - A reconciled-open mode, lazy retirement, or other stop-gap for unretired promoted stores is added.
 - id: WP-953
   name: Contract cutover activation at follower quorum
   tier: guarantee
