@@ -26,7 +26,7 @@ use riffdb_policy::{
     ResourceDiscoveryVisibility, resolve_authorized_vector_inspection_row_policy_context,
 };
 use riffdb_query_executor::{VectorInspectionSnapshotV1, VectorInspectionTargetV1};
-use riffdb_query_module::generate_discoverable_mcp_tools;
+use riffdb_query_module::generate_discoverable_mcp_tools_prioritizing_visible;
 use riffdb_types::{
     CanonicalRecord, CanonicalValue, ContractLineage, EntityKey, FieldId, FrontierPosition,
     HashDomain, MAX_CAPABILITY_FIELD_VISIBILITY, PartitionKey, PartitionScopeV1,
@@ -1955,10 +1955,75 @@ async fn discover_command_tools(
         }
     }
     command_entries.sort_unstable_by(|left, right| left.1.name().cmp(right.1.name()));
+    let mut raw_query_candidates = Vec::new();
+    if let Some(module) = active_query_module.as_ref() {
+        for query in module
+            .module()
+            .queries()
+            .iter()
+            .filter(|query| query.plan().secret_outputs().is_empty())
+        {
+            let query_name = match QueryOperationName::new(query.name()) {
+                Ok(query_name) => query_name,
+                Err(_) => {
+                    let failure = lower_integrity_failure(&service, OPERATION);
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+            };
+            raw_query_candidates.push((
+                query.name().to_owned(),
+                NamedQueryToolCandidate::new(
+                    module.module().contract_lineage().clone(),
+                    module.identity(),
+                    query_name,
+                ),
+            ));
+        }
+    }
+    let command_candidates = command_entries
+        .iter()
+        .map(|(candidate, _)| candidate.clone())
+        .collect::<Vec<_>>();
+    let query_candidates = raw_query_candidates
+        .iter()
+        .map(|(_, candidate)| candidate.clone())
+        .collect::<Vec<_>>();
+    // F-166: Evaluate per-principal visibility BEFORE snake_case MCP tool-name
+    // deduplication so a principal authorized only for a colliding legacy query
+    // name still discovers their authorized tool.
+    let current_visibility = filter_command_discovery_visibility(
+        &service,
+        &context,
+        &begun,
+        authorization,
+        &command_candidates,
+        &query_candidates,
+    )
+    .await?;
+    let mut visible_query_ops = BTreeSet::new();
+    for ((op_name, _), visible) in raw_query_candidates
+        .iter()
+        .zip(current_visibility.named_query_tools.iter().copied())
+    {
+        if visible {
+            visible_query_ops.insert(op_name.as_str());
+        }
+    }
     let mut query_entries = Vec::new();
     if let Some(module) = active_query_module.as_ref() {
-        let (generated, _skipped_legacy) = generate_discoverable_mcp_tools(module.module());
-        for generated in generated {
+        let (generated, skipped_legacy) =
+            generate_discoverable_mcp_tools_prioritizing_visible(module.module(), |op_name| {
+                visible_query_ops.contains(op_name)
+            });
+        if skipped_legacy > 0 {
+            service
+                .providers
+                .telemetry
+                .record(ServiceTelemetryEvent::InternalIntegrity {
+                    operation: OPERATION,
+                });
+        }
+        for (generated, visible) in generated {
             let query_name = match QueryOperationName::new(generated.operation_name) {
                 Ok(query_name) => query_name,
                 Err(_) => {
@@ -1992,36 +2057,15 @@ async fn discover_command_tools(
                 result_schema,
             ) {
                 Ok(descriptor) => descriptor,
-                Err(_) => continue,
+                Err(_) => {
+                    let failure = lower_integrity_failure(&service, OPERATION);
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
             };
-            query_entries.push((
-                NamedQueryToolCandidate::new(
-                    module.module().contract_lineage().clone(),
-                    module.identity(),
-                    query_name,
-                ),
-                descriptor,
-            ));
+            query_entries.push((descriptor, visible));
         }
     }
-    query_entries.sort_unstable_by(|left, right| left.1.name().cmp(right.1.name()));
-    let command_candidates = command_entries
-        .iter()
-        .map(|(candidate, _)| candidate.clone())
-        .collect::<Vec<_>>();
-    let query_candidates = query_entries
-        .iter()
-        .map(|(candidate, _)| candidate.clone())
-        .collect::<Vec<_>>();
-    let current_visibility = filter_command_discovery_visibility(
-        &service,
-        &context,
-        &begun,
-        authorization,
-        &command_candidates,
-        &query_candidates,
-    )
-    .await?;
+    query_entries.sort_unstable_by(|left, right| left.0.name().cmp(right.0.name()));
     let (_, completion) = begun.into_initial_authorization_and_completion();
     let shaped = (|| {
         let lookup =
@@ -2063,18 +2107,13 @@ async fn discover_command_tools(
                     CommandToolDiscoveryItem::Command(Box::new(descriptor)),
                 )
             })
-            .chain(
-                query_entries
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (_, descriptor))| {
-                        (
-                            descriptor.name().to_owned(),
-                            current_visibility.named_query_tools[index],
-                            CommandToolDiscoveryItem::NamedQuery(Box::new(descriptor)),
-                        )
-                    }),
-            )
+            .chain(query_entries.into_iter().map(|(descriptor, visible)| {
+                (
+                    descriptor.name().to_owned(),
+                    visible,
+                    CommandToolDiscoveryItem::NamedQuery(Box::new(descriptor)),
+                )
+            }))
             .collect::<Vec<_>>();
         dynamic.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         if dynamic.windows(2).any(|pair| pair[0].0 == pair[1].0) {

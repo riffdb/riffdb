@@ -2631,3 +2631,105 @@ fn path_str(path: &Path) -> TestResult<&str> {
 fn err(msg: impl Into<String>) -> Box<dyn Error + Send + Sync> {
     msg.into().into()
 }
+
+// req: AFC-014, REC-001
+#[test]
+fn f68_release_source_upgrade_rolls_back_on_candidate_failure_and_stop_timeout() -> TestResult<()> {
+    let dir = std::env::temp_dir().join(format!("riffdb-f68-rollback-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let cfg_dir = dir.join("cfg");
+    let bin_dir = cfg_dir.join("bin");
+    let candidate_dir = dir.join("candidate");
+    fs::create_dir_all(&bin_dir)?;
+    fs::create_dir_all(&candidate_dir)?;
+
+    let db_path = cfg_dir.join("default.redb");
+    fs::write(&db_path, b"stub-db")?;
+    let server_toml = cfg_dir.join("server.toml");
+    fs::write(
+        &server_toml,
+        format!("[server]\ndatabase = \"{}\"\n", path_str(&db_path)?),
+    )?;
+
+    let write_exec = |path: &Path, body: &str| -> io::Result<()> {
+        fs::write(path, body)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    };
+
+    let pred_riffdbd = "#!/usr/bin/env bash\n# PREDECESSOR_MARKER\ntrap 'exit 0' TERM INT\nprintf 'riffdbd-ready-v1\\tok\\n'\nwhile true; do sleep 0.1; done\n";
+    let pred_stub = "#!/usr/bin/env bash\n# PREDECESSOR_MARKER\nexit 0\n";
+    write_exec(&bin_dir.join("riffdbd"), pred_riffdbd)?;
+    write_exec(&bin_dir.join("riffdb"), pred_stub)?;
+    write_exec(&bin_dir.join("riffdb-mcp"), pred_stub)?;
+
+    let cand_riffdb = "#!/usr/bin/env bash\n# CANDIDATE_MARKER\nprintf '{\"result\":{\"strategy\":\"compatible_restart\"}}\\n'\n";
+    let cand_riffdbd_fail = "#!/usr/bin/env bash\n# CANDIDATE_MARKER\nexit 1\n";
+    let cand_mcp = "#!/usr/bin/env bash\n# CANDIDATE_MARKER\nexit 0\n";
+    write_exec(&candidate_dir.join("riffdb"), cand_riffdb)?;
+    write_exec(&candidate_dir.join("riffdbd"), cand_riffdbd_fail)?;
+    write_exec(&candidate_dir.join("riffdb-mcp"), cand_mcp)?;
+
+    let upgrade_script = workspace_root().join("scripts/release-source-upgrade");
+
+    // Case 1: Stopped daemon + failing candidate MUST roll back binaries and remove stale pid file.
+    let out1 = Command::new(&upgrade_script)
+        .current_dir(workspace_root())
+        .args([
+            "upgrade",
+            "--config-root",
+            path_str(&cfg_dir)?,
+            "--from-binaries",
+            path_str(&candidate_dir)?,
+        ])
+        .output()?;
+    assert!(
+        !out1.status.success(),
+        "failing candidate must cause upgrade to fail"
+    );
+    assert!(
+        fs::read_to_string(bin_dir.join("riffdbd"))?.contains("PREDECESSOR_MARKER"),
+        "candidate failure must roll back riffdbd to predecessor"
+    );
+    assert!(
+        !cfg_dir.join("riffdbd.pid").exists(),
+        "candidate failure when previously stopped must remove stale riffdbd.pid"
+    );
+
+    // Case 2: Running predecessor + stop timeout (predecessor ignores SIGTERM) MUST roll back binaries.
+    let stubborn_pred = "#!/usr/bin/env bash\n# PREDECESSOR_MARKER\ntrap '' TERM\nprintf 'riffdbd-ready-v1\\tok\\n'\nwhile true; do sleep 0.1; done\n";
+    write_exec(&bin_dir.join("riffdbd"), stubborn_pred)?;
+    let mut stubborn_child = Command::new(bin_dir.join("riffdbd"))
+        .args(["--config", path_str(&server_toml)?])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    fs::write(
+        cfg_dir.join("riffdbd.pid"),
+        format!("{}\n", stubborn_child.id()),
+    )?;
+
+    let out2 = Command::new(&upgrade_script)
+        .current_dir(workspace_root())
+        .env("RIFFDB_UPGRADE_STOP_TIMEOUT_SECS", "1")
+        .args([
+            "upgrade",
+            "--config-root",
+            path_str(&cfg_dir)?,
+            "--from-binaries",
+            path_str(&candidate_dir)?,
+        ])
+        .output()?;
+    let _ = stubborn_child.kill();
+    let _ = stubborn_child.wait();
+    assert!(
+        !out2.status.success(),
+        "stop timeout must cause upgrade to fail"
+    );
+    assert!(
+        fs::read_to_string(bin_dir.join("riffdbd"))?.contains("PREDECESSOR_MARKER"),
+        "stop timeout must roll back riffdbd to predecessor"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

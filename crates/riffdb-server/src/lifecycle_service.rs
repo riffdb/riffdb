@@ -90,14 +90,26 @@ impl fmt::Debug for LifecycleApplicationService {
     }
 }
 
+/// Decides whether `retire_follower` must enforce primary lease + quorum wait (`D-09`).
+///
+/// - Retiring a healthy, caught-up follower ALWAYS enforces lease + quorum so an
+///   unrelated degraded follower cannot open an unleased retirement bypass.
+/// - Retiring a degraded or lagging (dead) follower enforces lease + quorum when
+///   remaining caught-up healthy followers still satisfy `required_followers`, and
+///   bypasses only when fewer than `required_followers` caught-up healthy followers
+///   remain (breaking dead-follower quorum deadlocks even before budget exhaustion).
 fn retire_follower_requires_quorum(
-    progress: riffdb_storage_api::ReplicationSourceProgressV3,
+    assessment: riffdb_storage_redb::FollowerRetireAssessmentV3,
     required_followers: std::num::NonZeroU32,
 ) -> bool {
-    let live_followers = progress
-        .follower_count()
-        .saturating_sub(progress.degraded_followers());
-    live_followers > required_followers.get()
+    if assessment.target_registered {
+        if assessment.target_healthy_and_caught_up {
+            return true;
+        }
+        assessment.other_caught_up_healthy_followers >= required_followers.get()
+    } else {
+        assessment.total_caught_up_healthy_followers >= required_followers.get()
+    }
 }
 
 fn unavailable<T>() -> ServiceFuture<'static, T> {
@@ -1832,13 +1844,15 @@ impl AdministrationApplication for ProductionApplicationService {
                         return unavailable();
                     };
                     let registered_followers = progress.follower_count();
+                    let live_followers =
+                        registered_followers.saturating_sub(progress.degraded_followers());
                     match self.primary_lease.as_ref() {
                         Some(lease) if lease.is_awaiting_initial_lease() => (false, true),
-                        Some(_) => (true, registered_followers >= required_followers.get()),
+                        Some(_) => (true, live_followers >= required_followers.get()),
                         None if is_initial_replication_bootstrap && registered_followers == 0 => {
                             (false, true)
                         }
-                        None => (true, registered_followers >= required_followers.get()),
+                        None => (true, live_followers >= required_followers.get()),
                     }
                 }
             },
@@ -1899,25 +1913,27 @@ impl AdministrationApplication for ProductionApplicationService {
         {
             return unavailable();
         }
-        // Only bypass lease/quorum gating when retiring the target follower would
-        // leave fewer than `required_followers` live (non-degraded) followers
-        // (e.g., retiring dead followers in a 2- or 3-node cluster so recovery
-        // does not deadlock). Fail closed if replication progress cannot be read.
+        // D-09: Only bypass lease/quorum gating when retiring a degraded or
+        // lagging (dead) follower and fewer than `required_followers` other
+        // caught-up healthy followers remain (breaking dead-follower deadlocks
+        // immediately without allowing unleased retirement of a healthy follower).
+        // Fail closed if replication source holds cannot be read.
         let await_quorum = match self.commit_acknowledgement {
             crate::config::CommitAcknowledgementMode::Local => false,
             crate::config::CommitAcknowledgementMode::Quorum {
                 required_followers, ..
             } => {
-                let Ok(progress) = self
+                let Ok(assessment) = self
                     .storage
                     .shared_read_ports()
-                    .observe_replication_source_progress_for_voters_v3(
+                    .observe_follower_retire_assessment_for_voters_v3(
                         self.quorum_voters.as_deref(),
+                        request.target().hold_id(),
                     )
                 else {
                     return unavailable();
                 };
-                retire_follower_requires_quorum(progress, required_followers)
+                retire_follower_requires_quorum(assessment, required_followers)
             }
         };
         if await_quorum && !self.ensure_primary_lease_valid() {
@@ -3426,41 +3442,143 @@ mod tests {
         gate.release_hold();
     }
 
+    // req: REP-003, REP-005
     #[test]
-    fn retire_follower_requires_quorum_counts_only_live_non_degraded_followers() {
-        use riffdb_storage_api::{
-            ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
-            ChangelogTransactionSequence, ReplicationSourceProgressV3,
-        };
-        use riffdb_types::{DatabaseId, DualFrontier, LeadershipEpochV1};
-        let lineage = ChangelogLineageV3::new(
-            DatabaseId::from_unix_milliseconds_and_random(1, [0x11; 10]).expect("db id"),
-            1,
-            LeadershipEpochV1::initial(),
-        )
-        .expect("lineage");
-        let tail = ChangelogHistoryPointV3::new(
-            ChangelogTransactionSequence::new(1).expect("seq1"),
-            [0x22; 32],
-            DualFrontier::new(None, None),
-        );
-        let history = ChangelogHistoryStateV3::new(lineage, tail, tail, tail).expect("history");
+    fn d09_retire_follower_requires_quorum_protects_healthy_targets_and_breaks_dead_follower_deadlock()
+     {
+        use riffdb_storage_redb::FollowerRetireAssessmentV3;
         let req_one = std::num::NonZeroU32::new(1).expect("nonzero");
 
-        // 3-node cluster (2 registered followers), both healthy -> live = 2 > 1 -> must enforce quorum.
-        let two_live = ReplicationSourceProgressV3::new(history, 2, Some(tail)).expect("progress");
-        assert!(retire_follower_requires_quorum(two_live, req_one));
+        // 1. 3-node cluster, both followers healthy and caught up -> retiring either enforces quorum.
+        let both_healthy = FollowerRetireAssessmentV3 {
+            target_registered: true,
+            target_healthy_and_caught_up: true,
+            other_caught_up_healthy_followers: 1,
+            total_caught_up_healthy_followers: 2,
+        };
+        assert!(retire_follower_requires_quorum(both_healthy, req_one));
 
-        // 3-node cluster with both followers dead/degraded -> live = 0 <= 1 -> bypass to avoid deadlock.
-        let both_degraded = two_live
-            .with_degraded_followers(2)
-            .expect("degraded followers");
-        assert!(!retire_follower_requires_quorum(both_degraded, req_one));
+        // 2. 3-node cluster, 1 degraded/dead + 1 healthy: retiring the HEALTHY follower MUST STILL
+        //    enforce lease & quorum (no unleased bypass when another follower is degraded!).
+        let retiring_healthy_while_other_degraded = FollowerRetireAssessmentV3 {
+            target_registered: true,
+            target_healthy_and_caught_up: true,
+            other_caught_up_healthy_followers: 0,
+            total_caught_up_healthy_followers: 1,
+        };
+        assert!(
+            retire_follower_requires_quorum(retiring_healthy_while_other_degraded, req_one),
+            "retiring a healthy caught-up follower must always require primary lease and quorum"
+        );
 
-        // 3-node cluster with 1 degraded follower -> live = 1 <= 1 -> bypass so dead follower can retire.
-        let one_degraded = two_live
-            .with_degraded_followers(1)
-            .expect("one degraded follower");
-        assert!(!retire_follower_requires_quorum(one_degraded, req_one));
+        // 3. 3-node cluster, 1 degraded/dead + 1 healthy: retiring the DEGRADED follower still has
+        //    1 remaining caught-up healthy follower (>= required_followers), so quorum is enforceable.
+        let retiring_degraded_with_healthy_peer = FollowerRetireAssessmentV3 {
+            target_registered: true,
+            target_healthy_and_caught_up: false,
+            other_caught_up_healthy_followers: 1,
+            total_caught_up_healthy_followers: 1,
+        };
+        assert!(
+            retire_follower_requires_quorum(retiring_degraded_with_healthy_peer, req_one),
+            "retiring degraded follower with live quorum peer must enforce quorum"
+        );
+
+        // 4. 3-node cluster, BOTH followers dead/lagging (even BEFORE retention budget expires!):
+        //    target is not caught up AND 0 other caught-up healthy followers remain -> bypass so
+        //    operator can retire dead follower and break quorum deadlock immediately.
+        let both_dead_or_lagging = FollowerRetireAssessmentV3 {
+            target_registered: true,
+            target_healthy_and_caught_up: false,
+            other_caught_up_healthy_followers: 0,
+            total_caught_up_healthy_followers: 0,
+        };
+        assert!(
+            !retire_follower_requires_quorum(both_dead_or_lagging, req_one),
+            "retiring dead/lagging follower when quorum is unreachable must bypass deadlock"
+        );
+
+        // 5. Unregistered/replayed target with no caught-up healthy followers -> bypass; with live
+        //    caught-up follower -> enforce quorum.
+        assert!(!retire_follower_requires_quorum(
+            FollowerRetireAssessmentV3 {
+                target_registered: false,
+                target_healthy_and_caught_up: false,
+                other_caught_up_healthy_followers: 0,
+                total_caught_up_healthy_followers: 0,
+            },
+            req_one
+        ));
+        assert!(retire_follower_requires_quorum(
+            FollowerRetireAssessmentV3 {
+                target_registered: false,
+                target_healthy_and_caught_up: false,
+                other_caught_up_healthy_followers: 1,
+                total_caught_up_healthy_followers: 1,
+            },
+            req_one
+        ));
+    }
+
+    // req: REP-003, REP-005
+    #[test]
+    fn d09_real_storage_assessment_tracks_target_health_and_caught_up_peers() {
+        use riffdb_storage_api::{
+            ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
+        };
+
+        let real = crate::real_storage_support::RealStorage::open("d09-retire-assessment");
+        let shared = real.storage.shared_read_ports();
+        let initial_progress = shared
+            .observe_replication_source_progress_v3()
+            .expect("observe initial source progress");
+        let initial_history = initial_progress.history();
+        let lineage = initial_history.lineage();
+        let req_one = std::num::NonZeroU32::new(1).expect("nonzero");
+
+        let hold_a = ReplicationSourceHoldIdV1::new([0xA1; 16]).expect("hold a");
+        let hold_b = ReplicationSourceHoldIdV1::new([0xB2; 16]).expect("hold b");
+        assert!(
+            shared
+                .register_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                    hold_a,
+                    ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                    lineage,
+                    initial_history.tail(),
+                ))
+                .expect("register hold a")
+        );
+        assert!(
+            shared
+                .register_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                    hold_b,
+                    ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                    lineage,
+                    initial_history.tail(),
+                ))
+                .expect("register hold b")
+        );
+
+        let assess_a = shared
+            .observe_follower_retire_assessment_for_voters_v3(None, hold_a)
+            .expect("observe assessment for caught-up hold_a");
+        assert!(assess_a.target_registered);
+        assert!(assess_a.target_healthy_and_caught_up);
+        assert_eq!(assess_a.other_caught_up_healthy_followers, 1);
+        assert_eq!(assess_a.total_caught_up_healthy_followers, 2);
+        assert!(retire_follower_requires_quorum(assess_a, req_one));
+
+        // Voter filter restricting quorum voters to `[hold_a]` excludes `hold_b`
+        // from `other_caught_up_healthy_followers`, yet retiring healthy `hold_a`
+        // STILL enforces lease and quorum.
+        let assess_a_filtered = shared
+            .observe_follower_retire_assessment_for_voters_v3(Some(&[hold_a]), hold_a)
+            .expect("observe voter-filtered assessment");
+        assert!(assess_a_filtered.target_healthy_and_caught_up);
+        assert_eq!(assess_a_filtered.other_caught_up_healthy_followers, 0);
+        assert!(
+            retire_follower_requires_quorum(assess_a_filtered, req_one),
+            "retiring a healthy caught-up follower must enforce lease + quorum even when 0 other voters exist"
+        );
     }
 }

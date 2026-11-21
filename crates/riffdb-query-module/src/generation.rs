@@ -800,8 +800,27 @@ pub fn generate_mcp_tools(
 /// (`F-166`), returning `(tools, skipped_count)` so one legacy module cannot
 /// break tool discovery for every principal.
 pub fn generate_discoverable_mcp_tools(module: &QueryModule) -> (Vec<GeneratedMcpTool>, usize) {
-    let mut names = BTreeSet::new();
-    let mut tools = Vec::new();
+    let (entries, skipped) = generate_discoverable_mcp_tools_prioritizing_visible(module, |_| true);
+    (entries.into_iter().map(|(tool, _)| tool).collect(), skipped)
+}
+
+/// Generates discoverable read-only MCP query tools grouped by canonical
+/// `snake_case` tool name while selecting each principal's authorized operation
+/// BEFORE deduplication (`F-166`).
+///
+/// Returns `((tool, visible_to_principal), skipped_legacy_count)` where the
+/// number of returned entries depends only on the immutable `QueryModule`
+/// (preserving cursor pagination stability across mid-pagination revocations)
+/// while guaranteeing that a principal authorized only for the losing colliding
+/// legacy query name still discovers their authorized tool.
+pub fn generate_discoverable_mcp_tools_prioritizing_visible<F>(
+    module: &QueryModule,
+    mut is_visible: F,
+) -> (Vec<(GeneratedMcpTool, bool)>, usize)
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut groups: BTreeMap<String, Vec<_>> = BTreeMap::new();
     let mut skipped = 0usize;
     let module_snake = snake(module.name().as_str());
     for query in module
@@ -810,12 +829,30 @@ pub fn generate_discoverable_mcp_tools(module: &QueryModule) -> (Vec<GeneratedMc
         .filter(|query| query.plan().secret_outputs().is_empty())
     {
         let name = format!("{}_{}", module_snake, snake(query.name()));
-        if validate_generated_mcp_tool_name(&name).is_err() || !names.insert(name.clone()) {
+        if validate_generated_mcp_tool_name(&name).is_err() {
             skipped += 1;
             continue;
         }
+        let visible = is_visible(query.name());
+        groups.entry(name).or_default().push((query, visible));
+    }
+    let mut tools = Vec::with_capacity(groups.len());
+    for (name, candidates) in groups {
+        let collision_skips = candidates.len().saturating_sub(1);
+        skipped += collision_skips;
+        // Prefer the first candidate authorized for this principal; fall back to
+        // the first canonical candidate (marked invisible) so catalog cardinality
+        // stays invariant across mid-pagination revocations.
+        let chosen = candidates
+            .iter()
+            .copied()
+            .find(|(_, visible)| *visible)
+            .or_else(|| candidates.first().copied());
+        let Some((query, visible)) = chosen else {
+            continue;
+        };
         match build_single_query_mcp_tool(module, query, name) {
-            Ok(tool) => tools.push(tool),
+            Ok(tool) => tools.push((tool, visible)),
             Err(_) => skipped += 1,
         }
     }
@@ -7206,5 +7243,101 @@ mod tests {
             python_err.to_string(),
             "application symbols collide after Python name normalization"
         );
+    }
+
+    // req: MCP-002, AUTH-002
+    #[test]
+    fn f166_legacy_colliding_snake_case_queries_preserve_authorized_losing_operation() {
+        let contract = compile_contract_source(
+            r#"
+            contract LegacyCollision version 1 {
+              entity Item {
+                key (org_id: uuid, item_id: uuid)
+                field label: string<64>
+              }
+              aggregate Items {
+                root Item
+                partition_by org_id
+                conflict_key (org_id, item_id)
+              }
+            }
+            "#,
+        )
+        .expect("contract");
+        let mod_a = QueryModule::compile(
+            QueryModuleCandidate::new(
+                QueryModuleName::new("legacy").expect("mod"),
+                QueryModuleVersion::new(1).expect("ver"),
+                vec![
+                    NamedQuerySource::new(
+                        "listItem",
+                        r#"
+                        query listItem($org_id: Item.org_id, $item_id: Item.item_id) {
+                            one item from Item
+                                where org_id == $org_id && item_id == $item_id
+                                else NotFound
+                            return Found { item: item { item_id label } }
+                            outcomes Found | NotFound
+                        }
+                        "#,
+                    )
+                    .expect("listItem"),
+                ],
+            )
+            .expect("cand a"),
+            &contract,
+        )
+        .expect("mod a");
+        let mod_b = QueryModule::compile(
+            QueryModuleCandidate::new(
+                QueryModuleName::new("legacy").expect("mod"),
+                QueryModuleVersion::new(1).expect("ver"),
+                vec![
+                    NamedQuerySource::new(
+                        "list_item",
+                        r#"
+                        query list_item($org_id: Item.org_id, $item_id: Item.item_id) {
+                            one item from Item
+                                where org_id == $org_id && item_id == $item_id
+                                else NotFound
+                            return Found { item: item { item_id label } }
+                            outcomes Found | NotFound
+                        }
+                        "#,
+                    )
+                    .expect("list_item"),
+                ],
+            )
+            .expect("cand b"),
+            &contract,
+        )
+        .expect("mod b");
+        // Construct a legacy module containing both `listItem` and `list_item`
+        // (which collide on snake_case tool name `legacy_list_item`).
+        let mut legacy = mod_a;
+        legacy.queries.extend(mod_b.queries);
+
+        // Principal authorized ONLY for the losing colliding name `list_item` MUST see it!
+        let (only_b, skipped_b) =
+            generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |op| op == "list_item");
+        assert_eq!(skipped_b, 1);
+        assert_eq!(only_b.len(), 1);
+        assert_eq!(only_b[0].0.operation_name, "list_item");
+        assert!(only_b[0].1);
+
+        // Principal authorized ONLY for `listItem` sees `listItem`.
+        let (only_a, skipped_a) =
+            generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |op| op == "listItem");
+        assert_eq!(skipped_a, 1);
+        assert_eq!(only_a.len(), 1);
+        assert_eq!(only_a[0].0.operation_name, "listItem");
+        assert!(only_a[0].1);
+
+        // Principal authorized for NEITHER keeps invariant cardinality (`len == 1, visible == false`).
+        let (none, skipped_none) =
+            generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |_| false);
+        assert_eq!(skipped_none, 1);
+        assert_eq!(none.len(), 1);
+        assert!(!none[0].1);
     }
 }

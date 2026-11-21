@@ -278,7 +278,15 @@ idempotency recovery flow.
 RiffDB ignores `Forwarded`, `X-Forwarded-*`, and proxy-supplied principal,
 tenant, database, and authorization assertions. A proxy may carry the byte
 stream, but the ordinary RiffDB credential and current authorization checks are
-always repeated by the shared service.
+always repeated by the shared service. For hosted MCP HTTP sessions, the
+pre-authentication rate-limit bypass is bound in constant time to the keyed
+digest of the credential that created the live session; repeated invalid
+credentials against a live session ID are rejected without refreshing session
+activity and terminate the session at the abuse threshold (`ADR-0376`).
+Because literal loopback peers share the loopback exemption from the per-peer
+pre-auth bucket (remaining bounded by the global pre-auth pool), deployments
+fronting `riffdbd` with a local loopback reverse proxy should enforce
+per-client edge rate limits at the proxy.
 
 Per-database storage ceilings (`max_storage_bytes`), write/read token-bucket
 rate limits (`max_write_rps`, `max_read_rps`), and blocking pool bounds are

@@ -776,6 +776,9 @@ pub(crate) async fn collect_quorum_fence_evidence(
     };
     let mut collected_votes = vec![self_vote];
     let mut saw_lagging_or_higher_epoch_rejection = false;
+    // F-08: Fan out remote epoch-vote RPCs concurrently with bounded per-peer
+    // timeout and match `daemon_demotion`'s TLS fallback identity (`endpoint.identity()`).
+    let mut vote_tasks = tokio::task::JoinSet::new();
     for (peer_hold, endpoint, server_name) in remote_peers {
         let req_id = identifiers
             .request_ids()
@@ -788,7 +791,7 @@ pub(crate) async fn collect_quorum_fence_evidence(
             candidate_pos,
         )
         .ok_or(Failure::FenceInvalid)?;
-        let identity = server_name.unwrap_or_else(|| source.tls.expected_server_identity().clone());
+        let identity = server_name.unwrap_or_else(|| endpoint.identity().clone());
         let Ok(tls) = riffdb_config::TlsClientConfig::new(
             endpoint,
             source.tls.trust_root().clone(),
@@ -807,17 +810,23 @@ pub(crate) async fn collect_quorum_fence_evidence(
             lineage: source.lineage,
             hold: peer_hold,
         };
-        let Ok(Ok(peer)) =
-            tokio::time::timeout(Duration::from_secs(5), follower::connect(peer_config)).await
-        else {
-            continue;
-        };
-        let Ok(Ok(vote)) = tokio::time::timeout(
-            Duration::from_secs(5),
-            peer.request_epoch_vote(vote_request),
-        )
-        .await
-        else {
+        vote_tasks.spawn(async move {
+            let Ok(Ok(peer)) =
+                tokio::time::timeout(Duration::from_secs(5), follower::connect(peer_config)).await
+            else {
+                return None;
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                peer.request_epoch_vote(vote_request),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        });
+    }
+    while let Some(joined) = vote_tasks.join_next().await {
+        let Ok(Some(vote)) = joined else {
             continue;
         };
         if vote.granted() {

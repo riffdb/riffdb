@@ -125,7 +125,12 @@ audit ingress identity (`ServiceAuditRecordV4`, distinct from `grpc` and
 `mcp_http`), retain every hosted HTTP control-plane restriction, and enforce
 bounded per-database, per-caller post-authentication rate limiting that returns
 `429 Too Many Requests` (`{"error":{"code":"overloaded",...}}`) without
-disclosing alias or credential validity (`ADR-0361`).
+disclosing alias or credential validity (`ADR-0361`). Pre-authentication rate
+limiting enforces a bounded per-peer bucket alongside a global pre-auth pool;
+loopback peer addresses (`127.0.0.1`, `::1`) bypass the per-peer bucket while
+remaining bounded by the global pool, so if a local reverse proxy forwards
+external clients over loopback, apply external per-client rate limiting at the
+proxy edge as well.
 
 Any `direct_tls` listener (`[server.application_listener]`,
 `[server.mcp_listener]`, or `[server.http_listener]`) may enable native mutual

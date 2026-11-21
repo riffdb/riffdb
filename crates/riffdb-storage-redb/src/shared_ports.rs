@@ -330,6 +330,24 @@ impl RedbSharedPorts {
         crate::changelog_v3_cursor::progress::observe_for_voters(&access, voters)
     }
 
+    /// Observes per-target follower health and remaining caught-up voter count
+    /// in a single composite read for quorum-aware retirement gating (`D-09`).
+    pub fn observe_follower_retire_assessment_for_voters_v3(
+        &self,
+        voters: Option<&[riffdb_storage_api::ReplicationSourceHoldIdV1]>,
+        target_hold_id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    ) -> Result<
+        crate::changelog_v3_cursor::progress::FollowerRetireAssessmentV3,
+        riffdb_storage_api::ChangelogCursorErrorV3,
+    > {
+        let access = self.operational().begin_composite_read()?;
+        crate::changelog_v3_cursor::progress::observe_follower_retire_assessment_for_voters(
+            &access,
+            voters,
+            target_hold_id,
+        )
+    }
+
     #[doc(hidden)]
     pub fn register_replication_source_hold_v3(
         &self,

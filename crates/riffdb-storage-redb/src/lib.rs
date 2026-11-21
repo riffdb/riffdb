@@ -345,6 +345,7 @@ mod vector_projection_control;
 pub use backup::{
     RedbOfflineBackup, RedbOfflineRestore, read_history_incarnation, stamp_history_incarnation,
 };
+pub use changelog_v3_cursor::progress::FollowerRetireAssessmentV3;
 #[doc(hidden)]
 pub use consumer::{
     MAX_PROTECTED_EVENT_REPLAY_CANDIDATES, ProtectedEventConsumerLeaseV1,

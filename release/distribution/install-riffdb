@@ -60,10 +60,18 @@ done
 verified_checksums="$(mktemp)"
 chmod 0600 "$verified_checksums"
 editor_pending=""
+python_runtime_pending=""
+pending=""
 cleanup_install_temps() {
     rm -f -- "$verified_checksums"
     if [[ -n "$editor_pending" ]]; then
         rm -rf -- "$editor_pending"
+    fi
+    if [[ -n "$python_runtime_pending" ]]; then
+        rm -rf -- "$python_runtime_pending"
+    fi
+    if [[ -n "$pending" ]]; then
+        rm -f -- "$pending"
     fi
 }
 trap cleanup_install_temps EXIT INT TERM
@@ -228,12 +236,11 @@ else
         exit 1
     }
     python_runtime_pending="$prefix/public/.python.$$.pending"
-    trap 'rm -rf "$python_runtime_pending"' EXIT INT TERM
     mkdir "$python_runtime_pending"
     install -m 0644 "$python_runtime_source" \
         "$python_runtime_pending/$python_runtime_name"
     mv "$python_runtime_pending" "$python_runtime_destination"
-    trap - EXIT INT TERM
+    python_runtime_pending=""
 fi
 
 # Publish the executable last. A malformed or conflicting editor destination
@@ -244,10 +251,9 @@ mkdir -p "$prefix/bin"
     exit 1
 }
 pending="$prefix/bin/.riffdb.$$.pending"
-trap 'rm -f "$pending"' EXIT INT TERM
 install -m 0755 "$source_path" "$pending"
 mv -f "$pending" "$prefix/bin/riffdb"
-trap - EXIT INT TERM
+pending=""
 
 printf 'installed riffdb %s at %s with editor assets at %s\n' \
     "$target" "$prefix/bin/riffdb" "$editor_destination"

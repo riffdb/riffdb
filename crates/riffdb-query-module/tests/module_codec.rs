@@ -864,3 +864,57 @@ fn generated_typescript_and_go_clients_connect_and_serialize_json_ergonomically(
         "func ConnectFromEnv(ctx context.Context, base Identity, prefix string) (*Session, error)"
     ));
 }
+
+// req: MCP-002, AUTH-002
+#[test]
+fn f166_prioritizing_visible_selects_authorized_colliding_query_before_snake_case_dedup() {
+    let bundle = compile_contract_source(CONTRACT).expect("contract");
+    let query_a = r#"
+query listItem($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket_id) {
+    one ticket from Ticket
+        where organization_id == $organization_id && ticket_id == $ticket_id
+        else NotFound
+    return Found { ticket: ticket { ticket_id } }
+    outcomes Found | NotFound
+}
+"#;
+    let query_b = r#"
+query list_item($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket_id) {
+    one ticket from Ticket
+        where organization_id == $organization_id && ticket_id == $ticket_id
+        else NotFound
+    return Found { ticket: ticket { ticket_id } }
+    outcomes Found | NotFound
+}
+"#;
+    let colliding = QueryModuleCandidate::new(
+        QueryModuleName::new("legacy").expect("name"),
+        QueryModuleVersion::new(1).expect("version"),
+        vec![
+            NamedQuerySource::new("listItem", query_a).expect("listItem"),
+            NamedQuerySource::new("list_item", query_b).expect("list_item"),
+        ],
+    )
+    .expect("candidate");
+    let compile_err = QueryModule::compile(colliding, &bundle)
+        .expect_err("new query module compilation must reject colliding snake_case MCP tool names");
+    assert_eq!(compile_err.kind(), QueryModuleErrorKind::DuplicateQuery);
+
+    let module = QueryModule::compile(candidate(false), &bundle).expect("valid module");
+    let (only_page, skipped) =
+        riffdb_query_module::generate_discoverable_mcp_tools_prioritizing_visible(&module, |op| {
+            op == "TicketPage"
+        });
+    assert_eq!(skipped, 0);
+    assert_eq!(only_page.len(), 2, "catalog cardinality stays invariant");
+    assert!(
+        only_page
+            .iter()
+            .any(|(t, v)| t.operation_name == "TicketPage" && *v)
+    );
+    assert!(
+        only_page
+            .iter()
+            .any(|(t, v)| t.operation_name == "ListTickets" && !*v)
+    );
+}

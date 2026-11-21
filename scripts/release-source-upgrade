@@ -434,7 +434,9 @@ stop_pid_gracefully() {
     local max_ticks=$((timeout_secs * 20))
     if pid_is_live "$pid"; then
         if ! pid_matches_riffdbd "$pid" "$server_toml"; then
-            fail "refusing to signal PID $pid: process is no longer riffdbd for $server_toml"
+            # F-68: Return non-zero instead of exiting so caller rolls back candidate binaries.
+            echo "refusing to signal PID $pid: process is no longer riffdbd for $server_toml" >&2
+            return 1
         fi
         kill -TERM "$pid" 2>/dev/null || true
         local i
@@ -475,13 +477,23 @@ start_config_root_daemon() {
     done
     kill -TERM "$new_pid" 2>/dev/null || true
     # F-68: Wait in a bounded loop for the failed candidate process to exit
-    # before returning so rollback start cannot race on database locks/ports.
+    # (escalating to SIGKILL if it ignores SIGTERM) before returning so rollback
+    # start cannot race on database locks/ports.
     for ((i = 0; i < 200; i++)); do
         if ! pid_is_live "$new_pid"; then
             break
         fi
         sleep 0.05
     done
+    if pid_is_live "$new_pid"; then
+        kill -KILL "$new_pid" 2>/dev/null || true
+        for ((i = 0; i < 100; i++)); do
+            if ! pid_is_live "$new_pid"; then
+                break
+            fi
+            sleep 0.05
+        done
+    fi
     return 1
 }
 
@@ -494,6 +506,14 @@ if [[ "$scope" == "config_root" ]]; then
     if ((no_restart == 0 && live_running == 1)); then
         if ! stop_pid_gracefully "$running_pid"; then
             rollback_binaries_in "$bin_dir" 0
+            # F-68: If predecessor exited right after SIGTERM timeout, restart the
+            # rolled-back predecessor rather than leaving the service down.
+            if ! pid_is_live "$running_pid"; then
+                if ! start_config_root_daemon; then
+                    fail "predecessor riffdbd ($running_pid) exited after stop timeout and rolled-back restart failed"
+                fi
+                fail "predecessor riffdbd ($running_pid) timed out stopping; rolled back binaries and restarted predecessor"
+            fi
             fail "failed to stop predecessor riffdbd ($running_pid); rolled back binaries"
         fi
     fi
@@ -501,7 +521,11 @@ if [[ "$scope" == "config_root" ]]; then
         if ! start_config_root_daemon; then
             rollback_binaries_in "$bin_dir" 0
             if ((was_running == 1)); then
-                start_config_root_daemon || true
+                if ! start_config_root_daemon; then
+                    fail "restarted riffdbd failed readiness; rolled back binaries, but predecessor restart also failed"
+                fi
+            else
+                rm -f -- "$pid_file"
             fi
             fail "restarted riffdbd failed readiness; rolled back binaries"
         fi

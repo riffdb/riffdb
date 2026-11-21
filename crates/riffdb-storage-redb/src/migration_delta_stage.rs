@@ -1195,11 +1195,14 @@ fn finalize_published_follower_online_migration_sidecars(
         let target_derived = crate::store::derived_store_path(follower_db_path);
         std::fs::rename(&stage_derived, &target_derived)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    } else if !crate::store::derived_store_path(follower_db_path)
+    } else if stage_marker
         .try_exists()
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
     {
-        // Already discarded or no derived sidecar in stage.
+        // F-130/F-131: When the promoted v2 stage has no derived sidecar, discard
+        // any stale v1 derived sidecar BEFORE finalizing `stage_marker` so v1
+        // derived projection state is never left beside the v2 authoritative DB.
+        crate::store::discard_replaced_derived_sidecar(follower_db_path)?;
     }
     let stage_has_locator = stage_locator
         .try_exists()
@@ -1701,6 +1704,36 @@ mod sweep_tests {
         assert_eq!(
             std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
             b"v2-marker"
+        );
+
+        // F-130/F-131: When a promoted stage has no `.derived` sidecar, finalizing
+        // while `stage_marker` is still present MUST discard the stale v1 `.derived`
+        // sidecar so v1 derived state is never left beside the v2 authoritative DB.
+        let no_derived_op =
+            ContractMigrationOperationId::from_unix_milliseconds_and_random(23, [0x66; 10])
+                .expect("no-derived op");
+        let no_derived_stage = follower_online_migration_stage_path(&follower_db, no_derived_op);
+        std::fs::write(
+            crate::store::derived_store_path(&follower_db),
+            b"stale-v1-derived",
+        )
+        .unwrap();
+        std::fs::write(
+            crate::durable_format_marker_path(&no_derived_stage),
+            b"v3-marker",
+        )
+        .unwrap();
+        assert!(
+            complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
+                .expect("finalize stage without derived sidecar")
+        );
+        assert!(
+            !crate::store::derived_store_path(&follower_db).exists(),
+            "stale v1 .derived sidecar must be discarded when promoted stage has none"
+        );
+        assert_eq!(
+            std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
+            b"v3-marker"
         );
     }
 }

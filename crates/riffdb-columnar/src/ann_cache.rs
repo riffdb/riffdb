@@ -146,18 +146,18 @@ impl Population {
         {
             return None;
         }
-        // HNSW has at most nine levels and 12 neighbors per level. Reserve
-        // 8 KiB/node for capacity rounding and build/search temporaries, plus
-        // a 256 KiB builder stack and fixed bookkeeping. Canonical data and
-        // identity buffers are charged separately before cloning any of them.
-        let node_overhead = if view.vectors.len() <= 500 { 8192 } else { 256 };
+        // P-13: HNSW uses degree 16 (32 on layer 0) and up to 9 levels. Reserve
+        // a monotonic 384 B/node (sized for degree-16 neighbor lists plus
+        // per-node capacity rounding) plus a fixed 320 KiB builder stack and
+        // bookkeeping overhead so memory reservations never drop at a cliff.
+        const NODE_OVERHEAD_BYTES: usize = 384;
         let mut bytes = 320_usize.checked_mul(1024)?;
         bytes = bytes
             .checked_add(view.context.len())?
             .checked_add(view.org.len())?;
         for ((key, _), vector) in view.rows.iter().zip(view.vectors) {
             bytes = bytes
-                .checked_add(node_overhead)?
+                .checked_add(NODE_OVERHEAD_BYTES)?
                 .checked_add(key.as_bytes().len())?
                 .checked_add(vector.components().len().checked_mul(4)?)?;
         }
@@ -594,5 +594,47 @@ mod tests {
         assert!(cache.lookup_or_offer(view_a).is_some());
         assert!(cache.lookup_or_offer(view_b).is_some());
         assert_eq!(cache.shared.builds.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn p13_memory_reservation_is_monotonic_across_500_to_501_nodes() {
+        let key = PrimaryKeyBytes::from_entity_key_bytes(vec![1]);
+        let vec = CanonicalVector::new(vec![1.0, 0.0, 0.0, 0.0]).unwrap();
+        let rows_500: Vec<_> = (0..500).map(|_| (&key, EntityVersion::first())).collect();
+        let vecs_500: Vec<_> = (0..500).map(|_| &vec).collect();
+        let rows_501: Vec<_> = (0..501).map(|_| (&key, EntityVersion::first())).collect();
+        let vecs_501: Vec<_> = (0..501).map(|_| &vec).collect();
+
+        let pop_500 = Population::retain(
+            &PopulationView {
+                context: b"ctx",
+                org: b"org",
+                field: FieldId::new(1).unwrap(),
+                metric: DistanceMetric::Cosine,
+                rows: &rows_500,
+                vectors: &vecs_500,
+            },
+            [1; 32],
+        )
+        .expect("retain 500");
+        let pop_501 = Population::retain(
+            &PopulationView {
+                context: b"ctx",
+                org: b"org",
+                field: FieldId::new(1).unwrap(),
+                metric: DistanceMetric::Cosine,
+                rows: &rows_501,
+                vectors: &vecs_501,
+            },
+            [2; 32],
+        )
+        .expect("retain 501");
+
+        assert!(
+            pop_501._reservation.0 > pop_500._reservation.0,
+            "memory reservation must increase monotonically from 500 ({}) to 501 ({}) nodes",
+            pop_500._reservation.0,
+            pop_501._reservation.0
+        );
     }
 }

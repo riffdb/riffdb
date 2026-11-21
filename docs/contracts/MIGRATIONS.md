@@ -244,6 +244,14 @@ An empty body is valid when all necessary work is compiler-derived:
 migration TicketDesk from 1 to 2 {}
 ```
 
+When a migration modifies or removes a declared `role` or `row_policy`, the
+`.riffm` file must name each affected role or row policy explicitly using
+`acknowledge role <Name>` or `acknowledge row_policy <Name>` so authority and
+visibility changes cannot ride silently inside a migration edge. Undeclared
+role or row-policy modifications fail compilation and deployment with a
+source-span diagnostic, and post-cutoff (`V27+`) stored migration edges are
+re-validated on catalog load (`ADR-0376`).
+
 Missing, duplicate, stale, or unnecessary proofs fail with bounded source-span
 diagnostics.
 
