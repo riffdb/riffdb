@@ -1,0 +1,4 @@
+format=riffdb-stored-bundle-inventory-v1
+policy-acknowledgement-parent.contract.bundle contract 26 b3c8d736e7ef3084b284edf4982300ec777d28d96eebb35b01fe98cc65684aab
+policy-acknowledgement-successor.contract.bundle contract 27 ab26605da1d614a852768c7c2073107eb738cfafd372a778782d58b73f3331bf
+policy-acknowledgement.migration.bundle migration 1 5eb62be8988d16b100c29e3a2e8067603d3d4f3d2d4da9448f3ed3a9a38c9691

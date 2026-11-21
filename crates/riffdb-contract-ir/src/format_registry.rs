@@ -1051,9 +1051,9 @@ pub(crate) const COMPATIBILITY_CODES: &[CompatibilityCodeFormat] = &[
 
 layout!(BUNDLE_LAYOUT, "ContractBundle", {
     "magic" => "ASCII `RIFFDB-BUNDLE\\0`",
-    "bundle_format_version" => "u32 = 1, 2, 3, 4, 5, or 6",
-    "grammar_version" => "u32 = 1, 2, 3, 4, 5, or 6; must equal the bundle version",
-    "executable_ir_version" => "u32 = 1, 2, 3, 4, 5, or 6; must equal the bundle version",
+    "bundle_format_version" => "u32 in 1..=27",
+    "grammar_version" => "u32 in 1..=27; must equal the bundle version",
+    "executable_ir_version" => "u32 in 1..=27; must equal the bundle version",
     "compiler_version" => "nonempty ASCII compiler semantic-version identity string, <=64 bytes",
     "contract_lineage" => "string",
     "contract_version" => "u64",
@@ -2050,12 +2050,26 @@ pub(crate) fn json_schema_shape_template(
         .find(|template| template.construction == construction)
 }
 
+/// The bundle version tuple, its selection rule, and what V27 gates.
+const BUNDLE_VERSION_SELECTION_MARKDOWN: &str = "## Bundle Version Selection\n\n\
+A bundle carries one version three times: `bundle_format_version`, `grammar_version`, and `executable_ir_version` are equal, and the readable values are 1 through 27.\n\n\
+- **Writing.** The writer selects the least version able to represent the contract. Each section below that is marked `IR vN+` is present exactly when the version is at least `N`. A contract that uses none of a version's features keeps its earlier bytes and identity.\n\
+- **Reading.** A decoder reads the version a bundle was stored with and keeps it. A stored bundle is never re-encoded or re-versioned, so its canonical bytes and `ContractBundleHash` do not change.\n\n\
+Version 27 changes no field layout. It is selected for a successor bundle whose compatibility report carries at least one `role:<name>` or `row_policy:<name>` finding, and for nothing else. Such a finding is reported when a successor removes, changes, or adds a role, or removes or changes a row policy, or adds one over an entity its parent already defines. These two affected-path forms are name-keyed and stand outside the stable-ID path grammar below. A genesis bundle is never version 27.\n\n\
+Version 27 marks the edge from the parent as one that changes authority or row visibility. Readers hold such an edge to rules they do not apply to an earlier bundle:\n\n\
+1. **Deployment.** A successor whose recomputed difference from its parent changes a role or row policy must be version 27 and must report exactly those findings. It cannot be activated directly; it is admitted only with a migration bundle that acknowledges each one.\n\
+2. **Catalog load.** A stored version 27 edge must report exactly the recomputed `role:` and `row_policy:` findings, and a migrated edge must have retained a migration bundle that acknowledges each one. An edge stored below version 27 predates these findings and loads without them.\n\n\
+Workflow-lease validation, like every other instruction rule, is the same at every version.\n\n\
+### Migration Acknowledgement Steps\n\n\
+`MigrationBundleV1` step tags `0x10` (`acknowledge role`) and `0x11` (`acknowledge row policy`) each carry one payload after the tag: the acknowledged declaration name as a `u32`-length-prefixed ASCII source identifier of at most 256 bytes. They transform no rows. A migration between two contract bundles must carry exactly one such step for each role and row policy the compatibility report names, and no other. The migration bundle format version stays 1; a reader that predates these tags rejects a bundle that contains one.\n\n";
+
 /// Renders the complete accepted executable-IR format review artifact.
 #[must_use]
 pub fn render_format_markdown() -> String {
     let mut output = String::new();
     output.push_str("# RiffDB Contract IR Formats v1 and v2\n\nStatus: **Accepted**\n\n");
     output.push_str("This generated review artifact is derived from the production tag and ordered-layout registries. It does not accept or freeze the durable format.\n\n");
+    output.push_str(BUNDLE_VERSION_SELECTION_MARKDOWN);
     output.push_str("## Scalar Framing\n\n- Unsigned integers are big-endian `u8`, `u32`, or `u64`; signed integers are two's-complement big-endian.\n- Boolean is `0x00` or `0x01`.\n- Bytes and UTF-8 strings are `u32 byte_length || exact_bytes`.\n- Optional values are `Boolean present || payload when present`.\n- Collections are `u32 count || elements`; checked decoders validate bounds before allocation.\n- Stable semantic IDs are nonzero. `ExprId`, `BindingId`, and `RootValidationReadId` are dense zero-based plan-local `u32` values.\n- Full input consumption and canonical re-encoding are mandatory.\n\n### Canonical Value Reference\n\nExpression constants use exactly `u32 canonical_document_byte_length || canonical_document_bytes`. `canonical_document_bytes` is one complete [ADR-0011 canonical value encoding v1](../../adr/0011-canonical-values-keys-and-hashing.md#canonical-value-encoding-v1), owned by `riffdb-types::encode_canonical_value`: its first byte is `riffdb_types::CANONICAL_VALUE_VERSION` (`0x01`), its second byte is the ADR-0011 value tag, and recursive list/record children are complete version-and-tag-prefixed documents. The outer IR length is not part of the inner canonical document. Empty, truncated, trailing, unsupported-version, and unknown-tag documents reject.\n\n");
     output.push_str("## Closed Tags\n\n");
     for registry in TAG_REGISTRIES {

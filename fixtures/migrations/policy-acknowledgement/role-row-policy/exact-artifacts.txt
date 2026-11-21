@@ -1,0 +1,14 @@
+schema=riffdb.policy-acknowledgement-exact-artifacts/v1
+lineage=PolicyAcknowledgement
+parent_version=1
+parent_bundle_format=26
+parent_bundle_hash=b3c8d736e7ef3084b284edf4982300ec777d28d96eebb35b01fe98cc65684aab
+successor_version=2
+successor_bundle_format=27
+successor_bundle_hash=ab26605da1d614a852768c7c2073107eb738cfafd372a778782d58b73f3331bf
+migration_bundle_hash=5eb62be8988d16b100c29e3a2e8067603d3d4f3d2d4da9448f3ed3a9a38c9691
+step_count=5
+step.2=role:AuditorRole
+step.3=role:OperatorRole
+step.4=row_policy:TicketAccess
+step.5=row_policy:TicketAudit
