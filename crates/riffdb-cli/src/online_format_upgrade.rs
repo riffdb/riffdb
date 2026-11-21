@@ -2460,8 +2460,8 @@ enum PredecessorPidIdentity {
 /// Stops the riffdbd named by `--predecessor-pid`.
 ///
 /// A pid that is already dead counts as stopped and nothing is signalled. A live
-/// pid is signalled only after its command line proves it is `riffdbd --config
-/// <server_config>`; anything else fails closed. Success never proves the
+/// pid is signalled only after procfs proves it is a `riffdbd` configured by
+/// `server_config` (`--config`, else `RIFFDB_CONFIG`); anything else fails closed. Success never proves the
 /// database is free: every swap path still runs the database lock probe.
 async fn stop_predecessor_process(
     pid: u32,
@@ -2508,49 +2508,93 @@ async fn stop_predecessor_process(
 
 /// Largest `/proc/<pid>/cmdline` accepted when verifying a predecessor pid.
 const MAX_PREDECESSOR_CMDLINE_BYTES: u64 = 64 * 1024;
+/// Largest `/proc/<pid>/environ` accepted when verifying a predecessor pid.
+const MAX_PREDECESSOR_ENVIRON_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Decides whether argv is `riffdbd --config <server_config>`. A relative config
-/// operand is resolved against `cwd`, the inspected process's working directory.
-fn argv_is_riffdbd_for_config(argv: &[OsString], cwd: Option<&Path>, server_config: &Path) -> bool {
-    let Some(program) = argv.first() else {
-        return false;
-    };
-    if Path::new(program).file_name() != Some(std::ffi::OsStr::new("riffdbd")) {
-        return false;
-    }
-    let mut configured: Option<PathBuf> = None;
-    let mut operands = argv.iter().skip(1);
-    while let Some(operand) = operands.next() {
-        if operand == "--config" {
-            configured = operands.next().map(PathBuf::from);
-            break;
+/// What procfs reports about a candidate predecessor process.
+struct InspectedProcess {
+    argv: Vec<OsString>,
+    /// `None` when the environment could not be read (permission, size bound).
+    environ: Option<Vec<(OsString, OsString)>>,
+    cwd: Option<PathBuf>,
+}
+
+impl InspectedProcess {
+    /// Value of `--flag VALUE` or `--flag=VALUE`, whichever comes first.
+    fn operand(&self, flag: &str) -> Option<OsString> {
+        let mut operands = self.argv.iter().skip(1);
+        while let Some(operand) = operands.next() {
+            if operand == flag {
+                return operands.next().cloned();
+            }
+            if let Some(value) = operand
+                .to_str()
+                .and_then(|text| text.strip_prefix(flag))
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                return Some(OsString::from(value));
+            }
         }
-        if let Some(value) = operand
-            .to_str()
-            .and_then(|text| text.strip_prefix("--config="))
-        {
-            configured = Some(PathBuf::from(value));
-            break;
+        None
+    }
+
+    /// `Err` when the environment is unreadable, so callers can fail closed.
+    fn environment_value(&self, name: &str) -> Result<Option<&OsString>, ()> {
+        let environ = self.environ.as_ref().ok_or(())?;
+        Ok(environ
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value))
+    }
+
+    fn absolute(&self, path: PathBuf) -> Option<PathBuf> {
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            self.cwd.as_ref().map(|cwd| cwd.join(path))
         }
     }
-    let Some(configured) = configured else {
-        return false;
-    };
-    let configured = if configured.is_absolute() {
-        configured
-    } else {
-        match cwd {
-            Some(cwd) => cwd.join(configured),
-            None => return false,
+
+    /// Decides whether this is the riffdbd serving `server_config`. The daemon
+    /// takes its configuration from `--config`, else from `RIFFDB_CONFIG`; the
+    /// same precedence applies here. An unreadable environment fails closed.
+    fn is_riffdbd_for_config(&self, server_config: &Path) -> bool {
+        let Some(program) = self.argv.first() else {
+            return false;
+        };
+        if Path::new(program).file_name() != Some(std::ffi::OsStr::new("riffdbd")) {
+            return false;
         }
-    };
-    match (
-        fs::canonicalize(configured),
-        fs::canonicalize(server_config),
-    ) {
-        (Ok(actual), Ok(expected)) => actual == expected,
-        _ => false,
+        let configured = match self.operand("--config") {
+            Some(value) => value,
+            None => match self.environment_value("RIFFDB_CONFIG") {
+                Ok(Some(value)) if !value.is_empty() => value.clone(),
+                _ => return false,
+            },
+        };
+        let Some(configured) = self.absolute(PathBuf::from(configured)) else {
+            return false;
+        };
+        match (
+            fs::canonicalize(configured),
+            fs::canonicalize(server_config),
+        ) {
+            (Ok(actual), Ok(expected)) => actual == expected,
+            _ => false,
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_bounded_proc_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(io::Error::other("procfs file exceeds bound"));
+    }
+    Ok(raw)
 }
 
 #[cfg(target_os = "linux")]
@@ -2558,19 +2602,9 @@ fn predecessor_pid_identity(pid: u32, server_config: &Path) -> PredecessorPidIde
     use std::os::unix::ffi::OsStringExt;
 
     let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-    let raw = match fs::File::open(proc_dir.join("cmdline")) {
-        Ok(file) => {
-            let mut raw = Vec::new();
-            if file
-                .take(MAX_PREDECESSOR_CMDLINE_BYTES + 1)
-                .read_to_end(&mut raw)
-                .is_err()
-                || raw.len() as u64 > MAX_PREDECESSOR_CMDLINE_BYTES
-            {
-                return PredecessorPidIdentity::Unverified;
-            }
-            raw
-        }
+    let raw = match read_bounded_proc_file(&proc_dir.join("cmdline"), MAX_PREDECESSOR_CMDLINE_BYTES)
+    {
+        Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return PredecessorPidIdentity::Exited;
         }
@@ -2589,8 +2623,25 @@ fn predecessor_pid_identity(pid: u32, server_config: &Path) -> PredecessorPidIde
             PredecessorPidIdentity::Exited
         };
     }
-    let cwd = fs::read_link(proc_dir.join("cwd")).ok();
-    if argv_is_riffdbd_for_config(&argv, cwd.as_deref(), server_config) {
+    let environ = read_bounded_proc_file(&proc_dir.join("environ"), MAX_PREDECESSOR_ENVIRON_BYTES)
+        .ok()
+        .map(|raw| {
+            raw.split(|byte| *byte == 0)
+                .filter_map(|entry| {
+                    let split = entry.iter().position(|byte| *byte == b'=')?;
+                    Some((
+                        OsString::from_vec(entry[..split].to_vec()),
+                        OsString::from_vec(entry[split + 1..].to_vec()),
+                    ))
+                })
+                .collect()
+        });
+    let inspected = InspectedProcess {
+        argv,
+        environ,
+        cwd: fs::read_link(proc_dir.join("cwd")).ok(),
+    };
+    if inspected.is_riffdbd_for_config(server_config) {
         PredecessorPidIdentity::Verified
     } else {
         PredecessorPidIdentity::Unverified
@@ -3721,6 +3772,65 @@ mod tests {
         assert_eq!(fs::read(&ambig_dst).unwrap(), b"b");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // req: REP-005, REC-001
+    #[test]
+    fn predecessor_identity_follows_daemon_config_precedence_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("server.toml");
+        let other = dir.path().join("other.toml");
+        fs::write(&config, b"").unwrap();
+        fs::write(&other, b"").unwrap();
+        let os = |text: &str| OsString::from(text);
+        let env_config =
+            |path: &Path| Some(vec![(os("RIFFDB_CONFIG"), path.as_os_str().to_os_string())]);
+        let process = |argv: Vec<OsString>, environ| InspectedProcess {
+            argv,
+            environ,
+            cwd: Some(dir.path().to_path_buf()),
+        };
+
+        assert!(
+            process(
+                vec![os("/opt/riffdb/riffdbd"), os("--config"), os("server.toml")],
+                None
+            )
+            .is_riffdbd_for_config(&config),
+            "--config relative to the process cwd identifies the daemon"
+        );
+        assert!(
+            process(vec![os("riffdbd")], env_config(&config)).is_riffdbd_for_config(&config),
+            "RIFFDB_CONFIG identifies a daemon started without --config"
+        );
+        assert!(
+            !process(vec![os("riffdbd")], None).is_riffdbd_for_config(&config),
+            "an unreadable environment must fail closed"
+        );
+        assert!(
+            !process(vec![os("riffdbd")], Some(Vec::new())).is_riffdbd_for_config(&config),
+            "a daemon with no configuration source cannot be matched"
+        );
+        assert!(
+            !process(
+                vec![
+                    os("riffdbd"),
+                    os("--config"),
+                    other.clone().into_os_string()
+                ],
+                env_config(&config)
+            )
+            .is_riffdbd_for_config(&config),
+            "--config wins over RIFFDB_CONFIG, as it does in the daemon"
+        );
+        assert!(
+            !process(vec![os("riffdbd")], env_config(&other)).is_riffdbd_for_config(&config),
+            "a daemon for another configuration must not be matched"
+        );
+        assert!(
+            !process(vec![os("bash")], env_config(&config)).is_riffdbd_for_config(&config),
+            "a process that inherited RIFFDB_CONFIG but is not riffdbd must not be matched"
+        );
     }
 
     // req: REP-005, REC-001

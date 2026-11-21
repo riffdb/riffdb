@@ -2445,6 +2445,25 @@ impl DaemonProcess {
         if let Some(m) = mode {
             cmd.arg("--mode").arg(m);
         }
+        Self::spawn_command(cmd)
+    }
+
+    /// Starts the daemon with its configuration named by `RIFFDB_CONFIG` instead
+    /// of `--config`, plus any further environment overrides.
+    fn spawn_configured_by_environment(
+        binary: &Path,
+        config: &Path,
+        overrides: &[(&str, &Path)],
+    ) -> io::Result<Self> {
+        let mut cmd = Command::new(binary);
+        cmd.env("RIFFDB_CONFIG", config);
+        for (name, value) in overrides {
+            cmd.env(name, value);
+        }
+        Self::spawn_command(cmd)
+    }
+
+    fn spawn_command(mut cmd: Command) -> io::Result<Self> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2488,6 +2507,22 @@ impl DaemonProcess {
 
     fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
+    }
+
+    /// Waits for a daemon that something else already told to stop, so no child
+    /// outlives the test.
+    fn reap(&mut self) -> io::Result<()> {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            child.wait()?;
+        }
+        if let Some(handle) = self.stdout.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr.take() {
+            let _ = handle.join();
+        }
+        Ok(())
     }
 
     fn disarm(&mut self) {
@@ -3163,6 +3198,16 @@ struct OnlineUpgradeFixture {
 
 impl OnlineUpgradeFixture {
     fn start(work: &Path) -> TestResult<Self> {
+        Self::start_with(work, false, &[])
+    }
+
+    /// `config_from_environment` starts the primary with `RIFFDB_CONFIG` instead of
+    /// `--config`; `overrides` are further daemon environment variables.
+    fn start_with(
+        work: &Path,
+        config_from_environment: bool,
+        overrides: &[(&str, &Path)],
+    ) -> TestResult<Self> {
         let bins = Binaries::resolve(work)?;
         let certs = TlsMaterial::copy_from_fixtures(work)?;
         let primary_port = reserve_loopback_port()?;
@@ -3173,7 +3218,11 @@ impl OnlineUpgradeFixture {
         let primary_cfg = write_primary_config(&primary_dir, primary_port, &certs)?;
         let primary_db = primary_dir.join("data/default.redb");
 
-        let mut primary = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+        let mut primary = if config_from_environment || !overrides.is_empty() {
+            DaemonProcess::spawn_configured_by_environment(&bins.riffdbd, &primary_cfg, overrides)?
+        } else {
+            DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?
+        };
         primary.wait_ready()?;
 
         let admin_cred = work.join("admin.credential");
@@ -3445,6 +3494,31 @@ fn f09_f49_promoted_stopped_resume_verifies_pid_identity_and_probes_database_loc
         "verified resume must install the promoted successor"
     );
     assert_eq!(fixture.retained_predecessor_stores()?.len(), 1);
-    fixture.primary.disarm();
+    fixture.primary.reap()?;
+    Ok(())
+}
+
+// F-09/F-49: a riffdbd configured through `RIFFDB_CONFIG` has no `--config`
+// operand; its identity is proven from its environment instead.
+// req: REP-005, REC-001
+#[cfg(target_os = "linux")]
+#[test]
+fn f09_f49_predecessor_configured_by_environment_is_verified_and_stopped() -> TestResult<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-f09-env-config-identity-")
+        .tempdir()?;
+    let work = temp.path();
+    let mut fixture = OnlineUpgradeFixture::start_with(work, true, &[])?;
+    let inode_before = fixture.database_inode()?;
+    let predecessor_pid = fixture
+        .primary
+        .pid()
+        .ok_or_else(|| err("predecessor pid missing"))?;
+
+    let upgraded = fixture.online_upgrade(work, Some(predecessor_pid))?;
+    assert_eq!(upgraded["ok"], true, "{upgraded}");
+    assert_eq!(upgraded["result"]["status"], "upgraded_online");
+    assert_ne!(fixture.database_inode()?, inode_before);
+    fixture.primary.reap()?;
     Ok(())
 }

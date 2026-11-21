@@ -113,10 +113,17 @@ lock is still contended), resumes the persisted swap journal or `promoted_stoppe
 stage, and restores the original file UID/GID on Unix.
 
 `--predecessor-pid` is signalled only after the CLI proves the PID is a
-`riffdbd` process started with `--config` naming the same file as
-`--server-config`. Any other live process is left untouched and the command
-fails with `predecessor_identity_unverified`. A PID that has already exited
-counts as stopped. Stopping the named PID or unit is never taken as proof that
+`riffdbd` process whose configuration file is the same file as
+`--server-config`. On Linux the CLI reads `/proc/<pid>/cmdline` for `--config`
+and, when the daemon was started without `--config`, `/proc/<pid>/environ` for
+`RIFFDB_CONFIG`. Any other live process is left untouched and the command
+fails with `predecessor_identity_unverified`; so does a daemon whose
+environment the CLI is not permitted to read (for example when it runs as
+another user). On `predecessor_identity_unverified`, nothing was signalled and
+no file was moved: stop the daemon yourself (or run the CLI as a user allowed
+to inspect it), then rerun the same command. Outside Linux only the executable
+name (`riffdbd`) is checked, so make sure the PID belongs to the daemon for
+this database. A PID that has already exited counts as stopped. Stopping the named PID or unit is never taken as proof that
 the database is free: immediately before every swap, first run or resumed, the
 CLI probes the database file, the retained predecessor file, and the backup
 root's `.maintenance/owner.lock`. If a live process still holds one of them (for
