@@ -252,6 +252,22 @@ to advance `history_incarnation + 1`.
 Both demotion phases require `FenceReplicationPrimary` authority. The server
 rejects unauthorized requests before initiating role changes.
 
+An online contract migration is cut over by the primary on its own, after the
+request that started it has returned. Under `commit_acknowledgement = "quorum"`
+the migration operation status reports a terminal phase (`Succeeded`,
+`FailedClosed` or `FailedRolledBack`) only once `quorum_ack_followers` followers
+have acknowledged it; until then the status call returns `OutcomeUnknown` after
+`quorum_ack_timeout_ms`, and phases still in progress are reported as before. A
+follower that has received the cutover but is still finishing its local backfill
+has neither applied nor acknowledged it, so it cannot be the target of a
+lossless switchover. If such a follower is promoted with the loss accepted, or
+wins an automatic failover, it becomes a primary on the previous contract: the
+application-sequence RPO does not count the cutover, the promotion discards the
+follower's partial migration stage, and `riffdbd` logs `RDB-LOG-0306`
+(`replication`, warning) with the number of abandoned operations and whether
+their stages were discarded. The migration is not carried over and has to be
+applied again on the new primary.
+
 Success reports the exact applied application sequence, new incarnation and
 leadership epoch, administration sequence and application-sequence RPO.
 Scoped causal tokens from the former incarnation return `RDB-HISTORY-0101`

@@ -1,0 +1,597 @@
+//! Promotion of a follower that holds a contract cutover behind unfinished
+//! local backfill (`MIG-023`, `REP-005`), over real daemons.
+//!
+//! The follower is the cutover fixture daemon with its migration backfill held,
+//! so the primary's cutover frame stays pending on it for as long as the test
+//! needs. Nothing here waits on a timer: every step is a barrier marker, an RPC
+//! result, or a bounded poll of one.
+
+use super::*;
+
+const FOLLOWER_HOLD: [u8; 16] = [1; 16];
+const QUORUM_ACK_TIMEOUT_MS: u64 = 1_000;
+
+struct MidBackfillCluster {
+    fixture: ClusterFixture,
+    hold_dir: PathBuf,
+    primary: ChildProcessController,
+    follower: ChildProcessController,
+    admin: CallMetadata,
+    app: CallMetadata,
+    fence: CallMetadata,
+    target: v1::ReplicationFollowerTarget,
+    registration_generation: u64,
+    operation: ContractMigrationOperationId,
+    /// Taken before the migration was requested, so before its cutover frame.
+    migration_requested_at: std::time::Instant,
+}
+
+impl ClusterFixture {
+    /// The follower as the cutover fixture daemon whose migration backfill
+    /// makes no progress until `release.FollowerBackfill` is published.
+    fn start_backfill_held_follower(&self, hold_dir: &Path) -> ChildProcessController {
+        let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-online-cutover-fixture"))
+            .expect("cutover fixture bin")
+            .clear_environment()
+            .arg("--config")
+            .expect("arg")
+            .arg(self.config("follower"))
+            .expect("config arg")
+            .arg("--mode")
+            .expect("mode")
+            .arg("follower")
+            .expect("mode value")
+            .arg("--log-format")
+            .expect("log format")
+            .arg("json")
+            .expect("log format value")
+            .arg("--log-directory")
+            .expect("log directory")
+            .arg(self.root.path().join("follower-logs"))
+            .expect("log directory value")
+            .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
+            .expect("failure evidence env")
+            .env("RIFFDB_FOLLOWER_BACKFILL_HOLD_DIR", hold_dir)
+            .expect("hold dir env");
+        let process = ChildProcessController::spawn(&spec).expect("spawn held follower");
+        let ready = process
+            .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+            .expect("held follower ready");
+        assert!(ready.starts_with("riffdbd-ready-v1\t"));
+        process
+    }
+
+    fn append_config(&self, role: &str, section: &str) {
+        let mut document = fs::read_to_string(self.config(role)).expect("read config");
+        document.push_str(section);
+        fs::write(self.config(role), document).expect("write config");
+    }
+
+    /// Names of the follower-migration stage files left beside `role`'s store.
+    fn follower_stage_files(&self, role: &str) -> Vec<String> {
+        let database = self.database(role);
+        let prefix = format!(
+            ".{}.follower-migration-",
+            database
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("database file name")
+        );
+        let mut names: Vec<String> = fs::read_dir(database.parent().expect("database parent"))
+            .expect("read database directory")
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+async fn create_fence_capability(client: &mut RiffDbClient, admin: &CallMetadata) -> CallMetadata {
+    let response = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: next_request_id(),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id(3).as_bytes().to_vec(),
+                principal_id: "cutover-matrix-fence-operator".into(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.into()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: vec![v1::CapabilityPermission {
+                        permission: Some(
+                            v1::capability_permission::Permission::FenceReplicationPrimary(
+                                v1::Unit {},
+                            ),
+                        ),
+                    }],
+                    max_scan_rows: 100,
+                    ..Default::default()
+                }),
+            },
+            admin,
+        )
+        .await
+        .expect("create fence capability");
+    let Some(v1::create_capability_response::Result::Normal(normal)) = response.result else {
+        panic!("expected normal capability");
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result else {
+        panic!("expected created capability");
+    };
+    CallMetadata::authenticated(BearerCredential::new(&created.token).expect("bearer"))
+}
+
+impl MidBackfillCluster {
+    /// A quorum-acknowledging primary (one follower required) that has cut
+    /// over to contract v2, and its one registered follower still on v1 with
+    /// that cutover frame pending behind a held backfill.
+    async fn start(label: &str) -> Self {
+        Self::start_with(label, true, "").await
+    }
+
+    /// `quorum` restarts the primary under quorum acknowledgement once the
+    /// follower is attached; `follower_replication` is appended to the
+    /// follower's configuration before it first starts.
+    async fn start_with(label: &str, quorum: bool, follower_replication: &str) -> Self {
+        let fixture = ClusterFixture::new(label);
+        let mut initial = fixture.start("primary", None);
+        fixture.stop(&mut initial);
+        let (lineage, admin) = fixture.seed_primary_bootstrap();
+        let mut primary = fixture.start("primary", None);
+        let mut control = fixture.client("primary").await;
+
+        deploy_contract_source(&mut control, &admin, GATE_A_V1).await;
+        let replication = fixture
+            .create_replication_capability(&mut control, &admin)
+            .await;
+        fixture.configure_follower(lineage, &replication);
+        fixture.append_config("follower", follower_replication);
+        let fence = create_fence_capability(&mut control, &admin).await;
+
+        let parent = compile_contract_source(GATE_A_V1).expect("compile v1");
+        let candidate = compile_contract_successor(GATE_A_V2, &parent).expect("compile v2");
+        let migration = compile_migration_source(GATE_A_MIGRATION, &parent, &candidate)
+            .expect("compile migration");
+        let plan = ValidatedMigrationPlan::from_artifacts(
+            ValidatedContractBundle::from_compiler_bundle(parent.clone()).expect("v1"),
+            ValidatedContractBundle::from_compiler_bundle(candidate.clone()).expect("v2"),
+            migration,
+        )
+        .expect("plan");
+        let app = create_app_and_migration_capability(
+            &mut control,
+            &admin,
+            GATE_A_LINEAGE,
+            &candidate,
+            0x61,
+        )
+        .await;
+
+        let target = v1::ReplicationFollowerTarget {
+            database_id: lineage.database_id().as_bytes().to_vec(),
+            history_incarnation: lineage.history_incarnation(),
+            leadership_epoch: lineage.leadership_epoch().get(),
+            hold_id: FOLLOWER_HOLD.to_vec(),
+        };
+        let Some(v1::register_follower_response::Result::Receipt(registered)) = control
+            .register_follower(
+                v1::RegisterFollowerRequest {
+                    request_id: next_request_id(),
+                    target: Some(target.clone()),
+                    hold_budget_sequences: 4096,
+                    expires_at_application_sequence: None,
+                },
+                &admin,
+            )
+            .await
+            .expect("register follower")
+            .result
+        else {
+            panic!("follower registration receipt");
+        };
+
+        // More rows than one backfill batch holds.
+        for id in 1_u64..=85 {
+            exec_save_row(&mut control, &app, Some(1), id, (id as i64) * 2).await;
+        }
+
+        let hold_dir = fixture.root.path().join("follower-backfill-hold");
+        fs::create_dir_all(&hold_dir).expect("create hold dir");
+        let follower = fixture.start_backfill_held_follower(&hold_dir);
+        let mut follower_client = fixture.client("follower").await;
+        wait_until_entity_present(&mut follower_client, &app, 1, 85, &[2]).await;
+        drop(follower_client);
+
+        let mut control = if quorum {
+            // From here every acknowledged primary write needs the follower.
+            drop(control);
+            fixture.stop(&mut primary);
+            fixture.append_config(
+                "primary",
+                &format!(
+                    "\n[server.replication]\ncommit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = {QUORUM_ACK_TIMEOUT_MS}\n"
+                ),
+            );
+            primary = fixture.start("primary", None);
+            let mut control = fixture.client("primary").await;
+            // A quorum-acknowledged write proves the follower is attached again.
+            let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+            let mut probe_id = 500_u64;
+            loop {
+                let attempt = control
+                    .execute(
+                        v1::ExecuteCommandRequest {
+                            request_id: next_request_id(),
+                            command_name: "SaveRow".into(),
+                            expected_contract_version: Some(1),
+                            input: Some(record_val(vec![
+                                (
+                                    "idempotency_key",
+                                    str_val(&format!("attach-probe-{probe_id}")),
+                                ),
+                                ("id", u64_val(probe_id)),
+                                ("value", i64_val(1)),
+                            ])),
+                        },
+                        &app,
+                    )
+                    .await;
+                match attempt {
+                    Ok(_) => break,
+                    Err(error) => assert_eq!(
+                        error.public_error().map(|public| public.kind()),
+                        Some(PublicErrorKind::OutcomeUnknown),
+                        "an unattached follower can only leave the outcome unknown"
+                    ),
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the follower never re-attached to the restarted primary"
+                );
+                probe_id += 1;
+            }
+            control
+        } else {
+            control
+        };
+
+        let operation = operation_id(0x71);
+        let candidate_bytes = candidate.canonical_bytes().to_vec();
+        let migration_bytes = plan.canonical_migration_bundle().to_vec();
+        let migration_hash = plan.migration_bundle_hash().as_bytes().to_vec();
+        let migration_requested_at = std::time::Instant::now();
+        let accepted = control
+            .apply_contract_migration(
+                v1::ApplyContractMigrationRequest {
+                    request_id: next_request_id(),
+                    operation_id: operation.as_bytes().to_vec(),
+                    candidate_bundle: candidate_bytes,
+                    migration_bundle: migration_bytes,
+                    confirmation:
+                        v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration as i32,
+                    confirmed_migration_hash: migration_hash,
+                    offline: false,
+                },
+                &app,
+            )
+            .await
+            .expect("online migration accepted under quorum");
+        assert_eq!(
+            accepted.disposition,
+            v1::ContractMigrationStartDisposition::Accepted as i32
+        );
+        // The primary cut over on its own and the follower received that frame
+        // while its backfill is still held.
+        wait_for_barrier_file(&hold_dir, "reached.FollowerCutoverPending").await;
+        drop(control);
+        Self {
+            fixture,
+            hold_dir,
+            primary,
+            follower,
+            admin,
+            app,
+            fence,
+            target,
+            registration_generation: registered.registration_generation,
+            operation,
+            migration_requested_at,
+        }
+    }
+
+    async fn operation_on(
+        &self,
+        role: &str,
+    ) -> Result<Option<v1::ContractMigrationOperation>, Option<PublicErrorKind>> {
+        let mut client = self.fixture.client(role).await;
+        match client
+            .get_contract_migration_operation(
+                v1::GetContractMigrationOperationRequest {
+                    request_id: next_request_id(),
+                    operation_id: self.operation.as_bytes().to_vec(),
+                },
+                &self.app,
+            )
+            .await
+        {
+            Ok(response) => Ok(match response.result {
+                Some(v1::get_contract_migration_operation_response::Result::Found(found)) => {
+                    Some(found)
+                }
+                _ => None,
+            }),
+            Err(error) => Err(error.public_error().map(|public| public.kind())),
+        }
+    }
+
+    /// Fences the live primary and returns the fence operation to promote under.
+    async fn fence_primary(&self) -> Vec<u8> {
+        let fence_operation = next_request_id();
+        let mut primary = self.fixture.client("primary").await;
+        let fenced = primary
+            .fence_replication_primary(
+                v1::FenceReplicationPrimaryRequest {
+                    request_id: next_request_id(),
+                    operation_id: fence_operation.clone(),
+                    target: Some(self.target.clone()),
+                    registration_generation: self.registration_generation,
+                },
+                &self.fence,
+            )
+            .await
+            .expect("fence the primary");
+        assert!(matches!(
+            fenced.result,
+            Some(v1::fence_replication_primary_response::Result::Receipt(_))
+        ));
+        fence_operation
+    }
+
+    async fn promote_follower(
+        &self,
+        fence_operation: &[u8],
+        lossless_switchover: bool,
+    ) -> Result<v1::FollowerPromotionReceipt, Option<PublicErrorKind>> {
+        let mut follower = self.fixture.client("follower").await;
+        follower
+            .promote_follower(
+                v1::PromoteFollowerRequest {
+                    request_id: next_request_id(),
+                    operation_id: next_request_id(),
+                    fence_operation_id: fence_operation.to_vec(),
+                    target: Some(self.target.clone()),
+                    registration_generation: self.registration_generation,
+                    lossless_switchover,
+                },
+                &self.admin,
+            )
+            .await
+            .map(|response| response.receipt.expect("promotion receipt"))
+            .map_err(|error| error.public_error().map(|public| public.kind()))
+    }
+
+    /// The follower daemon's `RDB-LOG-0306` records, read once it has stopped.
+    fn abandoned_migration_events(&self) -> Vec<serde_json::Value> {
+        fs::read_to_string(self.fixture.root.path().join("follower-logs/riffdb.log"))
+            .expect("follower log")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("log record"))
+            .filter(|record| record["event_code"] == "RDB-LOG-0306")
+            .collect()
+    }
+}
+
+// A cutover is committed by the primary's background driver, after the quorum
+// wait of the request that started the migration. Its success is an outcome:
+// under quorum acknowledgement it must not be reported while no follower holds
+// the cutover, because a failover would then lose a reported cutover.
+// req: MIG-023, REP-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quorum_primary_withholds_cutover_success_until_a_follower_has_applied_it() {
+    let mut cluster = MidBackfillCluster::start("cutover-success-needs-quorum").await;
+    let mut follower = cluster.fixture.client("follower").await;
+    assert_eq!(
+        active_contract_version(&mut follower, &cluster.app).await,
+        1,
+        "the follower still holds the cutover behind its backfill"
+    );
+    assert_eq!(
+        cluster.operation_on("primary").await,
+        Err(Some(PublicErrorKind::OutcomeUnknown)),
+        "a cutover no follower has applied must not be reported as succeeded"
+    );
+
+    // Once the follower finishes its backfill it applies the pending cutover
+    // and acknowledges it, and the same poll reports the outcome.
+    release_barrier_file(&cluster.hold_dir, "release.FollowerBackfill");
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    let succeeded = loop {
+        match cluster.operation_on("primary").await {
+            Ok(Some(operation)) => break operation,
+            Ok(None) => panic!("the migration operation disappeared"),
+            Err(kind) => assert_eq!(kind, Some(PublicErrorKind::OutcomeUnknown)),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cutover outcome was never released after the follower caught up"
+        );
+    };
+    assert_eq!(
+        succeeded.phase,
+        v1::ContractMigrationPhase::Succeeded as i32
+    );
+    assert_eq!(
+        active_contract_version(&mut follower, &cluster.app).await,
+        2,
+        "the released outcome implies a follower that applied the cutover"
+    );
+    assert_eq!(
+        cluster.fixture.follower_stage_files("follower"),
+        Vec::<String>::new(),
+        "a completed follower cutover leaves no stage behind"
+    );
+    drop(follower);
+    cluster.fixture.stop(&mut cluster.follower);
+    cluster.fixture.stop(&mut cluster.primary);
+    assert!(
+        cluster.abandoned_migration_events().is_empty(),
+        "a follower that completed its cutover abandoned nothing"
+    );
+}
+
+// A follower promoted while it holds a cutover behind unfinished backfill
+// becomes a primary on the previous contract. That must be explicit: a
+// lossless switchover refuses, an accepted-loss promotion discards the stage
+// it can never complete and tells the operator the migration is gone.
+// req: MIG-023, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promoting_a_follower_mid_backfill_discards_its_stage_and_reports_the_abandoned_migration()
+{
+    let mut cluster = MidBackfillCluster::start("promotion-mid-backfill").await;
+    assert!(
+        !cluster.fixture.follower_stage_files("follower").is_empty(),
+        "the follower is staging the migration"
+    );
+    let fence_operation = cluster.fence_primary().await;
+
+    // The follower has not applied the cutover, so it cannot have applied the
+    // fence that follows it: a lossless switchover is refused and nothing moves.
+    cluster
+        .promote_follower(&fence_operation, true)
+        .await
+        .expect_err("a follower behind a pending cutover is not lossless");
+    let mut follower = cluster.fixture.client("follower").await;
+    assert_eq!(
+        active_contract_version(&mut follower, &cluster.app).await,
+        1
+    );
+    assert!(
+        !cluster.fixture.follower_stage_files("follower").is_empty(),
+        "a refused promotion leaves the follower's stage alone"
+    );
+    drop(follower);
+
+    let receipt = cluster
+        .promote_follower(&fence_operation, false)
+        .await
+        .expect("an operator may promote and accept the loss");
+    assert_eq!(receipt.history_incarnation, 2);
+    let mut promoted = cluster.fixture.client("follower").await;
+    assert_eq!(
+        active_contract_version(&mut promoted, &cluster.app).await,
+        1,
+        "the promoted primary serves the previous contract"
+    );
+    assert_eq!(
+        cluster.fixture.follower_stage_files("follower"),
+        Vec::<String>::new(),
+        "the stage of the abandoned migration must not be left beside a primary"
+    );
+    // The new primary accepts writes on the contract it serves.
+    exec_save_row(&mut promoted, &cluster.app, Some(1), 7_001, 11).await;
+    drop(promoted);
+
+    cluster.fixture.stop(&mut cluster.follower);
+    let events = cluster.abandoned_migration_events();
+    assert_eq!(events.len(), 1, "one abandoned migration, reported once");
+    assert_eq!(events[0]["severity"], "WARN");
+    assert_eq!(events[0]["component"], "replication");
+    assert_eq!(events[0]["attributes"]["operations"], 1);
+    assert_eq!(events[0]["attributes"]["follower_stages_discarded"], true);
+
+    // A restart of the promoted primary finds nothing left to discard.
+    cluster.follower = cluster
+        .fixture
+        .start_backfill_held_follower(&cluster.hold_dir);
+    let mut restarted = cluster.fixture.client("follower").await;
+    assert_eq!(
+        active_contract_version(&mut restarted, &cluster.app).await,
+        1
+    );
+    drop(restarted);
+    cluster.fixture.stop(&mut cluster.follower);
+    assert_eq!(cluster.abandoned_migration_events().len(), 1);
+    cluster.fixture.stop(&mut cluster.primary);
+}
+
+// While a cutover waits on local backfill the follower reads no stream and
+// cannot observe its primary. It defers its election, but only for four of its
+// election timeouts since the last frame it received (`F-48`); then it elects,
+// and as the only voter here wins, on the contract it had applied.
+// req: REP-005, MIG-023
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_behind_a_pending_cutover_elects_only_after_the_bounded_suppression() {
+    const ELECTION_TIMEOUT: Duration = Duration::from_millis(2_000);
+    let mut cluster = MidBackfillCluster::start_with(
+        "pending-cutover-election-bound",
+        false,
+        &format!(
+            "\n[server.replication]\nauto_failover = true\nlease_duration_ms = 1000\nelection_timeout_ms = {}\nvoters = [\"01010101010101010101010101010101\"]\n",
+            ELECTION_TIMEOUT.as_millis()
+        ),
+    )
+    .await;
+    // The primary dies with its cutover frame pending on the only voter.
+    assert!(
+        !cluster
+            .primary
+            .kill(RPC_TIMEOUT)
+            .expect("kill the primary")
+            .status
+            .success()
+    );
+
+    let mut follower = cluster.fixture.client("follower").await;
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        // The route is unavailable while the promotion swaps the graph.
+        if let Ok(stats) = follower
+            .stats(
+                v1::StatsRequest {
+                    request_id: next_request_id(),
+                },
+                &cluster.admin,
+            )
+            .await
+            && stats
+                .replication
+                .as_ref()
+                .map(|replication| replication.role)
+                == Some(v1::ReplicationRole::Primary as i32)
+        {
+            assert_eq!(stats.history_incarnation, 2);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "election suppression during a pending cutover backfill must be bounded"
+        );
+        tokio::task::yield_now().await;
+    }
+    // The last frame arrived after the migration was requested, and this voter
+    // has rank zero, so the bound is four plain election timeouts from there.
+    let waited = cluster.migration_requested_at.elapsed();
+    assert!(
+        waited >= ELECTION_TIMEOUT * 4,
+        "the election started {waited:?} after the last frame, inside the suppression bound"
+    );
+
+    // As a primary whose only configured voter is itself it holds no lease and
+    // serves no reads; what it promoted on is visible in what it discarded:
+    // the stage of the cutover it never applied.
+    assert_eq!(
+        cluster.fixture.follower_stage_files("follower"),
+        Vec::<String>::new()
+    );
+    drop(follower);
+    cluster.fixture.stop(&mut cluster.follower);
+    assert_eq!(cluster.abandoned_migration_events().len(), 1);
+}

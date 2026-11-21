@@ -305,6 +305,10 @@ migration DestructiveOnlineCutover from 1 to 2 {
 }
 "#;
 
+#[cfg(feature = "test-fixtures")]
+#[path = "online_migration_cutover_promotion.rs"]
+mod promotion_mid_backfill;
+
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(100);
 
 fn next_request_id() -> Vec<u8> {
