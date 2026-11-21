@@ -680,7 +680,13 @@ async fn cancel_saga_impl(
         let blocked_forward_resolution = match &blocked_forward_pending {
             None => None,
             Some(pending) => Some(
-                match lookup_pending_invocation_outcome(&service, context.control(), pending).await
+                match lookup_pending_invocation_outcome(
+                    &service,
+                    context.control(),
+                    current.saga_id(),
+                    pending,
+                )
+                .await
                 {
                     // No durable outcome exists under the invocation identity
                     // at the instant of the read. That is not final: a command
@@ -1466,6 +1472,12 @@ async fn advance_saga_loop_with_catalog(
             continue;
         };
 
+        #[cfg(feature = "test-fixtures")]
+        crate::saga_test_probe::observe(
+            crate::saga_test_probe::SagaStepTestPoint::BeforeStepExecution,
+            current.saga_id(),
+            &invocation,
+        );
         let step_outcome = execute_or_resolve_saga_step(
             service,
             control,
@@ -1477,6 +1489,22 @@ async fn advance_saga_loop_with_catalog(
             pending_is_freshly_prepared,
         )
         .await?;
+        #[cfg(feature = "test-fixtures")]
+        let step_outcome = if pending_is_freshly_prepared
+            && invocation.direction() == SagaStepDirectionV1::Forward
+            && matches!(step_outcome, StepExecutionOutcome::Committed { .. })
+            && crate::saga_test_probe::observe(
+                crate::saga_test_probe::SagaStepTestPoint::ForwardStepCommitted,
+                current.saga_id(),
+                &invocation,
+            ) == crate::saga_test_probe::SagaStepProbeAction::RecordBlockedAuthority
+        {
+            StepExecutionOutcome::BlockedAuthority(
+                "saga step command denied by current capability or policy".to_owned(),
+            )
+        } else {
+            step_outcome
+        };
 
         let Some(advanced) = advance_saga_step(
             service,
@@ -2010,11 +2038,28 @@ impl OutcomeLookupUnavailable {
 ///
 /// An error means the lookup could not be completed; the commit status is then
 /// unknown and callers must not treat it as absence.
+#[cfg_attr(
+    not(feature = "test-fixtures"),
+    expect(
+        unused_variables,
+        reason = "the saga id only identifies the lookup to the fixture probe"
+    )
+)]
 async fn lookup_pending_invocation_outcome(
     service: &RiffDbServiceInner,
     control: &RequestControl,
+    saga_id: SagaId,
     invocation: &PendingStepInvocationV1,
 ) -> Result<Option<AuthoritativeOutcomeSnapshot>, OutcomeLookupUnavailable> {
+    #[cfg(feature = "test-fixtures")]
+    if crate::saga_test_probe::observe(
+        crate::saga_test_probe::SagaStepTestPoint::OutcomeLookup,
+        saga_id,
+        invocation,
+    ) == crate::saga_test_probe::SagaStepProbeAction::OutcomeLookupUnavailable
+    {
+        return Err(OutcomeLookupUnavailable::NotAdmitted(None));
+    }
     let permit = wait_with_control(
         control,
         service.providers.deadline_scheduler.as_ref(),
@@ -2087,7 +2132,7 @@ async fn execute_or_resolve_saga_step(
     // was later revoked.
     let mut recovered_outcome_unknown = false;
     if !pending_is_freshly_prepared {
-        match lookup_pending_invocation_outcome(service, control, invocation).await {
+        match lookup_pending_invocation_outcome(service, control, saga_id, invocation).await {
             Ok(Some(AuthoritativeOutcomeSnapshot::Journaled { result, .. })) => {
                 return Ok(StepExecutionOutcome::Committed {
                     outcome_id: result.outcome_id(),

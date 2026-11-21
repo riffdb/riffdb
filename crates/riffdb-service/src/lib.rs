@@ -61,6 +61,8 @@ mod replication_administration_operations;
 mod response;
 mod saga;
 mod saga_operations;
+#[cfg(feature = "test-fixtures")]
+pub mod saga_test_probe;
 mod service;
 mod submitted;
 mod symbolic_query;

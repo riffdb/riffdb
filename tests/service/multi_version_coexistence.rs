@@ -23,10 +23,18 @@
 //! 4. Destructive Gate B/C step (`retire field`) automatic `v_floor = v_active`
 //!    advancement and `[breaking_client_cutover]` disclosure in `migrate plan`
 //!    and `push --migrate`.
+//!
+//! The same binary also proves the saga resume and cancel authority rules
+//! against their own database (`saga_authority_boundary`).
 
 #[allow(dead_code)]
 #[path = "../public_guarantees/support.rs"]
 mod support;
+
+#[path = "support/saga_step_barrier.rs"]
+mod saga_step_barrier;
+
+mod saga_authority_boundary;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -739,6 +747,7 @@ reactive AccountActivity version 1 {
 
 fn main() -> ExitCode {
     if std::env::var_os(support::SERVER_CHILD_ENV).is_some() {
+        saga_step_barrier::install_saga_step_barrier_from_environment();
         return riffdb_server::riffdbd_main();
     }
     if std::env::var_os(support::CLI_CHILD_ENV).is_some() {
@@ -765,15 +774,15 @@ fn main() -> ExitCode {
 
     let started = Instant::now();
     std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(90));
-        eprintln!("multi_version_coexistence watchdog fired after 90s");
+        std::thread::sleep(Duration::from_secs(180));
+        eprintln!("multi_version_coexistence watchdog fired after 180s");
         std::process::exit(1);
     });
     match runtime.block_on(async {
-        timeout(Duration::from_secs(85), run_multi_version_coexistence())
+        timeout(Duration::from_secs(170), run_multi_version_coexistence())
             .await
             .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
-                "multi_version_coexistence timed out after 85s".into()
+                "multi_version_coexistence timed out after 170s".into()
             })?
     }) {
         Ok(()) => {
@@ -1413,6 +1422,10 @@ impl Drop for MultiDbServer {
     }
 }
 
+fn saga_step_barrier_dir(ws: &TestWorkspace) -> PathBuf {
+    ws.root().join("saga-step-barrier")
+}
+
 fn spawn_coexistence_server(
     ws: &TestWorkspace,
     options: &ServerOptions,
@@ -1483,7 +1496,11 @@ fn spawn_coexistence_server(
         .clear_environment()
         .arg("--config")?
         .arg(ws.server_config_path.as_os_str().to_owned())?
-        .env(SERVER_CHILD_ENV, "1")?;
+        .env(SERVER_CHILD_ENV, "1")?
+        .env(
+            saga_step_barrier::SAGA_STEP_BARRIER_DIR_ENV,
+            saga_step_barrier_dir(ws).into_os_string(),
+        )?;
     let controller = ChildProcessController::spawn(&spec)?;
     let ready_prefix = "riffdbd-ready-v1\t";
     let ready = controller.wait_for_readiness(ready_prefix, Duration::from_secs(30))?;
@@ -1500,6 +1517,10 @@ async fn run_multi_version_coexistence() -> TestResult<()> {
     // wider capability may not resume it and cancel never drops its pending
     // step), so it keeps `retire-before` refused for good. Its proofs run in
     // their own database; the full version lifecycle runs in a second one.
+    // Saga resume and cancel authority rules run against their own database too.
+    let saga_authority = TestWorkspace::new("coex-saga-authority")?;
+    saga_authority_boundary::run_saga_authority_boundary(&saga_authority).await?;
+    eprintln!("[multi_version_coexistence] saga authority boundary scenarios passed");
     let blocked = TestWorkspace::new("coex-blocked")?;
     run_multi_version_coexistence_in(&blocked, true).await?;
     let ws = TestWorkspace::new("coex")?;
