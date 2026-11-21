@@ -255,6 +255,12 @@ admission returns the same key-reuse refusal as conflicting start input.
   carrying a deterministic step idempotency key and request digest. After crash
   or lease takeover, the recovering worker resolves that exact idempotency
   identity before re-executing any command, preventing duplicate step commits.
+- **Fenced step commit**: A step command commits only while the saga still
+  carries the fencing token and the pending step its executor held. A command
+  from an executor that lost the saga, to a lease takeover, a resume, or a
+  cancel, is refused inside the commit transaction and writes nothing: no
+  outcome, no audit record, no events. The executor that now holds the saga
+  runs the step under the same idempotency identity.
 
 Under Standard durability, saga admission, lease claims, and fenced state
 updates use the group durability journal. Each acknowledged update carries
@@ -309,24 +315,43 @@ compensation as soon as no step is pending. A saga with committed effectful
 steps ends `Compensated`, not `AbortedClean`, once each has been compensated;
 `AbortedClean` means no effectful step had committed.
 
-Cancel never drops a pending step. When the saga is `BlockedAuthority` with a
-forward step pending, cancel reads that step's durable outcome:
+When the saga is `BlockedAuthority` with a forward step pending, one cancel
+call settles that step. In a single storage transaction, ordered with every
+command commit, cancel checks whether the step has a durable outcome:
 
-- If the step committed, the saga moves to `Compensating`, the step is recorded
-  and it is compensated with the others.
-- If no outcome is stored, the saga stays `BlockedAuthority` with
-  `cancel_requested` set and the step still pending. A missing outcome does not
-  prove the step can no longer commit, so there is no time after which cancel
-  alone will finish such a saga. It finishes when its authority is restored:
-  `resume_saga` under a permitted capability lets the pending step resolve, and
-  the saga then compensates instead of continuing forward.
-- If the outcome cannot be read yet, cancel changes nothing and returns a
+- If the step committed, or failed terminally, nothing is dropped. The saga
+  moves to `Compensating`, the step is recorded, and it is compensated with
+  the others.
+- If the step has no outcome, cancel drops it. The drop is final: a command
+  for that step that is still queued, or that an executor which lost the saga
+  submits later, is refused when it tries to commit and changes nothing. The
+  saga moves to `Compensating` if an earlier step had an effect, and otherwise
+  ends `AbortedClean` in the same call.
+- If the transaction cannot be completed, cancel changes nothing and returns a
   retryable error (`StorageUnavailable`, or the request's own deadline or
   cancellation). Retry it.
 
-A saga whose retained capability can never be authorised for the pending step,
-and for which no permitted capability exists, stays `BlockedAuthority`. While
-it does, `riffdb contract retire-before` keeps refusing versions it is pinned to.
+Cancel never drops a compensating step, and never drops the pending step of a
+saga that is not `BlockedAuthority`.
+
+Compensation runs under the saga's retained capability, like every step. If
+that capability can no longer be authorised, for example because it was
+revoked, the saga parks `BlockedAuthority` again on the compensating step, and
+`resume_saga` under a permitted capability lets it finish. A saga blocked
+before any step had an effect needs no compensation and ends with the cancel
+call.
+
+While a saga is not terminal, `riffdb contract retire-before` refuses the
+versions it is pinned to. Cancelling a blocked saga is how an operator
+releases them.
+
+**Cancelling a running saga.** Cancel supersedes the executor that is driving
+the saga. A step that executor has in flight is refused at commit: it applies
+nothing and stores no outcome. When the superseded executor's lease expires
+(up to 30 seconds), the saga is claimed again, the step runs under the same
+idempotency identity, and the saga then compensates it. A cancelled running
+saga can therefore show no progress for one lease period, and its pending step
+still commits once before it is compensated.
 
 Wait windows are bounded (`<= 30,000 ms`). If a saga is still running when the
 wait window elapses—or if a client disconnects—the saga continues executing
