@@ -36787,7 +36787,7 @@ work_packages:
 - id: WP-954
   name: Saga compensation under the capability pinned per step, and operator abandon
   tier: guarantee
-  depends_on: [WP-951, WP-952]
+  depends_on: [WP-951, WP-956]
   objective: Implement ADR-0381. Pin the authorising capability on each ledger
     entry in the V2 saga row (decisions 1, 2, 11), authorise compensation against
     it (3 to 6, 10), define stuck states, cancel, resume, and abandon (7 to 9),
@@ -36811,7 +36811,7 @@ work_packages:
   - SagaCompensationAuthority, authorize_saga_compensation, and the post-evaluation twin.
   - Cancel without rebinding, resume during compensation, and the no-handler park with its RED test.
   - AbandonSaga on the administration gRPC surface and CLI, audited.
-  - Offline saga conversion covering rows, the saga log, and journal saga frames, on the shared conversion host.
+  - Offline saga conversion covering rows, the saga log, and journal saga frames, registered second on the riffdb storage convert host of WP-956.
   - Capability immutability test, SPEC.md requirement WF-015, handbook and release-note entries.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-954
@@ -36834,7 +36834,7 @@ work_packages:
   - A pinned capability authorises a forward step or an undeclared command.
   - Abandon is reachable by a scoped principal or for a saga that can still compensate.
   - The running server decodes an old-format saga row or treats one as absent.
-  - The offline conversion host is missing and no package owns it.
+  - The saga conversion runs anywhere but second on the WP-956 host, or advances the format writer itself.
 - id: WP-955
   name: Offline contract apply activates at follower quorum
   tier: guarantee
