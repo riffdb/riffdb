@@ -754,6 +754,36 @@ async fn f48_auto_failover_election_is_suppressed_while_local_cutover_backfill_i
         "poll_auto_failover_election must return None during pending_cutover backfill"
     );
 
+    // Suppression is bounded (F-48): the backfill observes no primary liveness,
+    // so once the primary has been silent for the bounded multiple of the
+    // election timeout the normal election applies even though the cutover is
+    // still pending. The coordinator last heard the primary 25 s ago with a
+    // 20 s election timeout; the manual clock below only moves `now`.
+    let last_activity = Instant::now() - Duration::from_secs(25);
+    let bound = Duration::from_secs(20)
+        * crate::replication_source::lease::PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE;
+    assert!(
+        !receiver
+            .should_start_auto_failover_election(last_activity + bound - Duration::from_secs(1)),
+        "suppression must hold until the bound"
+    );
+    let past_bound = last_activity + bound + Duration::from_secs(1);
+    assert!(
+        receiver.should_start_auto_failover_election(past_bound),
+        "election suppression during pending cutover backfill must be bounded"
+    );
+    assert!(receiver.pending_cutover.is_some());
+    // Lease and vote state are not credited: the promised epoch is untouched
+    // until the bounded election actually starts.
+    let promised = receiver.promised_epoch_handle();
+    let before = promised.load(Ordering::SeqCst);
+    assert_eq!(
+        receiver.poll_auto_failover_election(last_activity + bound - Duration::from_secs(1)),
+        None
+    );
+    assert_eq!(promised.load(Ordering::SeqCst), before);
+    assert!(receiver.poll_auto_failover_election(past_bound).is_some());
+
     // Once pending_cutover clears (and without fresh primary activity), election eligibility resumes.
     receiver.pending_cutover = None;
     assert!(receiver.should_start_auto_failover_election(Instant::now()));

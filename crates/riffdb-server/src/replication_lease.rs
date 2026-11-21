@@ -20,6 +20,13 @@ pub(crate) const ELECTION_RANK_STEP: Duration = Duration::from_millis(50);
 /// acknowledgements and twice the smallest admissible election timeout.
 pub(crate) const DEAD_VOTER_LEASE_MULTIPLE: u32 = 3;
 
+/// Election timeouts of primary silence a follower tolerates while it applies a
+/// pending cutover backfill (`F-48`). The backfill reads no stream, so the
+/// follower cannot observe primary liveness; suppression of its election is
+/// therefore bounded by this multiple of its configured election timeout,
+/// measured from the last real primary activity.
+pub(crate) const PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE: u32 = 4;
+
 /// Monotonic primary quorum lease phase (`ADR-0358`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrimaryLeasePhase {
@@ -526,6 +533,19 @@ impl AutoFailoverCoordinator {
     pub(crate) fn should_start_election(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.last_primary_activity) >= self.effective_election_timeout
     }
+
+    /// Election decision while a pending cutover backfill keeps this follower
+    /// from reading the stream (`F-48`). Nothing is credited to the primary:
+    /// `last_primary_activity` is the last frame actually received. The
+    /// follower only waits longer, up to
+    /// `PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE` election timeouts, after
+    /// which it elects exactly as it would without a pending cutover.
+    pub(crate) fn should_start_election_during_cutover_backfill(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_primary_activity)
+            >= self
+                .effective_election_timeout
+                .saturating_mul(PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE)
+    }
 }
 
 #[cfg(test)]
@@ -582,6 +602,39 @@ mod f126_tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn pending_cutover_backfill_election_suppression_is_bounded_f48() {
+        // Manual clock: every instant is derived from `t0`.
+        let t0 = Instant::now();
+        let lease = Duration::from_millis(2_000);
+        let timeout = Duration::from_millis(3_000);
+        // Rank 1 adds one ELECTION_RANK_STEP to the effective timeout.
+        let mut coord =
+            AutoFailoverCoordinator::new(vec![voter(1), voter(2)], voter(2), lease, timeout, t0)
+                .expect("coordinator");
+        let effective = coord.effective_election_timeout();
+        assert_eq!(effective, timeout + ELECTION_RANK_STEP);
+        let bound = effective * PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE;
+
+        // Past the normal timeout a backfilling follower still waits...
+        assert!(coord.should_start_election(t0 + effective));
+        assert!(!coord.should_start_election_during_cutover_backfill(t0 + effective));
+        assert!(
+            !coord.should_start_election_during_cutover_backfill(
+                t0 + bound - Duration::from_millis(1)
+            )
+        );
+        // ...but only up to the bound, however long the backfill runs.
+        assert!(coord.should_start_election_during_cutover_backfill(t0 + bound));
+        assert!(coord.should_start_election_during_cutover_backfill(t0 + bound * 10));
+
+        // Only real primary activity moves the deadline.
+        let heard = t0 + bound;
+        coord.record_primary_activity(heard);
+        assert!(!coord.should_start_election_during_cutover_backfill(heard + effective));
+        assert!(coord.should_start_election_during_cutover_backfill(heard + bound));
     }
 
     #[cfg(feature = "test-fixtures")]

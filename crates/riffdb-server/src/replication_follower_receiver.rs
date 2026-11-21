@@ -280,13 +280,19 @@ impl FollowerReceiver {
         self.pending_cutover.is_some()
     }
 
+    /// While a cutover frame waits on local backfill no stream is read, so the
+    /// primary cannot be observed. The election is then deferred, but only up
+    /// to the coordinator's bounded multiple of the election timeout since the
+    /// last real primary activity (`F-48`); nothing is credited to the primary.
     pub(crate) fn should_start_auto_failover_election(&self, now: Instant) -> bool {
-        if self.pending_cutover.is_some() {
-            return false;
-        }
-        self.auto_failover
-            .as_ref()
-            .is_some_and(|coord| coord.should_start_election(now.into()))
+        let pending_cutover = self.pending_cutover.is_some();
+        self.auto_failover.as_ref().is_some_and(|coord| {
+            if pending_cutover {
+                coord.should_start_election_during_cutover_backfill(now.into())
+            } else {
+                coord.should_start_election(now.into())
+            }
+        })
     }
 
     pub(crate) fn auto_failover_poll_interval(&self) -> Option<Duration> {
@@ -306,14 +312,7 @@ impl FollowerReceiver {
         &mut self,
         now: Instant,
     ) -> Option<riffdb_types::LeadershipEpochV1> {
-        if self.pending_cutover.is_some() {
-            return None;
-        }
-        let should_elect = self
-            .auto_failover
-            .as_ref()
-            .is_some_and(|coord| coord.should_start_election(now.into()));
-        if !should_elect {
+        if !self.should_start_auto_failover_election(now) {
             return None;
         }
         let next_epoch = self.lineage.leadership_epoch().checked_next()?;
