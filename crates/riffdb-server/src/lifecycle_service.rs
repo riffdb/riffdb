@@ -102,6 +102,26 @@ enum RetireFollowerGate {
     SkipQuorumWaitTargetDead,
 }
 
+/// Whether a migration observation reports a terminal outcome. The operation
+/// phase and the online phase are separate receipts that need not advance
+/// together, so a terminal value of either is an outcome.
+fn releases_migration_outcome(
+    phase: riffdb_service::ContractMigrationObservationPhase,
+    online_phase: Option<riffdb_service::OnlineContractMigrationObservationPhase>,
+) -> bool {
+    use riffdb_service::{
+        ContractMigrationObservationPhase as Phase,
+        OnlineContractMigrationObservationPhase as Online,
+    };
+    matches!(
+        phase,
+        Phase::Succeeded | Phase::FailedClosed | Phase::FailedRolledBack
+    ) || matches!(
+        online_phase,
+        Some(Online::Complete | Online::FailedClosed | Online::Aborted)
+    )
+}
+
 fn unavailable<T>() -> ServiceFuture<'static, T> {
     Box::pin(async { Err(PublicError::storage_unavailable().into()) })
 }
@@ -2252,11 +2272,11 @@ impl ContractMigrationApplication for ProductionApplicationService {
             // holds can be lost by a failover and must not be reported as
             // succeeded. Progress phases are not outcomes and are not held.
             if let GetContractMigrationOperationResult::Found(observation) = &result
-                && matches!(
+                && releases_migration_outcome(
                     observation.phase(),
-                    riffdb_service::ContractMigrationObservationPhase::Succeeded
-                        | riffdb_service::ContractMigrationObservationPhase::FailedClosed
-                        | riffdb_service::ContractMigrationObservationPhase::FailedRolledBack
+                    observation
+                        .online_progress()
+                        .map(|progress| progress.online_phase),
                 )
             {
                 self.wait_for_current_changelog_quorum().await?;
@@ -3739,6 +3759,42 @@ mod tests {
                     .expect("advance voter hold to the tail")
             );
         }
+    }
+
+    // req: REP-003, MIG-023
+    #[test]
+    fn a_terminal_value_of_either_migration_receipt_is_an_outcome() {
+        use riffdb_service::{
+            ContractMigrationObservationPhase as Phase,
+            OnlineContractMigrationObservationPhase as Online,
+        };
+        for phase in [
+            Phase::Succeeded,
+            Phase::FailedClosed,
+            Phase::FailedRolledBack,
+        ] {
+            assert!(releases_migration_outcome(phase, None));
+            assert!(releases_migration_outcome(phase, Some(Online::CuttingOver)));
+        }
+        // The online receipt may be terminal while the operation phase still
+        // reports progress: the cutover, abort or failure is already reported.
+        for online in [Online::Complete, Online::FailedClosed, Online::Aborted] {
+            assert!(releases_migration_outcome(Phase::Publishing, Some(online)));
+            assert!(releases_migration_outcome(Phase::Accepted, Some(online)));
+        }
+        for online in [
+            Online::Snapshotting,
+            Online::Backfilling,
+            Online::Paused,
+            Online::CatchingUp,
+            Online::CuttingOver,
+        ] {
+            assert!(!releases_migration_outcome(
+                Phase::Transforming,
+                Some(online)
+            ));
+        }
+        assert!(!releases_migration_outcome(Phase::Accepted, None));
     }
 
     // req: REP-003, REP-005
