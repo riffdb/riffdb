@@ -107,7 +107,12 @@ pub(super) fn prepare_role(
                 profile,
             )
             .map_err(DaemonError::Startup)?;
-            // Finishes a discard that a crash cut short after the cutover.
+            // Finishes a discard that a crash cut short after the cutover. This
+            // point is reached only by a node starting as the primary this
+            // record promoted: its configured source is absent or is exactly
+            // the source it was promoted away from (checked above). A node
+            // that follows anyone else, including one demoted later, never
+            // gets here, so no stage of a running follower is swept.
             crate::startup::promotion::discard_abandoned_follower_migration_stages(
                 owner.configured_database_file(),
             );

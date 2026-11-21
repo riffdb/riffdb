@@ -27,6 +27,7 @@ pub(super) async fn run(
     hosted_mcp: &Option<HostedMcp>,
     hosted_http: &Option<HostedHttp>,
     graphs: &mut [MultiDatabaseGraph],
+    recovery: &MaintenanceRecoveryController,
 ) -> Result<bool, DaemonError> {
     let generation = graphs
         .get_mut(database_index)
@@ -143,6 +144,7 @@ pub(super) async fn run(
         &mut attempt,
         authorization,
         ingress,
+        recovery,
     ))
     .catch_unwind()
     .await
@@ -234,6 +236,7 @@ async fn execute(
     attempt: &mut Receipt,
     authorization: Option<AuthorizedReplicationPromotionPreparation>,
     ingress: ServiceIngressKindV1,
+    recovery: &MaintenanceRecoveryController,
 ) -> Result<PromoteFollowerResult, Failure> {
     let source = database.follower().ok_or(Failure::FenceInvalid)?;
     if generation.follower.is_none() {
@@ -545,22 +548,24 @@ async fn execute(
         owner
             .apply_promotion_cutover(&record)
             .map_err(|_| Failure::StorageUnavailable)?;
-        crate::startup::promotion::reconcile_promoted_redb_startup(
+        let startup = crate::startup::promotion::reconcile_promoted_redb_startup(
             &mut owner,
             &record,
             inputs,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             profile,
         )
-        .map_err(|_| Failure::ValidationFailed)
+        .map_err(|_| Failure::ValidationFailed)?;
+        // The receiver is drained and the cutover is committed: whatever
+        // migration this follower was still staging belongs to the lineage it
+        // just left.
+        crate::startup::promotion::discard_abandoned_follower_migration_stages(
+            owner.ordinary_ref().configured_database_file(),
+        );
+        Ok(startup)
     })
     .await
     .map_err(|_| Failure::StorageUnavailable)??;
-    // The receiver is drained and the cutover is committed: whatever migration
-    // this follower was still staging belongs to the lineage it just left.
-    crate::startup::promotion::discard_abandoned_follower_migration_stages(
-        database.database_path(),
-    );
     crate::replication_role_state::persist_role_state(
         database.database_path(),
         database.alias(),
@@ -573,6 +578,22 @@ async fn execute(
         },
     )
     .map_err(|_| Failure::StorageUnavailable)?;
+    // A database that started as a follower never had online maintenance
+    // enabled. As a primary it gets what primary startup grants, and before
+    // any route of the new graph is installed: a migration applied through
+    // those routes must never be admitted as online-capable or not by timing.
+    // The storage owner is read under its lock, never skipped.
+    let online_maintenance = !recovery.is_armed()
+        && !maintenance
+            .storage()
+            .read()
+            .map_err(|_| Failure::StorageUnavailable)?
+            .ordinary_ref()
+            .map_err(|_| Failure::StorageUnavailable)?
+            .has_test_controller();
+    generation
+        .maintenance_lifecycle
+        .set_online_execution_enabled(online_maintenance);
     let (demotion, demotion_receiver) = crate::demotion_admission::DemotionController::channel();
     let (initializing, activator, issuer) = RiffDbService::begin_initialization();
     let routing = RuntimeRoutingState::new();

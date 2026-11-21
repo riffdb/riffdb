@@ -16,7 +16,8 @@ use std::sync::{
 /// that swap becomes a primary on the previous contract: the cutover belongs
 /// to the lineage it left, no frame will ever complete the stage, and follower
 /// startup, which is the only sweep of these files, never runs again. The
-/// caller must hold the store exclusively with no receiver running. A failed
+/// caller must hold the store exclusively with no receiver running, and must
+/// not be on an async executor thread: this reads and removes files. A failed
 /// discard is reported in the event and retried by the next promoted startup,
 /// which finds the files again.
 pub(crate) fn discard_abandoned_follower_migration_stages(database: &std::path::Path) {

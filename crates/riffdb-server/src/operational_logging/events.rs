@@ -219,7 +219,7 @@ impl OperationalEvent<'_> {
             ),
             Self::PromotionAbandonedMigration { .. } => (
                 "RDB-LOG-0306",
-                "promotion abandoned an unfinished contract migration; this primary serves the previous contract until the migration is applied again",
+                "promotion abandoned an unfinished contract migration; this primary serves the previous contract",
                 Component::Replication,
                 Level::WARN,
             ),
@@ -374,7 +374,7 @@ impl OperationalEvent<'_> {
                 operations,
                 stages_discarded,
             } => {
-                json!({"operations": operations, "follower_stages_discarded": stages_discarded, "fix": "apply_the_contract_migration_again_on_this_primary"})
+                json!({"operations": operations, "follower_stages_discarded": stages_discarded, "fix": "reapply_the_contract_migration_where_this_release_supports_it_on_a_promoted_primary"})
             }
             Self::RetentionRefused { site, kind } => {
                 json!({"diagnostic": crate::retention_worker::format_retention_refusal(*site, *kind)})

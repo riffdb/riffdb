@@ -2442,24 +2442,9 @@ async fn run_multi_database_server(
                     }
                     MultiDatabaseEvent::Promotion { database_index, trigger } => {
                         let replacement = promotion::run(&config, started_at, database_index, trigger,
-                            &routes, &hosted_mcp, &hosted_http, &mut graphs).await;
+                            &routes, &hosted_mcp, &hosted_http, &mut graphs, recovery).await;
                         match replacement {
                             Ok(true) => {
-                                // A database that started as a follower never
-                                // had online maintenance enabled; as a primary
-                                // it gets what primary startup grants, or an
-                                // online migration would be admitted and run
-                                // as an offline one.
-                                if let Some(maintenance) = graphs[database_index].maintenance.as_ref()
-                                    && let Ok(slot) = maintenance.storage().try_read()
-                                    && let Ok(ordinary) = slot.ordinary_ref()
-                                {
-                                    graphs[database_index]
-                                        .maintenance_lifecycle
-                                        .set_online_execution_enabled(
-                                            !recovery.is_armed() && !ordinary.has_test_controller(),
-                                        );
-                                }
                                 // The previous primary's unfinished migration
                                 // was replicated here as a `Prepare` nothing
                                 // will finish. A failure leaves it for the

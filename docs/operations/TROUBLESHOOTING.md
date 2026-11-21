@@ -232,8 +232,10 @@ contract migration: it had not applied the former primary's cutover, so the new
 primary serves the previous contract. `operations` is the number of abandoned
 migration operations and `follower_stages_discarded` reports whether their
 partial stages beside the database were removed (a failed removal is retried at
-the next start). The migration is not carried over; `fix` names the repair,
-which is to apply the contract migration again on this primary. See
+the next start). The migration is not carried over. Applying it again on the
+new primary is the repair where the running release can complete a contract
+migration on a promoted primary; where it cannot, the new operation ends failed
+closed and the previous contract keeps serving. See
 [follower administration](FOLLOWER-ADMINISTRATION.md) for when a cutover counts
 as acknowledged under quorum commit durability.
 

@@ -1327,6 +1327,8 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
                     &None,
                     &None,
                     &mut single_slot,
+                    // This path has no fixture recovery controller to consult.
+                    &crate::maintenance_recovery_controller::MaintenanceRecoveryController::disabled(),
                 )
                 .await;
                 match promo_res {

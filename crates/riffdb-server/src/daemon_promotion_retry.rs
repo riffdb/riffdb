@@ -299,10 +299,14 @@ pub(super) async fn await_retry(
                             .apply_promotion_cutover(&record)
                             .map_err(|_| Failure::StorageUnavailable)?;
                         edge("cutover-committed");
-                        crate::startup::promotion::reconcile_promoted_redb_startup(
+                        let startup = crate::startup::promotion::reconcile_promoted_redb_startup(
                             &mut owner, &record, validation, flag, profile,
                         )
-                        .map_err(|_| Failure::ValidationFailed)
+                        .map_err(|_| Failure::ValidationFailed)?;
+                        crate::startup::promotion::discard_abandoned_follower_migration_stages(
+                            owner.configured_database_file(),
+                        );
+                        Ok(startup)
                     })();
                     (owner, outcome)
                 });
@@ -329,9 +333,6 @@ pub(super) async fn await_retry(
         };
         match outcome {
             Ok((startup, result)) => {
-                crate::startup::promotion::discard_abandoned_follower_migration_stages(
-                    database.database_path(),
-                );
                 crate::replication_role_state::persist_role_state(
                     database.database_path(),
                     database.alias(),
