@@ -74,7 +74,18 @@ cleanup_install_temps() {
         rm -f -- "$pending"
     fi
 }
-trap cleanup_install_temps EXIT INT TERM
+# A signal must end the install. Returning from the handler would let the
+# remaining steps rebuild the pending paths just removed and publish a partial
+# tree, so the handler cleans up and exits with the conventional signal status.
+abort_install_on_signal() {
+    trap - EXIT INT TERM
+    cleanup_install_temps
+    echo 'RiffDB installation interrupted; pending files were removed' >&2
+    exit "$1"
+}
+trap cleanup_install_temps EXIT
+trap 'abort_install_on_signal 130' INT
+trap 'abort_install_on_signal 143' TERM
 cp -- "$distribution/checksums.sha256" "$verified_checksums"
 ssh-keygen -Y verify \
     -f "$allowed_signers" \
