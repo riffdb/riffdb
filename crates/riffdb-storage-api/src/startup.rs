@@ -537,30 +537,29 @@ impl IrOpaquePersistedKeyV1 {
     }
 
     fn canonical_key(&self) -> Vec<u8> {
-        let (tag, owner, bytes) = match self {
-            Self::Entity {
-                entity_type_id,
-                key,
-            } => (0x01, entity_type_id.to_be_bytes(), key.as_bytes()),
-            Self::IndexRangePrefix(target) => {
-                (0x02, target.index_id().to_be_bytes(), target.as_bytes())
+        match self {
+            Self::Entity { key, .. } => {
+                let bytes = key.as_bytes();
+                let mut output = Vec::with_capacity(1 + bytes.len());
+                output.push(0x01);
+                output.extend_from_slice(bytes);
+                output
             }
-            Self::PartitionIndex(target) => (
-                0x03,
-                target.index_id().to_be_bytes(),
-                target.partition_key().as_bytes(),
-            ),
-        };
-        let mut output = Vec::with_capacity(1 + 4 + 4 + bytes.len());
-        output.push(tag);
-        output.extend_from_slice(&owner);
-        output.extend_from_slice(
-            &u32::try_from(bytes.len())
-                .expect("foundational key hard bound fits u32")
-                .to_be_bytes(),
-        );
-        output.extend_from_slice(bytes);
-        output
+            Self::IndexRangePrefix(target) => {
+                let bytes = target.as_bytes();
+                let mut output = Vec::with_capacity(1 + bytes.len());
+                output.push(0x03);
+                output.extend_from_slice(bytes);
+                output
+            }
+            Self::PartitionIndex(target) => {
+                let bytes = target.to_key_bytes();
+                let mut output = Vec::with_capacity(1 + bytes.len());
+                output.push(0x03);
+                output.extend_from_slice(&bytes);
+                output
+            }
+        }
     }
 
     fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
@@ -633,12 +632,7 @@ impl HistoricalPersistedKeyEvidenceV1 {
     }
 
     fn canonical_order_key(&self) -> Vec<u8> {
-        let mut output = Vec::new();
-        push_lineage(&mut output, self.schema.lineage());
-        output.extend_from_slice(&self.schema.contract_version().to_be_bytes());
-        output.extend_from_slice(self.schema.bundle_hash().as_bytes());
-        output.extend_from_slice(&self.key.canonical_key());
-        output
+        self.key.canonical_key()
     }
 
     fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
@@ -833,35 +827,10 @@ impl IndexMigrationRowEvidence {
     }
 
     fn canonical_order_key(&self) -> Vec<u8> {
-        let mut output = Vec::new();
-        match &self.row {
-            IndexMigrationSemanticRow::V1(row) => {
-                let binding = row.schema_binding();
-                push_lineage(&mut output, binding.lineage());
-                output.extend_from_slice(&binding.contract_version().to_be_bytes());
-                output.extend_from_slice(binding.bundle_hash().as_bytes());
-            }
-            IndexMigrationSemanticRow::V2(row) => {
-                if let Some(legacy) = row.legacy_key_binding() {
-                    push_lineage(&mut output, legacy.lineage());
-                    output.extend_from_slice(&legacy.contract_version().to_be_bytes());
-                    output.extend_from_slice(legacy.bundle_hash().as_bytes());
-                } else {
-                    let binding = row.schema_binding();
-                    push_lineage(&mut output, binding.lineage());
-                    output.extend_from_slice(&u64::MAX.to_be_bytes());
-                    output.extend_from_slice(&binding.entity_type_id().to_be_bytes());
-                    output.extend_from_slice(&binding.index_id().to_be_bytes());
-                    output.extend_from_slice(&binding.index_layout_epoch().get().to_be_bytes());
-                    output.extend_from_slice(&[0u8; 16]);
-                }
-            }
-        }
+        let bytes = self.physical_key.as_bytes();
+        let mut output = Vec::with_capacity(1 + bytes.len());
         output.push(0x02);
-        output.extend_from_slice(&self.physical_key.index_id().to_be_bytes());
-        let len = u32::try_from(self.physical_key.as_bytes().len()).unwrap_or(u32::MAX);
-        output.extend_from_slice(&len.to_be_bytes());
-        output.extend_from_slice(self.physical_key.as_bytes());
+        output.extend_from_slice(bytes);
         output
     }
 }

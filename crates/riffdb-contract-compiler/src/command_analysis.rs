@@ -14,7 +14,7 @@ use crate::hir::{
     HirBinding, HirCommand, HirDecisionAction, HirEffect, HirExpressionRoot, HirObjectField,
     HirOutcome, HirWorkflowLeaseOperation, TypedContractHir,
 };
-use crate::locality::command_expression_fingerprint;
+use crate::locality::{CommandExpressionInterner, command_expression_fingerprint};
 
 fn lease_roots(operation: &HirWorkflowLeaseOperation) -> Vec<&HirExpressionRoot> {
     match operation {
@@ -197,8 +197,13 @@ fn validate_command(
         ));
     }
     validate_binding_ownership(command, diagnostics);
-    validate_relationship_reads(hir, command, diagnostics);
-    validate_unique_conflicts(hir, command, diagnostics);
+    let effect_paths = command_effect_paths(command);
+    let path_assignments = effect_paths
+        .iter()
+        .map(|path| effect_assignments(&path.effects))
+        .collect::<Vec<_>>();
+    validate_relationship_reads(hir, command, &effect_paths, &path_assignments, diagnostics);
+    validate_unique_conflicts(hir, command, &effect_paths, &path_assignments, diagnostics);
     crate::write_guard::validate_write_spellings(hir, command, diagnostics);
     let secret_input = validate_idempotency(command, diagnostics);
     let mut states = command
@@ -502,7 +507,6 @@ fn validate_command(
             }
         }
     }
-    let effect_paths = command_effect_paths(command);
     for binding in command.bindings.iter().filter(|binding| {
         matches!(
             binding.mode,
@@ -1237,10 +1241,11 @@ fn validate_secret_flow(
 fn validate_unique_conflicts(
     hir: &TypedContractHir,
     command: &HirCommand,
+    effect_paths: &[CommandEffectPath<'_>],
+    path_assignments: &[BTreeMap<(BindingId, FieldId), &HirExpressionRoot>],
     diagnostics: &mut Vec<CompilerDiagnostic>,
 ) {
-    for path in command_effect_paths(command) {
-        let assignments = effect_assignments(&path.effects);
+    for (path, assignments) in effect_paths.iter().zip(path_assignments) {
         for binding in command.bindings.iter().filter(|binding| {
             path.active_bindings.contains(&binding.id)
                 && matches!(
@@ -1267,7 +1272,7 @@ fn validate_unique_conflicts(
                 if !changes {
                     continue;
                 }
-                let values = resulting_field_values(binding, entity, &unique.fields, &assignments);
+                let values = resulting_field_values(binding, entity, &unique.fields, assignments);
                 let input_computable = values.is_some_and(|values| {
                     values.iter().all(|value| {
                         command
@@ -1290,10 +1295,12 @@ fn validate_unique_conflicts(
 fn validate_relationship_reads(
     hir: &TypedContractHir,
     command: &HirCommand,
+    effect_paths: &[CommandEffectPath<'_>],
+    path_assignments: &[BTreeMap<(BindingId, FieldId), &HirExpressionRoot>],
     diagnostics: &mut Vec<CompilerDiagnostic>,
 ) {
-    for path in command_effect_paths(command) {
-        let assignments = effect_assignments(&path.effects);
+    let mut interner = CommandExpressionInterner::default();
+    for (path, assignments) in effect_paths.iter().zip(path_assignments) {
         for source_binding in command.bindings.iter().filter(|binding| {
             path.active_bindings.contains(&binding.id)
                 && matches!(
@@ -1324,9 +1331,13 @@ fn validate_relationship_reads(
                     source_binding,
                     source_entity,
                     &relationship.source_fields,
-                    &assignments,
+                    assignments,
                 );
                 let qualifying_target = resulting_values.as_ref().is_some_and(|values| {
+                    let expected_ids = values
+                        .iter()
+                        .map(|expected| interner.intern(&command.expressions, expected.id))
+                        .collect::<Vec<_>>();
                     command.bindings.iter().any(|target| {
                         path.accessible_bindings.contains(&target.id)
                             && target.id < source_binding.id
@@ -1339,18 +1350,12 @@ fn validate_relationship_reads(
                                     | BindingMode::ObserveOrInitialize
                             )
                             && target.entity_id == relationship.target_entity
-                            && target.arguments.len() == values.len()
-                            && target
-                                .arguments
-                                .iter()
-                                .zip(values)
-                                .all(|(actual, expected)| {
-                                    command_expression_fingerprint(&command.expressions, actual.id)
-                                        == command_expression_fingerprint(
-                                            &command.expressions,
-                                            expected.id,
-                                        )
-                                })
+                            && target.arguments.len() == expected_ids.len()
+                            && target.arguments.iter().zip(&expected_ids).all(
+                                |(actual, expected)| {
+                                    interner.intern(&command.expressions, actual.id) == *expected
+                                },
+                            )
                     })
                 });
                 if !qualifying_target {

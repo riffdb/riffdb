@@ -6,6 +6,116 @@
 //! exist to catch.
 
 use super::*;
+use crate::{BinaryOperator, UnaryOperator};
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum CanonicalExprKind {
+    Constant(Vec<u8>),
+    InputField(FieldId),
+    ServiceValue(FieldId),
+    CollectionElement,
+    CollectionElementField(FieldId),
+    CompleteBinding(BindingId),
+    BoundField(BindingId, FieldId),
+    SchemaField(EntityTypeId, FieldId),
+    RootValidationField(RootValidationReadId, FieldId),
+    SourceEventField(FieldId),
+    TransactionTime,
+    TransactionDate,
+    Unary(UnaryOperator, u32),
+    Binary(BinaryOperator, u32, u32),
+}
+
+/// Bottom-up DAG hash-consing of an [`ExpressionArena`] into canonical node IDs
+/// matching [`expression_trees_equal`] semantics in O(N log N) total time.
+fn canonicalize_arena_expressions(arena: &ExpressionArena) -> Result<Vec<u32>, IrValidationError> {
+    let nodes = arena.nodes();
+    let mut canonical_ids = Vec::with_capacity(nodes.len());
+    let mut interned: BTreeMap<(ValueType, CanonicalExprKind), u32> = BTreeMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let kind = match node.kind() {
+            ExpressionKind::Constant(value) => {
+                CanonicalExprKind::Constant(riffdb_types::encode_canonical_value(value).map_err(
+                    |_| IrValidationError::InvalidReference {
+                        kind: "expression comparison",
+                    },
+                )?)
+            }
+            ExpressionKind::InputField(field) => CanonicalExprKind::InputField(*field),
+            ExpressionKind::ServiceValue(field) => CanonicalExprKind::ServiceValue(*field),
+            ExpressionKind::CollectionElement => CanonicalExprKind::CollectionElement,
+            ExpressionKind::CollectionElementField(field) => {
+                CanonicalExprKind::CollectionElementField(*field)
+            }
+            ExpressionKind::CompleteBinding(binding) => {
+                CanonicalExprKind::CompleteBinding(*binding)
+            }
+            ExpressionKind::BoundField { binding, field } => {
+                CanonicalExprKind::BoundField(*binding, *field)
+            }
+            ExpressionKind::SchemaField { entity_type, field } => {
+                CanonicalExprKind::SchemaField(*entity_type, *field)
+            }
+            ExpressionKind::RootValidationField { read, field } => {
+                CanonicalExprKind::RootValidationField(*read, *field)
+            }
+            ExpressionKind::SourceEventField(field) => CanonicalExprKind::SourceEventField(*field),
+            ExpressionKind::TransactionTime => CanonicalExprKind::TransactionTime,
+            ExpressionKind::TransactionDate => CanonicalExprKind::TransactionDate,
+            ExpressionKind::Unary { operator, operand } => {
+                let child = operand.get() as usize;
+                if child >= index {
+                    return Err(IrValidationError::InvalidReference {
+                        kind: "expression comparison",
+                    });
+                }
+                CanonicalExprKind::Unary(*operator, canonical_ids[child])
+            }
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => {
+                let left_idx = left.get() as usize;
+                let right_idx = right.get() as usize;
+                if left_idx >= index || right_idx >= index {
+                    return Err(IrValidationError::InvalidReference {
+                        kind: "expression comparison",
+                    });
+                }
+                CanonicalExprKind::Binary(
+                    *operator,
+                    canonical_ids[left_idx],
+                    canonical_ids[right_idx],
+                )
+            }
+        };
+        let key = (node.result_type().clone(), kind);
+        let next_id =
+            u32::try_from(interned.len()).map_err(|_| IrValidationError::SizeOverflow {
+                kind: "expression canonicalization",
+            })?;
+        let id = *interned.entry(key).or_insert(next_id);
+        canonical_ids.push(id);
+    }
+    Ok(canonical_ids)
+}
+
+fn canonical_tuple(
+    canonical_ids: &[u32],
+    expressions: &[ExprId],
+) -> Result<Vec<u32>, IrValidationError> {
+    expressions
+        .iter()
+        .map(|expr| {
+            canonical_ids.get(expr.get() as usize).copied().ok_or(
+                IrValidationError::InvalidReference {
+                    kind: "expression comparison",
+                },
+            )
+        })
+        .collect()
+}
 
 pub(super) fn validate_root_validation_reads(
     arena: &ExpressionArena,
@@ -43,7 +153,17 @@ pub(super) fn validate_root_validation_reads(
         }
     }
 
+    let canonical_ids = canonicalize_arena_expressions(arena)?;
+    let mut binding_keys_by_entity: BTreeSet<(EntityTypeId, Vec<u32>)> = BTreeSet::new();
+    for candidate in bindings {
+        binding_keys_by_entity.insert((
+            candidate.entity_type,
+            canonical_tuple(&canonical_ids, &candidate.key_expressions)?,
+        ));
+    }
+
     let mut required = Vec::<(BindingId, Vec<ExprId>, EntityTypeId)>::new();
+    let mut grouped_keys: BTreeSet<(EntityTypeId, Vec<u32>)> = BTreeSet::new();
     for aggregate_id in written_aggregates {
         let aggregate =
             schema
@@ -81,29 +201,11 @@ pub(super) fn validate_root_validation_reads(
                     reason: "child binding does not contain the complete aggregate-root key prefix",
                 });
             }
-            let mut supplied_by_source = false;
-            for candidate in bindings
-                .iter()
-                .filter(|candidate| candidate.entity_type == root.id())
-            {
-                if expression_tuples_equal(arena, &candidate.key_expressions, arena, &prefix)? {
-                    supplied_by_source = true;
-                    break;
-                }
-            }
-            if supplied_by_source {
+            let prefix_key = (root.id(), canonical_tuple(&canonical_ids, &prefix)?);
+            if binding_keys_by_entity.contains(&prefix_key) {
                 continue;
             }
-            let mut grouped = false;
-            for (_, expressions, grouped_root) in &required {
-                if *grouped_root == root.id()
-                    && expression_tuples_equal(arena, expressions, arena, &prefix)?
-                {
-                    grouped = true;
-                    break;
-                }
-            }
-            if !grouped {
+            if grouped_keys.insert(prefix_key) {
                 required.push((binding.id, prefix, root.id()));
             }
         }
@@ -262,6 +364,28 @@ pub(super) fn validate_commit_checks(
             written_aggregates.insert(aggregate.id());
         }
     }
+    let canonical_ids = canonicalize_arena_expressions(arena)?;
+    let mut bindings_by_key: BTreeMap<(EntityTypeId, Vec<u32>), Vec<BindingId>> = BTreeMap::new();
+    for candidate in bindings {
+        bindings_by_key
+            .entry((
+                candidate.entity_type,
+                canonical_tuple(&canonical_ids, &candidate.key_expressions)?,
+            ))
+            .or_default()
+            .push(candidate.id());
+    }
+    let mut reads_by_key: BTreeMap<(EntityTypeId, Vec<u32>), Vec<RootValidationReadId>> =
+        BTreeMap::new();
+    for read in root_validation_reads {
+        reads_by_key
+            .entry((
+                read.entity_type,
+                canonical_tuple(&canonical_ids, &read.key_expressions)?,
+            ))
+            .or_default()
+            .push(read.id());
+    }
     for aggregate_id in written_aggregates {
         let aggregate =
             schema
@@ -299,39 +423,24 @@ pub(super) fn validate_commit_checks(
                 root_subjects.insert((Some(binding.id), None));
                 continue;
             }
-            let prefix = binding
-                .key_expressions
-                .iter()
-                .take(root.primary_key_fields().len())
-                .copied()
-                .collect::<Vec<_>>();
-            let mut matching = Vec::new();
-            for candidate in bindings
-                .iter()
-                .filter(|candidate| candidate.entity_type == aggregate.root())
-            {
-                if expression_tuples_equal(arena, &candidate.key_expressions, arena, &prefix)? {
-                    matching.push(candidate.id());
+            let prefix = &binding.key_expressions[..root
+                .primary_key_fields()
+                .len()
+                .min(binding.key_expressions.len())];
+            let lookup_key = (aggregate.root(), canonical_tuple(&canonical_ids, prefix)?);
+            if let Some(matching) = bindings_by_key.get(&lookup_key) {
+                if matching.len() > 1 {
+                    return Err(IrValidationError::InvalidDependency {
+                        reason: "child mutation has multiple exact source aggregate-root bindings",
+                    });
                 }
-            }
-            if matching.len() > 1 {
-                return Err(IrValidationError::InvalidDependency {
-                    reason: "child mutation has multiple exact source aggregate-root bindings",
-                });
-            }
-            if let Some(binding) = matching.first() {
-                root_subjects.insert((Some(*binding), None));
+                root_subjects.insert((Some(matching[0]), None));
                 continue;
             }
-            let mut matching_reads = Vec::new();
-            for read in root_validation_reads
-                .iter()
-                .filter(|read| read.entity_type == aggregate.root())
-            {
-                if expression_tuples_equal(arena, &read.key_expressions, arena, &prefix)? {
-                    matching_reads.push(read.id());
-                }
-            }
+            let matching_reads = reads_by_key
+                .get(&lookup_key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if matching_reads.len() != 1 {
                 return Err(IrValidationError::InvalidDependency {
                     reason: "child mutation requires one exact aggregate-root validation read",

@@ -190,29 +190,66 @@ impl OwnedBackupHistory {
         validate_manifest_format_marker_bytes(&bytes, manifest)?;
         #[cfg(all(unix, not(test)))]
         if owner.artifacts.len() > 3 {
-            let next = std::sync::atomic::AtomicUsize::new(3);
-            let workers = (owner.artifacts.len() - 3).min(8);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = owner
+                .artifacts
+                .iter()
+                .filter(|artifact| artifact.generation.is_some())
+                .count()
+                .clamp(1, 8);
             let db_id = manifest.database_id();
-            std::thread::scope(|scope| {
+            let result = std::thread::scope(|scope| -> Result<(), StorageError> {
+                let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
-                    scope.spawn(|| {
+                    handles.push(scope.spawn(|| -> Result<(), StorageError> {
                         loop {
                             let idx = next.fetch_add(1, Ordering::Relaxed);
                             if idx >= owner.artifacts.len() {
-                                break;
+                                return Ok(());
                             }
-                            if owner.artifacts[idx].generation.is_some() {
-                                let _ = crate::journal::read_sealed_extent_with_media(
-                                    &media,
-                                    &path.join(&owner.artifacts[idx].name),
-                                    db_id,
-                                );
+                            let Some(generation) = owner.artifacts[idx].generation else {
+                                continue;
+                            };
+                            owner.verify_artifact(idx)?;
+                            let footer = crate::journal::read_sealed_extent_with_media(
+                                &media,
+                                &path.join(&owner.artifacts[idx].name),
+                                db_id,
+                            )
+                            .map_err(backup_journal_error)?;
+                            owner.verify_artifact(idx)?;
+                            if footer.generation != generation {
+                                owner.invalidate();
+                                return Err(corrupt());
                             }
                         }
-                    });
+                    }));
                 }
+                for handle in handles {
+                    handle.join().map_err(|_| corrupt())??;
+                }
+                Ok(())
             });
+            result?;
+        } else {
+            for (index, artifact) in owner.artifacts.iter().enumerate() {
+                if let Some(generation) = artifact.generation {
+                    owner.verify_artifact(index)?;
+                    let footer = crate::journal::read_sealed_extent_with_media(
+                        &media,
+                        &path.join(&artifact.name),
+                        manifest.database_id(),
+                    )
+                    .map_err(backup_journal_error)?;
+                    owner.verify_artifact(index)?;
+                    if footer.generation != generation {
+                        owner.invalidate();
+                        return Err(corrupt());
+                    }
+                }
+            }
         }
+        #[cfg(not(all(unix, not(test))))]
         for (index, artifact) in owner.artifacts.iter().enumerate() {
             if let Some(generation) = artifact.generation {
                 owner.verify_artifact(index)?;
@@ -356,8 +393,12 @@ impl OwnedBackupHistory {
             if sha256_open_file(&self.manifest_file)? != self.manifest_digest {
                 return Err(corrupt());
             }
+            let _ = database_id;
             #[cfg(all(unix, not(test)))]
-            if self.artifacts.len() > start_index + 1 {
+            let verified_in_parallel = if self.artifacts.len() > start_index + 1 {
+                for index in 0..start_index.min(self.artifacts.len()) {
+                    self.verify_artifact(index)?;
+                }
                 let next = std::sync::atomic::AtomicUsize::new(start_index);
                 let workers = (self.artifacts.len() - start_index).min(8);
                 std::thread::scope(|scope| -> Result<(), StorageError> {
@@ -369,7 +410,13 @@ impl OwnedBackupHistory {
                                 if idx >= self.artifacts.len() {
                                     return Ok(());
                                 }
-                                let _ = sha256_open_file(&self.artifacts[idx].file)?;
+                                self.verify_artifact(idx)?;
+                                if sha256_open_file(&self.artifacts[idx].file)?
+                                    != self.artifacts[idx].checksum
+                                {
+                                    return Err(corrupt());
+                                }
+                                self.verify_artifact(idx)?;
                             }
                         }));
                     }
@@ -378,14 +425,22 @@ impl OwnedBackupHistory {
                     }
                     Ok(())
                 })?;
-            }
-            let _ = database_id;
-            for (index, artifact) in self.artifacts.iter().enumerate() {
-                self.verify_artifact(index)?;
-                if index >= start_index && sha256_open_file(&artifact.file)? != artifact.checksum {
-                    return Err(corrupt());
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(unix, not(test))))]
+            let verified_in_parallel = false;
+            if !verified_in_parallel {
+                for (index, artifact) in self.artifacts.iter().enumerate() {
+                    self.verify_artifact(index)?;
+                    if index >= start_index
+                        && sha256_open_file(&artifact.file)? != artifact.checksum
+                    {
+                        return Err(corrupt());
+                    }
+                    self.verify_artifact(index)?;
                 }
-                self.verify_artifact(index)?;
             }
             self.verify()
         })

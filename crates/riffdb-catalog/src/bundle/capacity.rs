@@ -2,7 +2,12 @@
 use super::*;
 
 riffdb_types::inspect_owned_capacity_struct_v1!(ValidatedContractBundleInner {
-    owned: [bundle, enum_variant_names],
+    owned: [
+        bundle,
+        enum_variant_names,
+        index_layout_epochs,
+        unique_index_ids
+    ],
     inline: [],
     lifecycle: lifecycle
 });

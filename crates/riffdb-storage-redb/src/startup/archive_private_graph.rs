@@ -1,16 +1,81 @@
 //! Streaming exact command-segment manifest and uniqueness validation for retained segments.
 use super::*;
 use riffdb_storage_api::DurableCodecErrorKind;
+use riffdb_types::ContentHasher;
+
+/// 16 MiB cap for in-memory uniqueness digest verification (524,288 × 32 B).
+const MAX_UNIQUE_DIGESTS_IN_MEMORY: usize = 524_288;
+
+const TAG_IDEMPOTENCY: u8 = 0x01;
+const TAG_PROVENANCE: u8 = 0x02;
+const TAG_AUDIT: u8 = 0x03;
+
+fn tagged_digest(tag: u8, key: &[u8]) -> Result<[u8; 32], StorageError> {
+    let payload_len = u64::try_from(key.len().saturating_add(1)).map_err(|_| invariant())?;
+    let mut hasher = ContentHasher::new(riffdb_types::HashDomain::CanonicalValue, payload_len);
+    hasher.update(&[tag]).map_err(|_| invariant())?;
+    hasher.update(key).map_err(|_| invariant())?;
+    let digest = hasher.finish().map_err(|_| invariant())?;
+    Ok(*digest.as_bytes())
+}
+
+fn for_each_segment_digest(
+    segment: &riffdb_storage_api::StoredCommandSegmentV1,
+    mut sink: impl FnMut([u8; 32]),
+) -> Result<(), StorageError> {
+    for command in segment.commands() {
+        let base = command.base();
+        let identity = base
+            .outcome()
+            .identity()
+            .storage_key()
+            .map_err(|_| corrupt())?;
+        sink(tagged_digest(
+            TAG_IDEMPOTENCY,
+            keys::encode_idempotency_key(&identity),
+        )?);
+        sink(tagged_digest(
+            TAG_PROVENANCE,
+            &keys::encode_provenance_key(base.provenance().provenance_id()),
+        )?);
+        for audit in [base.started_audit(), base.terminal_audit()] {
+            sink(tagged_digest(
+                TAG_AUDIT,
+                &keys::encode_audit_by_request_key(
+                    audit.request_id(),
+                    audit.administration_sequence(),
+                ),
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn check_sorted_unique(digests: &mut [[u8; 32]]) -> Result<(), StorageError> {
+    digests.sort_unstable();
+    if digests.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(corrupt());
+    }
+    Ok(())
+}
 
 pub(super) fn validate(
     transaction: &ReadTransaction,
     cancellation: &AtomicBool,
 ) -> Result<(), StorageError> {
+    validate_with_digest_cap(transaction, cancellation, MAX_UNIQUE_DIGESTS_IN_MEMORY)
+}
+
+fn validate_with_digest_cap(
+    transaction: &ReadTransaction,
+    cancellation: &AtomicBool,
+    max_digests: usize,
+) -> Result<(), StorageError> {
+    let cap = max_digests.max(1);
     let metadata = read_retained_metadata(transaction)?;
     let commits = transaction.open_table(COMMITS).map_err(table_error)?;
-    let mut idempotency_keys = std::collections::BTreeSet::new();
-    let mut provenance_keys = std::collections::BTreeSet::new();
-    let mut audit_keys = std::collections::BTreeSet::new();
+    let mut digests: Vec<[u8; 32]> = Vec::new();
+    let mut overflowed = false;
     let mut predecessor = None;
     for row in commits.iter().map_err(precommit_storage_error)? {
         if cancellation.load(Ordering::Acquire) {
@@ -36,30 +101,68 @@ pub(super) fn validate(
             return Err(corrupt());
         }
         predecessor = Some(segment.segment_digest());
-        for command in segment.commands() {
-            let base = command.base();
-            let identity = base
-                .outcome()
-                .identity()
-                .storage_key()
-                .map_err(|_| corrupt())?;
-            if !idempotency_keys.insert(keys::encode_idempotency_key(&identity).to_vec())
-                || !provenance_keys
-                    .insert(keys::encode_provenance_key(base.provenance().provenance_id()).to_vec())
-            {
+        if !overflowed {
+            for_each_segment_digest(segment, |digest| {
+                if !overflowed {
+                    if digests.len() >= cap {
+                        overflowed = true;
+                        digests.clear();
+                        digests.shrink_to_fit();
+                    } else {
+                        digests.push(digest);
+                    }
+                }
+            })?;
+        }
+    }
+    if !overflowed {
+        return check_sorted_unique(&mut digests);
+    }
+
+    // Bounded radix-prefix passes when total history exceeds `cap` digests:
+    // peak memory never exceeds `cap * 32` bytes regardless of history length.
+    let mut prefixes: Vec<Vec<u8>> = (0u8..=u8::MAX).rev().map(|byte| vec![byte]).collect();
+    while let Some(prefix) = prefixes.pop() {
+        digests.clear();
+        let mut bucket_overflowed = false;
+        for row in commits.iter().map_err(precommit_storage_error)? {
+            if cancellation.load(Ordering::Acquire) {
+                return Err(storage_error(StorageErrorKind::Unavailable));
+            }
+            let (_, value) = row.map_err(precommit_storage_error)?;
+            let decoded = match crate::history_stub::decode_retained_segment(value.value()) {
+                Ok(decoded) => decoded,
+                Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {
+                    continue;
+                }
+                Err(error) => return Err(crate::error::codec_error(error)),
+            };
+            for_each_segment_digest(decoded.value(), |digest| {
+                if !bucket_overflowed && digest.starts_with(&prefix) {
+                    if digests.len() >= cap {
+                        bucket_overflowed = true;
+                    } else {
+                        digests.push(digest);
+                    }
+                }
+            })?;
+            if bucket_overflowed {
+                break;
+            }
+        }
+        if bucket_overflowed {
+            if prefix.len() >= 32 {
+                // Identical 32-byte digests exceed cap -> guaranteed duplicate.
                 return Err(corrupt());
             }
-            for audit in [base.started_audit(), base.terminal_audit()] {
-                if !audit_keys.insert(
-                    keys::encode_audit_by_request_key(
-                        audit.request_id(),
-                        audit.administration_sequence(),
-                    )
-                    .to_vec(),
-                ) {
-                    return Err(corrupt());
-                }
+            for byte in (0u8..=u8::MAX).rev() {
+                let mut child = Vec::with_capacity(prefix.len() + 1);
+                child.extend_from_slice(&prefix);
+                child.push(byte);
+                prefixes.push(child);
             }
+        } else {
+            check_sorted_unique(&mut digests)?;
         }
     }
     Ok(())
@@ -80,5 +183,18 @@ mod tests {
         store.initialize_database(database_id).unwrap();
         let read = store.shared.database.begin_read().unwrap();
         validate(&read, &AtomicBool::new(false)).unwrap();
+    }
+
+    #[test]
+    fn bounded_digest_uniqueness_checker_detects_duplicates_and_accepts_distinct() {
+        let mut unique = vec![
+            tagged_digest(TAG_IDEMPOTENCY, b"k1").unwrap(),
+            tagged_digest(TAG_PROVENANCE, b"k1").unwrap(),
+            tagged_digest(TAG_AUDIT, b"k1").unwrap(),
+            tagged_digest(TAG_IDEMPOTENCY, b"k2").unwrap(),
+        ];
+        check_sorted_unique(&mut unique).expect("distinct tagged keys must pass");
+        unique.push(tagged_digest(TAG_IDEMPOTENCY, b"k1").unwrap());
+        assert!(check_sorted_unique(&mut unique).is_err());
     }
 }

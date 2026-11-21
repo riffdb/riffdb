@@ -73,9 +73,8 @@ use riffdb_storage_api::{
 use riffdb_storage_api::{ReadableCapabilityDigestInventory, ReadableIdempotencyDigestInventory};
 use riffdb_types::{
     CommitSequence, ContractBundleHash, ContractLineage, ContractMigrationOperationId,
-    ContractVersion, DatabaseId, ENTITY_KEY_V1_PREFIX, EntityTypeId, FieldId, FrontierPosition,
-    INDEX_ENTRY_KEY_V1_PREFIX, MigrationBundleHash, hash_contract_bundle, hash_query_module,
-    hash_reactive_module, hash_reactive_source,
+    ContractVersion, DatabaseId, EntityTypeId, FieldId, FrontierPosition, MigrationBundleHash,
+    hash_contract_bundle, hash_query_module, hash_reactive_module, hash_reactive_source,
 };
 #[cfg(any(test, feature = "benchmark-support"))]
 use riffdb_types::{DigestKeyId, Timestamp};
@@ -865,25 +864,22 @@ impl EvidenceLocator {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct PersistedEvidenceGroupSources {
-    entities: bool,
-    index_rows: bool,
-    legacy_epochs: bool,
-    partition_epochs: bool,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PersistedEvidenceTableStage {
+    Entities,
+    SecondaryIndexes,
+    IndexEpochs,
+    Done,
 }
 
-impl PersistedEvidenceGroupSources {
-    const fn retained_bytes(self) -> usize {
-        4
+impl PersistedEvidenceTableStage {
+    const fn next_stage(self) -> Self {
+        match self {
+            Self::Entities => Self::SecondaryIndexes,
+            Self::SecondaryIndexes => Self::IndexEpochs,
+            Self::IndexEpochs | Self::Done => Self::Done,
+        }
     }
-}
-
-struct PersistedEvidenceGroup {
-    /// Complete historical order-key prefix through the bounded raw-key length.
-    /// Every row in this group therefore has table order equal to evidence order.
-    order_prefix: Vec<u8>,
-    sources: PersistedEvidenceGroupSources,
 }
 
 struct PendingHistoricalEvidence {
@@ -891,41 +887,40 @@ struct PendingHistoricalEvidence {
     evidence: HistoricalSemanticEvidence,
 }
 
-enum PersistedEvidenceGroupCursor {
-    Entities {
-        after: Option<Vec<u8>>,
-        exhausted: bool,
-        prior: Option<Vec<u8>>,
-        buffered: VecDeque<PendingHistoricalEvidence>,
-    },
-    IndexKeys {
-        after_index: Option<Vec<u8>>,
-        index_exhausted: bool,
-        after_epoch: Option<Vec<u8>>,
-        epoch_exhausted: bool,
-        pending_index: Option<Box<PendingHistoricalEvidence>>,
-        pending_epoch: Option<Box<PendingHistoricalEvidence>>,
-        prior_index: Option<Vec<u8>>,
-        prior_epoch: Option<Vec<u8>>,
-        buffered_index: VecDeque<PendingHistoricalEvidence>,
-        buffered_epoch: VecDeque<PendingHistoricalEvidence>,
-    },
-    PartitionEpochs {
-        after: Option<Vec<u8>>,
-        exhausted: bool,
-        prior: Option<Vec<u8>>,
-        buffered: VecDeque<PendingHistoricalEvidence>,
-    },
+struct PersistedEvidenceTableCursor {
+    stage: PersistedEvidenceTableStage,
+    after: Option<Vec<u8>>,
+    prior: Option<Vec<u8>>,
+    buffered: VecDeque<PendingHistoricalEvidence>,
+}
+
+impl PersistedEvidenceTableCursor {
+    const fn full() -> Self {
+        Self {
+            stage: PersistedEvidenceTableStage::Entities,
+            after: None,
+            prior: None,
+            buffered: VecDeque::new(),
+        }
+    }
+
+    const fn empty() -> Self {
+        Self {
+            stage: PersistedEvidenceTableStage::Done,
+            after: None,
+            prior: None,
+            buffered: VecDeque::new(),
+        }
+    }
 }
 
 struct HistoricalEvidencePlan {
     /// Catalog-shaped entries preceding the 0x04 persisted-key domain.
     prefix_entries: Vec<(Vec<u8>, EvidenceLocator)>,
     next_prefix: usize,
-    /// Bounded schema/kind/owner/key-length groups. Row locators are never kept.
-    persisted_groups: Vec<PersistedEvidenceGroup>,
-    next_group: usize,
-    group_cursor: Option<PersistedEvidenceGroupCursor>,
+    /// Single-pass sequential cursor across ENTITIES, SECONDARY_INDEXES, and
+    /// INDEX_EPOCHS; never retains row locators or pre-scans persisted tables.
+    persisted_cursor: PersistedEvidenceTableCursor,
     /// Capability-partition entries following the 0x04 domain.
     suffix_entries: Vec<(Vec<u8>, EvidenceLocator)>,
     next_suffix: usize,
@@ -2605,15 +2600,23 @@ fn inspect_vector_observation_row(
         let table = transaction
             .open_table(VECTOR_OBSERVATIONS)
             .map_err(table_error)?;
-        for row in table.iter().map_err(precommit_storage_error)? {
+        let prefix =
+            keys::encode_vector_observation_lineage_prefix(&lineage).map_err(|_| corrupt())?;
+        let prefix_end = next_prefix_upper_bound(&prefix);
+        let rows = match prefix_end.as_deref() {
+            Some(end) => table
+                .range::<&[u8]>(prefix.as_slice()..end)
+                .map_err(precommit_storage_error)?,
+            None => table
+                .range::<&[u8]>(prefix.as_slice()..)
+                .map_err(precommit_storage_error)?,
+        };
+        for row in rows {
             let (row_key, row_value) = row.map_err(precommit_storage_error)?;
-            if keys::decode_vector_health_observation_key(row_key.value()).is_ok() {
-                continue;
-            }
             let target =
                 keys::decode_vector_observation_key(row_key.value()).map_err(|_| corrupt())?;
             if target.lineage() != &lineage {
-                continue;
+                return Err(corrupt());
             }
             let observation = riffdb_storage_api::decode_vector_observation_v1(row_value.value())
                 .map_err(crate::error::codec_error)?;
@@ -4690,6 +4693,18 @@ fn inspect_audit_by_request_row(
 const MAX_STARTUP_EVIDENCE_INDEX_BYTES: usize = 512 * 1024 * 1024;
 const HISTORICAL_GROUP_PREFETCH_ITEMS: usize = 500;
 
+fn next_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    for byte in end.iter_mut().rev() {
+        if *byte != u8::MAX {
+            *byte = byte.saturating_add(1);
+            return Some(end);
+        }
+        *byte = 0;
+    }
+    None
+}
+
 fn build_historical_evidence_plan(
     transaction: &ReadTransaction,
     inputs: &StartupValidationInputs,
@@ -4720,46 +4735,6 @@ fn build_historical_evidence_plan(
         collect_contract_migration_edge_locators(transaction, &mut insert)?;
         collect_plan_locators(transaction, commit_plans, &mut insert)?;
         collect_active_catalog_locator(transaction, &mut insert)?;
-    }
-
-    let mut groups: std::collections::BTreeMap<Vec<u8>, PersistedEvidenceGroupSources> =
-        std::collections::BTreeMap::new();
-    collect_persisted_key_groups(transaction, &mut |order_prefix, source| {
-        if let Some(sources) = groups.get_mut(&order_prefix) {
-            source.add_to(sources);
-            return Ok(());
-        }
-        let charge = order_prefix
-            .len()
-            .checked_add(PersistedEvidenceGroupSources::default().retained_bytes())
-            .ok_or_else(limit_exceeded)?;
-        index_bytes = index_bytes.checked_add(charge).ok_or_else(limit_exceeded)?;
-        if index_bytes > MAX_STARTUP_EVIDENCE_INDEX_BYTES {
-            return Err(limit_exceeded());
-        }
-        let mut sources = PersistedEvidenceGroupSources::default();
-        source.add_to(&mut sources);
-        groups.insert(order_prefix, sources);
-        Ok(())
-    })?;
-
-    {
-        let mut insert =
-            |order_key: Vec<u8>, locator: EvidenceLocator| -> Result<(), StorageError> {
-                if ordered.contains_key(&order_key) {
-                    return Ok(());
-                }
-                let charge = order_key
-                    .len()
-                    .checked_add(locator.retained_bytes())
-                    .ok_or_else(limit_exceeded)?;
-                index_bytes = index_bytes.checked_add(charge).ok_or_else(limit_exceeded)?;
-                if index_bytes > MAX_STARTUP_EVIDENCE_INDEX_BYTES {
-                    return Err(limit_exceeded());
-                }
-                ordered.insert(order_key, locator);
-                Ok(())
-            };
         collect_capability_partition_locators(transaction, inputs, &mut insert)?;
     }
 
@@ -4774,15 +4749,7 @@ fn build_historical_evidence_plan(
     Ok(HistoricalEvidencePlan {
         prefix_entries,
         next_prefix: 0,
-        persisted_groups: groups
-            .into_iter()
-            .map(|(order_prefix, sources)| PersistedEvidenceGroup {
-                order_prefix,
-                sources,
-            })
-            .collect(),
-        next_group: 0,
-        group_cursor: None,
+        persisted_cursor: PersistedEvidenceTableCursor::full(),
         suffix_entries,
         next_suffix: 0,
         pending: None,
@@ -4819,9 +4786,7 @@ fn build_clean_close_historical_evidence_plan(
     Ok(HistoricalEvidencePlan {
         prefix_entries: ordered.into_iter().collect(),
         next_prefix: 0,
-        persisted_groups: Vec::new(),
-        next_group: 0,
-        group_cursor: None,
+        persisted_cursor: PersistedEvidenceTableCursor::empty(),
         suffix_entries: Vec::new(),
         next_suffix: 0,
         pending: None,
@@ -5222,57 +5187,6 @@ fn collect_active_catalog_locator(
     )
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum PersistedEvidenceGroupSource {
-    Entity,
-    IndexRow,
-    LegacyEpoch,
-    PartitionEpoch,
-}
-
-impl PersistedEvidenceGroupSource {
-    const fn add_to(self, sources: &mut PersistedEvidenceGroupSources) {
-        match self {
-            Self::Entity => sources.entities = true,
-            Self::IndexRow => sources.index_rows = true,
-            Self::LegacyEpoch => sources.legacy_epochs = true,
-            Self::PartitionEpoch => sources.partition_epochs = true,
-        }
-    }
-}
-
-fn persisted_evidence_group(
-    evidence: &HistoricalSemanticEvidence,
-) -> Result<(Vec<u8>, PersistedEvidenceGroupSource), StorageError> {
-    let (suffix_len, source) = match evidence {
-        HistoricalSemanticEvidence::PersistedKey(persisted) => match persisted.key() {
-            riffdb_storage_api::IrOpaquePersistedKeyV1::Entity { key, .. } => {
-                (key.as_bytes().len(), PersistedEvidenceGroupSource::Entity)
-            }
-            riffdb_storage_api::IrOpaquePersistedKeyV1::IndexRangePrefix(prefix) => (
-                prefix.as_bytes().len(),
-                PersistedEvidenceGroupSource::LegacyEpoch,
-            ),
-            riffdb_storage_api::IrOpaquePersistedKeyV1::PartitionIndex(target) => (
-                target.partition_key().as_bytes().len(),
-                PersistedEvidenceGroupSource::PartitionEpoch,
-            ),
-        },
-        HistoricalSemanticEvidence::IndexMigrationRow(row) => (
-            row.physical_key().as_bytes().len(),
-            PersistedEvidenceGroupSource::IndexRow,
-        ),
-        _ => return Err(invariant()),
-    };
-    let mut order_prefix = historical_order_key(evidence);
-    let prefix_len = order_prefix
-        .len()
-        .checked_sub(suffix_len)
-        .ok_or_else(invariant)?;
-    order_prefix.truncate(prefix_len);
-    Ok((order_prefix, source))
-}
-
 fn entity_historical_evidence(
     key: &[u8],
     value: &[u8],
@@ -5317,36 +5231,6 @@ fn epoch_historical_evidence(
     Ok(HistoricalSemanticEvidence::PersistedKey(
         HistoricalPersistedKeyEvidenceV1::from_index_epoch(&record),
     ))
-}
-
-fn collect_persisted_key_groups(
-    transaction: &ReadTransaction,
-    insert: &mut dyn FnMut(Vec<u8>, PersistedEvidenceGroupSource) -> Result<(), StorageError>,
-) -> Result<(), StorageError> {
-    let entities = transaction.open_table(ENTITIES).map_err(table_error)?;
-    for entry in entities.iter().map_err(precommit_storage_error)? {
-        let (key, value) = entry.map_err(precommit_storage_error)?;
-        let evidence = entity_historical_evidence(key.value(), value.value())?;
-        let (order_prefix, source) = persisted_evidence_group(&evidence)?;
-        insert(order_prefix, source)?;
-    }
-    let indexes = transaction
-        .open_table(SECONDARY_INDEXES)
-        .map_err(table_error)?;
-    for entry in indexes.iter().map_err(precommit_storage_error)? {
-        let (key, value) = entry.map_err(precommit_storage_error)?;
-        let evidence = index_historical_evidence(key.value(), value.value())?;
-        let (order_prefix, source) = persisted_evidence_group(&evidence)?;
-        insert(order_prefix, source)?;
-    }
-    let epochs = transaction.open_table(INDEX_EPOCHS).map_err(table_error)?;
-    for entry in epochs.iter().map_err(precommit_storage_error)? {
-        let (key, value) = entry.map_err(precommit_storage_error)?;
-        let evidence = epoch_historical_evidence(key.value(), value.value())?;
-        let (order_prefix, source) = persisted_evidence_group(&evidence)?;
-        insert(order_prefix, source)?;
-    }
-    Ok(())
 }
 
 fn collect_capability_partition_locators(
@@ -5415,260 +5299,73 @@ impl HistoricalMaterializationTables {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "private evidence iterator keeps each bounded cursor and decoder explicit"
-)]
-fn next_matching_group_row(
-    table: &ReadOnlyTable<&'static [u8], &'static [u8]>,
-    after: &mut Option<Vec<u8>>,
-    exhausted: &mut bool,
-    order_prefix: &[u8],
-    expected_source: PersistedEvidenceGroupSource,
-    prior: &mut Option<Vec<u8>>,
-    buffered: &mut VecDeque<PendingHistoricalEvidence>,
-    decode: fn(&[u8], &[u8]) -> Result<HistoricalSemanticEvidence, StorageError>,
-) -> Result<Option<PendingHistoricalEvidence>, StorageError> {
-    if let Some(item) = buffered.pop_front() {
-        return Ok(Some(item));
-    }
-    if *exhausted {
-        return Ok(None);
-    }
-    let physical_prefix = match expected_source {
-        PersistedEvidenceGroupSource::Entity => Some(ENTITY_KEY_V1_PREFIX),
-        PersistedEvidenceGroupSource::IndexRow | PersistedEvidenceGroupSource::LegacyEpoch => {
-            Some(INDEX_ENTRY_KEY_V1_PREFIX)
-        }
-        PersistedEvidenceGroupSource::PartitionEpoch => None,
-    }
-    .map(|namespace| {
-        let owner_start = order_prefix.len().checked_sub(8).ok_or_else(invariant)?;
-        let owner_end = owner_start.checked_add(4).ok_or_else(invariant)?;
-        let owner = order_prefix
-            .get(owner_start..owner_end)
-            .ok_or_else(invariant)?;
-        let mut prefix = Vec::with_capacity(namespace.len() + owner.len());
-        prefix.extend_from_slice(&namespace);
-        prefix.extend_from_slice(owner);
-        Ok::<_, StorageError>(prefix)
-    })
-    .transpose()?;
-    let physical_end = physical_prefix.as_ref().map(|prefix| {
-        let mut end = prefix.clone();
-        for byte in end.iter_mut().rev() {
-            if *byte != u8::MAX {
-                *byte = byte.saturating_add(1);
-                return Ok(end);
-            }
-            *byte = 0;
-        }
-        Err(invariant())
-    });
-    let physical_end = physical_end.transpose()?;
-    let expected_raw_key_len = match expected_source {
-        PersistedEvidenceGroupSource::Entity
-        | PersistedEvidenceGroupSource::IndexRow
-        | PersistedEvidenceGroupSource::LegacyEpoch => {
-            let len_start = order_prefix.len().checked_sub(4).ok_or_else(invariant)?;
-            let len_bytes: [u8; 4] = order_prefix
-                .get(len_start..)
-                .and_then(|slice| slice.try_into().ok())
-                .ok_or_else(invariant)?;
-            Some(u32::from_be_bytes(len_bytes) as usize)
-        }
-        PersistedEvidenceGroupSource::PartitionEpoch => None,
-    };
-    let lower = after.as_ref().map_or_else(
-        || physical_prefix.as_deref().map_or(Unbounded, Included),
-        |key| Excluded(key.as_slice()),
-    );
-    let upper = physical_end.as_deref().map_or(Unbounded, Excluded);
-    let mut rows = table
-        .range::<&[u8]>((lower, upper))
-        .map_err(precommit_storage_error)?;
-    let mut stopped_early = false;
-    for entry in &mut rows {
-        let (key, value) = entry.map_err(precommit_storage_error)?;
-        let raw_key = key.value();
-        if expected_raw_key_len.is_some_and(|expected| raw_key.len() != expected) {
-            *after = Some(raw_key.to_vec());
-            continue;
-        }
-        let evidence = decode(raw_key, value.value())?;
-        let (actual_prefix, source) = persisted_evidence_group(&evidence)?;
-        if source != expected_source || actual_prefix != order_prefix {
-            *after = Some(raw_key.to_vec());
-            continue;
-        }
-        let order_key = historical_order_key(&evidence);
-        // This is the load-bearing ordering proof: once schema, kind, owner,
-        // and raw-key length are fixed, redb's bytewise table order must agree
-        // with the historical key. Refuse an implementation drift rather than
-        // silently emit a reordered startup stream.
-        if prior.as_ref().is_some_and(|prior| prior >= &order_key) {
-            return Err(invariant());
-        }
-        *after = Some(raw_key.to_vec());
-        *prior = Some(order_key.clone());
-        buffered.push_back(PendingHistoricalEvidence {
-            order_key,
-            evidence,
-        });
-        if buffered.len() >= HISTORICAL_GROUP_PREFETCH_ITEMS {
-            stopped_early = true;
-            break;
-        }
-    }
-    if !stopped_early {
-        *exhausted = true;
-    }
-    Ok(buffered.pop_front())
-}
+type HistoricalEvidenceDecoder =
+    fn(&[u8], &[u8]) -> Result<HistoricalSemanticEvidence, StorageError>;
 
-impl PersistedEvidenceGroupCursor {
+impl PersistedEvidenceTableCursor {
     fn next(
         &mut self,
-        order_prefix: &[u8],
         tables: &HistoricalMaterializationTables,
     ) -> Result<Option<PendingHistoricalEvidence>, StorageError> {
-        match self {
-            Self::Entities {
-                after,
-                exhausted,
-                prior,
-                buffered,
-            } => next_matching_group_row(
-                &tables.entities,
-                after,
-                exhausted,
-                order_prefix,
-                PersistedEvidenceGroupSource::Entity,
-                prior,
-                buffered,
-                entity_historical_evidence,
-            ),
-            Self::PartitionEpochs {
-                after,
-                exhausted,
-                prior,
-                buffered,
-            } => next_matching_group_row(
-                &tables.epochs,
-                after,
-                exhausted,
-                order_prefix,
-                PersistedEvidenceGroupSource::PartitionEpoch,
-                prior,
-                buffered,
-                epoch_historical_evidence,
-            ),
-            Self::IndexKeys {
-                after_index,
-                index_exhausted,
-                after_epoch,
-                epoch_exhausted,
-                pending_index,
-                pending_epoch,
-                prior_index,
-                prior_epoch,
-                buffered_index,
-                buffered_epoch,
-            } => {
-                if pending_index.is_none() && (!*index_exhausted || !buffered_index.is_empty()) {
-                    *pending_index = next_matching_group_row(
-                        &tables.indexes,
-                        after_index,
-                        index_exhausted,
-                        order_prefix,
-                        PersistedEvidenceGroupSource::IndexRow,
-                        prior_index,
-                        buffered_index,
-                        index_historical_evidence,
-                    )?
-                    .map(Box::new);
+        if let Some(item) = self.buffered.pop_front() {
+            return Ok(Some(item));
+        }
+        while self.stage != PersistedEvidenceTableStage::Done {
+            let (table, decode): (
+                &ReadOnlyTable<&'static [u8], &'static [u8]>,
+                HistoricalEvidenceDecoder,
+            ) = match self.stage {
+                PersistedEvidenceTableStage::Entities => {
+                    (&tables.entities, entity_historical_evidence)
                 }
-                if pending_epoch.is_none() && (!*epoch_exhausted || !buffered_epoch.is_empty()) {
-                    *pending_epoch = next_matching_group_row(
-                        &tables.epochs,
-                        after_epoch,
-                        epoch_exhausted,
-                        order_prefix,
-                        PersistedEvidenceGroupSource::LegacyEpoch,
-                        prior_epoch,
-                        buffered_epoch,
-                        epoch_historical_evidence,
-                    )?
-                    .map(Box::new);
+                PersistedEvidenceTableStage::SecondaryIndexes => {
+                    (&tables.indexes, index_historical_evidence)
                 }
-                match (
-                    pending_index.as_ref().map(|item| item.order_key.as_slice()),
-                    pending_epoch.as_ref().map(|item| item.order_key.as_slice()),
-                ) {
-                    (None, None) => Ok(None),
-                    (Some(_), None) => Ok(pending_index.take().map(|item| *item)),
-                    (None, Some(_)) => Ok(pending_epoch.take().map(|item| *item)),
-                    (Some(index_key), Some(epoch_key)) if index_key <= epoch_key => {
-                        if index_key == epoch_key {
-                            // The old BTreeMap retained the SECONDARY_INDEXES
-                            // locator inserted before INDEX_EPOCHS on a collision.
-                            let _ = pending_epoch.take();
-                        }
-                        Ok(pending_index.take().map(|item| *item))
-                    }
-                    (Some(_), Some(_)) => Ok(pending_epoch.take().map(|item| *item)),
+                PersistedEvidenceTableStage::IndexEpochs => {
+                    (&tables.epochs, epoch_historical_evidence)
+                }
+                PersistedEvidenceTableStage::Done => break,
+            };
+            let lower = self.after.as_deref().map_or(Unbounded, Excluded);
+            let mut rows = table
+                .range::<&[u8]>((lower, Unbounded))
+                .map_err(precommit_storage_error)?;
+            let mut stopped_early = false;
+            for entry in &mut rows {
+                let (key, value) = entry.map_err(precommit_storage_error)?;
+                let raw_key = key.value();
+                let evidence = decode(raw_key, value.value())?;
+                let order_key = historical_order_key(&evidence);
+                // Load-bearing ordering proof: redb's bytewise table order over
+                // ENTITIES, SECONDARY_INDEXES, and INDEX_EPOCHS must strictly
+                // agree with historical_order_key.
+                if self.prior.as_ref().is_some_and(|prior| prior >= &order_key) {
+                    return Err(invariant());
+                }
+                self.after = Some(raw_key.to_vec());
+                self.prior = Some(order_key.clone());
+                self.buffered.push_back(PendingHistoricalEvidence {
+                    order_key,
+                    evidence,
+                });
+                if self.buffered.len() >= HISTORICAL_GROUP_PREFETCH_ITEMS {
+                    stopped_early = true;
+                    break;
                 }
             }
+            if !stopped_early {
+                self.stage = self.stage.next_stage();
+                self.after = None;
+            }
+            if let Some(item) = self.buffered.pop_front() {
+                return Ok(Some(item));
+            }
         }
+        Ok(None)
     }
 }
 
 impl HistoricalEvidencePlan {
-    fn open_group_cursor(
-        group: &PersistedEvidenceGroup,
-    ) -> Result<PersistedEvidenceGroupCursor, StorageError> {
-        let sources = group.sources;
-        if sources.entities
-            && !sources.index_rows
-            && !sources.legacy_epochs
-            && !sources.partition_epochs
-        {
-            return Ok(PersistedEvidenceGroupCursor::Entities {
-                after: None,
-                exhausted: false,
-                prior: None,
-                buffered: VecDeque::new(),
-            });
-        }
-        if sources.partition_epochs
-            && !sources.entities
-            && !sources.index_rows
-            && !sources.legacy_epochs
-        {
-            return Ok(PersistedEvidenceGroupCursor::PartitionEpochs {
-                after: None,
-                exhausted: false,
-                prior: None,
-                buffered: VecDeque::new(),
-            });
-        }
-        if !sources.entities && !sources.partition_epochs {
-            return Ok(PersistedEvidenceGroupCursor::IndexKeys {
-                after_index: None,
-                index_exhausted: !sources.index_rows,
-                after_epoch: None,
-                epoch_exhausted: !sources.legacy_epochs,
-                pending_index: None,
-                pending_epoch: None,
-                prior_index: None,
-                prior_epoch: None,
-                buffered_index: VecDeque::new(),
-                buffered_epoch: VecDeque::new(),
-            });
-        }
-        Err(invariant())
-    }
-
     fn next(
         &mut self,
         transaction: &ReadTransaction,
@@ -5686,16 +5383,8 @@ impl HistoricalEvidencePlan {
             self.next_prefix = self.next_prefix.checked_add(1).ok_or_else(limit_exceeded)?;
             return Ok(Some(item));
         }
-        while let Some(group) = self.persisted_groups.get(self.next_group) {
-            if self.group_cursor.is_none() {
-                self.group_cursor = Some(Self::open_group_cursor(group)?);
-            }
-            let cursor = self.group_cursor.as_mut().ok_or_else(invariant)?;
-            if let Some(item) = cursor.next(&group.order_prefix, tables)? {
-                return Ok(Some(item));
-            }
-            self.group_cursor = None;
-            self.next_group = self.next_group.checked_add(1).ok_or_else(limit_exceeded)?;
+        if let Some(item) = self.persisted_cursor.next(tables)? {
+            return Ok(Some(item));
         }
         if let Some((order_key, locator)) = self.suffix_entries.get(self.next_suffix) {
             let evidence = materialize_historical_evidence(transaction, tables, locator)?;
@@ -5820,58 +5509,27 @@ fn historical_order_key(evidence: &HistoricalSemanticEvidence) -> Vec<u8> {
         }
         HistoricalSemanticEvidence::PersistedKey(persisted) => {
             key.push(0x04);
-            push_lineage(&mut key, persisted.schema().lineage());
-            key.extend_from_slice(&persisted.schema().contract_version().to_be_bytes());
-            key.extend_from_slice(persisted.schema().bundle_hash().as_bytes());
             match persisted.key() {
                 riffdb_storage_api::IrOpaquePersistedKeyV1::Entity {
-                    entity_type_id,
-                    key: entity_key,
+                    key: entity_key, ..
                 } => {
                     key.push(0x01);
-                    key.extend_from_slice(&entity_type_id.to_be_bytes());
-                    push_bytes(&mut key, entity_key.as_bytes());
+                    key.extend_from_slice(entity_key.as_bytes());
                 }
                 riffdb_storage_api::IrOpaquePersistedKeyV1::IndexRangePrefix(prefix) => {
-                    key.push(0x02);
-                    key.extend_from_slice(&prefix.index_id().to_be_bytes());
-                    push_bytes(&mut key, prefix.as_bytes());
+                    key.push(0x03);
+                    key.extend_from_slice(prefix.as_bytes());
                 }
                 riffdb_storage_api::IrOpaquePersistedKeyV1::PartitionIndex(target) => {
                     key.push(0x03);
-                    key.extend_from_slice(&target.index_id().to_be_bytes());
-                    push_bytes(&mut key, target.partition_key().as_bytes());
+                    key.extend_from_slice(&target.to_key_bytes());
                 }
             }
         }
         HistoricalSemanticEvidence::IndexMigrationRow(evidence) => {
             key.push(0x04);
-            match evidence.row() {
-                riffdb_storage_api::IndexMigrationSemanticRow::V1(source) => {
-                    let binding = source.schema_binding();
-                    push_lineage(&mut key, binding.lineage());
-                    key.extend_from_slice(&binding.contract_version().to_be_bytes());
-                    key.extend_from_slice(binding.bundle_hash().as_bytes());
-                }
-                riffdb_storage_api::IndexMigrationSemanticRow::V2(source) => {
-                    if let Some(legacy) = source.legacy_key_binding() {
-                        push_lineage(&mut key, legacy.lineage());
-                        key.extend_from_slice(&legacy.contract_version().to_be_bytes());
-                        key.extend_from_slice(legacy.bundle_hash().as_bytes());
-                    } else {
-                        let binding = source.schema_binding();
-                        push_lineage(&mut key, binding.lineage());
-                        key.extend_from_slice(&u64::MAX.to_be_bytes());
-                        key.extend_from_slice(&binding.entity_type_id().to_be_bytes());
-                        key.extend_from_slice(&binding.index_id().to_be_bytes());
-                        key.extend_from_slice(&binding.index_layout_epoch().get().to_be_bytes());
-                        key.extend_from_slice(&[0u8; 16]);
-                    }
-                }
-            }
             key.push(0x02);
-            key.extend_from_slice(&evidence.physical_key().index_id().to_be_bytes());
-            push_bytes(&mut key, evidence.physical_key().as_bytes());
+            key.extend_from_slice(evidence.physical_key().as_bytes());
         }
         HistoricalSemanticEvidence::CapabilityPartition(evidence) => {
             return evidence.evidence_order_key();
@@ -9140,12 +8798,6 @@ fn push_lineage(output: &mut Vec<u8>, lineage: &ContractLineage) {
     let length = u32::try_from(lineage.as_bytes().len()).unwrap_or_else(|_| std::process::abort());
     output.extend_from_slice(&length.to_be_bytes());
     output.extend_from_slice(lineage.as_bytes());
-}
-
-fn push_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
-    let length = u32::try_from(bytes.len()).unwrap_or_else(|_| std::process::abort());
-    output.extend_from_slice(&length.to_be_bytes());
-    output.extend_from_slice(bytes);
 }
 
 fn authoritative(code: StructuralFindingCode) -> StructuralFinding {

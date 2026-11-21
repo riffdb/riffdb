@@ -98,6 +98,10 @@ impl riffdb_types::InspectOwnedCapacityV1 for ContractEnumVariantNames {
 struct ValidatedContractBundleInner {
     bundle: ContractBundle,
     enum_variant_names: ContractEnumVariantNames,
+    /// Precomputed index layout epochs keyed by `IndexId::get()` (built once on decode).
+    index_layout_epochs: BTreeMap<u32, u64>,
+    /// Precomputed unique index IDs (`IndexId::get()`, built once on decode).
+    unique_index_ids: BTreeSet<u32>,
     lifecycle: riffdb_types::OwnedCapacityLifecycleV1,
 }
 
@@ -120,10 +124,13 @@ impl ValidatedContractBundle {
         validate_supported_versions(&bundle)?;
         validate_command_registry(&bundle)?;
         let enum_variant_names = ContractEnumVariantNames::from(build_enum_variant_names(&bundle));
+        let (index_layout_epochs, unique_index_ids) = build_index_metadata(&bundle)?;
         Ok(Self(riffdb_types::OwnedCapacitySharedV1::new(
             ValidatedContractBundleInner {
                 bundle,
                 enum_variant_names,
+                index_layout_epochs,
+                unique_index_ids,
                 lifecycle: riffdb_types::OwnedCapacityLifecycleV1::default(),
             },
         )))
@@ -169,6 +176,25 @@ impl ValidatedContractBundle {
     #[must_use]
     pub fn enum_variant_names(&self) -> &ContractEnumVariantNames {
         &self.0.enum_variant_names
+    }
+
+    /// Precomputed physical index layout epoch for `index_id` (O(log I), zero hashing).
+    #[must_use]
+    pub fn index_layout_epoch(
+        &self,
+        index_id: riffdb_types::IndexId,
+    ) -> Option<std::num::NonZeroU64> {
+        self.0
+            .index_layout_epochs
+            .get(&index_id.get())
+            .copied()
+            .and_then(std::num::NonZeroU64::new)
+    }
+
+    /// Returns true if `index_id` is declared as a unique secondary index in this bundle.
+    #[must_use]
+    pub fn is_unique_index(&self, index_id: riffdb_types::IndexId) -> bool {
+        self.0.unique_index_ids.contains(&index_id.get())
     }
 
     /// Constructs the IR-opaque storage representation without operational metadata.
@@ -233,6 +259,26 @@ fn build_enum_variant_names(bundle: &ContractBundle) -> BTreeMap<(u32, u32), Str
             })
         })
         .collect()
+}
+
+fn build_index_metadata(
+    bundle: &ContractBundle,
+) -> Result<(BTreeMap<u32, u64>, BTreeSet<u32>), CatalogError> {
+    let schema = bundle.schema();
+    let mut epochs = BTreeMap::new();
+    for entity in schema.entities() {
+        for index in entity.indexes() {
+            let epoch = riffdb_contract_ir::compute_index_layout_epoch_v1(schema, entity, index)
+                .map_err(|error| CatalogError::from_ir(&error))?;
+            epochs.insert(index.id().get(), epoch.get());
+        }
+    }
+    let unique_ids = schema
+        .unique_keys()
+        .iter()
+        .map(|unique| unique.index_id().get())
+        .collect();
+    Ok((epochs, unique_ids))
 }
 
 impl fmt::Debug for ValidatedContractBundle {
@@ -874,11 +920,7 @@ impl ActiveCatalogSnapshot {
                     if !key_compat {
                         continue;
                     }
-                    let Ok(epoch) = riffdb_contract_ir::compute_index_layout_epoch_v1(
-                        writer_schema,
-                        writer_entity,
-                        writer_index,
-                    ) else {
+                    let Some(epoch) = writer_bundle.index_layout_epoch(writer_index.id()) else {
                         continue;
                     };
                     key_epochs.push(epoch);
@@ -979,12 +1021,9 @@ impl ActiveCatalogSnapshot {
             {
                 continue;
             }
-            if riffdb_contract_ir::compute_index_layout_epoch_v1(
-                writer_schema,
-                writer_entity,
-                writer_index,
-            )
-            .is_ok_and(|epoch| epoch == actual_epoch)
+            if writer_bundle
+                .index_layout_epoch(writer_index.id())
+                .is_some_and(|epoch| epoch == actual_epoch)
             {
                 return true;
             }

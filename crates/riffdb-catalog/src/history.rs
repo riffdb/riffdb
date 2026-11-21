@@ -818,9 +818,9 @@ fn derive_index_migration_instruction(
     let bundle = validate_bundle_evidence(&bundle_evidence)?;
     let (entity, index) = find_index_owner(bundle.bundle().schema(), row.physical_key().index_id())
         .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalKey))?;
-    let layout_epoch =
-        riffdb_contract_ir::compute_index_layout_epoch_v1(bundle.bundle().schema(), entity, index)
-            .map_err(|_| invalid_migration_history())?;
+    let layout_epoch = bundle
+        .index_layout_epoch(index.id())
+        .ok_or_else(invalid_migration_history)?;
     let decoded = index
         .key_schema()
         .decode_index(row.physical_key())
@@ -1258,11 +1258,7 @@ fn validate_index_migration_row<S: ReadOnlyCatalogHistoryEvidenceV1>(
                     if entity.id() != binding.entity_type_id() {
                         continue;
                     }
-                    let Ok(epoch) = riffdb_contract_ir::compute_index_layout_epoch_v1(
-                        candidate.bundle().schema(),
-                        entity,
-                        index,
-                    ) else {
+                    let Some(epoch) = candidate.index_layout_epoch(index.id()) else {
                         continue;
                     };
                     if epoch == binding.index_layout_epoch().as_non_zero() {
@@ -1831,60 +1827,27 @@ fn historical_order_key(item: &HistoricalSemanticEvidence) -> Vec<u8> {
         }
         HistoricalSemanticEvidence::PersistedKey(evidence) => {
             key.push(0x04);
-            push_lineage(&mut key, evidence.schema().lineage());
-            key.extend_from_slice(&evidence.schema().contract_version().to_be_bytes());
-            key.extend_from_slice(evidence.schema().bundle_hash().as_bytes());
-            let (tag, owner, bytes) = match evidence.key() {
+            match evidence.key() {
                 IrOpaquePersistedKeyV1::Entity {
-                    entity_type_id,
-                    key,
-                } => (0x01, entity_type_id.to_be_bytes(), key.as_bytes()),
-                IrOpaquePersistedKeyV1::IndexRangePrefix(prefix) => {
-                    (0x02, prefix.index_id().to_be_bytes(), prefix.as_bytes())
+                    key: entity_key, ..
+                } => {
+                    key.push(0x01);
+                    key.extend_from_slice(entity_key.as_bytes());
                 }
-                IrOpaquePersistedKeyV1::PartitionIndex(target) => (
-                    0x03,
-                    target.index_id().to_be_bytes(),
-                    target.partition_key().as_bytes(),
-                ),
-            };
-            key.push(tag);
-            key.extend_from_slice(&owner);
-            let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-            key.extend_from_slice(&length.to_be_bytes());
-            key.extend_from_slice(bytes);
+                IrOpaquePersistedKeyV1::IndexRangePrefix(prefix) => {
+                    key.push(0x03);
+                    key.extend_from_slice(prefix.as_bytes());
+                }
+                IrOpaquePersistedKeyV1::PartitionIndex(target) => {
+                    key.push(0x03);
+                    key.extend_from_slice(&target.to_key_bytes());
+                }
+            }
         }
         HistoricalSemanticEvidence::IndexMigrationRow(evidence) => {
             key.push(0x04);
-            match evidence.row() {
-                IndexMigrationSemanticRow::V1(source) => {
-                    let binding = source.schema_binding();
-                    push_lineage(&mut key, binding.lineage());
-                    key.extend_from_slice(&binding.contract_version().to_be_bytes());
-                    key.extend_from_slice(binding.bundle_hash().as_bytes());
-                }
-                IndexMigrationSemanticRow::V2(source) => {
-                    if let Some(legacy) = source.legacy_key_binding() {
-                        push_lineage(&mut key, legacy.lineage());
-                        key.extend_from_slice(&legacy.contract_version().to_be_bytes());
-                        key.extend_from_slice(legacy.bundle_hash().as_bytes());
-                    } else {
-                        let binding = source.schema_binding();
-                        push_lineage(&mut key, binding.lineage());
-                        key.extend_from_slice(&u64::MAX.to_be_bytes());
-                        key.extend_from_slice(&binding.entity_type_id().to_be_bytes());
-                        key.extend_from_slice(&binding.index_id().to_be_bytes());
-                        key.extend_from_slice(&binding.index_layout_epoch().get().to_be_bytes());
-                        key.extend_from_slice(&[0u8; 16]);
-                    }
-                }
-            }
             key.push(0x02);
-            key.extend_from_slice(&evidence.physical_key().index_id().to_be_bytes());
-            let bytes = evidence.physical_key().as_bytes();
-            let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-            key.extend_from_slice(&length.to_be_bytes());
-            key.extend_from_slice(bytes);
+            key.extend_from_slice(evidence.physical_key().as_bytes());
         }
         HistoricalSemanticEvidence::CapabilityPartition(evidence) => {
             key.push(0x05);

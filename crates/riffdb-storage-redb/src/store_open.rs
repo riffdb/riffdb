@@ -676,6 +676,9 @@ impl RedbStore {
                 derived_in_memory: false,
                 derived_absent: AtomicBool::new(false),
                 projection_checkpoints: Mutex::new(std::collections::BTreeMap::new()),
+                module_version_cache: Mutex::new(
+                    crate::administration::ModuleVersionCache::default(),
+                ),
                 path: path.to_path_buf(),
                 journal_media,
                 application_commit_profile,

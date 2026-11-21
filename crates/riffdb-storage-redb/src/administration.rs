@@ -1578,35 +1578,169 @@ where
     Ok(Some(record))
 }
 
-fn module_version_conflicts<T>(
-    table: &T,
-    candidate: &StoredQueryModuleV1,
-) -> Result<bool, StorageError>
-where
-    T: ReadableTable<&'static [u8], &'static [u8]>,
-{
-    let mut count = 0usize;
-    for entry in table.iter().map_err(precommit_storage_error)? {
-        let (key, value) = entry.map_err(precommit_storage_error)?;
-        count = count.checked_add(1).ok_or_else(corrupt)?;
-        if count > MAX_RETAINED_QUERY_MODULES {
-            return Err(corrupt());
-        }
-        let module = decoded_value(decode_query_module_v1(value.value())?);
-        if key.value() != encode_query_module_key(module.module_hash()) {
-            return Err(corrupt());
-        }
-        if module.contract_lineage() == candidate.contract_lineage()
-            && module.contract_version() == candidate.contract_version()
-            && module.contract_bundle_hash() == candidate.contract_bundle_hash()
-            && module.module_name() == candidate.module_name()
-            && module.module_version() == candidate.module_version()
-            && module.module_hash() != candidate.module_hash()
-        {
-            return Ok(true);
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct ModuleVersionKey {
+    contract_lineage: String,
+    contract_version: ContractVersion,
+    contract_bundle_hash: ContractBundleHash,
+    module_name: String,
+    module_version: String,
+}
+
+impl ModuleVersionKey {
+    fn from_query_module(module: &StoredQueryModuleV1) -> Self {
+        Self {
+            contract_lineage: module.contract_lineage().as_str().to_owned(),
+            contract_version: module.contract_version(),
+            contract_bundle_hash: module.contract_bundle_hash(),
+            module_name: module.module_name().as_str().to_owned(),
+            module_version: module.module_version().to_string(),
         }
     }
-    Ok(false)
+
+    fn from_reactive_module(module: &StoredReactiveModuleV1) -> Self {
+        Self {
+            contract_lineage: module.contract_lineage().as_str().to_owned(),
+            contract_version: module.contract_version(),
+            contract_bundle_hash: module.contract_bundle_hash(),
+            module_name: module.module_name().to_owned(),
+            module_version: module.module_version().to_string(),
+        }
+    }
+}
+
+/// Bounded in-memory cache of deployed query/reactive module versions keyed by
+/// exact `(contract_lineage, contract_version, contract_bundle_hash, name, version)`.
+/// Self-invalidates whenever the underlying redb table length diverges from the
+/// cached count (e.g., follower apply, restore, or out-of-band test writes).
+#[derive(Default)]
+pub(crate) struct ModuleVersionCache {
+    query: Option<(
+        u64,
+        std::collections::BTreeMap<ModuleVersionKey, QueryModuleHash>,
+    )>,
+    reactive: Option<(
+        u64,
+        std::collections::BTreeMap<ModuleVersionKey, ReactiveModuleHash>,
+    )>,
+}
+
+impl ModuleVersionCache {
+    fn query_version_conflicts<T>(
+        &mut self,
+        table: &T,
+        candidate: &StoredQueryModuleV1,
+    ) -> Result<(bool, u64), StorageError>
+    where
+        T: ReadableTable<&'static [u8], &'static [u8]>,
+    {
+        let table_len = table.len().map_err(precommit_storage_error)?;
+        let max_retained = u64::try_from(MAX_RETAINED_QUERY_MODULES).map_err(|_| invariant())?;
+        if table_len > max_retained {
+            return Err(corrupt());
+        }
+        let needs_rebuild = !matches!(self.query, Some((len, _)) if len == table_len);
+        if needs_rebuild {
+            let mut map = std::collections::BTreeMap::new();
+            let mut count = 0usize;
+            for entry in table.iter().map_err(precommit_storage_error)? {
+                let (key, value) = entry.map_err(precommit_storage_error)?;
+                count = count.checked_add(1).ok_or_else(corrupt)?;
+                if count > MAX_RETAINED_QUERY_MODULES {
+                    return Err(corrupt());
+                }
+                let module = decoded_value(decode_query_module_v1(value.value())?);
+                if key.value() != encode_query_module_key(module.module_hash()) {
+                    return Err(corrupt());
+                }
+                map.insert(
+                    ModuleVersionKey::from_query_module(&module),
+                    module.module_hash(),
+                );
+            }
+            self.query = Some((table_len, map));
+        }
+        let key = ModuleVersionKey::from_query_module(candidate);
+        let conflict = self.query.as_ref().is_some_and(|(_, map)| {
+            map.get(&key)
+                .is_some_and(|existing| *existing != candidate.module_hash())
+        });
+        Ok((conflict, table_len))
+    }
+
+    fn record_committed_query_module(&mut self, prev_table_len: u64, module: &StoredQueryModuleV1) {
+        if let Some((cached_len, map)) = self.query.as_mut()
+            && *cached_len == prev_table_len
+        {
+            *cached_len = cached_len.saturating_add(1);
+            map.insert(
+                ModuleVersionKey::from_query_module(module),
+                module.module_hash(),
+            );
+        } else {
+            self.query = None;
+        }
+    }
+
+    fn reactive_version_conflicts<T>(
+        &mut self,
+        table: &T,
+        candidate: &StoredReactiveModuleV1,
+    ) -> Result<(bool, u64), StorageError>
+    where
+        T: ReadableTable<&'static [u8], &'static [u8]>,
+    {
+        let table_len = table.len().map_err(precommit_storage_error)?;
+        let max_retained = u64::try_from(MAX_RETAINED_REACTIVE_MODULES).map_err(|_| invariant())?;
+        if table_len > max_retained {
+            return Err(corrupt());
+        }
+        let needs_rebuild = !matches!(self.reactive, Some((len, _)) if len == table_len);
+        if needs_rebuild {
+            let mut map = std::collections::BTreeMap::new();
+            let mut count = 0usize;
+            for entry in table.iter().map_err(precommit_storage_error)? {
+                let (key, value) = entry.map_err(precommit_storage_error)?;
+                count = count.checked_add(1).ok_or_else(corrupt)?;
+                if count > MAX_RETAINED_REACTIVE_MODULES {
+                    return Err(corrupt());
+                }
+                let module = decoded_value(decode_reactive_module_v1(value.value())?);
+                if key.value() != encode_reactive_module_key(module.module_hash()) {
+                    return Err(corrupt());
+                }
+                map.insert(
+                    ModuleVersionKey::from_reactive_module(&module),
+                    module.module_hash(),
+                );
+            }
+            self.reactive = Some((table_len, map));
+        }
+        let key = ModuleVersionKey::from_reactive_module(candidate);
+        let conflict = self.reactive.as_ref().is_some_and(|(_, map)| {
+            map.get(&key)
+                .is_some_and(|existing| *existing != candidate.module_hash())
+        });
+        Ok((conflict, table_len))
+    }
+
+    fn record_committed_reactive_module(
+        &mut self,
+        prev_table_len: u64,
+        module: &StoredReactiveModuleV1,
+    ) {
+        if let Some((cached_len, map)) = self.reactive.as_mut()
+            && *cached_len == prev_table_len
+        {
+            *cached_len = cached_len.saturating_add(1);
+            map.insert(
+                ModuleVersionKey::from_reactive_module(module),
+                module.module_hash(),
+            );
+        } else {
+            self.reactive = None;
+        }
+    }
 }
 
 impl QueryModuleRepository for RedbOperationalPorts {
@@ -1726,11 +1860,18 @@ impl QueryModuleAdministrationRepository for RedbOperationalPorts {
         {
             return Err(corrupt());
         }
-        if module_version_conflicts(&modules, intent.module())? {
+        let (version_conflict, prev_query_module_count) = self
+            .shared
+            .module_version_cache
+            .lock()
+            .map_err(|_| invariant())?
+            .query_version_conflicts(&modules, intent.module())?;
+        if version_conflict {
             drop(modules);
             access.abort()?;
             return Ok(QueryModuleActivationResult::ModuleVersionConflict);
         }
+        let inserted_new_module = existing.is_none();
         drop(modules);
 
         let active_table = transaction
@@ -1817,6 +1958,9 @@ impl QueryModuleAdministrationRepository for RedbOperationalPorts {
         append_audit_record_in_permitted_access(&access, &audit_record)?;
         write_administration_allocator_in_permitted_access(&access, allocator, next)?;
         access.commit_for(RedbTestOperation::QueryModuleAdministration)?;
+        if inserted_new_module && let Ok(mut cache) = self.shared.module_version_cache.lock() {
+            cache.record_committed_query_module(prev_query_module_count, intent.module());
+        }
         Ok(QueryModuleActivationResult::Activated {
             active: requested,
             administration_sequence: sequence,
@@ -2063,29 +2207,18 @@ impl RedbOperationalPorts {
                 administration_sequence,
             });
         }
-        let mut conflict = false;
-        for entry in modules.iter().map_err(precommit_storage_error)? {
-            let (key, value) = entry.map_err(precommit_storage_error)?;
-            let module = decoded_value(decode_reactive_module_v1(value.value())?);
-            if key.value() != encode_reactive_module_key(module.module_hash()) {
-                return Err(corrupt());
-            }
-            if module.contract_lineage() == candidate.contract_lineage()
-                && module.contract_version() == candidate.contract_version()
-                && module.contract_bundle_hash() == candidate.contract_bundle_hash()
-                && module.module_name() == candidate.module_name()
-                && module.module_version() == candidate.module_version()
-            {
-                conflict = true;
-                break;
-            }
-        }
+        let (conflict, prev_reactive_module_count) = self
+            .shared
+            .module_version_cache
+            .lock()
+            .map_err(|_| invariant())?
+            .reactive_version_conflicts(&modules, candidate)?;
         if conflict {
             drop(modules);
             access.abort()?;
             return Ok(ReactiveModulePublicationResult::ModuleVersionConflict);
         }
-        if modules.len().map_err(precommit_storage_error)?
+        if prev_reactive_module_count
             == u64::try_from(MAX_RETAINED_REACTIVE_MODULES).map_err(|_| invariant())?
         {
             drop(modules);
@@ -2114,6 +2247,9 @@ impl RedbOperationalPorts {
         append_audit_record_in_permitted_access(&access, &audit_record)?;
         write_administration_allocator_in_permitted_access(&access, allocator, next)?;
         access.commit_for(RedbTestOperation::ReactiveModuleAdministration)?;
+        if let Ok(mut cache) = self.shared.module_version_cache.lock() {
+            cache.record_committed_reactive_module(prev_reactive_module_count, candidate);
+        }
         Ok(ReactiveModulePublicationResult::Published {
             module_hash: candidate.module_hash(),
             administration_sequence: sequence,

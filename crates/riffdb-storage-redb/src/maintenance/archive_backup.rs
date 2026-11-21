@@ -48,15 +48,16 @@ impl RedbVerifiedArchiveBackup {
                 Ok((name, file))
             })
             .collect::<Result<Vec<_>, StorageError>>()?;
+        let (manifest, identity) = backup::validate_immutable_backup_metadata(path)?;
+        if !manifest.is_physically_restorable_by_current_binary() {
+            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+        }
+        verify_pinned_backup_files(&directory, &files, &manifest, &identity)?;
         let database = read_only_database(&files[1].1)?;
-        let (manifest, identity) = backup::validate_immutable_backup(path)?;
         // History stubs in the backup resolve from its own verified journal
         // and sealed extent artifacts (ADR-0263), for as long as it is read.
         let _history =
             crate::history_stub::HistoryResolver::register_backup(manifest.database_id(), path);
-        if !manifest.is_physically_restorable_by_current_binary() {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-        }
         backup::validate_readable_database_semantics(&database, &manifest)?;
         let read = database.begin_read().map_err(unavailable)?;
         let history =
@@ -101,8 +102,47 @@ impl RedbVerifiedArchiveBackup {
             fence_commit_timestamp,
             digest,
         };
-        value.verify()?;
+        value.verify_handles()?;
         Ok(value)
+    }
+
+    /// Opens and verifies a backup once, then immediately opens the archive
+    /// collector without re-hashing the just-verified backup artifacts.
+    pub fn open_and_open_archive_cancellable(
+        backup_path: &Path,
+        archive_path: &Path,
+        encryption: ArchiveEncryptionPostureV1,
+        cancellation: &std::sync::atomic::AtomicBool,
+    ) -> Result<(Self, RedbArchiveRepository), ArchiveConsumerErrorV1> {
+        let backup =
+            Self::open(backup_path).map_err(|_| ArchiveConsumerErrorV1::InvalidManifest)?;
+        backup.verify_handles_for_archive()?;
+        let repository = RedbArchiveRepository::open_cancellable(
+            archive_path,
+            backup.history.lineage(),
+            backup.history.tail(),
+            backup.digest,
+            encryption,
+            cancellation,
+        )?;
+        Ok((backup, repository))
+    }
+
+    /// Restore-only one-shot open: verifies the pinned backup handles without
+    /// re-hashing a backup that was just verified by [`Self::open`].
+    pub(in crate::maintenance) fn open_existing_archive_fresh(
+        &self,
+        path: &Path,
+        encryption: ArchiveEncryptionPostureV1,
+    ) -> Result<RedbArchiveRepository, ArchiveConsumerErrorV1> {
+        self.verify_handles_for_archive()?;
+        RedbArchiveRepository::open_existing(
+            path,
+            self.history.lineage(),
+            self.history.tail(),
+            self.digest,
+            encryption,
+        )
     }
 
     /// Returns the source receipt fence derived from the verified backup engine.
@@ -176,53 +216,68 @@ impl RedbVerifiedArchiveBackup {
         )
     }
 
-    /// Restore-only counterpart: never creates a missing archive or lock file.
-    pub(in crate::maintenance) fn open_existing_archive(
-        &self,
-        path: &Path,
-        encryption: ArchiveEncryptionPostureV1,
-    ) -> Result<RedbArchiveRepository, ArchiveConsumerErrorV1> {
-        self.verify().map_err(|error| match error.kind() {
+    fn verify_handles_for_archive(&self) -> Result<(), ArchiveConsumerErrorV1> {
+        self.verify_handles().map_err(|error| match error.kind() {
             StorageErrorKind::Unavailable => ArchiveConsumerErrorV1::SinkUnavailable,
             _ => ArchiveConsumerErrorV1::InvalidManifest,
-        })?;
-        RedbArchiveRepository::open_existing(
-            path,
-            self.history.lineage(),
-            self.history.tail(),
-            self.digest,
-            encryption,
-        )
+        })
     }
 
-    fn verify(&self) -> Result<(), StorageError> {
+    fn verify_handles(&self) -> Result<(), StorageError> {
         self.directory.verify()?;
         if self.manifest.checksums().len() + 1 != self.files.len() {
             return Err(corrupt());
         }
-        for (index, (name, file)) in self.files.iter().enumerate() {
-            let name = name.as_os_str();
-            if !self.directory.regular_file_matches(name, file)? {
-                return Err(corrupt());
-            }
-            let expected =
-                match std::num::NonZeroU32::new(u32::try_from(index).map_err(|_| corrupt())?) {
-                    None => self.identity.manifest_checksum().clone(),
-                    Some(ordinal) => backup::manifest_artifact_checksum(&self.manifest, ordinal)?,
-                };
-            let expected = &expected;
-            // A fresh capability-opened descriptor has its own offset; cloned
-            // descriptors would race concurrent verification reads.
-            let input = self.directory.open_file(name)?.into_std();
-            if !self.directory.regular_file_matches(name, &input)?
-                || &backup::sha256_reader(input)? != expected
-                || !self.directory.regular_file_matches(name, file)?
+        for (name, file) in &self.files {
+            if !self
+                .directory
+                .regular_file_matches(name.as_os_str(), file)?
             {
                 return Err(corrupt());
             }
         }
         self.directory.verify()
     }
+
+    fn verify(&self) -> Result<(), StorageError> {
+        verify_pinned_backup_files(&self.directory, &self.files, &self.manifest, &self.identity)
+    }
+}
+
+fn verify_pinned_backup_files(
+    directory: &PinnedDirectory,
+    files: &[(OsString, std::fs::File)],
+    manifest: &OfflineBackupManifestV1,
+    identity: &OfflineBackupManifestIdentityV1,
+) -> Result<(), StorageError> {
+    #[cfg(test)]
+    crate::backup::BACKUP_CONTENT_PASSES.with(|passes| passes.set(passes.get() + 1));
+    directory.verify()?;
+    if manifest.checksums().len() + 1 != files.len() {
+        return Err(corrupt());
+    }
+    for (index, (name, file)) in files.iter().enumerate() {
+        let name = name.as_os_str();
+        if !directory.regular_file_matches(name, file)? {
+            return Err(corrupt());
+        }
+        let expected = match std::num::NonZeroU32::new(u32::try_from(index).map_err(|_| corrupt())?)
+        {
+            None => identity.manifest_checksum().clone(),
+            Some(ordinal) => backup::manifest_artifact_checksum(manifest, ordinal)?,
+        };
+        let expected = &expected;
+        // A fresh capability-opened descriptor has its own offset; cloned
+        // descriptors would race concurrent verification reads.
+        let input = directory.open_file(name)?.into_std();
+        if !directory.regular_file_matches(name, &input)?
+            || &backup::sha256_reader(input)? != expected
+            || !directory.regular_file_matches(name, file)?
+        {
+            return Err(corrupt());
+        }
+    }
+    directory.verify()
 }
 
 const READ_ONLY_CACHE_BYTES: usize = 64 * 1024 * 1024;

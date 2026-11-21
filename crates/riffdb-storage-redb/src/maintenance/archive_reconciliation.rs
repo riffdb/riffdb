@@ -27,7 +27,7 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         let repository = backup
-            .open_existing_archive(archive, encryption)
+            .open_existing_archive_fresh(archive, encryption)
             .map_err(|error| match error {
                 riffdb_storage_api::ArchiveConsumerErrorV1::SinkUnavailable => {
                     storage_error(StorageErrorKind::Unavailable)
@@ -51,7 +51,7 @@ impl RedbMaintenanceStorage {
         let backup =
             crate::RedbVerifiedArchiveBackup::open(&self.named_backup_directory(backup_name))?;
         let repository = backup
-            .open_existing_archive(archive, encryption)
+            .open_existing_archive_fresh(archive, encryption)
             .map_err(|error| match error {
                 riffdb_storage_api::ArchiveConsumerErrorV1::SinkUnavailable => {
                     storage_error(StorageErrorKind::Unavailable)

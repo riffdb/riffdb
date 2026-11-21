@@ -837,6 +837,17 @@ pub(crate) fn decode_vector_evidence_key(
     Ok((key, field))
 }
 
+pub(crate) fn encode_vector_observation_lineage_prefix(
+    lineage: &ContractLineage,
+) -> Result<Vec<u8>, PhysicalKeyError> {
+    let lineage = lineage.as_bytes();
+    let lineage_len = u16::try_from(lineage.len()).map_err(|_| PhysicalKeyError::InvalidLength)?;
+    let mut encoded = Vec::with_capacity(2 + lineage.len());
+    encoded.extend_from_slice(&lineage_len.to_be_bytes());
+    encoded.extend_from_slice(lineage);
+    Ok(encoded)
+}
+
 pub(crate) fn encode_vector_observation_key(
     target: &VectorObservationTargetV1,
 ) -> Result<Vec<u8>, PhysicalKeyError> {

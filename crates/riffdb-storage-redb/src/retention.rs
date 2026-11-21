@@ -421,20 +421,21 @@ impl RedbOfflineRetention {
             self.after_commit(RedbTestOperation::RetentionPruneCheckpointDelete)?;
         }
 
-        loop {
-            let transaction = database.begin_read().map_err(transaction_error)?;
-            let current = load_watermark(&transaction)?
-                .map(|w| w.watermark_sequence())
-                .unwrap_or(0);
-            if current >= target_inclusive {
-                break;
-            }
-            let holds = load_holds(&transaction)?;
+        let initial_read = database.begin_read().map_err(transaction_error)?;
+        let initial_current = load_watermark(&initial_read)?
+            .map(|w| w.watermark_sequence())
+            .unwrap_or(0);
+        if initial_current < target_inclusive {
+            // Offline retention prune holds exclusive ownership over the
+            // database and derived projection store for the entire operation,
+            // so holds, fencing inputs, incarnation, and segment-aligned
+            // ceiling are invariant across subrange batches.
+            let holds = load_holds(&initial_read)?;
             let derived_read = derived
                 .as_ref()
                 .map(|database| database.begin_read().map_err(transaction_error))
                 .transpose()?;
-            let fencing = collect_fencing_inputs(&transaction, derived_read.as_ref(), &holds)?;
+            let fencing = collect_fencing_inputs(&initial_read, derived_read.as_ref(), &holds)?;
             let (max_perm, _) = compute_max_permissible_watermark(&fencing);
             let Some(max_perm) = max_perm else {
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
@@ -442,109 +443,120 @@ impl RedbOfflineRetention {
             if target_inclusive > max_perm {
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
-            let incarnation = load_history_incarnation(&transaction)?;
-            let first = current.saturating_add(1);
-            if first > target_inclusive {
-                break;
-            }
+            let incarnation = load_history_incarnation(&initial_read)?;
             let ceiling = align_prune_ceiling_down_to_segment_boundary(
-                &transaction,
+                &initial_read,
                 target_inclusive.min(max_perm),
             )?;
-            if current >= ceiling {
-                break;
-            }
-            let raw_last = first
-                .saturating_add(RETENTION_PRUNE_SUBRANGE_SEQUENCES.saturating_sub(1))
-                .min(ceiling);
-            let last =
-                align_prune_subrange_to_segment_boundary(&transaction, first, raw_last, ceiling)?;
-            if last < first {
-                break;
-            }
-            let previous_hash = load_last_tombstone_hash(&transaction)?;
-            drop(transaction);
+            let durable_head = fencing
+                .durable_application_head
+                .and_then(CommitSequence::new);
+            drop(initial_read);
 
-            let mut write = WriteTransaction::from_drained(
-                begin_durable_write(database)?,
-                riffdb_storage_api::ChangelogAttributionV3::RetentionPrune,
-            )?;
-            let (content_digest, counts) = digest_and_count_range(&write, first, last)?;
-            // Pre-delete verification: the fencing head guarantees every
-            // sequence in [first, last] committed, so exactly one commit row
-            // per sequence must be present. A shortfall is pre-existing
-            // corruption — refuse rather than launder it into "verified
-            // pruned" (fail toward NOT deleting).
-            let range_size = last
-                .checked_sub(first)
-                .and_then(|span| span.checked_add(1))
-                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-            if counts.commits != range_size {
-                return Err(storage_error(StorageErrorKind::CorruptData));
-            }
-            materialize_retained_command_views(&write, first, last)?;
-            delete_event_routes_for_range(&write, first, last)?;
-            rewrite_pruned_command_segments(&mut write, first, last)?;
-            delete_event_keyed_range(&write, EVENTS, first, last)?;
-            delete_event_keyed_range(&write, OUTBOX, first, last)?;
-            delete_event_keyed_range(&write, OUTBOX_STATUS, first, last)?;
+            let mut current = initial_current;
+            while current < target_inclusive && current < ceiling {
+                let first = current.saturating_add(1);
+                if first > target_inclusive {
+                    break;
+                }
+                let raw_last = first
+                    .saturating_add(RETENTION_PRUNE_SUBRANGE_SEQUENCES.saturating_sub(1))
+                    .min(ceiling);
+                let (last, previous_hash) = {
+                    let transaction = database.begin_read().map_err(transaction_error)?;
+                    let last = align_prune_subrange_to_segment_boundary(
+                        &transaction,
+                        first,
+                        raw_last,
+                        ceiling,
+                    )?;
+                    let previous_hash = load_last_tombstone_hash(&transaction)?;
+                    (last, previous_hash)
+                };
+                if last < first {
+                    break;
+                }
 
-            let prev = match previous_hash {
-                Some(hash) => Some(hash),
-                None if first == 1 => Some(history_tombstone_chain_root(chain_root_digest)),
-                None => return Err(storage_error(StorageErrorKind::InvariantViolation)),
-            };
-            let tombstone = StoredHistoryTombstoneV1::new(
-                first,
-                last,
-                counts.commits,
-                counts.events,
-                counts.outbox,
-                counts.outbox_status,
-                content_digest,
-                prev,
-                incarnation,
-            )
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-            {
-                let mut tombstones = write.open_table(HISTORY_TOMBSTONES).map_err(table_error)?;
-                let key = encode_application_sequence_key(
-                    CommitSequence::new(first)
-                        .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?,
-                );
-                let encoded =
-                    encode_history_tombstone_v1(&tombstone).map_err(crate::error::codec_error)?;
-                tombstones
-                    .insert(key.as_slice(), encoded.as_bytes())
-                    .map_err(precommit_storage_error)?;
-            }
-            {
-                let mut meta = write.open_table(META).map_err(table_error)?;
-                let watermark =
-                    StoredRetentionWatermarkV1::new(last, incarnation, Some(chain_root_digest))
-                        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-                let encoded =
-                    encode_retention_watermark_v1(&watermark).map_err(crate::error::codec_error)?;
-                meta.insert(META_RETENTION_WATERMARK, encoded.as_bytes())
-                    .map_err(precommit_storage_error)?;
-            }
-            if let (Some(derived_read), Some(max_seq)) = (
-                derived_read.as_ref(),
-                fencing
-                    .durable_application_head
-                    .and_then(CommitSequence::new),
-            ) {
-                write.flush_derived_projection_checkpoints(derived_read, max_seq, true)?;
+                let mut write = WriteTransaction::from_drained(
+                    begin_durable_write(database)?,
+                    riffdb_storage_api::ChangelogAttributionV3::RetentionPrune,
+                )?;
+                let (content_digest, counts) = digest_and_count_range(&write, first, last)?;
+                // Pre-delete verification: the fencing head guarantees every
+                // sequence in [first, last] committed, so exactly one commit row
+                // per sequence must be present. A shortfall is pre-existing
+                // corruption — refuse rather than launder it into "verified
+                // pruned" (fail toward NOT deleting).
+                let range_size = last
+                    .checked_sub(first)
+                    .and_then(|span| span.checked_add(1))
+                    .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+                if counts.commits != range_size {
+                    return Err(storage_error(StorageErrorKind::CorruptData));
+                }
+                materialize_retained_command_views(&write, first, last)?;
+                delete_event_routes_for_range(&write, first, last)?;
+                rewrite_pruned_command_segments(&mut write, first, last)?;
+                delete_event_keyed_range(&write, EVENTS, first, last)?;
+                delete_event_keyed_range(&write, OUTBOX, first, last)?;
+                delete_event_keyed_range(&write, OUTBOX_STATUS, first, last)?;
+
+                let prev = match previous_hash {
+                    Some(hash) => Some(hash),
+                    None if first == 1 => Some(history_tombstone_chain_root(chain_root_digest)),
+                    None => return Err(storage_error(StorageErrorKind::InvariantViolation)),
+                };
+                let tombstone = StoredHistoryTombstoneV1::new(
+                    first,
+                    last,
+                    counts.commits,
+                    counts.events,
+                    counts.outbox,
+                    counts.outbox_status,
+                    content_digest,
+                    prev,
+                    incarnation,
+                )
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+                {
+                    let mut tombstones =
+                        write.open_table(HISTORY_TOMBSTONES).map_err(table_error)?;
+                    let key = encode_application_sequence_key(
+                        CommitSequence::new(first)
+                            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?,
+                    );
+                    let encoded = encode_history_tombstone_v1(&tombstone)
+                        .map_err(crate::error::codec_error)?;
+                    tombstones
+                        .insert(key.as_slice(), encoded.as_bytes())
+                        .map_err(precommit_storage_error)?;
+                }
+                {
+                    let mut meta = write.open_table(META).map_err(table_error)?;
+                    let watermark =
+                        StoredRetentionWatermarkV1::new(last, incarnation, Some(chain_root_digest))
+                            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+                    let encoded = encode_retention_watermark_v1(&watermark)
+                        .map_err(crate::error::codec_error)?;
+                    meta.insert(META_RETENTION_WATERMARK, encoded.as_bytes())
+                        .map_err(precommit_storage_error)?;
+                }
+                if let (Some(derived_read), Some(max_seq)) = (derived_read.as_ref(), durable_head) {
+                    write.flush_derived_projection_checkpoints(derived_read, max_seq, true)?;
+                }
+                self.before_commit(RedbTestOperation::RetentionPruneSubrange)?;
+                let write = write.finish()?;
+                #[cfg(test)]
+                prune_crash_edge("subrange-staged");
+                write.commit(&store.shared)?;
+                #[cfg(test)]
+                prune_crash_edge("subrange-committed");
+                self.after_commit(RedbTestOperation::RetentionPruneSubrange)?;
+                current = last;
             }
             drop(derived_read);
-            self.before_commit(RedbTestOperation::RetentionPruneSubrange)?;
-            let write = write.finish()?;
-            #[cfg(test)]
-            prune_crash_edge("subrange-staged");
-            write.commit(&store.shared)?;
-            #[cfg(test)]
-            prune_crash_edge("subrange-committed");
-            self.after_commit(RedbTestOperation::RetentionPruneSubrange)?;
+        } else {
+            drop(initial_read);
         }
         // The RedbStore remains the sole owner for the entire prune. Its
         // preparation borrow ends after the final write above.
@@ -1262,6 +1274,29 @@ pub(crate) fn min_projection_durable_frontier(
 
 /// Lowest commit sequence carrying an undelivered outbox intent, minus one.
 ///
+fn is_outbox_event_delivered(
+    statuses: &redb::ReadOnlyTable<&[u8], &[u8]>,
+    event_id: riffdb_types::EventId,
+) -> Result<bool, StorageError> {
+    let key = event_id.to_be_bytes();
+    match statuses
+        .get(key.as_slice())
+        .map_err(precommit_storage_error)?
+    {
+        None => Ok(false),
+        Some(value) => {
+            let status: StoredOutboxStatusV1 = codec::decode_outbox_status_v1(value.value())
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+                .into_parts()
+                .0;
+            Ok(matches!(
+                status.state(),
+                riffdb_storage_api::OutboxDeliveryStateV1::Delivered { .. }
+            ))
+        }
+    }
+}
+
 /// Canonical undelivered semantics (matching the recovery scan in
 /// `derived.rs::scan_undelivered_outbox_statuses`): iterate OUTBOX intents;
 /// an intent with an ABSENT status row is undelivered (the initial state), and
@@ -1274,7 +1309,30 @@ fn undelivered_outbox_low_water(
     let intents = transaction.open_table(OUTBOX).map_err(table_error)?;
     let statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
     let commits = transaction.open_table(COMMITS).map_err(table_error)?;
-    let mut event_ids = BTreeSet::new();
+    let mut min_undelivered: Option<u64> = None;
+    let mut prev_segment_max_seq: u64 = 0;
+    let mut segment_seen = BTreeSet::new();
+    let mut record_segment_events = |events: &[riffdb_types::EventId]| -> Result<(), StorageError> {
+        segment_seen.clear();
+        let mut segment_max_seq = prev_segment_max_seq;
+        for &event_id in events {
+            let seq = event_id.commit_sequence().get();
+            if seq <= prev_segment_max_seq || !segment_seen.insert(event_id) {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            if seq > segment_max_seq {
+                segment_max_seq = seq;
+            }
+            let candidate = seq.saturating_sub(1);
+            if min_undelivered.is_none_or(|current| candidate < current)
+                && !is_outbox_event_delivered(&statuses, event_id)?
+            {
+                min_undelivered = Some(candidate);
+            }
+        }
+        prev_segment_max_seq = segment_max_seq;
+        Ok(())
+    };
     #[cfg(all(unix, not(test)))]
     {
         const BATCH_ROWS: usize = 2048;
@@ -1282,9 +1340,11 @@ fn undelivered_outbox_low_water(
         let mut batch_bytes: Vec<u8> = Vec::with_capacity(8 * 1024 * 1024);
         let mut batch_ranges: Vec<(usize, usize)> = Vec::with_capacity(BATCH_ROWS);
         let mut iter = commits.iter().map_err(precommit_storage_error)?;
+        let mut stub_events = Vec::new();
         loop {
             batch_bytes.clear();
             batch_ranges.clear();
+            let mut deferred_stub_events: Option<Vec<riffdb_types::EventId>> = None;
             while batch_ranges.len() < BATCH_ROWS && batch_bytes.len() < BATCH_MAX_BYTES {
                 let Some(entry) = iter.next() else {
                     break;
@@ -1294,12 +1354,17 @@ fn undelivered_outbox_low_water(
                 if crate::history_stub::HistoryStub::decode(val_bytes)?.is_some() {
                     match crate::history_stub::decode_segment_value(val_bytes) {
                         Ok(segment) => {
+                            stub_events.clear();
                             for command in segment.value().commands() {
                                 for event in command.events() {
-                                    if !event_ids.insert(event.event_id()) {
-                                        return Err(storage_error(StorageErrorKind::CorruptData));
-                                    }
+                                    stub_events.push(event.event_id());
                                 }
+                            }
+                            if batch_ranges.is_empty() {
+                                record_segment_events(&stub_events)?;
+                            } else {
+                                deferred_stub_events = Some(std::mem::take(&mut stub_events));
+                                break;
                             }
                         }
                         Err(error)
@@ -1314,29 +1379,31 @@ fn undelivered_outbox_low_water(
                     batch_ranges.push((start, end));
                 }
             }
-            if batch_ranges.is_empty() {
+            if batch_ranges.is_empty() && deferred_stub_events.is_none() {
                 break;
             }
             if batch_ranges.len() >= 64 {
                 let bytes_ref = batch_bytes.as_slice();
                 let chunk_size = batch_ranges.len().div_ceil(8).max(16);
                 let chunks: Vec<&[(usize, usize)]> = batch_ranges.chunks(chunk_size).collect();
-                let mut results: Vec<Result<Vec<riffdb_types::EventId>, StorageError>> =
+                let mut results: Vec<Result<Vec<Vec<riffdb_types::EventId>>, StorageError>> =
                     (0..chunks.len()).map(|_| Ok(Vec::new())).collect();
                 std::thread::scope(|scope| {
                     for (chunk, out_slot) in chunks.into_iter().zip(&mut results) {
                         scope.spawn(move || {
-                            let mut chunk_events = Vec::with_capacity(chunk.len());
+                            let mut chunk_segments = Vec::with_capacity(chunk.len());
                             for &(start, end) in chunk {
                                 match riffdb_storage_api::decode_command_segment_v1(
                                     &bytes_ref[start..end],
                                 ) {
                                     Ok(segment) => {
+                                        let mut seg_events = Vec::new();
                                         for command in segment.value().commands() {
                                             for event in command.events() {
-                                                chunk_events.push(event.event_id());
+                                                seg_events.push(event.event_id());
                                             }
                                         }
+                                        chunk_segments.push(seg_events);
                                     }
                                     Err(error)
                                         if error.kind()
@@ -1347,28 +1414,27 @@ fn undelivered_outbox_low_water(
                                     }
                                 }
                             }
-                            *out_slot = Ok(chunk_events);
+                            *out_slot = Ok(chunk_segments);
                         });
                     }
                 });
                 for res in results {
-                    for event_id in res? {
-                        if !event_ids.insert(event_id) {
-                            return Err(storage_error(StorageErrorKind::CorruptData));
-                        }
+                    for seg_events in res? {
+                        record_segment_events(&seg_events)?;
                     }
                 }
             } else {
+                let mut seg_events = Vec::new();
                 for &(start, end) in &batch_ranges {
                     match riffdb_storage_api::decode_command_segment_v1(&batch_bytes[start..end]) {
                         Ok(segment) => {
+                            seg_events.clear();
                             for command in segment.value().commands() {
                                 for event in command.events() {
-                                    if !event_ids.insert(event.event_id()) {
-                                        return Err(storage_error(StorageErrorKind::CorruptData));
-                                    }
+                                    seg_events.push(event.event_id());
                                 }
                             }
+                            record_segment_events(&seg_events)?;
                         }
                         Err(error)
                             if error.kind()
@@ -1377,58 +1443,48 @@ fn undelivered_outbox_low_water(
                     }
                 }
             }
+            if let Some(events) = deferred_stub_events {
+                record_segment_events(&events)?;
+            }
         }
     }
     #[cfg(not(all(unix, not(test))))]
-    for entry in commits.iter().map_err(precommit_storage_error)? {
-        let (_, value) = entry.map_err(precommit_storage_error)?;
-        match crate::history_stub::decode_segment_value(value.value()) {
-            Ok(segment) => {
-                for command in segment.value().commands() {
-                    for event in command.events() {
-                        if !event_ids.insert(event.event_id()) {
-                            return Err(storage_error(StorageErrorKind::CorruptData));
+    {
+        let mut seg_events = Vec::new();
+        for entry in commits.iter().map_err(precommit_storage_error)? {
+            let (_, value) = entry.map_err(precommit_storage_error)?;
+            match crate::history_stub::decode_segment_value(value.value()) {
+                Ok(segment) => {
+                    seg_events.clear();
+                    for command in segment.value().commands() {
+                        for event in command.events() {
+                            seg_events.push(event.event_id());
                         }
                     }
+                    record_segment_events(&seg_events)?;
                 }
+                Err(error)
+                    if error.kind()
+                        == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType => {}
+                Err(error) => return Err(crate::error::codec_error(error)),
             }
-            Err(error)
-                if error.kind()
-                    == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType => {}
-            Err(error) => return Err(crate::error::codec_error(error)),
         }
     }
     for entry in intents.iter().map_err(precommit_storage_error)? {
         let (key, _) = entry.map_err(precommit_storage_error)?;
         let event_id = decode_event_key(key.value())
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        event_ids.insert(event_id);
-    }
-    for event_id in event_ids {
-        let key = event_id.to_be_bytes();
-        let delivered = match statuses
-            .get(key.as_slice())
-            .map_err(precommit_storage_error)?
-        {
-            None => false,
-            Some(value) => {
-                let status: StoredOutboxStatusV1 = codec::decode_outbox_status_v1(value.value())
-                    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
-                    .into_parts()
-                    .0;
-                matches!(
-                    status.state(),
-                    riffdb_storage_api::OutboxDeliveryStateV1::Delivered { .. }
-                )
-            }
-        };
-        if !delivered {
-            // Intents iterate in ascending (sequence, index) order, so the
-            // first undelivered intent carries the minimum sequence.
-            return Ok(Some(event_id.commit_sequence().get().saturating_sub(1)));
+        let candidate = event_id.commit_sequence().get().saturating_sub(1);
+        if min_undelivered.is_some_and(|current| candidate >= current) {
+            // OUTBOX iterates in ascending (sequence, index) order, so no
+            // remaining intent can produce a lower undelivered sequence.
+            break;
+        }
+        if !is_outbox_event_delivered(&statuses, event_id)? {
+            return Ok(Some(candidate));
         }
     }
-    Ok(None)
+    Ok(min_undelivered)
 }
 
 fn staged_migration_frozen_frontier(
@@ -1886,7 +1942,27 @@ fn rewrite_pruned_command_segments(
     let mut replacements = Vec::new();
     let mut budget = RetainedPrunePlanBudget::default();
     let mut rewritten_predecessor = None;
-    for entry in table.iter().map_err(precommit_storage_error)? {
+    let start_key = match CommitSequence::new(first) {
+        Some(first_seq) => {
+            let first_key = encode_application_sequence_key(first_seq);
+            match table
+                .range::<&[u8]>(..=first_key.as_slice())
+                .map_err(precommit_storage_error)?
+                .next_back()
+            {
+                Some(entry) => {
+                    let (key, _) = entry.map_err(precommit_storage_error)?;
+                    key.value().to_vec()
+                }
+                None => first_key.to_vec(),
+            }
+        }
+        None => Vec::new(),
+    };
+    for entry in table
+        .range::<&[u8]>(start_key.as_slice()..)
+        .map_err(precommit_storage_error)?
+    {
         let (key, value) = entry.map_err(precommit_storage_error)?;
         let physical_sequence = decode_application_sequence_key(key.value())
             .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;

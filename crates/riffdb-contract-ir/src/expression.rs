@@ -354,12 +354,13 @@ impl ExpressionArena {
             return Err(IrValidationError::InvalidReference { kind: "expression" });
         }
         let mut result = ExpressionDependencies::default();
-        let mut visited = BTreeSet::new();
+        let mut visited = vec![false; target + 1];
         let mut stack = vec![target];
         while let Some(index) = stack.pop() {
-            if !visited.insert(index) {
+            if visited[index] {
                 continue;
             }
+            visited[index] = true;
             let kind =
                 kind_at(index).ok_or(IrValidationError::InvalidReference { kind: "expression" })?;
             match kind {

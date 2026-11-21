@@ -310,10 +310,12 @@ impl CommandPlan {
         validate_instruction_stream(
             &expressions,
             &instructions,
+            None,
             &bindings,
             &outcomes,
             success_outcome,
             contract_schema,
+            None,
             (!decisions.is_empty()).then_some(&no_common_completion),
         )?;
         validate_root_validation_expression_uses(
@@ -431,20 +433,11 @@ impl CommandPlan {
                 contract_schema,
             )?;
         }
-        let relationship_checks = derive_relationship_checks(
-            &expressions,
-            &bindings,
-            &instructions,
-            &decisions,
-            contract_schema,
-        )?;
-        let unique_conflicts = derive_unique_conflicts(
-            &expressions,
-            &bindings,
-            &instructions,
-            &decisions,
-            contract_schema,
-        )?;
+        let effect_paths = collect_command_effect_paths(&bindings, &instructions, &decisions);
+        let relationship_checks =
+            derive_relationship_checks(&expressions, &bindings, &effect_paths, contract_schema)?;
+        let unique_conflicts =
+            derive_unique_conflicts(&expressions, &bindings, &effect_paths, contract_schema)?;
         if let Some(expansion) = collection_expansion.as_ref() {
             validate_collection_conflict_instances(
                 expansion,

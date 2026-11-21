@@ -2924,17 +2924,17 @@ fn validate_command_decisions(
                             }
                         }
                     }
-                    let mut stream = instructions.clone();
-                    stream.push(Instruction::Return(success.clone()));
                     let mut completion = allowed_locals;
                     completion.insert(decision.binding());
                     validate_instruction_stream(
                         arena,
-                        &stream,
+                        instructions,
+                        Some(&success),
                         bindings,
                         outcomes,
                         success_outcome,
                         schema,
+                        Some(&initial_fields),
                         Some(&completion),
                     )?;
                 }
@@ -4783,13 +4783,11 @@ fn collect_command_effect_paths<'a>(
 fn derive_relationship_checks(
     expressions: &ExpressionArena,
     bindings: &[BindingPlan],
-    instructions: &[Instruction],
-    decisions: &[CommandDecisionPlanV1],
+    paths: &[CommandEffectPath<'_>],
     schema: &SchemaIr,
 ) -> Result<Vec<RelationshipCheckPlan>, IrValidationError> {
-    let paths = collect_command_effect_paths(bindings, instructions, decisions);
     let mut checks = Vec::new();
-    for path in &paths {
+    for path in paths {
         for source_binding in bindings.iter().filter(|binding| {
             path.active_bindings.contains(&binding.id())
                 && matches!(
@@ -4941,13 +4939,11 @@ fn derive_delete_checks(
 fn derive_unique_conflicts(
     expressions: &ExpressionArena,
     bindings: &[BindingPlan],
-    instructions: &[Instruction],
-    decisions: &[CommandDecisionPlanV1],
+    paths: &[CommandEffectPath<'_>],
     schema: &SchemaIr,
 ) -> Result<Vec<UniqueConflictPlan>, IrValidationError> {
-    let paths = collect_command_effect_paths(bindings, instructions, decisions);
     let mut conflicts = Vec::new();
-    for path in &paths {
+    for path in paths {
         for binding in bindings.iter().filter(|binding| {
             path.active_bindings.contains(&binding.id())
                 && matches!(
@@ -6736,17 +6732,29 @@ fn expression_tuples_equal(
     Ok(true)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "borrowing trailing return and precomputed initial fields avoids cloning decision arms"
+)]
 fn validate_instruction_stream(
     arena: &ExpressionArena,
     instructions: &[Instruction],
+    trailing_return: Option<&OutcomeConstruction>,
     bindings: &[BindingPlan],
     outcomes: &[OutcomeSchema],
     success_outcome: OutcomeId,
     schema: &SchemaIr,
+    precomputed_initial_fields: Option<&[BTreeSet<FieldId>]>,
     completion_bindings: Option<&BTreeSet<BindingId>>,
 ) -> Result<(), IrValidationError> {
-    if !matches!(instructions.last(), Some(Instruction::Return(value)) if value.outcome_id == success_outcome)
-    {
+    let terminal_return = match trailing_return {
+        Some(outcome) => outcome.outcome_id == success_outcome,
+        None => matches!(
+            instructions.last(),
+            Some(Instruction::Return(value)) if value.outcome_id == success_outcome
+        ),
+    };
+    if !terminal_return {
         return Err(IrValidationError::InvalidInstructionStream {
             reason: "exactly one success return must be last",
         });
@@ -6754,43 +6762,48 @@ fn validate_instruction_stream(
     let mut effect_seen = false;
     let mut requirement_index = 0u32;
     let mut assigned = BTreeSet::new();
-    let mut initialized = bindings
-        .iter()
-        .map(|binding| {
-            let entity = schema
-                .entity(binding.entity_type)
-                .expect("validated binding entity");
-            if matches!(
-                binding.mode,
-                BindingMode::Create | BindingMode::InitOrMutate | BindingMode::ObserveOrInitialize
-            ) {
-                let mut fields = entity
-                    .record()
-                    .fields()
-                    .iter()
-                    .filter(|field| {
-                        entity.primary_key_fields().contains(&field.id())
-                            || field.value_type().is_optional()
-                    })
-                    .map(FieldSchema::id)
-                    .collect::<BTreeSet<_>>();
-                fields.extend(
-                    binding
-                        .initializer()
+    let mut initialized = match precomputed_initial_fields {
+        Some(fields) => fields.to_vec(),
+        None => bindings
+            .iter()
+            .map(|binding| {
+                let entity = schema
+                    .entity(binding.entity_type)
+                    .expect("validated binding entity");
+                if matches!(
+                    binding.mode,
+                    BindingMode::Create
+                        | BindingMode::InitOrMutate
+                        | BindingMode::ObserveOrInitialize
+                ) {
+                    let mut fields = entity
+                        .record()
+                        .fields()
                         .iter()
-                        .map(|initialized| initialized.field_id()),
-                );
-                fields
-            } else {
-                entity
-                    .record()
-                    .fields()
-                    .iter()
-                    .map(FieldSchema::id)
-                    .collect::<BTreeSet<_>>()
-            }
-        })
-        .collect::<Vec<_>>();
+                        .filter(|field| {
+                            entity.primary_key_fields().contains(&field.id())
+                                || field.value_type().is_optional()
+                        })
+                        .map(FieldSchema::id)
+                        .collect::<BTreeSet<_>>();
+                    fields.extend(
+                        binding
+                            .initializer()
+                            .iter()
+                            .map(|initialized| initialized.field_id()),
+                    );
+                    fields
+                } else {
+                    entity
+                        .record()
+                        .fields()
+                        .iter()
+                        .map(FieldSchema::id)
+                        .collect::<BTreeSet<_>>()
+                }
+            })
+            .collect::<Vec<_>>(),
+    };
     for (position, instruction) in instructions.iter().enumerate() {
         match instruction {
             Instruction::Require {
@@ -7211,6 +7224,14 @@ fn validate_instruction_stream(
                 }
             }
             Instruction::Return(outcome) => {
+                if trailing_return.is_some()
+                    || position + 1 != instructions.len()
+                    || outcome.outcome_id != success_outcome
+                {
+                    return Err(IrValidationError::InvalidInstructionStream {
+                        reason: "return is not the unique terminal success",
+                    });
+                }
                 for field in &outcome.payload.fields {
                     ensure_initialized_reads(
                         arena,
@@ -7220,12 +7241,12 @@ fn validate_instruction_stream(
                         &initialized,
                     )?;
                 }
-                if position + 1 != instructions.len() || outcome.outcome_id != success_outcome {
-                    return Err(IrValidationError::InvalidInstructionStream {
-                        reason: "return is not the unique terminal success",
-                    });
-                }
             }
+        }
+    }
+    if let Some(outcome) = trailing_return {
+        for field in &outcome.payload.fields {
+            ensure_initialized_reads(arena, field.expression, bindings, schema, &initialized)?;
         }
     }
     for binding in bindings.iter().filter(|binding| {

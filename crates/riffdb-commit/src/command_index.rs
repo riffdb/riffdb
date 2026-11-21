@@ -1824,14 +1824,10 @@ fn derive_grammar_v1_indexes(
                 insert_generation(index, &old_values, command_partition, &mut builder)?;
                 continue;
             }
-            let is_unique = bundle
-                .schema()
-                .unique_keys()
-                .iter()
-                .any(|unique| unique.index_id() == index.id());
-            let index_layout_epoch =
-                riffdb_contract_ir::compute_index_layout_epoch_v1(bundle.schema(), entity, index)
-                    .map_err(|_| CommandIndexError::internal_defect())?;
+            let is_unique = active_validated.is_unique_index(index.id());
+            let index_layout_epoch = active_validated
+                .index_layout_epoch(index.id())
+                .ok_or_else(CommandIndexError::internal_defect)?;
             let index_schema_binding = riffdb_storage_api::DurableIndexSchemaBindingV1::new(
                 schema_binding.lineage().clone(),
                 entity.id(),

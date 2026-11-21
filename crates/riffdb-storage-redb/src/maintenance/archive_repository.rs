@@ -45,10 +45,6 @@ pub struct RedbArchiveRepository {
 struct ReadPair {
     manifest: ArchiveManifestV1,
     bytes: Vec<u8>,
-    frame_file: File,
-    manifest_file: File,
-    frame_name: String,
-    manifest_name: String,
 }
 
 /// A read-only borrow of the exclusively owned archive. Each step validates one
@@ -334,16 +330,15 @@ impl RedbArchiveRepository {
         if let Some((head, current_file)) = selected {
             self.check_binding(&head)?;
             let mut previous = None;
+            let mut frame_buf = Vec::new();
             loop {
                 cancelled(cancellation)?;
                 self.verify()?;
-                let pair = self.read_pair(previous.as_ref(), head)?;
-                self.sync_retained(&pair.frame_name, &pair.frame_file)?;
-                self.sync_retained(&pair.manifest_name, &pair.manifest_file)?;
-                if pair.manifest == head {
+                let manifest = self.verify_pair_into(previous.as_ref(), head, &mut frame_buf)?;
+                if manifest == head {
                     break;
                 }
-                previous = Some(pair.manifest);
+                previous = Some(manifest);
             }
             cancelled(cancellation)?;
             self.sync_retained(CURRENT, &current_file)?;
@@ -358,11 +353,12 @@ impl RedbArchiveRepository {
         self.verify()
     }
 
-    fn read_pair(
+    fn verify_pair_into(
         &self,
         previous: Option<&ArchiveManifestV1>,
         head: ArchiveManifestV1,
-    ) -> Result<ReadPair, Error> {
+        frame_buf: &mut Vec<u8>,
+    ) -> Result<ArchiveManifestV1, Error> {
         let before = previous.map_or(self.backup_fence, ArchiveManifestV1::covered);
         let (frame_name, manifest_name) = names(before)?;
         let (manifest_bytes, manifest_file) =
@@ -377,16 +373,38 @@ impl RedbArchiveRepository {
         if manifest.covered().sequence() == head.covered().sequence() && manifest != head {
             return Err(Error::InvalidManifest);
         }
-        let (bytes, frame_file) = self.read_required(&frame_name, MAX_CHANGELOG_FRAME_BYTES)?;
+        let frame_file =
+            self.read_required_into(&frame_name, MAX_CHANGELOG_FRAME_BYTES, frame_buf)?;
+        manifest.verify_frame(frame_buf)?;
+        // Historical pairs reachable from CURRENT were already fsynced before
+        // CURRENT advanced; verify pinned handle identity without 2N fsyncs.
+        self.verify_retained(&frame_name, &frame_file)?;
+        self.verify_retained(&manifest_name, &manifest_file)?;
+        Ok(manifest)
+    }
+
+    fn read_pair(
+        &self,
+        previous: Option<&ArchiveManifestV1>,
+        head: ArchiveManifestV1,
+    ) -> Result<ReadPair, Error> {
+        let before = previous.map_or(self.backup_fence, ArchiveManifestV1::covered);
+        let (frame_name, manifest_name) = names(before)?;
+        let (manifest_bytes, _manifest_file) =
+            self.read_required(&manifest_name, ARCHIVE_MANIFEST_V1_BYTES)?;
+        let manifest = ArchiveManifestV1::decode(&manifest_bytes)?;
+        self.check_binding(&manifest)?;
+        manifest.verify_predecessor(previous)?;
+        if manifest.before() != before || manifest.covered().sequence() > head.covered().sequence()
+        {
+            return Err(Error::InvalidPosition);
+        }
+        if manifest.covered().sequence() == head.covered().sequence() && manifest != head {
+            return Err(Error::InvalidManifest);
+        }
+        let (bytes, _frame_file) = self.read_required(&frame_name, MAX_CHANGELOG_FRAME_BYTES)?;
         manifest.verify_frame(&bytes)?;
-        Ok(ReadPair {
-            manifest,
-            bytes,
-            frame_file,
-            manifest_file,
-            frame_name,
-            manifest_name,
-        })
+        Ok(ReadPair { manifest, bytes })
     }
 
     fn read_current(&self) -> Result<Option<(ArchiveManifestV1, File)>, Error> {
@@ -427,6 +445,47 @@ impl RedbArchiveRepository {
         }
         Ok(Some((bytes, file)))
     }
+    fn read_required_into(
+        &self,
+        name: &str,
+        maximum: usize,
+        bytes: &mut Vec<u8>,
+    ) -> Result<File, Error> {
+        let Some(length) = self
+            .directory
+            .regular_file_length(OsStr::new(name))
+            .map_err(storage)?
+        else {
+            return Err(Error::InvalidManifest);
+        };
+        if length > maximum as u64 {
+            return Err(Error::InvalidManifest);
+        }
+        let mut file = self
+            .directory
+            .open_file(OsStr::new(name))
+            .map_err(storage)?
+            .into_std();
+        bytes.clear();
+        let target_len = length as usize;
+        if bytes.capacity() < target_len {
+            bytes.reserve(target_len - bytes.len());
+        }
+        (&mut file)
+            .take(maximum as u64 + 1)
+            .read_to_end(bytes)
+            .map_err(io)?;
+        if bytes.len() as u64 != length
+            || !self
+                .directory
+                .regular_file_matches(OsStr::new(name), &file)
+                .map_err(storage)?
+        {
+            return Err(Error::InvalidManifest);
+        }
+        Ok(file)
+    }
+
     fn read_required(&self, name: &str, maximum: usize) -> Result<(Vec<u8>, File), Error> {
         self.read_optional(name, maximum)?
             .ok_or(Error::InvalidManifest)

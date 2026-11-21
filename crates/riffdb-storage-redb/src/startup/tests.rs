@@ -4386,18 +4386,17 @@ fn historical_plan_retained_shape(entity_rows: u64) -> (usize, usize) {
     write.commit().expect("commit plan-shape fixture");
     let transaction = store.shared.database.begin_read().expect("read plan shape");
     let plan = build_historical_evidence_plan(&transaction, &inputs_at(70), None).expect("plan");
-    (plan.persisted_groups.len(), plan.retained_bytes)
+    (plan.prefix_entries.len(), plan.retained_bytes)
 }
 
 #[test]
 fn historical_plan_memory_does_not_scale_with_live_row_count() {
     let small = historical_plan_retained_shape(2);
     let large = historical_plan_retained_shape(50_000);
-    assert_eq!(small.0, 2, "one group per entity type");
-    assert_eq!(large.0, small.0, "row growth must not add locator groups");
+    assert_eq!(large.0, small.0, "row growth must not add catalog locators");
     assert_eq!(
         large.1, small.1,
-        "the retained historical index must depend on bounded key shapes, not live rows"
+        "the retained historical index must not scale with live entity rows"
     );
     assert!(
         large.1 < 4 * 1024,

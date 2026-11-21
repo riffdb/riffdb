@@ -7,8 +7,7 @@ use riffdb_storage_api::{
     MAX_STAGED_COMMANDS, PublishedDurableSnapshot, ReplicationHandshakeV3,
 };
 use riffdb_storage_redb::{
-    ArchiveFrameSummaryV1, RedbArchiveJobEngineCustodyV1, RedbArchiveRepository,
-    RedbVerifiedArchiveBackup,
+    ArchiveFrameSummaryV1, RedbArchiveJobEngineCustodyV1, RedbVerifiedArchiveBackup,
 };
 use riffdb_types::ArchiveNameV1;
 use std::{
@@ -440,13 +439,13 @@ fn collect(
     if cancellation.load(Ordering::Acquire) {
         return Ok(());
     }
-    let backup = RedbVerifiedArchiveBackup::open(
+    let (backup, mut sink) = RedbVerifiedArchiveBackup::open_and_open_archive_cancellable(
         &backup_root.join(archive.backup().ok_or(Error::InvalidManifest)?.as_str()),
-    )
-    .map_err(|_| Error::InvalidManifest)?;
+        archive.path(),
+        archive.encryption(),
+        cancellation,
+    )?;
     let lineage = backup.history().lineage();
-    let mut sink: RedbArchiveRepository =
-        backup.open_archive_cancellable(archive.path(), archive.encryption(), cancellation)?;
     if let Some(observer) = observer {
         let archive_name = archive.name().clone();
         sink.set_confirmed_frame_observer(Arc::new(move |summary| {

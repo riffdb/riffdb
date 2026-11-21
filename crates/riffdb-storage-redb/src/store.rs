@@ -494,6 +494,7 @@ pub(crate) struct SharedRedb {
             crate::derived::checkpoint::CachedProjectionCheckpoint,
         >,
     >,
+    pub(crate) module_version_cache: Mutex<crate::administration::ModuleVersionCache>,
     path: PathBuf,
     /// The journal media port serving every side-file operation of this
     /// handle (ADR-0113). Production opens install [`RealJournalMedia`];

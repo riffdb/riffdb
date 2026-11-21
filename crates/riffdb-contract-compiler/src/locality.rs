@@ -258,6 +258,23 @@ pub(crate) fn command_expression_fingerprint(
     expression_fingerprint(arena, root, &BTreeMap::new(), arena)
 }
 
+/// Reusable structural interner over one command's [`HirExpressionArena`].
+/// Avoids rebuilding and encoding per-expression fingerprints inside nested loops.
+#[derive(Default)]
+pub(crate) struct CommandExpressionInterner {
+    builder: FingerprintBuilder,
+}
+
+impl CommandExpressionInterner {
+    pub(crate) fn intern(
+        &mut self,
+        arena: &HirExpressionArena,
+        id: riffdb_contract_ir::ExprId,
+    ) -> u32 {
+        self.builder.intern_command(arena, id)
+    }
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum FingerprintNode {
     Invalid,

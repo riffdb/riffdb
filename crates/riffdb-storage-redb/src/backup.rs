@@ -3601,6 +3601,25 @@ pub(crate) fn read_backup_manifest_binding(
     Ok((manifest, identity))
 }
 
+pub(crate) fn validate_immutable_backup_metadata(
+    directory: &Path,
+) -> Result<(OfflineBackupManifestV1, OfflineBackupManifestIdentityV1), StorageError> {
+    let (manifest, identity) = read_backup_manifest_binding(directory)?;
+    if manifest_journal_checksum(&manifest)?.is_some() {
+        let journal = directory.join(JOURNAL_ARTIFACT_FILE_NAME);
+        validate_backup_journal(
+            &journal,
+            manifest.database_id(),
+            manifest.last_commit_sequence(),
+        )?;
+    }
+    if manifest_format_marker_checksum(&manifest)?.is_some() {
+        let marker = directory.join(FORMAT_MARKER_ARTIFACT_FILE_NAME);
+        validate_manifest_format_marker(&marker, &manifest)?;
+    }
+    Ok((manifest, identity))
+}
+
 pub(crate) fn validate_immutable_backup(
     directory: &Path,
 ) -> Result<(OfflineBackupManifestV1, OfflineBackupManifestIdentityV1), StorageError> {

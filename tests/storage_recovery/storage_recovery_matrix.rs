@@ -4338,46 +4338,59 @@ fn retention_splits_a_segment_and_rechains_the_retained_suffix() {
     let ports = open_operational_completed_fixture(
         RedbStore::open(&path.0).expect("open grouped database"),
     );
-    let fixtures = (1..=riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS)
+    let group_size = riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS;
+    let first_segment = (1..=group_size)
         .map(|ordinal| command_fixture_at(u64::try_from(ordinal).expect("bounded ordinal")))
         .collect::<Vec<_>>();
-    commit_command_group(&ports, &fixtures);
+    let second_segment = ((group_size + 1)..=(2 * group_size))
+        .map(|ordinal| command_fixture_at(u64::try_from(ordinal).expect("bounded ordinal")))
+        .collect::<Vec<_>>();
+    commit_command_group(&ports, &first_segment);
+    commit_command_group(&ports, &second_segment);
     drop(ports);
     {
-        // Setup retains one separate durable status transaction per event.
-        // Close the shared setup handle before exercising offline retention.
         let database = Database::open(&path.0).expect("open delivery fixture");
-        for ordinal in 1..=riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS {
-            retention_deliver_outbox_status_at(
-                &database,
-                u64::try_from(ordinal).expect("bounded ordinal"),
-            );
-        }
+        retention_deliver_outbox_status_batch(
+            &database,
+            1..=u64::try_from(2 * group_size).expect("bounded ordinal"),
+        );
     }
     let maintenance = riffdb_storage_redb::RedbOfflineRetention::bind(&path.0);
+    let total = u64::try_from(2 * group_size).expect("bounded ordinal");
+    let first_end = u64::try_from(group_size).expect("bounded ordinal");
     maintenance
-        .add_hold("split-cap", 64, "exercise partial segment retention")
+        .add_hold("split-cap", total, "exercise segment-boundary retention")
         .expect("install split hold");
+    // F-64: requesting a target strictly inside the second multi-command segment
+    // aligns the prune ceiling down to the segment boundary (`first_end`) so
+    // offline retention never splits a segment mid-way.
     maintenance
-        .prune_to(32)
-        .expect("split segment at watermark");
+        .prune_to(first_end + 32)
+        .expect("align prune to segment boundary");
 
-    let findings = collect_structural_findings(RedbStore::open(&path.0).expect("reopen split"));
+    let findings = collect_structural_findings(RedbStore::open(&path.0).expect("reopen aligned"));
     assert!(
         findings.is_empty(),
-        "split segment must reopen clean: {findings:?}"
+        "segment-aligned prune must reopen clean: {findings:?}"
     );
-    let ports =
-        open_operational_completed_fixture(RedbStore::open(&path.0).expect("open split database"));
-    assert_eq!(
-        ports
-            .read_commit(CommitSequence::new(33).expect("retained sequence"))
-            .expect("read retained command"),
-        Some(fixtures[32].records.commit().clone())
+    let ports = open_operational_completed_fixture(
+        RedbStore::open(&path.0).expect("open aligned database"),
     );
     assert_eq!(
         ports
-            .read_commit(CommitSequence::new(32).expect("pruned sequence"))
+            .read_commit(CommitSequence::new(first_end + 1).expect("retained sequence"))
+            .expect("read retained segment start"),
+        Some(second_segment[0].records.commit().clone())
+    );
+    assert_eq!(
+        ports
+            .read_commit(CommitSequence::new(first_end + 32).expect("retained sequence"))
+            .expect("read retained mid-segment command"),
+        Some(second_segment[31].records.commit().clone())
+    );
+    assert_eq!(
+        ports
+            .read_commit(CommitSequence::new(first_end).expect("pruned sequence"))
             .expect_err("pruned command is typed")
             .kind(),
         riffdb_storage_api::StorageErrorKind::HistoryPruned
