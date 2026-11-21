@@ -20,13 +20,6 @@ pub(crate) const ELECTION_RANK_STEP: Duration = Duration::from_millis(50);
 /// acknowledgements and twice the smallest admissible election timeout.
 pub(crate) const DEAD_VOTER_LEASE_MULTIPLE: u32 = 3;
 
-/// Election timeouts of primary silence a follower tolerates while it applies a
-/// pending cutover backfill (`F-48`). The backfill reads no stream, so the
-/// follower cannot observe primary liveness; suppression of its election is
-/// therefore bounded by this multiple of its configured election timeout,
-/// measured from the last real primary activity.
-pub(crate) const PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE: u32 = 4;
-
 /// Monotonic primary quorum lease phase (`ADR-0358`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrimaryLeasePhase {
@@ -538,32 +531,25 @@ impl AutoFailoverCoordinator {
         now.saturating_duration_since(self.last_primary_activity) >= self.effective_election_timeout
     }
 
-    /// Whether a follower behind a pending cutover backfill may still renew its
-    /// acknowledgement at `now` (`F-48`). Each renewal starts a voter exclusion
-    /// of one lease period, so renewals stop one lease period before the
-    /// bounded election is due: by then this voter is free to vote, whether
-    /// the primary is alive or not.
-    pub(crate) fn renews_acknowledgement_during_cutover_backfill(&self, now: Instant) -> bool {
-        let bound = self
-            .effective_election_timeout
-            .saturating_mul(PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE);
-        now.saturating_duration_since(self.last_primary_activity)
-            .saturating_add(self.lease_duration)
-            < bound
+    /// Records a renewal of this follower's acknowledgement that the primary
+    /// of the current epoch answered while a pending cutover backfill kept the
+    /// follower from reading frames (`F-48`). It moves the election-timer
+    /// baseline exactly as a received frame does, and credits nothing else:
+    /// no lease, vote or promised epoch changes.
+    pub(crate) fn record_answered_renewal(&mut self, at: Instant) {
+        self.record_primary_activity(at);
     }
 
     /// Election decision while a pending cutover backfill keeps this follower
-    /// from reading the stream (`F-48`). Nothing is credited to the primary:
-    /// `last_primary_activity` is the last frame actually received. The
-    /// follower only waits longer, up to
-    /// `PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE` effective election
-    /// timeouts. Past that bound it elects, and because the backfill loop asks
-    /// again after every slice, at most once per effective election timeout.
+    /// from reading the stream (`F-48`). The baseline is the last frame it
+    /// received or the last renewal the primary answered, and the normal
+    /// effective election timeout applies from there: a follower whose
+    /// renewals are answered never elects, and one whose renewals fail or
+    /// fall overdue elects as any other follower would. Because the backfill
+    /// loop asks again after every slice, the answer is yes at most once per
+    /// effective election timeout.
     pub(crate) fn should_start_election_during_cutover_backfill(&mut self, now: Instant) -> bool {
-        let bound = self
-            .effective_election_timeout
-            .saturating_mul(PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE);
-        if now.saturating_duration_since(self.last_primary_activity) < bound {
+        if !self.should_start_election(now) {
             return false;
         }
         if self.last_backfill_election.is_some_and(|last| {
@@ -633,33 +619,6 @@ mod f126_tests {
     }
 
     #[test]
-    fn pending_cutover_backfill_renewals_stop_one_lease_before_the_bounded_election() {
-        // Manual clock: every instant is derived from `t0`.
-        let t0 = Instant::now();
-        let lease = Duration::from_millis(2_000);
-        let mut coord = AutoFailoverCoordinator::new(
-            vec![voter(1)],
-            voter(1),
-            lease,
-            Duration::from_millis(3_000),
-            t0,
-        )
-        .expect("coordinator");
-        let bound = coord.effective_election_timeout() * PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE;
-        let tick = Duration::from_nanos(1);
-        assert!(coord.renews_acknowledgement_during_cutover_backfill(t0));
-        assert!(coord.renews_acknowledgement_during_cutover_backfill(t0 + bound - lease - tick));
-        // The exclusion a renewal starts lasts one lease period: the last one
-        // allowed has lapsed when the bounded election is due.
-        assert!(!coord.renews_acknowledgement_during_cutover_backfill(t0 + bound - lease));
-        assert!(!coord.renews_acknowledgement_during_cutover_backfill(t0 + bound));
-        assert!(coord.should_start_election_during_cutover_backfill(t0 + bound));
-        // A frame actually received re-arms renewal with the election.
-        coord.record_primary_activity(t0 + bound);
-        assert!(coord.renews_acknowledgement_during_cutover_backfill(t0 + bound));
-    }
-
-    #[test]
     fn pending_cutover_backfill_election_suppression_is_bounded_f48() {
         // Manual clock: every instant is derived from `t0`.
         let t0 = Instant::now();
@@ -671,28 +630,38 @@ mod f126_tests {
                 .expect("coordinator");
         let effective = coord.effective_election_timeout();
         assert_eq!(effective, timeout + ELECTION_RANK_STEP);
-        let bound = effective * PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE;
-
         let tick = Duration::from_nanos(1);
-        // Past the normal timeout a backfilling follower still waits...
-        assert!(coord.should_start_election(t0 + effective));
-        assert!(!coord.should_start_election_during_cutover_backfill(t0 + effective));
-        assert!(!coord.should_start_election_during_cutover_backfill(t0 + bound - tick));
-        // ...but only up to the bound, however long the backfill runs,
-        assert!(coord.should_start_election_during_cutover_backfill(t0 + bound));
-        // and then once per effective election timeout, not once per slice.
-        assert!(!coord.should_start_election_during_cutover_backfill(t0 + bound + tick));
-        assert!(
-            !coord.should_start_election_during_cutover_backfill(t0 + bound + effective - tick)
-        );
-        assert!(coord.should_start_election_during_cutover_backfill(t0 + bound + effective));
-        assert!(coord.should_start_election_during_cutover_backfill(t0 + bound * 10));
 
-        // Only real primary activity moves the deadline, and it re-arms pacing.
-        let heard = t0 + bound * 10 + tick;
-        coord.record_primary_activity(heard);
-        assert!(!coord.should_start_election_during_cutover_backfill(heard + bound - tick));
-        assert!(coord.should_start_election_during_cutover_backfill(heard + bound));
+        // Without an answered renewal the normal timeout applies from the
+        // last frame, however long the backfill runs,
+        assert!(!coord.should_start_election_during_cutover_backfill(t0 + effective - tick));
+        assert!(coord.should_start_election_during_cutover_backfill(t0 + effective));
+        // and then once per effective election timeout, not once per slice.
+        assert!(!coord.should_start_election_during_cutover_backfill(t0 + effective + tick));
+        assert!(!coord.should_start_election_during_cutover_backfill(t0 + effective * 2 - tick));
+        assert!(coord.should_start_election_during_cutover_backfill(t0 + effective * 2));
+
+        // Answered renewals keep moving the baseline: a follower that renews
+        // every two thirds of a lease never reaches the timeout.
+        let mut renewing =
+            AutoFailoverCoordinator::new(vec![voter(1), voter(2)], voter(2), lease, timeout, t0)
+                .expect("coordinator");
+        let step = (lease * 2) / 3;
+        let mut now = t0;
+        for _ in 0..64 {
+            now += step;
+            assert!(!renewing.should_start_election_during_cutover_backfill(now));
+            renewing.record_answered_renewal(now);
+        }
+        // Once renewals stop being answered, the timeout runs from the last
+        // answered one, not from the last frame and not from the last attempt.
+        assert!(!renewing.should_start_election_during_cutover_backfill(now + effective - tick));
+        assert!(renewing.should_start_election_during_cutover_backfill(now + effective));
+        // An answered renewal after a paced election re-arms it.
+        let heard = now + effective + tick;
+        renewing.record_answered_renewal(heard);
+        assert!(!renewing.should_start_election_during_cutover_backfill(heard + effective - tick));
+        assert!(renewing.should_start_election_during_cutover_backfill(heard + effective));
     }
 
     #[cfg(feature = "test-fixtures")]

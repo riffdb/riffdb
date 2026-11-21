@@ -144,6 +144,8 @@ pub struct FollowerReceiver {
     startup: Option<crate::startup::FollowerStartupEvidence>,
     source_head: Option<riffdb_service::ReplicationSourceHead>,
     pending_cutover: Option<(Vec<u8>, Option<riffdb_service::ReplicationSourceHead>)>,
+    /// Earliest next acknowledgement renewal while a cutover is pending.
+    renewal_due: Option<Instant>,
     #[cfg(test)]
     received_barrier: Option<(
         tokio::sync::oneshot::Sender<Vec<u8>>,
@@ -223,6 +225,7 @@ impl FollowerReceiver {
             startup: Some(startup),
             source_head: None,
             pending_cutover: None,
+            renewal_due: None,
             #[cfg(test)]
             received_barrier: None,
             stream: None,
@@ -298,12 +301,12 @@ impl FollowerReceiver {
         self.pending_cutover.is_some()
     }
 
-    /// While a cutover frame waits on local backfill no stream is read, so the
-    /// primary cannot be observed. The election is then deferred, but only up
-    /// to the coordinator's bounded multiple of the election timeout since the
-    /// last real primary activity (`F-48`); nothing is credited to the primary.
-    /// Past the bound a `true` answer is given at most once per election
-    /// timeout, so the per-slice backfill loop cannot flood the election.
+    /// While a cutover frame waits on local backfill no frames are read. The
+    /// election baseline is then the last frame received or the last
+    /// acknowledgement renewal the primary answered, and the normal election
+    /// timeout applies from it (`F-48`). While the cutover is pending a `true`
+    /// answer is given at most once per election timeout, so the per-slice
+    /// backfill loop cannot flood the election.
     pub(crate) fn should_start_auto_failover_election(&mut self, now: Instant) -> bool {
         let pending_cutover = self.pending_cutover.is_some();
         self.auto_failover.as_mut().is_some_and(|coord| {
@@ -489,29 +492,52 @@ impl FollowerReceiver {
             if let Some(pending) = still_pending {
                 self.pending_cutover = Some(pending);
                 let live = stream.filter(|stream| Instant::now() < stream.deadline);
-                let renew = self.renewal_lease().is_some()
-                    && self.auto_failover.as_ref().is_none_or(|coord| {
-                        coord.renews_acknowledgement_during_cutover_backfill(Instant::now().into())
-                    });
-                if live.is_some() || !renew {
-                    self.stream = live;
-                } else {
+                // Once the election is due the primary is presumed gone: no
+                // further renewal is sent, so the voter exclusion each one
+                // starts lapses and this voter can vote, for itself or others.
+                let renew = live.is_none()
+                    && self.renewal_due.is_none_or(|due| Instant::now() >= due)
+                    && self
+                        .auto_failover
+                        .as_ref()
+                        .is_none_or(|coord| !coord.should_start_election(Instant::now().into()));
+                if let (true, Some(lease)) = (renew, self.renewal_lease()) {
                     // The backfill reads no frames, but a leased primary
                     // still needs this voter's acknowledgement renewed. A
                     // fresh stream opened from the durable position renews
                     // exactly that: the position held before the cutover,
-                    // never the cutover itself. Its frames stay unread until
-                    // the backfill completes, and nothing is credited to the
-                    // primary's liveness (`F-48`). A failed renewal is
-                    // retried after the next slice; the backfill goes on.
-                    // Renewals end one lease period before the bounded
-                    // election, so the exclusion each one starts has lapsed
-                    // when this voter must be free to vote.
+                    // never the cutover itself. The request is bound to this
+                    // follower's lineage and epoch, so only the primary of
+                    // the current epoch serves it; its first item (the frame
+                    // this follower already holds, or a clean end) is that
+                    // primary's authenticated answer and moves the election
+                    // baseline. The item is discarded and the stream dropped:
+                    // nothing is applied, and no lease, vote or promised
+                    // epoch is touched (`F-48`). The backfill goes on either
+                    // way.
                     let (returned, opened) = self.open_stream(owner, peer, stop).await?;
                     owner = returned;
-                    if let Opened::Stream(stream) = opened {
-                        self.stream = Some(stream);
+                    let mut answered = false;
+                    if let Opened::Stream(mut renewal) = opened {
+                        let read_deadline = renewal.deadline.min(Instant::now() + lease / 3);
+                        answered = matches!(
+                            stop.network(async {
+                                tokio::time::timeout_at(read_deadline, renewal.source.next_item())
+                                    .await
+                            })
+                            .await,
+                            Some(Ok(Ok(Some(ReplicationItem::Frame(_)) | None)))
+                        );
                     }
+                    let now = Instant::now();
+                    if answered && let Some(coord) = self.auto_failover.as_mut() {
+                        coord.record_answered_renewal(now.into());
+                    }
+                    // An unanswered renewal is retried sooner, never per slice.
+                    self.renewal_due =
+                        Some(now + if answered { (lease * 2) / 3 } else { lease / 3 });
+                } else {
+                    self.stream = live;
                 }
                 self.owner = Some(owner);
                 publication_attempt.complete();

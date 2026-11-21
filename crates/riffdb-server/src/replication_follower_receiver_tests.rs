@@ -747,36 +747,47 @@ async fn f48_auto_failover_election_is_suppressed_while_local_cutover_backfill_i
     // This follower is voter rank 0, so its effective timeout has no offset.
     assert_eq!(coord.effective_election_timeout(), election_timeout);
     receiver.set_auto_failover(Some(coord));
-    let bound = election_timeout
-        * crate::replication_source::lease::PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE;
     let tick = Duration::from_nanos(1);
 
-    // Simulate a multi-slice local cutover backfill currently in progress on the follower.
-    // Even if local backfill exceeds the election timeout, the follower MUST NOT start an
-    // auto-failover election against a live primary while `pending_cutover` is active (F-48).
+    // A multi-slice local cutover backfill is in progress. No renewal has been
+    // answered, so the normal election timeout applies from the last frame.
     receiver.pending_cutover = Some((vec![0x01], None));
     let promised = receiver.promised_epoch_handle();
     let before = promised.load(Ordering::SeqCst);
-    for offset in [election_timeout, election_timeout * 2, bound - tick] {
+    for offset in [election_timeout / 2, election_timeout - tick] {
         assert!(
             !receiver.should_start_auto_failover_election(at(offset)),
-            "the election must stay suppressed during pending_cutover backfill at {offset:?}"
+            "no election before the timeout during pending_cutover backfill at {offset:?}"
         );
         assert_eq!(receiver.poll_auto_failover_election(at(offset)), None);
     }
-    // Lease and vote state are not credited while suppressed.
+    // Nothing is promised while the election is not due.
     assert_eq!(promised.load(Ordering::SeqCst), before);
 
-    // Suppression is bounded: exactly at the bound the election applies even
-    // though the cutover is still pending.
-    assert!(
-        receiver.should_start_auto_failover_election(at(bound)),
-        "election suppression during pending cutover backfill must be bounded"
-    );
+    // A renewal the primary answered moves the baseline, and only that.
+    let renewed = election_timeout - tick;
+    receiver
+        .auto_failover
+        .as_mut()
+        .unwrap()
+        .record_answered_renewal(t0 + renewed);
+    assert_eq!(promised.load(Ordering::SeqCst), before);
+    for offset in [election_timeout, renewed + election_timeout - tick] {
+        assert!(
+            !receiver.should_start_auto_failover_election(at(offset)),
+            "an answered renewal must defer the election at {offset:?}"
+        );
+    }
     assert!(receiver.pending_cutover.is_some());
 
-    // Past the bound the election is submitted once per election timeout, not
+    // Renewals then stop being answered: the election is due one timeout after
+    // the last answered one, and is submitted once per election timeout, not
     // once per backfill slice.
+    let bound = renewed + election_timeout;
+    assert!(
+        receiver.should_start_auto_failover_election(at(bound)),
+        "a follower whose renewals go unanswered must elect during backfill"
+    );
     for offset in [bound + tick, bound + election_timeout - tick] {
         assert!(
             !receiver.should_start_auto_failover_election(at(offset)),
@@ -795,8 +806,8 @@ async fn f48_auto_failover_election_is_suppressed_while_local_cutover_backfill_i
     // Once pending_cutover clears (and without fresh primary activity), the
     // normal, unpaced election eligibility resumes.
     receiver.pending_cutover = None;
-    assert!(receiver.should_start_auto_failover_election(at(election_timeout)));
-    assert!(receiver.should_start_auto_failover_election(at(election_timeout + tick)));
+    assert!(receiver.should_start_auto_failover_election(at(bound)));
+    assert!(receiver.should_start_auto_failover_election(at(bound + tick)));
 }
 
 #[tokio::test]
