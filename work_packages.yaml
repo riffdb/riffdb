@@ -36776,3 +36776,51 @@ work_packages:
   - A Prepare, Cutover, or Abort sync row, a Changelog V3 record, a hold row, or the online receipt changes bytes or meaning.
   - Any builder-must-verify item in ADR-0380 Consequences proves false.
   - The predecessor becomes unavailable outside the bounded hold before the cutover is proposed.
+- id: WP-954
+  name: Saga compensation under the recorded saga delegation
+  tier: guarantee
+  depends_on: [WP-951]
+  objective: Implement ADR-0381. Record the saga delegation at admission in the V2
+    saga row (decisions 1, 2, 9) with the offline conversion (10), authorise compensating steps against it
+    (3, 4, 7, 8), and remove the cancel rebinding (6). Forward-step authority is
+    unchanged (5).
+  requirements: [SEC-001, WF-005, WF-013, REC-001, TXN-042]
+  required_adrs: [ADR-0381, ADR-0378]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0381-saga-compensation-runs-under-the-recorded-saga-delegation.md
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  deliverables:
+  - StoredSagaInstanceV2 with the recorded delegation, its golden fixture, and the format writer advance.
+  - SagaCompensationAuthority and authorize_saga_compensation with policy and architecture tests.
+  - Saga admission that derives and checks the recorded grant, and cancel without rebinding.
+  - Offline saga conversion in riffdb storage upgrade with its report, the typed refusal of an unconverted store, and the release-note entry.
+  - SPEC.md requirement WF-015 as worded in ADR-0381 decision 12, in the same change as the code.
+  - Public-boundary tests for revoked, expired, and narrowed capabilities and crash coverage.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-954
+  - ./scripts/check-adr-form
+  - ./scripts/adr-index --check
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/check-version-topology
+  - ./scripts/ci-all
+  exit_gate: ADR-0381 is accepted by the maintainer, every obligation resolves to a
+    passing public-boundary test, and a saga whose starting capability was revoked
+    compensates after cancel and unblocks retire-before in the end-to-end suite.
+  standing_design_tests:
+    interface_safety: No public surface can supply, widen, transfer, or reuse a
+      recorded delegation, or use one for anything but a declared compensation.
+    scale: One bounded grant per saga row, and compensation authorization reads the
+      saga row and pinned plan only, with no capability lookup and no scan.
+  human_review_triggers:
+  - The recorded delegation authorises a forward step or an undeclared command.
+  - The recorded delegation changes after admission or is wider than the starting grant.
+  - The running server decodes a V1 saga row, or the offline conversion drops a saga or invents a delegation.
+  - Any could-not-verify item in ADR-0381 Consequences contradicts a decision.
