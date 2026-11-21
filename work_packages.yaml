@@ -36634,8 +36634,9 @@ work_packages:
   objective: Implement ADR-0378. Add the coordinator void-admission operation and
     the StoredAdmissionVoidedV1 record with its V3 attribution and reader-floor
     activation (decisions 1 to 7), then make saga cancel and the saga executor use
-    it under the stated authorization rule (decisions 8 to 13).
-  requirements: [TXN-042, TXN-044, REC-001, SEC-001, REP-010, WF-013]
+    it under the stated authorization rule (decisions 8 to 15), with the
+    REQUEST_VOIDED public error kind and the OUT-005 requirement text (12, 16).
+  requirements: [OUT-001, OUT-002, TXN-042, TXN-044, REC-001, SEC-001, REP-010, WF-013]
   required_adrs: [ADR-0378, ADR-0377]
   allowed_paths:
   - SPEC.md
@@ -36644,6 +36645,7 @@ work_packages:
   - adr/0378-saga-step-idempotency-fence-for-cancellation.md
   - proto/**
   - crates/**
+  - clients/**
   - tests/**
   - docs/**
   - fixtures/**
@@ -36652,6 +36654,9 @@ work_packages:
   - StoredAdmissionVoidedV1 schema, registry entry, golden envelope, and regenerated durable fixtures.
   - V3 attribution 36 with follower apply, mixed-version withholding, and predecessor refusal.
   - Saga cancel and executor transitions with public-boundary tests for both race orders and each crash point.
+  - PUBLIC_ERROR_KIND_REQUEST_VOIDED with regenerated Rust, Go, TypeScript, and Python clients and conformance tables.
+  - SPEC.md requirement OUT-005 as worded in ADR-0378 decision 16, in the same change as the code.
+  - Lease-fenced void of legacy Pending admissions and saga-worker completion of voided cancels.
   - Handbook pages for saga cancellation, upgrade constraints, and the void replay rule.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-951
@@ -36674,3 +36679,5 @@ work_packages:
   - A void assigns an application commit sequence or is not atomic with its audit row and V3 receipt.
   - A voided identity is reported as a business outcome or with replayed=true.
   - The reader floor is raised by anything other than the first void.
+  - A legacy Pending admission is voided without the exclusive conflict lease of its command.
+  - Any builder-must-verify item in ADR-0378 Consequences proves false.
