@@ -222,3 +222,33 @@ change, 19 were reached by a probe and 29 were read. A row may stand for
 several lines in one function; the probes of section 1 show that the rows
 found by search are not the whole set, since the capability-bootstrap site
 names no catalog at all.
+
+## 15. Upgrade-path findings (review re-read, 2026-11-21)
+
+Read at the working tree of 2026-11-21, after an adversarial review of the
+first ADR-0384 draft. All rows are **R**; the open questions are listed after.
+
+| Site | Finding | Consequence in ADR-0384 |
+|---|---|---|
+| `release/RELEASE_NOTES.md`, v0.2.5 `durable_format.rs`, `store/initialization.rs` | the released line is epoch 1, writer 5, catalog V2, `.riffdb-format-v1` marker; epoch 2 is unreleased | the conversion accepts epoch-1 and epoch-2 catalog V2 stores |
+| `durable_format.rs` at v0.2.5 and now | both use redb layout 1; current readable lists cover every version v0.2.5 writes | in-place conversion of an epoch-1 store is plausible |
+| `durable_format.rs` (working tree, WP-952) | main moves to writer 3, minimum reader 3 | the converted and fresh V3 identity is writer 4, minimum reader 4 |
+| `durable_format.rs` `EPOCH_ONE_ONLINE_UPGRADE_EDGE`, `preflight_marker_for_manifest` | an older epoch is routed to the online loopback upgrade | edge retired; a main binary refuses a minimum reader above its own |
+| v0.2.5 `format_preflight.rs` | a database without a v1 marker is treated as a pre-manifest writer-0 store and offered an offline in-place upgrade; a v1 marker naming another epoch is refused | the conversion replaces the v1 marker, never deletes it |
+| `changelog_source_control_retention.rs` `floor_with` | reclamation deletes only from minimum resume upward | a separate below-anchor deletion owner |
+| `changelog_v3_journal.rs`, both recovery paths | a recorded frame catalog must equal the lineage's, else `CorruptData` | V2 recovery to a checkpoint at the tail before the cut; marker floor raised before any conversion commit |
+| `history_stub.rs` | Standard-profile `COMMITS` and `HISTORY` rows may be stubs into retained extents; segment resolution ignores the frame catalog, receipt resolution uses the recorded one | pre-cut commit stubs are rewritten as ordinary rows so pre-cut extents can be reclaimed |
+| `administration.rs` `published_reactive_module_sequence` | decodes every Audit row as an administration record; anything else is `CorruptData` | generic Audit readers join WP-965 |
+| v0.2.5 `cli.rs`, `RetireFollower` | an audited follower retirement already exists | the conversion removes only validated Retired registrations |
+| v0.2.5 tree | no online contract migration exists | the migration-in-flight refusal applies to main-built stores |
+| `changelog_v3/receipt.rs` | no `PromotionRetirement` attribution yet | catalog revision-3 vectors freeze after WP-952 |
+| 75 files call `initialize_database`; 17 targets spawn `riffdbd` | nothing runs the suites on V3 | the fixture selector and the V3 test leg |
+
+Open, carried as unverified premises in ADR-0384: that current code reads a
+v0.2.5 store's bytes correctly; whether any store reaching v0.2.5 is catalog V1;
+where an archive's shipped frontier is read; that a dry run leaves redb files
+byte-identical; whether full V3 validation accepts rows below the anchor; that
+no post-cut reader needs a pre-cut history row; how the extent scanner and
+physical scrub treat V2-bound frames (moot once decision 12 runs, but relevant
+between the cut and deletion); how the release preflight treats a directory
+holding both markers.

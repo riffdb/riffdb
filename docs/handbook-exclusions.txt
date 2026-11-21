@@ -6,6 +6,7 @@ evaluations/**
 architecture/WP-*.md
 architecture/DEPLOYABLE-APPLICATION-ALPHA.md
 architecture/aggregate-semantic-registry-v1.md
+architecture/CATALOG-V3-SITE-INVENTORY.md
 operations/TICKETDESK-REACTIVE-ACCEPTANCE.md
 integrations/ADAPTER-EVIDENCE.md
 contracts/LANGUAGE.md
