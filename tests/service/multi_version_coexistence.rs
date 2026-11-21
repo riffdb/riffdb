@@ -56,6 +56,7 @@ use riffdb_types::{AggregateTypeId, PartitionKeyBuilder};
 use serde_json::Value;
 use tokio::time::timeout;
 
+use saga_step_barrier::SagaStepBarrier;
 use support::{
     ALLOWED_MCP_ORIGIN, CommitProfile, GRPC_AUDIENCE, SERVER_CHILD_ENV, ServerOptions, TestResult,
     TestWorkspace, app_uuid, decode_hex_32, execute_grpc_command, execute_grpc_query,
@@ -1536,6 +1537,7 @@ async fn run_multi_version_coexistence_in(
         environment: "development",
         authorization_diagnostics: None,
     };
+    let saga_barrier = SagaStepBarrier::create(saga_step_barrier_dir(ws))?;
     let mut server = spawn_coexistence_server(ws, &server_opts)?;
     bootstrap_migration_operator(ws)?;
 
@@ -1787,6 +1789,64 @@ async fn run_multi_version_coexistence_in(
         ));
     }
 
+    // An in-flight v1 saga for the full-lifecycle run: step 1 (`org_a`) commits
+    // under v1, and the executor is held immediately before step 2 (`org_b`)
+    // executes, so its persisted v1 invocation is still pending across cutover.
+    let in_flight_saga_id = uuid_str(501);
+    if !with_blocked_sagas {
+        saga_barrier.hold_forward_step(&in_flight_saga_id, 1);
+        let started_in_flight = raw_client
+            .start_saga(
+                "CrossOrgCredit",
+                Some(&in_flight_saga_id),
+                BTreeMap::from([
+                    (
+                        "request_id".to_owned(),
+                        ApplicationValue::String("saga-in-flight-v1".to_owned()),
+                    ),
+                    ("org_a".to_owned(), app_uuid(org_a)),
+                    ("account_a".to_owned(), app_uuid(1)),
+                    (
+                        "req_a".to_owned(),
+                        ApplicationValue::String("saga-in-flight-step-a".to_owned()),
+                    ),
+                    ("delta_a".to_owned(), ApplicationValue::I64(25)),
+                    ("org_b".to_owned(), app_uuid(org_b)),
+                    ("account_b".to_owned(), app_uuid(2)),
+                    (
+                        "req_b".to_owned(),
+                        ApplicationValue::String("saga-in-flight-step-b".to_owned()),
+                    ),
+                    ("delta_b".to_owned(), ApplicationValue::I64(35)),
+                ]),
+                None,
+                AttemptBudget::new(3).expect("nonzero budget"),
+                &meta_v1,
+            )
+            .await?;
+        assert_eq!(
+            started_in_flight.disposition,
+            ClientSagaDisposition::Admitted
+        );
+        saga_barrier
+            .wait_forward_step_held(&in_flight_saga_id, 1)
+            .await?;
+        let held = raw_client
+            .get_saga(
+                &in_flight_saga_id,
+                AttemptBudget::new(3).expect("nonzero budget"),
+                &meta_v1,
+            )
+            .await?
+            .ok_or("in-flight v1 saga not found before cutover")?;
+        assert_eq!(held.status, ClientSagaStatus::RunningForward);
+        assert_eq!(
+            held.step_count, 1,
+            "step 1 must have committed under v1 before the cutover: {held:?}"
+        );
+        assert_eq!(held.current_step_index, 1);
+    }
+
     // Stage v2 (Gate A required-field transform + optional command input/write + v2 invariant + v2 unique)
     stage_application_files(
         ws,
@@ -1855,6 +1915,46 @@ async fn run_multi_version_coexistence_in(
     wait_for_migration_succeeded(ws, &up_v2_op_id).await?;
     let (mut grpc_v1, meta_v1) = ws.connect_app_client(&v1_app.credential_path).await?;
     let mut raw_client = RiffDbClient::connect_verified_tls(&ws.tls_config()?).await?;
+
+    if !with_blocked_sagas {
+        // The Gate A cutover happened with the v1 saga's second step still
+        // pending. Release it: the persisted v1 invocation must execute through
+        // the v1 -> v2 forward shim and complete the saga forward.
+        let across_cutover = raw_client
+            .get_saga(
+                &in_flight_saga_id,
+                AttemptBudget::new(3).expect("nonzero budget"),
+                &meta_v1,
+            )
+            .await?
+            .ok_or("in-flight v1 saga not found after cutover")?;
+        assert_eq!(
+            (across_cutover.status, across_cutover.step_count),
+            (ClientSagaStatus::RunningForward, 1),
+            "the v1 saga must still be in flight on step 2 after the cutover: {across_cutover:?}"
+        );
+        saga_barrier.release_forward_step(&in_flight_saga_id, 1);
+        let terminal_saga = raw_client
+            .await_saga(
+                &in_flight_saga_id,
+                Duration::from_secs(10),
+                AttemptBudget::new(3).expect("nonzero budget"),
+                &meta_v1,
+            )
+            .await?
+            .ok_or("awaited in-flight v1 saga not found")?;
+        if terminal_saga.status != ClientSagaStatus::Completed {
+            return Err(format!(
+                "in-flight v1 saga must complete across Gate A cutover: {terminal_saga:?}"
+            )
+            .into());
+        }
+        assert_eq!(
+            terminal_saga.terminal_outcome_name.as_deref(),
+            Some("CompletedBoth")
+        );
+        assert_eq!(terminal_saga.step_count, 2);
+    }
 
     // Open a v1 live query against the `[v1 ..= v2]` serving window BEFORE `application deploy`
     // activates v2 query/reactive modules, proving `v1` live queries bind under `v2` AND survive
@@ -2502,7 +2602,9 @@ async fn run_multi_version_coexistence_in(
         Some(&ApplicationValue::String("completed".to_owned()))
     );
 
-    // Verify org_b/acc_2 reflects ONLY the unscoped v1 saga (200 + 15 = 215) and preserves existing v2 `tier_code = 210` (ADR-0372 F-151)!
+    // Verify org_b/acc_2 reflects BOTH v1 sagas, the one in flight across the cutover and the
+    // one started under v2 (200 + 35 + 15 = 250), and preserves existing v2 `tier_code = 210`
+    // (ADR-0372 F-151)!
     let get_b2_v2 = execute_grpc_query(
         &mut grpc_v2,
         &meta_v2,
@@ -2522,7 +2624,7 @@ async fn run_multi_version_coexistence_in(
         .ok_or("missing b2")?;
     assert_eq!(
         b2_rec.fields.get("balance"),
-        Some(&ApplicationValue::I64(215))
+        Some(&ApplicationValue::I64(250))
     );
     assert_eq!(
         b2_rec.fields.get("tier_code"),
