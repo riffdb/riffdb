@@ -845,6 +845,20 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
     fixture.stop(&mut init_proc);
 
     let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
+    // With fixtures, the primary is the real daemon plus the cutover barrier
+    // probe: its first cutover attempt takes one in-flight permit and keeps it
+    // until this test releases it, so no cutover can complete before the
+    // mid-migration write below has committed. Without fixtures there is no
+    // such schedule control, and the mid-migration leg is not attempted at all
+    // rather than attempted only when a poll happens to land mid-migration.
+    #[cfg(feature = "test-fixtures")]
+    let barrier_dir = fixture.root.path().join("gate-a-barriers");
+    #[cfg(feature = "test-fixtures")]
+    fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+    #[cfg(feature = "test-fixtures")]
+    let mut primary =
+        fixture.start_cutover_fixture(&barrier_dir, &[("RIFFDB_CUTOVER_HOLD_SLOW_PERMIT", "1")]);
+    #[cfg(not(feature = "test-fixtures"))]
     let mut primary = fixture.start("primary", None);
     let mut admin_client = fixture.client("primary").await;
 
@@ -970,48 +984,29 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
         v1::ContractMigrationStartDisposition::Accepted as i32
     );
 
-    // Poll `GetContractMigrationOperation` until `Succeeded` while the writer keeps hammering Primary!
-    // On the first observed active migration phase (Snapshotting/Backfilling/CatchingUp),
-    // update dedicated row 84 ONCE (value = 777) while still at v1 so row 84 is strictly a
-    // mid-migration catch-up delta never touched post-cutover.
-    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-    let mut mid_migration_delta_written = false;
-    let final_op = loop {
-        let resp = admin_client
-            .get_contract_migration_operation(
-                v1::GetContractMigrationOperationRequest {
-                    request_id: next_request_id(),
-                    operation_id: mig_op_id.as_bytes().to_vec(),
-                },
-                &app_meta,
-            )
-            .await
-            .expect("GetContractMigrationOperation must succeed across online migration");
-        if let Some(v1::get_contract_migration_operation_response::Result::Found(op)) = resp.result
-        {
-            match v1::ContractMigrationPhase::try_from(op.phase) {
-                Ok(
-                    v1::ContractMigrationPhase::Succeeded
-                    | v1::ContractMigrationPhase::FailedClosed
-                    | v1::ContractMigrationPhase::FailedRolledBack,
-                ) => break op,
-                Ok(
-                    v1::ContractMigrationPhase::Staging
-                    | v1::ContractMigrationPhase::Transforming
-                    | v1::ContractMigrationPhase::RebuildingProjections,
-                ) if !mid_migration_delta_written => {
-                    exec_update_row(&mut app_client, &app_meta, Some(1), 84, 777).await;
-                    mid_migration_delta_written = true;
-                }
-                _ => {}
-            }
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for online migration {mig_op_id} to reach terminal phase"
+    // Row 84 is the catch-up delta proof: seeded before the snapshot, updated
+    // exactly once after the snapshot and before cutover, never touched again.
+    // The first cutover attempt is only reached once the stage has been
+    // snapshotted, backfilled and caught up, and the permit it took keeps every
+    // attempt deferring back to `CatchingUp` (v1 still serving) until released.
+    #[cfg(feature = "test-fixtures")]
+    {
+        wait_for_barrier_file(&barrier_dir, "reached.SlowPermitAcquired").await;
+        exec_update_row(&mut app_client, &app_meta, Some(1), 84, 777).await;
+        assert_eq!(
+            active_contract_version(&mut app_client, &app_meta).await,
+            1,
+            "row 84 must have been updated on v1, before any cutover"
         );
-        tokio::task::yield_now().await;
-    };
+        assert!(
+            !barrier_dir.join("reached.AfterFinalTailCapture").exists(),
+            "no cutover attempt may have captured its final tail before row 84 committed"
+        );
+        release_barrier_file(&barrier_dir, "release.SlowPermit");
+    }
+
+    // The writer keeps hammering Primary until the migration is terminal.
+    let final_op = wait_for_migration_terminal(&mut admin_client, &app_meta, mig_op_id).await;
     assert_eq!(
         final_op.phase,
         v1::ContractMigrationPhase::Succeeded as i32,
@@ -1049,14 +1044,17 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
                 fields[1] == fields[0] * 2 || fields[1] == initial_doubled,
                 "row 50 must have doubled == value * 2 or preserved pre-cutover value {initial_doubled}, got {fields:?}"
             );
-        } else if check_id == 84 && mid_migration_delta_written {
-            // Row 84 was updated strictly mid-migration (during Backfilling/CatchingUp)
-            // and never mutated post-cutover: strict catch-up delta proof!
+        } else if check_id == 84 {
+            // Updated after the snapshot and before cutover, never afterwards:
+            // a lost catch-up delta leaves the snapshot image [168, 336] here.
+            #[cfg(feature = "test-fixtures")]
             assert_eq!(
                 fields,
                 vec![777, 1_554],
                 "mid-migration catch-up delta row 84 must have strict [777, 1554], got {fields:?}"
             );
+            #[cfg(not(feature = "test-fixtures"))]
+            assert_eq!(fields, vec![168, 336], "untouched row 84, got {fields:?}");
         } else {
             // Includes row 1 (mutated pre-snapshot only -> value=5, doubled=10),
             // row 85 (seeded pre-snapshot), 1_000/max_written_id (created via v1),
