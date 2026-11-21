@@ -36678,8 +36678,8 @@ work_packages:
   objective: Implement ADR-0379. Add the retirement record and attribution and
     write it as the last step of every promotion (decisions 1 to 4, 9), admit a
     retired source through the ordinary open and the retired ledger join (5 to
-    8), add the lost-receipt finding (10), advance the format writer and refuse
-    earlier-release promotions typed (11), and amend SPEC 13.5 as accepted (12).
+    8), add the lost-receipt finding (10), advance the format writer and convert
+    earlier-release promotions offline (11), and amend SPEC 13.5 as accepted (12).
   requirements: [REP-005, REC-001, REC-004, STO-012, MIG-021, MIG-022]
   required_adrs: [ADR-0379, ADR-0325]
   allowed_paths:
@@ -36697,9 +36697,9 @@ work_packages:
   deliverables:
   - StoredPromotionRetirementAdministrationV1 (family 87), its attribution, registry role, bounds, and frozen vectors.
   - Retirement receipt transaction at the end of reconcile_committed_promotion, with crash recovery.
-  - Ordinary source open by fixed-position lookup, and the retired ledger join at start and maintenance reopen.
+  - Ordinary source open by request-index lookup, and the retired ledger join at start and maintenance reopen.
   - Lost-receipt health component, RDB-LOG-0307, and the audited acknowledgement command and record.
-  - Format writer 3, and the typed refusal of online migration on an earlier-release promotion.
+  - Format writer 3, the typed start refusal, and the offline promotion conversion in riffdb storage upgrade.
   - Real-daemon and process-crash tests for every ADR-0379 obligation, and compatibility fixtures.
   - SPEC 13.5 amendment, handbook pages for promotion, upgrade, and the breaking changes, release notes.
   acceptance_commands:
@@ -36716,11 +36716,11 @@ work_packages:
   standing_design_tests:
     interface_safety: No public surface can request, skip, forge, or revert a
       retirement, and acknowledging a lost receipt never lifts a fence.
-    scale: Two point reads per source open and one receipt transaction per
+    scale: One point read and one bounded index read per source open and one receipt transaction per
       promotion, with no scan and no growth with history.
   human_review_triggers:
   - A promotion reports success or readiness before its retirement record is durable.
-  - A retirement record is written anywhere but directly after its own promotion anchor.
+  - The running server retires or reconciles an earlier-release promotion, or the offline step loses data.
   - An existing admission, fence, or promotion record or frozen vector changes.
   - Any verify-first item in ADR-0379 Consequences proves false.
   - A reconciled-open mode, lazy retirement, or other stop-gap for unretired promoted stores is added.
