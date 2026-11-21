@@ -36730,11 +36730,12 @@ work_packages:
   name: Two-phase contract cutover prepared at follower quorum
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0380 decisions 1 through 17 and 19. Readiness and the
-    read-serving proposal (2, 3), stage frame serving and the follower prepared
-    marker (4, 5, 13), the prepared rank in acknowledgement and vote (6),
-    activation, withdrawal, and promotion (7, 8, 10, 11, 12), controls and status
-    (14), the receipt, marker, and wire encodings with the upgrade refusals (15, 16).
+  objective: Implement ADR-0380 decisions 1 through 17 and 19. Measured readiness
+    and the coordinator and store write freeze (2, 3), cutover composition and the
+    follower prepared marker (4, 5, 13), the prepared rank in acknowledgement and
+    vote (6), activation, withdrawal with retry, and promotion (7, 8, 10, 11),
+    the named accepted-loss flag (12), controls and status (14), and the
+    encodings with the upgrade refusals (15, 16).
   requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
   allowed_paths:
@@ -36752,7 +36753,9 @@ work_packages:
   deliverables:
   - Receipt format 2, the prepared marker, the stage-format sidecar, and their frozen vectors.
   - Replication protocol 2 messages, the typed handshake refusal, and the prepared rank in acknowledgement and vote.
-  - Primary driver with a read-serving proposal, stage frame serving, activation, withdrawal, and restart rules, single and multi-database.
+  - Primary driver with the write freeze, cutover composition, activation, stage-preserving withdrawal and retry, and restart rules, single and multi-database.
+  - Fence evidence V2, the named accepted-loss promotion flag, and its receipt and audit reporting.
+  - Write-park measurements on both bench profiles and the evidence check script fixing the readiness bound.
   - Follower prepare, held notice, swap, and the restart rule that keeps a stage at the cutover.
   - Promotion from a prepared marker and the hold of a promoted primary until its epoch holds the cutover.
   - Gate bypass for status, controls, and fence; status phases and counts; CLI progress lines.
@@ -36776,7 +36779,8 @@ work_packages:
       marker per stage, inside the existing waiter and time bounds.
   human_review_triggers:
   - Any node answers under the successor before the required voters have durably prepared the cutover.
-  - The predecessor store is closed, renamed over, or written at the proposed position before the activating phase is durable.
+  - The predecessor store is closed or renamed over, or any stage contains the cutover, before the activating phase is durable.
+  - A timeout withdrawal discards a stage, re-snapshots a follower, or fails a parked write.
   - Readiness or any report without a durable prepared marker counts toward the hold.
   - A Prepare, Cutover, or Abort sync row or a Changelog V3 frame changes bytes.
   - Any verify-first item in ADR-0380 Consequences proves false.
