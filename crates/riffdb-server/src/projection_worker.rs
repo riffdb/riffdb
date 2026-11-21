@@ -519,7 +519,7 @@ where
     let published_suspended = control.published_apply_mode()
         == Some(riffdb_storage_api::PublishedApplyModeV1::Suspended)
         && control.candidate().is_some();
-    for generation in [
+    for position in [
         (!published_suspended)
             .then_some(control.published())
             .flatten(),
@@ -527,44 +527,96 @@ where
     ]
     .into_iter()
     .flatten()
-    .map(ProjectionGenerationPosition::generation)
     {
-        match validate_and_recover_projection_generation(
-            controller,
-            resolved,
-            schema.clone(),
-            &control,
-            status.authoritative_head(),
-            generation,
-            limit,
-        ) {
-            Ok(ProjectionRecoveryOutcome::Clean(_)) => {}
-            Ok(
-                ProjectionRecoveryOutcome::FenceChanged
-                | ProjectionRecoveryOutcome::RebuildAllocated { .. },
-            ) => {
-                return Ok(ValidationProgress::StateChanged);
-            }
-            Err(error)
-                if error.kind()
-                    == riffdb_projection::ProjectionRecoveryErrorKind::Evaluation(
-                        riffdb_projection::ProjectionEvaluationErrorKind::MissingCommit,
+        let generation = position.generation();
+        let mut reread_checkpoint = true;
+        loop {
+            match validate_and_recover_projection_generation(
+                controller,
+                resolved,
+                schema.clone(),
+                &control,
+                status.authoritative_head(),
+                generation,
+                limit,
+            ) {
+                Ok(ProjectionRecoveryOutcome::Clean(_)) => break,
+                Ok(
+                    ProjectionRecoveryOutcome::FenceChanged
+                    | ProjectionRecoveryOutcome::RebuildAllocated { .. },
+                ) => {
+                    return Ok(ValidationProgress::StateChanged);
+                }
+                // The replay ran into pruned history: the checkpoint this
+                // attempt read no longer covers the retention watermark. For a
+                // Ready projection whose next commit is still retained that is
+                // no evidence against the generation, which can keep applying
+                // forward from its frontier, so nothing durable is recorded.
+                // A retention step writes a covering checkpoint with the
+                // watermark it advances, so one fresh read normally succeeds;
+                // if it does not, the typed error is surfaced and validation
+                // is attempted again on a later pass.
+                Err(error)
+                    if error.kind()
+                        == riffdb_projection::ProjectionRecoveryErrorKind::HistoryPruned
+                        && status.lifecycle() == ProjectionLifecycleV1::Ready
+                        && forward_application_possible(
+                            controller.repository(),
+                            position.frontier(),
+                        )? =>
+                {
+                    if !reread_checkpoint {
+                        return Err(ProjectionWorkerError::Recovery(error));
+                    }
+                    reread_checkpoint = false;
+                }
+                // Otherwise the generation needs history that is gone for good.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        riffdb_projection::ProjectionRecoveryErrorKind::HistoryPruned
+                            | riffdb_projection::ProjectionRecoveryErrorKind::Evaluation(
+                                riffdb_projection::ProjectionEvaluationErrorKind::MissingCommit,
+                            )
                     ) =>
-            {
-                let _ = controller
-                    .record_failure(
-                        schema.identity(),
-                        generation,
-                        ProjectionFailureCodeV1::MissingCommit,
-                        None,
-                    )
-                    .map_err(ProjectionWorkerError::Projection)?;
-                return Ok(ValidationProgress::StateChanged);
+                {
+                    let _ = controller
+                        .record_failure(
+                            schema.identity(),
+                            generation,
+                            ProjectionFailureCodeV1::MissingCommit,
+                            None,
+                        )
+                        .map_err(ProjectionWorkerError::Projection)?;
+                    return Ok(ValidationProgress::StateChanged);
+                }
+                Err(error) => return Err(ProjectionWorkerError::Recovery(error)),
             }
-            Err(error) => return Err(ProjectionWorkerError::Recovery(error)),
         }
     }
     Ok(ValidationProgress::Clean)
+}
+
+/// Whether the commit a generation at `frontier` applies next is still
+/// retained (or the generation is already at the retained end of history).
+fn forward_application_possible<R: AuthoritativeScanReader>(
+    repository: &R,
+    frontier: FrontierPosition,
+) -> Result<bool, ProjectionWorkerError> {
+    let one = StorageScanLimit::new(1).ok_or(ProjectionWorkerError::Integrity)?;
+    let request = match frontier {
+        FrontierPosition::BeforeFirst => CommitScanRequest::initial(one),
+        FrontierPosition::AppliedThrough(sequence) => {
+            CommitScanRequest::initial_after(sequence, one)
+        }
+    };
+    match repository.scan_commits(request) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == riffdb_storage_api::StorageErrorKind::HistoryPruned => {
+            Ok(false)
+        }
+        Err(error) => Err(ProjectionWorkerError::Storage(error)),
+    }
 }
 
 fn control_from_status(
@@ -1398,6 +1450,10 @@ mod tests {
             head: CommitSequence,
             earliest_retained: CommitSequence,
             candidate_has_checkpoint: bool,
+            /// The published generation has a checkpoint at its frontier from
+            /// this many recovery-checkpoint reads onward (`None`: never).
+            published_checkpoint_from_read: Option<usize>,
+            published_checkpoint_reads: Arc<std::sync::atomic::AtomicUsize>,
         }
 
         impl CatalogRepository for PrunedWorkerRepo {
@@ -1517,6 +1573,16 @@ mod tests {
                         .is_some_and(|c| c.generation() == generation)
                 {
                     Ok(Some((CommitSequence::new(2).expect("seq2"), vec![])))
+                } else if let Some(from_read) = self.published_checkpoint_from_read
+                    && let Some(FrontierPosition::AppliedThrough(frontier)) = control
+                        .published()
+                        .filter(|published| published.generation() == generation)
+                        .map(ProjectionGenerationPosition::frontier)
+                {
+                    let read = self
+                        .published_checkpoint_reads
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok((read >= from_read).then(|| (frontier, vec![])))
                 } else {
                     Ok(None)
                 }
@@ -1712,6 +1778,8 @@ mod tests {
             head: seq4,
             earliest_retained: seq3,
             candidate_has_checkpoint: true,
+            published_checkpoint_from_read: None,
+            published_checkpoint_reads: Arc::default(),
         };
         let mut state_a = ProjectionWorkerState::default();
         drive_projection(
@@ -1735,23 +1803,122 @@ mod tests {
         // instead of cycling Degraded <-> Rebuilding until TransitionLimit!
         let repo_b_state = Arc::new(Mutex::new(degraded_control));
         let repo_uncheckpointed = PrunedWorkerRepo {
-            bundle,
-            stored_bundle,
+            bundle: bundle.clone(),
+            stored_bundle: stored_bundle.clone(),
             control: Arc::clone(&repo_b_state),
             head: seq4,
             earliest_retained: seq3,
             candidate_has_checkpoint: false,
+            published_checkpoint_from_read: None,
+            published_checkpoint_reads: Arc::default(),
         };
         let mut state_b = ProjectionWorkerState::default();
         drive_projection(
             repo_uncheckpointed,
             ProjectionNotifier::from_registry(&registry),
             &resolved,
-            schema,
+            schema.clone(),
             &mut state_b,
         )
         .expect("worker must converge uncheckpointed candidate to Invalid without TransitionLimit livelock");
         let final_b = repo_b_state.lock().unwrap().clone();
         assert_eq!(final_b.lifecycle(), ProjectionLifecycleV1::Invalid);
+
+        // The remaining cases start from a healthy Ready projection and reach
+        // every other state through the worker itself.
+        let ready_through = |frontier: CommitSequence| {
+            StoredProjectionControlV1::new(
+                identity.clone(),
+                gen1,
+                Some(ProjectionGenerationPosition::new(
+                    gen1,
+                    FrontierPosition::AppliedThrough(frontier),
+                )),
+                None,
+                Some(PublishedApplyModeV1::Enabled),
+                ProjectionLifecycleV1::Ready,
+                None,
+            )
+            .expect("ready control")
+        };
+        let ready_repo = |control: &Arc<Mutex<StoredProjectionControlV1>>,
+                          published_checkpoint_from_read: Option<usize>,
+                          reads: &Arc<std::sync::atomic::AtomicUsize>| {
+            PrunedWorkerRepo {
+                bundle: bundle.clone(),
+                stored_bundle: stored_bundle.clone(),
+                control: Arc::clone(control),
+                head: seq4,
+                earliest_retained: seq3,
+                candidate_has_checkpoint: false,
+                published_checkpoint_from_read,
+                published_checkpoint_reads: Arc::clone(reads),
+            }
+        };
+
+        // Case C: Ready at the head with commits 1..=2 pruned. The first
+        // checkpoint read is the one a concurrent retention step has just
+        // outdated (no usable checkpoint, so the replay starts in the pruned
+        // prefix); the step's own checkpoint is there on the next read. The
+        // projection MUST stay Ready with no failure recorded.
+        let control_c = Arc::new(Mutex::new(ready_through(seq4)));
+        let reads_c = Arc::default();
+        drive_projection(
+            ready_repo(&control_c, Some(1), &reads_c),
+            ProjectionNotifier::from_registry(&registry),
+            &resolved,
+            schema.clone(),
+            &mut ProjectionWorkerState::default(),
+        )
+        .expect("a stale recovery checkpoint must not fail a Ready projection");
+        assert_eq!(*control_c.lock().unwrap(), ready_through(seq4));
+        assert_eq!(reads_c.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Case D: the same projection with no covering checkpoint on either
+        // read. Validation cannot complete, but the generation can still apply
+        // forward, so the worker reports the typed error and records nothing.
+        let control_d = Arc::new(Mutex::new(ready_through(seq3)));
+        let reads_d = Arc::default();
+        let error_d = drive_projection(
+            ready_repo(&control_d, None, &reads_d),
+            ProjectionNotifier::from_registry(&registry),
+            &resolved,
+            schema.clone(),
+            &mut ProjectionWorkerState::default(),
+        )
+        .expect_err("unvalidatable Ready projection must surface a typed error");
+        assert!(
+            matches!(
+                &error_d,
+                ProjectionWorkerError::Recovery(error)
+                    if error.kind()
+                        == riffdb_projection::ProjectionRecoveryErrorKind::HistoryPruned
+            ),
+            "{error_d:?}"
+        );
+        assert_eq!(
+            *control_d.lock().unwrap(),
+            ready_through(seq3),
+            "pruned validation history alone must not change a Ready projection"
+        );
+
+        // Case E: Ready at seq1 while commit 2 is pruned. Neither validation
+        // nor forward application is possible, so the worker MUST reach
+        // Invalid through Degraded in bounded steps.
+        let control_e = Arc::new(Mutex::new(ready_through(seq1)));
+        drive_projection(
+            ready_repo(&control_e, None, &Arc::default()),
+            ProjectionNotifier::from_registry(&registry),
+            &resolved,
+            schema,
+            &mut ProjectionWorkerState::default(),
+        )
+        .expect("an unrecoverable Ready projection must converge to Invalid");
+        let final_e = control_e.lock().unwrap().clone();
+        assert_eq!(final_e.lifecycle(), ProjectionLifecycleV1::Invalid);
+        assert_eq!(
+            final_e.failure().map(ProjectionFailureV1::code),
+            Some(ProjectionFailureCodeV1::MissingCommit)
+        );
     }
 }

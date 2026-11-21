@@ -39,6 +39,11 @@ pub enum ProjectionRecoveryErrorKind {
     Control(ProjectionCoreErrorKind),
     /// A storage result violated the closed recovery state machine.
     Integrity,
+    /// Validation replay needed authoritative history that retention has
+    /// pruned and no retained checkpoint covered it. This says nothing about
+    /// the generation's own evidence: no commit is known to be missing from
+    /// what the generation still has to apply.
+    HistoryPruned,
 }
 
 impl ProjectionRecoveryErrorKind {
@@ -47,6 +52,7 @@ impl ProjectionRecoveryErrorKind {
             Self::Evaluation(_) => "projection recovery replay failed",
             Self::Control(_) => "projection recovery control failed",
             Self::Integrity => "projection recovery state is inconsistent",
+            Self::HistoryPruned => "projection recovery replay history was pruned",
         }
     }
 }
@@ -85,6 +91,17 @@ impl fmt::Display for ProjectionRecoveryError {
 }
 
 impl Error for ProjectionRecoveryError {}
+
+/// Classifies a failed authoritative commit scan during validation replay,
+/// keeping a pruned prefix distinct from a commit missing inside the range
+/// the scan was able to read.
+fn map_replay_scan_error(error: riffdb_storage_api::StorageError) -> ProjectionRecoveryError {
+    if error.kind() == riffdb_storage_api::StorageErrorKind::HistoryPruned {
+        ProjectionRecoveryError::new(ProjectionRecoveryErrorKind::HistoryPruned)
+    } else {
+        map_storage_error(error).into()
+    }
+}
 
 impl From<ProjectionEvaluationError> for ProjectionRecoveryError {
     fn from(error: ProjectionEvaluationError) -> Self {
@@ -263,6 +280,7 @@ where
         resolved.projection_plan().measures().iter().any(|measure| {
             measure.aggregation() == riffdb_contract_ir::ProjectionAggregation::Mean
         });
+    let mut inexact_mean_checkpoint = false;
     let checkpoint = repository
         .read_projection_recovery_checkpoint(&schema, generation)
         .map_err(map_storage_error)?
@@ -276,6 +294,7 @@ where
             if requires_mean_accumulators
                 && rows.iter().any(|row| row.mean_accumulators().is_empty())
             {
+                inexact_mean_checkpoint = true;
                 return None;
             }
             let mut map = BTreeMap::new();
@@ -310,6 +329,20 @@ where
             Ok(page) => page,
             Err(ReplayError::InitialFenceChanged) => {
                 return Ok(ProjectionGenerationValidationOutcome::FenceChanged);
+            }
+            // A mean-bearing generation whose only checkpoint is inexact can
+            // be certified from complete history alone. Once that history is
+            // pruned the generation stays unavailable (`ADR-0360` decision 3):
+            // the required commits are missing for good, not merely uncovered
+            // by the checkpoint this attempt happened to read.
+            Err(ReplayError::Recovery(error))
+                if inexact_mean_checkpoint
+                    && error.kind() == ProjectionRecoveryErrorKind::HistoryPruned =>
+            {
+                return Err(ProjectionEvaluationError::new(
+                    ProjectionEvaluationErrorKind::MissingCommit,
+                )
+                .into());
             }
             Err(ReplayError::Recovery(error)) => return Err(error),
         };
@@ -550,7 +583,7 @@ where
             let page = self
                 .repository
                 .scan_commits(request)
-                .map_err(map_storage_error)?;
+                .map_err(map_replay_scan_error)?;
             if page.inclusive_upper() != self.expected_authoritative_head {
                 if request.inclusive_upper().is_none() {
                     return Err(ReplayError::InitialFenceChanged);
@@ -951,7 +984,7 @@ where
             let page = self
                 .repository
                 .scan_commits(request)
-                .map_err(map_storage_error)?;
+                .map_err(map_replay_scan_error)?;
             if page.inclusive_upper() != self.expected_authoritative_head {
                 // An initial scan captures the current head. A legal append
                 // after the caller's capture invalidates its fence, not its

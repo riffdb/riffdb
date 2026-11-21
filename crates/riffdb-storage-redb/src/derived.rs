@@ -2186,6 +2186,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod outbox_delivery_native;
     mod projection_batch;
+    mod recovery_checkpoint_retention;
     mod source_base;
     use std::num::{NonZeroU16, NonZeroU32};
     use std::path::PathBuf;
