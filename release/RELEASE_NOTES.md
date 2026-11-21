@@ -159,6 +159,31 @@ maintenance, replicated availability, and crash recovery backed by the passing
 18-phase release gate receipt at
 `release/evidence/deployable-application-alpha-v1.json`.
 
+## After `0.2.5`: Role and Row-Policy Acknowledgement and Bundle V27
+
+The changes in this section are in the source tree after the `v0.2.5` tag and
+are not part of the `v0.2.5` artifacts.
+
+- **`acknowledge role <Name>` and `acknowledge row_policy <Name>` in `.riffm`
+  migrations.** A successor that removes, changes, or adds a `role`, or
+  removes or changes a `row policy` or adds one over an existing entity, can
+  no longer be deployed directly. It needs a migration that names each
+  affected declaration. Previously an added role or row policy needed no
+  migration. See `docs/contracts/MIGRATIONS.md`.
+- **Bundle format V27 is selected only for such a successor.** Version
+  selection remains least-sufficient: every other contract compiles to the
+  same bytes and bundle hash as before. V27 changes no field layout. A server
+  that predates V27 refuses a V27 bundle.
+- **Deployment and catalog load check the acknowledgement.** Deployment
+  refuses a successor that changes a role or row policy below V27 or with a
+  compatibility report that does not name exactly those changes. Loading a
+  stored V27 edge recomputes the changes and requires the retained migration
+  bundle to acknowledge each one. Edges stored below V27 load as before.
+- **Decision-arm writes are located.** A `decide` arm that writes through a
+  binding owned by another arm or consumed by another decision is refused as
+  `RDB-C013` at the write, with the binding's declaration as the related
+  span, instead of as `RDB-C023` at the command name.
+
 ## Product Binaries
 
 - `riffdbd`

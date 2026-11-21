@@ -244,13 +244,52 @@ An empty body is valid when all necessary work is compiler-derived:
 migration TicketDesk from 1 to 2 {}
 ```
 
-When a migration modifies or removes a declared `role` or `row_policy`, the
-`.riffm` file must name each affected role or row policy explicitly using
-`acknowledge role <Name>` or `acknowledge row_policy <Name>` so authority and
-visibility changes cannot ride silently inside a migration edge. Undeclared
-role or row-policy modifications fail compilation and deployment with a
-source-span diagnostic, and post-cutoff (`V27+`) stored migration edges are
-re-validated on catalog load (`ADR-0376`).
+A successor that changes who holds authority or who can see rows must say so.
+The `.riffm` file names each affected declaration with
+`acknowledge role <Name>` or `acknowledge row_policy <Name>` when the
+successor:
+
+- removes, changes, or adds a `role`; or
+- removes or changes a `row policy`, or adds one over an entity the parent
+  already defines.
+
+```riffm
+migration TicketDesk from 1 to 2 {
+  acknowledge role OperatorRole
+  acknowledge row_policy TicketAccess
+}
+```
+
+An added declaration is acknowledged like a changed one because roles and row
+policies are bound by name: a grant or delegation issued against an earlier
+declaration of that name applies to whatever the name means in the active
+contract, and the first row policy on an entity makes every unbound reader of
+that entity lose access. A row policy declared together with the new entity it
+protects needs no acknowledgement.
+
+Such a successor cannot be deployed directly; it needs a migration, even one
+whose body holds only acknowledgements. A missing acknowledgement fails
+compilation with a source-span diagnostic and fails migration admission. An
+acknowledgement that names an unchanged or unknown declaration is refused as
+unnecessary.
+
+A successor that makes one of these changes is compiled as bundle format V27.
+No other bundle is: version selection stays least-sufficient, so a contract
+that changes no role or row policy keeps the bytes and identity it had.
+Deployment recomputes the difference from the parent and refuses a successor
+that makes such a change below V27 or whose compatibility report does not name
+exactly the changed roles and row policies. For an edge whose successor is
+V27, catalog load checks again instead of trusting what was stored:
+
+- the successor's report must name exactly the recomputed `role:` and
+  `row_policy:` findings; and
+- a migrated edge must have retained its migration bundle, and that bundle
+  must acknowledge each one.
+
+An edge that fails either check does not load. Edges stored below V27 were
+written before these findings existed and load as they always did. A stored
+bundle is never re-versioned, so upgrading the server does not change which
+rule an existing edge is held to.
 
 Missing, duplicate, stale, or unnecessary proofs fail with bounded source-span
 diagnostics.
