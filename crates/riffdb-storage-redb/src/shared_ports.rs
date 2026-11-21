@@ -487,9 +487,10 @@ impl RedbSharedPorts {
         self.operational().checkpoint_journal_suffix_for_migration()
     }
 
-    /// Emits `OnlineMigrationPrepareV1` on `Changelog V3` (`MIG-023`) if not
-    /// already present for `operation_id`, binding `candidate_bundle`,
-    /// `migration_bundle`, and the pre-prepare V3 point for follower staging.
+    /// Emits `OnlineMigrationPrepareV1` on `Changelog V3` (`MIG-023`) unless a
+    /// `Prepare` or `Cutover` is already present for `operation_id`, binding
+    /// `candidate_bundle`, `migration_bundle`, and the pre-prepare V3 point for
+    /// follower staging. A retained `Abort` is replaced.
     pub fn emit_online_migration_prepare_v3(
         &self,
         database_id: riffdb_types::DatabaseId,
@@ -508,10 +509,18 @@ impl RedbSharedPorts {
             let table = transaction
                 .open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL)
                 .map_err(crate::error::table_error)?;
-            if table
+            // A retained `Prepare` or `Cutover` is never replaced. An `Abort`
+            // ended that attempt, so a later acceptance of the same operation
+            // publishes a fresh `Prepare` at the current history point.
+            if let Some(existing) = table
                 .get(sync_key.as_slice())
                 .map_err(crate::error::precommit_storage_error)?
-                .is_some()
+                && !matches!(
+                    riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(
+                        existing.value()
+                    ),
+                    Ok(riffdb_storage_api::OnlineMigrationReplicationEventV1::Abort(_))
+                )
             {
                 return Ok(());
             }

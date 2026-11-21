@@ -144,6 +144,9 @@ impl RedbOnlineMigrationController {
         shared_ports: &RedbSharedPorts,
         build: &BackupBuildMetadataV1,
     ) -> Result<Option<OnlineContractMigrationReceiptV1>, StorageError> {
+        // A database that refuses the write, such as a fenced primary, keeps
+        // the row and still starts; the next start-up tries again.
+        let _ = Self::abort_unowned_prepares(maintenance, shared_ports);
         let Some(receipt) = maintenance.active_online_contract_migration_receipt()? else {
             return Ok(None);
         };
@@ -264,6 +267,40 @@ impl RedbOnlineMigrationController {
             | OnlineMigrationPhaseV1::FailedClosed
             | OnlineMigrationPhaseV1::Aborted => Ok(Some(receipt)),
         }
+    }
+
+    /// Replaces every replicated `Prepare` that no local migration owns with
+    /// an `Abort` on `Changelog V3`, and returns how many it replaced (`MIG-023`).
+    ///
+    /// A `Prepare` is owned while this database's receipt for its operation is
+    /// in progress or complete. A database promoted from follower holds the
+    /// previous primary's `Prepare` with no receipt, and a failed abort emission
+    /// can leave one beside a terminal receipt. Nothing will ever finish such a
+    /// row: it pins retention at its anchor and makes a later acceptance of the
+    /// same operation keep the stale anchor. The `Abort` replicates like any
+    /// other, so an attached follower discards its stage for the operation.
+    pub fn abort_unowned_prepares(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+    ) -> Result<usize, StorageError> {
+        let mut aborted = 0;
+        for (database_id, operation_id) in prepare_sync_rows(shared_ports)? {
+            let owned = maintenance
+                .read_online_contract_migration_receipt(operation_id)?
+                .is_some_and(|receipt| {
+                    !matches!(
+                        receipt.current_phase(),
+                        OnlineMigrationPhaseV1::FailedClosed | OnlineMigrationPhaseV1::Aborted
+                    )
+                });
+            if owned {
+                continue;
+            }
+            // No local failure classifies an attempt this database never ran.
+            shared_ports.emit_online_migration_abort_v3(database_id, operation_id, None)?;
+            aborted += 1;
+        }
+        Ok(aborted)
     }
 
     /// Opens or resumes the sibling online `RedbContractMigrationStage` for an
@@ -425,4 +462,69 @@ impl RedbOnlineMigrationController {
         maintenance.replace_online_contract_migration_receipt(&failed, &current)?;
         Ok(failed)
     }
+}
+
+/// Database and operation identity of every retained `Prepare` sync row.
+fn prepare_sync_rows(
+    shared_ports: &RedbSharedPorts,
+) -> Result<Vec<(riffdb_types::DatabaseId, ContractMigrationOperationId)>, StorageError> {
+    use redb::{ReadableDatabase as _, ReadableTable as _};
+    let read = shared_ports
+        .shared_redb()
+        .database
+        .begin_read()
+        .map_err(crate::error::transaction_error)?;
+    let table = match read.open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(crate::error::table_error(error)),
+    };
+    let mut prepares = Vec::new();
+    // One row per migration operation this database has ever staged.
+    for entry in table
+        .iter()
+        .map_err(crate::error::precommit_storage_error)?
+    {
+        let (key, value) = entry.map_err(crate::error::precommit_storage_error)?;
+        if !crate::keys::is_online_migration_sync_key(key.value()) {
+            continue;
+        }
+        if let riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(prepare) =
+            riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(value.value())
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?
+        {
+            prepares.push((prepare.database_id(), prepare.operation_id()));
+        }
+    }
+    Ok(prepares)
+}
+
+/// Reads the replicated lifecycle event a closed store retains for
+/// `operation_id`, without opening the store as a source or a follower.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn read_online_migration_sync_event_fixture(
+    database_path: &std::path::Path,
+    operation_id: ContractMigrationOperationId,
+) -> Result<Option<riffdb_storage_api::OnlineMigrationReplicationEventV1>, StorageError> {
+    use redb::ReadableDatabase as _;
+    let database = redb::ReadOnlyDatabase::open(database_path)
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    let read = database
+        .begin_read()
+        .map_err(crate::error::transaction_error)?;
+    let table = match read.open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(crate::error::table_error(error)),
+    };
+    let key = crate::keys::encode_online_migration_sync_key(operation_id);
+    table
+        .get(key.as_slice())
+        .map_err(crate::error::precommit_storage_error)?
+        .map(|row| {
+            riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(row.value())
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))
+        })
+        .transpose()
 }

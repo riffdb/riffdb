@@ -367,6 +367,104 @@ fn online_retention_honors_a_staged_migration_frozen_frontier() {
     assert!(retention_tombstones(&path.0).is_empty());
 }
 
+/// A database promoted from follower holds the previous primary's `Prepare`
+/// with no receipt (`MIG-023`). That row pins retention at its anchor until
+/// primary start-up replaces it with an `Abort`; then the lane advances.
+// req: MIG-023, STO-031
+#[test]
+fn online_retention_is_released_when_an_unowned_migration_prepare_is_aborted() {
+    use riffdb_storage_redb::{RedbMaintenanceStorage, RedbOnlineMigrationController};
+    use riffdb_types::{
+        ContractBundleHash, ContractMigrationInputHash, ContractMigrationOperationId,
+        MigrationBundleHash,
+    };
+    let path = TestDatabasePath::new("online-retention-unowned-prepare");
+    prepare_command_database(&path.0);
+    let operation = ContractMigrationOperationId::from_unix_milliseconds_and_random(2, [0x24; 10])
+        .expect("operation id");
+    {
+        let ports = open_operational_completed_fixture(
+            RedbStore::open(&path.0).expect("open segmented source"),
+        );
+        let group = |group: u64| {
+            (1..=GROUP)
+                .map(|ordinal| command_fixture_at(group * GROUP + ordinal))
+                .collect::<Vec<_>>()
+        };
+        commit_command_group(&ports, &group(0));
+        // Anchored inside the history the lane would otherwise prune.
+        ports
+            .shared_ports()
+            .emit_online_migration_prepare_v3(
+                database_id(),
+                operation,
+                ContractMigrationInputHash::from_bytes([0x55; 32]),
+                riffdb_storage_api::ContractMigrationArtifactsV1::new(
+                    ContractBundleHash::from_bytes([0x66; 32]),
+                    ContractBundleHash::from_bytes([0x77; 32]),
+                    MigrationBundleHash::from_bytes([0x88; 32]),
+                ),
+                b"candidate",
+                b"migration",
+            )
+            .expect("plant the replicated Prepare");
+        for index in 1..GROUPS {
+            commit_command_group(&ports, &group(index));
+        }
+    }
+    {
+        let database = Database::open(&path.0).expect("open delivery fixture");
+        for sequence in 1..=GROUP * GROUPS {
+            retention_deliver_outbox_status_at(&database, sequence);
+        }
+    }
+    let backups = path.0.with_extension("backups");
+    let ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("open source"));
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&path.0, &backups).expect("open maintenance");
+    let fenced = OnlineRetentionStep::Held(OnlineRetentionHold::Fenced(
+        riffdb_storage_api::RetentionFenceBinding::StagedMigrationFrozenFrontier,
+    ));
+    // The anchor is commit `GROUP`; the next whole segment ends past it.
+    let first = ports
+        .online_retention_step(sequences(1), sequences(256))
+        .expect("step below the anchor");
+    let pinned = if first == fenced {
+        first
+    } else {
+        ports
+            .online_retention_step(sequences(1), sequences(256))
+            .expect("step at the anchor")
+    };
+    assert_eq!(pinned, fenced, "the unowned Prepare pins retention");
+
+    assert!(
+        RedbOnlineMigrationController::reconcile_after_reopen(
+            &maintenance,
+            &ports.shared_ports(),
+            &riffdb_storage_api::BackupBuildMetadataV1::new(
+                "0.2.5",
+                "abc1234",
+                "1.88.0",
+                1,
+                vec![]
+            )
+            .expect("build metadata"),
+        )
+        .expect("reconcile after reopen")
+        .is_none()
+    );
+    assert!(
+        matches!(
+            ports
+                .online_retention_step(sequences(1), sequences(256))
+                .expect("step after the abort"),
+            OnlineRetentionStep::Advanced { through, .. } if through > GROUP
+        ),
+        "retention advances past the aborted migration's anchor"
+    );
+}
+
 #[test]
 fn online_retention_crash_child() {
     let Ok(mode) = std::env::var(ONLINE_RETENTION_CHILD_MODE) else {

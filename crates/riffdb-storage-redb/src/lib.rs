@@ -431,6 +431,9 @@ pub use migration_stage::{
     sweep_orphaned_follower_online_migration_stages, try_resume_follower_online_migration_stage,
 };
 pub use online_migration::RedbOnlineMigrationController;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use online_migration::read_online_migration_sync_event_fixture;
 pub use outbox_ports::RedbOutboxPorts;
 pub use retention::{
     ONLINE_RETENTION_STEP_SEQUENCES, OnlineRetentionHold, OnlineRetentionPhases,

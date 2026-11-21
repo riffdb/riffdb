@@ -2152,3 +2152,195 @@ fn startup_rechecks_a_v27_migrated_edges_acknowledgement_against_its_retained_mi
         Err(riffdb_catalog::CatalogErrorKind::InvalidHistoricalEvidence)
     );
 }
+
+fn commit_v1_rows(ports: &RedbOperationalPorts, rows: std::ops::RangeInclusive<u64>) {
+    for row_id in rows {
+        commit_v1_row(
+            ports,
+            primary_database_id(),
+            RowWriteSpec {
+                commit_ordinal: row_id,
+                row_id,
+                value: i64::try_from(row_id).expect("i64"),
+                prior: None,
+            },
+        );
+    }
+}
+
+fn retained_sync_event(
+    database: &Path,
+    operation: ContractMigrationOperationId,
+) -> Option<riffdb_storage_api::OnlineMigrationReplicationEventV1> {
+    riffdb_storage_redb::read_online_migration_sync_event_fixture(database, operation)
+        .expect("read the retained sync event")
+}
+
+// A database promoted from follower holds the previous primary's `Prepare` and
+// no receipt for it. Nothing can finish that migration, so primary start-up
+// replaces the row with an `Abort`, and accepting the same operation again
+// publishes a `Prepare` at the current history point instead of keeping the
+// abandoned one.
+// req: MIG-021, MIG-023
+#[test]
+fn a_prepare_without_a_receipt_is_aborted_on_reopen_and_the_same_operation_prepares_afresh() {
+    use riffdb_storage_api::OnlineMigrationReplicationEventV1 as Event;
+    let root = TestRoot::new("unowned-prepare");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize_and_activate_v1(&database, primary_database_id());
+    let operation = operation_id(0x31);
+    let initial_receipt = build_online_receipt(primary_database_id(), operation);
+    let f = fixtures();
+
+    // The replicated `Prepare`, anchored after two commits, with no receipt.
+    {
+        let ports = open_operational_standard(&database, primary_database_id());
+        commit_v1_rows(&ports, 1..=2);
+        ports
+            .shared_ports()
+            .emit_online_migration_prepare_v3(
+                primary_database_id(),
+                operation,
+                initial_receipt.input_hash(),
+                initial_receipt.artifacts(),
+                &f.candidate_bytes,
+                &f.migration_bytes,
+            )
+            .expect("plant the replicated Prepare");
+        commit_v1_rows(&ports, 3..=40);
+    }
+    let Some(Event::Prepare(abandoned)) = retained_sync_event(&database, operation) else {
+        panic!("the abandoned Prepare is retained");
+    };
+    let abandoned_anchor = abandoned.anchor_v3_point();
+    assert_eq!(
+        abandoned_anchor.frontier().application(),
+        CommitSequence::new(2)
+    );
+
+    {
+        let ports = open_operational_standard(&database, primary_database_id());
+        let shared = ports.shared_ports();
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+        assert!(
+            maintenance
+                .read_online_contract_migration_receipt(operation)
+                .expect("read receipt")
+                .is_none()
+        );
+        assert!(
+            RedbOnlineMigrationController::reconcile_after_reopen(
+                &maintenance,
+                &shared,
+                &build_metadata(),
+            )
+            .expect("reconcile after reopen")
+            .is_none(),
+            "no migration is active on this database"
+        );
+        assert_eq!(
+            RedbOnlineMigrationController::abort_unowned_prepares(&maintenance, &shared)
+                .expect("reconcile again"),
+            0,
+            "nothing is left to abort"
+        );
+    }
+    assert!(
+        matches!(
+            retained_sync_event(&database, operation),
+            Some(Event::Abort(abort)) if abort.failure().is_none()
+        ),
+        "the unowned Prepare is replaced by an Abort"
+    );
+
+    // The same operation is accepted again and runs from the current point.
+    {
+        let ports = open_operational_standard(&database, primary_database_id());
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(&database, &backup_root).expect("reopen maintenance");
+        let receipt = RedbOnlineMigrationController::accept_and_snapshot(
+            &maintenance,
+            &ports.shared_ports(),
+            &initial_receipt,
+            &f.candidate_bytes,
+            &f.migration_bytes,
+            &build_metadata(),
+        )
+        .expect("accept the same operation again");
+        assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::Backfilling);
+    }
+    let Some(Event::Prepare(fresh)) = retained_sync_event(&database, operation) else {
+        panic!("the accepted operation publishes a Prepare over the Abort");
+    };
+    assert_ne!(fresh.anchor_v3_point(), abandoned_anchor);
+    assert!(
+        fresh.anchor_v3_point().frontier().application() > CommitSequence::new(2),
+        "the fresh Prepare is anchored at the current history point"
+    );
+}
+
+// A migration this database is running owns its `Prepare`: a restart of the
+// primary resumes it and leaves the replicated row exactly as it was.
+// req: MIG-021, MIG-023
+#[test]
+fn an_in_progress_migration_keeps_its_prepare_across_a_primary_restart() {
+    let root = TestRoot::new("owned-prepare");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize_and_activate_v1(&database, primary_database_id());
+    let operation = operation_id(0x32);
+    let f = fixtures();
+    {
+        let ports = open_operational_standard(&database, primary_database_id());
+        commit_v1_rows(&ports, 1..=20);
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+        let receipt = RedbOnlineMigrationController::accept_and_snapshot(
+            &maintenance,
+            &ports.shared_ports(),
+            &build_online_receipt(primary_database_id(), operation),
+            &f.candidate_bytes,
+            &f.migration_bytes,
+            &build_metadata(),
+        )
+        .expect("accept and snapshot");
+        assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::Backfilling);
+    }
+    let before = retained_sync_event(&database, operation).expect("Prepare is retained");
+    assert!(matches!(
+        before,
+        riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(_)
+    ));
+    {
+        let ports = open_operational_standard(&database, primary_database_id());
+        let shared = ports.shared_ports();
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(&database, &backup_root).expect("reopen maintenance");
+        assert_eq!(
+            RedbOnlineMigrationController::abort_unowned_prepares(&maintenance, &shared)
+                .expect("reconcile unowned prepares"),
+            0
+        );
+        let resumed = RedbOnlineMigrationController::reconcile_after_reopen(
+            &maintenance,
+            &shared,
+            &build_metadata(),
+        )
+        .expect("reconcile after restart")
+        .expect("the migration is still active");
+        assert_eq!(resumed.current_phase(), OnlineMigrationPhaseV1::Backfilling);
+        assert!(
+            shared
+                .online_migration_source_hold_v3(&resumed.source_hold_id())
+                .expect("read hold")
+                .is_some()
+        );
+    }
+    assert_eq!(
+        retained_sync_event(&database, operation),
+        Some(before),
+        "an owned Prepare is left untouched"
+    );
+}
