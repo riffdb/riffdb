@@ -3373,6 +3373,18 @@ impl OnlineUpgradeFixture {
         predecessor_pid: Option<u32>,
         backup_root: Option<&Path>,
     ) -> TestResult<Value> {
+        self.run_online_upgrade(work, predecessor_pid, backup_root, None)
+    }
+
+    /// `systemctl_dir` selects `--predecessor-systemd user` with that directory
+    /// first on `PATH`.
+    fn run_online_upgrade(
+        &self,
+        work: &Path,
+        predecessor_pid: Option<u32>,
+        backup_root: Option<&Path>,
+        systemctl_dir: Option<&Path>,
+    ) -> TestResult<Value> {
         let pid_text = predecessor_pid.map(|pid| pid.to_string());
         let mut args = vec![
             "storage",
@@ -3387,6 +3399,9 @@ impl OnlineUpgradeFixture {
         ];
         if let Some(pid) = pid_text.as_deref() {
             args.extend_from_slice(&["--predecessor-pid", pid]);
+        }
+        if systemctl_dir.is_some() {
+            args.extend_from_slice(&["--predecessor-systemd", "user"]);
         }
         let mut full = vec![
             "--output",
@@ -3414,6 +3429,13 @@ impl OnlineUpgradeFixture {
             .env_remove("RIFFDB_BACKUP_ROOT");
         if let Some(root) = backup_root {
             command.env("RIFFDB_BACKUP_ROOT", root);
+        }
+        if let Some(dir) = systemctl_dir {
+            let mut search = vec![dir.to_path_buf()];
+            search.extend(std::env::split_paths(
+                &std::env::var_os("PATH").ok_or_else(|| err("PATH is not set"))?,
+            ));
+            command.env("PATH", std::env::join_paths(search)?);
         }
         let out = command.output()?;
         serde_json::from_slice(&out.stdout).map_err(|e| {
@@ -3706,5 +3728,72 @@ fn f09_f49_online_upgrade_uses_the_backup_root_the_daemon_runs_with() -> TestRes
         "promotion receipts must be installed under the backup root the daemon reads"
     );
     fixture.primary.reap()?;
+    Ok(())
+}
+
+// F-09/F-49: `--predecessor-systemd` must verify the unit's MainPID like
+// `--predecessor-pid`: a unit running with another backup root is not stopped.
+// req: REP-005, REC-001
+#[cfg(target_os = "linux")]
+#[test]
+fn f09_f49_systemd_unit_with_another_backup_root_is_refused_before_it_is_stopped() -> TestResult<()>
+{
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-f09-systemd-backup-root-")
+        .tempdir()?;
+    let work = temp.path();
+    let daemon_backups = work.join("daemon-backups");
+    fs::create_dir_all(&daemon_backups)?;
+    fs::set_permissions(&daemon_backups, fs::Permissions::from_mode(0o700))?;
+    let mut fixture = OnlineUpgradeFixture::start_with(
+        work,
+        true,
+        &[("RIFFDB_BACKUP_ROOT", daemon_backups.as_path())],
+    )?;
+    let inode_before = fixture.database_inode()?;
+    let main_pid = fixture
+        .primary
+        .pid()
+        .ok_or_else(|| err("predecessor pid missing"))?;
+
+    // A `systemctl` that reports the daemon as the unit's MainPID and records,
+    // but refuses, any attempt to stop the unit.
+    let shim_dir = work.join("systemctl-shim");
+    fs::create_dir_all(&shim_dir)?;
+    let stop_log = work.join("systemctl-stop.log");
+    let shim = shim_dir.join("systemctl");
+    fs::write(
+        &shim,
+        format!(
+            "#!/usr/bin/env bash\ncase \"$*\" in\n    *show*MainPID*) echo {main_pid} ;;\n    *is-active*) exit 0 ;;\n    *stop*) echo stop >>{log:?}; exit 1 ;;\nesac\n",
+            log = path_str(&stop_log)?
+        ),
+    )?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
+
+    let refused = fixture.run_online_upgrade(work, None, None, Some(&shim_dir))?;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "predecessor_backup_root_mismatch",
+        "{refused}"
+    );
+    assert!(
+        !stop_log.exists(),
+        "a unit with another backup root must not be stopped"
+    );
+    assert_eq!(fixture.database_inode()?, inode_before);
+    let health = run_admin_cli_json(
+        &fixture.bins.riffdb,
+        work,
+        &fixture.primary_endpoint,
+        &fixture.certs.ca_pem,
+        &fixture.upgrade_cred,
+        &["server", "health"],
+    )?;
+    assert_eq!(
+        health["ok"], true,
+        "the mismatch must be found before the daemon is fenced: {health}"
+    );
+    fixture.primary.stop()?;
     Ok(())
 }

@@ -139,7 +139,11 @@ The backup root is resolved the way `riffdbd` resolves it: `RIFFDB_BACKUP_ROOT`
 `RIFFDB_BACKUP_ROOT`; when the CLI can see that the daemon named by
 `--predecessor-pid` uses a different root it fails with
 `predecessor_backup_root_mismatch` before staging, fencing, or signalling
-anything. The CLI holds that root's `.maintenance/owner.lock` until the last
+anything. `--predecessor-systemd` applies the same identity and backup-root
+checks to the unit's main PID before stopping the unit. On Linux, if the
+daemon's environment cannot be read, an override cannot be ruled out and the
+command fails with `predecessor_identity_unverified` without signalling it;
+stop the daemon yourself and rerun. The CLI holds that root's `.maintenance/owner.lock` until the last
 file of the swap has been moved, so a daemon started during the swap refuses to
 open the store. If neither an `owner.lock` nor the database file can be found to
 probe, the command fails with `predecessor_lock_probe_failed` instead of
