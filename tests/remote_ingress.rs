@@ -437,8 +437,12 @@ fn write_server_config(
 /// Runs the daemon to its start-up refusal, keeping its diagnostics. The child
 /// controller drains stderr without interpreting it, so this leg runs the same
 /// executable directly.
+///
+/// The refusal is bounded by `START_TIMEOUT`: a daemon that wrongly starts
+/// serves until it is stopped, so it is killed and reported as a failure
+/// instead of being waited on.
 fn orphaned_start_up(config: &Path) -> TestResult<std::process::Output> {
-    Ok(std::process::Command::new(std::env::current_exe()?)
+    let mut child = std::process::Command::new(std::env::current_exe()?)
         .env_clear()
         .arg("--projections-root")
         .arg(config.with_extension("projections"))
@@ -446,7 +450,63 @@ fn orphaned_start_up(config: &Path) -> TestResult<std::process::Output> {
         .arg(config)
         .env(CHILD_MODE, "1")
         .stdin(std::process::Stdio::null())
-        .output()?)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    // Both pipes reach end-of-file when the child exits, so draining them is
+    // the exit signal as well as the diagnostics.
+    let (drained, streams) = std::sync::mpsc::channel();
+    let mut drains = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let drained = drained.clone();
+        drains.push(std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stdout.read_to_end(&mut bytes);
+            let _ = drained.send((true, bytes));
+        }));
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let drained = drained.clone();
+        drains.push(std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            let _ = drained.send((false, bytes));
+        }));
+    }
+    drop(drained);
+    let deadline = std::time::Instant::now() + START_TIMEOUT;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut timed_out = false;
+    for _ in 0..drains.len() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match streams.recv_timeout(remaining) {
+            Ok((true, bytes)) => stdout = bytes,
+            Ok((false, bytes)) => stderr = bytes,
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    if timed_out {
+        child.kill()?;
+    }
+    let status = child.wait()?;
+    for drain in drains {
+        drain.join().map_err(|_| "start-up output drain panicked")?;
+    }
+    if timed_out {
+        return Err(format!(
+            "the daemon did not refuse start-up within {START_TIMEOUT:?}; it was killed ({status})"
+        )
+        .into());
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn child_specification(config: PathBuf) -> TestResult<ChildProcessSpec> {
