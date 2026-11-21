@@ -65,6 +65,8 @@ mod outbox_worker;
 mod port_driver;
 mod process_graph;
 mod projection_adapter;
+#[cfg(feature = "test-fixtures")]
+mod projection_checkpoint_probe;
 mod projection_read_source;
 mod projection_worker;
 mod promotion_admission;
@@ -116,6 +118,10 @@ pub mod test_fixtures {
     };
     pub use crate::maintenance_recovery_controller::MaintenanceRecoveryTestPoint;
     pub use crate::online_cutover_probe::{OnlineCutoverTestPoint, install_online_cutover_probe};
+    pub use crate::projection_checkpoint_probe::{
+        ProjectionCheckpointRead, ProjectionProbeRetentionStep, ProjectionValidationEvent,
+        install_projection_checkpoint_read_probe, install_projection_validation_probe,
+    };
 
     use std::process::ExitCode;
 

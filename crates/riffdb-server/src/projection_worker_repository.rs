@@ -10,11 +10,28 @@ use std::sync::atomic::Ordering;
 pub(super) struct ProjectionWorkerRepository<R> {
     inner: R,
     stop: Arc<StopState>,
+    #[cfg(feature = "test-fixtures")]
+    checkpoint_read_observer: Option<crate::projection_checkpoint_probe::CheckpointReadObserver>,
 }
 
 impl<R> ProjectionWorkerRepository<R> {
     pub(super) fn new(inner: R, stop: Arc<StopState>) -> Self {
-        Self { inner, stop }
+        Self {
+            inner,
+            stop,
+            #[cfg(feature = "test-fixtures")]
+            checkpoint_read_observer: None,
+        }
+    }
+
+    /// Carries a fixture observer of completed recovery checkpoint reads.
+    #[cfg(feature = "test-fixtures")]
+    pub(super) fn with_checkpoint_read_observer(
+        mut self,
+        observer: Option<crate::projection_checkpoint_probe::CheckpointReadObserver>,
+    ) -> Self {
+        self.checkpoint_read_observer = observer;
+        self
     }
 
     fn before_call(&self) -> Result<(), api::StorageError> {
@@ -196,7 +213,15 @@ impl<R: api::ProjectionRecoveryRepository> api::ProjectionRecoveryRepository
         api::StorageError,
     > {
         self.before_call()?;
-        self.inner
-            .read_projection_recovery_checkpoint(schema, generation)
+        let checkpoint = self
+            .inner
+            .read_projection_recovery_checkpoint(schema, generation)?;
+        // Validation holds this result while it starts its replay scan; a
+        // fixture may run a retention step in exactly that interval.
+        #[cfg(feature = "test-fixtures")]
+        if let Some(observer) = &self.checkpoint_read_observer {
+            observer(checkpoint.as_ref().map(|(frontier, _)| *frontier));
+        }
+        Ok(checkpoint)
     }
 }

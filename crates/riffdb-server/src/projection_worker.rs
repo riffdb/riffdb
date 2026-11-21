@@ -176,7 +176,12 @@ impl RunningProjectionWorker {
             changed: Condvar::new(),
             interrupted: AtomicBool::new(false),
         });
+        #[cfg(feature = "test-fixtures")]
+        let checkpoint_read_observer =
+            crate::projection_checkpoint_probe::observer_for(storage.clone());
         let storage = ProjectionWorkerRepository::new(storage, Arc::clone(&stop));
+        #[cfg(feature = "test-fixtures")]
+        let storage = storage.with_checkpoint_read_observer(checkpoint_read_observer);
         let status = ProjectionWorkerStatus::new();
         let worker_stop = Arc::clone(&stop);
         let worker_status = status.clone();
@@ -392,6 +397,10 @@ where
                 ValidationProgress::Clean => {
                     state.clean_generations.remove(&identity);
                     state.validated.insert(identity.clone());
+                    #[cfg(feature = "test-fixtures")]
+                    crate::projection_checkpoint_probe::observe_validation(
+                        crate::projection_checkpoint_probe::ProjectionValidationEvent::Validated,
+                    );
                     if state.deferred.remove(&identity) {
                         tracing::info!(
                             projection_id = %identity.projection_id(),
@@ -403,6 +412,10 @@ where
                 // and the deferral is logged only when it begins.
                 ValidationProgress::Deferred => {
                     deferred_this_pass = true;
+                    #[cfg(feature = "test-fixtures")]
+                    crate::projection_checkpoint_probe::observe_validation(
+                        crate::projection_checkpoint_probe::ProjectionValidationEvent::Deferred,
+                    );
                     if state.deferred.insert(identity.clone()) {
                         tracing::warn!(
                             projection_id = %identity.projection_id(),

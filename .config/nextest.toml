@@ -115,6 +115,15 @@ priority = 90
 filter = 'binary_id(=riffdb-sim::recovery_oracle) & test(=online_retention::every_online_retention_crash_window_recovers_to_a_valid_watermark)'
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
+[[profile.ci.overrides]]
+# Standard-profile retention prunes only sealed journal extents, so each of
+# these daemon tests first commits about 10,000 commands through the public API
+# until the background checkpoint seals one. About 30 s each with four running
+# together on a workstation; a loaded runner needs margin over 120 s. Keep the
+# real sealing workload and every assertion.
+filter = 'binary_id(=riffdb-server::projection_validation_retention) & test(/^standard_/)'
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'
 list-wrapper = "harnessless"

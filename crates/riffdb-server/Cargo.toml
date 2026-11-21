@@ -187,3 +187,13 @@ required-features = ["test-fixtures"]
 name = "riffdbd-online-cutover-fixture"
 path = "tests/fixtures/online_cutover_daemon.rs"
 required-features = ["test-fixtures"]
+
+[[bin]]
+name = "riffdbd-projection-checkpoint-fixture"
+path = "tests/fixtures/projection_checkpoint_daemon.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "projection_validation_retention"
+path = "../../tests/projection_validation_retention.rs"
+required-features = ["test-fixtures"]
