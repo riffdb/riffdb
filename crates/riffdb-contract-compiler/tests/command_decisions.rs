@@ -260,7 +260,7 @@ contract DecisionCost version 1 {{
     assert_eq!(aggregate_bundle.format_version(), BUNDLE_FORMAT_VERSION_V25);
 }
 
-// req: IR-001, IR-003
+// req: DSL-001, CMP-001
 #[test]
 fn f100_f171_workflow_lease_decision_compiles_and_round_trips_while_unleased_is_rejected() {
     const V1_SOURCE: &str = r#"

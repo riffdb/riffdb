@@ -36528,3 +36528,47 @@ work_packages:
     scale: Voter identities remain bounded by the existing membership limit.
   human_review_triggers:
   - Lease or acknowledgement membership can diverge from configured election membership.
+
+- id: WP-949
+  name: Pass-5 security, migration, durability, and governance supersession
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0376 covering saga resume non-widening (F-76),
+    session-credential-bound MCP pre-auth bypass and abuse termination, explicit
+    .riffm role/row-policy declarations with V27 durable cutoff (F-54), and
+    Pass-5 durability, replication, migration, and governance remediations.
+  requirements: [CMP-001, DSL-001, MCP-001, MIG-015, REC-001, REP-003, SEC-001, TXN-001]
+  required_adrs: [ADR-0376]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0374-pass-3-remediation-guarantees-pre-release-fixture-baseline-and-backlog-deferral.md
+  - adr/0376-pass-5-security-migration-durability-and-governance-supersession.md
+  - crates/**
+  - tests/**
+  - docs/**
+  - scripts/release-source-upgrade
+  - release/distribution/install-riffdb
+  deliverables:
+  - Non-widening saga resume authority checks and boundary regression tests (F-76).
+  - Constant-time session-bound MCP pre-auth bypass and per-session abuse termination.
+  - Explicit .riffm role and row_policy acknowledgements with V27 durable load cutoff (F-54).
+  - Pass-5 medium and lower remediation fixes with public-boundary proof tests.
+  acceptance_commands:
+  - ./scripts/check-adr-form
+  - ./scripts/adr-index --check
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/ci-all
+  exit_gate: Every ADR-0376 obligation resolves to a passing public-boundary test
+    and full workspace verification passes cleanly.
+  standing_design_tests:
+    interface_safety: No public surface permits silent saga authority widening,
+      unauthenticated MCP rate-limit bypass, or undeclared role/row-policy mutation.
+    scale: Session binding, HNSW reservations, cursor budgets, and follower cutover
+      remained bounded with no quadratic scans or unbounded allocations.
+  human_review_triggers:
+  - Saga resume replaces retained_authority with a wider CapabilityGrantV1.
+  - Hosted MCP pre-auth bypass succeeds without constant-time session credential match.
+  - A post-V27 migration modifies roles or row policies without explicit .riffm declaration.
+  - Accepted ADR text is edited in place instead of superseded by a proposed record.

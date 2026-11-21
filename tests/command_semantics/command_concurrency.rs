@@ -2267,7 +2267,7 @@ fn duplicate_request_id_in_group_isolates_offending_command_as_request_conflict(
         .expect("drain duplicate-request-id coordinator");
 }
 
-// req: COM-001, COM-003
+// req: TXN-001, TXN-002
 #[test]
 fn cancelled_peer_in_grouped_batch_commits_survivor_without_stopping_coordinator() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

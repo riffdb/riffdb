@@ -865,7 +865,7 @@ fn generated_typescript_and_go_clients_connect_and_serialize_json_ergonomically(
     ));
 }
 
-// req: MCP-002, AUTH-002
+// req: MCP-001, SEC-001
 #[test]
 fn f166_prioritizing_visible_selects_authorized_colliding_query_before_snake_case_dedup() {
     let bundle = compile_contract_source(CONTRACT).expect("contract");

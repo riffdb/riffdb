@@ -7245,7 +7245,7 @@ mod tests {
         );
     }
 
-    // req: MCP-002, AUTH-002
+    // req: MCP-001, SEC-001
     #[test]
     fn f166_legacy_colliding_snake_case_queries_preserve_authorized_losing_operation() {
         let contract = compile_contract_source(

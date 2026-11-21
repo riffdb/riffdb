@@ -408,6 +408,7 @@ record with no front matter.
 | [0373](0373-sdk-cli-availability-scrub-and-performance-hardening.md) | SDK response bounds, CLI domain exit codes, server availability, scrub index reconciliation, and performance hardening | Accepted | guarantee |
 | [0374](0374-pass-3-remediation-guarantees-pre-release-fixture-baseline-and-backlog-deferral.md) | Pass 3 Remediation Guarantees Pre-Release Fixture Baseline And Backlog Deferral | Accepted | guarantee |
 | [0375](0375-pass-4-hardening-tls-renewal-signed-installer-and-backlog-guarantees.md) | Pass 4 Hardening TLS Renewal Signed Installer And Backlog Guarantees | Accepted | guarantee |
+| [0376](0376-pass-5-security-migration-durability-and-governance-supersession.md) | Pass 5 Security Migration Durability And Governance Supersession | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
