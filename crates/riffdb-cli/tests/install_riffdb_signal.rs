@@ -1,6 +1,3 @@
-#![cfg(target_os = "linux")]
-#![forbid(unsafe_code)]
-
 //! `release/distribution/install-riffdb` must stop when it is interrupted.
 //!
 //! The installer stages each component in a `.pending` path and renames it into
@@ -8,6 +5,9 @@
 //! script carry on, so the remaining steps rebuilt and published a partial tree.
 //! These tests deliver the signal at an exact point (the first editor asset
 //! install) through a wrapper for `install(1)` placed first on `PATH`.
+
+#![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
 
 use std::error::Error;
 use std::fs;
