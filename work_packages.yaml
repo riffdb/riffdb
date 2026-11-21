@@ -36725,14 +36725,14 @@ work_packages:
   - Any verify-first item in ADR-0379 Consequences proves false.
   - A reconciled-open mode, lazy retirement, or other stop-gap for unretired promoted stores is added.
 - id: WP-953
-  name: Contract cutover activation at follower quorum
+  name: Two-phase contract cutover prepared at follower quorum
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0380. Add the follower stage-readiness report and the
-    cutover admission rule (decisions 3, 4), hold the cutover gate until the
-    existing acknowledgement quorum holds the cutover position on the live and
-    restart paths (5, 6, 7, 9), gate follower successor reads (11), and amend
-    MIG-022, MIG-023, and REP-006 with the accepted wording (16).
+  objective: Implement ADR-0380 decisions 1 through 17 and 19. Readiness and the
+    read-serving proposal (2, 3), stage frame serving and the follower prepared
+    marker (4, 5, 13), the prepared rank in acknowledgement and vote (6),
+    activation, withdrawal, and promotion (7, 8, 10, 11, 12), controls and status
+    (14), the receipt, marker, and wire encodings with the upgrade refusals (15, 16).
   requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
   allowed_paths:
@@ -36748,12 +36748,14 @@ work_packages:
   - fixtures/**
   - release/**
   deliverables:
-  - Stage-readiness report on the follower acknowledgement and the primary cutover admission rule.
-  - Replication-only install of the successor graph, the quorum hold before gate release, and the restart path for a published unheld cutover.
-  - Follower successor read gating on the source-reported held position.
-  - Migration status readiness counts, CLI progress lines, and regenerated public protocol fixtures.
-  - Real-daemon and process-crash tests for every ADR-0380 obligation, and a previous-release follower fixture.
-  - SPEC amendments, handbook pages for migrations, follower administration, and troubleshooting, release notes.
+  - Receipt format 2, the prepared marker, the stage-format sidecar, and their frozen vectors.
+  - Replication protocol 2 messages, the typed handshake refusal, and the prepared rank in acknowledgement and vote.
+  - Primary driver with a read-serving proposal, stage frame serving, activation, withdrawal, and restart rules, single and multi-database.
+  - Follower prepare, held notice, swap, and the restart rule that keeps a stage at the cutover.
+  - Promotion from a prepared marker and the hold of a promoted primary until its epoch holds the cutover.
+  - Gate bypass for status, controls, and fence; status phases and counts; CLI progress lines.
+  - Real-daemon and process-crash tests for every WP-953 obligation, and old-binary fixtures.
+  - SPEC amendments, handbook pages for migrations, follower administration, upgrade, and troubleshooting, release notes.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-953
   - ./scripts/check-adr-form
@@ -36762,20 +36764,20 @@ work_packages:
   - ./scripts/check-requirement-coverage
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: ADR-0380 is accepted by the maintainer, every obligation resolves to
-    a passing public-boundary test, and no primary surface answers under the
-    successor contract before the acknowledgement quorum holds the cutover.
+  exit_gate: ADR-0380 is accepted by the maintainer, every WP-953 obligation
+    resolves to a passing public-boundary test, and no node answers under the
+    successor contract before the required voters have durably prepared the cutover.
   standing_design_tests:
-    interface_safety: No request, credential, configuration, or operator control
-      can activate an unheld cutover, skip readiness, or withdraw a proposed cutover.
-    scale: One in-memory readiness report per registered hold and one predicate
-      evaluation per acknowledgement wake-up, inside the existing waiter and time bounds.
+    interface_safety: No request, credential, configuration, or control can
+      activate an unheld cutover, skip readiness, or withdraw after the activating phase.
+    scale: One readiness report and one prepared flag per registered hold and one
+      marker per stage, inside the existing waiter and time bounds.
   human_review_triggers:
-  - A primary surface answers under the successor before the configured followers acknowledge the cutover position.
-  - Stage readiness or any other non-durable report is used as evidence that a cutover is held.
-  - A Prepare, Cutover, or Abort sync row, a Changelog V3 record, a hold row, or the online receipt changes bytes or meaning.
-  - Any builder-must-verify item in ADR-0380 Consequences proves false.
-  - The predecessor becomes unavailable outside the bounded hold before the cutover is proposed.
+  - Any node answers under the successor before the required voters have durably prepared the cutover.
+  - The predecessor store is closed, renamed over, or written at the proposed position before the activating phase is durable.
+  - Readiness or any report without a durable prepared marker counts toward the hold.
+  - A Prepare, Cutover, or Abort sync row or a Changelog V3 frame changes bytes.
+  - Any verify-first item in ADR-0380 Consequences proves false.
 - id: WP-954
   name: Saga compensation under the recorded saga delegation
   tier: guarantee
@@ -36824,3 +36826,40 @@ work_packages:
   - The recorded delegation changes after admission or is wider than the starting grant.
   - The running server decodes a V1 saga row, or the offline conversion drops a saga or invents a delegation.
   - Any could-not-verify item in ADR-0381 Consequences contradicts a decision.
+
+- id: WP-955
+  name: Offline contract apply activates at follower quorum
+  tier: guarantee
+  depends_on: [WP-953]
+  objective: Implement ADR-0380 decision 18. After an offline apply publishes the
+    successor, admit no application request until the required voters hold the
+    cutover, and specify how a follower receives an offline cutover.
+  requirements: [MIG-022, MIG-023, REP-006]
+  required_adrs: [ADR-0380, ADR-0352, ADR-0337]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0380-contract-cutover-activates-at-follower-quorum.md
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  deliverables:
+  - Activation hold after an offline publication under quorum acknowledgement.
+  - Follower handling of an offline cutover, or a recorded amendment if it needs a new decision.
+  - Real-daemon test for the offline obligation and handbook updates.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-955
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/ci-all
+  exit_gate: An offline apply under quorum acknowledgement serves the successor
+    only after the required voters hold the cutover, proven over real daemons.
+  standing_design_tests:
+    interface_safety: No option lets an offline apply serve an unheld successor.
+    scale: One predicate evaluation per acknowledgement wake-up and no scan.
+  human_review_triggers:
+  - An offline apply answers under the successor before the required voters hold the cutover.
+  - Follower handling of an offline cutover needs a durable or wire change ADR-0380 does not name.
