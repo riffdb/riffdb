@@ -559,6 +559,18 @@ pub fn write_protected_pem_file(path: &Path, contents: &str, private: bool) -> s
         std::process::id()
     ));
     let _ = fs::remove_file(&staging);
+    // Removes the staging file on every exit that did not publish it, so a
+    // persistent failure (full disk, unwritable destination) cannot accumulate
+    // staging files, some of which hold private keys.
+    struct StagingGuard<'a>(Option<&'a Path>);
+    impl Drop for StagingGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(staging) = self.0 {
+                let _ = fs::remove_file(staging);
+            }
+        }
+    }
+    let mut guard = StagingGuard(Some(&staging));
     #[cfg(unix)]
     let mode = if private { 0o600 } else { 0o644 };
     {
@@ -573,6 +585,7 @@ pub fn write_protected_pem_file(path: &Path, contents: &str, private: bool) -> s
     #[cfg(unix)]
     fs::set_permissions(&staging, fs::Permissions::from_mode(mode))?;
     fs::rename(&staging, path)?;
+    guard.0 = None;
     Ok(())
 }
 
@@ -1439,6 +1452,45 @@ fn encode_pem(label: &str, der: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // req: NET-001, NET-003
+    #[test]
+    fn a_failed_protected_pem_write_leaves_no_staging_file_behind() {
+        struct Scope(std::path::PathBuf);
+        impl Scope {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scope =
+            Scope(std::env::temp_dir().join(format!("riffdb-pem-staging-{}", std::process::id())));
+        let _ = fs::remove_dir_all(scope.path());
+        fs::create_dir_all(scope.path()).expect("test dir");
+        // The destination is a non-empty directory, so the final rename fails
+        // after the staging file was created, written and synced.
+        let target = scope.path().join("server.key");
+        fs::create_dir(&target).expect("occupy destination");
+        fs::write(target.join("occupant"), b"x").expect("occupant");
+        for _ in 0..3 {
+            write_protected_pem_file(&target, "private key material", true)
+                .expect_err("renaming over a non-empty directory must fail");
+        }
+        let leftovers: Vec<_> = fs::read_dir(scope.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "server.key")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed writes leaked staging files: {leftovers:?}"
+        );
+    }
 
     // req: NET-001, NET-003
     #[test]

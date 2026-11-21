@@ -150,12 +150,14 @@ that file. Using the same path enables auto-issuance of a client certificate
 from the generated CA.
 
 First issuance happens only when neither the leaf (`certificate_chain`,
-`private_key`) nor the CA (`ca_certificate`, `ca_private_key`) exists. If a
-leaf file exists but the CA certificate or key is missing, start-up fails
-closed with lifecycle failure kind `tls_auto_issue_ca_missing` and writes
-nothing: a replacement CA would silently invalidate the trust root every
-client has pinned. An unreadable, corrupt, not-yet-valid or expired CA also
-fails start-up closed (`tls_configuration`).
+`private_key`) nor the CA (`ca_certificate`, `ca_private_key`) exists. Start-up
+fails closed with lifecycle failure kind `tls_auto_issue_ca_missing`, and
+writes nothing, when a leaf file exists but both CA files are missing, or when
+exactly one of the two CA files is missing (with or without a leaf): a
+replacement CA would silently invalidate the trust root every client has
+pinned, and half a CA can neither sign nor be safely replaced. A CA whose two
+files are present but unreadable, corrupt, not yet valid or expired fails
+start-up closed with `tls_configuration`.
 
 RiffDB does not rotate the auto-issued CA. It is issued with the validity
 reported by its certificate, and a leaf is never issued past the CA's

@@ -246,12 +246,37 @@ fn direct_tls_real_process_acceptance() -> TestResult<()> {
     let leaf_before = fs::read(&issued_certificate)?;
     fs::remove_file(&issued_ca)?;
     fs::remove_file(&issued_ca_key)?;
-    let mut orphaned = ChildProcessController::spawn(&child_specification(auto_config.clone())?)?;
-    let orphaned_exit = orphaned.wait_for_exit(START_TIMEOUT)?;
+    let orphaned = orphaned_start_up(&auto_config)?;
     assert!(
-        !orphaned_exit.status.success(),
+        !orphaned.status.success(),
         "start-up with a leaf but no CA must fail closed"
     );
+    let diagnostics = format!(
+        "{}{}",
+        String::from_utf8_lossy(&orphaned.stdout),
+        String::from_utf8_lossy(&orphaned.stderr)
+    );
+    assert!(
+        diagnostics.contains("tls_auto_issue_ca_missing"),
+        "the refusal must name its typed failure kind"
+    );
+
+    // One CA file alone is the same condition, with or without the other.
+    let ca_only = fs::read(&trust_root)?;
+    fs::write(&issued_ca, &ca_only)?;
+    let half = orphaned_start_up(&auto_config)?;
+    assert!(!half.status.success());
+    assert!(
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&half.stdout),
+            String::from_utf8_lossy(&half.stderr)
+        )
+        .contains("tls_auto_issue_ca_missing"),
+        "a CA certificate without its key must report the same typed kind"
+    );
+    assert!(!issued_ca_key.exists(), "no CA key may be minted");
+    fs::remove_file(&issued_ca)?;
     assert!(
         !issued_ca.exists() && !issued_ca_key.exists(),
         "start-up minted a replacement CA under an existing leaf"
@@ -407,6 +432,21 @@ fn write_server_config(
         ),
     )?;
     Ok(())
+}
+
+/// Runs the daemon to its start-up refusal, keeping its diagnostics. The child
+/// controller drains stderr without interpreting it, so this leg runs the same
+/// executable directly.
+fn orphaned_start_up(config: &Path) -> TestResult<std::process::Output> {
+    Ok(std::process::Command::new(std::env::current_exe()?)
+        .env_clear()
+        .arg("--projections-root")
+        .arg(config.with_extension("projections"))
+        .arg("--config")
+        .arg(config)
+        .env(CHILD_MODE, "1")
+        .stdin(std::process::Stdio::null())
+        .output()?)
 }
 
 fn child_specification(config: PathBuf) -> TestResult<ChildProcessSpec> {

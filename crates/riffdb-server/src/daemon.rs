@@ -6491,7 +6491,25 @@ fn auto_issue_renewal_owner(certificate_path: &Path) -> Arc<AutoIssueRenewalOwne
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(owners.entry(certificate_path.to_path_buf()).or_default())
+    Arc::clone(
+        owners
+            .entry(auto_issue_owner_key(certificate_path))
+            .or_default(),
+    )
+}
+
+/// Canonical spelling of a leaf path, so two configured spellings of one file
+/// share an owner. A path that does not exist yet is resolved through its
+/// directory; one that cannot be resolved at all keeps its configured spelling.
+fn auto_issue_owner_key(certificate_path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(certificate_path) {
+        return canonical;
+    }
+    match (certificate_path.parent(), certificate_path.file_name()) {
+        (Some(parent), Some(name)) => fs::canonicalize(parent)
+            .map_or_else(|_| certificate_path.to_path_buf(), |dir| dir.join(name)),
+        _ => certificate_path.to_path_buf(),
+    }
 }
 
 struct AutoIssueRenewalState {
@@ -6848,10 +6866,12 @@ fn renew_auto_issued_tls_files_at(
 ) -> Result<(), DaemonError> {
     // F-189: one writer at a time per leaf path, whichever listener asks.
     let owner = auto_issue_renewal_owner(cert_path);
+    // The lock guards no data, only exclusion; a writer that panicked leaves
+    // nothing to distrust, so poisoning must not disable renewal.
     let _files = owner
         .files
         .lock()
-        .map_err(|_| DaemonError::TlsConfiguration)?;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let expected_identity = endpoint.identity();
     if !force_leaf_renewal
         && cert_path.exists()
@@ -6889,7 +6909,8 @@ fn renew_auto_issued_tls_files_at(
     let mut reused_existing_ca = false;
     let bundle = if ca_cert_path.exists() || ca_key_path.exists() {
         if !ca_cert_path.exists() || !ca_key_path.exists() {
-            return Err(DaemonError::TlsConfiguration);
+            // Half a CA can neither sign nor be safely replaced.
+            return Err(DaemonError::TlsAutoIssueCaMissing);
         }
         let (cert_bytes, _) = read_transport_file(ca_cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)
             .map_err(|_| DaemonError::TlsConfiguration)?;
@@ -6919,7 +6940,7 @@ fn renew_auto_issued_tls_files_at(
         bundle
     } else if force_leaf_renewal {
         // Runtime leaf renewal must never mint a brand-new CA if the CA files disappeared.
-        return Err(DaemonError::TlsConfiguration);
+        return Err(DaemonError::TlsAutoIssueCaMissing);
     } else if cert_path.exists() || key_path.exists() {
         // F-189: a leaf without its CA is not a first issuance. Minting a CA
         // here would silently replace the trust anchor every client pinned.
@@ -9095,7 +9116,7 @@ mod tests {
             true,
         );
         assert!(
-            matches!(missing_err, Err(DaemonError::TlsConfiguration)),
+            matches!(missing_err, Err(DaemonError::TlsAutoIssueCaMissing)),
             "force_leaf_renewal with missing CA must fail closed, got {missing_err:?}"
         );
         assert!(
@@ -9159,6 +9180,34 @@ mod tests {
             Err(DaemonError::TlsAutoIssueCaMissing)
         ));
         assert!(!ca_cert.exists() && !ca_key.exists() && !leaf.exists());
+
+        // Exactly one CA file present is the same condition, whichever it is
+        // and whether or not a leaf exists.
+        for (present, private) in [(&ca_cert, false), (&ca_key, true)] {
+            riffdb_config::write_protected_pem_file(present, "placeholder", private)
+                .expect("write one ca file");
+            assert!(
+                matches!(start_up(), Err(DaemonError::TlsAutoIssueCaMissing)),
+                "one CA file without the other must report the CA as missing"
+            );
+            fs::remove_file(present).expect("remove ca file");
+        }
+
+        // A writer that panicked while holding the path's file lock must not
+        // disable issuance and renewal for the rest of the process.
+        let owner = auto_issue_renewal_owner(&leaf);
+        let _ = std::thread::spawn(move || {
+            let _guard = owner.files.lock().expect("lock before panic");
+            panic!("poison the auto-issue file lock");
+        })
+        .join();
+
+        // The registry keys on the canonical path, so two spellings of one
+        // leaf path share an owner.
+        assert!(Arc::ptr_eq(
+            &auto_issue_renewal_owner(&leaf_key),
+            &auto_issue_renewal_owner(&root.join(".").join("server.key")),
+        ));
 
         // The documented procedure: leaf and CA removed together re-issues
         // both, under a new CA that clients must re-pin.
