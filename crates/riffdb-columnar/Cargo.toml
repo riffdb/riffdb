@@ -8,6 +8,8 @@ publish.workspace = true
 
 [features]
 default = []
+# Fixture-only observation of the nearest-graph cache; no normal build enables it.
+test-fixtures = []
 
 [dependencies]
 riffdb-contract-ir = { version = "0.2.5", path = "../riffdb-contract-ir", default-features = false }
@@ -16,6 +18,8 @@ riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", defaul
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
 
 [dev-dependencies]
+# Enable fixture-only cache observation only while building this crate's tests.
+riffdb-columnar = { version = "0.2.5", path = ".", default-features = false, features = ["test-fixtures"] }
 riffdb-bench-root = { version = "0.2.5", path = "../riffdb-bench-root", default-features = false }
 rand = { version = "0.8.7", default-features = false, features = ["std", "std_rng"] }
 riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compiler", default-features = false }

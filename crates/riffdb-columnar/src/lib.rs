@@ -76,6 +76,8 @@ mod generation_root;
 mod generation_v2;
 mod hnsw;
 pub use ann_cache::NearestGraphCache;
+#[cfg(feature = "test-fixtures")]
+pub use ann_cache::ReadyGraphMemory;
 pub use hnsw::{
     MAX_HNSW_SEGMENTS_PER_PARTITION, MAX_HNSW_SHARD_ROWS, MAX_PARTITIONED_HNSW_ROWS,
     PartitionedHnswIndex,

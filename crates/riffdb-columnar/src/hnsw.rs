@@ -191,7 +191,7 @@ impl HnswIndex {
     }
 
     /// Heap bytes this graph holds, measured from buffer capacities.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Node>()
             + self
@@ -694,7 +694,7 @@ impl PartitionedHnswIndex {
     }
 
     /// Heap bytes this index holds, measured from buffer capacities.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.first_shard.retained_bytes()
             + self.extra_shards.capacity() * size_of::<(usize, usize, HnswIndex)>()

@@ -215,7 +215,7 @@ struct State {
 }
 struct Shared {
     state: Mutex<State>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     idle: std::sync::Condvar,
     #[cfg(test)]
     hooks: Mutex<Option<Arc<TestHooks>>>,
@@ -244,7 +244,7 @@ impl Default for NearestGraphCache {
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State::default()),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-fixtures"))]
                 idle: std::sync::Condvar::new(),
                 #[cfg(test)]
                 hooks: Mutex::new(None),
@@ -392,18 +392,92 @@ impl NearestGraphCache {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn wait_for_idle(&self) {
+    /// Blocks until no graph build is active or queued (fixtures only).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the builder does not go idle within the fixture bound.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn wait_for_idle(&self) {
         let state = self.shared.state.lock().unwrap();
         let (state, timeout) = self
             .shared
             .idle
-            .wait_timeout_while(state, std::time::Duration::from_secs(30), |state| {
+            .wait_timeout_while(state, std::time::Duration::from_secs(120), |state| {
                 state.active.is_some()
             })
             .unwrap();
         assert!(!timeout.timed_out() && state.active.is_none());
     }
+
+    /// The memory accounting of every ready graph, oldest first (fixtures only).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the cache state is poisoned.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[must_use]
+    pub fn ready_graph_memory(&self) -> Vec<ReadyGraphMemory> {
+        let state = self.shared.state.lock().unwrap();
+        state
+            .ready
+            .iter()
+            .map(|graph| ReadyGraphMemory {
+                rows: graph.population.rows.len(),
+                shards: graph.index.shard_count(),
+                reserved_bytes: graph.population._reservation.0,
+                measured_bytes: measured_graph_bytes(&graph.population, &graph.index),
+            })
+            .collect()
+    }
+}
+
+/// What one ready graph reserved against the cache memory limit and what it
+/// measurably allocates (fixtures only).
+#[cfg(any(test, feature = "test-fixtures"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadyGraphMemory {
+    /// Rows of the retained population.
+    pub rows: usize,
+    /// Shards of its graph.
+    pub shards: usize,
+    /// Bytes reserved when the population was retained.
+    pub reserved_bytes: usize,
+    /// Heap bytes measured from buffer capacities: the graph, the retained
+    /// population with its owned keys and components, the graph owner, and
+    /// the vector slice its builder held while the graph was built.
+    pub measured_bytes: usize,
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+fn measured_population_bytes(population: &Population) -> usize {
+    // Owned key and component buffers are exact clones, so their length is
+    // their capacity.
+    size_of::<Population>()
+        + population.context.capacity()
+        + population.org.capacity()
+        + population.rows.capacity() * size_of::<(PrimaryKeyBytes, EntityVersion)>()
+        + population
+            .rows
+            .iter()
+            .map(|(key, _)| key.0.capacity())
+            .sum::<usize>()
+        + population.vectors.capacity() * size_of::<CanonicalVector>()
+        + population
+            .vectors
+            .iter()
+            .map(|vector| size_of_val(vector.components()))
+            .sum::<usize>()
+}
+
+/// The builder collects exactly one reference per retained vector, as in
+/// `build_loop_inner`, so that slice's capacity is the row count.
+#[cfg(any(test, feature = "test-fixtures"))]
+fn measured_graph_bytes(population: &Population, index: &PartitionedHnswIndex) -> usize {
+    index.retained_bytes()
+        + measured_population_bytes(population)
+        + population.vectors.len() * size_of::<&CanonicalVector>()
+        + size_of::<CachedGraph>()
 }
 fn build_loop(owner: Weak<Shared>, population: Arc<Population>) {
     #[cfg(test)]
@@ -457,7 +531,7 @@ fn build_loop_inner(owner: Weak<Shared>, mut population: Arc<Population>) {
         }
         state.active = None;
         let Some(next) = state.pending.pop_front() else {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-fixtures"))]
             shared.idle.notify_all();
             return;
         };
@@ -655,31 +729,13 @@ mod tests {
         );
     }
 
-    fn measured_population_bytes(population: &Population) -> usize {
-        // Owned key and component buffers are exact clones, so their length is
-        // their capacity.
-        size_of::<Population>()
-            + population.context.capacity()
-            + population.org.capacity()
-            + population.rows.capacity() * size_of::<(PrimaryKeyBytes, EntityVersion)>()
-            + population
-                .rows
-                .iter()
-                .map(|(key, _)| key.0.capacity())
-                .sum::<usize>()
-            + population.vectors.capacity() * size_of::<CanonicalVector>()
-            + population
-                .vectors
-                .iter()
-                .map(|vector| size_of_val(vector.components()))
-                .sum::<usize>()
-    }
-
     #[test]
     fn p13_reservation_bounds_measured_graph_and_row_header_bytes() {
         // Sizes straddle the first saturated neighbour lists, the large-shard
         // construction threshold, and the shard split.
-        for rows in [1_usize, 2, 17, 18, 500, 501, 2_049, 6_000, 66_000] {
+        // The split-shard population is measured through the public query path
+        // in `tests/ann_reservation.rs`; building it twice is slow in debug.
+        for rows in [1_usize, 2, 17, 18, 500, 501, 2_049, 6_000] {
             let mut seed = 0x2545_f491_4f6c_dd1d_u64 ^ rows as u64;
             let mut next = || {
                 seed ^= seed << 13;
@@ -714,10 +770,8 @@ mod tests {
             let build_refs = population.vectors.iter().collect::<Vec<_>>();
             let index = PartitionedHnswIndex::build(&build_refs, population.metric).unwrap();
             let graph_bytes = index.retained_bytes();
-            let measured = graph_bytes
-                + measured_population_bytes(&population)
-                + build_refs.capacity() * size_of::<&CanonicalVector>()
-                + size_of::<CachedGraph>();
+            assert_eq!(build_refs.capacity(), population.vectors.len());
+            let measured = measured_graph_bytes(&population, &index);
             let reserved = population._reservation.0;
             assert!(
                 measured <= reserved,
