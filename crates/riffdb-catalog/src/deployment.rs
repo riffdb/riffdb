@@ -214,15 +214,19 @@ pub(crate) fn validate_successor_compatibility(
 
 /// Re-validates a stored forward edge during `load_active`.
 ///
-/// Pre-F-54 stored bundles did not include `role:` or `row_policy:` entries in
-/// their embedded compatibility report. Tolerating only those omitted
-/// pre-existing findings on already-stored edges preserves startup loadability
-/// while `validate_successor_compatibility` keeps new deployments fail-closed.
+/// Pre-cutoff stored bundles (`format_version < BUNDLE_FORMAT_VERSION_V27`)
+/// did not include `role:` or `row_policy:` entries in their embedded
+/// compatibility report. Tolerating only those omitted pre-existing findings
+/// on pre-cutoff stored edges preserves startup loadability while post-cutoff
+/// V27+ edges and all new deployments remain fail-closed (F-54, Pass-5
+/// Decision 3).
 pub(crate) fn validate_stored_successor_compatibility(
     candidate: &ValidatedContractBundle,
     parent: &ValidatedContractBundle,
 ) -> Result<(), CatalogError> {
-    validate_successor_compatibility_with_mode(candidate, parent, true)
+    let allow_legacy =
+        candidate.bundle().format_version() < riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27;
+    validate_successor_compatibility_with_mode(candidate, parent, allow_legacy)
 }
 
 fn validate_successor_compatibility_with_mode(

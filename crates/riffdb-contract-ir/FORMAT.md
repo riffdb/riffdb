@@ -281,6 +281,8 @@ Expression constants use exactly `u32 canonical_document_byte_length || canonica
 | `0x0d` | acknowledge repartition |
 | `0x0e` | acknowledge aggregate |
 | `0x0f` | acknowledge conflict |
+| `0x10` | acknowledge role |
+| `0x11` | acknowledge row policy |
 
 ### Migration conversion
 

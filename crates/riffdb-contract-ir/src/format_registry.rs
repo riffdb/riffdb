@@ -232,6 +232,8 @@ tag_registry!(migration_step, "Migration step", {
     ACKNOWLEDGE_REPARTITION = 0x0d => "acknowledge repartition",
     ACKNOWLEDGE_AGGREGATE = 0x0e => "acknowledge aggregate",
     ACKNOWLEDGE_CONFLICT = 0x0f => "acknowledge conflict",
+    ACKNOWLEDGE_ROLE = 0x10 => "acknowledge role",
+    ACKNOWLEDGE_ROW_POLICY = 0x11 => "acknowledge row policy",
 });
 tag_registry!(migration_conversion, "Migration conversion", {
     IDENTITY = 0x01 => "identity",

@@ -175,7 +175,7 @@ pub fn decode_provider_workflow_section_admitted_v1(
     budget: &ProviderBudget,
 ) -> Result<ProviderAllocationOwner<WorkflowCatalog>, ProviderBundleEncodingErrorV1> {
     checked_len("canonical contract bundle", bytes.len(), MAX_BUNDLE_BYTES)?;
-    if !(EXECUTABLE_IR_VERSION_V2..=EXECUTABLE_IR_VERSION_V26).contains(&ir_version) {
+    if !(EXECUTABLE_IR_VERSION_V2..=EXECUTABLE_IR_VERSION_V27).contains(&ir_version) {
         return Err(IrValidationError::UnsupportedVersion {
             kind: "workflow executable IR",
             value: ir_version,

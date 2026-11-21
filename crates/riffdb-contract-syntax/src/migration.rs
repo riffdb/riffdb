@@ -139,7 +139,7 @@ pub struct MigrationEnumMapping {
     pub to: Spanned<String>,
 }
 
-/// Gate-C acknowledgement kinds.
+/// Migration acknowledgement kinds (Gate-C and role/row-policy evolution).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MigrationAcknowledgementKind {
     /// Partition-key derivation changes.
@@ -148,6 +148,10 @@ pub enum MigrationAcknowledgementKind {
     Aggregate,
     /// Conflict-domain derivation changes.
     Conflict,
+    /// Explicit role specification change or removal (F-54).
+    Role,
+    /// Explicit row-policy specification change or removal (F-54).
+    RowPolicy,
 }
 
 /// One explicit acknowledgement of a compiler-derived semantic change.
@@ -362,6 +366,8 @@ impl Parser {
             Some("repartition") => MigrationAcknowledgementKind::Repartition,
             Some("aggregate") => MigrationAcknowledgementKind::Aggregate,
             Some("conflict") => MigrationAcknowledgementKind::Conflict,
+            Some("role") => MigrationAcknowledgementKind::Role,
+            Some("row_policy") => MigrationAcknowledgementKind::RowPolicy,
             _ => return Err(failure(SyntaxDiagnosticCode::UnexpectedToken, token.span)),
         };
         Ok(MigrationAcknowledgement {
@@ -904,6 +910,8 @@ fn format_declaration(output: &mut String, declaration: &MigrationDeclaration) {
                 MigrationAcknowledgementKind::Repartition => "repartition",
                 MigrationAcknowledgementKind::Aggregate => "aggregate",
                 MigrationAcknowledgementKind::Conflict => "conflict",
+                MigrationAcknowledgementKind::Role => "role",
+                MigrationAcknowledgementKind::RowPolicy => "row_policy",
             };
             let _ = writeln!(
                 output,

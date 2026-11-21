@@ -1907,6 +1907,8 @@ fn migration_step_category(kind: &riffdb_contract_ir::MigrationStepKindV1) -> &'
         Step::AcknowledgeRepartition { .. } => "acknowledge_repartition",
         Step::AcknowledgeAggregate { .. } => "acknowledge_aggregate",
         Step::AcknowledgeConflict { .. } => "acknowledge_conflict",
+        Step::AcknowledgeRole { .. } => "acknowledge_role",
+        Step::AcknowledgeRowPolicy { .. } => "acknowledge_row_policy",
     }
 }
 

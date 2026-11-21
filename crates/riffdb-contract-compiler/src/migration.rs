@@ -105,11 +105,16 @@ pub fn compile_migration_source(
     let required_fields = required_field_additions(parent, candidate);
     let required_rekeys = required_rekey_entities(parent, candidate);
     let required_acknowledgements = required_aggregate_acknowledgements(parent, candidate);
+    let required_role_acknowledgements = required_role_acknowledgements(parent, candidate);
+    let required_row_policy_acknowledgements =
+        required_row_policy_acknowledgements(parent, candidate);
     let symbols = migration_symbols(candidate);
     let mut proofs = BTreeMap::<(EntityTypeId, FieldId), (Span, MigrationStepKindV1)>::new();
     let mut declaration_steps = Vec::<(String, MigrationStepKindV1)>::new();
     let mut rekeys = BTreeMap::<EntityTypeId, Span>::new();
     let mut acknowledgements = BTreeMap::<(AggregateAcknowledgement, u32), Span>::new();
+    let mut role_acknowledgements = BTreeMap::<String, Span>::new();
+    let mut row_policy_acknowledgements = BTreeMap::<String, Span>::new();
     let mut covered_removed = BTreeSet::<StableIdentity>::new();
     let mut diagnostics = Vec::new();
 
@@ -239,6 +244,65 @@ pub fn compile_migration_source(
             continue;
         }
         if let MigrationDeclaration::Acknowledge(acknowledgement) = &declaration.value {
+            match acknowledgement.kind.value {
+                MigrationAcknowledgementKind::Role => {
+                    let name = acknowledgement.aggregate.value.clone();
+                    if !required_role_acknowledgements.contains(&name) {
+                        diagnostics.push(CompilerDiagnostic::new(
+                            CompilerDiagnosticCode::UnnecessaryMigrationProof,
+                            acknowledgement.aggregate.span,
+                        ));
+                        continue;
+                    }
+                    if let Some(first) =
+                        role_acknowledgements.insert(name.clone(), declaration.span)
+                    {
+                        diagnostics.push(
+                            CompilerDiagnostic::new(
+                                CompilerDiagnosticCode::DuplicateMigrationProof,
+                                declaration.span,
+                            )
+                            .with_related_span(first),
+                        );
+                        continue;
+                    }
+                    declaration_steps.push((
+                        format!("73:{name}"),
+                        MigrationStepKindV1::AcknowledgeRole { name },
+                    ));
+                    continue;
+                }
+                MigrationAcknowledgementKind::RowPolicy => {
+                    let name = acknowledgement.aggregate.value.clone();
+                    if !required_row_policy_acknowledgements.contains(&name) {
+                        diagnostics.push(CompilerDiagnostic::new(
+                            CompilerDiagnosticCode::UnnecessaryMigrationProof,
+                            acknowledgement.aggregate.span,
+                        ));
+                        continue;
+                    }
+                    if let Some(first) =
+                        row_policy_acknowledgements.insert(name.clone(), declaration.span)
+                    {
+                        diagnostics.push(
+                            CompilerDiagnostic::new(
+                                CompilerDiagnosticCode::DuplicateMigrationProof,
+                                declaration.span,
+                            )
+                            .with_related_span(first),
+                        );
+                        continue;
+                    }
+                    declaration_steps.push((
+                        format!("74:{name}"),
+                        MigrationStepKindV1::AcknowledgeRowPolicy { name },
+                    ));
+                    continue;
+                }
+                MigrationAcknowledgementKind::Repartition
+                | MigrationAcknowledgementKind::Aggregate
+                | MigrationAcknowledgementKind::Conflict => {}
+            }
             let Some(aggregate) = candidate
                 .schema()
                 .aggregates()
@@ -251,10 +315,15 @@ pub fn compile_migration_source(
                 ));
                 continue;
             };
-            let key = (
-                AggregateAcknowledgement::from(acknowledgement.kind.value),
-                aggregate.id().get(),
-            );
+            let aggregate_kind = match acknowledgement.kind.value {
+                MigrationAcknowledgementKind::Repartition => AggregateAcknowledgement::Repartition,
+                MigrationAcknowledgementKind::Aggregate => AggregateAcknowledgement::Aggregate,
+                MigrationAcknowledgementKind::Conflict => AggregateAcknowledgement::Conflict,
+                MigrationAcknowledgementKind::Role | MigrationAcknowledgementKind::RowPolicy => {
+                    unreachable!("role and row_policy acknowledgements handled above")
+                }
+            };
+            let key = (aggregate_kind, aggregate.id().get());
             if !required_acknowledgements.contains(&key) {
                 diagnostics.push(CompilerDiagnostic::new(
                     CompilerDiagnosticCode::UnnecessaryMigrationProof,
@@ -272,20 +341,20 @@ pub fn compile_migration_source(
                 );
                 continue;
             }
-            let (order, kind) = match acknowledgement.kind.value {
-                MigrationAcknowledgementKind::Repartition => (
+            let (order, kind) = match aggregate_kind {
+                AggregateAcknowledgement::Repartition => (
                     "70",
                     MigrationStepKindV1::AcknowledgeRepartition {
                         aggregate: aggregate.id(),
                     },
                 ),
-                MigrationAcknowledgementKind::Aggregate => (
+                AggregateAcknowledgement::Aggregate => (
                     "71",
                     MigrationStepKindV1::AcknowledgeAggregate {
                         aggregate: aggregate.id(),
                     },
                 ),
-                MigrationAcknowledgementKind::Conflict => (
+                AggregateAcknowledgement::Conflict => (
                     "72",
                     MigrationStepKindV1::AcknowledgeConflict {
                         aggregate: aggregate.id(),
@@ -591,6 +660,22 @@ pub fn compile_migration_source(
             ));
         }
     }
+    for required_role in &required_role_acknowledgements {
+        if !role_acknowledgements.contains_key(required_role) {
+            diagnostics.push(CompilerDiagnostic::new(
+                CompilerDiagnosticCode::MissingMigrationProof,
+                document.migration.span,
+            ));
+        }
+    }
+    for required_policy in &required_row_policy_acknowledgements {
+        if !row_policy_acknowledgements.contains_key(required_policy) {
+            diagnostics.push(CompilerDiagnostic::new(
+                CompilerDiagnosticCode::MissingMigrationProof,
+                document.migration.span,
+            ));
+        }
+    }
     for identity in removed_identities(parent, candidate) {
         if !covered_removed.contains(&identity) {
             diagnostics.push(CompilerDiagnostic::new(
@@ -865,14 +950,46 @@ enum AggregateAcknowledgement {
     Conflict,
 }
 
-impl From<MigrationAcknowledgementKind> for AggregateAcknowledgement {
-    fn from(value: MigrationAcknowledgementKind) -> Self {
-        match value {
-            MigrationAcknowledgementKind::Repartition => Self::Repartition,
-            MigrationAcknowledgementKind::Aggregate => Self::Aggregate,
-            MigrationAcknowledgementKind::Conflict => Self::Conflict,
-        }
-    }
+fn required_role_acknowledgements(
+    parent: &ContractBundle,
+    candidate: &ContractBundle,
+) -> BTreeSet<String> {
+    let next_roles = candidate
+        .schema()
+        .role_specs()
+        .iter()
+        .map(|role| (role.name(), role))
+        .collect::<BTreeMap<_, _>>();
+    parent
+        .schema()
+        .role_specs()
+        .iter()
+        .filter(
+            |old_role| !matches!(next_roles.get(old_role.name()), Some(next) if *next == *old_role),
+        )
+        .map(|old_role| old_role.name().to_owned())
+        .collect()
+}
+
+fn required_row_policy_acknowledgements(
+    parent: &ContractBundle,
+    candidate: &ContractBundle,
+) -> BTreeSet<String> {
+    let next_policies = candidate
+        .row_policies()
+        .policies()
+        .iter()
+        .map(|policy| (policy.name(), policy))
+        .collect::<BTreeMap<_, _>>();
+    parent
+        .row_policies()
+        .policies()
+        .iter()
+        .filter(|old_policy| {
+            !matches!(next_policies.get(old_policy.name()), Some(next) if *next == *old_policy)
+        })
+        .map(|old_policy| old_policy.name().to_owned())
+        .collect()
 }
 
 fn required_aggregate_acknowledgements(

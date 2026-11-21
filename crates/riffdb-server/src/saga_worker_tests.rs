@@ -2190,7 +2190,30 @@ async fn unscoped_non_owner_cannot_hijack_partition_scoped_owners_blocked_author
         "expected AuthorizationDenied, got {hijack_err:?}"
     );
 
-    // Same partition-scoped owner with a freshly renewed capability CAN resume its own saga.
+    // F-76 (Pass-5 Decision 1): even a capability with the SAME `principal_id`
+    // ("scoped-owner") but WIDER scope (`PartitionScopeV1::All`) MUST NOT widen
+    // the saga's `retained_authority`.
+    let same_principal_wider =
+        server.issue_principal_with_scope("scoped-owner", 3600, 4, PartitionScopeV1::All, true);
+    let same_principal_widen_err = server
+        .service
+        .resume_saga(
+            server.request_context(&same_principal_wider, 30),
+            ResumeSagaRequest::new(saga_id),
+        )
+        .await
+        .expect_err(
+            "same-principal wider capability must be denied resuming partition-scoped saga",
+        );
+    assert_eq!(
+        same_principal_widen_err
+            .public_error()
+            .map(riffdb_errors::PublicError::kind),
+        Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+        "expected AuthorizationDenied for same-principal widening, got {same_principal_widen_err:?}"
+    );
+
+    // Same partition-scoped owner with a freshly renewed equal-scope capability CAN resume its own saga.
     let scoped_a_renewed = server.issue_principal_with_scope(
         "scoped-owner",
         3600,

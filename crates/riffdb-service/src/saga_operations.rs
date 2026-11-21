@@ -665,7 +665,20 @@ async fn cancel_saga_impl(
             .fencing_token()
             .checked_next()
             .ok_or_else(PublicError::storage_unavailable)?;
-        let (next_status, next_step, next_lease) = if current.pending_invocation().is_none() {
+        // A `BlockedAuthority` forward step was denied before commit, so
+        // cancelling the saga may drop that uncommitted forward invocation and
+        // immediately transition into compensation (or `AbortedClean`).
+        let clear_blocked_forward_pending = current.lifecycle_status()
+            == SagaLifecycleStatusV1::BlockedAuthority
+            && current
+                .pending_invocation()
+                .is_some_and(|pending| pending.direction() == SagaStepDirectionV1::Forward);
+        let next_pending = if clear_blocked_forward_pending {
+            None
+        } else {
+            current.pending_invocation().cloned()
+        };
+        let (next_status, next_step, next_lease) = if next_pending.is_none() {
             if let Some(comp_idx) = current.next_uncompensated_effectful_step_index() {
                 (SagaLifecycleStatusV1::Compensating, comp_idx, None)
             } else {
@@ -681,6 +694,11 @@ async fn cancel_saga_impl(
                 current.current_step_index(),
                 current.lease().copied(),
             )
+        };
+        let next_diagnostic = if clear_blocked_forward_pending {
+            None
+        } else {
+            current.diagnostic_reason().map(str::to_owned)
         };
         let updated = StoredSagaInstanceV1::new(
             current.saga_id(),
@@ -706,10 +724,10 @@ async fn cancel_saga_impl(
             now,
             next_lease,
             current.saga_input_bytes().to_vec(),
-            current.pending_invocation().cloned(),
+            next_pending,
             current.step_ledger().to_vec(),
             current.terminal_outcome().cloned(),
-            current.diagnostic_reason().map(str::to_owned),
+            next_diagnostic,
             current.created_at(),
             now,
         )
@@ -777,20 +795,20 @@ async fn resume_saga_impl(
 
     let caller_is_unscoped_role = authorize_existing_saga(&service, context, &current).await?;
     let now = sample_logical_now(context.principal());
-    let same_owner =
+    let same_capability =
+        context.principal().capability_id() == current.retained_authority().capability_id();
+    let same_principal =
         context.principal().principal_id() == current.retained_authority().principal_id();
-    let owner_capability_is_unscoped = if same_owner
-        || !caller_is_unscoped_role
-        || current.lifecycle_status() != SagaLifecycleStatusV1::BlockedAuthority
-    {
-        false
+    let caller_no_wider_than_retained = if same_capability {
+        true
     } else {
-        // F-76: verify the original owner's capability itself was unscoped
-        // (`TenantScope::Global`, `PartitionScopeV1::All`, and no row policy)
-        // before permitting a different unscoped operator to replace
-        // `retained_authority`. A partition-scoped or row-policy-scoped owner's
-        // `BlockedAuthority` saga may only be resumed by the same owner.
-        match wait_with_control(
+        // F-76 (Pass-5 Decision 1): matching `principal_id` alone is never
+        // ownership and must never widen a saga's retained authority. Whenever
+        // a different capability resumes a saga, load both live grants and
+        // require the caller's tenant scope, partition scope, and row policy
+        // to be no wider than the saga's retained capability before replacing
+        // `retained_authority`.
+        let retained_snapshot = wait_with_control(
             context.control(),
             service.providers.deadline_scheduler.as_ref(),
             service
@@ -803,42 +821,40 @@ async fn resume_saga_impl(
         )
         .await
         .map_err(map_wait_error)?
-        {
-            Ok(crate::CapabilityRevokeTargetSnapshot::Present(snapshot)) => {
-                let grant = snapshot.grant();
-                matches!(grant.tenant_scope(), riffdb_types::TenantScope::Global)
-                    && matches!(grant.partition_scope(), riffdb_types::PartitionScopeV1::All)
-                    && grant.internal_row_policy().is_none()
-            }
-            Ok(crate::CapabilityRevokeTargetSnapshot::Absent(_)) => false,
-            Err(_) => return Err(PublicError::storage_unavailable().into()),
+        .map_err(|_| PublicError::storage_unavailable())?;
+        let caller_snapshot = wait_with_control(
+            context.control(),
+            service.providers.deadline_scheduler.as_ref(),
+            service
+                .providers
+                .authoritative
+                .read_capability_revoke_target(
+                    context.control(),
+                    context.principal().capability_id(),
+                ),
+        )
+        .await
+        .map_err(map_wait_error)?
+        .map_err(|_| PublicError::storage_unavailable())?;
+        match (retained_snapshot, caller_snapshot) {
+            (
+                crate::CapabilityRevokeTargetSnapshot::Present(retained),
+                crate::CapabilityRevokeTargetSnapshot::Present(caller),
+            ) => capability_grant_no_wider_than(caller.grant(), retained.grant()),
+            _ => false,
         }
     };
-    let both_unscoped = caller_is_unscoped_role
-        && owner_capability_is_unscoped
-        && matches!(
-            context.principal().tenant_scope(),
-            riffdb_types::TenantScope::Global
-        )
-        && matches!(
-            current.retained_authority().tenant_scope(),
-            riffdb_types::TenantScope::Global
-        );
-    // F-76: never let a different principal widen a scoped owner's
-    // `retained_authority` or lock out a scoped owner. Unscoped orchestrator
-    // handoff is allowed only when both the caller and the original owner hold
-    // an unscoped full-role grant (`PartitionScope::All`, no row policy,
-    // `TenantScope::Global`) and the saga is `BlockedAuthority`; non-owner
-    // resumes on other states keep the original `retained_authority`.
-    if !same_owner
-        && !both_unscoped
+    let can_replace_authority = same_capability
+        || (caller_no_wider_than_retained
+            && (same_principal
+                || (caller_is_unscoped_role
+                    && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority)));
+    if !can_replace_authority
         && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority
     {
         return Err(PublicError::authorization_denied().into());
     }
-    let next_authority = if same_owner
-        || (both_unscoped && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority)
-    {
+    let next_authority = if can_replace_authority {
         SagaRetainedAuthorityV1::new(
             context.principal().capability_id(),
             context.principal().capability_revision(),
@@ -984,6 +1000,37 @@ async fn authorize_existing_saga(
         return Err(PublicError::authorization_denied().into());
     }
     Ok(caller_is_unscoped)
+}
+
+fn capability_grant_no_wider_than(
+    caller: &riffdb_types::CapabilityGrantV1,
+    retained: &riffdb_types::CapabilityGrantV1,
+) -> bool {
+    let tenant_ok = matches!(retained.tenant_scope(), riffdb_types::TenantScope::Global)
+        || caller.tenant_scope() == retained.tenant_scope();
+    let partition_ok = match (caller.partition_scope(), retained.partition_scope()) {
+        (_, riffdb_types::PartitionScopeV1::All) => true,
+        (riffdb_types::PartitionScopeV1::All, riffdb_types::PartitionScopeV1::Explicit(_)) => false,
+        (
+            riffdb_types::PartitionScopeV1::Explicit(caller_parts),
+            riffdb_types::PartitionScopeV1::Explicit(retained_parts),
+        ) => caller_parts.iter().all(|part| {
+            retained_parts
+                .binary_search_by_key(
+                    &part.canonical_key(),
+                    riffdb_types::ScopedPartitionV1::canonical_key,
+                )
+                .is_ok()
+        }),
+    };
+    let row_policy_ok = match (caller.internal_row_policy(), retained.internal_row_policy()) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(caller_policy), Some(retained_policy)) => {
+            caller_policy.is_narrowing_of(retained_policy)
+        }
+    };
+    tenant_ok && partition_ok && row_policy_ok
 }
 
 async fn load_saga_bundle(

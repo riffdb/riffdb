@@ -10,10 +10,10 @@ use std::{
 use riffdb_api_mcp::{
     HostedMcpHttpConfiguration, HostedMcpHttpConnection, HostedMcpHttpRegistration,
     McpAdmissionSessionKey, McpCompactObservationRequest, McpCompactObservationResult,
-    McpInflightLimiter, McpObservedInventory, McpObserverBackend, McpObserverBackendError,
-    McpObserverBackendFuture, McpRateLimitConfig, McpRateLimiter, McpSubscribedResourceObservation,
-    McpTransportKind, RiffDbMcpServer, SystemMcpMonotonicClock, SystemMcpRateClock,
-    register_hosted_mcp_http,
+    McpInflightLimiter, McpMonotonicClock, McpObservedInventory, McpObserverBackend,
+    McpObserverBackendError, McpObserverBackendFuture, McpRateLimitConfig, McpRateLimiter,
+    McpSubscribedResourceObservation, McpTransportKind, RiffDbMcpServer, SystemMcpMonotonicClock,
+    SystemMcpRateClock, register_hosted_mcp_http,
 };
 use riffdb_auth::CredentialAuthenticator;
 use riffdb_service::DiscoveryCatalogFence;
@@ -52,6 +52,14 @@ pub(crate) fn hosted_registration(
     address: SocketAddr,
     backend: ConformanceBackend,
 ) -> (HostedConformanceRegistration, Arc<ConformanceAuthenticator>) {
+    hosted_registration_with_clock(address, backend, Arc::new(SystemMcpMonotonicClock::new()))
+}
+
+pub(crate) fn hosted_registration_with_clock(
+    address: SocketAddr,
+    backend: ConformanceBackend,
+    monotonic_clock: Arc<dyn McpMonotonicClock>,
+) -> (HostedConformanceRegistration, Arc<ConformanceAuthenticator>) {
     let protected_resource = format!("http://{address}/mcp");
     let authenticator = Arc::new(ConformanceAuthenticator::new(protected_resource));
     let configuration = HostedMcpHttpConfiguration::new(
@@ -64,7 +72,6 @@ pub(crate) fn hosted_registration(
         SystemMcpRateClock::new(),
         McpRateLimitConfig::poc_default(),
     ));
-    let monotonic_clock = Arc::new(SystemMcpMonotonicClock::new());
     let inflight = Arc::new(McpInflightLimiter::new());
     let session_sequence = Arc::new(AtomicU64::new(0));
     let factory_backend = backend;

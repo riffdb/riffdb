@@ -206,7 +206,7 @@ pub fn decode_provider_expression_arena_admitted_v1(
     budget: &ProviderBudget,
 ) -> Result<ProviderAllocationOwner<ExpressionArena>, ProviderBundleEncodingErrorV1> {
     checked_len("canonical contract bundle", bytes.len(), MAX_BUNDLE_BYTES)?;
-    if !(EXECUTABLE_IR_VERSION_V1..=EXECUTABLE_IR_VERSION_V26).contains(&version) {
+    if !(EXECUTABLE_IR_VERSION_V1..=EXECUTABLE_IR_VERSION_V27).contains(&version) {
         return Err(IrValidationError::UnsupportedVersion {
             kind: "expression executable IR",
             value: version,

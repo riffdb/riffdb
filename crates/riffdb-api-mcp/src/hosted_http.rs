@@ -24,10 +24,10 @@ use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use riffdb_auth::{
     AuthenticatedPrincipal, AuthenticationContext, AuthenticationFailure, CredentialAuthenticator,
-    RetainedOpaqueCredential,
+    EntropySource, RetainedOpaqueCredential, SystemEntropy,
 };
 use riffdb_service::{DiscoveryCatalogFence, RequestContext, RequestControl};
-use riffdb_types::{CapabilityId, RequestId};
+use riffdb_types::{CapabilityId, DigestKeyId, KeyedHashDomain, RequestId, keyed_hash_secret};
 use rmcp::{
     RoleServer,
     model::{
@@ -57,7 +57,7 @@ use crate::{
     },
     hosted_session::{
         HostedSessionManager, MAX_HOSTED_MCP_SESSION_ID_BYTES, McpMonotonicClock,
-        RmcpSessionIdSource, observe_session_capacity,
+        RmcpSessionIdSource, SessionBindingCheck, SessionBindingDigest, observe_session_capacity,
     },
     service_backend::{HostedServiceInvocation, HostedServiceMcpBackend},
 };
@@ -370,6 +370,11 @@ where
     let inner = StreamableHttpService::new(service_factory, Arc::clone(&manager), sdk_config);
     let pre_authentication_admission: Arc<dyn PreAuthenticationAdmission> = rate_limiter.clone();
     let post_authentication_limiter: Arc<dyn McpPostAuthenticationLimiter> = rate_limiter;
+    let mut session_binding_key = [0u8; 32];
+    let session_binding_key = SystemEntropy
+        .fill(&mut session_binding_key)
+        .ok()
+        .map(|()| session_binding_key);
     let shared = HostedSharedState {
         authority: configuration.authority,
         allowed_origins: configuration.allowed_origins,
@@ -383,6 +388,7 @@ where
         observer,
         observer_registry: Arc::new(HostedObserverRegistry::new()),
         suspended: std::sync::atomic::AtomicBool::new(false),
+        session_binding_key,
     };
     HostedMcpHttpRegistration {
         inner,
@@ -410,6 +416,7 @@ struct HostedSharedState {
     observer: HostedObserverComposition,
     observer_registry: Arc<HostedObserverRegistry>,
     suspended: std::sync::atomic::AtomicBool,
+    session_binding_key: Option<[u8; 32]>,
 }
 
 trait PreAuthenticationAdmission: Send + Sync {
@@ -510,8 +517,11 @@ where
             return rejection(StatusCode::MISDIRECTED_REQUEST, allowed_origin, None);
         }
         let (mut parts, body) = request.into_parts();
-        let retained = match take_authorization(&mut parts.headers) {
-            Ok(retained) => retained,
+        let (retained, binding_digest) = match take_authorization(
+            &mut parts.headers,
+            self.shared.session_binding_key.as_ref(),
+        ) {
+            Ok(parsed) => parsed,
             Err(()) => {
                 if !matches!(
                     self.shared
@@ -529,24 +539,33 @@ where
                 return unauthenticated(allowed_origin);
             }
         };
-        // Allow established clients presenting a live hosted session ID to
-        // proceed to authentication even when a misbehaving neighbor behind
-        // the same NAT IP has exhausted the unauthenticated failure bucket.
-        // Requests without an active session remain rate-limited before
-        // calling `authenticator.authenticate` to block credential guessing.
-        let has_live_session = matches!(
-            parse_session_header(&parts.headers),
-            Ok(Some(ref session_id)) if self.shared.manager.has_active_session(session_id)
+        let pre_auth_session_id = parse_session_header(&parts.headers).ok().flatten();
+        // Grant the exhausted-IP pre-auth bypass ONLY when the presented
+        // credential matches the keyed digest bound to that live session at
+        // initialization (checked in constant time without refreshing session
+        // activity). Mismatches against a live session charge its per-session
+        // failure counter and terminate the session at the threshold before
+        // calling `authenticator.authenticate` (Pass-5 Decision 2).
+        let ip_exhausted = !matches!(
+            self.shared
+                .pre_authentication_admission
+                .is_unauthenticated_exhausted(self.peer_ip),
+            Ok(false)
         );
-        if !has_live_session
-            && !matches!(
-                self.shared
-                    .pre_authentication_admission
-                    .is_unauthenticated_exhausted(self.peer_ip),
-                Ok(false)
-            )
-        {
-            return rejection(StatusCode::TOO_MANY_REQUESTS, allowed_origin, None);
+        if ip_exhausted {
+            let bypass_granted = match (pre_auth_session_id.as_ref(), binding_digest) {
+                (Some(session_id), Some(digest)) => matches!(
+                    self.shared
+                        .manager
+                        .check_active_session_binding(session_id, digest)
+                        .await,
+                    SessionBindingCheck::Matched
+                ),
+                _ => false,
+            };
+            if !bypass_granted {
+                return rejection(StatusCode::TOO_MANY_REQUESTS, allowed_origin, None);
+            }
         }
         let suspended = self
             .shared
@@ -564,6 +583,12 @@ where
                     // closed with 503 without charging the peer's auth-failure
                     // bucket or buffering the body (F-81, #15b).
                     return suspended_storage_unavailable_response(Value::Null, allowed_origin);
+                }
+                if let Some(session_id) = pre_auth_session_id.as_ref() {
+                    self.shared
+                        .manager
+                        .record_session_auth_failure(session_id)
+                        .await;
                 }
                 if self
                     .shared
@@ -696,7 +721,7 @@ where
         }
         parts
             .extensions
-            .insert(HostedAuthenticatedPrincipal(principal));
+            .insert(HostedAuthenticatedPrincipal::new(principal, binding_digest));
         parts.extensions.insert(post_authentication_admission);
         if let Some(rendezvous) = initialization_rendezvous.as_ref() {
             parts.extensions.insert(rendezvous.clone());
@@ -727,11 +752,28 @@ where
 
 /// Private authenticated request state copied by `http::request::Parts`.
 #[derive(Clone)]
-pub(crate) struct HostedAuthenticatedPrincipal(AuthenticatedPrincipal);
+pub(crate) struct HostedAuthenticatedPrincipal {
+    principal: AuthenticatedPrincipal,
+    binding_digest: Option<SessionBindingDigest>,
+}
 
 impl HostedAuthenticatedPrincipal {
+    pub(crate) const fn new(
+        principal: AuthenticatedPrincipal,
+        binding_digest: Option<SessionBindingDigest>,
+    ) -> Self {
+        Self {
+            principal,
+            binding_digest,
+        }
+    }
+
     pub(crate) const fn capability_id(&self) -> CapabilityId {
-        self.0.capability_id()
+        self.principal.capability_id()
+    }
+
+    pub(crate) const fn binding_digest(&self) -> Option<SessionBindingDigest> {
+        self.binding_digest
     }
 
     /// Joins only checked inputs through the service-owned closed constructor.
@@ -740,7 +782,12 @@ impl HostedAuthenticatedPrincipal {
         request_id: RequestId,
         control: RequestControl,
     ) -> RequestContext {
-        RequestContext::from_authenticated_mcp_http(request_id, self.0.clone(), control, None)
+        RequestContext::from_authenticated_mcp_http(
+            request_id,
+            self.principal.clone(),
+            control,
+            None,
+        )
     }
 }
 
@@ -950,7 +997,7 @@ impl HostedMcpHttpResponseBody {
                     principal.tenant_scope().clone(),
                 );
                 let invocation = HostedServiceInvocation::fresh_observer(
-                    HostedAuthenticatedPrincipal(principal),
+                    HostedAuthenticatedPrincipal::new(principal, None),
                     admission,
                 );
                 let Some(service) = authentication.observer_service.as_ref().map(Arc::clone) else {
@@ -1556,8 +1603,11 @@ fn valid_effective_authority<B>(request: &Request<B>, expected: &str) -> bool {
     }
 }
 
-fn take_authorization(headers: &mut HeaderMap) -> Result<RetainedOpaqueCredential, ()> {
-    let retained = {
+fn take_authorization(
+    headers: &mut HeaderMap,
+    session_binding_key: Option<&[u8; 32]>,
+) -> Result<(RetainedOpaqueCredential, Option<SessionBindingDigest>), ()> {
+    let (retained, binding_digest) = {
         let values: Vec<_> = headers.get_all(AUTHORIZATION).iter().collect();
         let [value] = values.as_slice() else {
             return Err(());
@@ -1567,11 +1617,18 @@ fn take_authorization(headers: &mut HeaderMap) -> Result<RetainedOpaqueCredentia
         {
             return Err(());
         }
-        RetainedOpaqueCredential::new(&value.as_bytes()[AUTHORIZATION_PREFIX.len()..])
-            .map_err(|_| ())?
+        let token_bytes = &value.as_bytes()[AUTHORIZATION_PREFIX.len()..];
+        let retained = RetainedOpaqueCredential::new(token_bytes).map_err(|_| ())?;
+        let binding_digest = session_binding_key.and_then(|key| {
+            let key_id = DigestKeyId::new(1)?;
+            let digest =
+                keyed_hash_secret(KeyedHashDomain::McpSessionBinding, key_id, key, token_bytes);
+            Some(SessionBindingDigest::from_bytes(*digest.as_bytes()))
+        });
+        (retained, binding_digest)
     };
     headers.remove(AUTHORIZATION);
-    Ok(retained)
+    Ok((retained, binding_digest))
 }
 
 fn parse_session_header(headers: &HeaderMap) -> Result<Option<SessionId>, ()> {
@@ -1995,9 +2052,12 @@ mod tests {
             AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
         );
-        let retained = take_authorization(&mut headers).expect("exact bearer field");
+        let binding_key = [0x42u8; 32];
+        let (retained, binding_digest) =
+            take_authorization(&mut headers, Some(&binding_key)).expect("exact bearer field");
         assert!(!headers.contains_key(AUTHORIZATION));
         assert!(!format!("{retained:?}").contains(&token));
+        assert!(binding_digest.is_some());
 
         for malformed in [
             format!("bearer {token}"),
@@ -2010,7 +2070,7 @@ mod tests {
                 AUTHORIZATION,
                 HeaderValue::from_str(&malformed).expect("test header"),
             );
-            assert!(take_authorization(&mut headers).is_err());
+            assert!(take_authorization(&mut headers, Some(&binding_key)).is_err());
         }
     }
 

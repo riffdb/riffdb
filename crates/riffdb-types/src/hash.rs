@@ -283,14 +283,17 @@ pub enum KeyedHashDomain {
     CapabilityToken,
     /// Server-sealed contextual causation token.
     ContextualCausation,
+    /// Process-ephemeral hosted MCP session credential binding digest.
+    McpSessionBinding,
 }
 
 impl KeyedHashDomain {
     /// Every registered keyed domain, for compatibility and collision checks.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::IdempotencyKey,
         Self::CapabilityToken,
         Self::ContextualCausation,
+        Self::McpSessionBinding,
     ];
 
     /// Returns the immutable ASCII v1 domain label.
@@ -299,6 +302,7 @@ impl KeyedHashDomain {
             Self::IdempotencyKey => "riffdb.idempotency-key/v1",
             Self::CapabilityToken => "riffdb.capability-token/v1",
             Self::ContextualCausation => "riffdb.contextual-causation/v1",
+            Self::McpSessionBinding => "riffdb.mcp-session-binding/v1",
         }
     }
 }

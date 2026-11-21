@@ -164,6 +164,8 @@ pub const BUNDLE_FORMAT_VERSION_V24: u32 = 24;
 pub const BUNDLE_FORMAT_VERSION_V25: u32 = 25;
 /// Bundle framing carrying an atomic indexed selector.
 pub const BUNDLE_FORMAT_VERSION_V26: u32 = 26;
+/// Bundle framing recording the F-54 post-cutoff strict successor validation boundary.
+pub const BUNDLE_FORMAT_VERSION_V27: u32 = 27;
 /// Canonical grammar version represented by a bundle.
 pub const GRAMMAR_VERSION_V1: u32 = 1;
 /// Contract grammar containing compiled workflows and service-owned values.
@@ -216,6 +218,8 @@ pub const GRAMMAR_VERSION_V24: u32 = 24;
 pub const GRAMMAR_VERSION_V25: u32 = 25;
 /// Contract grammar admitting contextual `mutate first`.
 pub const GRAMMAR_VERSION_V26: u32 = 26;
+/// Contract grammar pairing with post-cutoff V27 bundles (F-54).
+pub const GRAMMAR_VERSION_V27: u32 = 27;
 /// Executable IR version represented by a bundle.
 pub const EXECUTABLE_IR_VERSION_V1: u32 = 1;
 /// Executable IR containing compiled workflow transitions and service values.
@@ -275,6 +279,8 @@ pub const EXECUTABLE_IR_VERSION_V24: u32 = 24;
 pub const EXECUTABLE_IR_VERSION_V25: u32 = 25;
 /// Executable IR carrying a proved indexed selector.
 pub const EXECUTABLE_IR_VERSION_V26: u32 = 26;
+/// Executable IR pairing with post-cutoff V27 bundles (F-54 / F-100).
+pub const EXECUTABLE_IR_VERSION_V27: u32 = 27;
 
 const RELATIONSHIP_SCHEMA_EXTENSION: u32 = 0xffff_fffe;
 const UNIQUE_KEY_SCHEMA_EXTENSION: u32 = 0xffff_fffd;
@@ -1209,9 +1215,9 @@ impl ContractBundle {
         mcp_command_names: McpCommandNameRegistryV2,
         compatibility: CompatibilityReport,
     ) -> Result<Self, IrValidationError> {
-        let version = if schema.requires_ir_v26()
-            || commands.iter().any(CommandPlan::requires_ir_v26)
-        {
+        let version = if parent.is_some() {
+            BUNDLE_FORMAT_VERSION_V27
+        } else if schema.requires_ir_v26() || commands.iter().any(CommandPlan::requires_ir_v26) {
             BUNDLE_FORMAT_VERSION_V26
         } else if commands.iter().any(CommandPlan::requires_ir_v25) {
             BUNDLE_FORMAT_VERSION_V25
@@ -1456,6 +1462,10 @@ impl ContractBundle {
                 BUNDLE_FORMAT_VERSION_V26,
                 GRAMMAR_VERSION_V26,
                 EXECUTABLE_IR_VERSION_V26
+            ) | (
+                BUNDLE_FORMAT_VERSION_V27,
+                GRAMMAR_VERSION_V27,
+                EXECUTABLE_IR_VERSION_V27
             )
         ) || (ir_version < EXECUTABLE_IR_VERSION_V2
             && (!workflows.is_empty() || commands.iter().any(CommandPlan::requires_ir_v2)))
@@ -1737,6 +1747,33 @@ impl ContractBundle {
     #[must_use]
     pub const fn compatibility(&self) -> &CompatibilityReport {
         &self.compatibility
+    }
+
+    /// Re-encodes this bundle at a specific historical `(version, version, version)`
+    /// format tuple for cross-version cutoff compatibility tests.
+    #[cfg(feature = "test-fixtures")]
+    pub fn reencode_with_version_for_test(&self, version: u32) -> Result<Self, IrValidationError> {
+        Self::new_with_versions_with_admission(
+            version,
+            version,
+            version,
+            self.compiler_version.as_str(),
+            self.lineage.clone(),
+            self.contract_version,
+            self.parent,
+            self.source_hash,
+            self.ledger.clone(),
+            self.schema.clone(),
+            self.workflows.workflows().to_vec(),
+            self.row_policies.clone(),
+            self.commands.clone(),
+            self.projections.clone(),
+            self.schema_artifacts.clone(),
+            self.mcp_command_names.clone(),
+            self.compatibility.clone(),
+            false,
+            &mut source_decode_sink::OrdinaryBundleDecodeAdmissionV1,
+        )
     }
     /// Canonical immutable bundle bytes.
     #[must_use]
@@ -5016,6 +5053,10 @@ fn decode_bundle_with_admission<A: source_decode_sink::BundleDecodeAdmissionV1>(
             BUNDLE_FORMAT_VERSION_V26,
             GRAMMAR_VERSION_V26,
             EXECUTABLE_IR_VERSION_V26
+        ) | (
+            BUNDLE_FORMAT_VERSION_V27,
+            GRAMMAR_VERSION_V27,
+            EXECUTABLE_IR_VERSION_V27
         )
     ) {
         return Err((IrValidationError::UnsupportedVersion {

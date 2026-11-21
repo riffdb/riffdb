@@ -763,6 +763,10 @@ impl ValidatedMigrationPlan {
                     acknowledged_conflicts.insert(*aggregate);
                     GateAStepKey::Conflict(*aggregate)
                 }
+                MigrationStepKindV1::AcknowledgeRole { name } => GateAStepKey::Role(name.clone()),
+                MigrationStepKindV1::AcknowledgeRowPolicy { name } => {
+                    GateAStepKey::RowPolicy(name.clone())
+                }
                 _ => {
                     return Err(MigrationFinding::new(
                         migration_finding_code::UNSUPPORTED_STEP,
@@ -1840,6 +1844,8 @@ enum GateAStepKey {
     Repartition(AggregateTypeId),
     Aggregate(AggregateTypeId),
     Conflict(AggregateTypeId),
+    Role(String),
+    RowPolicy(String),
 }
 
 pub(crate) fn is_migration_authorized_edge(
@@ -2460,6 +2466,30 @@ fn expected_gate_a_steps(
                 .is_some()
         {
             expected.insert(GateAStepKey::Projection(projection.projection_id()));
+        }
+    }
+    let next_roles = candidate
+        .bundle()
+        .schema()
+        .role_specs()
+        .iter()
+        .map(|role| (role.name(), role))
+        .collect::<BTreeMap<_, _>>();
+    for old_role in parent.bundle().schema().role_specs() {
+        if !matches!(next_roles.get(old_role.name()), Some(next) if *next == old_role) {
+            expected.insert(GateAStepKey::Role(old_role.name().to_owned()));
+        }
+    }
+    let next_policies = candidate
+        .bundle()
+        .row_policies()
+        .policies()
+        .iter()
+        .map(|policy| (policy.name(), policy))
+        .collect::<BTreeMap<_, _>>();
+    for old_policy in parent.bundle().row_policies().policies() {
+        if !matches!(next_policies.get(old_policy.name()), Some(next) if *next == old_policy) {
+            expected.insert(GateAStepKey::RowPolicy(old_policy.name().to_owned()));
         }
     }
     if expected

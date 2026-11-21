@@ -547,3 +547,153 @@ migration RetiredSurface from 1 to 2 {
             .any(|step| matches!(step.kind(), MigrationStepKindV1::RebuildProjection { .. }))
     );
 }
+
+#[test]
+fn f54_undeclared_role_and_row_policy_changes_fail_with_span_and_explicit_acknowledgements_pass() {
+    let parent_source = r#"
+contract PolicyEvolution version 1 {
+  entity Ticket {
+    key (org_id: uuid, ticket_id: uuid)
+    field status: i64
+  }
+  aggregate Tickets {
+    root Ticket
+    partition_by org_id
+    conflict_key (org_id, ticket_id)
+  }
+  row policy TicketAccess on Ticket {
+    allow read when true
+  }
+  command OpenTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    create Ticket(org_id, ticket_id) as ticket else Exists {}
+    set ticket.status = 1
+    return Opened {}
+  }
+  command CloseTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    mutate Ticket(org_id, ticket_id) as ticket else Missing {}
+    overwrite ticket.status = 2
+    return Closed {}
+  }
+  role OperatorRole {
+    commands (OpenTicket)
+  }
+}
+"#;
+    let successor_source = r#"
+contract PolicyEvolution version 2 {
+  entity Ticket {
+    key (org_id: uuid, ticket_id: uuid)
+    field status: i64
+    field priority: i64
+  }
+  aggregate Tickets {
+    root Ticket
+    partition_by org_id
+    conflict_key (org_id, ticket_id)
+  }
+  row policy TicketAccess on Ticket {
+    allow read when status == 1
+  }
+  command OpenTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    create Ticket(org_id, ticket_id) as ticket else Exists {}
+    set ticket.status = 1
+    set ticket.priority = 1
+    return Opened {}
+  }
+  command CloseTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    mutate Ticket(org_id, ticket_id) as ticket else Missing {}
+    overwrite ticket.status = 2
+    return Closed {}
+  }
+  role OperatorRole {
+    commands (OpenTicket, CloseTicket)
+  }
+}
+"#;
+    let parent = compile_contract_source(parent_source).expect("parent compiles");
+    let candidate =
+        compile_contract_successor(successor_source, &parent).expect("candidate compiles");
+
+    // Without explicit `acknowledge role` / `acknowledge row_policy`, migration compilation MUST
+    // fail closed with MissingMigrationProof carrying a source span.
+    let undeclared = r#"
+migration PolicyEvolution from 1 to 2 {
+  transform Ticket { set priority = 1 }
+}
+"#;
+    let undeclared_err = compile_migration_source(undeclared, &parent, &candidate)
+        .expect_err("undeclared role and row_policy changes must be rejected");
+    let diags = undeclared_err
+        .semantic()
+        .expect("semantic diagnostics for undeclared role/row_policy change");
+    assert!(
+        diags.as_slice().iter().any(|diag| diag.code()
+            == CompilerDiagnosticCode::MissingMigrationProof
+            && diag.primary_span().end() > diag.primary_span().start()),
+        "expected MissingMigrationProof with non-empty source span, got {diags:?}"
+    );
+
+    // Explicitly acknowledging BOTH the changed role and changed row_policy MUST compile cleanly
+    // and round-trip through MigrationBundleV1::decode.
+    let declared = r#"
+migration PolicyEvolution from 1 to 2 {
+  transform Ticket { set priority = 1 }
+  acknowledge role OperatorRole
+  acknowledge row_policy TicketAccess
+}
+"#;
+    let compiled_migration = compile_migration_source(declared, &parent, &candidate)
+        .expect("explicit role and row_policy acknowledgements must compile");
+    let decoded =
+        riffdb_contract_ir::MigrationBundleV1::decode(compiled_migration.canonical_bytes())
+            .expect("migration bundle with role and row_policy acknowledgements must decode");
+    assert_eq!(decoded, compiled_migration);
+    assert!(decoded.steps().iter().any(|step| matches!(
+        step.kind(),
+        MigrationStepKindV1::AcknowledgeRole { name } if name == "OperatorRole"
+    )));
+    assert!(decoded.steps().iter().any(|step| matches!(
+        step.kind(),
+        MigrationStepKindV1::AcknowledgeRowPolicy { name } if name == "TicketAccess"
+    )));
+
+    // Declaring an unnecessary role acknowledgement MUST fail closed with a span on the name.
+    let unnecessary = r#"
+migration PolicyEvolution from 1 to 2 {
+  transform Ticket { set priority = 1 }
+  acknowledge role OperatorRole
+  acknowledge role UnknownRole
+  acknowledge row_policy TicketAccess
+}
+"#;
+    let unnecessary_err = compile_migration_source(unnecessary, &parent, &candidate)
+        .expect_err("unnecessary role acknowledgement must be rejected");
+    let unnecessary_diags = unnecessary_err
+        .semantic()
+        .expect("semantic diagnostics for unnecessary role acknowledgement");
+    assert!(
+        unnecessary_diags.as_slice().iter().any(|diag| {
+            diag.code() == CompilerDiagnosticCode::UnnecessaryMigrationProof
+                && &unnecessary
+                    [diag.primary_span().start() as usize..diag.primary_span().end() as usize]
+                    == "UnknownRole"
+        }),
+        "expected UnnecessaryMigrationProof spanning UnknownRole, got {unnecessary_diags:?}"
+    );
+}

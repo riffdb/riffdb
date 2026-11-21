@@ -152,6 +152,43 @@ impl fmt::Display for HostedSessionError {
 
 impl Error for HostedSessionError {}
 
+/// Maximum failed authentications carrying one live hosted session ID before
+/// that session is terminated to stop targeted pre-auth or brute-force probes.
+pub(crate) const MAX_HOSTED_SESSION_AUTH_FAILURES: u32 = 5;
+
+/// Process-ephemeral keyed digest binding a hosted session to the bearer token
+/// that initialized it. Compared strictly in constant time.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionBindingDigest([u8; 32]);
+
+impl SessionBindingDigest {
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn ct_eq(&self, other: &Self) -> bool {
+        let mut diff = 0u8;
+        for (a, b) in self.0.iter().zip(other.0.iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+}
+
+impl fmt::Debug for SessionBindingDigest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SessionBindingDigest([REDACTED])")
+    }
+}
+
+/// Outcome of checking a live session's pre-authentication binding digest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionBindingCheck {
+    Matched,
+    Mismatch,
+    NoSession,
+}
+
 enum SessionEntry {
     Pending {
         handle: Option<LocalSessionHandle>,
@@ -161,6 +198,8 @@ enum SessionEntry {
     Active {
         handle: LocalSessionHandle,
         capability_id: CapabilityId,
+        binding_digest: Option<SessionBindingDigest>,
+        failed_auth_attempts: u32,
         created_at: Duration,
         last_activity_at: Duration,
     },
@@ -191,24 +230,91 @@ impl HostedSessionManager {
         }
     }
 
-    /// Returns `true` when `id` names a currently active, non-expired hosted
-    /// session in memory (O(1) read-only check; never touches storage or
-    /// refreshes activity).
-    pub(crate) fn has_active_session(&self, id: &SessionId) -> bool {
-        let Ok(mut registry) = self.lock_registry() else {
-            return false;
+    /// Verifies whether `id` names a currently active, non-expired hosted
+    /// session whose bound keyed digest matches `presented` in constant time.
+    ///
+    /// Never touches storage or refreshes `last_activity_at`. On mismatch
+    /// against an active session, charges the per-session failure counter and
+    /// terminates the session once `MAX_HOSTED_SESSION_AUTH_FAILURES` is reached.
+    pub(crate) async fn check_active_session_binding(
+        &self,
+        id: &SessionId,
+        presented: SessionBindingDigest,
+    ) -> SessionBindingCheck {
+        let (outcome, close) = {
+            let Ok(mut registry) = self.lock_registry() else {
+                return SessionBindingCheck::NoSession;
+            };
+            let Ok(now) = self.sample_time(&mut registry) else {
+                return SessionBindingCheck::NoSession;
+            };
+            let Some(entry) = registry.sessions.get_mut(id) else {
+                return SessionBindingCheck::NoSession;
+            };
+            match entry {
+                SessionEntry::Active {
+                    binding_digest,
+                    failed_auth_attempts,
+                    created_at,
+                    last_activity_at,
+                    ..
+                } if matches!(
+                    session_expired(now, *created_at, *last_activity_at),
+                    Ok(false)
+                ) =>
+                {
+                    if binding_digest.is_some_and(|expected| expected.ct_eq(&presented)) {
+                        (SessionBindingCheck::Matched, None)
+                    } else {
+                        *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
+                        let close = if *failed_auth_attempts >= MAX_HOSTED_SESSION_AUTH_FAILURES {
+                            registry.sessions.remove(id).and_then(entry_handle_owned)
+                        } else {
+                            None
+                        };
+                        (SessionBindingCheck::Mismatch, close)
+                    }
+                }
+                _ => (SessionBindingCheck::NoSession, None),
+            }
         };
-        let Ok(now) = self.sample_time(&mut registry) else {
-            return false;
+        close_handle(close).await;
+        outcome
+    }
+
+    /// Charges a failed authentication carrying a live hosted session ID
+    /// against that session's failure counter without refreshing activity,
+    /// terminating the session at `MAX_HOSTED_SESSION_AUTH_FAILURES`.
+    pub(crate) async fn record_session_auth_failure(&self, id: &SessionId) {
+        let close = {
+            let Ok(mut registry) = self.lock_registry() else {
+                return;
+            };
+            let Ok(now) = self.sample_time(&mut registry) else {
+                return;
+            };
+            match registry.sessions.get_mut(id) {
+                Some(SessionEntry::Active {
+                    failed_auth_attempts,
+                    created_at,
+                    last_activity_at,
+                    ..
+                }) if matches!(
+                    session_expired(now, *created_at, *last_activity_at),
+                    Ok(false)
+                ) =>
+                {
+                    *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
+                    if *failed_auth_attempts >= MAX_HOSTED_SESSION_AUTH_FAILURES {
+                        registry.sessions.remove(id).and_then(entry_handle_owned)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
         };
-        matches!(
-            registry.sessions.get(id),
-            Some(SessionEntry::Active {
-                created_at,
-                last_activity_at,
-                ..
-            }) if matches!(session_expired(now, *created_at, *last_activity_at), Ok(false))
-        )
+        close_handle(close).await;
     }
 
     /// Revalidates binding and expiry, then refreshes authenticated activity.
@@ -536,7 +642,7 @@ impl SessionManager for HostedSessionManager {
         id: &SessionId,
         message: ClientJsonRpcMessage,
     ) -> Result<ServerJsonRpcMessage, Self::Error> {
-        let Some(capability_id) = initializing_capability(&message) else {
+        let Some((capability_id, binding_digest)) = initializing_binding(&message) else {
             self.remove_and_close(id).await;
             return Err(HostedSessionError::InvalidInitialization);
         };
@@ -607,6 +713,8 @@ impl SessionManager for HostedSessionManager {
                                         SessionEntry::Active {
                                             handle: active_handle,
                                             capability_id,
+                                            binding_digest,
+                                            failed_auth_attempts: 0,
                                             created_at,
                                             last_activity_at: now,
                                         },
@@ -831,7 +939,9 @@ impl Stream for BoundedSessionStream {
     }
 }
 
-fn initializing_capability(message: &ClientJsonRpcMessage) -> Option<CapabilityId> {
+fn initializing_binding(
+    message: &ClientJsonRpcMessage,
+) -> Option<(CapabilityId, Option<SessionBindingDigest>)> {
     let ClientJsonRpcMessage::Request(request) = message else {
         return None;
     };
@@ -842,7 +952,7 @@ fn initializing_capability(message: &ClientJsonRpcMessage) -> Option<CapabilityI
     parts
         .extensions
         .get::<HostedAuthenticatedPrincipal>()
-        .map(HostedAuthenticatedPrincipal::capability_id)
+        .map(|principal| (principal.capability_id(), principal.binding_digest()))
 }
 
 fn valid_initialization_response(response: &ServerJsonRpcMessage) -> bool {
@@ -1055,6 +1165,8 @@ mod tests {
             SessionEntry::Active {
                 handle,
                 capability_id,
+                binding_digest: None,
+                failed_auth_attempts: 0,
                 created_at,
                 last_activity_at,
             },

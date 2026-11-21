@@ -29,7 +29,9 @@ pub fn migration_bundle_preserves_serving_floor(migration: &MigrationBundleV1) -
         | MigrationStepKindV1::RekeyEntity { .. }
         | MigrationStepKindV1::AcknowledgeRepartition { .. }
         | MigrationStepKindV1::AcknowledgeAggregate { .. }
-        | MigrationStepKindV1::AcknowledgeConflict { .. } => false,
+        | MigrationStepKindV1::AcknowledgeConflict { .. }
+        | MigrationStepKindV1::AcknowledgeRole { .. }
+        | MigrationStepKindV1::AcknowledgeRowPolicy { .. } => false,
     })
 }
 

@@ -358,6 +358,16 @@ pub enum MigrationStepKindV1 {
         /// Affected aggregate.
         aggregate: AggregateTypeId,
     },
+    /// Acknowledges an explicit role specification change or removal (F-54).
+    AcknowledgeRole {
+        /// Affected role name.
+        name: String,
+    },
+    /// Acknowledges an explicit row-policy specification change or removal (F-54).
+    AcknowledgeRowPolicy {
+        /// Affected row-policy name.
+        name: String,
+    },
 }
 
 impl MigrationStepKindV1 {
@@ -381,6 +391,8 @@ impl MigrationStepKindV1 {
             Self::AcknowledgeRepartition { .. } => step_tag::ACKNOWLEDGE_REPARTITION,
             Self::AcknowledgeAggregate { .. } => step_tag::ACKNOWLEDGE_AGGREGATE,
             Self::AcknowledgeConflict { .. } => step_tag::ACKNOWLEDGE_CONFLICT,
+            Self::AcknowledgeRole { .. } => step_tag::ACKNOWLEDGE_ROLE,
+            Self::AcknowledgeRowPolicy { .. } => step_tag::ACKNOWLEDGE_ROW_POLICY,
         }
     }
 }
@@ -698,6 +710,12 @@ fn validate_step_kind(kind: &MigrationStepKindV1) -> Result<(), IrValidationErro
         MigrationStepKindV1::ValidateRelationship { name, .. } => {
             validate_source_name(name, "migration relationship")?;
         }
+        MigrationStepKindV1::AcknowledgeRole { name } => {
+            validate_source_name(name, "migration role acknowledgement")?;
+        }
+        MigrationStepKindV1::AcknowledgeRowPolicy { name } => {
+            validate_source_name(name, "migration row policy acknowledgement")?;
+        }
         MigrationStepKindV1::ValidateInvariant {
             owner_namespace, ..
         } if !matches!(
@@ -847,6 +865,10 @@ fn encode_step(writer: &mut Writer, step: &MigrationStepV1) -> Result<(), IrVali
         | MigrationStepKindV1::AcknowledgeConflict { aggregate } => {
             writer.u32(aggregate.get())?;
         }
+        MigrationStepKindV1::AcknowledgeRole { name }
+        | MigrationStepKindV1::AcknowledgeRowPolicy { name } => {
+            writer.string(name)?;
+        }
     }
     Ok(())
 }
@@ -960,6 +982,12 @@ fn decode_step(reader: &mut Reader<'_>) -> Result<MigrationStepV1, IrValidationE
         },
         step_tag::ACKNOWLEDGE_CONFLICT => MigrationStepKindV1::AcknowledgeConflict {
             aggregate: aggregate_id(reader.u32()?)?,
+        },
+        step_tag::ACKNOWLEDGE_ROLE => MigrationStepKindV1::AcknowledgeRole {
+            name: reader.string(256)?,
+        },
+        step_tag::ACKNOWLEDGE_ROW_POLICY => MigrationStepKindV1::AcknowledgeRowPolicy {
+            name: reader.string(256)?,
         },
         tag => {
             return Err(IrValidationError::UnknownTag {

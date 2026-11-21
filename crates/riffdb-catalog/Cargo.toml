@@ -20,6 +20,7 @@ riffdb-types = { version = "0.2.5", path = "../riffdb-types" }
 
 [dev-dependencies]
 riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compiler" }
+riffdb-contract-ir = { version = "0.2.5", path = "../riffdb-contract-ir", features = ["test-fixtures"] }
 riffdb-query-compiler = { version = "0.2.5", path = "../riffdb-query-compiler" }
 riffdb-riffql-syntax = { version = "0.2.5", path = "../riffdb-riffql-syntax" }
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", default-features = false, features = ["test-fixtures"] }

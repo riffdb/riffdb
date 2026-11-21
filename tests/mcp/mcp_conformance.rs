@@ -26,7 +26,7 @@ use backend::{
     INTERNAL_CANARY, PROJECTION_STATUS_URI, STABLE_TOOL, STALE_TOOL, UNKNOWN_TOOL,
 };
 use bytes::Bytes;
-use hosted::{HostedConformanceConnection, hosted_registration};
+use hosted::{HostedConformanceConnection, hosted_registration, hosted_registration_with_clock};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response, StatusCode,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN},
@@ -1023,4 +1023,227 @@ async fn hosted_http_preserves_live_session_behind_nat_when_neighbor_exhausts_au
     assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(authenticator.calls(), calls_before);
     registration.shutdown();
+}
+
+#[derive(Default)]
+struct ManualMcpMonotonicClock {
+    millis: std::sync::atomic::AtomicU64,
+}
+
+impl ManualMcpMonotonicClock {
+    fn advance(&self, delta: Duration) {
+        self.millis.fetch_add(
+            u64::try_from(delta.as_millis()).expect("u64 millis"),
+            std::sync::atomic::Ordering::AcqRel,
+        );
+    }
+}
+
+impl riffdb_api_mcp::McpMonotonicClock for ManualMcpMonotonicClock {
+    fn now(&self) -> Result<Duration, riffdb_api_mcp::McpMonotonicClockError> {
+        Ok(Duration::from_millis(
+            self.millis.load(std::sync::atomic::Ordering::Acquire),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hosted_http_binds_pre_auth_limiter_bypass_to_session_credential_and_terminates_on_abuse() {
+    let clock = std::sync::Arc::new(ManualMcpMonotonicClock::default());
+    let backend = ConformanceBackend::default();
+    let (registration, authenticator) = hosted_registration_with_clock(
+        TEST_AUTHORITY.parse().expect("test address"),
+        backend,
+        std::sync::Arc::clone(&clock) as std::sync::Arc<dyn riffdb_api_mcp::McpMonotonicClock>,
+    );
+
+    // Legitimate client establishes a hosted session before the bad neighbor exhausts the IP bucket.
+    let valid_conn = registration
+        .service_for_peer("127.0.0.1:40301".parse().expect("loopback peer"))
+        .expect("valid connection");
+    let mut valid_client = HostedClient::new(valid_conn);
+    let init = valid_client.initialize(MCP_PROTOCOL_VERSION).await;
+    assert_eq!(init.status, StatusCode::OK);
+    let live_session_id = valid_client
+        .session_id
+        .clone()
+        .expect("initialized session id");
+
+    // Exhaust the per-IP unauthenticated failure bucket.
+    let attacker_conn = registration
+        .service_for_peer("127.0.0.1:40302".parse().expect("loopback peer"))
+        .expect("attacker connection");
+    let mut attacker = HostedClient::new(attacker_conn);
+    let mut hit_limit = false;
+    for attempt in 0..256 {
+        let response = attacker
+            .post(
+                Some(WRONG_CAPABILITY_TOKEN),
+                json!({"id": attempt, "jsonrpc": "2.0", "method": "initialize", "params": {
+                    "capabilities": {},
+                    "clientInfo": {"name": "guess", "version": "1"},
+                    "protocolVersion": MCP_PROTOCOL_VERSION
+                }}),
+                false,
+                None,
+            )
+            .await;
+        if response.status == StatusCode::TOO_MANY_REQUESTS {
+            hit_limit = true;
+            break;
+        }
+    }
+    assert!(hit_limit, "attacker must exhaust per-IP bucket");
+
+    // (a) The session's own credential still gets through while the per-IP bucket is exhausted.
+    let listed = valid_client
+        .post(
+            Some(CAPABILITY_TOKEN),
+            json!({"id": 100, "jsonrpc": "2.0", "method": "tools/list"}),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(
+        listed.status,
+        StatusCode::OK,
+        "session owner's own credential must still pass when per-IP bucket is exhausted"
+    );
+
+    // (b) A wrong token carrying that live Mcp-Session-Id MUST receive 429 WITHOUT invoking
+    // `authenticator.authenticate()`.
+    attacker.session_id = Some(live_session_id.clone());
+    let calls_before = authenticator.calls();
+    let forged_attempt = attacker
+        .post(
+            Some(WRONG_CAPABILITY_TOKEN),
+            json!({"id": 101, "jsonrpc": "2.0", "method": "tools/list"}),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(
+        forged_attempt.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "wrong token with live session id must be rejected with 429 when IP bucket is exhausted"
+    );
+    assert_eq!(
+        authenticator.calls(),
+        calls_before,
+        "wrong token with live session id must NOT reach authenticator.authenticate()"
+    );
+
+    // Pre-auth lookup MUST NOT refresh session activity: advance 200s (under 300s idle timeout),
+    // trigger a pre-auth mismatch check, then advance 150s (350s since last real authenticated
+    // activity, only 150s since the pre-auth probe). The session must now be expired!
+    clock.advance(Duration::from_secs(200));
+    let mid_probe = attacker
+        .post(
+            Some(WRONG_CAPABILITY_TOKEN),
+            json!({"id": 102, "jsonrpc": "2.0", "method": "tools/list"}),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(mid_probe.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(authenticator.calls(), calls_before);
+
+    clock.advance(Duration::from_secs(150));
+    let expired_owner = valid_client
+        .post(
+            Some(CAPABILITY_TOKEN),
+            json!({"id": 103, "jsonrpc": "2.0", "method": "tools/list"}),
+            true,
+            None,
+        )
+        .await;
+    assert_ne!(
+        expired_owner.status,
+        StatusCode::OK,
+        "pre-auth session lookup must not refresh idle expiry"
+    );
+
+    // (c) Repeated wrong tokens against a live session terminate the session at the per-session
+    // failure threshold, even for the legitimate owner's own credential.
+    registration.shutdown();
+
+    let (registration_c, authenticator_c) = hosted_registration(
+        TEST_AUTHORITY.parse().expect("test address"),
+        ConformanceBackend::default(),
+    );
+    let owner_conn = registration_c
+        .service_for_peer("127.0.0.1:40304".parse().expect("loopback peer"))
+        .expect("owner connection");
+    let mut owner_client = HostedClient::new(owner_conn);
+    let owner_init = owner_client.initialize(MCP_PROTOCOL_VERSION).await;
+    assert_eq!(owner_init.status, StatusCode::OK);
+    let target_session = owner_client.session_id.clone().expect("owner session id");
+
+    let abuser_conn = registration_c
+        .service_for_peer("127.0.0.1:40305".parse().expect("abuser connection"))
+        .expect("abuser connection");
+    let mut abuser = HostedClient::new(abuser_conn);
+    let mut exhausted_c = false;
+    for attempt in 0..256 {
+        let resp = abuser
+            .post(
+                Some(WRONG_CAPABILITY_TOKEN),
+                json!({"id": attempt, "jsonrpc": "2.0", "method": "initialize", "params": {
+                    "capabilities": {},
+                    "clientInfo": {"name": "guess", "version": "1"},
+                    "protocolVersion": MCP_PROTOCOL_VERSION
+                }}),
+                false,
+                None,
+            )
+            .await;
+        if resp.status == StatusCode::TOO_MANY_REQUESTS {
+            exhausted_c = true;
+            break;
+        }
+    }
+    assert!(exhausted_c, "abuser must exhaust per-IP bucket");
+
+    abuser.session_id = Some(target_session);
+    let calls_before_abuse = authenticator_c.calls();
+    for attempt in 0..10 {
+        let resp = abuser
+            .post(
+                Some(WRONG_CAPABILITY_TOKEN),
+                json!({"id": 200 + attempt, "jsonrpc": "2.0", "method": "tools/list"}),
+                true,
+                None,
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(
+        authenticator_c.calls(),
+        calls_before_abuse,
+        "repeated wrong tokens with live session id must not invoke authenticator"
+    );
+
+    // The targeted session MUST now be terminated: even the real credential gets rejected (429
+    // while IP bucket is exhausted, because the session no longer exists to grant the bypass).
+    let calls_before_terminated = authenticator_c.calls();
+    let after_termination = owner_client
+        .post(
+            Some(CAPABILITY_TOKEN),
+            json!({"id": 299, "jsonrpc": "2.0", "method": "tools/list"}),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(
+        after_termination.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "session must be terminated after repeated failed auth attempts"
+    );
+    assert_eq!(
+        authenticator_c.calls(),
+        calls_before_terminated,
+        "terminated session must no longer grant the pre-auth limiter bypass"
+    );
+
+    registration_c.shutdown();
 }

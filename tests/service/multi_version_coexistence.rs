@@ -931,6 +931,8 @@ fn create_org_scoped_saga_credential(
     aggregate_type_id: AggregateTypeId,
     org_uuid_bytes: [u8; 16],
     credit_command_stable_id: u32,
+    principal_id: &str,
+    file_stem: &str,
 ) -> TestResult<PathBuf> {
     let mut pk_builder = PartitionKeyBuilder::new(aggregate_type_id);
     pk_builder
@@ -941,12 +943,12 @@ fn create_org_scoped_saga_credential(
         .map_err(|err| format!("partition key build failed: {err:?}"))?;
     let partition_b64 = base64::engine::general_purpose::STANDARD.encode(partition_key.as_bytes());
 
-    let req_path = ws.root().join("org-a-saga-cap.json");
-    let cred_path = ws.root().join("org-a-saga.credential");
+    let req_path = ws.root().join(format!("{file_stem}-cap.json"));
+    let cred_path = ws.root().join(format!("{file_stem}.credential"));
     let mut audiences = vec![GRPC_AUDIENCE.to_owned(), ws.mcp_audience()];
     audiences.sort_unstable();
     let req_json = serde_json::json!({
-        "principal_id": "coex-app-service",
+        "principal_id": principal_id,
         "actor_kind": "agent",
         "requested_lifetime_seconds": 3600,
         "audiences": audiences,
@@ -1642,8 +1644,23 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         aggregate_type_id,
         uuid_bytes_for(org_a),
         credit_stable_id,
+        "saga-org-a-only",
+        "org-a-saga",
     )?;
     let (_saga_restricted_app, meta_org_a_only) = ws.connect_app_client(&org_a_saga_cred).await?;
+    // F-76 (Pass-5 Decision 1): also create a separate org_a-scoped capability that shares
+    // the unscoped role's `principal_id` ("coex-app-service") to prove that matching
+    // `principal_id` alone never lets a wider capability replace `retained_authority`.
+    let same_principal_org_a_cred = create_org_scoped_saga_credential(
+        ws,
+        aggregate_type_id,
+        uuid_bytes_for(org_a),
+        credit_stable_id,
+        "coex-app-service",
+        "org-a-saga-same-principal",
+    )?;
+    let (_saga_same_principal_app, meta_same_principal_org_a_only) =
+        ws.connect_app_client(&same_principal_org_a_cred).await?;
     let mut raw_client = RiffDbClient::connect_verified_tls(&ws.tls_config()?).await?;
 
     let paused_saga_id = uuid_str(501);
@@ -1686,6 +1703,47 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         "v1 saga must deterministically pause in BlockedAuthority on step 2 (org_b)"
     );
     assert_eq!(started_paused_saga.instance.step_count, 1);
+
+    let same_principal_paused_saga_id = uuid_str(503);
+    let started_same_principal_saga = raw_client
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&same_principal_paused_saga_id),
+            BTreeMap::from([
+                (
+                    "request_id".to_owned(),
+                    ApplicationValue::String("saga-paused-same-principal-v1".to_owned()),
+                ),
+                ("org_a".to_owned(), app_uuid(org_a)),
+                ("account_a".to_owned(), app_uuid(1)),
+                (
+                    "req_a".to_owned(),
+                    ApplicationValue::String("saga-step-a-same-principal-1".to_owned()),
+                ),
+                ("delta_a".to_owned(), ApplicationValue::I64(5)),
+                ("org_b".to_owned(), app_uuid(org_b)),
+                ("account_b".to_owned(), app_uuid(2)),
+                (
+                    "req_b".to_owned(),
+                    ApplicationValue::String("saga-step-b-same-principal-1".to_owned()),
+                ),
+                ("delta_b".to_owned(), ApplicationValue::I64(45)),
+            ]),
+            Some(Duration::from_secs(5)),
+            AttemptBudget::new(3).expect("nonzero budget"),
+            &meta_same_principal_org_a_only,
+        )
+        .await?;
+    assert_eq!(
+        started_same_principal_saga.disposition,
+        ClientSagaDisposition::Admitted
+    );
+    assert_eq!(
+        started_same_principal_saga.instance.status,
+        ClientSagaStatus::BlockedAuthority,
+        "same-principal org_a-scoped v1 saga must pause in BlockedAuthority on step 2 (org_b)"
+    );
+    assert_eq!(started_same_principal_saga.instance.step_count, 1);
 
     // Stage v2 (Gate A required-field transform + optional command input/write + v2 invariant + v2 unique)
     stage_application_files(
@@ -2187,39 +2245,102 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         "contract retire-before 2 must fail closed while v1 saga is non-terminal"
     );
 
-    // Now resume the in-flight v1 saga with unscoped authority (`meta_v1`) so Step 2 (`org_b`)
-    // executes through the v1 -> v2 forward shim and completes!
-    let resumed_saga = raw_client
+    // F-76 (Pass-5 Decision 1): resuming a partition-scoped saga with a wider capability
+    // (`meta_v1`, PartitionScope::All) MUST be denied both when `principal_id` differs
+    // (`saga-org-a-only`) and when `principal_id` matches (`coex-app-service`), so neither
+    // saga can ever be widened to touch `org_b`.
+    let cross_principal_resume_err = raw_client
         .resume_saga(
             &paused_saga_id,
             AttemptBudget::new(3).expect("nonzero budget"),
             &meta_v1,
         )
-        .await?
-        .ok_or("resumed v1 saga not found")?;
-    let terminal_saga = if resumed_saga.status.is_terminal() {
-        resumed_saga
-    } else {
-        raw_client
-            .await_saga(
-                &paused_saga_id,
-                Duration::from_secs(10),
+        .await
+        .expect_err("wider unscoped capability with different principal_id must be denied resuming org_a-scoped saga");
+    assert!(
+        matches!(
+            cross_principal_resume_err,
+            ApplicationClientError::Client(riffdb_client_rust::ClientError::Public(ref err))
+                if err.kind() == PublicErrorKind::AuthorizationDenied
+        ),
+        "expected AuthorizationDenied for cross-principal widening resume, got {cross_principal_resume_err:?}"
+    );
+    let same_principal_resume_err = raw_client
+        .resume_saga(
+            &same_principal_paused_saga_id,
+            AttemptBudget::new(3).expect("nonzero budget"),
+            &meta_v1,
+        )
+        .await
+        .expect_err("wider unscoped capability with same principal_id must be denied resuming org_a-scoped saga");
+    assert!(
+        matches!(
+            same_principal_resume_err,
+            ApplicationClientError::Client(riffdb_client_rust::ClientError::Public(ref err))
+                if err.kind() == PublicErrorKind::AuthorizationDenied
+        ),
+        "expected AuthorizationDenied for same-principal widening resume, got {same_principal_resume_err:?}"
+    );
+
+    // Verify `org_b/acc_2` was NOT touched by either blocked org_a-scoped saga.
+    let get_b2_before_v1_unscoped = execute_grpc_query(
+        &mut grpc_v2,
+        &meta_v2,
+        v2_app.build_query(
+            "GetAccount",
+            BTreeMap::from([
+                ("org_id".to_owned(), app_uuid(org_b)),
+                ("account_id".to_owned(), app_uuid(2)),
+            ]),
+            None,
+        )?,
+    )
+    .await?;
+    let b2_before_rec = get_b2_before_v1_unscoped.fields["account"]
+        .records
+        .first()
+        .ok_or("missing b2 before unscoped saga")?;
+    assert_eq!(
+        b2_before_rec.fields.get("balance"),
+        Some(&ApplicationValue::I64(200)),
+        "org_b balance must remain untouched after denied widening resume attempts"
+    );
+
+    // Terminate the two blocked org_a-scoped sagas via cancel so Scenario 3 `retire-before 2`
+    // sees all v1 sagas in a terminal state.
+    for (saga_id, owner_meta) in [
+        (&paused_saga_id, &meta_org_a_only),
+        (
+            &same_principal_paused_saga_id,
+            &meta_same_principal_org_a_only,
+        ),
+    ] {
+        let cancelled = raw_client
+            .cancel_saga(
+                saga_id,
                 AttemptBudget::new(3).expect("nonzero budget"),
-                &meta_v1,
+                owner_meta,
             )
             .await?
-            .ok_or("awaited v1 saga not found")?
-    };
-    if terminal_saga.status != ClientSagaStatus::Completed {
-        return Err(format!(
-            "in-flight v1 saga must complete across Gate A cutover: {terminal_saga:?}"
-        )
-        .into());
+            .ok_or("cancelled v1 saga not found")?;
+        let terminal = if cancelled.status.is_terminal() {
+            cancelled
+        } else {
+            raw_client
+                .await_saga(
+                    saga_id,
+                    Duration::from_secs(10),
+                    AttemptBudget::new(3).expect("nonzero budget"),
+                    owner_meta,
+                )
+                .await?
+                .ok_or("awaited cancelled v1 saga not found")?
+        };
+        assert!(
+            terminal.status.is_terminal(),
+            "cancelled v1 saga {saga_id} must reach terminal status, got {terminal:?}"
+        );
     }
-    assert_eq!(
-        terminal_saga.terminal_outcome_name.as_deref(),
-        Some("CompletedBoth")
-    );
 
     // Also start and complete a brand-new v1-pinned saga while v2 is active!
     let new_v1_saga_cmd = ApplicationCommand::new(
@@ -2257,7 +2378,7 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         Some(&ApplicationValue::String("completed".to_owned()))
     );
 
-    // Verify org_b/acc_2 reflects BOTH v1 sagas (200 + 35 + 15 = 250) and preserves existing v2 `tier_code = 210` (ADR-0372 F-151)!
+    // Verify org_b/acc_2 reflects ONLY the unscoped v1 saga (200 + 15 = 215) and preserves existing v2 `tier_code = 210` (ADR-0372 F-151)!
     let get_b2_v2 = execute_grpc_query(
         &mut grpc_v2,
         &meta_v2,
@@ -2277,7 +2398,7 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
         .ok_or("missing b2")?;
     assert_eq!(
         b2_rec.fields.get("balance"),
-        Some(&ApplicationValue::I64(250))
+        Some(&ApplicationValue::I64(215))
     );
     assert_eq!(
         b2_rec.fields.get("tier_code"),
