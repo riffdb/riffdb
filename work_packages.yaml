@@ -36674,12 +36674,13 @@ work_packages:
 - id: WP-952
   name: Promotion retirement record as the last step of promotion
   tier: guarantee
-  depends_on: []
-  objective: Implement ADR-0379. Add the retirement record and attribution and
-    write it as the last step of every promotion (decisions 1 to 4, 9), admit a
-    retired source through the ordinary open and the retired ledger join (5 to
-    8), add the lost-receipt finding (10), advance the format writer and convert
-    earlier-release promotions offline (11), and amend SPEC 13.5 as accepted (12).
+  depends_on: [WP-956]
+  objective: Implement ADR-0379. Add the retirement record, attribution and the
+    closed request-index shape (decisions 2, 3, 5, 6), write it as the last step
+    of every promotion (1, 4, 10), admit a retired source through the ordinary
+    open and the retired ledger join (5, 8, 9), add the lost-receipt finding
+    (11), register the promotion conversion with the offline host including the
+    lost-ledger acceptance (12, 13), and amend SPEC 13.5 as accepted (14).
   requirements: [REP-005, REC-001, REC-004, STO-012, MIG-021, MIG-022]
   required_adrs: [ADR-0379, ADR-0325]
   allowed_paths:
@@ -36699,7 +36700,8 @@ work_packages:
   - Retirement receipt transaction at the end of reconcile_committed_promotion, with crash recovery.
   - Ordinary source open by request-index lookup, and the retired ledger join at start and maintenance reopen.
   - Lost-receipt health component, RDB-LOG-0307, and the audited acknowledgement command and record.
-  - Format writer 3, the typed start refusal, and the offline promotion conversion in riffdb storage upgrade.
+  - Promotion conversion registered with the offline conversion host, with the lost-ledger acceptance.
+  - Extended AuditByRequest inspection and lifecycle reciprocity accepting exactly one matching retirement.
   - Real-daemon and process-crash tests for every ADR-0379 obligation, and compatibility fixtures.
   - SPEC 13.5 amendment, handbook pages for promotion, upgrade, and the breaking changes, release notes.
   acceptance_commands:
@@ -36865,3 +36867,47 @@ work_packages:
   human_review_triggers:
   - An offline apply answers under the successor before the required voters hold the cutover.
   - Follower handling of an offline cutover needs a durable or wire change ADR-0380 does not name.
+- id: WP-956
+  name: Offline conversion host for format-writer advances
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0379 decision 12's host. Add the stopped-node
+    riffdb storage convert command that loads the server configuration, takes
+    the exclusive maintenance owner, runs registered idempotent conversions in a
+    fixed order, and advances the format writer from 2 to 3 once. Shared
+    prerequisite of WP-952 and of the saga-row conversion of ADR-0381.
+  requirements: [REC-001, REC-004, STO-012]
+  required_adrs: [ADR-0379]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0379-promotion-anchor-retirement-after-validated-promotion.md
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - riffdb storage convert through the operation registry, with its conversion registry and fixed order.
+  - Validation inputs built from server.toml as the daemon builds them, under the exclusive maintenance owner.
+  - Format writer 3 with the OfflineInPlace release edge and the typed preflight refusal naming the command.
+  - Process-crash tests of the host around each conversion and the marker advance; handbook and release notes.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-956
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/check-version-topology
+  - ./scripts/ci-all
+  exit_gate: A writer-2 store is refused by the writer-3 daemon with the typed
+    refusal, converted by one run of the command with no registered conversion
+    failing, and then opens; a crash at any point leaves it convertible or converted.
+  standing_design_tests:
+    interface_safety: The command cannot run against a live store, skip a
+      conversion, or advance the writer before every conversion succeeded.
+    scale: One pass per registered conversion, each bounded by its own record.
+  human_review_triggers:
+  - The host runs with the daemon's lock held or without the exclusive maintenance owner.
+  - The format writer advances before every registered conversion succeeded.
+  - A conversion is not idempotent across a process crash.
+  - The running server gains a reader for the previous format.
