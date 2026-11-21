@@ -3294,6 +3294,16 @@ impl OnlineUpgradeFixture {
     }
 
     fn online_upgrade(&self, work: &Path, predecessor_pid: Option<u32>) -> TestResult<Value> {
+        self.online_upgrade_with_backup_root(work, predecessor_pid, None)
+    }
+
+    /// `backup_root` sets `RIFFDB_BACKUP_ROOT` in the CLI's environment.
+    fn online_upgrade_with_backup_root(
+        &self,
+        work: &Path,
+        predecessor_pid: Option<u32>,
+        backup_root: Option<&Path>,
+    ) -> TestResult<Value> {
         let pid_text = predecessor_pid.map(|pid| pid.to_string());
         let mut args = vec![
             "storage",
@@ -3309,14 +3319,41 @@ impl OnlineUpgradeFixture {
         if let Some(pid) = pid_text.as_deref() {
             args.extend_from_slice(&["--predecessor-pid", pid]);
         }
-        run_admin_cli_json(
-            &self.bins.riffdb,
-            work,
-            &self.primary_endpoint,
-            &self.certs.ca_pem,
-            &self.upgrade_cred,
-            &args,
-        )
+        let mut full = vec![
+            "--output",
+            "json",
+            "--endpoint",
+            self.primary_endpoint.as_str(),
+            "--tls-trust-root",
+            path_str(&self.certs.ca_pem)?,
+            "--tls-server-name",
+            "127.0.0.1",
+            "--database",
+            "default",
+            "--credential-file",
+            path_str(&self.upgrade_cred)?,
+        ];
+        full.extend_from_slice(&args);
+        let mut command = Command::new(&self.bins.riffdb);
+        command
+            .current_dir(work)
+            .args(&full)
+            .env_remove("RIFFDB_ENDPOINT")
+            .env_remove("RIFFDB_CONFIG")
+            .env_remove("RIFFDB_CREDENTIAL_FILE")
+            .env_remove("RIFFDB_DATABASE")
+            .env_remove("RIFFDB_BACKUP_ROOT");
+        if let Some(root) = backup_root {
+            command.env("RIFFDB_BACKUP_ROOT", root);
+        }
+        let out = command.output()?;
+        serde_json::from_slice(&out.stdout).map_err(|e| {
+            err(format!(
+                "invalid JSON stdout ({e}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        })
     }
 
     /// Inode of the configured database path: a swap replaces it, a refusal must not.
@@ -3519,6 +3556,86 @@ fn f09_f49_predecessor_configured_by_environment_is_verified_and_stopped() -> Te
     assert_eq!(upgraded["ok"], true, "{upgraded}");
     assert_eq!(upgraded["result"]["status"], "upgraded_online");
     assert_ne!(fixture.database_inode()?, inode_before);
+    fixture.primary.reap()?;
+    Ok(())
+}
+
+// F-09/F-49: the daemon honours `RIFFDB_BACKUP_ROOT`, so its `owner.lock` is not
+// under the backup root named by the config file. The CLI must refuse to work
+// against the wrong root, and must use the daemon's root when told about it.
+// req: REP-005, REC-001
+#[cfg(target_os = "linux")]
+#[test]
+fn f09_f49_online_upgrade_uses_the_backup_root_the_daemon_runs_with() -> TestResult<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-f09-env-backup-root-")
+        .tempdir()?;
+    let work = temp.path();
+    let daemon_backups = work.join("daemon-backups");
+    fs::create_dir_all(&daemon_backups)?;
+    fs::set_permissions(&daemon_backups, fs::Permissions::from_mode(0o700))?;
+    let mut fixture = OnlineUpgradeFixture::start_with(
+        work,
+        true,
+        &[("RIFFDB_BACKUP_ROOT", daemon_backups.as_path())],
+    )?;
+    assert!(
+        daemon_backups.join(".maintenance/owner.lock").is_file(),
+        "the daemon must hold its owner lock under RIFFDB_BACKUP_ROOT"
+    );
+    let inode_before = fixture.database_inode()?;
+    let predecessor_pid = fixture
+        .primary
+        .pid()
+        .ok_or_else(|| err("predecessor pid missing"))?;
+
+    // The CLI resolves the config file's backup root; the daemon uses another.
+    let mismatch = fixture.online_upgrade(work, Some(predecessor_pid))?;
+    assert_eq!(mismatch["ok"], false, "{mismatch}");
+    assert_eq!(
+        mismatch["error"]["code"], "predecessor_backup_root_mismatch",
+        "{mismatch}"
+    );
+    assert_eq!(fixture.database_inode()?, inode_before);
+    let health = run_admin_cli_json(
+        &fixture.bins.riffdb,
+        work,
+        &fixture.primary_endpoint,
+        &fixture.certs.ca_pem,
+        &fixture.upgrade_cred,
+        &["server", "health"],
+    )?;
+    assert_eq!(
+        health["ok"], true,
+        "a backup root mismatch must be found before the daemon is fenced or signalled: {health}"
+    );
+
+    // A stale pid with the daemon's root: its owner lock is found and held.
+    let refused = fixture.online_upgrade_with_backup_root(
+        work,
+        Some(reaped_process_pid()?),
+        Some(&daemon_backups),
+    )?;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "predecessor_still_running",
+        "{refused}"
+    );
+    assert_eq!(fixture.database_inode()?, inode_before);
+
+    let upgraded = fixture.online_upgrade_with_backup_root(
+        work,
+        Some(predecessor_pid),
+        Some(&daemon_backups),
+    )?;
+    assert_eq!(upgraded["ok"], true, "{upgraded}");
+    assert_ne!(fixture.database_inode()?, inode_before);
+    assert!(
+        daemon_backups
+            .join(".maintenance/replication_promotion")
+            .is_dir(),
+        "promotion receipts must be installed under the backup root the daemon reads"
+    );
     fixture.primary.reap()?;
     Ok(())
 }

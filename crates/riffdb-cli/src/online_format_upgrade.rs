@@ -720,7 +720,7 @@ pub(crate) async fn online_storage_upgrade(
             );
         }
     };
-    let parsed_server = match parse_primary_server_config(
+    let mut parsed_server = match parse_primary_server_config(
         &server_config_path,
         &database_path,
         config.database.as_str(),
@@ -728,6 +728,21 @@ pub(crate) async fn online_storage_upgrade(
         Ok(parsed) => parsed,
         Err(msg) => return local_error(identity, "server_config_invalid", msg),
     };
+    // The daemon lets `RIFFDB_BACKUP_ROOT` override the config file's backup
+    // root (and requires it to be absolute); resolve it the same way so the
+    // owner lock probed and the promotion receipts installed are the daemon's.
+    let config_backup_root = parsed_server.primary_backup_root.clone();
+    if let Some(root) = environment.value("RIFFDB_BACKUP_ROOT") {
+        let root = PathBuf::from(root);
+        if !root.is_absolute() || validate_path(root.as_os_str()).is_err() {
+            return local_error(
+                identity,
+                "backup_root_invalid",
+                "RIFFDB_BACKUP_ROOT must be an absolute path",
+            );
+        }
+        parsed_server.primary_backup_root = root;
+    }
 
     let Some(primary_tls) = &config.tls else {
         return local_error(
@@ -791,6 +806,19 @@ pub(crate) async fn online_storage_upgrade(
         }
     };
 
+    let predecessor_expectation = PredecessorExpectation {
+        server_config: &server_config_path,
+        backup_root: &parsed_server.primary_backup_root,
+        config_backup_root: &config_backup_root,
+    };
+    // Fail before any staging, fencing, or signalling when the named pid is not
+    // this database's riffdbd or runs with another backup root.
+    if let Some(pid) = args.predecessor_pid
+        && let Err(error) = verify_predecessor_pid(pid, predecessor_expectation)
+    {
+        return error.terminal(identity);
+    }
+
     // F-09 / F-49: Before reading the predecessor journal (which may already
     // have been moved into `retained_dir` during an interrupted swap), scan
     // for an existing resumable swap journal or promoted-stopped stage for
@@ -802,7 +830,7 @@ pub(crate) async fn online_storage_upgrade(
         db_file_name_str,
         &parsed_server.primary_backup_root,
         PredecessorStopRequest {
-            server_config_path: &server_config_path,
+            expected: predecessor_expectation,
             pid: args.predecessor_pid,
             systemd: args.predecessor_systemd,
         },
@@ -1690,7 +1718,7 @@ pub(crate) async fn online_storage_upgrade(
     }
 
     let swap_requested = if let Some(pid) = args.predecessor_pid {
-        if let Err(error) = stop_predecessor_process(pid, &server_config_path).await {
+        if let Err(error) = stop_predecessor_process(pid, predecessor_expectation).await {
             return error.terminal(identity);
         }
         true
@@ -1929,6 +1957,9 @@ struct StageDaemon {
 impl StageDaemon {
     fn spawn(binary: &Path, config: &Path) -> io::Result<Self> {
         let mut child = ProcessCommand::new(binary)
+            // The stage follower must use its own stage config's roots, not the
+            // primary's overrides inherited from this command's environment.
+            .env_remove("RIFFDB_BACKUP_ROOT")
             .arg("--config")
             .arg(config)
             .arg("--mode")
@@ -2427,6 +2458,9 @@ enum PredecessorPidStopError {
     /// The pid is live but could not be proven to be the riffdbd serving the
     /// configured server config. It was not signalled.
     IdentityUnverified,
+    /// The verified riffdbd runs with a backup root other than the one this
+    /// command resolved. It was not signalled.
+    BackupRootMismatch,
     /// The verified riffdbd could not be signalled or did not exit in time.
     StopFailed,
 }
@@ -2439,6 +2473,11 @@ impl PredecessorPidStopError {
                 "predecessor_identity_unverified",
                 "--predecessor-pid is not a riffdbd process running the configured --server-config; it was not signalled and no database file was moved",
             ),
+            Self::BackupRootMismatch => local_error(
+                identity,
+                "predecessor_backup_root_mismatch",
+                "the riffdbd named by --predecessor-pid runs with a different backup root than this command resolved; it was not signalled and no database file was moved; run this command with the same RIFFDB_BACKUP_ROOT as the daemon",
+            ),
             Self::StopFailed => local_error(
                 identity,
                 "predecessor_stop_failed",
@@ -2448,44 +2487,104 @@ impl PredecessorPidStopError {
     }
 }
 
+/// The backup root override a running riffdbd was started with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeclaredBackupRoot {
+    /// `--backup-root`, else `RIFFDB_BACKUP_ROOT`.
+    Override(PathBuf),
+    /// Neither is set: the daemon takes its backup root from its config file.
+    FromConfig,
+    /// The process environment could not be read, or there is no procfs.
+    Unknown,
+}
+
 /// Result of checking that a pid is the riffdbd for `server_config`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PredecessorPidIdentity {
-    Verified,
+    Verified(DeclaredBackupRoot),
     /// The process exited before it could be inspected.
     Exited,
     Unverified,
+}
+
+/// What `--predecessor-pid` must turn out to be before it is signalled.
+#[derive(Clone, Copy)]
+struct PredecessorExpectation<'a> {
+    /// Canonical `--server-config`.
+    server_config: &'a Path,
+    /// Backup root this command probes and installs promotion receipts into:
+    /// this command's `RIFFDB_BACKUP_ROOT`, else `config_backup_root`.
+    backup_root: &'a Path,
+    /// Backup root derived from the config file alone.
+    config_backup_root: &'a Path,
+}
+
+fn same_directory(left: &Path, right: &Path) -> bool {
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// Verifies a `--predecessor-pid` without signalling it. `Ok(true)` is a live,
+/// verified riffdbd; `Ok(false)` is a pid that has already exited.
+///
+/// The daemon resolves its backup root from `--backup-root`, else
+/// `RIFFDB_BACKUP_ROOT`, else its config file. Where procfs shows which of
+/// those applies, a root different from the one this command resolved fails
+/// closed: its `owner.lock` would otherwise go unprobed and unheld.
+fn verify_predecessor_pid(
+    pid: u32,
+    expected: PredecessorExpectation<'_>,
+) -> Result<bool, PredecessorPidStopError> {
+    if pid <= 1 {
+        return Err(PredecessorPidStopError::IdentityUnverified);
+    }
+    if !process_is_alive(kill_binary(), &pid.to_string()) {
+        return Ok(false);
+    }
+    let daemon_root = match predecessor_pid_identity(pid, expected.server_config) {
+        PredecessorPidIdentity::Verified(DeclaredBackupRoot::Override(root)) => root,
+        PredecessorPidIdentity::Verified(DeclaredBackupRoot::FromConfig) => {
+            expected.config_backup_root.to_path_buf()
+        }
+        PredecessorPidIdentity::Verified(DeclaredBackupRoot::Unknown) => return Ok(true),
+        PredecessorPidIdentity::Exited => return Ok(false),
+        PredecessorPidIdentity::Unverified => {
+            return Err(PredecessorPidStopError::IdentityUnverified);
+        }
+    };
+    if same_directory(&daemon_root, expected.backup_root) {
+        Ok(true)
+    } else {
+        Err(PredecessorPidStopError::BackupRootMismatch)
+    }
+}
+
+fn kill_binary() -> &'static str {
+    if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else {
+        "kill"
+    }
 }
 
 /// Stops the riffdbd named by `--predecessor-pid`.
 ///
 /// A pid that is already dead counts as stopped and nothing is signalled. A live
 /// pid is signalled only after procfs proves it is a `riffdbd` configured by
-/// `server_config` (`--config`, else `RIFFDB_CONFIG`); anything else fails closed. Success never proves the
+/// `server_config` (`--config`, else `RIFFDB_CONFIG`) with the backup root this
+/// command resolved; anything else fails closed. Success never proves the
 /// database is free: every swap path still runs the database lock probe.
 async fn stop_predecessor_process(
     pid: u32,
-    server_config: &Path,
+    expected: PredecessorExpectation<'_>,
 ) -> Result<(), PredecessorPidStopError> {
-    if pid <= 1 {
-        return Err(PredecessorPidStopError::IdentityUnverified);
-    }
-    let pid_str = pid.to_string();
-    let kill_bin = if Path::new("/bin/kill").is_file() {
-        "/bin/kill"
-    } else {
-        "kill"
-    };
-    if !process_is_alive(kill_bin, &pid_str) {
+    if !verify_predecessor_pid(pid, expected)? {
         return Ok(());
     }
-    match predecessor_pid_identity(pid, server_config) {
-        PredecessorPidIdentity::Verified => {}
-        PredecessorPidIdentity::Exited => return Ok(()),
-        PredecessorPidIdentity::Unverified => {
-            return Err(PredecessorPidStopError::IdentityUnverified);
-        }
-    }
+    let pid_str = pid.to_string();
+    let kill_bin = kill_binary();
     let status = ProcessCommand::new(kill_bin)
         .args(["-TERM", &pid_str])
         .stdin(Stdio::null())
@@ -2545,6 +2644,17 @@ impl InspectedProcess {
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value))
+    }
+
+    fn declared_backup_root(&self) -> DeclaredBackupRoot {
+        if let Some(root) = self.operand("--backup-root") {
+            return DeclaredBackupRoot::Override(PathBuf::from(root));
+        }
+        match self.environment_value("RIFFDB_BACKUP_ROOT") {
+            Ok(Some(root)) => DeclaredBackupRoot::Override(PathBuf::from(root)),
+            Ok(None) => DeclaredBackupRoot::FromConfig,
+            Err(()) => DeclaredBackupRoot::Unknown,
+        }
     }
 
     fn absolute(&self, path: PathBuf) -> Option<PathBuf> {
@@ -2642,7 +2752,7 @@ fn predecessor_pid_identity(pid: u32, server_config: &Path) -> PredecessorPidIde
         cwd: fs::read_link(proc_dir.join("cwd")).ok(),
     };
     if inspected.is_riffdbd_for_config(server_config) {
-        PredecessorPidIdentity::Verified
+        PredecessorPidIdentity::Verified(inspected.declared_backup_root())
     } else {
         PredecessorPidIdentity::Unverified
     }
@@ -2670,7 +2780,7 @@ fn predecessor_pid_identity(pid: u32, _server_config: &Path) -> PredecessorPidId
         };
     }
     if Path::new(command).file_name() == Some(std::ffi::OsStr::new("riffdbd")) {
-        PredecessorPidIdentity::Verified
+        PredecessorPidIdentity::Verified(DeclaredBackupRoot::Unknown)
     } else {
         PredecessorPidIdentity::Unverified
     }
@@ -3244,8 +3354,7 @@ fn read_stage_meta(path: &Path) -> Option<OnlineUpgradeStageMetaV1> {
 /// How the operator asked for the predecessor daemon to be stopped before a swap.
 #[derive(Clone, Copy)]
 struct PredecessorStopRequest<'a> {
-    /// Canonical `--server-config`, used to verify `--predecessor-pid` identity.
-    server_config_path: &'a Path,
+    expected: PredecessorExpectation<'a>,
     pid: Option<u32>,
     systemd: Option<crate::cli::PredecessorSystemdScope>,
 }
@@ -3259,7 +3368,7 @@ async fn try_resume_interrupted_online_upgrade_swap(
     predecessor: PredecessorStopRequest<'_>,
 ) -> Option<Terminal> {
     let PredecessorStopRequest {
-        server_config_path,
+        expected,
         pid: predecessor_pid,
         systemd: predecessor_systemd,
     } = predecessor;
@@ -3333,7 +3442,7 @@ async fn try_resume_interrupted_online_upgrade_swap(
             // supervisor-restarted daemon or dead --predecessor-pid can never be
             // renamed under.
             if let Some(pid) = predecessor_pid {
-                if let Err(error) = stop_predecessor_process(pid, server_config_path).await {
+                if let Err(error) = stop_predecessor_process(pid, expected).await {
                     return Some(error.terminal(identity));
                 }
             } else if let Some(scope) = predecessor_systemd
@@ -3413,7 +3522,7 @@ async fn try_resume_interrupted_online_upgrade_swap(
             let retained_predecessor_dir = stage_root.join("predecessor-retained");
             let stage_backups_dir = stage_root.join("backups");
             let swap_requested = if let Some(pid) = predecessor_pid {
-                if let Err(error) = stop_predecessor_process(pid, server_config_path).await {
+                if let Err(error) = stop_predecessor_process(pid, expected).await {
                     return Some(error.terminal(identity));
                 }
                 true
@@ -4238,7 +4347,11 @@ mod tests {
                 "riffdb.redb",
                 &backup_root,
                 PredecessorStopRequest {
-                    server_config_path: &server_config,
+                    expected: PredecessorExpectation {
+                        server_config: &server_config,
+                        backup_root: &backup_root,
+                        config_backup_root: &backup_root,
+                    },
                     pid: None,
                     systemd: None,
                 },
@@ -4257,7 +4370,11 @@ mod tests {
             "riffdb.redb",
             &backup_root,
             PredecessorStopRequest {
-                server_config_path: &server_config,
+                expected: PredecessorExpectation {
+                    server_config: &server_config,
+                    backup_root: &backup_root,
+                    config_backup_root: &backup_root,
+                },
                 pid: None,
                 systemd: None,
             },
@@ -4317,7 +4434,11 @@ mod tests {
             "riffdb.redb",
             &backup_root,
             PredecessorStopRequest {
-                server_config_path: &server_config,
+                expected: PredecessorExpectation {
+                    server_config: &server_config,
+                    backup_root: &backup_root,
+                    config_backup_root: &backup_root,
+                },
                 pid: Some(dead_pid),
                 systemd: None,
             },

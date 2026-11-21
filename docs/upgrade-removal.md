@@ -131,6 +131,19 @@ example a supervisor restarted `riffdbd`, or the PID file was stale) the command
 fails with `predecessor_still_running` and moves no file. Stop the running
 daemon, or pass its current PID, and rerun the same command.
 
+The backup root is resolved the way `riffdbd` resolves it: `RIFFDB_BACKUP_ROOT`
+(absolute) in the command's environment overrides the backup root in
+`--server-config`. If the daemon was started with `RIFFDB_BACKUP_ROOT` or
+`--backup-root`, run `storage upgrade --online` with the same
+`RIFFDB_BACKUP_ROOT`; when the CLI can see that the daemon named by
+`--predecessor-pid` uses a different root it fails with
+`predecessor_backup_root_mismatch` before staging, fencing, or signalling
+anything. The CLI holds that root's `.maintenance/owner.lock` until the last
+file of the swap has been moved, so a daemon started during the swap refuses to
+open the store. If neither an `owner.lock` nor the database file can be found to
+probe, the command fails with `predecessor_lock_probe_failed` instead of
+swapping; check `--database-path` and the backup root.
+
 #### Recovering from `corrupt_swap_journal`
 
 The swap records its progress in `swap-journal.json` inside the stage directory
