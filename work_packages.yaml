@@ -37087,3 +37087,171 @@ work_packages:
   human_review_triggers:
   - A mixed-version pair replicates, or a refusal stalls or retries without a typed finding.
   - An upgrade rewrites data, or strands a published format 1 cutover.
+
+- id: WP-961
+  name: Projection recovery base on the primary and the bound sidecar
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0383 decisions 1 to 6 and the primary half of 14. The
+    authoritative file holds a digest-proven recovery base per active
+    projection, the watermark never passes one, and a sidecar that does not
+    match its store is discarded and reseeded from the base.
+  requirements: [REP-002, REP-005, REP-006, REC-003, PRJ-004, AFC-013]
+  required_adrs: [ADR-0383, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0085, ADR-0017, ADR-0353, ADR-0360]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0383-projection-recovery-base-across-retention-pruning.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Base tables, record and row encodings with fixtures, and the format advance that moves existing checkpoint rows into them.
+  - Retention steps that write every needed base in the watermark transaction or are held with the new binding.
+  - Sidecar store binding, discard and reseed on open, and removal of the deferred-validation path.
+  - Boundary and process-kill tests for every WP-961 obligation; SPEC, handbook, and release notes.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-961
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: ADR-0383 is accepted by the maintainer and every WP-961 obligation
+    resolves to a passing public-boundary test.
+  standing_design_tests:
+    interface_safety: No configuration or request advances the watermark without a base or keeps a mismatched sidecar.
+    scale: Open-time validation replays at most the base refresh interval per projection.
+  human_review_triggers:
+  - The watermark commits without a covering proven base, or a base is refreshed from an unvalidated generation.
+  - A deferred-validation state survives for a covered projection.
+  - The format advance needs more than a row move and a record write.
+
+- id: WP-962
+  name: Follower recovery base, fenced prune apply, and bounded start-up validation
+  tier: guarantee
+  depends_on: [WP-961]
+  objective: Implement ADR-0383 decisions 7, 8, 12 and the follower half of 14. A
+    follower keeps a proven base, refuses a watermark that would pass it,
+    validates its live generation against it at start-up, and reports pruned
+    catch-up as a typed re-bootstrap error.
+  requirements: [REP-002, REP-005, REP-006, REC-003, PRJ-004, AFC-013]
+  required_adrs: [ADR-0383, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0085, ADR-0017, ADR-0353, ADR-0360]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0383-projection-recovery-base-across-retention-pruning.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Follower base refresh and the prune-apply check and copy in the applying transaction.
+  - Start-up validation that accepts the catalog-derived control, requires Clean, and rebuilds from the base on a finding.
+  - RebootstrapRequired and base integrity errors with kinds preserved through replication bootstrap.
+  - In-place open of a previous-format follower that already holds a replicated prune.
+  - Boundary and process-kill tests for every WP-962 obligation under both commit profiles.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-962
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A follower restarts after one and several replicated prunes under both
+    profiles with a Clean validation, and a kill at the prune-apply boundary
+    never separates watermark and base.
+  standing_design_tests:
+    interface_safety: No flag skips follower validation or applies a prune past an uncovered projection.
+    scale: Start-up validation replays at most the base refresh interval per projection.
+  human_review_triggers:
+  - A validation verdict is discarded or an error is collapsed into corruption.
+  - The active projection set cannot be bound to the durable catalog digest.
+  - A stale identity blocks a prune.
+
+- id: WP-963
+  name: Recovery base in the bootstrap transfer and the archive snapshot
+  tier: guarantee
+  depends_on: [WP-961]
+  objective: Implement ADR-0383 decision 10. Bootstrap manifest V2 and the archive
+    base snapshot carry the recovery base, the receiver verifies it before
+    validation, and a fresh follower or a restore can always be built from a
+    pruned source.
+  requirements: [REP-002, REP-005, REP-006, REC-003, PRJ-004, AFC-013]
+  required_adrs: [ADR-0383, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0085, ADR-0017, ADR-0353, ADR-0360]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0383-projection-recovery-base-across-retention-pruning.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Manifest V2 with the base section and page kind, transcript coverage, fixtures, and the typed V1 refusal.
+  - Source-side refresh before capture and receiver-side verify, install, and suffix replay.
+  - Archive snapshot base section and restore from it.
+  - Boundary and process-kill tests for every WP-963 obligation; replication handbook page.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-963
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A fresh follower bootstraps from a pruned primary and an archive restore
+    across a pruned prefix rebuilds its projections.
+  standing_design_tests:
+    interface_safety: No transfer installs a base whose digest was not verified, and nothing else derived is shipped.
+    scale: Base pages are bounded like every other transfer page.
+  human_review_triggers:
+  - A derived row or control other than the base enters a transfer.
+  - A V1 manifest is read, or a dual reader is added.
+
+- id: WP-964
+  name: Promotion, generation swap, and activation over a recovery base
+  tier: guarantee
+  depends_on: [WP-962, WP-963]
+  objective: Implement ADR-0383 decisions 9, 11 and 13. Promotion rebinds the base and
+    seeds the new sidecar from it, no path acknowledges ahead of projection
+    replay, and a projection that cannot be built over pruned history is
+    refused at activation.
+  requirements: [REP-002, REP-005, REP-006, REC-003, PRJ-004, AFC-013]
+  required_adrs: [ADR-0383, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0085, ADR-0017, ADR-0353, ADR-0360]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0383-projection-recovery-base-across-retention-pruning.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Promotion cutover that rebinds base records and removes the follower live generation.
+  - Generation-swap replay before acknowledgement.
+  - Typed activation refusal for an uncomputable projection, pending the maintainer answer on contract migration.
+  - Real-daemon tests for every WP-964 obligation, including a follower of a promoted follower.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-964
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A follower promoted after a prune, live and after a restart, serves
+    correct projection rows, prunes, and seeds a new follower.
+  standing_design_tests:
+    interface_safety: No promotion or activation request leaves a projection without a base or a way to build one.
+    scale: Cutover work is one record write per projection plus one bounded delete pass.
+  human_review_triggers:
+  - A follower acknowledges a position its projections have not replayed.
+  - An activation refusal would block a contract migration the maintainer wants allowed.

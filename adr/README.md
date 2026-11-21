@@ -415,6 +415,7 @@ record with no front matter.
 | [0380](0380-contract-cutover-activates-at-follower-quorum.md) | Contract Cutover Activates At Follower Quorum | Proposed | guarantee |
 | [0381](0381-saga-compensation-runs-under-the-recorded-saga-delegation.md) | Saga Compensation Runs Under The Recorded Saga Delegation | Proposed | guarantee |
 | [0382](0382-compiler-sealed-idempotency-binding-for-client-outcome-recovery.md) | Compiler Sealed Idempotency Binding For Client Outcome Recovery | Proposed | guarantee |
+| [0383](0383-projection-recovery-base-across-retention-pruning.md) | Projection Recovery Base Across Retention Pruning | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
