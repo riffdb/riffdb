@@ -1155,80 +1155,217 @@ pub fn follower_online_migration_delta_spill_path(
     PathBuf::from(os)
 }
 
+/// Suffix of the follower cutover intent sentinel beside a stage path.
+const FOLLOWER_CUTOVER_INTENT_SUFFIX: &str = ".cutover-intent";
+/// Magic and format version of the follower cutover intent sentinel.
+const FOLLOWER_CUTOVER_INTENT_MAGIC_V1: &[u8; 8] = b"RFCUTIN\x01";
+const FOLLOWER_CUTOVER_INTENT_DERIVED: u8 = 0b01;
+const FOLLOWER_CUTOVER_INTENT_LOCATOR: u8 = 0b10;
+
+/// Which rebuildable sidecars the published stage carried when its base file
+/// was renamed over the follower database.
+///
+/// Promotion moves each stage sidecar into place before the format marker, so
+/// a resumed cutover that finds no stage sidecar cannot otherwise tell "the
+/// stage never had one, discard the predecessor's" from "it is already in
+/// place, keep it". The sentinel is written and made durable before the base
+/// rename and removed only after the marker rename is durable. It is a
+/// separate versioned file so the format marker's encoding is unchanged; a
+/// cutover interrupted by a binary that predates it has no sentinel and keeps
+/// the conservative discard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FollowerCutoverIntentV1 {
+    derived: bool,
+    locator: bool,
+}
+
+impl FollowerCutoverIntentV1 {
+    fn encode(self) -> [u8; 9] {
+        let mut bytes = [0_u8; 9];
+        bytes[..8].copy_from_slice(FOLLOWER_CUTOVER_INTENT_MAGIC_V1);
+        bytes[8] = (if self.derived {
+            FOLLOWER_CUTOVER_INTENT_DERIVED
+        } else {
+            0
+        }) | (if self.locator {
+            FOLLOWER_CUTOVER_INTENT_LOCATOR
+        } else {
+            0
+        });
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
+        let Some((magic, [flags])) = bytes.split_last_chunk::<1>() else {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        };
+        if magic != FOLLOWER_CUTOVER_INTENT_MAGIC_V1
+            || flags & !(FOLLOWER_CUTOVER_INTENT_DERIVED | FOLLOWER_CUTOVER_INTENT_LOCATOR) != 0
+        {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        Ok(Self {
+            derived: flags & FOLLOWER_CUTOVER_INTENT_DERIVED != 0,
+            locator: flags & FOLLOWER_CUTOVER_INTENT_LOCATOR != 0,
+        })
+    }
+}
+
+fn follower_cutover_intent_path(stage_path: &Path) -> PathBuf {
+    let mut os = stage_path.as_os_str().to_os_string();
+    os.push(FOLLOWER_CUTOVER_INTENT_SUFFIX);
+    PathBuf::from(os)
+}
+
+fn write_follower_cutover_intent(
+    stage_path: &Path,
+    intent: FollowerCutoverIntentV1,
+) -> Result<(), StorageError> {
+    use std::io::Write as _;
+    let unavailable = |_| storage_error(StorageErrorKind::Unavailable);
+    let mut file =
+        std::fs::File::create(follower_cutover_intent_path(stage_path)).map_err(unavailable)?;
+    file.write_all(&intent.encode()).map_err(unavailable)?;
+    file.sync_all().map_err(unavailable)
+}
+
+fn read_follower_cutover_intent(
+    stage_path: &Path,
+) -> Result<Option<FollowerCutoverIntentV1>, StorageError> {
+    match std::fs::read(follower_cutover_intent_path(stage_path)) {
+        Ok(bytes) => FollowerCutoverIntentV1::decode(&bytes).map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
+    }
+}
+
+fn remove_file_if_present(path: &Path) -> Result<(), StorageError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
+    }
+}
+
+fn path_exists(path: &Path) -> Result<bool, StorageError> {
+    path.try_exists()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))
+}
+
+/// Durable boundaries of a follower stage cutover, in execution order. Each
+/// is reported after its effect; a crash may fall after any of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FollowerCutoverStep {
+    /// The intent sentinel is durable; the base file is not yet renamed.
+    IntentDurable,
+    /// The stage base file replaced the follower database (commit point).
+    BaseRenamed,
+    /// The derived sidecar was promoted, or the predecessor's discarded.
+    DerivedSettled,
+    /// The locator snapshot was promoted, or the predecessor's discarded.
+    LocatorSettled,
+    /// The stage format marker replaced the follower's.
+    MarkerRenamed,
+    /// The intent sentinel was removed; nothing of the stage remains.
+    IntentRemoved,
+}
+
+type FollowerCutoverObserver<'a> =
+    &'a mut dyn FnMut(FollowerCutoverStep) -> Result<(), StorageError>;
+
 /// Atomically swaps a completed follower parallel migration stage into the
 /// follower's configured `.redb` path after the old `RedbFollowerApplier` closes (`MIG-023`).
 pub fn publish_follower_online_migration_stage(
     follower_db_path: &Path,
     operation_id: ContractMigrationOperationId,
 ) -> Result<(), StorageError> {
+    publish_follower_online_migration_stage_observed(
+        follower_db_path,
+        operation_id,
+        &mut |_| Ok(()),
+    )
+}
+
+pub(crate) fn publish_follower_online_migration_stage_observed(
+    follower_db_path: &Path,
+    operation_id: ContractMigrationOperationId,
+    observe: FollowerCutoverObserver<'_>,
+) -> Result<(), StorageError> {
     let stage_path = follower_online_migration_stage_path(follower_db_path, operation_id);
     let spill_path = follower_online_migration_delta_spill_path(follower_db_path, operation_id);
-    match std::fs::remove_file(&spill_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
-    }
+    remove_file_if_present(&spill_path)?;
+    // Record which sidecars the stage carries before the commit point, so a
+    // resumed cutover never has to infer it from what is left on disk.
+    write_follower_cutover_intent(
+        &stage_path,
+        FollowerCutoverIntentV1 {
+            derived: path_exists(&crate::store::derived_store_path(&stage_path))?,
+            locator: path_exists(&crate::locator_snapshot::locator_snapshot_path(&stage_path))?,
+        },
+    )?;
     crate::backup::sync_parent(follower_db_path)?;
+    observe(FollowerCutoverStep::IntentDurable)?;
     // Commit point: replace the authoritative `.redb` file BEFORE mutating any
     // target sidecar so a pre-rename crash leaves the predecessor store intact
     // and a post-rename crash is completed on reopen (F-130/F-131).
     std::fs::rename(&stage_path, follower_db_path)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     crate::backup::sync_parent(follower_db_path)?;
-    finalize_published_follower_online_migration_sidecars(follower_db_path, &stage_path)
+    observe(FollowerCutoverStep::BaseRenamed)?;
+    finalize_published_follower_online_migration_sidecars(follower_db_path, &stage_path, observe)
 }
 
+/// Moves the published stage's sidecars into place and finishes with the
+/// format marker. Idempotent: every step either redoes a rename whose source
+/// still exists or recognises from the intent sentinel that it already ran.
 fn finalize_published_follower_online_migration_sidecars(
     follower_db_path: &Path,
     stage_path: &Path,
+    observe: FollowerCutoverObserver<'_>,
 ) -> Result<(), StorageError> {
     let stage_marker = crate::durable_format_marker_path(stage_path);
     let target_marker = crate::durable_format_marker_path(follower_db_path);
     let stage_locator = crate::locator_snapshot::locator_snapshot_path(stage_path);
     let target_locator = crate::locator_snapshot::locator_snapshot_path(follower_db_path);
     let stage_derived = crate::store::derived_store_path(stage_path);
-    let stage_has_derived = stage_derived
-        .try_exists()
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    if stage_has_derived {
-        crate::store::discard_replaced_derived_sidecar(follower_db_path)?;
-        let target_derived = crate::store::derived_store_path(follower_db_path);
+    let target_derived = crate::store::derived_store_path(follower_db_path);
+    let intent = read_follower_cutover_intent(stage_path)?;
+    if path_exists(&stage_derived)? {
         std::fs::rename(&stage_derived, &target_derived)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    } else if stage_marker
-        .try_exists()
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-    {
-        // F-130/F-131: When the promoted v2 stage has no derived sidecar, discard
-        // any stale v1 derived sidecar BEFORE finalizing `stage_marker` so v1
-        // derived projection state is never left beside the v2 authoritative DB.
-        crate::store::discard_replaced_derived_sidecar(follower_db_path)?;
+    } else if !intent.is_some_and(|intent| intent.derived) {
+        // The stage had no derived sidecar (or, without a sentinel, that
+        // cannot be ruled out): predecessor derived state must never stay
+        // beside the successor database (F-130/F-131). When the sentinel says
+        // the stage carried one, its absence means it is already in place and
+        // must be kept.
+        remove_file_if_present(&target_derived)?;
     }
-    let stage_has_locator = stage_locator
-        .try_exists()
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    if stage_has_locator {
+    observe(FollowerCutoverStep::DerivedSettled)?;
+    if path_exists(&stage_locator)? {
+        let _ = std::fs::remove_file(crate::locator_snapshot::locator_snapshot_temp_path(
+            follower_db_path,
+        ));
         std::fs::rename(&stage_locator, &target_locator)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    } else if stage_marker
-        .try_exists()
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-    {
-        // Only discard target locator while stage_marker has not yet been finalized.
+    } else if !intent.is_some_and(|intent| intent.locator) {
         crate::locator_snapshot::discard_locator_snapshot_files(follower_db_path);
     }
+    observe(FollowerCutoverStep::LocatorSettled)?;
     // F-65: sync parent directory before renaming the format marker so the
     // marker cannot become durable ahead of derived-sidecar replacement.
     crate::backup::sync_parent(follower_db_path)?;
-    if stage_marker
-        .try_exists()
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-    {
+    if path_exists(&stage_marker)? {
         std::fs::rename(&stage_marker, &target_marker)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     }
     crate::backup::sync_parent(follower_db_path)?;
-    Ok(())
+    observe(FollowerCutoverStep::MarkerRenamed)?;
+    // The sentinel outlives the marker so every resume that still has work to
+    // do can read it; without the marker it carries no meaning.
+    remove_file_if_present(&follower_cutover_intent_path(stage_path))?;
+    crate::backup::sync_parent(follower_db_path)?;
+    observe(FollowerCutoverStep::IntentRemoved)
 }
 
 /// Completes a follower online-migration cutover interrupted after
@@ -1243,10 +1380,16 @@ fn finalize_published_follower_online_migration_sidecars(
 pub fn complete_interrupted_follower_online_migration_cutover_if_needed(
     follower_db_path: &Path,
 ) -> Result<bool, StorageError> {
-    if !follower_db_path
-        .try_exists()
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-    {
+    complete_interrupted_follower_online_migration_cutover_observed(follower_db_path, &mut |_| {
+        Ok(())
+    })
+}
+
+pub(crate) fn complete_interrupted_follower_online_migration_cutover_observed(
+    follower_db_path: &Path,
+    observe: FollowerCutoverObserver<'_>,
+) -> Result<bool, StorageError> {
+    if !path_exists(follower_db_path)? {
         return Ok(false);
     }
     let Some(parent) = follower_db_path.parent() else {
@@ -1262,6 +1405,7 @@ pub fn complete_interrupted_follower_online_migration_cutover_if_needed(
         Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
     };
     let mut interrupted_stages: Vec<PathBuf> = Vec::new();
+    let mut finished_stages: Vec<PathBuf> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
         let name = entry.file_name();
@@ -1278,29 +1422,33 @@ pub fn complete_interrupted_follower_online_migration_cutover_if_needed(
             continue;
         }
         let stage_path = parent.join(format!("{prefix}{op_str}.stage"));
-        if interrupted_stages.contains(&stage_path) {
+        if interrupted_stages.contains(&stage_path) || finished_stages.contains(&stage_path) {
             continue;
         }
-        let base_exists = stage_path
-            .try_exists()
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-        let marker_exists = crate::durable_format_marker_path(&stage_path)
-            .try_exists()
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-        if !base_exists && marker_exists {
-            interrupted_stages.push(stage_path);
+        if path_exists(&stage_path)? {
+            continue;
         }
-    }
-    if interrupted_stages.is_empty() {
-        return Ok(false);
+        if path_exists(&crate::durable_format_marker_path(&stage_path))? {
+            interrupted_stages.push(stage_path);
+        } else if path_exists(&follower_cutover_intent_path(&stage_path))? {
+            // The marker rename completed and only the sentinel removal was
+            // cut; the cutover itself is finished.
+            finished_stages.push(stage_path);
+        }
     }
     if interrupted_stages.len() > 1 {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
-    finalize_published_follower_online_migration_sidecars(
-        follower_db_path,
-        &interrupted_stages[0],
-    )?;
+    for finished in &finished_stages {
+        remove_file_if_present(&follower_cutover_intent_path(finished))?;
+    }
+    if !finished_stages.is_empty() {
+        crate::backup::sync_parent(follower_db_path)?;
+    }
+    let Some(interrupted) = interrupted_stages.first() else {
+        return Ok(false);
+    };
+    finalize_published_follower_online_migration_sidecars(follower_db_path, interrupted, observe)?;
     Ok(true)
 }
 
@@ -1339,6 +1487,10 @@ fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
     }
+    // Likewise the cutover intent sentinel goes after the marker and before the
+    // base file: alone it is inert, and a discard cut here is finished by the
+    // next discard or sweep of this stage.
+    remove_file_if_present(&follower_cutover_intent_path(stage_path))?;
     for owned in crate::store::owned_store_files(stage_path) {
         match std::fs::remove_file(&owned) {
             Ok(()) => {}
@@ -1735,5 +1887,120 @@ mod sweep_tests {
             std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
             b"v3-marker"
         );
+    }
+
+    // req: REC-001
+    #[test]
+    fn follower_cutover_intent_encoding_is_versioned_and_fails_closed() {
+        // Compatibility fixture: the v1 sentinel is the 8-byte magic (whose
+        // last byte is the format version) followed by one flag byte.
+        for (derived, locator, flags) in [
+            (false, false, 0_u8),
+            (true, false, 1),
+            (false, true, 2),
+            (true, true, 3),
+        ] {
+            let intent = FollowerCutoverIntentV1 { derived, locator };
+            let mut golden = b"RFCUTIN\x01".to_vec();
+            golden.push(flags);
+            assert_eq!(intent.encode().as_slice(), golden.as_slice());
+            assert_eq!(FollowerCutoverIntentV1::decode(&golden).unwrap(), intent);
+        }
+        for malformed in [
+            b"".as_slice(),
+            b"RFCUTIN\x01",
+            b"RFCUTIN\x02\x01",
+            b"RFCUTIN\x01\x04",
+            b"RFCUTIN\x01\x01\x00",
+        ] {
+            assert_eq!(
+                FollowerCutoverIntentV1::decode(malformed)
+                    .expect_err("malformed sentinel")
+                    .kind(),
+                StorageErrorKind::CorruptData
+            );
+        }
+
+        // An unreadable sentinel beside an interrupted cutover refuses the
+        // open instead of guessing which sidecars to keep.
+        let dir = crate::test_path::ScopedDirectory::new("follower-cutover-intent-corrupt");
+        let follower_db = dir.join("follower.redb");
+        let op = ContractMigrationOperationId::from_unix_milliseconds_and_random(31, [0x71; 10])
+            .expect("op id");
+        let stage_path = follower_online_migration_stage_path(&follower_db, op);
+        std::fs::write(&follower_db, b"v2-db").unwrap();
+        std::fs::write(crate::store::derived_store_path(&follower_db), b"derived").unwrap();
+        std::fs::write(crate::durable_format_marker_path(&stage_path), b"v2-marker").unwrap();
+        std::fs::write(
+            follower_cutover_intent_path(&stage_path),
+            b"RFCUTIN\x09\x01",
+        )
+        .unwrap();
+        assert_eq!(
+            complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
+                .expect_err("unknown sentinel version")
+                .kind(),
+            StorageErrorKind::CorruptData
+        );
+        assert_eq!(
+            std::fs::read(crate::store::derived_store_path(&follower_db)).unwrap(),
+            b"derived",
+            "a refused resume must not touch the target sidecar"
+        );
+    }
+
+    // req: REP-005, REC-001
+    #[test]
+    fn follower_cutover_resume_keeps_promoted_locator_and_removes_orphan_sentinel() {
+        let dir = crate::test_path::ScopedDirectory::new("follower-cutover-intent-locator");
+        let follower_db = dir.join("follower.redb");
+        let op = ContractMigrationOperationId::from_unix_milliseconds_and_random(32, [0x72; 10])
+            .expect("op id");
+        let stage_path = follower_online_migration_stage_path(&follower_db, op);
+        let target_locator = crate::locator_snapshot::locator_snapshot_path(&follower_db);
+        let target_derived = crate::store::derived_store_path(&follower_db);
+
+        // Cut after both sidecars were promoted and before the marker rename.
+        std::fs::write(&follower_db, b"v2-db").unwrap();
+        std::fs::write(&target_derived, b"v2-derived").unwrap();
+        std::fs::write(&target_locator, b"v2-locator").unwrap();
+        std::fs::write(crate::durable_format_marker_path(&stage_path), b"v2-marker").unwrap();
+        write_follower_cutover_intent(
+            &stage_path,
+            FollowerCutoverIntentV1 {
+                derived: true,
+                locator: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db).unwrap()
+        );
+        assert_eq!(std::fs::read(&target_derived).unwrap(), b"v2-derived");
+        assert_eq!(std::fs::read(&target_locator).unwrap(), b"v2-locator");
+        assert_eq!(
+            std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
+            b"v2-marker"
+        );
+        assert!(!follower_cutover_intent_path(&stage_path).exists());
+
+        // Cut after the marker rename and before the sentinel removal: the
+        // cutover is finished, the leftover sentinel is removed, and nothing
+        // else is touched.
+        write_follower_cutover_intent(
+            &stage_path,
+            FollowerCutoverIntentV1 {
+                derived: false,
+                locator: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            !complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
+                .unwrap()
+        );
+        assert!(!follower_cutover_intent_path(&stage_path).exists());
+        assert_eq!(std::fs::read(&target_derived).unwrap(), b"v2-derived");
+        assert_eq!(std::fs::read(&target_locator).unwrap(), b"v2-locator");
     }
 }

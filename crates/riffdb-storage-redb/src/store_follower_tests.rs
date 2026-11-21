@@ -4,6 +4,8 @@
 mod command_prefix;
 #[path = "store_follower_tests/indexes.rs"]
 mod indexes;
+#[path = "store_follower_tests/migration_cutover.rs"]
+mod migration_cutover;
 use super::*;
 use riffdb_storage_api::{
     AuthoritativeMutationV3 as Mutation, AuthoritativeNamespaceV1 as N,
