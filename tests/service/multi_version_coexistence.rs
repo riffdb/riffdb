@@ -49,7 +49,8 @@ use riffdb_client_rust::{
     ApplicationClientError, ApplicationCommand, ApplicationCommandResult, ApplicationContract,
     ApplicationEventConsumer, ApplicationLiveQueryUpdate, ApplicationReactiveOperation,
     ApplicationRecord, ApplicationValue, AttemptBudget, ClientSagaDisposition, ClientSagaStatus,
-    EventConsumerOptions, IdempotentCommand, NamedQuery, QueryOptions, RiffDbClient, v1,
+    CommandOutcomeRecovery, EventConsumerOptions, IdempotentCommand, NamedQuery, QueryOptions,
+    RiffDbClient, v1,
 };
 use riffdb_errors::{ApplicationErrorCode, PublicErrorKind};
 use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
@@ -1288,6 +1289,14 @@ fn parse_cli_json(stdout: &[u8], context: &str) -> TestResult<Value> {
     Err(format!("{context}: no JSON line in CLI stdout: {text}").into())
 }
 
+/// Every command of the suite contract declares `idempotency_key req_key`.
+fn recover_by_req_key() -> CommandOutcomeRecovery {
+    CommandOutcomeRecovery::IdempotencyInput {
+        contract_lineage: LINEAGE.to_owned(),
+        input: "req_key".to_owned(),
+    }
+}
+
 fn assert_contract_mismatch(err: &ApplicationClientError, context: &str) -> TestResult<()> {
     if let Some(sem) = err.semantic_error()
         && sem.code() == ApplicationErrorCode::ContractMismatch
@@ -1748,6 +1757,7 @@ async fn run_multi_version_coexistence_in(
                     ApplicationValue::Enum("Open".to_owned()),
                 ),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -1777,6 +1787,7 @@ async fn run_multi_version_coexistence_in(
                     ApplicationValue::Enum("Open".to_owned()),
                 ),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -2271,6 +2282,7 @@ async fn run_multi_version_coexistence_in(
                     ApplicationValue::String("vip-preserved".to_owned()),
                 ),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -2331,6 +2343,7 @@ async fn run_multi_version_coexistence_in(
                     ApplicationValue::Enum("Open".to_owned()),
                 ),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -2381,6 +2394,7 @@ async fn run_multi_version_coexistence_in(
                 ("account_id".to_owned(), app_uuid(3)),
                 ("delta".to_owned(), ApplicationValue::I64(50)),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -2447,6 +2461,7 @@ async fn run_multi_version_coexistence_in(
                     ApplicationValue::Enum("Open".to_owned()),
                 ),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -2479,6 +2494,7 @@ async fn run_multi_version_coexistence_in(
                     ApplicationValue::Enum("Open".to_owned()),
                 ),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -2761,6 +2777,7 @@ async fn run_multi_version_coexistence_in(
             ),
             ("delta_b".to_owned(), ApplicationValue::I64(15)),
         ]),
+        CommandOutcomeRecovery::NoStoredOutcome,
     )?;
     let new_v1_saga_res = execute_grpc_command(&mut grpc_v1, &meta_v1, new_v1_saga_cmd, 3).await?;
     assert_eq!(
@@ -2919,6 +2936,7 @@ async fn run_multi_version_coexistence_in(
                 ("account_id".to_owned(), app_uuid(1)),
                 ("delta".to_owned(), ApplicationValue::I64(30)),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -2943,6 +2961,7 @@ async fn run_multi_version_coexistence_in(
                 ("account_id".to_owned(), app_uuid(1)),
                 ("adjustment".to_owned(), ApplicationValue::I64(30)),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -2977,6 +2996,7 @@ async fn run_multi_version_coexistence_in(
                 ("account_id".to_owned(), app_uuid(1)),
                 ("adjustment".to_owned(), ApplicationValue::I64(40)),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -3001,6 +3021,7 @@ async fn run_multi_version_coexistence_in(
                 ("account_id".to_owned(), app_uuid(1)),
                 ("delta".to_owned(), ApplicationValue::I64(40)),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -3043,6 +3064,7 @@ async fn run_multi_version_coexistence_in(
                     ApplicationValue::Enum("Open".to_owned()),
                 ),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -3168,6 +3190,7 @@ async fn run_multi_version_coexistence_in(
                     ("account_id".to_owned(), app_uuid(1)),
                     ("delta".to_owned(), ApplicationValue::I64(1)),
                 ]),
+                recover_by_req_key(),
             )?,
             AttemptBudget::new(1).expect("nonzero budget"),
             &meta_v1,
@@ -3215,6 +3238,7 @@ async fn run_multi_version_coexistence_in(
                 ("account_id".to_owned(), app_uuid(1)),
                 ("adjustment".to_owned(), ApplicationValue::I64(5)),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -3281,6 +3305,7 @@ async fn run_multi_version_coexistence_in(
                 ("account_id".to_owned(), app_uuid(1)),
                 ("delta".to_owned(), ApplicationValue::I64(11)),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )
@@ -3465,6 +3490,7 @@ async fn run_multi_version_coexistence_in(
                     ("account_id".to_owned(), app_uuid(1)),
                     ("delta".to_owned(), ApplicationValue::I64(1)),
                 ]),
+                recover_by_req_key(),
             )?,
             AttemptBudget::new(1).expect("nonzero budget"),
             &meta_v2_re,
@@ -3487,6 +3513,7 @@ async fn run_multi_version_coexistence_in(
                     ("account_id".to_owned(), app_uuid(1)),
                     ("adjustment".to_owned(), ApplicationValue::I64(1)),
                 ]),
+                recover_by_req_key(),
             )?,
             AttemptBudget::new(1).expect("nonzero budget"),
             &meta_v3_re,
@@ -3527,6 +3554,7 @@ async fn run_multi_version_coexistence_in(
                 ("account_id".to_owned(), app_uuid(1)),
                 ("adjustment".to_owned(), ApplicationValue::I64(99)),
             ]),
+            recover_by_req_key(),
         )?,
         3,
     )

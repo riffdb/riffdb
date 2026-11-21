@@ -45,14 +45,15 @@ pub use application::{
     ApplicationCardinality, ApplicationCatalogFeature, ApplicationCatalogFeatureState,
     ApplicationCatalogFeatureView, ApplicationCatalogPreflight, ApplicationClientError,
     ApplicationCommand, ApplicationCommandResult, ApplicationContract, ApplicationRecord,
-    ApplicationResultField, ApplicationUuid, ApplicationValue, DEFAULT_STARTUP_CONTRACT_WAIT,
-    GeneratedBatchError, GeneratedBatchItem, GeneratedBatchOptions, GeneratedBatchProgress,
-    GeneratedBatchResult, GeneratedQueryPageStream, IdempotentTransportBatchError,
-    MAX_GENERATED_BATCH_CONCURRENCY, MAX_STARTUP_CONTRACT_WAIT, MAX_STREAMED_QUERY_PAGES,
-    NamedQuery, NamedQueryPageStream, NamedQueryResult, QueryOptions, QueryResponseIdentity,
-    StableApplicationClient, TypedCommandResult, TypedQueryResult, VectorInspectionPage,
-    VectorModelVersionItem, VectorModelVersionSummary, VectorStalenessItem, VectorStalenessSummary,
-    VectorStateInspection, VectorStateInspectionKind, VectorStateInspectionResult,
+    ApplicationResultField, ApplicationUuid, ApplicationValue, CommandOutcomeRecovery,
+    DEFAULT_STARTUP_CONTRACT_WAIT, GeneratedBatchError, GeneratedBatchItem, GeneratedBatchOptions,
+    GeneratedBatchProgress, GeneratedBatchResult, GeneratedQueryPageStream,
+    IdempotentTransportBatchError, MAX_GENERATED_BATCH_CONCURRENCY, MAX_STARTUP_CONTRACT_WAIT,
+    MAX_STREAMED_QUERY_PAGES, NamedQuery, NamedQueryPageStream, NamedQueryResult, QueryOptions,
+    QueryResponseIdentity, StableApplicationClient, TypedCommandResult, TypedQueryResult,
+    VectorInspectionPage, VectorModelVersionItem, VectorModelVersionSummary, VectorStalenessItem,
+    VectorStalenessSummary, VectorStateInspection, VectorStateInspectionKind,
+    VectorStateInspectionResult,
 };
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]

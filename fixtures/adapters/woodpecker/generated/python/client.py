@@ -541,6 +541,7 @@ class WoodpeckerSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ClaimPipeline", plan_hash=CLAIM_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_key",
         )
         outcomes = {
             "ClaimStale": ClaimPipelineClaimStale,
@@ -572,6 +573,7 @@ class WoodpeckerSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ReleasePipeline", plan_hash=RELEASE_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_key",
         )
         outcomes = {
             "ReleaseStale": ReleasePipelineReleaseStale,
@@ -601,6 +603,7 @@ class WoodpeckerSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="StartPipeline", plan_hash=START_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_key",
         )
         outcomes = {
             "FenceStale": StartPipelineFenceStale,
@@ -672,6 +675,7 @@ class AsyncWoodpeckerSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ClaimPipeline", plan_hash=CLAIM_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_key",
         )
         outcomes = {
             "ClaimStale": ClaimPipelineClaimStale,
@@ -703,6 +707,7 @@ class AsyncWoodpeckerSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ReleasePipeline", plan_hash=RELEASE_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_key",
         )
         outcomes = {
             "ReleaseStale": ReleasePipelineReleaseStale,
@@ -732,6 +737,7 @@ class AsyncWoodpeckerSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="StartPipeline", plan_hash=START_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_key",
         )
         outcomes = {
             "FenceStale": StartPipelineFenceStale,

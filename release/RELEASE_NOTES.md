@@ -210,6 +210,30 @@ are not part of the `v0.2.5` artifacts.
   the same idempotency identity. Cancelling a running saga therefore refuses
   the step in flight, which is re-run and then compensated after the
   superseded executor's lease expires. See `docs/contracts/WORKFLOWS.md`.
+- **Breaking: every SDK now recovers an uncertain command by looking its
+  outcome up (`ADR-0382`).** After an uncertain submission the Rust symbolic
+  API, the generated Rust API, and the Go, TypeScript, and Python bindings all
+  look the outcome up once by the command's idempotency key and return a
+  stored outcome as the result; `OutcomeUnknown` is reported only when nothing
+  is stored or the lookup cannot be answered. Previously only generated Rust
+  commands did this. Batch items are not looked up. Three things change for
+  applications:
+  - The generated operations catalog is now
+    `riffdb-generated-application-operations/v7`; each command entry states
+    its `idempotency_input`. `riffdb-driverd` refuses a V6 catalog at start.
+  - `ApplicationCommand::new` in the Rust client takes a required
+    `CommandOutcomeRecovery` argument.
+  - The Python runtime and generated Python modules must come from the same
+    release.
+
+  **Upgrade step:** regenerate every application and adapter with the new CLI
+  (`riffdb application lock --write`) and redeploy the generated files with
+  the new binaries. Nothing stored changes: contract bundles, plan hashes,
+  and database files are untouched, and no data conversion is involved.
+  Regeneration changes the application lock's identity, as any regeneration
+  does, so finish an in-flight installation or reimport campaign before
+  regenerating; a campaign resumes only under the exact package it started
+  with.
 - **The Rust client re-issues an outcome lookup that never left the process.**
   After an uncertain generated command the client looks its outcome up once
   before reporting `OutcomeUnknown`. A lookup handed to the connection the

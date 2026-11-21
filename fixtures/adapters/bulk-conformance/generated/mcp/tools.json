@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "9bed2579aabacebfc35aeac1191dfeeea0727c10464000b9ca726d68b135401c",
       "description": "Execute the exact CreateDocumentGraphs compiled command from contract AdapterBulkConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -404,6 +405,7 @@
       },
       "contract_bundle_hash": "9bed2579aabacebfc35aeac1191dfeeea0727c10464000b9ca726d68b135401c",
       "description": "Execute the exact CreatePipelinesWithSteps compiled command from contract AdapterBulkConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -798,6 +800,7 @@
       },
       "contract_bundle_hash": "9bed2579aabacebfc35aeac1191dfeeea0727c10464000b9ca726d68b135401c",
       "description": "Execute the exact CreateRestrictChildren compiled command from contract AdapterBulkConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1174,6 +1177,7 @@
       },
       "contract_bundle_hash": "9bed2579aabacebfc35aeac1191dfeeea0727c10464000b9ca726d68b135401c",
       "description": "Execute the exact CreateRestrictParents compiled command from contract AdapterBulkConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1516,6 +1520,7 @@
       },
       "contract_bundle_hash": "9bed2579aabacebfc35aeac1191dfeeea0727c10464000b9ca726d68b135401c",
       "description": "Execute the exact DeleteRestrictParents compiled command from contract AdapterBulkConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1865,6 +1870,7 @@
       },
       "contract_bundle_hash": "9bed2579aabacebfc35aeac1191dfeeea0727c10464000b9ca726d68b135401c",
       "description": "Execute the exact LogMetrics compiled command from contract AdapterBulkConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2256,6 +2262,7 @@
       },
       "contract_bundle_hash": "9bed2579aabacebfc35aeac1191dfeeea0727c10464000b9ca726d68b135401c",
       "description": "Execute the exact WritePolicyMutations compiled command from contract AdapterBulkConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2633,6 +2640,7 @@
       },
       "contract_bundle_hash": "9bed2579aabacebfc35aeac1191dfeeea0727c10464000b9ca726d68b135401c",
       "description": "Execute the exact WriteTuples compiled command from contract AdapterBulkConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2996,7 +3004,7 @@
   ],
   "predecessor_schema": "riffdb-generated-application-operations/v2",
   "reactive_tools": [],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "tools": [
     {
       "annotations": {

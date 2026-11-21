@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact AddProjectMember compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -508,6 +509,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact AttachLabel compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -988,6 +990,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact CloseTicketWithComment compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1664,6 +1667,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact CreateComment compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2171,6 +2175,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact CreateLabel compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2608,6 +2613,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact CreateOrganization compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2993,6 +2999,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact CreateProject compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -3430,6 +3437,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact CreateTicket compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -4040,6 +4048,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact CreateUser compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -4495,6 +4504,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact OpenTicketWithLabels compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -5327,6 +5337,7 @@
       },
       "contract_bundle_hash": "7a67a72a9afc33e2889e073d88351fe383b3be3d534ef3a2c09c5dc5b45d3941",
       "description": "Execute the exact SwapMemberRoles compiled command from contract TicketDesk.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -6798,7 +6809,7 @@
       "title": "status TriageTicket"
     }
   ],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "tools": [
     {
       "annotations": {

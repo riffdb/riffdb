@@ -1196,6 +1196,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="AddProjectMember", plan_hash=ADD_PROJECT_MEMBER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": AddProjectMemberCreated,
@@ -1219,6 +1220,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="AttachLabel", plan_hash=ATTACH_LABEL_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": AttachLabelCreated,
@@ -1242,6 +1244,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CloseTicketWithComment", plan_hash=CLOSE_TICKET_WITH_COMMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Closed": CloseTicketWithCommentClosed,
@@ -1266,6 +1269,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateComment", plan_hash=CREATE_COMMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateCommentCreated,
@@ -1289,6 +1293,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateLabel", plan_hash=CREATE_LABEL_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateLabelCreated,
@@ -1311,6 +1316,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateOrganization", plan_hash=CREATE_ORGANIZATION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateOrganizationCreated,
@@ -1332,6 +1338,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateProject", plan_hash=CREATE_PROJECT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateProjectCreated,
@@ -1354,6 +1361,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateTicket", plan_hash=CREATE_TICKET_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateTicketCreated,
@@ -1378,6 +1386,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateUser", plan_hash=CREATE_USER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateUserCreated,
@@ -1400,6 +1409,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="OpenTicketWithLabels", plan_hash=OPEN_TICKET_WITH_LABELS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": OpenTicketWithLabelsCreated,
@@ -1426,6 +1436,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SwapMemberRoles", plan_hash=SWAP_MEMBER_ROLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Swapped": SwapMemberRolesSwapped,
@@ -1448,6 +1459,7 @@ class TicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="UpdateTicket", plan_hash=UPDATE_TICKET_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Stale": UpdateTicketStale,
@@ -1526,6 +1538,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="AddProjectMember", plan_hash=ADD_PROJECT_MEMBER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": AddProjectMemberCreated,
@@ -1549,6 +1562,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="AttachLabel", plan_hash=ATTACH_LABEL_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": AttachLabelCreated,
@@ -1572,6 +1586,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CloseTicketWithComment", plan_hash=CLOSE_TICKET_WITH_COMMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Closed": CloseTicketWithCommentClosed,
@@ -1596,6 +1611,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateComment", plan_hash=CREATE_COMMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateCommentCreated,
@@ -1619,6 +1635,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateLabel", plan_hash=CREATE_LABEL_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateLabelCreated,
@@ -1641,6 +1658,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateOrganization", plan_hash=CREATE_ORGANIZATION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateOrganizationCreated,
@@ -1662,6 +1680,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateProject", plan_hash=CREATE_PROJECT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateProjectCreated,
@@ -1684,6 +1703,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateTicket", plan_hash=CREATE_TICKET_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateTicketCreated,
@@ -1708,6 +1728,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateUser", plan_hash=CREATE_USER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateUserCreated,
@@ -1730,6 +1751,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="OpenTicketWithLabels", plan_hash=OPEN_TICKET_WITH_LABELS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": OpenTicketWithLabelsCreated,
@@ -1756,6 +1778,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SwapMemberRoles", plan_hash=SWAP_MEMBER_ROLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Swapped": SwapMemberRolesSwapped,
@@ -1778,6 +1801,7 @@ class AsyncTicketDeskLifecycleClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="UpdateTicket", plan_hash=UPDATE_TICKET_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Stale": UpdateTicketStale,

@@ -9088,12 +9088,24 @@ expressiveness shape. Classification does not substitute for execution.
   of remote endpoint/TLS trust, connection pooling, credential/database
   handshake, public-status validation, retry, replay, uncertainty recovery,
   cancellation, read-after-commit, and reactive cursor resumption.
+  After an uncertain command submission the Rust client MUST perform one
+  bounded same-key outcome lookup before reporting `OutcomeUnknown`, for
+  every calling surface: symbolic, generated, and driver-hosted Go,
+  TypeScript, and Python. A stored outcome MUST be returned as the command
+  result. A lookup that provably never left the process MAY be issued again
+  on a fresh connection, at most three dispatches; a lookup that was sent
+  MUST NOT be repeated, and recovery MUST NOT resubmit the command
+  (ADR-0382).
 - `DRV-002`: Go and server-side TypeScript MUST use one long-lived first-party
   Rust `riffdb-driverd` process over a protected local socket; generated target
   code MUST NOT implement remote gRPC trust or start one subprocess per call.
 - `DRV-003`: The driver host MUST load one exact application lock, generated
   operation catalog, database selector, and protected role credentials and
   expose only named application operations present in that catalog.
+  The generated operation catalog MUST declare each mutating command's
+  idempotency input, and the driver host MUST take that binding from the
+  catalog and never from its local caller. A catalog that does not declare
+  it MUST be refused with a typed error that names regeneration (ADR-0382).
 - `DRV-004`: The local driver protocol MUST be closed, versioned, length-bounded,
   schema-hashed, and identity-pinned. It MUST NOT carry bearer credentials,
   numeric IDs, field masks, raw Protobuf, arbitrary methods, endpoints, kernel

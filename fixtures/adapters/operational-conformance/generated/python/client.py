@@ -1652,6 +1652,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ChangeInventoryRecordState", plan_hash=CHANGE_INVENTORY_RECORD_STATE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "InventoryRecordMissing": ChangeInventoryRecordStateInventoryRecordMissing,
@@ -1675,6 +1676,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateAuthSessions", plan_hash=CREATE_AUTH_SESSIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "SessionsCreated": CreateAuthSessionsSessionsCreated,
@@ -1702,6 +1704,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateDirectoryUsers", plan_hash=CREATE_DIRECTORY_USERS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DirectoryUsersCreated": CreateDirectoryUsersDirectoryUsersCreated,
@@ -1728,6 +1731,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateDocuments", plan_hash=CREATE_DOCUMENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentsCreated": CreateDocumentsDocumentsCreated,
@@ -1752,6 +1756,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateInventoryRecordMissing", plan_hash=CREATE_INVENTORY_RECORD_MISSING_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "InventoryRecordAlreadyExists": CreateInventoryRecordMissingInventoryRecordAlreadyExists,
@@ -1775,6 +1780,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateInventoryRecords", plan_hash=CREATE_INVENTORY_RECORDS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "InventoryRecordsCreated": CreateInventoryRecordsInventoryRecordsCreated,
@@ -1801,6 +1807,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreatePipelines", plan_hash=CREATE_PIPELINES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "PipelinesCreated": CreatePipelinesPipelinesCreated,
@@ -1827,6 +1834,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="LogMetrics", plan_hash=LOG_METRICS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "MetricsLogged": LogMetricsMetricsLogged,
@@ -1853,6 +1861,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedObjectRelations", plan_hash=SEED_OBJECT_RELATIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "FgaObjectMissing": SeedObjectRelationsFgaObjectMissing,
@@ -1880,6 +1889,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedObjects", plan_hash=SEED_OBJECTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ObjectsSeeded": SeedObjectsObjectsSeeded,
@@ -1906,6 +1916,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedRunTags", plan_hash=SEED_RUN_TAGS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "RunTagsSeeded": SeedRunTagsRunTagsSeeded,
@@ -1933,6 +1944,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedRuns", plan_hash=SEED_RUNS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "RunsSeeded": SeedRunsRunsSeeded,
@@ -1959,6 +1971,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedTicketComments", plan_hash=SEED_TICKET_COMMENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "TicketMissing": SeedTicketCommentsTicketMissing,
@@ -1986,6 +1999,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedTickets", plan_hash=SEED_TICKETS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "TicketsSeeded": SeedTicketsTicketsSeeded,
@@ -2012,6 +2026,7 @@ class AdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="WriteTuples", plan_hash=WRITE_TUPLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "TuplesWritten": WriteTuplesTuplesWritten,
@@ -2451,6 +2466,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ChangeInventoryRecordState", plan_hash=CHANGE_INVENTORY_RECORD_STATE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "InventoryRecordMissing": ChangeInventoryRecordStateInventoryRecordMissing,
@@ -2474,6 +2490,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateAuthSessions", plan_hash=CREATE_AUTH_SESSIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "SessionsCreated": CreateAuthSessionsSessionsCreated,
@@ -2501,6 +2518,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateDirectoryUsers", plan_hash=CREATE_DIRECTORY_USERS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DirectoryUsersCreated": CreateDirectoryUsersDirectoryUsersCreated,
@@ -2527,6 +2545,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateDocuments", plan_hash=CREATE_DOCUMENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentsCreated": CreateDocumentsDocumentsCreated,
@@ -2551,6 +2570,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateInventoryRecordMissing", plan_hash=CREATE_INVENTORY_RECORD_MISSING_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "InventoryRecordAlreadyExists": CreateInventoryRecordMissingInventoryRecordAlreadyExists,
@@ -2574,6 +2594,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateInventoryRecords", plan_hash=CREATE_INVENTORY_RECORDS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "InventoryRecordsCreated": CreateInventoryRecordsInventoryRecordsCreated,
@@ -2600,6 +2621,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreatePipelines", plan_hash=CREATE_PIPELINES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "PipelinesCreated": CreatePipelinesPipelinesCreated,
@@ -2626,6 +2648,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="LogMetrics", plan_hash=LOG_METRICS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "MetricsLogged": LogMetricsMetricsLogged,
@@ -2652,6 +2675,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedObjectRelations", plan_hash=SEED_OBJECT_RELATIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "FgaObjectMissing": SeedObjectRelationsFgaObjectMissing,
@@ -2679,6 +2703,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedObjects", plan_hash=SEED_OBJECTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ObjectsSeeded": SeedObjectsObjectsSeeded,
@@ -2705,6 +2730,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedRunTags", plan_hash=SEED_RUN_TAGS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "RunTagsSeeded": SeedRunTagsRunTagsSeeded,
@@ -2732,6 +2758,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedRuns", plan_hash=SEED_RUNS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "RunsSeeded": SeedRunsRunsSeeded,
@@ -2758,6 +2785,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedTicketComments", plan_hash=SEED_TICKET_COMMENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "TicketMissing": SeedTicketCommentsTicketMissing,
@@ -2785,6 +2813,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="SeedTickets", plan_hash=SEED_TICKETS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "TicketsSeeded": SeedTicketsTicketsSeeded,
@@ -2811,6 +2840,7 @@ class AsyncAdapterOperationalConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="WriteTuples", plan_hash=WRITE_TUPLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "TuplesWritten": WriteTuplesTuplesWritten,

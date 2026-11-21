@@ -8,8 +8,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use riffdb_client_rust::{
     ApplicationClientError, ApplicationCommand, ApplicationCommandResult, ApplicationContract,
     ApplicationErrorCode, ApplicationValue, AttemptBudget, CallMetadata, ClientError,
-    DetailsFreeStatus, NamedQuery, NamedQueryResult, PublicError, QueryOptions,
-    StableApplicationClient, app_v1,
+    CommandOutcomeRecovery, DetailsFreeStatus, NamedQuery, NamedQueryResult, PublicError,
+    QueryOptions, StableApplicationClient, app_v1,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -356,6 +356,17 @@ struct PythonCommandRequest {
     plan_hash: String,
     input: BTreeMap<String, Value>,
     maximum_submissions: u32,
+    /// Compiler-declared idempotency input emitted by the generated module;
+    /// the key is required and `null` for a command that stores no outcome.
+    #[serde(deserialize_with = "required_nullable")]
+    idempotency_input: Option<String>,
+}
+
+/// Deserializes a nullable field whose key must be present.
+fn required_nullable<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
 }
 
 /// Normalizes the existing in-process Python named-query request through the
@@ -447,9 +458,22 @@ pub fn parse_in_process_command(source: &str) -> Result<InProcessCommand, Protoc
     };
     let request = validated_invoke(&parsed.command_name, &input, options)?;
     let input = lower_driver_fields(input)?;
-    let command =
-        ApplicationCommand::new(parsed.command_name, Some(parsed.contract_version), input)
-            .map_err(map_application_input)?;
+    let recovery =
+        parsed
+            .idempotency_input
+            .map_or(CommandOutcomeRecovery::NoStoredOutcome, |input| {
+                CommandOutcomeRecovery::IdempotencyInput {
+                    contract_lineage: parsed.contract_lineage.clone(),
+                    input,
+                }
+            });
+    let command = ApplicationCommand::new(
+        parsed.command_name,
+        Some(parsed.contract_version),
+        input,
+        recovery,
+    )
+    .map_err(map_application_input)?;
     let attempts =
         AttemptBudget::new(parsed.maximum_submissions).ok_or(ProtocolCoreError::InvalidInput)?;
     Ok(InProcessCommand {

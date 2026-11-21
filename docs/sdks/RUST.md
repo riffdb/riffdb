@@ -154,13 +154,36 @@ the outcome is known. The stable client may retry only according to its bounded
 attempt policy. `OutcomeUnknown` means the server result could not be resolved;
 it does not mean the command failed.
 
-When a generated command's submissions end in uncertainty, the client looks the
-outcome up once by the same idempotency key before it reports `OutcomeUnknown`.
+When a command's submissions end in uncertainty, the client looks the outcome
+up once by the same idempotency key before it reports `OutcomeUnknown`, and a
+stored outcome is returned as the command's result. Generated commands and
+symbolic commands recover through the same routine.
 The lost submission usually leaves a closed connection behind. A lookup that
 this connection refuses locally never reached a server, so the client issues it
 again on a fresh connection, at most three dispatches in all. A lookup that was
 sent is not repeated, whatever its result, and keeps the channel's request
 deadline. The command itself is never resubmitted by this recovery.
+
+A symbolic command states how its uncertainty resolves when it is built.
+`ApplicationCommand::new` takes a required `CommandOutcomeRecovery`:
+
+```rust,ignore
+let command = ApplicationCommand::new(
+    "CreateTicket",
+    Some(1),
+    input,
+    CommandOutcomeRecovery::IdempotencyInput {
+        contract_lineage: "TicketDesk".to_owned(),
+        input: "idempotency_key".to_owned(),
+    },
+)?;
+```
+
+`input` is the name the contract gives in the command's `idempotency_key`
+clause; its value must be present as a nonempty string or a UUID. Use
+`CommandOutcomeRecovery::NoStoredOutcome` only for a command whose contract
+declares no idempotency key. Generated bindings carry this from the compiler.
+Items of a command batch are not looked up.
 
 ## Migration administration
 

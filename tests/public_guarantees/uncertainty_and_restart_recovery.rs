@@ -1,8 +1,10 @@
 // req: TXN-002, DRV-005, DX-003
-//! End-to-end proof that post-send network / socket disconnects after request
-//! bytes reach `riffdbd` / `riffdb-driverd` classify as `OutcomeUnknown`
-//! (never silently auto-retrying as non-idempotent or reporting definitive
-//! rollback), and that restarting `riffdbd` + `riffdb-driverd` on the same
+//! End-to-end proof that a post-send network disconnect after request bytes
+//! reach `riffdbd` is resolved by one same-key outcome lookup that returns the
+//! stored outcome, that a post-send local socket disconnect after request bytes
+//! reach `riffdb-driverd` classifies as `OutcomeUnknown` (never silently
+//! auto-retrying as non-idempotent or reporting definitive rollback), and that
+//! restarting `riffdbd` + `riffdb-driverd` on the same
 //! `redb` database replays the durable outcome cleanly under the original
 //! `idempotency_key`.
 
@@ -11,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use riffdb_client_rust::{ApplicationClientError, ApplicationValue, ClientError};
+use riffdb_client_rust::ApplicationValue;
 use riffdb_driver_host::{DriverResponse, DriverSocketState, DriverValue, FrameCodec};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -96,20 +98,24 @@ async fn run_for_profile(profile: CommitProfile) -> TestResult<()> {
         ]),
     )?;
 
-    // With a single attempt (`attempts = 1`), `StableApplicationClient` MUST classify
-    // the severed post-send TLS stream as `OutcomeUnknown` (never definitive rollback
-    // or non-uncertain transport failure), leaving retry recovery to replay the same
-    // `idempotency_key` after `riffdbd` restarts below!
-    let grpc_err =
+    // The severed post-send TLS stream leaves the single submission
+    // (`attempts = 1`) uncertain. The client then looks the outcome up once by
+    // the same idempotency key on a fresh connection and returns the outcome
+    // the server stored, without resubmitting the command (ADR-0382). The
+    // committed sequence is the charge's own, so nothing was executed twice;
+    // the restart below still replays the same key.
+    // req: DRV-001
+    let grpc_recovered =
         execute_grpc_command(&mut proxied_grpc, &proxied_meta, grpc_charge_cmd.clone(), 1)
             .await
-            .expect_err("severed post-send TLS stream must surface OutcomeUnknown");
-    assert!(
-        matches!(
-            grpc_err,
-            ApplicationClientError::Client(ClientError::OutcomeUnknown(_))
-        ),
-        "expected ClientError::OutcomeUnknown from StableApplicationClient, got: {grpc_err:?}"
+            .map_err(|error| {
+                format!("a stored outcome must be returned after the severed stream: {error:?}")
+            })?;
+    assert_eq!(grpc_recovered.outcome.as_deref(), Some("Charged"));
+    assert_eq!(
+        grpc_recovered.commit_sequence,
+        open_res.commit_sequence.map(|sequence| sequence + 1),
+        "the recovered outcome is the one commit of the severed submission"
     );
 
     // 2. Start a deterministic Unix-socket fault proxy in front of `riffdb-driverd`.

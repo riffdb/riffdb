@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "93ce102c5dcbc82e8a26d9c4c8163976f4c868f74ae84e9b0ea3c8cedea2892f",
       "description": "Execute the exact ConsumeToken compiled command from contract OneTimeTokenAcceptance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -435,6 +436,7 @@
       },
       "contract_bundle_hash": "93ce102c5dcbc82e8a26d9c4c8163976f4c868f74ae84e9b0ea3c8cedea2892f",
       "description": "Execute the exact IssueToken compiled command from contract OneTimeTokenAcceptance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -821,7 +823,7 @@
   ],
   "predecessor_schema": "riffdb-generated-application-operations/v2",
   "reactive_tools": [],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "tools": [
     {
       "annotations": {

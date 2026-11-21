@@ -43,12 +43,12 @@
     {
       "kind": "mcp",
       "path": "fixtures/driver/conformance-app/generated/mcp/tools.json",
-      "sha256": "03b5b36cdc4becf0943ddb3d0676cb088bcc88dbb0dbfc47b700b1f990c61d9a"
+      "sha256": "97bd7b10f0e5a8b342735a54193d2a94c578eb090f750e055a113eb544bdf865"
     },
     {
       "kind": "python",
       "path": "fixtures/driver/conformance-app/generated/python/client.py",
-      "sha256": "e9bc215a4662e1319eca9658ae9156443797afb80b68fc7bb9b62846191f99c8"
+      "sha256": "b071c07b9b0bd915ceef868aea4207cbed1d6140e92283bfee115cbd3350c8a0"
     },
     {
       "kind": "rust",
@@ -81,7 +81,7 @@
   "schema": "riffdb.unary-delete-preimage-external-acceptance/v1",
   "source_lock": {
     "path": "fixtures/driver/conformance-app/riffdb.application.lock.json",
-    "sha256": "f103d7fbfad6d794aba1f7435acc5cd14bbbf78bdd64221b92c917ba98e29f46"
+    "sha256": "d31b0469754d267b9bd04781b64f03b5e9dccc26d57d3260ae2e0e9438634fdb"
   },
   "status": "passed",
   "verified_semantics": {

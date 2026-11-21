@@ -12,7 +12,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use riffdb_client_rust::{
-    ApplicationCommand, ApplicationContract, ApplicationValue, NamedQuery, QueryOptions,
+    ApplicationCommand, ApplicationContract, ApplicationValue, CommandOutcomeRecovery, NamedQuery,
+    QueryOptions,
 };
 use riffdb_driver_host::{
     ApplicationCatalog, DriverRequest, DriverResponse, DriverValue, InvokeOptions,
@@ -693,6 +694,10 @@ async fn verify_serving_window_evolution_for_profile(profile: CommitProfile) -> 
                     ApplicationValue::String(title.to_owned()),
                 ),
             ]),
+            CommandOutcomeRecovery::IdempotencyInput {
+                contract_lineage: EVO_LINEAGE.to_owned(),
+                input: "req_key".to_owned(),
+            },
         )?;
         execute_grpc_command(&mut grpc_v1, &meta_v1, cmd, 3).await?;
     }
@@ -723,6 +728,10 @@ async fn verify_serving_window_evolution_for_profile(profile: CommitProfile) -> 
                 ApplicationValue::String("vip-note".to_owned()),
             ),
         ]),
+        CommandOutcomeRecovery::IdempotencyInput {
+            contract_lineage: EVO_LINEAGE.to_owned(),
+            input: "req_key".to_owned(),
+        },
     )?;
     let v2_res = execute_grpc_command(&mut grpc_v2, &meta_v2, cmd_v2, 3).await?;
     let mut fence = v2_res.commit_sequence.ok_or("missing v2 commit_sequence")?;
@@ -1494,6 +1503,10 @@ async fn verify_enum_expansion_for_profile(profile: CommitProfile) -> TestResult
                 ApplicationValue::String("Shared-Open".to_owned()),
             ),
         ]),
+        CommandOutcomeRecovery::IdempotencyInput {
+            contract_lineage: ENUM_EVO_LINEAGE.to_owned(),
+            input: "req_key".to_owned(),
+        },
     )?;
     let open_shared_res = execute_grpc_command(&mut grpc_v2, &meta_v2, open_v2_shared, 3).await?;
     let mut fence = open_shared_res
@@ -1532,6 +1545,10 @@ async fn verify_enum_expansion_for_profile(profile: CommitProfile) -> TestResult
                 ApplicationValue::String("Shared-Open-Retitled".to_owned()),
             ),
         ]),
+        CommandOutcomeRecovery::IdempotencyInput {
+            contract_lineage: ENUM_EVO_LINEAGE.to_owned(),
+            input: "req_key".to_owned(),
+        },
     )?;
     let retitle_open_res = execute_grpc_command(&mut grpc_v1, &meta_v1, retitle_v1_open, 3).await?;
     assert_eq!(retitle_open_res.outcome.as_deref(), Some("Retitled"));
@@ -1594,6 +1611,10 @@ async fn verify_enum_expansion_for_profile(profile: CommitProfile) -> TestResult
                 ApplicationValue::String("New-Archived".to_owned()),
             ),
         ]),
+        CommandOutcomeRecovery::IdempotencyInput {
+            contract_lineage: ENUM_EVO_LINEAGE.to_owned(),
+            input: "req_key".to_owned(),
+        },
     )?;
     let open_archived_res =
         execute_grpc_command(&mut grpc_v2, &meta_v2, open_v2_archived, 3).await?;
@@ -1816,6 +1837,10 @@ async fn verify_enum_expansion_for_profile(profile: CommitProfile) -> TestResult
                 ApplicationValue::String("Should-Refuse".to_owned()),
             ),
         ]),
+        CommandOutcomeRecovery::IdempotencyInput {
+            contract_lineage: ENUM_EVO_LINEAGE.to_owned(),
+            input: "req_key".to_owned(),
+        },
     )?;
     let retitle_arch_err = execute_grpc_command(&mut grpc_v1, &meta_v1, retitle_v1_archived, 1)
         .await
@@ -1845,6 +1870,10 @@ async fn verify_enum_expansion_for_profile(profile: CommitProfile) -> TestResult
                 ApplicationValue::String("New-Archived-Retitled".to_owned()),
             ),
         ]),
+        CommandOutcomeRecovery::IdempotencyInput {
+            contract_lineage: ENUM_EVO_LINEAGE.to_owned(),
+            input: "req_key".to_owned(),
+        },
     )?;
     let after_v2 = execute_grpc_command(&mut grpc_v2, &meta_v2, retitle_v2_archived, 3).await?;
     assert_eq!(after_v2.outcome.as_deref(), Some("Retitled"));
@@ -1864,6 +1893,10 @@ async fn verify_enum_expansion_for_profile(profile: CommitProfile) -> TestResult
                 ApplicationValue::String("Shared-Open-Retitled-2".to_owned()),
             ),
         ]),
+        CommandOutcomeRecovery::IdempotencyInput {
+            contract_lineage: ENUM_EVO_LINEAGE.to_owned(),
+            input: "req_key".to_owned(),
+        },
     )?;
     let after_v1 = execute_grpc_command(&mut grpc_v1, &meta_v1, retitle_v1_open_again, 3).await?;
     assert_eq!(after_v1.outcome.as_deref(), Some("Retitled"));

@@ -38,7 +38,7 @@ done < <(jq -r '.shapes[].query' "$corpus")
 
 jq -e '
   . as $catalog
-  | .schema == "riffdb-generated-application-operations/v6"
+  | .schema == "riffdb-generated-application-operations/v7"
   and .predecessor_schema == "riffdb-generated-application-operations/v5"
   and all(
     "TicketPageWithComments", "MlflowRunsWithTags", "FgaObjectsWithRelations";

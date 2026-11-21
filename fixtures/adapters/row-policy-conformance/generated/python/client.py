@@ -837,6 +837,7 @@ class AdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="AttemptDocumentTransfer", plan_hash=ATTEMPT_DOCUMENT_TRANSFER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentMissing": AttemptDocumentTransferDocumentMissing,
@@ -858,6 +859,7 @@ class AdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ChangeDocumentAccess", plan_hash=CHANGE_DOCUMENT_ACCESS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentMissing": ChangeDocumentAccessDocumentMissing,
@@ -879,6 +881,7 @@ class AdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateArtifact", plan_hash=CREATE_ARTIFACT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ArtifactExists": CreateArtifactArtifactExists,
@@ -900,6 +903,7 @@ class AdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateDocument", plan_hash=CREATE_DOCUMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentExists": CreateDocumentDocumentExists,
@@ -921,6 +925,7 @@ class AdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateExperiment", plan_hash=CREATE_EXPERIMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ExperimentExists": CreateExperimentExperimentExists,
@@ -942,6 +947,7 @@ class AdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateRun", plan_hash=CREATE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "RunExists": CreateRunRunExists,
@@ -963,6 +969,7 @@ class AdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="FinishRun", plan_hash=FINISH_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "RunMissing": FinishRunRunMissing,
@@ -986,6 +993,7 @@ class AdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="LogMetric", plan_hash=LOG_METRIC_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "MetricExists": LogMetricMetricExists,
@@ -1166,6 +1174,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="AttemptDocumentTransfer", plan_hash=ATTEMPT_DOCUMENT_TRANSFER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentMissing": AttemptDocumentTransferDocumentMissing,
@@ -1187,6 +1196,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ChangeDocumentAccess", plan_hash=CHANGE_DOCUMENT_ACCESS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentMissing": ChangeDocumentAccessDocumentMissing,
@@ -1208,6 +1218,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateArtifact", plan_hash=CREATE_ARTIFACT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ArtifactExists": CreateArtifactArtifactExists,
@@ -1229,6 +1240,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateDocument", plan_hash=CREATE_DOCUMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentExists": CreateDocumentDocumentExists,
@@ -1250,6 +1262,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateExperiment", plan_hash=CREATE_EXPERIMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ExperimentExists": CreateExperimentExperimentExists,
@@ -1271,6 +1284,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateRun", plan_hash=CREATE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "RunExists": CreateRunRunExists,
@@ -1292,6 +1306,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="FinishRun", plan_hash=FINISH_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "RunMissing": FinishRunRunMissing,
@@ -1315,6 +1330,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="LogMetric", plan_hash=LOG_METRIC_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "MetricExists": LogMetricMetricExists,

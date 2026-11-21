@@ -222,3 +222,102 @@ fn hex(bytes: &[u8]) -> String {
     }
     output
 }
+
+/// Rewrites the conformance catalog and returns it with a lock that pins the
+/// rewritten bytes, so only the catalog's own content decides the outcome.
+fn rewritten_conformance_catalog(
+    rewrite: impl FnOnce(&mut serde_json::Value),
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/driver/conformance-app");
+    let lock = fs::read(root.join("riffdb.application.lock.json")).expect("lock");
+    let manifest =
+        fs::read(root.join("generated/riffdb.application.exact.json")).expect("manifest");
+    let mut tools: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("generated/mcp/tools.json")).expect("catalog"))
+            .expect("catalog JSON");
+    rewrite(&mut tools);
+    let tools = serde_json::to_vec(&tools).expect("catalog JSON");
+    let mut lock: serde_json::Value = serde_json::from_slice(&lock).expect("lock JSON");
+    let mcp_artifact = lock["artifacts"]
+        .as_array_mut()
+        .expect("artifacts")
+        .iter_mut()
+        .find(|artifact| artifact["kind"] == "mcp")
+        .expect("MCP artifact");
+    mcp_artifact["content_hash"] =
+        serde_json::Value::String(hex(riffdb_types::hash_generated_artifact(&tools).as_bytes()));
+    (
+        serde_json::to_vec(&lock).expect("lock JSON"),
+        manifest,
+        tools,
+    )
+}
+
+fn load_conformance(
+    parts: &(Vec<u8>, Vec<u8>, Vec<u8>),
+) -> Result<ApplicationCatalog, CatalogError> {
+    ApplicationCatalog::from_exact_artifacts(
+        &parts.0,
+        &parts.1,
+        &parts.2,
+        "default",
+        "DriverConformanceApplication",
+    )
+}
+
+// req: DRV-003
+#[test]
+fn every_command_states_its_compiler_declared_idempotency_input() {
+    let catalog = load_conformance(&rewritten_conformance_catalog(|_| {})).expect("catalog");
+    let create = catalog
+        .operation("driver_conformance_create_item")
+        .expect("mutating command");
+    assert_eq!(create.idempotency_input(), Some("idempotency_key"));
+
+    // The key must be present on every command entry, `null` included.
+    let missing = rewritten_conformance_catalog(|tools| {
+        tools["commands"][0]
+            .as_object_mut()
+            .expect("command entry")
+            .remove("idempotency_input");
+    });
+    assert_eq!(
+        load_conformance(&missing).expect_err("an unstated binding is refused"),
+        CatalogError::InvalidArtifact,
+    );
+
+    // A stated input must be one of the command's own inputs.
+    let foreign = rewritten_conformance_catalog(|tools| {
+        for command in tools["commands"].as_array_mut().expect("commands") {
+            command["idempotency_input"] = serde_json::Value::String("not_an_input".to_owned());
+        }
+    });
+    assert_eq!(
+        load_conformance(&foreign).expect_err("a binding outside the input is refused"),
+        CatalogError::InvalidArtifact,
+    );
+}
+
+// req: DRV-003
+#[test]
+fn a_catalog_without_declared_idempotency_inputs_requires_regeneration() {
+    let predecessor = rewritten_conformance_catalog(|tools| {
+        tools["schema"] =
+            serde_json::Value::String("riffdb-generated-application-operations/v6".to_owned());
+        for command in tools["commands"].as_array_mut().expect("commands") {
+            command
+                .as_object_mut()
+                .expect("command entry")
+                .remove("idempotency_input");
+        }
+    });
+    let refusal = load_conformance(&predecessor).expect_err("the V6 catalog is refused");
+    assert_eq!(refusal, CatalogError::RegenerationRequired);
+    assert!(
+        refusal
+            .to_string()
+            .contains("riffdb application lock --write"),
+        "the refusal names the regeneration command: {refusal}"
+    );
+}

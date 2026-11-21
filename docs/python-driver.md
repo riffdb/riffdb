@@ -147,7 +147,12 @@ When connecting to a local `riffdb-driverd` Unix socket via
 handshake, correlates both success and `Error` frames by `request_id` (dropping
 the stream on any correlation failure), and classifies any post-send I/O
 failure, timeout, uncorrelated reply, or unpresentable frame during a command
-as `OutcomeUnknown`. Generated named queries and commands are supported over
+as `OutcomeUnknown`. Before that error reaches Python, the Rust transport
+looks the command's outcome up once by its declared idempotency input and
+returns a stored outcome as the ordinary result; the generated module states
+that input in every command request. A generated module and a runtime from
+different releases refuse each other's command requests, so regenerate with
+`riffdb application lock --write` when upgrading. Generated named queries and commands are supported over
 the driver socket; reactive event streams, contextual subscriptions, and live
 queries require a gRPC endpoint and raise `UnsupportedTransportOperation` before
 any request is sent over a socket transport.

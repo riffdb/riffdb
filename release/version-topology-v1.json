@@ -4605,7 +4605,7 @@
             "3",
             "4",
             "5",
-            "6"
+            "7"
           ]
         }
       ],
@@ -4614,37 +4614,50 @@
         "riffdb-generated-application-operations/v3",
         "riffdb-generated-application-operations/v4",
         "riffdb-generated-application-operations/v5",
-        "riffdb-generated-application-operations/v6"
+        "riffdb-generated-application-operations/v7"
       ],
       "writable_identities": [
         "riffdb-generated-application-operations/v2",
         "riffdb-generated-application-operations/v3",
         "riffdb-generated-application-operations/v4",
         "riffdb-generated-application-operations/v5",
-        "riffdb-generated-application-operations/v6"
+        "riffdb-generated-application-operations/v7"
       ],
       "current_identities": [
         "riffdb-generated-application-operations/v2",
         "riffdb-generated-application-operations/v3",
         "riffdb-generated-application-operations/v4",
         "riffdb-generated-application-operations/v5",
-        "riffdb-generated-application-operations/v6"
+        "riffdb-generated-application-operations/v7"
       ],
       "writer_policy": "least_sufficient",
-      "compatibility_rule": "V2 contains only unpaged MCP-visible queries; V3 adds the disjoint SDK-only secret-output registry; V4 adds exact symbolic vector-inspection operations and retains V3 when both apply; V5 strictly retains all predecessor fields and adds compiler-owned pagination annotations and result envelopes only for MCP-visible paginated queries; V6 is selected exactly for a nonempty post-reimport-exclusion command registry, records that V2-V5 predecessor, retains its complete structure, and adds exact hosted MCP identities and descriptors only to MCP-visible command and query entries.",
-      "breaking_when": "A V2 through V5 artifact changes bytes, a secret query becomes MCP-visible, an SDK or vector operation loses exact identity, V5 omits a required predecessor registry, V6 is selected without a retained command or omits its exact predecessor/descriptor bindings, or selection is not the least-sufficient identity.",
-      "supported_release_posture": "V2-V5 remain current for command-empty packages under their existing SDK-only, vector, and pagination predicates; V6 is current whenever at least one non-reimport command is retained and records the exact V2-V5 predecessor profile.",
+      "compatibility_rule": "V2 contains only unpaged MCP-visible queries; V3 adds the disjoint SDK-only secret-output registry; V4 adds exact symbolic vector-inspection operations and retains V3 when both apply; V5 strictly retains all predecessor fields and adds compiler-owned pagination annotations and result envelopes only for MCP-visible paginated queries; V7 is selected exactly for a nonempty post-reimport-exclusion command registry, records that V2-V5 predecessor, retains its complete structure, adds exact hosted MCP identities and descriptors only to MCP-visible command and query entries, and states every command entry's compiler-declared idempotency input, null when the command stores no outcome. V6, the command-bearing identity without that declaration, is retired: it is neither written nor read, and a reader refuses it with a typed regeneration-required error.",
+      "breaking_when": "A V2 through V5 artifact changes bytes, a secret query becomes MCP-visible, an SDK or vector operation loses exact identity, V5 omits a required predecessor registry, V7 is selected without a retained command, omits its exact predecessor/descriptor bindings, or omits or misstates a command's idempotency input, a V6 artifact is accepted, or selection is not the least-sufficient identity.",
+      "supported_release_posture": "V2-V5 remain current for command-empty packages under their existing SDK-only, vector, and pagination predicates; V7 is current whenever at least one non-reimport command is retained and records the exact V2-V5 predecessor profile. A V6 package is regenerated with the current CLI; no stored database bytes are involved.",
       "lifecycle": {
         "active": [
           "riffdb-generated-application-operations/v2",
           "riffdb-generated-application-operations/v3",
           "riffdb-generated-application-operations/v4",
           "riffdb-generated-application-operations/v5",
-          "riffdb-generated-application-operations/v6"
+          "riffdb-generated-application-operations/v7"
         ],
         "read_only": [],
         "retirement_candidate": [],
-        "retired": []
+        "retired": [
+          "riffdb-generated-application-operations/v6"
+        ]
+      },
+      "retirement_evidence": {
+        "riffdb-generated-application-operations/v6": {
+          "no_supported_writer": "crates/riffdb-cli/src/scaffold.rs selects V7 for every command-bearing catalog and no longer names V6.",
+          "prior_release_notice": "ADR-0382 Decision 2; the maintainer's 2026-11-21 rule allows a breaking change before 1.0.0 with regeneration as the upgrade.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-driver-host/tests/application_boundary.rs a_catalog_without_declared_idempotency_inputs_requires_regeneration proves the typed refusal naming riffdb application lock --write; the catalog is a generated artifact and no stored database bytes are involved.",
+          "frozen_and_refusal_fixtures": "Every command-bearing fixture and example catalog is regenerated to V7; fixtures/driver/conformance-app/generated/mcp/tools.json is the frozen V7 evidence and the refusal test rewrites it to the V6 shape.",
+          "release_notes": "release/RELEASE_NOTES.md breaking-change entry and docs/sdks/DRIVER-HOST.md.",
+          "identifiers_reserved": "riffdb-generated-application-operations/v6 remains permanently reserved and is never reused.",
+          "atomic_registry_update": "Updated atomically with crates/riffdb-cli/src/scaffold.rs and crates/riffdb-driver-host/src/catalog.rs."
+        }
       },
       "reserved_identity_policy": "Generated schema and operation identities are never silently reused.",
       "evidence": [

@@ -676,6 +676,7 @@ class BetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ConsumeVerificationToken", plan_hash=CONSUME_VERIFICATION_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "VerificationTokenExpired": ConsumeVerificationTokenVerificationTokenExpired,
@@ -701,6 +702,7 @@ class BetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateUserAccountSessions", plan_hash=CREATE_USER_ACCOUNT_SESSIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "SignupUserExists": CreateUserAccountSessionsSignupUserExists,
@@ -729,6 +731,7 @@ class BetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="DeleteUsers", plan_hash=DELETE_USERS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DeleteUserMissing": DeleteUsersDeleteUserMissing,
@@ -754,6 +757,7 @@ class BetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="IssueVerificationToken", plan_hash=ISSUE_VERIFICATION_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "VerificationTokenExists": IssueVerificationTokenVerificationTokenExists,
@@ -776,6 +780,7 @@ class BetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="RefreshSession", plan_hash=REFRESH_SESSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "SessionRefreshed": RefreshSessionSessionRefreshed,
@@ -806,6 +811,7 @@ class BetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="RevokeSession", plan_hash=REVOKE_SESSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "SessionRevoked": RevokeSessionSessionRevoked,
@@ -892,6 +898,7 @@ class AsyncBetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ConsumeVerificationToken", plan_hash=CONSUME_VERIFICATION_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "VerificationTokenExpired": ConsumeVerificationTokenVerificationTokenExpired,
@@ -917,6 +924,7 @@ class AsyncBetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateUserAccountSessions", plan_hash=CREATE_USER_ACCOUNT_SESSIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "SignupUserExists": CreateUserAccountSessionsSignupUserExists,
@@ -945,6 +953,7 @@ class AsyncBetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="DeleteUsers", plan_hash=DELETE_USERS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DeleteUserMissing": DeleteUsersDeleteUserMissing,
@@ -970,6 +979,7 @@ class AsyncBetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="IssueVerificationToken", plan_hash=ISSUE_VERIFICATION_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "VerificationTokenExists": IssueVerificationTokenVerificationTokenExists,
@@ -992,6 +1002,7 @@ class AsyncBetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="RefreshSession", plan_hash=REFRESH_SESSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "SessionRefreshed": RefreshSessionSessionRefreshed,
@@ -1022,6 +1033,7 @@ class AsyncBetterAuthAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="RevokeSession", plan_hash=REVOKE_SESSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "SessionRevoked": RevokeSessionSessionRevoked,

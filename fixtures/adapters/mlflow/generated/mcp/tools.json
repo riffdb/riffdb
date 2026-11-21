@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "d68893a9c5cf2ee88e3c660a2e06b2b7c7d85761e9e5ddbc678e7bbb19b96a72",
       "description": "Execute the exact ClaimRun compiled command from contract MlflowScheduler.",
+      "idempotency_input": "request_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -609,6 +610,7 @@
       },
       "contract_bundle_hash": "d68893a9c5cf2ee88e3c660a2e06b2b7c7d85761e9e5ddbc678e7bbb19b96a72",
       "description": "Execute the exact CompleteRun compiled command from contract MlflowScheduler.",
+      "idempotency_input": "request_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1233,6 +1235,7 @@
       },
       "contract_bundle_hash": "d68893a9c5cf2ee88e3c660a2e06b2b7c7d85761e9e5ddbc678e7bbb19b96a72",
       "description": "Execute the exact ReleaseRun compiled command from contract MlflowScheduler.",
+      "idempotency_input": "request_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1776,7 +1779,7 @@
   ],
   "predecessor_schema": "riffdb-generated-application-operations/v2",
   "reactive_tools": [],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "tools": [
     {
       "annotations": {

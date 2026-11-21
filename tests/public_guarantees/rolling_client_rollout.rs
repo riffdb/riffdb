@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use riffdb_client_rust::{
     ApplicationClientError, ApplicationCommand, ApplicationContract, ApplicationValue,
-    AttemptBudget, CallMetadata, NamedQuery, QueryOptions, StableApplicationClient,
-    load_protected_bearer_credential,
+    AttemptBudget, CallMetadata, CommandOutcomeRecovery, NamedQuery, QueryOptions,
+    StableApplicationClient, load_protected_bearer_credential,
 };
 use riffdb_driver_host::{
     ApplicationCatalog, DriverRequest, DriverResponse, DriverValue, InvokeOptions,
@@ -875,6 +875,10 @@ async fn verify_rolling_client_rollout_end_to_end() -> TestResult<()> {
                 ApplicationValue::String("survived-a-b-a".to_owned()),
             ),
         ]),
+        CommandOutcomeRecovery::IdempotencyInput {
+            contract_lineage: ROLLOUT_LINEAGE.to_owned(),
+            input: "req_key".to_owned(),
+        },
     )?;
     let write_after =
         execute_grpc_command(&mut ring_client, &call_meta, cmd_after_failback, 3).await?;

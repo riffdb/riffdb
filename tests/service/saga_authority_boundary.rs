@@ -351,6 +351,7 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
                         ApplicationValue::Enum("Open".to_owned()),
                     ),
                 ]),
+                super::recover_by_req_key(),
             )?,
             3,
         )

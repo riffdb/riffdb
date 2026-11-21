@@ -58,10 +58,10 @@ pub mod in_process {
         ApplicationEventMutationResult, ApplicationEventProgressCursor,
         ApplicationEventPullDisposition, ApplicationLiveQueryStream, ApplicationLiveQueryUpdate,
         ApplicationReactiveOperation, ApplicationRecord, ApplicationValue, BearerCredential,
-        CallMetadata, ClientError, DatabaseAlias, DetailsFreeStatus, EventConsumerOptions,
-        LiveQueryCursor, LiveQueryPatchOperation, NamedQueryResult, PublicError,
-        StableApplicationClient, TraceParent, VectorStateInspection, VectorStateInspectionKind,
-        VectorStateInspectionResult, app_v1, load_protected_bearer_credential, raise_query_result,
-        raise_value,
+        CallMetadata, ClientError, CommandOutcomeRecovery, DatabaseAlias, DetailsFreeStatus,
+        EventConsumerOptions, LiveQueryCursor, LiveQueryPatchOperation, NamedQueryResult,
+        PublicError, StableApplicationClient, TraceParent, VectorStateInspection,
+        VectorStateInspectionKind, VectorStateInspectionResult, app_v1,
+        load_protected_bearer_credential, raise_query_result, raise_value,
     };
 }

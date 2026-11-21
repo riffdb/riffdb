@@ -616,6 +616,10 @@ pub(crate) fn python_generation_model(module: &QueryModule, contract: &ContractB
             json!({
                 "name": name,
                 "wire_name": format!("{:?}", wire_name),
+                // Declared idempotency input the Rust transport resolves an
+                // uncertain submission by; `None` when the command has none.
+                "idempotency_input": idempotency_field
+                    .map_or_else(|| "None".to_owned(), |field| format!("{field:?}")),
                 "method": method,
                 "has_batch": has_batch,
                 "constant": screaming_snake(wire_name),
@@ -1784,5 +1788,8 @@ mod tests {
             )
         );
         assert!(generated.contains("idempotency_key: str = field(default_factory=lambda: str(__import__(\"uuid\").uuid4()), metadata={\"wire\": \"idempotencyKey\"})"));
+        // Every command request states the input the contract declares, by
+        // its contract name, so the Rust transport can recover its outcome.
+        assert!(generated.contains("idempotency_input=\"idempotencyKey\","));
     }
 }

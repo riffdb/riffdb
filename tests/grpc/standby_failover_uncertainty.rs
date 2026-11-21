@@ -22,11 +22,12 @@ use riffdb_api_grpc::generated::contract_service_server::{ContractService, Contr
 use riffdb_api_grpc::{get_active_contract_result_to_proto, status_from_public_error};
 use riffdb_client_rust::generated::legal_spend::{
     Amount, CONTRACT_LINEAGE as LEGAL_SPEND_LINEAGE, CONTRACT_VERSION as LEGAL_SPEND_VERSION,
-    CreateBudget,
+    CREATE_BUDGET_PLAN_HASH, CreateBudget, CreateBudgetOutcome,
 };
 use riffdb_client_rust::{
     ApplicationClientError, ApplicationCommand, ApplicationSessionIdentity, ApplicationValue,
-    AttemptBudget, CallMetadata, ClientError, GeneratedExecutionError, StableApplicationClient, v1,
+    AttemptBudget, CallMetadata, ClientError, CommandOutcomeRecovery, GeneratedExecutionError,
+    StableApplicationClient, v1,
 };
 use riffdb_errors::PublicError;
 use riffdb_service::ContractDescriptor;
@@ -42,7 +43,14 @@ use tonic::{Request, Response, Status, Streaming};
 #[derive(Clone, Copy)]
 enum ProbeRole {
     FencedPrimary,
+    /// Loses the connection on execute and on every outcome lookup.
     UncertainStandby,
+    /// Loses the connection on execute after storing the outcome, and
+    /// answers the outcome lookup with it.
+    RecoverableStandby,
+    /// Loses the connection on execute and answers the outcome lookup with
+    /// "not found".
+    ForgetfulStandby,
     FollowerStandby,
     PromotedStandby,
     DeniedStandby,
@@ -57,6 +65,8 @@ struct FailoverProbeNode {
     execute_calls: AtomicUsize,
     get_outcome_calls: AtomicUsize,
     observed_requests: Mutex<Vec<v1::ExecuteCommandRequest>>,
+    observed_outcome_requests: Mutex<Vec<v1::GetOutcomeRequest>>,
+    stored_outcome: Mutex<Option<v1::ExecuteCommandResponse>>,
     sever_socket: Notify,
     barrier: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -77,6 +87,8 @@ impl FailoverProbeNode {
             execute_calls: AtomicUsize::new(0),
             get_outcome_calls: AtomicUsize::new(0),
             observed_requests: Mutex::new(Vec::new()),
+            observed_outcome_requests: Mutex::new(Vec::new()),
+            stored_outcome: Mutex::new(None),
             sever_socket: Notify::new(),
             barrier,
         })
@@ -106,7 +118,9 @@ impl CommandService for FailoverProbeSvc {
             ProbeRole::FencedPrimary => {
                 Err(status_from_public_error(&PublicError::primary_fenced()))
             }
-            ProbeRole::UncertainStandby => {
+            ProbeRole::UncertainStandby
+            | ProbeRole::RecoverableStandby
+            | ProbeRole::ForgetfulStandby => {
                 self.0.sever_socket.notify_waiters();
                 std::future::pending().await
             }
@@ -145,12 +159,30 @@ impl CommandService for FailoverProbeSvc {
 
     async fn get_outcome(
         &self,
-        _request: Request<v1::GetOutcomeRequest>,
+        request: Request<v1::GetOutcomeRequest>,
     ) -> Result<Response<v1::GetOutcomeResponse>, Status> {
         self.0.get_outcome_calls.fetch_add(1, Ordering::SeqCst);
+        self.0
+            .observed_outcome_requests
+            .lock()
+            .expect("lock outcome requests")
+            .push(request.into_inner());
         let role = *self.0.role.lock().expect("lock role");
         match role {
             ProbeRole::HungPrimary => std::future::pending().await,
+            ProbeRole::RecoverableStandby => Ok(Response::new(v1::GetOutcomeResponse {
+                result: Some(v1::get_outcome_response::Result::Found(
+                    self.0
+                        .stored_outcome
+                        .lock()
+                        .expect("lock stored outcome")
+                        .clone()
+                        .expect("recoverable standby stores an outcome"),
+                )),
+            })),
+            ProbeRole::ForgetfulStandby => Ok(Response::new(v1::GetOutcomeResponse {
+                result: Some(v1::get_outcome_response::Result::NotFound(v1::Unit {})),
+            })),
             _ => {
                 self.0.sever_socket.notify_waiters();
                 std::future::pending().await
@@ -331,7 +363,12 @@ impl RunningProbe {
                 }),
         );
 
-        let (connect_addr, proxy_task) = if matches!(role, ProbeRole::UncertainStandby) {
+        let (connect_addr, proxy_task) = if matches!(
+            role,
+            ProbeRole::UncertainStandby
+                | ProbeRole::RecoverableStandby
+                | ProbeRole::ForgetfulStandby
+        ) {
             let proxy_listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind severable tcp proxy");
@@ -425,6 +462,7 @@ async fn symbolic_command_failover_preserves_outcome_unknown_after_primary_fence
                 ApplicationValue::String("Failover uncertainty safety".to_owned()),
             ),
         ]),
+        recover_by_idempotency_key("TicketDesk"),
     )
     .expect("symbolic command");
 
@@ -464,6 +502,251 @@ async fn symbolic_command_failover_preserves_outcome_unknown_after_primary_fence
     primary.stop().await;
     standby_uncertain.stop().await;
     standby_follower.stop().await;
+}
+
+/// The recovery a symbolic caller states for a command whose contract
+/// declares `idempotency_key idempotency_key`.
+fn recover_by_idempotency_key(lineage: &str) -> CommandOutcomeRecovery {
+    CommandOutcomeRecovery::IdempotencyInput {
+        contract_lineage: lineage.to_owned(),
+        input: "idempotency_key".to_owned(),
+    }
+}
+
+/// A durable outcome as the server stores it for a later lookup.
+fn stored_outcome(
+    version: u64,
+    plan_hash: [u8; 32],
+    outcome_type: &str,
+    fields: Vec<v1::ValueField>,
+) -> v1::ExecuteCommandResponse {
+    v1::ExecuteCommandResponse {
+        status: v1::execute_command_response::CompletionStatus::Replayed as i32,
+        commit_sequence: 7,
+        contract_version: version,
+        plan_hash: plan_hash.to_vec(),
+        outcome_type: outcome_type.to_owned(),
+        outcome: Some(v1::Value {
+            kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
+        }),
+        provenance_uri: "riffdb://provenance/019bf6aa-a640-7de6-89c9-8a7f70bbbd23".to_owned(),
+        durability_mode: "sync".to_owned(),
+        outcome_uri: None,
+        history_incarnation: 2,
+    }
+}
+
+fn symbolic_create_ticket(key: &str) -> ApplicationCommand {
+    ApplicationCommand::new(
+        "CreateTicket",
+        Some(1),
+        BTreeMap::from([
+            (
+                "idempotency_key".to_owned(),
+                ApplicationValue::String(key.to_owned()),
+            ),
+            (
+                "title".to_owned(),
+                ApplicationValue::String("Recovered after an uncertain submission".to_owned()),
+            ),
+        ]),
+        recover_by_idempotency_key("TicketDesk"),
+    )
+    .expect("symbolic command")
+}
+
+fn generated_create_budget(key: &str) -> CreateBudget {
+    CreateBudget {
+        idempotency_key: key.to_owned(),
+        organization_id: [0x11; 16],
+        fiscal_year: 2026,
+        approved_amount: Amount::from_minor_units(500_000).expect("amount"),
+    }
+}
+
+/// The lookup every surface issues: the command's own lineage, name, and
+/// idempotency key, exactly once, and the command submitted exactly once.
+fn assert_one_exact_lookup(probe: &RunningProbe, lineage: &str, command: &str, key: &str) {
+    assert_eq!(
+        probe.node.execute_calls.load(Ordering::SeqCst),
+        1,
+        "recovery must never resubmit the command"
+    );
+    let lookups = probe.node.observed_outcome_requests.lock().unwrap();
+    assert_eq!(
+        lookups.len(),
+        1,
+        "exactly one outcome lookup reaches the server"
+    );
+    assert_eq!(lookups[0].contract_lineage, lineage);
+    assert_eq!(lookups[0].command_name, command);
+    assert_eq!(lookups[0].idempotency_key, key);
+    assert_eq!(lookups[0].outcome_uri, None);
+}
+
+// req: DRV-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symbolic_command_returns_the_stored_outcome_after_an_uncertain_submission() {
+    let bundle_hash = [0x51; 32];
+    let probe =
+        RunningProbe::spawn(ProbeRole::RecoverableStandby, "TicketDesk", 1, bundle_hash).await;
+    *probe.node.stored_outcome.lock().unwrap() =
+        Some(stored_outcome(1, [0x44; 32], "Created", Vec::new()));
+    let mut client = probe.client.clone();
+    let metadata = CallMetadata::default();
+
+    let result = client
+        .execute_command(
+            symbolic_create_ticket("idem-symbolic-stored-1"),
+            AttemptBudget::new(1).expect("single submission budget"),
+            &metadata,
+        )
+        .await
+        .expect("a stored outcome is the command's result");
+
+    assert_eq!(result.outcome.as_deref(), Some("Created"));
+    assert_eq!(result.commit_sequence, Some(7));
+    assert!(result.replayed);
+    assert_one_exact_lookup(
+        &probe,
+        "TicketDesk",
+        "CreateTicket",
+        "idem-symbolic-stored-1",
+    );
+    probe.stop().await;
+}
+
+// req: DRV-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symbolic_command_reports_outcome_unknown_when_no_outcome_is_stored() {
+    let bundle_hash = [0x52; 32];
+    let probe =
+        RunningProbe::spawn(ProbeRole::ForgetfulStandby, "TicketDesk", 1, bundle_hash).await;
+    let mut client = probe.client.clone();
+    let metadata = CallMetadata::default();
+
+    let error = client
+        .execute_command(
+            symbolic_create_ticket("idem-symbolic-forgotten-1"),
+            AttemptBudget::new(1).expect("single submission budget"),
+            &metadata,
+        )
+        .await
+        .expect_err("no stored outcome leaves the outcome unknown");
+
+    assert!(
+        matches!(
+            error,
+            ApplicationClientError::Client(ClientError::OutcomeUnknown(_))
+        ),
+        "got: {error:?}"
+    );
+    assert_one_exact_lookup(
+        &probe,
+        "TicketDesk",
+        "CreateTicket",
+        "idem-symbolic-forgotten-1",
+    );
+    probe.stop().await;
+}
+
+// req: DRV-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_command_returns_the_stored_outcome_after_an_uncertain_submission() {
+    let bundle_hash = [0x53; 32];
+    let probe = RunningProbe::spawn(
+        ProbeRole::RecoverableStandby,
+        LEGAL_SPEND_LINEAGE,
+        LEGAL_SPEND_VERSION,
+        bundle_hash,
+    )
+    .await;
+    *probe.node.stored_outcome.lock().unwrap() = Some(stored_outcome(
+        LEGAL_SPEND_VERSION,
+        CREATE_BUDGET_PLAN_HASH,
+        "BudgetAlreadyExists",
+        vec![
+            v1::ValueField {
+                field_id: Some(1),
+                name: String::new(),
+                value: Some(v1::Value {
+                    kind: Some(v1::value::Kind::I64Value(2026)),
+                }),
+            },
+            v1::ValueField {
+                field_id: Some(2),
+                name: String::new(),
+                value: Some(v1::Value {
+                    kind: Some(v1::value::Kind::UuidValue(vec![0x11; 16])),
+                }),
+            },
+        ],
+    ));
+    let mut client = probe.client.clone();
+    let metadata = CallMetadata::default();
+
+    let execution = client
+        .execute_generated_command(
+            &generated_create_budget("idem-generated-stored-1"),
+            AttemptBudget::new(1).expect("single submission budget"),
+            &metadata,
+        )
+        .await
+        .expect("a stored outcome is the command's result");
+
+    assert!(matches!(
+        execution.outcome,
+        CreateBudgetOutcome::BudgetAlreadyExists {
+            organization_id,
+            fiscal_year: 2026,
+        } if organization_id == [0x11; 16]
+    ));
+    assert_one_exact_lookup(
+        &probe,
+        LEGAL_SPEND_LINEAGE,
+        "CreateBudget",
+        "idem-generated-stored-1",
+    );
+    probe.stop().await;
+}
+
+// req: DRV-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_command_reports_outcome_unknown_when_no_outcome_is_stored() {
+    let bundle_hash = [0x54; 32];
+    let probe = RunningProbe::spawn(
+        ProbeRole::ForgetfulStandby,
+        LEGAL_SPEND_LINEAGE,
+        LEGAL_SPEND_VERSION,
+        bundle_hash,
+    )
+    .await;
+    let mut client = probe.client.clone();
+    let metadata = CallMetadata::default();
+
+    let error = client
+        .execute_generated_command(
+            &generated_create_budget("idem-generated-forgotten-1"),
+            AttemptBudget::new(1).expect("single submission budget"),
+            &metadata,
+        )
+        .await
+        .expect_err("no stored outcome leaves the outcome unknown");
+
+    assert!(
+        matches!(
+            error,
+            GeneratedExecutionError::Client(ClientError::OutcomeUnknown(_))
+        ),
+        "got: {error:?}"
+    );
+    assert_one_exact_lookup(
+        &probe,
+        LEGAL_SPEND_LINEAGE,
+        "CreateBudget",
+        "idem-generated-forgotten-1",
+    );
+    probe.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -597,6 +880,7 @@ async fn application_session_stream_loss_mid_command_surfaces_outcome_unknown() 
             "idempotency_key".to_owned(),
             ApplicationValue::String("idem-session-loss-1".to_owned()),
         )]),
+        recover_by_idempotency_key("TicketDesk"),
     )
     .expect("command");
     let err = client
@@ -648,6 +932,7 @@ async fn client_timeout_expiration_mid_command_surfaces_outcome_unknown() {
                 ApplicationValue::String("Timeout uncertainty".to_owned()),
             ),
         ]),
+        recover_by_idempotency_key("TicketDesk"),
     )
     .expect("command");
 
@@ -697,6 +982,7 @@ async fn concurrent_failovers_and_failing_standbys_preserve_topology_invariants(
             "idempotency_key".to_owned(),
             ApplicationValue::String("idem-denied-standby-1".to_owned()),
         )]),
+        recover_by_idempotency_key("TicketDesk"),
     )
     .expect("cmd");
     let _ = denied_client
@@ -711,6 +997,7 @@ async fn concurrent_failovers_and_failing_standbys_preserve_topology_invariants(
             "idempotency_key".to_owned(),
             ApplicationValue::String("idem-denied-standby-2".to_owned()),
         )]),
+        recover_by_idempotency_key("TicketDesk"),
     )
     .expect("cmd 2");
     let _ = denied_client
@@ -755,6 +1042,7 @@ async fn concurrent_failovers_and_failing_standbys_preserve_topology_invariants(
                 "idempotency_key".to_owned(),
                 ApplicationValue::String("idem-concurrent-1".to_owned()),
             )]),
+            recover_by_idempotency_key("TicketDesk"),
         )
         .expect("cmd 1");
         c1.execute_command(cmd, AttemptBudget::new(1).unwrap(), &m1)
@@ -768,6 +1056,7 @@ async fn concurrent_failovers_and_failing_standbys_preserve_topology_invariants(
                 "idempotency_key".to_owned(),
                 ApplicationValue::String("idem-concurrent-2".to_owned()),
             )]),
+            recover_by_idempotency_key("TicketDesk"),
         )
         .expect("cmd 2");
         c2.execute_command(cmd, AttemptBudget::new(1).unwrap(), &m2)
@@ -799,6 +1088,7 @@ async fn concurrent_failovers_and_failing_standbys_preserve_topology_invariants(
             "idempotency_key".to_owned(),
             ApplicationValue::String("idem-concurrent-reverse-3".to_owned()),
         )]),
+        recover_by_idempotency_key("TicketDesk"),
     )
     .expect("cmd 3");
     c3.execute_command(cmd3, AttemptBudget::new(1).unwrap(), &metadata)

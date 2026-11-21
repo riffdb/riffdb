@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact ChangeInventoryRecordState compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -505,6 +506,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact CreateAuthSessions compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -924,6 +926,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact CreateDirectoryUsers compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1333,6 +1336,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact CreateDocuments compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1723,6 +1727,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact CreateInventoryRecordMissing compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2048,6 +2053,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact CreateInventoryRecords compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2462,6 +2468,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact CreatePipelines compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2822,6 +2829,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact LogMetrics compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -3193,6 +3201,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact SeedObjectRelations compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -3587,6 +3596,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact SeedObjects compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -3938,6 +3948,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact SeedRunTags compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -4332,6 +4343,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact SeedRuns compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -4683,6 +4695,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact SeedTicketComments compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -5078,6 +5091,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact SeedTickets compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -5438,6 +5452,7 @@
       },
       "contract_bundle_hash": "8a3706b42537dd67bdc49bee8892894a3398f104eda5a7cbae42defd196f2572",
       "description": "Execute the exact WriteTuples compiled command from contract AdapterOperationalConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -5801,7 +5816,7 @@
   ],
   "predecessor_schema": "riffdb-generated-application-operations/v5",
   "reactive_tools": [],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "tools": [
     {
       "annotations": {

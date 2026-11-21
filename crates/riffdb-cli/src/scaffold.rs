@@ -4354,7 +4354,7 @@ const fn generated_operations_schema(
     has_commands: bool,
 ) -> &'static str {
     if has_commands {
-        GENERATED_OPERATIONS_V6
+        GENERATED_OPERATIONS_V7
     } else if has_pagination {
         GENERATED_OPERATIONS_V5
     } else if has_vector_tools {
@@ -4370,12 +4370,17 @@ const GENERATED_OPERATIONS_V2: &str = "riffdb-generated-application-operations/v
 const GENERATED_OPERATIONS_V3: &str = "riffdb-generated-application-operations/v3";
 const GENERATED_OPERATIONS_V4: &str = "riffdb-generated-application-operations/v4";
 const GENERATED_OPERATIONS_V5: &str = "riffdb-generated-application-operations/v5";
-const GENERATED_OPERATIONS_V6: &str = "riffdb-generated-application-operations/v6";
+/// Command-bearing catalog: V6 plus each command's declared idempotency input.
+const GENERATED_OPERATIONS_V7: &str = "riffdb-generated-application-operations/v7";
 
 fn render_command_registry_entry(
     command: &GeneratedMcpCommand,
     contract: &ContractBundle,
 ) -> Result<serde_json::Value, ScaffoldError> {
+    // The input a mutating command stores its outcome under. Clients resolve
+    // an uncertain submission by this input; a saga control operation and a
+    // command without an idempotency clause declare none.
+    let mut idempotency_input = None;
     if let Some(plan) = contract
         .commands()
         .iter()
@@ -4402,6 +4407,10 @@ fn render_command_registry_entry(
             .get(plan.command_id())
             .filter(|entry| entry.source_command_name() == plan.name())
             .ok_or(ScaffoldError::IdentityMismatch)?;
+        idempotency_input = plan
+            .idempotency_input()
+            .and_then(|id| plan.input().record().field(id))
+            .map(|field| field.name().to_owned());
         if command.operation_name != plan.name()
             || command.contract_bundle_hash != *contract.bundle_hash().as_bytes()
             || command.plan_hash != *plan.plan_hash().as_bytes()
@@ -4466,6 +4475,7 @@ fn render_command_registry_entry(
         "description": command.description,
         "contract_bundle_hash": hex(&command.contract_bundle_hash),
         "plan_hash": hex(&command.plan_hash),
+        "idempotency_input": idempotency_input,
         "input_schema": serde_json::from_str::<serde_json::Value>(&command.input_schema)
             .map_err(|_| ScaffoldError::GenerateMcp)?,
         "result_schema": serde_json::from_str::<serde_json::Value>(&command.result_schema)
@@ -4987,7 +4997,7 @@ mod tests {
                 for vector in [false, true] {
                     assert_eq!(
                         generated_operations_schema(pagination, sdk, vector, true),
-                        GENERATED_OPERATIONS_V6
+                        GENERATED_OPERATIONS_V7
                     );
                 }
             }
@@ -5005,7 +5015,7 @@ mod tests {
             &fs::read(base.join("generated/mcp/tools.json")).expect("generated MCP catalog"),
         )
         .expect("catalog JSON");
-        assert_eq!(catalog["schema"], GENERATED_OPERATIONS_V6);
+        assert_eq!(catalog["schema"], GENERATED_OPERATIONS_V7);
         let predecessor = generated_operations_schema(
             catalog["tools"]
                 .as_array()
@@ -5033,7 +5043,33 @@ mod tests {
             .expect("accepted operation envelope");
         let commands = catalog["commands"].as_array().expect("commands");
         assert!(!commands.is_empty());
+        assert!(
+            commands
+                .iter()
+                .any(|command| command["idempotency_input"].is_string()),
+            "the scaffold's mutating command declares its idempotency input"
+        );
         for command in commands {
+            // Every entry states its idempotency input, `null` included, and a
+            // contract command's is exactly the input its plan declares.
+            let stated = command
+                .as_object()
+                .expect("command entry")
+                .get("idempotency_input")
+                .expect("idempotency input is always stated");
+            if let Some(plan) = bundle
+                .commands()
+                .iter()
+                .find(|plan| plan.name() == command["operation_name"])
+            {
+                let declared = plan
+                    .idempotency_input()
+                    .and_then(|id| plan.input().record().field(id))
+                    .map(|field| field.name());
+                assert_eq!(stated.as_str(), declared);
+            } else {
+                assert!(stated.is_null());
+            }
             let identity = command["mcp_identity"]
                 .as_object()
                 .expect("closed identity");
@@ -5373,7 +5409,7 @@ mod tests {
             GENERATED_OPERATIONS_V3,
             GENERATED_OPERATIONS_V4,
             GENERATED_OPERATIONS_V5,
-            GENERATED_OPERATIONS_V6,
+            GENERATED_OPERATIONS_V7,
         ]);
         assert_eq!(generated_catalog["readable_identities"], exact_identities);
         assert_eq!(generated_catalog["writable_identities"], exact_identities);
@@ -5385,13 +5421,13 @@ mod tests {
                 "agent-alpha",
                 riffdb_query_module::APPLICATION_LOCK_SCHEMA_V3,
                 GENERATED_OPERATIONS_V2,
-                "f9556e93f5005d177e4bd31504772f573a3d6af0f1ce2452ec29c8b6ce629d89",
+                "5bdff4eae2721bfd44591b0236f536b13cbc37230594aa974859072178865c60",
             ),
             (
                 "ticketdesk",
                 riffdb_query_module::APPLICATION_LOCK_SCHEMA_V6,
                 GENERATED_OPERATIONS_V5,
-                "360025369d08365f24f9ecb77055bef597a8b022ca9fa2fee8dffeedf77384d9",
+                "ef0f07ae6b2022b3a7e25406c1cba4cf3d0ddb5e54ee46b948f7e44ac623e420",
             ),
         ] {
             let root = repository.join("examples").join(application);
@@ -5399,7 +5435,7 @@ mod tests {
                 fs::read(root.join("generated/mcp/tools.json")).expect("generated MCP catalog");
             let catalog: serde_json::Value =
                 serde_json::from_slice(&catalog_bytes).expect("generated catalog JSON");
-            assert_eq!(catalog["schema"], GENERATED_OPERATIONS_V6);
+            assert_eq!(catalog["schema"], GENERATED_OPERATIONS_V7);
             assert_eq!(catalog["predecessor_schema"], predecessor);
             assert!(
                 catalog["commands"]
@@ -5451,7 +5487,7 @@ mod tests {
             fs::read(old_root.join("generated/mcp/tools.json")).expect("old exact catalog");
         let old_catalog: serde_json::Value =
             serde_json::from_slice(&old_catalog_bytes).expect("old catalog JSON");
-        assert_ne!(old_catalog["schema"], GENERATED_OPERATIONS_V6);
+        assert_ne!(old_catalog["schema"], GENERATED_OPERATIONS_V7);
         assert!(old_catalog.get("predecessor_schema").is_none());
         assert!(
             old_catalog["commands"]

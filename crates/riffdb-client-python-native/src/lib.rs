@@ -1363,6 +1363,9 @@ fn parse_contextual_reaction(source: &str) -> PyResult<ParsedContextualReaction>
         request.command_name.clone(),
         Some(request.contract_version),
         input,
+        // A contextual reaction resolves by its event delivery identity, not
+        // by an outcome lookup.
+        riffdb_driver_host::in_process::CommandOutcomeRecovery::NoStoredOutcome,
     )
     .map_err(application_client_error)?;
     Ok(ParsedContextualReaction {

@@ -505,6 +505,7 @@ class AdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateDocumentGraphs", plan_hash=CREATE_DOCUMENT_GRAPHS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentAlreadyExists": CreateDocumentGraphsDocumentAlreadyExists,
@@ -532,6 +533,7 @@ class AdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreatePipelinesWithSteps", plan_hash=CREATE_PIPELINES_WITH_STEPS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "PipelinesCreated": CreatePipelinesWithStepsPipelinesCreated,
@@ -559,6 +561,7 @@ class AdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateRestrictChildren", plan_hash=CREATE_RESTRICT_CHILDREN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ChildAlreadyExists": CreateRestrictChildrenChildAlreadyExists,
@@ -586,6 +589,7 @@ class AdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateRestrictParents", plan_hash=CREATE_RESTRICT_PARENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ParentAlreadyExists": CreateRestrictParentsParentAlreadyExists,
@@ -612,6 +616,7 @@ class AdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="DeleteRestrictParents", plan_hash=DELETE_RESTRICT_PARENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ParentMissing": DeleteRestrictParentsParentMissing,
@@ -645,6 +650,7 @@ class AdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="LogMetrics", plan_hash=LOG_METRICS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "MetricsLogged": LogMetricsMetricsLogged,
@@ -686,6 +692,7 @@ class AdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="WritePolicyMutations", plan_hash=WRITE_POLICY_MUTATIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "PolicyMutationExists": WritePolicyMutationsPolicyMutationExists,
@@ -721,6 +728,7 @@ class AdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="WriteTuples", plan_hash=WRITE_TUPLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "TuplesWritten": WriteTuplesTuplesWritten,
@@ -786,6 +794,7 @@ class AsyncAdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateDocumentGraphs", plan_hash=CREATE_DOCUMENT_GRAPHS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "DocumentAlreadyExists": CreateDocumentGraphsDocumentAlreadyExists,
@@ -813,6 +822,7 @@ class AsyncAdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreatePipelinesWithSteps", plan_hash=CREATE_PIPELINES_WITH_STEPS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "PipelinesCreated": CreatePipelinesWithStepsPipelinesCreated,
@@ -840,6 +850,7 @@ class AsyncAdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateRestrictChildren", plan_hash=CREATE_RESTRICT_CHILDREN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ChildAlreadyExists": CreateRestrictChildrenChildAlreadyExists,
@@ -867,6 +878,7 @@ class AsyncAdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateRestrictParents", plan_hash=CREATE_RESTRICT_PARENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ParentAlreadyExists": CreateRestrictParentsParentAlreadyExists,
@@ -893,6 +905,7 @@ class AsyncAdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="DeleteRestrictParents", plan_hash=DELETE_RESTRICT_PARENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "ParentMissing": DeleteRestrictParentsParentMissing,
@@ -926,6 +939,7 @@ class AsyncAdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="LogMetrics", plan_hash=LOG_METRICS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "MetricsLogged": LogMetricsMetricsLogged,
@@ -967,6 +981,7 @@ class AsyncAdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="WritePolicyMutations", plan_hash=WRITE_POLICY_MUTATIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "PolicyMutationExists": WritePolicyMutationsPolicyMutationExists,
@@ -1002,6 +1017,7 @@ class AsyncAdapterBulkConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="WriteTuples", plan_hash=WRITE_TUPLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
+            idempotency_input="request_id",
         )
         outcomes = {
             "TuplesWritten": WriteTuplesTuplesWritten,

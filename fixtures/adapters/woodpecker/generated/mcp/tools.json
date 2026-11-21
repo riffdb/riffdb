@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "89517d218052dc16f153e513b9033ba5ee3f61e04c3871511c10ae350bf1a6a4",
       "description": "Execute the exact ClaimPipeline compiled command from contract WoodpeckerScheduler.",
+      "idempotency_input": "request_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -609,6 +610,7 @@
       },
       "contract_bundle_hash": "89517d218052dc16f153e513b9033ba5ee3f61e04c3871511c10ae350bf1a6a4",
       "description": "Execute the exact ReleasePipeline compiled command from contract WoodpeckerScheduler.",
+      "idempotency_input": "request_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1158,6 +1160,7 @@
       },
       "contract_bundle_hash": "89517d218052dc16f153e513b9033ba5ee3f61e04c3871511c10ae350bf1a6a4",
       "description": "Execute the exact StartPipeline compiled command from contract WoodpeckerScheduler.",
+      "idempotency_input": "request_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2150,7 +2153,7 @@
       "title": "status PipelineTransitions"
     }
   ],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "tools": [
     {
       "annotations": {

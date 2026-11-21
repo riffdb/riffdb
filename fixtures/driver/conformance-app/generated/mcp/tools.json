@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
       "description": "Execute the exact ConsumeToken compiled command from contract DriverConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -435,6 +436,7 @@
       },
       "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
       "description": "Execute the exact CreateItem compiled command from contract DriverConformance.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -777,6 +779,7 @@
       },
       "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
       "description": "Execute the exact IssueToken compiled command from contract DriverConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1169,6 +1172,7 @@
       },
       "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
       "description": "Execute the exact OpenBudgetAccount compiled command from contract DriverConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1513,6 +1517,7 @@
       },
       "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
       "description": "Execute the exact RecordSpend compiled command from contract DriverConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1848,6 +1853,7 @@
       },
       "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
       "description": "Execute the exact ReviseBudgetNote compiled command from contract DriverConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2241,6 +2247,7 @@
       },
       "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
       "description": "Execute the exact WriteWideNote compiled command from contract DriverConformance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2581,7 +2588,7 @@
   ],
   "predecessor_schema": "riffdb-generated-application-operations/v5",
   "reactive_tools": [],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "sdk_tools": [
     {
       "annotations": {

@@ -87,6 +87,16 @@ pub(crate) struct OutcomeAttemptFailure {
     before_dispatch: bool,
 }
 
+impl OutcomeAttemptFailure {
+    /// A lookup that was sent and failed; it is never repeated.
+    pub(crate) const fn sent(error: ClientError) -> Self {
+        Self {
+            error,
+            before_dispatch: false,
+        }
+    }
+}
+
 pub(crate) trait OutcomeRecoveryAttempt {
     async fn submit_outcome_attempt(
         &mut self,
@@ -1797,13 +1807,31 @@ impl RiffDbClient {
         Ok(GeneratedExecution { response, outcome })
     }
 
-    /// Executes a generated command and performs one exact same-key outcome
-    /// lookup when the bounded submission loop ends in uncertainty.
+    /// Executes one command and, when its bounded submissions end in
+    /// uncertainty, performs one exact same-key outcome lookup before
+    /// reporting `OutcomeUnknown`. Every calling surface recovers through this
+    /// routine.
     ///
-    /// The uncertain submission usually leaves a severed connection behind. A
-    /// lookup that connection refuses locally never reached a server and is
-    /// issued again on a fresh connection, a bounded number of times. A lookup
-    /// that was sent is never repeated, and the command is never resubmitted.
+    /// `recoverable` states that lookup for the caller's command; `None` from
+    /// it means the command carries no recoverable outcome. The uncertain submission usually leaves a severed connection
+    /// behind. A lookup that connection refuses locally never reached a server
+    /// and is issued again on a fresh connection, a bounded number of times. A
+    /// lookup that was sent is never repeated, and the command is never
+    /// resubmitted. A stored outcome is returned as the command's response.
+    pub(crate) async fn execute_with_outcome_recovery<R: RecoverableOutcome>(
+        &mut self,
+        command: &IdempotentCommand,
+        attempt_budget: AttemptBudget,
+        metadata: &CallMetadata,
+        recoverable: &R,
+    ) -> Result<v1::ExecuteCommandResponse, OutcomeRecoveryError> {
+        execute_recovering_attempts(self, command, attempt_budget, metadata, recoverable).await
+    }
+
+    /// Executes a generated command through the shared outcome-recovery
+    /// routine and decodes its outcome: after an uncertain submission the
+    /// outcome is looked up once by the same idempotency key, a stored outcome
+    /// is returned, and the command is never resubmitted.
     pub async fn execute_generated_with_recovery<C: GeneratedCommand>(
         &mut self,
         command: &C,
@@ -1814,42 +1842,25 @@ impl RiffDbClient {
             .idempotent_command()
             .map_err(GeneratedExecutionError::CommandShape)?;
         let command_name = generic.command_name().to_owned();
-        let response = match self
-            .execute_with_retry(&generic, attempt_budget, metadata)
+        let response = self
+            .execute_with_outcome_recovery(
+                &generic,
+                attempt_budget,
+                metadata,
+                &GeneratedOutcome(command),
+            )
             .await
-        {
-            Ok(response) => response,
-            Err(ClientError::OutcomeUnknown(_)) => {
-                let request_id = crate::generate_request_id().map_err(|_| {
-                    GeneratedExecutionError::Client(ClientError::OutcomeUnknown(
-                        crate::OutcomeUnknown,
-                    ))
-                })?;
-                let request = command
-                    .outcome_request(request_id)
-                    .map_err(GeneratedExecutionError::CommandShape)?;
-                let resolved = outcome_recovery_attempts(self, &request, metadata)
-                    .await
-                    .map_err(|_| {
-                        GeneratedExecutionError::Client(ClientError::OutcomeUnknown(
-                            crate::OutcomeUnknown,
-                        ))
-                    })?;
-                match resolved.result {
-                    Some(v1::get_outcome_response::Result::Found(response)) => response,
-                    Some(v1::get_outcome_response::Result::NotFound(_)) | None => {
-                        return Err(GeneratedExecutionError::Client(
-                            ClientError::OutcomeUnknown(crate::OutcomeUnknown),
-                        ));
-                    }
+            .map_err(|error| match error {
+                OutcomeRecoveryError::Request(shape) => {
+                    GeneratedExecutionError::CommandShape(shape)
                 }
-            }
-            Err(error) => {
-                return Err(GeneratedExecutionError::Client(
+                OutcomeRecoveryError::Client(error @ ClientError::OutcomeUnknown(_)) => {
+                    GeneratedExecutionError::Client(error)
+                }
+                OutcomeRecoveryError::Client(error) => GeneratedExecutionError::Client(
                     contextualize_command_client_error(error, &command_name),
-                ));
-            }
-        };
+                ),
+            })?;
         let outcome = command
             .decode_outcome(&response)
             .map_err(GeneratedExecutionError::CommandShape)?;
@@ -1902,10 +1913,114 @@ impl OutcomeRecoveryAttempt for RiffDbClient {
     }
 }
 
+/// Why a command executed with outcome recovery did not produce a response.
+pub(crate) enum OutcomeRecoveryError {
+    /// The submission or the recovery lookup failed.
+    Client(ClientError),
+    /// The caller's command could not form its recovery lookup.
+    Request(GeneratedCommandError),
+}
+
+/// A command that states its one exact same-key outcome lookup. The symbolic
+/// and the generated command forms are the only implementations.
+pub(crate) trait RecoverableOutcome {
+    /// The lookup under a fresh request ID, or `None` when the command stores
+    /// no outcome.
+    fn outcome_lookup(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<v1::GetOutcomeRequest>, GeneratedCommandError>;
+}
+
+/// The lookup a generated command's compiler-emitted binding states.
+struct GeneratedOutcome<'command, C>(&'command C);
+
+impl<C: GeneratedCommand> RecoverableOutcome for GeneratedOutcome<'_, C> {
+    fn outcome_lookup(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<v1::GetOutcomeRequest>, GeneratedCommandError> {
+        self.0.outcome_request(request_id).map(Some)
+    }
+}
+
+/// One peer's bounded submission of a command, as the recovery routine sees it.
+pub(crate) trait CommandSubmission {
+    async fn submit_with_retry(
+        &mut self,
+        command: &IdempotentCommand,
+        attempt_budget: AttemptBudget,
+        metadata: &CallMetadata,
+    ) -> Result<v1::ExecuteCommandResponse, ClientError>;
+}
+
+impl CommandSubmission for RiffDbClient {
+    async fn submit_with_retry(
+        &mut self,
+        command: &IdempotentCommand,
+        attempt_budget: AttemptBudget,
+        metadata: &CallMetadata,
+    ) -> Result<v1::ExecuteCommandResponse, ClientError> {
+        self.execute_with_retry(command, attempt_budget, metadata)
+            .await
+    }
+}
+
+/// The one uncertainty-recovery routine: submit within the attempt budget,
+/// and when that ends in uncertainty look the outcome up once.
+pub(crate) async fn execute_recovering_attempts<T, R>(
+    peer: &mut T,
+    command: &IdempotentCommand,
+    attempt_budget: AttemptBudget,
+    metadata: &CallMetadata,
+    recoverable: &R,
+) -> Result<v1::ExecuteCommandResponse, OutcomeRecoveryError>
+where
+    T: CommandSubmission + OutcomeRecoveryAttempt,
+    R: RecoverableOutcome,
+{
+    match peer
+        .submit_with_retry(command, attempt_budget, metadata)
+        .await
+    {
+        Err(ClientError::OutcomeUnknown(_)) => {}
+        Ok(response) => return Ok(response),
+        Err(error) => return Err(OutcomeRecoveryError::Client(error)),
+    }
+    let unknown =
+        || OutcomeRecoveryError::Client(ClientError::OutcomeUnknown(crate::OutcomeUnknown));
+    let request_id = crate::generate_request_id().map_err(|_| unknown())?;
+    let Some(request) = recoverable
+        .outcome_lookup(request_id)
+        .map_err(OutcomeRecoveryError::Request)?
+    else {
+        return Err(unknown());
+    };
+    resolve_uncertain_outcome(peer, &request, metadata)
+        .await
+        .map_err(OutcomeRecoveryError::Client)
+}
+
+/// Resolves an uncertain submission by its one outcome lookup: a stored
+/// outcome is the command's response, and anything else leaves the outcome
+/// unknown.
+async fn resolve_uncertain_outcome<T: OutcomeRecoveryAttempt>(
+    attempts: &mut T,
+    request: &v1::GetOutcomeRequest,
+    metadata: &CallMetadata,
+) -> Result<v1::ExecuteCommandResponse, ClientError> {
+    match outcome_recovery_attempts(attempts, request, metadata).await {
+        Ok(v1::GetOutcomeResponse {
+            result: Some(v1::get_outcome_response::Result::Found(response)),
+        }) => Ok(response),
+        Ok(_) | Err(_) => Err(ClientError::OutcomeUnknown(crate::OutcomeUnknown)),
+    }
+}
+
 /// Issues the recovery outcome query, repeating it only while it fails before
 /// reaching a connection. Each dispatch that is sent keeps the channel's own
 /// request deadline and ends the loop whatever its result.
-pub(crate) async fn outcome_recovery_attempts<T: OutcomeRecoveryAttempt>(
+async fn outcome_recovery_attempts<T: OutcomeRecoveryAttempt>(
     attempts: &mut T,
     request: &v1::GetOutcomeRequest,
     metadata: &CallMetadata,

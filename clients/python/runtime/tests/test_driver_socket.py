@@ -23,6 +23,7 @@ from riffdb_application import (
     AttemptBudget,
     CallMetadata,
     DatabaseAlias,
+    InvalidInput,
     OutcomeUnknown,
     ProtocolError,
     QueryOptions,
@@ -168,10 +169,38 @@ def _create_order(transport: SyncApplicationTransport) -> object:
         plan_hash="1" * 64,
         input={"name": {"kind": "string", "value": "widget"}},
         attempts=AttemptBudget(1),
+        idempotency_input=None,
     )
 
 
 class DriverSocketCommandUncertaintyTests(unittest.TestCase):
+    def test_command_request_must_state_its_idempotency_input(self) -> None:
+        # The generated module always states the declared idempotency input,
+        # None included. A request that leaves it out, or names an input the
+        # command does not carry, is refused before anything is sent.
+        def script(peer: _ScriptedDriver) -> None:
+            conn = peer.accept()
+            assert _read_frame(conn) is None, "an unstated request reached the driver"
+            conn.close()
+
+        peer = _ScriptedDriver(script)
+        transport = SyncApplicationTransport.connect_driver_socket(peer.path, _METADATA)
+        try:
+            for binding in ({}, {"idempotency_input": "absent_input"}):
+                with self.assertRaises(InvalidInput):
+                    transport._execute_command(
+                        contract_lineage="orders",
+                        contract_version=1,
+                        command_name="CreateOrder",
+                        plan_hash="1" * 64,
+                        input={"name": {"kind": "string", "value": "widget"}},
+                        attempts=AttemptBudget(1),
+                        **binding,
+                    )
+        finally:
+            transport.close()
+            peer.finish()
+
     def test_unrelated_error_reply_leaves_the_command_outcome_unknown(self) -> None:
         def script(peer: _ScriptedDriver) -> None:
             conn = peer.accept_verified()

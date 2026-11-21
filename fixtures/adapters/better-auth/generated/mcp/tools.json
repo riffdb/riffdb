@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "136f8814368e08bae8ecdb09b7b10d7f3d2d92ce5b8b67054e61cebba9d2041e",
       "description": "Execute the exact ConsumeVerificationToken compiled command from contract BetterAuthAcceptance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -402,6 +403,7 @@
       },
       "contract_bundle_hash": "136f8814368e08bae8ecdb09b7b10d7f3d2d92ce5b8b67054e61cebba9d2041e",
       "description": "Execute the exact CreateUserAccountSessions compiled command from contract BetterAuthAcceptance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -873,6 +875,7 @@
       },
       "contract_bundle_hash": "136f8814368e08bae8ecdb09b7b10d7f3d2d92ce5b8b67054e61cebba9d2041e",
       "description": "Execute the exact DeleteUsers compiled command from contract BetterAuthAcceptance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1222,6 +1225,7 @@
       },
       "contract_bundle_hash": "136f8814368e08bae8ecdb09b7b10d7f3d2d92ce5b8b67054e61cebba9d2041e",
       "description": "Execute the exact IssueVerificationToken compiled command from contract BetterAuthAcceptance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1648,6 +1652,7 @@
       },
       "contract_bundle_hash": "136f8814368e08bae8ecdb09b7b10d7f3d2d92ce5b8b67054e61cebba9d2041e",
       "description": "Execute the exact RefreshSession compiled command from contract BetterAuthAcceptance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2165,6 +2170,7 @@
       },
       "contract_bundle_hash": "136f8814368e08bae8ecdb09b7b10d7f3d2d92ce5b8b67054e61cebba9d2041e",
       "description": "Execute the exact RevokeSession compiled command from contract BetterAuthAcceptance.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -2642,7 +2648,7 @@
   ],
   "predecessor_schema": "riffdb-generated-application-operations/v3",
   "reactive_tools": [],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "sdk_tools": [
     {
       "annotations": {

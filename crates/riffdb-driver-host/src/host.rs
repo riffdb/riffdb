@@ -16,11 +16,11 @@ use riffdb_client_rust::{
     ApplicationEventConsumerStatus, ApplicationEventId, ApplicationEventLeaseEvidence,
     ApplicationEventMutationResult, ApplicationEventPullDisposition, ApplicationLiveQueryUpdate,
     ApplicationReactiveOperation, ApplicationRecord, ApplicationValue, AttemptBudget, CallMetadata,
-    DatabaseAlias, EventConsumerOptions, LiveQueryCursor, LiveQueryPatchOperation, NamedQuery,
-    QueryOptions, StableApplicationClient, VectorModelVersionItem, VectorStalenessItem,
-    VectorStateInspection, VectorStateInspectionKind, VectorStateInspectionResult, app_v1,
-    load_protected_bearer_credential, raise_query_result as raise_wire_query_result,
-    raise_value as raise_wire_value,
+    CommandOutcomeRecovery, DatabaseAlias, EventConsumerOptions, LiveQueryCursor,
+    LiveQueryPatchOperation, NamedQuery, QueryOptions, StableApplicationClient,
+    VectorModelVersionItem, VectorStalenessItem, VectorStateInspection, VectorStateInspectionKind,
+    VectorStateInspectionResult, app_v1, load_protected_bearer_credential,
+    raise_query_result as raise_wire_query_result, raise_value as raise_wire_value,
 };
 use riffdb_config::TlsClientConfig;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -1122,10 +1122,20 @@ impl DriverHost {
                         "correct_request",
                     );
                 }
+                // The compiler-declared idempotency input comes from the
+                // catalog, never from the local caller.
+                let recovery = spec.idempotency_input().map_or(
+                    CommandOutcomeRecovery::NoStoredOutcome,
+                    |input| CommandOutcomeRecovery::IdempotencyInput {
+                        contract_lineage: self.inner.catalog.contract_lineage().to_owned(),
+                        input: input.to_owned(),
+                    },
+                );
                 let command = match ApplicationCommand::new(
                     spec.symbol(),
                     Some(self.inner.catalog.contract_version()),
                     application_input,
+                    recovery,
                 ) {
                     Ok(command) => command,
                     Err(error) => return application_error(request_id, spec, error, true),
@@ -1641,6 +1651,9 @@ impl DriverHost {
                             reaction.command_name.clone(),
                             Some(self.inner.catalog.contract_version()),
                             take_record(&mut input, "input")?,
+                            // A contextual reaction resolves by its event
+                            // delivery identity, not by an outcome lookup.
+                            CommandOutcomeRecovery::NoStoredOutcome,
                         )?;
                         let result = client
                             .execute_contextual_reaction(&consumer, &reaction, command, metadata)
@@ -3082,6 +3095,138 @@ mod tests {
                 outcome_uncertain: false,
             }
         );
+    }
+
+    /// A host over one scripted peer whose single submission ends in
+    /// uncertainty and whose outcome lookup is answered with `outcome`.
+    async fn host_after_uncertain_submission(
+        outcome: impl FnOnce(&ApplicationCatalog) -> riffdb_client_rust::v1::GetOutcomeResponse,
+    ) -> (DriverHost, StableApplicationClient) {
+        use riffdb_client_rust::v1;
+
+        let catalog = ApplicationCatalog::from_exact_artifacts(
+            include_bytes!("../../../examples/agent-alpha/riffdb.application.lock.json"),
+            include_bytes!("../../../examples/agent-alpha/generated/riffdb.application.exact.json"),
+            include_bytes!("../../../examples/agent-alpha/generated/mcp/tools.json"),
+            "default",
+            "AgentAlphaApplication",
+        )
+        .expect("catalog");
+        let peer = StableApplicationClient::scripted_for_test(v1::GetActiveContractResponse {
+            result: Some(v1::get_active_contract_response::Result::Present(
+                v1::ContractDescriptor {
+                    contract_lineage: catalog.contract_lineage().to_owned(),
+                    contract_version: catalog.contract_version(),
+                    bundle_hash: catalog.contract_bundle_hash().to_vec(),
+                    ..v1::ContractDescriptor::default()
+                },
+            )),
+            database_alias: catalog.database().to_owned(),
+        })
+        .push_scripted_command(Err(riffdb_client_rust::ClientError::OutcomeUnknown(
+            riffdb_client_rust::OutcomeUnknown,
+        )))
+        .push_scripted_outcome(Ok(outcome(&catalog)));
+        let pool = DriverPool::from_clients(vec![peer.clone()], 4).expect("pool");
+        pool.verify_remote_identity(&catalog, &CallMetadata::default())
+            .await
+            .expect("verify remote identity");
+        let host =
+            DriverHost::new(catalog, pool, CallMetadata::default(), "00".repeat(32)).expect("host");
+        (host, peer)
+    }
+
+    /// The one lookup the host issues: the catalog's lineage, the command's
+    /// symbol, and the value of its compiler-declared idempotency input. The
+    /// command itself was submitted once.
+    fn assert_one_catalog_bound_lookup(host: &DriverHost, peer: &StableApplicationClient) {
+        assert_eq!(
+            peer.scripted_command_inputs().len(),
+            1,
+            "recovery must never resubmit the command"
+        );
+        let lookups = peer.scripted_outcome_lookups();
+        assert_eq!(lookups.len(), 1);
+        assert_eq!(
+            lookups[0].contract_lineage,
+            host.inner.catalog.contract_lineage()
+        );
+        assert_eq!(lookups[0].command_name, "CreateItem");
+        assert_eq!(lookups[0].idempotency_key, "drop-command");
+    }
+
+    // The Go and TypeScript bindings reach the server only through this
+    // invocation, so this is their uncertainty recovery.
+    // req: DRV-001, DRV-003, DRV-012
+    #[tokio::test]
+    async fn an_uncertain_command_returns_its_stored_outcome_to_the_local_caller() {
+        use riffdb_client_rust::v1;
+
+        let (host, peer) = host_after_uncertain_submission(|catalog| v1::GetOutcomeResponse {
+            result: Some(v1::get_outcome_response::Result::Found(
+                v1::ExecuteCommandResponse {
+                    status: v1::execute_command_response::CompletionStatus::Replayed as i32,
+                    commit_sequence: 12,
+                    contract_version: catalog.contract_version(),
+                    plan_hash: catalog
+                        .operation("agent_alpha_create_item")
+                        .and_then(OperationSpec::plan_hash)
+                        .expect("command plan")
+                        .to_vec(),
+                    outcome_type: "Created".to_owned(),
+                    outcome: Some(v1::Value {
+                        kind: Some(v1::value::Kind::NullValue(v1::NullValue::NullValue as i32)),
+                    }),
+                    provenance_uri: "riffdb://provenance/12".to_owned(),
+                    durability_mode: "group_commit_synced".to_owned(),
+                    outcome_uri: Some("riffdb://outcomes/12".to_owned()),
+                    history_incarnation: 2,
+                },
+            )),
+        })
+        .await;
+
+        let response = host
+            .invoke(command_request(&host, "recovered-command-1"))
+            .await;
+        assert!(
+            matches!(
+                response,
+                DriverResponse::Result {
+                    application_head: Some(12),
+                    ..
+                }
+            ),
+            "a stored outcome is the command's result, got {response:?}"
+        );
+        assert_one_catalog_bound_lookup(&host, &peer);
+    }
+
+    // req: DRV-001, DRV-003, DRV-012
+    #[tokio::test]
+    async fn an_uncertain_command_without_a_stored_outcome_stays_uncertain() {
+        use riffdb_client_rust::v1;
+
+        let (host, peer) = host_after_uncertain_submission(|_| v1::GetOutcomeResponse {
+            result: Some(v1::get_outcome_response::Result::NotFound(v1::Unit {})),
+        })
+        .await;
+
+        let response = host
+            .invoke(command_request(&host, "unresolved-command-1"))
+            .await;
+        assert!(
+            matches!(
+                &response,
+                DriverResponse::Error {
+                    outcome_uncertain: true,
+                    recovery_action,
+                    ..
+                } if recovery_action == "resolve_with_same_idempotency_key"
+            ),
+            "an unresolved outcome stays uncertain, got {response:?}"
+        );
+        assert_one_catalog_bound_lookup(&host, &peer);
     }
 
     // req: REP-004, REP-005, DRV-001, DRV-005

@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "4194dd3e3f831c9da428fa9ebfaf3d220cad22d924842b2071b034acf99649ea",
       "description": "Execute the exact CreateItem compiled command from contract AgentAlpha.",
+      "idempotency_input": "idempotency_key",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -389,7 +390,7 @@
   ],
   "predecessor_schema": "riffdb-generated-application-operations/v2",
   "reactive_tools": [],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "tools": [
     {
       "annotations": {

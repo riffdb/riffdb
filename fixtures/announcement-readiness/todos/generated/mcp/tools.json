@@ -10,6 +10,7 @@
       },
       "contract_bundle_hash": "57dc2d3d47378c4066d495d921cff5cc6fcff4d47b194daee1f30004ec3e32d6",
       "description": "Execute the exact ApplyOrganization compiled command from contract AnnouncementTodos.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -406,6 +407,7 @@
       },
       "contract_bundle_hash": "57dc2d3d47378c4066d495d921cff5cc6fcff4d47b194daee1f30004ec3e32d6",
       "description": "Execute the exact CreateTodo compiled command from contract AnnouncementTodos.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -749,6 +751,7 @@
       },
       "contract_bundle_hash": "57dc2d3d47378c4066d495d921cff5cc6fcff4d47b194daee1f30004ec3e32d6",
       "description": "Execute the exact DeleteTodo compiled command from contract AnnouncementTodos.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1064,6 +1067,7 @@
       },
       "contract_bundle_hash": "57dc2d3d47378c4066d495d921cff5cc6fcff4d47b194daee1f30004ec3e32d6",
       "description": "Execute the exact UpdateTodo compiled command from contract AnnouncementTodos.",
+      "idempotency_input": "request_id",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -1445,7 +1449,7 @@
   ],
   "predecessor_schema": "riffdb-generated-application-operations/v2",
   "reactive_tools": [],
-  "schema": "riffdb-generated-application-operations/v6",
+  "schema": "riffdb-generated-application-operations/v7",
   "tools": [
     {
       "annotations": {
