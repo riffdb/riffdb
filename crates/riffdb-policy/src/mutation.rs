@@ -1545,7 +1545,15 @@ fn revoke_subset(
         && target.expires_at <= current.expires_at
 }
 
-pub(crate) fn grant_subset(child: &CapabilityGrantV1, parent: &CapabilityGrantV1) -> bool {
+/// True only when `child` grants nothing `parent` does not.
+///
+/// This is the one canonical "no wider than" relation over complete grants:
+/// tenant and partition scope, permissions, field and secret visibility, row
+/// policy, vector-inspection, export and re-import grants, the scan bound, and
+/// inherited approval requirements are each equal or narrower. Lifetime and
+/// audiences are not part of a grant and are not compared here.
+#[must_use]
+pub fn grant_subset(child: &CapabilityGrantV1, parent: &CapabilityGrantV1) -> bool {
     tenant_subset(child.tenant_scope(), parent.tenant_scope())
         && partition_subset(child.partition_scope(), parent.partition_scope())
         && permissions_subset(child, parent)

@@ -648,10 +648,11 @@ async fn cancel_saga_impl(
         }
     };
 
-    authorize_existing_saga(&service, context, &current).await?;
     let now = sample_logical_now(context.principal());
 
     for _ in 0..8 {
+        // Owner isolation is checked against the revision each attempt replaces.
+        authorize_existing_saga(&service, context, &current).await?;
         if current.lifecycle_status().is_terminal()
             || current.lifecycle_status() == SagaLifecycleStatusV1::CompensationFailed
         {
@@ -696,8 +697,14 @@ async fn cancel_saga_impl(
                     )) => BlockedForwardResolution::DurableOutcome,
                     // Evaluation is still in flight, or the lookup could not be
                     // completed: commit status is unknown, so nothing changes.
-                    Ok(Some(AuthoritativeOutcomeSnapshot::Pending(_))) | Err(_) => {
+                    Ok(Some(AuthoritativeOutcomeSnapshot::Pending(_))) => {
                         return Err(PublicError::storage_unavailable().into());
+                    }
+                    Err(unavailable) => {
+                        return Err(match unavailable.wait_error() {
+                            Some(wait) => map_wait_error(wait),
+                            None => PublicError::storage_unavailable().into(),
+                        });
                     }
                 },
             ),
@@ -831,10 +838,13 @@ async fn resume_saga_impl(
         }
     };
 
-    authorize_existing_saga(&service, context, &current).await?;
     let now = sample_logical_now(context.principal());
 
     for _ in 0..8 {
+        // Owner isolation and the authority decision are both taken against the
+        // exact revision this compare-and-swap replaces, so a concurrent status
+        // or authority change is re-evaluated, never reused.
+        authorize_existing_saga(&service, context, &current).await?;
         // A known failed compensation cannot be retried under a new command
         // identity. Keep the failure inspectable with its committed evidence.
         if current.lifecycle_status().is_terminal()
@@ -842,9 +852,14 @@ async fn resume_saga_impl(
         {
             break;
         }
-        // Decided against the exact revision this compare-and-swap replaces, so
-        // a concurrent status or authority change is re-evaluated, never reused.
         let next_authority = resumed_retained_authority(&service, context, &current).await?;
+        // Only a parked saga has no live executor to supersede. Resuming one
+        // that is running is authorised but changes nothing: no fencing bump,
+        // no lease release, no retry reset, and no authority replacement, so
+        // no caller can fence out the executor that currently holds it.
+        if !current.lifecycle_status().is_resumable() {
+            break;
+        }
         let next_revision = current
             .revision()
             .checked_next()
@@ -1007,7 +1022,11 @@ async fn resumed_retained_authority(
     };
     // The saga keeps the actor kind and audience it was admitted under; a
     // different capability must already carry both rather than supply its own.
-    if !capability_grant_no_wider_than(caller_capability.grant(), retained_capability.grant())
+    // `grant_subset` is the one canonical "no wider" relation (the same one
+    // capability delegation uses). Expiry is deliberately not compared: the
+    // usual resume is a renewal that outlives an expired capability, and every
+    // step re-checks the live capability's validity before it executes.
+    if !riffdb_policy::grant_subset(caller_capability.grant(), retained_capability.grant())
         || caller_capability.actor_kind() != retained.actor_kind()
         || !caller_capability.audiences().contains(retained.audience())
     {
@@ -1043,94 +1062,6 @@ async fn read_capability_snapshot(
     .await
     .map_err(map_wait_error)?
     .map_err(|_| PublicError::storage_unavailable().into())
-}
-
-/// True only when `caller` grants nothing `retained` does not: scopes, row
-/// policy, permissions, field and secret visibility, scan bound, inherited
-/// approval requirements, and the export, re-import, and vector-inspection
-/// grants are each equal or narrower.
-fn capability_grant_no_wider_than(
-    caller: &riffdb_types::CapabilityGrantV1,
-    retained: &riffdb_types::CapabilityGrantV1,
-) -> bool {
-    let tenant_ok = matches!(retained.tenant_scope(), riffdb_types::TenantScope::Global)
-        || caller.tenant_scope() == retained.tenant_scope();
-    let partition_ok = match (caller.partition_scope(), retained.partition_scope()) {
-        (_, riffdb_types::PartitionScopeV1::All) => true,
-        (riffdb_types::PartitionScopeV1::All, riffdb_types::PartitionScopeV1::Explicit(_)) => false,
-        (
-            riffdb_types::PartitionScopeV1::Explicit(caller_parts),
-            riffdb_types::PartitionScopeV1::Explicit(retained_parts),
-        ) => caller_parts.iter().all(|part| {
-            retained_parts
-                .binary_search_by_key(
-                    &part.canonical_key(),
-                    riffdb_types::ScopedPartitionV1::canonical_key,
-                )
-                .is_ok()
-        }),
-    };
-    let row_policy_ok = match (caller.internal_row_policy(), retained.internal_row_policy()) {
-        (_, None) => true,
-        (None, Some(_)) => false,
-        (Some(caller_policy), Some(retained_policy)) => {
-            caller_policy.is_narrowing_of(retained_policy)
-        }
-    };
-    let permissions_ok = caller
-        .permissions()
-        .as_slice()
-        .iter()
-        .all(|permission| retained.permissions().contains_exact(permission));
-    let field_visibility_ok = caller.field_visibility().iter().all(|entry| {
-        retained
-            .field_visibility()
-            .iter()
-            .find(|candidate| {
-                candidate.lineage() == entry.lineage()
-                    && candidate.entity_type() == entry.entity_type()
-            })
-            .is_some_and(|candidate| {
-                entry
-                    .fields()
-                    .iter()
-                    .all(|field| candidate.fields().binary_search(field).is_ok())
-                    && entry
-                        .secret_fields()
-                        .iter()
-                        .all(|field| candidate.secret_fields().binary_search(field).is_ok())
-            })
-    });
-    let approvals_ok = retained.approval_required().iter().all(|required| {
-        !caller.permissions().contains_kind(*required)
-            || caller.approval_required().contains(required)
-    });
-    let caller_has_row_policy = caller.internal_row_policy().is_some();
-    let vector_inspection_ok = caller.internal_vector_inspection().is_none_or(|grant| {
-        retained
-            .internal_vector_inspection()
-            .is_some_and(|parent| grant.is_narrowing_of(parent))
-    });
-    let export_ok = caller.internal_export().is_none_or(|grant| {
-        retained
-            .internal_export()
-            .is_some_and(|parent| grant.is_narrowing_of(parent, caller_has_row_policy))
-    });
-    let reimport_ok = caller.internal_reimport().is_none_or(|grant| {
-        retained
-            .internal_reimport()
-            .is_some_and(|parent| grant.is_narrowing_of(parent, caller_has_row_policy))
-    });
-    tenant_ok
-        && partition_ok
-        && row_policy_ok
-        && permissions_ok
-        && field_visibility_ok
-        && caller.max_scan_rows() <= retained.max_scan_rows()
-        && approvals_ok
-        && vector_inspection_ok
-        && export_ok
-        && reimport_ok
 }
 
 async fn load_saga_bundle(
@@ -2056,10 +1987,21 @@ enum BlockedForwardResolution {
 /// Why a pending invocation's durable outcome could not be observed.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OutcomeLookupUnavailable {
-    /// Read capacity was not granted (unavailable, deadline, or cancellation).
-    NotAdmitted,
-    /// The admitted read failed or its driver stopped.
-    ReadFailed,
+    /// Read capacity was not granted; carries the request-control cause when
+    /// cancellation or the deadline, not capacity, ended the wait.
+    NotAdmitted(Option<ControlledWaitError>),
+    /// The admitted read failed or its driver stopped; carries the
+    /// request-control cause when one ended the wait.
+    ReadFailed(Option<ControlledWaitError>),
+}
+
+impl OutcomeLookupUnavailable {
+    /// Cancellation or deadline that ended the lookup, when that was the cause.
+    const fn wait_error(self) -> Option<ControlledWaitError> {
+        match self {
+            Self::NotAdmitted(wait) | Self::ReadFailed(wait) => wait,
+        }
+    }
 }
 
 /// Reads the durable outcome stored under the exact persisted idempotency
@@ -2081,8 +2023,16 @@ async fn lookup_pending_invocation_outcome(
             .reserve_read_outcome(control),
     )
     .await
-    .map_err(|_| OutcomeLookupUnavailable::NotAdmitted)?
-    .map_err(|_| OutcomeLookupUnavailable::NotAdmitted)?;
+    .map_err(|wait| OutcomeLookupUnavailable::NotAdmitted(Some(wait)))?
+    .map_err(|admission| {
+        OutcomeLookupUnavailable::NotAdmitted(match admission {
+            crate::PortAdmissionError::Cancelled => Some(ControlledWaitError::Cancelled),
+            crate::PortAdmissionError::DeadlineExceeded => {
+                Some(ControlledWaitError::DeadlineExceeded)
+            }
+            crate::PortAdmissionError::Unavailable | crate::PortAdmissionError::Stopped => None,
+        })
+    })?;
     let lookup = AuthoritativeOutcomeRequest::raw_key(
         invocation.contract_lineage().clone(),
         invocation.command_id(),
@@ -2092,7 +2042,7 @@ async fn lookup_pending_invocation_outcome(
     );
     let receipt = permit
         .submit(lookup)
-        .map_err(|_| OutcomeLookupUnavailable::NotAdmitted)?;
+        .map_err(|_| OutcomeLookupUnavailable::NotAdmitted(None))?;
     match wait_with_control(
         control,
         service.providers.deadline_scheduler.as_ref(),
@@ -2101,9 +2051,10 @@ async fn lookup_pending_invocation_outcome(
     .await
     {
         Ok(Ok(Ok(snapshot))) => Ok(snapshot),
-        Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) | Err(_) => {
-            Err(OutcomeLookupUnavailable::ReadFailed)
+        Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) => {
+            Err(OutcomeLookupUnavailable::ReadFailed(None))
         }
+        Err(wait) => Err(OutcomeLookupUnavailable::ReadFailed(Some(wait))),
     }
 }
 
@@ -2151,7 +2102,7 @@ async fn execute_or_resolve_saga_step(
                 ));
             }
             Ok(None) => {}
-            Err(OutcomeLookupUnavailable::ReadFailed) => {
+            Err(OutcomeLookupUnavailable::ReadFailed(_)) => {
                 return Ok(StepExecutionOutcome::RetryableTransient(
                     "outcome lookup temporarily unavailable".to_owned(),
                 ));
@@ -2159,16 +2110,19 @@ async fn execute_or_resolve_saga_step(
             // The read was never admitted. Resubmitting under the same identity
             // is still safe, but a denial may no longer be reported as "denied
             // before commit".
-            Err(OutcomeLookupUnavailable::NotAdmitted) => recovered_outcome_unknown = true,
+            Err(OutcomeLookupUnavailable::NotAdmitted(_)) => recovered_outcome_unknown = true,
         }
     }
     // `BlockedAuthority` asserts that this invocation has no durable outcome.
     // A recovery that could not complete its lookup cannot make that claim.
     let blocked_authority = |reason: &str| {
         if recovered_outcome_unknown {
-            StepExecutionOutcome::RetryableTransient(
-                "outcome lookup temporarily unavailable".to_owned(),
-            )
+            // Stay retryable, but do not hide why the step cannot proceed: an
+            // operator must see that authority, not only availability, blocks it.
+            StepExecutionOutcome::RetryableTransient(format!(
+                "{reason}; outcome lookup temporarily unavailable, so whether the step \
+                 already committed is unconfirmed"
+            ))
         } else {
             StepExecutionOutcome::BlockedAuthority(reason.to_owned())
         }
@@ -4044,117 +3998,4 @@ fn build_saga_command_result(
     let result = ExecuteCommandResult::ReadOnlyExecuted(read_only);
     ensure_response_budget(&result)?;
     Ok(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::num::NonZeroU16;
-
-    use riffdb_types::{
-        CapabilityGrantV1, CapabilityPermissionKindV1, CapabilityPermissionV1,
-        CapabilityPermissionsV1, ContractLineage, EntityFieldVisibilityV1, EntityTypeId, FieldId,
-        PartitionScopeV1, TenantScope,
-    };
-
-    use super::capability_grant_no_wider_than;
-
-    fn grant(
-        permissions: Vec<CapabilityPermissionV1>,
-        fields: Vec<EntityFieldVisibilityV1>,
-        rows: u16,
-        approvals: Vec<CapabilityPermissionKindV1>,
-    ) -> CapabilityGrantV1 {
-        CapabilityGrantV1::new(
-            TenantScope::Global,
-            PartitionScopeV1::All,
-            CapabilityPermissionsV1::new(permissions).expect("permissions"),
-            fields,
-            NonZeroU16::new(rows).expect("rows"),
-            approvals,
-        )
-        .expect("grant")
-    }
-
-    // req: WF-005
-    #[test]
-    fn no_wider_comparison_covers_permissions_fields_rows_and_approvals() {
-        let lineage = ContractLineage::new("example.contract").expect("lineage");
-        let read = CapabilityPermissionV1::ReadEntity(lineage.clone(), EntityTypeId::first());
-        let administer = CapabilityPermissionV1::unparameterized(
-            CapabilityPermissionKindV1::AdministerCapabilities,
-        )
-        .expect("administer");
-        let visible = |fields: Vec<FieldId>, secrets: Vec<FieldId>| {
-            EntityFieldVisibilityV1::with_secret_fields(
-                lineage.clone(),
-                EntityTypeId::first(),
-                fields,
-                secrets,
-            )
-            .expect("visibility")
-        };
-        let second = FieldId::new(2).expect("field");
-        let retained = grant(
-            vec![read.clone()],
-            vec![visible(vec![FieldId::first(), second], vec![second])],
-            100,
-            vec![CapabilityPermissionKindV1::ReadEntity],
-        );
-
-        let equal = retained.clone();
-        let narrower = grant(
-            vec![read.clone()],
-            vec![visible(vec![FieldId::first()], Vec::new())],
-            50,
-            vec![CapabilityPermissionKindV1::ReadEntity],
-        );
-        let no_permissions = grant(Vec::new(), Vec::new(), 1, Vec::new());
-        for caller in [&equal, &narrower, &no_permissions] {
-            assert!(capability_grant_no_wider_than(caller, &retained));
-        }
-
-        let extra_permission = grant(
-            vec![read.clone(), administer],
-            Vec::new(),
-            100,
-            vec![CapabilityPermissionKindV1::ReadEntity],
-        );
-        let extra_field = grant(
-            vec![read.clone()],
-            vec![visible(
-                vec![FieldId::first(), FieldId::new(3).expect("field")],
-                Vec::new(),
-            )],
-            100,
-            vec![CapabilityPermissionKindV1::ReadEntity],
-        );
-        let extra_secret = grant(
-            vec![read.clone()],
-            vec![visible(vec![FieldId::first()], vec![FieldId::first()])],
-            100,
-            vec![CapabilityPermissionKindV1::ReadEntity],
-        );
-        let more_rows = grant(
-            vec![read.clone()],
-            Vec::new(),
-            101,
-            vec![CapabilityPermissionKindV1::ReadEntity],
-        );
-        let dropped_approval = grant(vec![read], Vec::new(), 100, Vec::new());
-        for (name, caller) in [
-            ("extra permission", &extra_permission),
-            ("extra visible field", &extra_field),
-            ("extra secret field", &extra_secret),
-            ("larger scan bound", &more_rows),
-            ("dropped inherited approval", &dropped_approval),
-        ] {
-            assert!(
-                !capability_grant_no_wider_than(caller, &retained),
-                "{name} must be wider"
-            );
-        }
-        // Field visibility is additive: a caller that names fields is wider
-        // than a retained grant that names none.
-        assert!(!capability_grant_no_wider_than(&narrower, &no_permissions));
-    }
 }

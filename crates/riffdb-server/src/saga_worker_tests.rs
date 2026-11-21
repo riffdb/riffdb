@@ -98,6 +98,7 @@ fn checkout_saga_contract_source() -> &'static str {
 struct FaultableOutcomeReadPort {
     inner: Arc<dyn AuthoritativeReadPort>,
     outcome_reads_unavailable: Arc<AtomicBool>,
+    outcome_reads_past_deadline: Arc<AtomicBool>,
 }
 
 impl AuthoritativeReadPort for FaultableOutcomeReadPort {
@@ -143,6 +144,9 @@ impl AuthoritativeReadPort for FaultableOutcomeReadPort {
         >,
         PortAdmissionError,
     > {
+        if self.outcome_reads_past_deadline.load(Ordering::Acquire) {
+            return Box::pin(async { Err(PortAdmissionError::DeadlineExceeded) });
+        }
         if self.outcome_reads_unavailable.load(Ordering::Acquire) {
             return Box::pin(async { Err(PortAdmissionError::Unavailable) });
         }
@@ -233,6 +237,7 @@ struct SagaTestServer {
     service: Arc<RiffDbService>,
     saga_notify: Arc<SagaWorkNotification>,
     outcome_reads_unavailable: Arc<AtomicBool>,
+    outcome_reads_past_deadline: Arc<AtomicBool>,
     coordinator: Option<RunningCommandCoordinator>,
     blocking: Option<BlockingPortDriver>,
     spawner: SupervisedServiceJobSpawner,
@@ -402,6 +407,7 @@ impl SagaTestServer {
         let catalog_adapter = Arc::new(ServerCatalogReadPort::new(storage.clone(), &blocking));
         let catalog: Arc<dyn CatalogReadPort> = catalog_adapter.clone();
         let outcome_reads_unavailable = Arc::new(AtomicBool::new(false));
+        let outcome_reads_past_deadline = Arc::new(AtomicBool::new(false));
         let authoritative: Arc<dyn AuthoritativeReadPort> = Arc::new(FaultableOutcomeReadPort {
             inner: Arc::new(ServerAuthoritativeReadPort::new(
                 catalog_adapter.as_ref(),
@@ -413,6 +419,7 @@ impl SagaTestServer {
                 &blocking,
             )),
             outcome_reads_unavailable: Arc::clone(&outcome_reads_unavailable),
+            outcome_reads_past_deadline: Arc::clone(&outcome_reads_past_deadline),
         });
 
         let conflicts: Arc<dyn ConflictManager> = Arc::new(
@@ -540,6 +547,7 @@ impl SagaTestServer {
             service,
             saga_notify,
             outcome_reads_unavailable,
+            outcome_reads_past_deadline,
             coordinator: Some(coordinator),
             blocking: Some(blocking),
             spawner,
@@ -2653,6 +2661,7 @@ async fn different_capability_cannot_take_over_a_running_saga_and_owner_can_stil
     );
     let saga_id = SagaId::from_unix_milliseconds_and_random(710, [0x95; 10]).expect("saga id");
     admit_checkout_without_await(&server, &owner, saga_id, "checkout-f76-running", 710, 2).await;
+    let before_resume = stored_saga(&server, saga_id);
 
     let resumed = found_view(
         server
@@ -2675,6 +2684,15 @@ async fn different_capability_cannot_take_over_a_running_saga_and_owner_can_stil
         owner.capability_id(),
         "a running saga's retained authority must not be replaced by a different capability"
     );
+    // Resume of a saga that is not parked is a no-op on saga state: it must not
+    // fence out, unlease, or reset the retry budget of a live executor.
+    assert_eq!(
+        stored_saga(&server, saga_id),
+        before_resume,
+        "a different capability's resume of a running saga must change nothing"
+    );
+    assert_eq!(resumed.revision(), before_resume.revision());
+    assert_eq!(resumed.fencing_token(), before_resume.fencing_token());
 
     // The original owner is not locked out by the narrower capability's resume.
     server
@@ -2685,6 +2703,11 @@ async fn different_capability_cannot_take_over_a_running_saga_and_owner_can_stil
         )
         .await
         .expect("original owner can still resume its running saga");
+    assert_eq!(
+        stored_saga(&server, saga_id),
+        before_resume,
+        "the owner's resume of its healthy running saga must not supersede the executor either"
+    );
     let completed = found_view(
         server
             .service
@@ -2956,6 +2979,31 @@ async fn cancel_keeps_blocked_forward_invocation_when_outcome_lookup_is_unavaila
     assert!(kept.pending_invocation().is_some());
     assert!(!kept.cancel_requested());
 
+    // A lookup that ran out of deadline is reported as a deadline, not as
+    // unavailable storage, and still changes nothing.
+    server
+        .outcome_reads_past_deadline
+        .store(true, Ordering::Release);
+    let past_deadline = server
+        .service
+        .cancel_saga(
+            server.request_context(&owner, 6),
+            CancelSagaRequest::new(saga_id),
+        )
+        .await
+        .expect_err("cancel must not drop an invocation whose lookup timed out");
+    assert!(
+        matches!(
+            past_deadline,
+            riffdb_service::ServiceFailure::DeadlineExceeded
+        ),
+        "expected DeadlineExceeded, got {past_deadline:?}"
+    );
+    assert_eq!(stored_saga(&server, saga_id).revision(), blocked.revision());
+    server
+        .outcome_reads_past_deadline
+        .store(false, Ordering::Release);
+
     // Once the lookup proves no outcome exists the uncommitted invocation is
     // dropped and the saga aborts cleanly with no effect to compensate.
     server
@@ -3034,5 +3082,10 @@ async fn recovery_without_a_completed_outcome_lookup_never_reports_blocked_autho
         SagaLifecycleStatusV1::BlockedRetryable
     );
     assert!(stored_saga(&server, saga_id).pending_invocation().is_some());
+    let reason = recovered.diagnostic_reason().expect("parked reason");
+    assert!(
+        reason.contains("denied") && reason.contains("outcome lookup"),
+        "the parked reason must name the authority cause and the unconfirmed lookup: {reason}"
+    );
     server.spawner.wait_for_idle().await;
 }
