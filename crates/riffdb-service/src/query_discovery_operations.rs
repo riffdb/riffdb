@@ -1958,21 +1958,44 @@ async fn discover_command_tools(
     }
     command_entries.sort_unstable_by(|left, right| left.1.name().cmp(right.1.name()));
     let mut raw_query_candidates = Vec::new();
-    // Legacy query tools left out of discovery for every principal alike.
-    let mut skipped_legacy_query_tools = 0_usize;
-    if let Some(module) = active_query_module.as_ref() {
+    // F-166: the only query tools discovery may leave out are those whose own
+    // derived MCP tool name violates the tool-name lint (invalid, reserved, or
+    // colliding), which only a stored legacy module can carry. A tool that
+    // cannot be built or described for any other reason is an integrity
+    // failure in every module and fails closed.
+    let discoverable_query_tools = match active_query_module
+        .as_ref()
+        .map(|module| generate_discoverable_mcp_tool_groups(module.module()))
+        .transpose()
+    {
+        Ok(discoverable) => discoverable,
+        Err(_) => {
+            let failure = lower_integrity_failure(&service, OPERATION);
+            return Err(finish_failure(&service, &context, &begun, failure).await);
+        }
+    };
+    if let (Some(module), Some(discoverable)) = (
+        active_query_module.as_ref(),
+        discoverable_query_tools.as_ref(),
+    ) {
+        let invalid_tool_names = discoverable
+            .invalid_tool_names
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
         for query in module
             .module()
             .queries()
             .iter()
             .filter(|query| query.plan().secret_outputs().is_empty())
         {
-            // One query of a stored legacy module that cannot be named is
-            // skipped; it must not fail discovery of every other tool for every
-            // principal. Whether skipping is permitted is decided below.
             let Ok(query_name) = QueryOperationName::new(query.name()) else {
-                skipped_legacy_query_tools += 1;
-                continue;
+                // Already left out for its own tool name: nothing to authorize.
+                if invalid_tool_names.contains(query.name()) {
+                    continue;
+                }
+                let failure = lower_integrity_failure(&service, OPERATION);
+                return Err(finish_failure(&service, &context, &begun, failure).await);
             };
             raw_query_candidates.push((
                 query.name().to_owned(),
@@ -2014,20 +2037,24 @@ async fn discover_command_tools(
         }
     }
     let mut query_entries = Vec::new();
-    if let Some(module) = active_query_module.as_ref() {
-        let (groups, unbuildable) = generate_discoverable_mcp_tool_groups(module.module());
-        let (selected, skipped) = select_named_query_tools(
-            groups,
+    if let (Some(module), Some(discoverable)) =
+        (active_query_module.as_ref(), discoverable_query_tools)
+    {
+        let invalid_tool_names = discoverable.invalid_tool_names.len();
+        let selection = select_named_query_tools(
+            discoverable.groups,
             |generated| named_query_tool_descriptor(module, generated),
             |op_name| visible_query_ops.contains(op_name),
         );
+        // A validly named tool that cannot be described fails closed.
+        let Some((selected, lost_collisions)) = selection else {
+            let failure = lower_integrity_failure(&service, OPERATION);
+            return Err(finish_failure(&service, &context, &begun, failure).await);
+        };
         query_entries = selected;
-        skipped_legacy_query_tools += unbuildable + skipped;
-        if skipped_legacy_query_tools > 0 {
-            // Only a stored module that predates the MCP tool-name lint may
-            // carry tools discovery cannot expose. A module that passes the
-            // lint and still cannot be described is an integrity failure and
-            // fails closed, exactly as before.
+        if invalid_tool_names + lost_collisions > 0 {
+            // Both causes are tool-name lint violations, so the module must be
+            // a stored legacy one; anything else is an integrity failure.
             if !has_legacy_mcp_tool_names(module.module()) {
                 let failure = lower_integrity_failure(&service, OPERATION);
                 return Err(finish_failure(&service, &context, &begun, failure).await);
@@ -4376,8 +4403,8 @@ async fn finish_admission_failure(
 }
 
 /// Builds the service descriptor for one generated named-query tool, or `None`
-/// when that one legacy tool cannot be described (invalid name or a schema
-/// outside the descriptor bounds).
+/// when that tool cannot be described (an operation name or a schema outside
+/// the descriptor bounds, or a name the descriptor does not derive).
 fn named_query_tool_descriptor(
     module: &ValidatedQueryModule,
     generated: GeneratedMcpTool,
@@ -4403,51 +4430,52 @@ fn named_query_tool_descriptor(
 /// Selects one descriptor per canonical MCP tool name (`F-166`).
 ///
 /// `groups` holds, per tool name, every candidate query that maps to it. Each
-/// candidate is described before any principal-specific choice is made, so a
-/// candidate that cannot be described is skipped for every principal and a
-/// group is kept exactly when at least one of its candidates can be described.
-/// The number of returned entries therefore never depends on `is_visible`,
-/// which is the catalog-cardinality invariant discovery cursors rely on.
+/// candidate is described before any principal-specific choice is made, and a
+/// candidate that cannot be described makes the whole selection `None`: every
+/// candidate here has a valid tool name, so failing to describe one is an
+/// integrity failure, never a tolerated legacy name. The number of returned
+/// entries is therefore one per group and never depends on `is_visible`, which
+/// is the catalog-cardinality invariant discovery cursors rely on.
 ///
-/// Within a kept group the first candidate visible to the principal wins, so a
+/// Within a group the first candidate visible to the principal wins, so a
 /// principal authorized only for a colliding "losing" name still discovers its
 /// tool; with none visible the first candidate is returned marked invisible.
-/// The second value counts candidates that were skipped or lost a collision.
+/// The second value counts candidates that lost a name collision.
 fn select_named_query_tools<D>(
     groups: Vec<Vec<GeneratedMcpTool>>,
     mut describe: impl FnMut(GeneratedMcpTool) -> Option<(String, D)>,
     is_visible: impl Fn(&str) -> bool,
-) -> (Vec<(D, bool)>, usize) {
+) -> Option<(Vec<(D, bool)>, usize)> {
     let mut selected = Vec::with_capacity(groups.len());
-    let mut skipped = 0_usize;
+    let mut lost_collisions = 0_usize;
     for group in groups {
-        let candidates = group.len();
         let described = group
             .into_iter()
-            .filter_map(&mut describe)
-            .collect::<Vec<_>>();
+            .map(&mut describe)
+            .collect::<Option<Vec<_>>>()?;
         let authorized = described
             .iter()
             .position(|(operation, _)| is_visible(operation));
-        let kept = described.into_iter().nth(authorized.unwrap_or(0));
-        skipped += candidates - usize::from(kept.is_some());
-        if let Some((_, descriptor)) = kept {
+        lost_collisions += described.len().saturating_sub(1);
+        if let Some((_, descriptor)) = described.into_iter().nth(authorized.unwrap_or(0)) {
             selected.push((descriptor, authorized.is_some()));
         }
     }
-    (selected, skipped)
+    Some((selected, lost_collisions))
 }
 
 /// Most recently reported query-module identities with skipped legacy tools.
 const MAX_REPORTED_LEGACY_QUERY_MODULES: usize = 8;
 
-/// Reports that the active query module carries legacy tools discovery cannot
-/// expose, at most once per module identity while that identity stays among
-/// the last `MAX_REPORTED_LEGACY_QUERY_MODULES` reported by this service instance.
+/// Reports that the active query module carries legacy tools discovery leaves
+/// out for their tool name, at most once per module identity while that
+/// identity stays among the last `MAX_REPORTED_LEGACY_QUERY_MODULES` reported
+/// by this service instance.
 ///
-/// Skipping a stored legacy tool is tolerated behavior, repeated identically
-/// on every `tools/list`; counting each listing would bury real integrity
-/// failures under one known module.
+/// Skipping a badly named stored legacy tool is tolerated behavior, repeated
+/// identically on every `tools/list`. It has its own event so it is never
+/// counted as an integrity failure, and it is reported once so one known
+/// module cannot flood the counter.
 fn report_skipped_legacy_query_tools(
     service: &RiffDbServiceInner,
     module: riffdb_types::QueryModuleHash,
@@ -4471,9 +4499,7 @@ fn report_skipped_legacy_query_tools(
         service
             .providers
             .telemetry
-            .record(ServiceTelemetryEvent::InternalIntegrity {
-                operation: ServiceOperationV1::DiscoverCommandTools,
-            });
+            .record(ServiceTelemetryEvent::LegacyQueryToolsSkipped);
     }
 }
 
@@ -5265,7 +5291,7 @@ mod tests {
 
     // req: MCP-001, SEC-001
     #[test]
-    fn f166_undescribable_legacy_tool_is_skipped_identically_for_every_principal() {
+    fn f166_undescribable_tool_fails_selection_for_every_principal() {
         let groups = || {
             vec![
                 vec![
@@ -5276,12 +5302,6 @@ mod tests {
                 vec![generated_tool("legacy_ok", "ok")],
             ]
         };
-        // `listItem` and `broken` cannot be described (as when their descriptor
-        // or operation name is rejected); every other candidate can.
-        let describe = |tool: GeneratedMcpTool| {
-            (tool.operation_name != "listItem" && tool.operation_name != "broken")
-                .then(|| (tool.operation_name.clone(), tool.operation_name))
-        };
         let principals: [&[&str]; 5] = [
             &[],
             &["listItem"],
@@ -5290,21 +5310,29 @@ mod tests {
             &["listItem", "list_item", "ok", "broken"],
         ];
         for authorized in principals {
-            let (selected, skipped) =
-                select_named_query_tools(groups(), describe, |op| authorized.contains(&op));
-            // One entry per describable group, whatever the principal may see:
-            // the failed candidate never removes its group or fails discovery.
-            assert_eq!(
-                selected
-                    .iter()
-                    .map(|(operation, _)| operation.as_str())
-                    .collect::<Vec<_>>(),
-                ["list_item", "ok"],
-                "authorized: {authorized:?}"
-            );
-            assert_eq!(skipped, 2, "authorized: {authorized:?}");
-            assert_eq!(selected[0].1, authorized.contains(&"list_item"));
-            assert_eq!(selected[1].1, authorized.contains(&"ok"));
+            // A validly named tool that cannot be described is never skipped,
+            // alone in its group or as one side of a name collision, and
+            // whatever the principal may see.
+            for undescribable in ["broken", "listItem", "list_item"] {
+                let describe = |tool: GeneratedMcpTool| {
+                    (tool.operation_name != undescribable)
+                        .then(|| (tool.operation_name.clone(), tool.operation_name))
+                };
+                assert!(
+                    select_named_query_tools(groups(), describe, |op| authorized.contains(&op))
+                        .is_none(),
+                    "undescribable: {undescribable}, authorized: {authorized:?}"
+                );
+            }
+            // With every candidate describable only the collision loser is
+            // left out, identically for every principal.
+            let describe =
+                |tool: GeneratedMcpTool| Some((tool.operation_name.clone(), tool.operation_name));
+            let (selected, lost_collisions) =
+                select_named_query_tools(groups(), describe, |op| authorized.contains(&op))
+                    .expect("every candidate is describable");
+            assert_eq!(selected.len(), 3, "authorized: {authorized:?}");
+            assert_eq!(lost_collisions, 1, "authorized: {authorized:?}");
         }
     }
 
@@ -5320,7 +5348,9 @@ mod tests {
         let describe =
             |tool: GeneratedMcpTool| Some((tool.operation_name.clone(), tool.operation_name));
         let select = |authorized: &'static [&'static str]| {
-            select_named_query_tools(groups(), describe, |op| authorized.contains(&op)).0
+            select_named_query_tools(groups(), describe, |op| authorized.contains(&op))
+                .expect("every candidate is describable")
+                .0
         };
         assert_eq!(select(&["list_item"]), [("list_item".to_owned(), true)]);
         assert_eq!(select(&["listItem"]), [("listItem".to_owned(), true)]);

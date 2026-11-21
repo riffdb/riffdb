@@ -797,11 +797,17 @@ pub fn generate_mcp_tools(
 
 /// Generates discoverable read-only MCP query tools while skipping any legacy
 /// query whose derived MCP tool name is invalid or collides in snake_case
-/// (`F-166`), returning `(tools, skipped_count)` so one legacy module cannot
-/// break tool discovery for every principal.
-pub fn generate_discoverable_mcp_tools(module: &QueryModule) -> (Vec<GeneratedMcpTool>, usize) {
-    let (entries, skipped) = generate_discoverable_mcp_tools_prioritizing_visible(module, |_| true);
-    (entries.into_iter().map(|(tool, _)| tool).collect(), skipped)
+/// (`F-166`), returning `(tools, skipped_count)` so one badly named legacy query
+/// cannot break tool discovery for every principal.
+///
+/// A query whose derived tool name is valid but whose tool cannot be built is
+/// an error, never a skip.
+pub fn generate_discoverable_mcp_tools(
+    module: &QueryModule,
+) -> Result<(Vec<GeneratedMcpTool>, usize), McpToolGenerationError> {
+    let (entries, skipped) =
+        generate_discoverable_mcp_tools_prioritizing_visible(module, |_| true)?;
+    Ok((entries.into_iter().map(|(tool, _)| tool).collect(), skipped))
 }
 
 /// Whether a module violates the MCP tool-name lint that fresh compilation
@@ -820,22 +826,35 @@ pub fn has_legacy_mcp_tool_names(module: &QueryModule) -> bool {
     })
 }
 
-/// Generates every buildable read-only MCP query tool, grouped by canonical
-/// `snake_case` tool name (`F-166`).
+/// Read-only MCP query tools discovery may offer for one module (`F-166`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoverableMcpToolGroups {
+    /// Nonempty groups sorted by canonical `snake_case` tool name; each holds
+    /// the tool of every query deriving that name, in canonical module order.
+    pub groups: Vec<Vec<GeneratedMcpTool>>,
+    /// Source names of the queries left out because their own derived tool
+    /// name is invalid or reserved, in canonical module order.
+    pub invalid_tool_names: Vec<String>,
+}
+
+/// Generates every read-only MCP query tool, grouped by canonical `snake_case`
+/// tool name (`F-166`).
 ///
-/// Each returned group is nonempty, holds the tools of every legacy query that
-/// maps to the same tool name in canonical module order, and is sorted by that
-/// name. The second value counts queries left out because their derived tool
-/// name is invalid or their tool could not be built.
+/// The only query left out is one whose own derived tool name violates the
+/// tool-name lint; it is reported in
+/// [`DiscoverableMcpToolGroups::invalid_tool_names`]. A query whose name is
+/// valid but whose tool cannot be built is an error for the whole module: that
+/// is not a naming defect of a stored legacy module, and discovery fails closed
+/// on it.
 ///
-/// Both values depend only on the immutable `QueryModule`, never on a caller.
+/// The result depends only on the immutable `QueryModule`, never on a caller.
 /// Discovery relies on that: a group exists for every principal or for none, so
 /// catalog cardinality stays stable under a cursor.
 pub fn generate_discoverable_mcp_tool_groups(
     module: &QueryModule,
-) -> (Vec<Vec<GeneratedMcpTool>>, usize) {
+) -> Result<DiscoverableMcpToolGroups, McpToolGenerationError> {
     let mut groups: BTreeMap<String, Vec<GeneratedMcpTool>> = BTreeMap::new();
-    let mut skipped = 0usize;
+    let mut invalid_tool_names = Vec::new();
     let module_snake = snake(module.name().as_str());
     for query in module
         .queries()
@@ -844,15 +863,16 @@ pub fn generate_discoverable_mcp_tool_groups(
     {
         let name = format!("{}_{}", module_snake, snake(query.name()));
         if validate_generated_mcp_tool_name(&name).is_err() {
-            skipped += 1;
+            invalid_tool_names.push(query.name().to_owned());
             continue;
         }
-        match build_single_query_mcp_tool(module, query, name.clone()) {
-            Ok(tool) => groups.entry(name).or_default().push(tool),
-            Err(_) => skipped += 1,
-        }
+        let tool = build_single_query_mcp_tool(module, query, name.clone())?;
+        groups.entry(name).or_default().push(tool);
     }
-    (groups.into_values().collect(), skipped)
+    Ok(DiscoverableMcpToolGroups {
+        groups: groups.into_values().collect(),
+        invalid_tool_names,
+    })
 }
 
 /// Generates discoverable read-only MCP query tools grouped by canonical
@@ -863,15 +883,21 @@ pub fn generate_discoverable_mcp_tool_groups(
 /// number of returned entries depends only on the immutable `QueryModule`
 /// (preserving cursor pagination stability across mid-pagination revocations)
 /// while guaranteeing that a principal authorized only for the losing colliding
-/// legacy query name still discovers their authorized tool.
+/// legacy query name still discovers their authorized tool. The count covers
+/// queries whose own derived tool name is invalid and queries that lost a name
+/// collision; a tool that cannot be built for any other reason is an error.
 pub fn generate_discoverable_mcp_tools_prioritizing_visible<F>(
     module: &QueryModule,
     mut is_visible: F,
-) -> (Vec<(GeneratedMcpTool, bool)>, usize)
+) -> Result<(Vec<(GeneratedMcpTool, bool)>, usize), McpToolGenerationError>
 where
     F: FnMut(&str) -> bool,
 {
-    let (groups, mut skipped) = generate_discoverable_mcp_tool_groups(module);
+    let DiscoverableMcpToolGroups {
+        groups,
+        invalid_tool_names,
+    } = generate_discoverable_mcp_tool_groups(module)?;
+    let mut skipped = invalid_tool_names.len();
     let mut tools = Vec::with_capacity(groups.len());
     for candidates in groups {
         skipped += candidates.len().saturating_sub(1);
@@ -886,7 +912,7 @@ where
             tools.push((tool, authorized.is_some()));
         }
     }
-    (tools, skipped)
+    Ok((tools, skipped))
 }
 
 /// Generates SDK-only query registry entries excluded from MCP invocation.
@@ -7349,7 +7375,8 @@ mod tests {
 
         // Principal authorized ONLY for the losing colliding name `list_item` MUST see it!
         let (only_b, skipped_b) =
-            generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |op| op == "list_item");
+            generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |op| op == "list_item")
+                .expect("legacy tools build");
         assert_eq!(skipped_b, 1);
         assert_eq!(only_b.len(), 1);
         assert_eq!(only_b[0].0.operation_name, "list_item");
@@ -7357,7 +7384,8 @@ mod tests {
 
         // Principal authorized ONLY for `listItem` sees `listItem`.
         let (only_a, skipped_a) =
-            generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |op| op == "listItem");
+            generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |op| op == "listItem")
+                .expect("legacy tools build");
         assert_eq!(skipped_a, 1);
         assert_eq!(only_a.len(), 1);
         assert_eq!(only_a[0].0.operation_name, "listItem");
@@ -7365,7 +7393,8 @@ mod tests {
 
         // Principal authorized for NEITHER keeps invariant cardinality (`len == 1, visible == false`).
         let (none, skipped_none) =
-            generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |_| false);
+            generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |_| false)
+                .expect("legacy tools build");
         assert_eq!(skipped_none, 1);
         assert_eq!(none.len(), 1);
         assert!(!none[0].1);

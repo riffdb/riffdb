@@ -33,7 +33,8 @@ const SERVICE_CURSOR_EVICTED_OFFSET: usize = SERVICE_STREAM_OFFSET + 1;
 const SERVICE_READ_RETRY_ATTEMPT_OFFSET: usize = SERVICE_CURSOR_EVICTED_OFFSET + 1;
 const SERVICE_READ_RETRY_EXHAUSTED_OFFSET: usize = SERVICE_READ_RETRY_ATTEMPT_OFFSET + 1;
 const CAPACITY_REJECTION_STAGE_COUNT: usize = CapacityRejectionStage::ALL.len();
-const SERVICE_CAPACITY_REJECTED_OFFSET: usize = SERVICE_READ_RETRY_EXHAUSTED_OFFSET + 1;
+const SERVICE_LEGACY_QUERY_TOOLS_SKIPPED_OFFSET: usize = SERVICE_READ_RETRY_EXHAUSTED_OFFSET + 1;
+const SERVICE_CAPACITY_REJECTED_OFFSET: usize = SERVICE_LEGACY_QUERY_TOOLS_SKIPPED_OFFSET + 1;
 const SERVICE_TERMINAL_OFFSET: usize =
     SERVICE_CAPACITY_REJECTED_OFFSET + CAPACITY_REJECTION_STAGE_COUNT;
 const AUTH_REJECTION_OFFSET: usize = SERVICE_TERMINAL_OFFSET + SERVICE_TERMINAL_COUNT;
@@ -488,6 +489,9 @@ pub enum MetricKey {
     ServiceReadRetryAttempt,
     /// Internal read retry budget was exhausted.
     ServiceReadRetryExhausted,
+    /// Discovery left out stored legacy query tools whose derived name is
+    /// invalid or collides.
+    ServiceLegacyQueryToolsSkipped,
     /// Command capacity admission rejected a request before accept.
     ServiceCapacityRejected(CapacityRejectionStage),
     /// One API-neutral operation reached a closed caller-visible disposition.
@@ -534,6 +538,7 @@ impl MetricKey {
             Self::ServiceStreamClosedByPolicy => SERVICE_STREAM_OFFSET,
             Self::ServiceCursorEvicted => SERVICE_CURSOR_EVICTED_OFFSET,
             Self::ServiceReadRetryAttempt => SERVICE_READ_RETRY_ATTEMPT_OFFSET,
+            Self::ServiceLegacyQueryToolsSkipped => SERVICE_LEGACY_QUERY_TOOLS_SKIPPED_OFFSET,
             Self::ServiceReadRetryExhausted => SERVICE_READ_RETRY_EXHAUSTED_OFFSET,
             Self::ServiceCapacityRejected(stage) => {
                 SERVICE_CAPACITY_REJECTED_OFFSET + capacity_rejection_stage_index(stage)
@@ -640,6 +645,17 @@ impl MetricKey {
                     Some(MetricLabel {
                         key: "kind",
                         value: "read_retry_exhausted",
+                    }),
+                    None,
+                ],
+                value,
+            },
+            Self::ServiceLegacyQueryToolsSkipped => MetricSample {
+                name: "riffdb_service_events_total",
+                labels: [
+                    Some(MetricLabel {
+                        key: "kind",
+                        value: "legacy_query_tools_skipped",
                     }),
                     None,
                 ],
@@ -1414,6 +1430,7 @@ fn metric_keys() -> Vec<MetricKey> {
     keys.push(MetricKey::ServiceCursorEvicted);
     keys.push(MetricKey::ServiceReadRetryAttempt);
     keys.push(MetricKey::ServiceReadRetryExhausted);
+    keys.push(MetricKey::ServiceLegacyQueryToolsSkipped);
     keys.extend(
         CapacityRejectionStage::ALL
             .into_iter()

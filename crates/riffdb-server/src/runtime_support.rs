@@ -499,6 +499,9 @@ impl ServiceTelemetry for ProductionServiceTelemetry {
             // counter surface does not expose stage labels.
             ServiceTelemetryEvent::ReadPipelineStageCompleted { .. }
             | ServiceTelemetryEvent::WriteServiceStageCompleted { .. } => return,
+            // A tolerated legacy tool-name skip is counted on Observability
+            // only; this snapshot has no slot for it.
+            ServiceTelemetryEvent::LegacyQueryToolsSkipped => return,
         };
         saturating_increment(counter);
     }

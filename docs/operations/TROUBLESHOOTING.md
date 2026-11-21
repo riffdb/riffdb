@@ -161,6 +161,17 @@ Then check:
 or unauthorized; the server deliberately does not disclose which to an
 untrusted caller.
 
+A query module deployed before query tool names were checked can hold a query
+whose generated tool name is invalid, reserved, or the same as another query's
+in `snake_case`. Discovery leaves out such a tool for every caller (of two
+queries sharing a name, each caller sees the one it is authorized for) and keeps
+listing everything else. The server counts this once per module per process in
+`riffdb_service_events_total{kind="legacy_query_tools_skipped"}`. Recompile and
+redeploy the module to restore the tool; current compilation rejects those
+names. A query tool that cannot be generated for any other reason is not left
+out: discovery fails with an internal error and the server reports an integrity
+failure.
+
 ## Application check reports stale artifacts
 
 Run the explicit sequence from the application repository:

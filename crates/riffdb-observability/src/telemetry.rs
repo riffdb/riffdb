@@ -781,6 +781,13 @@ impl ServiceTelemetry for Observability {
                 self.metrics.increment(MetricKey::ServiceReadRetryExhausted);
                 return;
             }
+            ServiceTelemetryEvent::LegacyQueryToolsSkipped => {
+                // Tolerated, known behavior of a stored module: an aggregate
+                // counter only, never an integrity trace or incident.
+                self.metrics
+                    .increment(MetricKey::ServiceLegacyQueryToolsSkipped);
+                return;
+            }
             ServiceTelemetryEvent::CapacityRejected { stage, .. } => {
                 // Stage-only aggregate counter (bounded cardinality). There is
                 // no operation-level capacity metric: ServiceOperationTerminal

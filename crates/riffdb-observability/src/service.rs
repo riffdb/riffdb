@@ -211,6 +211,10 @@ pub enum ServiceTelemetryEvent {
     },
     /// A post-establishment stream was closed at a current-policy safe point.
     StreamClosedByPolicy,
+    /// Tool discovery left out query tools of one stored legacy query module
+    /// because their derived MCP tool name is invalid or collides. Reported
+    /// once per module per service instance; carries no module or query name.
+    LegacyQueryToolsSkipped,
     /// Command capacity admission rejected the request before accept.
     CapacityRejected {
         /// Closed service operation.

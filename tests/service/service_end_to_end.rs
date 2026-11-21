@@ -3000,31 +3000,63 @@ fn service_harness_explicit_sync_durability_reports_synchronous_completion() {
 }
 
 /// Builds a stored legacy query module of `GetBudget`-shaped queries.
-///
-/// Fresh compilation enforces the MCP tool-name lint, so each query is compiled
-/// alone under `compiled_module_name` and the canonical query records are
-/// joined under one header, optionally renamed to `stored_module_name` (same
-/// length). `ValidatedQueryModule::from_stored` then accepts the bytes the way
-/// a server loads a module deployed before the lint existed.
 fn stored_legacy_budget_module(
     validated: &riffdb_catalog::ValidatedContractBundle,
     compiled_module_name: &str,
     stored_module_name: &str,
     query_names: &[&str],
 ) -> riffdb_catalog::ValidatedQueryModule {
+    let queries = query_names
+        .iter()
+        .map(|name| (*name, 1))
+        .collect::<Vec<_>>();
+    stored_legacy_budget_module_returning(
+        validated,
+        compiled_module_name,
+        stored_module_name,
+        &queries,
+    )
+}
+
+/// Builds a stored legacy query module of `GetBudget`-shaped queries, each
+/// returning the budget record the given number of times.
+///
+/// Fresh compilation enforces the MCP tool-name lint, so each query is compiled
+/// alone under `compiled_module_name` and the canonical query records are
+/// joined under one header, optionally renamed to `stored_module_name`.
+/// `ValidatedQueryModule::from_stored` then accepts the bytes the way a server
+/// loads a module deployed before the lint existed.
+fn stored_legacy_budget_module_returning(
+    validated: &riffdb_catalog::ValidatedContractBundle,
+    compiled_module_name: &str,
+    stored_module_name: &str,
+    queries: &[(&str, usize)],
+) -> riffdb_catalog::ValidatedQueryModule {
     use riffdb_query_module::{
         NamedQuerySource, QueryModule, QueryModuleCandidate, QueryModuleName, QueryModuleVersion,
     };
 
-    assert_eq!(compiled_module_name.len(), stored_module_name.len());
-    let single = |name: &str| {
+    let single = |name: &str, copies: usize| {
+        let returned = if copies == 1 {
+            "budget: budget { organization_id fiscal_year }".to_owned()
+        } else {
+            (0..copies)
+                .map(|copy| {
+                    format!(
+                        "budget_{copy:04}: budget {{ organization_id fiscal_year \
+                         approved_amount allocated_amount updated_at }}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let source = format!(
             r#"
 query {name}($organization_id: Budget.organization_id, $fiscal_year: Budget.fiscal_year) {{
     one budget from Budget
         where organization_id == $organization_id && fiscal_year == $fiscal_year
         else NotFound
-    return Found {{ budget: budget {{ organization_id fiscal_year }} }}
+    return Found {{ {returned} }}
     outcomes Found | NotFound
 }}
 "#
@@ -3040,16 +3072,12 @@ query {name}($organization_id: Budget.organization_id, $fiscal_year: Budget.fisc
             .canonical_bytes()
             .to_vec();
         // `<count: u32 BE = 1><name length: u32 BE><name>` opens the query list.
-        let mut marker = vec![
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            u8::try_from(name.len()).expect("short"),
-        ];
+        let mut marker = vec![0, 0, 0, 1];
+        marker.extend_from_slice(
+            &u32::try_from(name.len())
+                .expect("bounded name")
+                .to_be_bytes(),
+        );
         marker.extend_from_slice(name.as_bytes());
         let header_len = bytes
             .windows(marker.len())
@@ -3057,18 +3085,29 @@ query {name}($organization_id: Budget.organization_id, $fiscal_year: Budget.fisc
             .expect("query list marker");
         (bytes, header_len)
     };
-    let records = query_names
+    let records = queries
         .iter()
-        .map(|name| single(name))
+        .map(|(name, copies)| single(name, *copies))
         .collect::<Vec<_>>();
     let (first, header_len) = &records[0];
-    let mut stored = first[..*header_len].to_vec();
-    let name_at = stored
-        .windows(compiled_module_name.len())
-        .position(|window| window == compiled_module_name.as_bytes())
+    // The header carries the module name as `<length: u32 BE><name>`.
+    let length_prefixed = |name: &str| {
+        let mut bytes = u32::try_from(name.len())
+            .expect("bounded name")
+            .to_be_bytes()
+            .to_vec();
+        bytes.extend_from_slice(name.as_bytes());
+        bytes
+    };
+    let compiled_name = length_prefixed(compiled_module_name);
+    let header = &first[..*header_len];
+    let name_at = header
+        .windows(compiled_name.len())
+        .position(|window| window == compiled_name.as_slice())
         .expect("module name in header");
-    stored[name_at..name_at + stored_module_name.len()]
-        .copy_from_slice(stored_module_name.as_bytes());
+    let mut stored = header[..name_at].to_vec();
+    stored.extend_from_slice(&length_prefixed(stored_module_name));
+    stored.extend_from_slice(&header[name_at + compiled_name.len()..]);
     stored.extend_from_slice(&u32::try_from(records.len()).expect("count").to_be_bytes());
     for (bytes, header_len) in &records {
         stored.extend_from_slice(&bytes[header_len + 4..]);
@@ -3235,3 +3274,211 @@ fn f166_discovery_skips_undescribable_legacy_tools_and_resolves_collisions_per_p
         );
     });
 }
+
+/// A query whose derived MCP tool name fits the 128-byte tool-name bound under
+/// the two-byte module name it is compiled with (`lg_get_budget_...`, 125
+/// bytes) and exceeds it under the stored module name `legacy` (129 bytes):
+/// the one way a single query of an otherwise valid module violates the lint
+/// on its own.
+fn overlong_legacy_query_name() -> String {
+    format!("Get{}", "Budget".repeat(17))
+}
+
+/// A stored legacy module whose only defects are tool names: one query whose
+/// own derived name is too long, next to one that is fine.
+fn badly_named_legacy_budget_module(
+    validated: &riffdb_catalog::ValidatedContractBundle,
+) -> riffdb_catalog::ValidatedQueryModule {
+    let overlong = overlong_legacy_query_name();
+    stored_legacy_budget_module_returning(
+        validated,
+        "lg",
+        "legacy",
+        &[("GetBudget", 1), (overlong.as_str(), 1)],
+    )
+}
+
+fn discovery_harness_recording_telemetry(
+    validated: &riffdb_catalog::ValidatedContractBundle,
+    module: riffdb_catalog::ValidatedQueryModule,
+    authorized_queries: &[&str],
+) -> (ServiceHarness, std::sync::Arc<support::HarnessTelemetry>) {
+    use std::sync::Arc;
+
+    use riffdb_service::{QueryModuleReadPort, ServiceTelemetry};
+    use riffdb_types::{CapabilityPermissionV1, QueryOperationName};
+    use support::{EmptyQueryExecutor, FixedQueryModulePort, HarnessTelemetry};
+
+    let permissions = authorized_queries
+        .iter()
+        .map(|name| {
+            CapabilityPermissionV1::ExecuteNamedQuery(
+                validated.lineage().clone(),
+                module.identity(),
+                QueryOperationName::new(*name).expect("query name"),
+            )
+        })
+        .collect();
+    let telemetry = Arc::new(HarnessTelemetry::default());
+    let harness = ServiceHarness::operations_with_read_stage_telemetry(
+        Arc::clone(&telemetry) as Arc<dyn ServiceTelemetry>,
+        Arc::new(EmptyQueryExecutor),
+        Arc::new(FixedQueryModulePort::new(module)) as Arc<dyn QueryModuleReadPort>,
+        permissions,
+    );
+    (harness, telemetry)
+}
+
+fn count_events(
+    telemetry: &support::HarnessTelemetry,
+    matches: impl Fn(&ServiceTelemetryEvent) -> bool,
+) -> usize {
+    telemetry
+        .events()
+        .iter()
+        .filter(|event| matches(event))
+        .count()
+}
+
+// req: MCP-001, SEC-001
+#[test]
+fn f166_discovery_skips_only_badly_named_legacy_tools_and_reports_them_once() {
+    run_async(async move {
+        let seed = ServiceHarness::operations();
+        let validated = seed.active_validated_bundle();
+        let overlong = overlong_legacy_query_name();
+        // One query whose own tool name is invalid; two queries that collide.
+        let cases = [
+            (
+                badly_named_legacy_budget_module(&validated),
+                vec!["GetBudget", overlong.as_str()],
+                ("legacy_get_budget", "GetBudget"),
+            ),
+            (
+                stored_legacy_budget_module(
+                    &validated,
+                    "legacy",
+                    "legacy",
+                    &["getBudget", "get_budget"],
+                ),
+                vec!["get_budget"],
+                ("legacy_get_budget", "get_budget"),
+            ),
+        ];
+        for (module, authorized, expected) in cases {
+            let (harness, telemetry) =
+                discovery_harness_recording_telemetry(&validated, module, &authorized);
+            for request_seed in [0xB1, 0xB2, 0xB3] {
+                let (context, _cancellation) = harness.context(request_seed);
+                let tools = harness
+                    .service
+                    .discover_command_tools(context, DiscoverCommandToolsRequest::default())
+                    .await
+                    .expect("a badly named legacy query tool must not fail discovery");
+                let DiscoverCommandToolsResultRef::Page { page, .. } = tools.result() else {
+                    panic!("default command discovery must return a full page");
+                };
+                // Only the badly named tool is left out: commands and the well
+                // named query of the same module are still discovered.
+                assert!(page.items().iter().any(|item| matches!(
+                    item,
+                    riffdb_service::CommandToolDiscoveryItem::Command(_)
+                )));
+                let queries = page
+                    .items()
+                    .iter()
+                    .filter_map(|item| match item {
+                        riffdb_service::CommandToolDiscoveryItem::NamedQuery(query) => {
+                            Some((query.name(), query.source_query().as_str()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(queries, [expected]);
+            }
+            assert_eq!(
+                count_events(&telemetry, |event| matches!(
+                    event,
+                    ServiceTelemetryEvent::LegacyQueryToolsSkipped
+                )),
+                1,
+                "the skip is reported once per module per service instance"
+            );
+            assert_eq!(
+                count_events(&telemetry, |event| matches!(
+                    event,
+                    ServiceTelemetryEvent::InternalIntegrity { .. }
+                )),
+                0,
+                "a tolerated legacy tool-name skip is not an integrity failure"
+            );
+        }
+    });
+}
+
+// req: MCP-001, SEC-001
+#[test]
+fn f166_discovery_fails_closed_when_a_legacy_module_carries_a_tool_broken_for_another_reason() {
+    run_async(async move {
+        let seed = ServiceHarness::operations();
+        let validated = seed.active_validated_bundle();
+        // `WideBudget` has a valid tool name but a result schema beyond the
+        // 65,536-byte tool schema bound, so its tool cannot be built. The
+        // overlong query next to it makes the module a legacy one.
+        let overlong = overlong_legacy_query_name();
+        let module = stored_legacy_budget_module_returning(
+            &validated,
+            "lg",
+            "legacy",
+            &[
+                ("GetBudget", 1),
+                (overlong.as_str(), 1),
+                ("WideBudget", WIDE_BUDGET_COPIES),
+            ],
+        );
+        let generated = riffdb_query_module::generate_discoverable_mcp_tool_groups(module.module());
+        assert!(
+            generated.is_err(),
+            "the wide query's tool must be unbuildable for a reason other than its name: {:?}",
+            generated.map(|tools| tools
+                .groups
+                .iter()
+                .flatten()
+                .map(|tool| (tool.name.clone(), tool.result_schema.len()))
+                .collect::<Vec<_>>())
+        );
+        let (harness, telemetry) =
+            discovery_harness_recording_telemetry(&validated, module, &["GetBudget"]);
+        let (context, _cancellation) = harness.context(0xC1);
+        let failure = harness
+            .service
+            .discover_command_tools(context, DiscoverCommandToolsRequest::default())
+            .await
+            .expect_err("a tool broken for a reason other than its name must fail discovery");
+        assert_eq!(
+            failure.public_error().map(riffdb_errors::PublicError::kind),
+            Some(PublicErrorKind::InternalDefect)
+        );
+        assert_eq!(
+            count_events(&telemetry, |event| matches!(
+                event,
+                ServiceTelemetryEvent::InternalIntegrity {
+                    operation: ServiceOperationV1::DiscoverCommandTools
+                }
+            )),
+            1
+        );
+        assert_eq!(
+            count_events(&telemetry, |event| matches!(
+                event,
+                ServiceTelemetryEvent::LegacyQueryToolsSkipped
+            )),
+            0,
+            "a failed discovery reports no tolerated skip"
+        );
+    });
+}
+
+/// Returned copies of the budget record that push one query's result schema
+/// past the 65,536-byte MCP tool schema bound.
+const WIDE_BUDGET_COPIES: usize = 200;

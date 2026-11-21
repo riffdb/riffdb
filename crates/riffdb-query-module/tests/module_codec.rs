@@ -952,8 +952,12 @@ fn f166_prioritizing_visible_selects_authorized_colliding_query_before_snake_cas
     assert!(generate_mcp_tools(&legacy).is_err());
 
     // Both colliding queries are built, in one group, independent of any caller.
-    let (groups, unbuildable) = riffdb_query_module::generate_discoverable_mcp_tool_groups(&legacy);
-    assert_eq!(unbuildable, 0);
+    let riffdb_query_module::DiscoverableMcpToolGroups {
+        groups,
+        invalid_tool_names,
+    } = riffdb_query_module::generate_discoverable_mcp_tool_groups(&legacy)
+        .expect("every validly named legacy tool builds");
+    assert_eq!(invalid_tool_names, Vec::<String>::new());
     assert_eq!(groups.len(), 1);
     assert_eq!(
         groups[0]
@@ -970,6 +974,7 @@ fn f166_prioritizing_visible_selects_authorized_colliding_query_before_snake_cas
         riffdb_query_module::generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |op| {
             authorized.contains(&op)
         })
+        .expect("every validly named legacy tool builds")
     };
     // A principal authorized ONLY for the losing name discovers that operation.
     let (only_loser, skipped) = select(&["list_item"]);
@@ -1016,7 +1021,8 @@ fn f166_non_colliding_module_keeps_cardinality_and_marks_unauthorized_tools_invi
     let (only_page, skipped) =
         riffdb_query_module::generate_discoverable_mcp_tools_prioritizing_visible(&module, |op| {
             op == "TicketPage"
-        });
+        })
+        .expect("current module tools build");
     assert_eq!(skipped, 0);
     assert_eq!(only_page.len(), 2, "catalog cardinality stays invariant");
     assert!(
