@@ -9,6 +9,10 @@
 //! the sidecar. Every assertion on the projection itself is made through the
 //! public API; the fixture's evidence file only says which reads and
 //! validation results the worker went through.
+//!
+//! A follower runs no projection worker; it replays and validates its local
+//! projection generations once, at start-up. The last case covers a follower
+//! that received a retention prune through replication.
 #[allow(dead_code)]
 #[path = "replication_follower/support.rs"]
 mod support;
@@ -215,6 +219,13 @@ async fn bootstrap(profile: Profile) -> (Database, ChildProcessController, CallM
     let (_, admin, _) = seed_primary(&database.fixture.database("primary"));
     let process = database.start(None);
     let mut client = database.fixture.client("primary").await;
+    let writer = deploy_and_authorize(&mut client, &admin).await;
+    (database, process, writer)
+}
+
+/// Deploys the contract, creates the writer capability, and commits the one
+/// budget the allocations draw on.
+async fn deploy_and_authorize(client: &mut RiffDbClient, admin: &CallMetadata) -> CallMetadata {
     let deployed = client
         .deploy_contract(
             v1::DeployContractRequest {
@@ -222,7 +233,7 @@ async fn bootstrap(profile: Profile) -> (Database, ChildProcessController, CallM
                 source: CONTRACT.into(),
                 ..Default::default()
             },
-            &admin,
+            admin,
         )
         .await
         .unwrap();
@@ -268,7 +279,7 @@ async fn bootstrap(profile: Profile) -> (Database, ChildProcessController, CallM
                     ..Default::default()
                 }),
             },
-            &admin,
+            admin,
         )
         .await
         .unwrap();
@@ -293,7 +304,7 @@ async fn bootstrap(profile: Profile) -> (Database, ChildProcessController, CallM
         .await
         .unwrap();
     assert_eq!(created.response().commit_sequence, 1);
-    (database, process, writer)
+    writer
 }
 
 /// Commits one command that emits no event; returns its commit sequence.
@@ -728,4 +739,110 @@ async fn standard_sidecar_behind_the_retention_watermark_reaches_invalid_without
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hardened_sidecar_behind_the_retention_watermark_reaches_invalid_without_deferring() {
     sidecar_behind_the_retention_watermark(Profile::Hardened).await;
+}
+
+/// Waits until the follower has durably applied through `sequence`.
+async fn follower_applied(reader: &mut RiffDbClient, admin: &CallMetadata, sequence: u64) {
+    let started = Instant::now();
+    loop {
+        let stats = reader
+            .stats(
+                v1::StatsRequest {
+                    request_id: request_id(),
+                },
+                admin,
+            )
+            .await
+            .unwrap();
+        if stats
+            .last_commit_sequence
+            .is_some_and(|applied| applied >= sequence)
+        {
+            return;
+        }
+        assert!(
+            started.elapsed() < TIMEOUT,
+            "follower stopped at {:?}",
+            stats.last_commit_sequence
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The primary prunes while a follower is attached, and the prune reaches the
+/// follower as an ordinary changelog transaction: its watermark advances with
+/// no local retention step and no local recovery checkpoint. The follower
+/// must still restart, and must not hold its projection Invalid.
+///
+/// Only the Hardened profile runs here. A Standard primary must first commit
+/// about 10,000 commands to seal an extent, and a follower's first start over
+/// them takes well over the harness's start-up bound in a debug build; run by
+/// hand it ends in the same refusal.
+async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
+    let database = Database {
+        fixture: Fixture::new(),
+        profile,
+    };
+    let fixture = &database.fixture;
+    let mut process = database.start(None);
+    stop(&mut process);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    let mut primary = database.start(None);
+    let mut client = fixture.client("primary").await;
+    let token = support::create_replication_capability(&mut client, &admin).await;
+    fixture.configure_follower(lineage, &token);
+    let writer = deploy_and_authorize(&mut client, &admin).await;
+    database.commit_prunable_prefix(&mut client, &writer).await;
+    let head = allocate_all(&mut client, &writer).await;
+    served_at(&mut client, &writer, head, 1).await;
+
+    let mut follower = fixture.start("follower", Some("follower"));
+    let mut reader = fixture.client("follower").await;
+    follower_applied(&mut reader, &admin, head).await;
+
+    // Prune on the primary with the follower attached and acknowledged, then
+    // commit once more: the follower applies the prune before that commit.
+    drop(client);
+    stop(&mut primary);
+    let mut primary = database.start(Some("1:256"));
+    let mut client = fixture.client("primary").await;
+    database.validation_settled().await;
+    let watermark = advanced_through(&database.evidence()[0]);
+    let next = allocate(&mut client, &writer, ALLOCATIONS).await;
+    assert_eq!(next, head + 1);
+    follower_applied(&mut reader, &admin, next).await;
+    drop(reader);
+    stop(&mut follower);
+    assert_eq!(
+        riffdb_storage_redb::RedbOfflineRetention::bind(fixture.database("follower"))
+            .status()
+            .map(|status| status.watermark_sequence)
+            .ok(),
+        Some(watermark),
+        "the prune was not replicated"
+    );
+
+    let mut follower = fixture.spawn("follower", Some("follower"));
+    let readiness = follower.wait_for_readiness("riffdbd-", TIMEOUT).unwrap();
+    assert!(
+        readiness.starts_with("riffdbd-ready-v1\t"),
+        "the follower refused to restart after a replicated prune: {readiness}"
+    );
+    let mut reader = fixture.client("follower").await;
+    let last = allocate(&mut client, &writer, ALLOCATIONS + 1).await;
+    follower_applied(&mut reader, &admin, last).await;
+    assert_ne!(
+        status(&mut reader, &writer).await.lifecycle,
+        v1::ProjectionLifecycle::Invalid as i32
+    );
+    drop(reader);
+    drop(client);
+    stop(&mut follower);
+    stop(&mut primary);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "known defect: follower start-up validates each projection by full replay with no recovery checkpoint, meets the replicated watermark as HistoryPruned, and refuses to start (CorruptHistory)"]
+async fn hardened_follower_restarts_after_a_replicated_retention_prune() {
+    follower_restarts_after_a_replicated_prune(Profile::Hardened).await;
 }
