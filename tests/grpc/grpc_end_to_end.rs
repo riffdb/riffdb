@@ -3919,23 +3919,32 @@ async fn concurrent_named_queries_preserve_carrier_response_across_cache_races()
 
     clear_client_query_wire_caches_for_test();
     clear_raised_query_caches_for_test();
-    let decode_rendezvous = Arc::new((Mutex::new(Vec::<u32>::new()), Condvar::new()));
+    // The decode hook parks the calling thread until the other racer has also
+    // decoded. Each racer therefore owns a dedicated OS thread and a
+    // current-thread runtime that also drives its connection: parking a
+    // worker of the shared runtime strands whatever that worker has queued
+    // (the other racer's response among them), so the second decoder could
+    // only run once the first gave up waiting.
+    #[derive(Default)]
+    struct DecodeRendezvous {
+        wire_ids: Vec<u32>,
+        racer_returned: bool,
+    }
+    let decode_rendezvous = Arc::new((Mutex::new(DecodeRendezvous::default()), Condvar::new()));
     let decode_rendezvous_hook = Arc::clone(&decode_rendezvous);
     install_client_query_wire_decode_hook_for_test(Some(Arc::new(move |_wire_hash, wire_id| {
         let (lock, cvar) = &*decode_rendezvous_hook;
-        let mut seen = lock.lock().expect("decode rendezvous lock");
-        seen.push(wire_id);
-        if seen.len() >= 2 {
-            cvar.notify_all();
-        } else {
-            let (_guard, timeout) = cvar
-                .wait_timeout_while(seen, Duration::from_secs(5), |ids| ids.len() < 2)
-                .expect("decode rendezvous wait");
-            assert!(
-                !timeout.timed_out(),
-                "timed out waiting for second concurrent decoder in duplicate-insertion schedule"
-            );
-        }
+        let Ok(mut state) = lock.lock() else {
+            return;
+        };
+        state.wire_ids.push(wire_id);
+        cvar.notify_all();
+        // A racer returns only after its own decode, which needs both IDs.
+        // One that returned while a single ID is recorded never decoded, so
+        // the waiter is released and the two-decoder assertion below fails.
+        let _released = cvar.wait_while(state, |state| {
+            state.wire_ids.len() < 2 && !state.racer_returned
+        });
     })));
     install_before_raise_query_result_hook_for_test(Some(Arc::new(move |encoding| {
         if encoding < 0 {
@@ -3944,34 +3953,56 @@ async fn concurrent_named_queries_preserve_carrier_response_across_cache_races()
         }
     })));
 
-    let q1_a = query
-        .clone()
-        .with_options(QueryOptions::new().read_after_commit(1))
-        .expect("query head 1 a");
-    let q1_b = query
-        .clone()
-        .with_options(QueryOptions::new().read_after_commit(1))
-        .expect("query head 1 b");
-    let meta_a = metadata.clone();
-    let meta_b = metadata.clone();
-    let mut race_client_a = client_a.clone();
-    let mut race_client_b = client_b.clone();
-    let (res_a, res_b) = tokio::join!(
-        tokio::spawn(async move { race_client_a.execute_named_query(q1_a, &meta_a).await }),
-        tokio::spawn(async move { race_client_b.execute_named_query(q1_b, &meta_b).await }),
-    );
+    let race_endpoint =
+        Endpoint::from_shared(format!("http://{address}")).expect("valid loopback endpoint");
+    let spawn_racer = |name: &'static str| {
+        let (result_sender, result_receiver) = oneshot::channel();
+        let endpoint = race_endpoint.clone();
+        let metadata = metadata.clone();
+        let rendezvous = Arc::clone(&decode_rendezvous);
+        let racer_query = query
+            .clone()
+            .with_options(QueryOptions::new().read_after_commit(1))
+            .expect("query head 1");
+        let thread = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("racer runtime");
+                let result = runtime.block_on(async move {
+                    let mut client = StableApplicationClient::connect(endpoint).await?;
+                    client.execute_named_query(racer_query, &metadata).await
+                });
+                let (lock, cvar) = &*rendezvous;
+                if let Ok(mut state) = lock.lock() {
+                    state.racer_returned = true;
+                }
+                cvar.notify_all();
+                let _ = result_sender.send(result);
+            })
+            .expect("spawn racer thread");
+        (thread, result_receiver)
+    };
+    let (thread_a, receiver_a) = spawn_racer("carrier-racer-a");
+    let (thread_b, receiver_b) = spawn_racer("carrier-racer-b");
+    let (res_a, res_b) = tokio::join!(receiver_a, receiver_b);
+    thread_a.join().expect("racer a thread");
+    thread_b.join().expect("racer b thread");
     let res_a = res_a
-        .expect("race task a join")
+        .expect("racer a reports its result")
         .expect("duplicate-insertion race query a must succeed");
     let res_b = res_b
-        .expect("race task b join")
+        .expect("racer b reports its result")
         .expect("duplicate-insertion race query b must succeed");
     assert_eq!(res_a.application_head, 1);
     assert_eq!(res_a.outcome, "Ok");
     assert!(!res_a.fields.is_empty());
     assert_eq!(res_b, res_a);
     {
-        let allocated_ids = decode_rendezvous.0.lock().expect("decode rendezvous lock");
+        let state = decode_rendezvous.0.lock().expect("decode rendezvous lock");
+        let allocated_ids = &state.wire_ids;
         assert_eq!(
             allocated_ids.len(),
             2,
