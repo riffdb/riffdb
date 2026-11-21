@@ -1292,6 +1292,31 @@ pub(crate) enum FollowerCutoverStep {
 type FollowerCutoverObserver<'a> =
     &'a mut dyn FnMut(FollowerCutoverStep) -> Result<(), StorageError>;
 
+/// The observer of the production publish and resume entry points.
+///
+/// It does nothing unless the crate is built with `test-fixtures`, where a
+/// crash-test child names one boundary in `RIFFDB_FOLLOWER_CUTOVER_CRASH`
+/// (`intent-durable`, `base-renamed`, `derived-settled`, `locator-settled`,
+/// `marker-renamed`, `intent-removed`) and the process is killed, without
+/// unwinding, right after that boundary's effect.
+fn follower_cutover_boundary(_step: FollowerCutoverStep) -> Result<(), StorageError> {
+    #[cfg(feature = "test-fixtures")]
+    {
+        let name = match _step {
+            FollowerCutoverStep::IntentDurable => "intent-durable",
+            FollowerCutoverStep::BaseRenamed => "base-renamed",
+            FollowerCutoverStep::DerivedSettled => "derived-settled",
+            FollowerCutoverStep::LocatorSettled => "locator-settled",
+            FollowerCutoverStep::MarkerRenamed => "marker-renamed",
+            FollowerCutoverStep::IntentRemoved => "intent-removed",
+        };
+        if std::env::var("RIFFDB_FOLLOWER_CUTOVER_CRASH").as_deref() == Ok(name) {
+            crate::hooks::abort_without_core_dump();
+        }
+    }
+    Ok(())
+}
+
 /// Atomically swaps a completed follower parallel migration stage into the
 /// follower's configured `.redb` path after the old `RedbFollowerApplier` closes (`MIG-023`).
 pub fn publish_follower_online_migration_stage(
@@ -1301,7 +1326,7 @@ pub fn publish_follower_online_migration_stage(
     publish_follower_online_migration_stage_observed(
         follower_db_path,
         operation_id,
-        &mut |_| Ok(()),
+        &mut follower_cutover_boundary,
     )
 }
 
@@ -1413,9 +1438,10 @@ fn finalize_published_follower_online_migration_sidecars(
 pub fn complete_interrupted_follower_online_migration_cutover_if_needed(
     follower_db_path: &Path,
 ) -> Result<bool, StorageError> {
-    complete_interrupted_follower_online_migration_cutover_observed(follower_db_path, &mut |_| {
-        Ok(())
-    })
+    complete_interrupted_follower_online_migration_cutover_observed(
+        follower_db_path,
+        &mut follower_cutover_boundary,
+    )
 }
 
 pub(crate) fn complete_interrupted_follower_online_migration_cutover_observed(

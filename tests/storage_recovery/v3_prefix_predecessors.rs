@@ -8,6 +8,9 @@ use riffdb_storage_redb::{
 
 #[path = "v3_follower_checkpoint.rs"]
 mod follower_checkpoint;
+#[cfg(unix)]
+#[path = "follower_cutover_crash.rs"]
+mod follower_cutover_crash;
 
 pub(super) fn inputs() -> StartupValidationInputs {
     let key = ReadableDigestKey::v1(DigestKeyId::new(1).unwrap());
