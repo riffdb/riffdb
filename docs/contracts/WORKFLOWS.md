@@ -304,15 +304,29 @@ the saga. Which capability the saga runs under afterwards follows one rule:
   capability can take over from an expired one; every step still checks that
   the retained capability is currently valid.
 
-**Cancel.** `cancel_saga` requests reverse compensation. A saga with committed
-effectful steps ends `Compensated`, not `AbortedClean`, once each has been
-compensated; `AbortedClean` means no effectful step had committed. When the saga
-is `BlockedAuthority` with a forward step pending, cancel first reads that
-step's durable outcome. If the step committed, it is recorded and compensated
-with the others. If no outcome exists, the pending step is dropped. If the
-outcome cannot be determined yet, cancel changes nothing and returns a
-retryable error (`StorageUnavailable`, or the request's own deadline or
-cancellation); retry it.
+**Cancel.** `cancel_saga` records a durable cancel request and starts reverse
+compensation as soon as no step is pending. A saga with committed effectful
+steps ends `Compensated`, not `AbortedClean`, once each has been compensated;
+`AbortedClean` means no effectful step had committed.
+
+Cancel never drops a pending step. When the saga is `BlockedAuthority` with a
+forward step pending, cancel reads that step's durable outcome:
+
+- If the step committed, the saga moves to `Compensating`, the step is recorded
+  and it is compensated with the others.
+- If no outcome is stored, the saga stays `BlockedAuthority` with
+  `cancel_requested` set and the step still pending. A missing outcome does not
+  prove the step can no longer commit, so there is no time after which cancel
+  alone will finish such a saga. It finishes when its authority is restored:
+  `resume_saga` under a permitted capability lets the pending step resolve, and
+  the saga then compensates instead of continuing forward.
+- If the outcome cannot be read yet, cancel changes nothing and returns a
+  retryable error (`StorageUnavailable`, or the request's own deadline or
+  cancellation). Retry it.
+
+A saga whose retained capability can never be authorised for the pending step,
+and for which no permitted capability exists, stays `BlockedAuthority`. While
+it does, `riffdb contract retire-before` keeps refusing versions it is pinned to.
 
 Wait windows are bounded (`<= 30,000 ms`). If a saga is still running when the
 wait window elapses—or if a client disconnects—the saga continues executing

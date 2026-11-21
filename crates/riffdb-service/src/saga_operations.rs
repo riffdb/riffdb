@@ -667,9 +667,9 @@ async fn cancel_saga_impl(
             .checked_next()
             .ok_or_else(PublicError::storage_unavailable)?;
         // `BlockedAuthority` does not by itself prove that the pending forward
-        // step never committed. Before the invocation may be dropped, resolve
-        // its exact persisted idempotency identity against authoritative
-        // storage for the revision this compare-and-swap replaces.
+        // step never committed. Resolve its exact persisted idempotency
+        // identity against authoritative storage, for the revision this
+        // compare-and-swap replaces, so a committed step is compensated.
         let blocked_forward_pending = current
             .pending_invocation()
             .filter(|pending| {
@@ -682,11 +682,15 @@ async fn cancel_saga_impl(
             Some(pending) => Some(
                 match lookup_pending_invocation_outcome(&service, context.control(), pending).await
                 {
-                    // No durable outcome exists under the invocation identity.
-                    // This is absence at the instant of the read, not a fence:
-                    // nothing durably consumes the identity, so a submission
-                    // accepted by the coordinator before the denial, or made by
-                    // a superseded executor, could still commit afterwards.
+                    // No durable outcome exists under the invocation identity
+                    // at the instant of the read. That is not final: a command
+                    // submitted under this identity leaves no durable trace
+                    // until the coordinator processes it, its deadline is a
+                    // process-local monotonic instant that is not persisted
+                    // with the invocation, and the coordinator checks it only
+                    // at safe points before the storage transaction. Nothing
+                    // here can prove such a command can no longer commit, so
+                    // the invocation is kept and only the request is recorded.
                     Ok(None) => BlockedForwardResolution::Absent,
                     // The step reached a durable terminal outcome. Keep the
                     // invocation and hand it to the executor, which records the
@@ -709,13 +713,9 @@ async fn cancel_saga_impl(
                 },
             ),
         };
-        let clear_blocked_forward_pending =
-            blocked_forward_resolution == Some(BlockedForwardResolution::Absent);
-        let next_pending = if clear_blocked_forward_pending {
-            None
-        } else {
-            current.pending_invocation().cloned()
-        };
+        // A pending invocation is never dropped by cancel (ADR-0334: neither
+        // direction may advance past an invocation of unknown commit status).
+        let next_pending = current.pending_invocation().cloned();
         let (next_status, next_step, next_lease) =
             if blocked_forward_resolution == Some(BlockedForwardResolution::DurableOutcome) {
                 (
@@ -740,11 +740,12 @@ async fn cancel_saga_impl(
                     current.lease().copied(),
                 )
             };
-        let next_diagnostic = if blocked_forward_resolution.is_some() {
-            None
-        } else {
-            current.diagnostic_reason().map(str::to_owned)
-        };
+        let next_diagnostic =
+            if blocked_forward_resolution == Some(BlockedForwardResolution::DurableOutcome) {
+                None
+            } else {
+                current.diagnostic_reason().map(str::to_owned)
+            };
         let updated = StoredSagaInstanceV1::new(
             current.saga_id(),
             current.database_id(),

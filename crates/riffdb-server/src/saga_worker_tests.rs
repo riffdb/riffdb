@@ -3004,8 +3004,10 @@ async fn cancel_keeps_blocked_forward_invocation_when_outcome_lookup_is_unavaila
         .outcome_reads_past_deadline
         .store(false, Ordering::Release);
 
-    // Once the lookup proves no outcome exists the uncommitted invocation is
-    // dropped and the saga aborts cleanly with no effect to compensate.
+    // An absent outcome is not proof the step can no longer commit: a command
+    // queued under the same identity leaves no durable trace until the
+    // coordinator processes it. Cancel records the request and keeps the
+    // invocation; it never drops it.
     server
         .outcome_reads_unavailable
         .store(false, Ordering::Release);
@@ -3017,11 +3019,47 @@ async fn cancel_keeps_blocked_forward_invocation_when_outcome_lookup_is_unavaila
                 CancelSagaRequest::new(saga_id),
             )
             .await
-            .expect("cancel_saga succeeds once the lookup is available"),
+            .expect("cancel_saga records the request once the lookup is available"),
     );
     assert_eq!(
         cancelled.lifecycle_status(),
-        SagaLifecycleStatusV1::AbortedClean
+        SagaLifecycleStatusV1::BlockedAuthority
+    );
+    assert!(cancelled.cancel_requested());
+    assert!(cancelled.diagnostic_reason().is_some());
+    let kept = stored_saga(&server, saga_id);
+    assert!(
+        kept.pending_invocation().is_some(),
+        "an absent outcome must not let cancel drop the pending forward invocation"
+    );
+    assert_eq!(
+        server.read_entity_u64_field("Inventory", 101, "available"),
+        Some(10)
+    );
+
+    // The saga terminates legitimately once its authority is restored: the
+    // kept invocation resolves through the executor and is then compensated.
+    server
+        .service
+        .resume_saga(
+            server.request_context(&owner, 7),
+            ResumeSagaRequest::new(saga_id),
+        )
+        .await
+        .expect("owner resumes the cancel-requested saga");
+    let terminal = found_view(
+        server
+            .service
+            .await_saga(
+                server.request_context(&owner, 8),
+                AwaitSagaRequest::new(saga_id, Duration::from_secs(5)).unwrap(),
+            )
+            .await
+            .expect("await_saga succeeds"),
+    );
+    assert_eq!(
+        terminal.lifecycle_status(),
+        SagaLifecycleStatusV1::Compensated
     );
     assert_eq!(
         server.read_entity_u64_field("Inventory", 101, "available"),
