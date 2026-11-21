@@ -407,7 +407,7 @@ record with no front matter.
 | [0372](0372-migration-shim-vector-query-and-ir-semantics.md) | Migration forward-shim preservation, paginated vector evidence, null placement, regex semantics, and decision-arm IR derivation | Accepted | guarantee |
 | [0373](0373-sdk-cli-availability-scrub-and-performance-hardening.md) | SDK response bounds, CLI domain exit codes, server availability, scrub index reconciliation, and performance hardening | Accepted | guarantee |
 | [0374](0374-pass-3-remediation-guarantees-pre-release-fixture-baseline-and-backlog-deferral.md) | Pass 3 Remediation Guarantees Pre-Release Fixture Baseline And Backlog Deferral | Accepted | guarantee |
-| [0375](0375-pass-4-hardening-tls-renewal-signed-installer-and-backlog-guarantees.md) | Pass 4 Hardening TLS Renewal Signed Installer And Backlog Guarantees | Proposed | guarantee |
+| [0375](0375-pass-4-hardening-tls-renewal-signed-installer-and-backlog-guarantees.md) | Pass 4 Hardening TLS Renewal Signed Installer And Backlog Guarantees | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

@@ -1,9 +1,11 @@
 ---
 adr: "0375"
 title: Pass 4 Hardening TLS Renewal Signed Installer And Backlog Guarantees
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-20
+accepted: 2026-11-20
+acceptance: 'maintainer, in session, 2026-11-20: "i accept the adr"'
 requires: [ADR-0337, ADR-0352, ADR-0353, ADR-0358, ADR-0370, ADR-0373, ADR-0374]
 amends: [ADR-0337, ADR-0352, ADR-0353, ADR-0358, ADR-0370, ADR-0374]
 supersedes: []
