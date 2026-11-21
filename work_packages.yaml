@@ -36671,3 +36671,51 @@ work_packages:
   - Cancel drops a pending step by any transition other than the atomic drop.
   - Anything added by ADR-0378 becomes durable bytes, a wire field, or a changelog attribution.
   - Any builder-must-verify item in ADR-0378 Consequences proves false.
+- id: WP-952
+  name: Promotion anchor retirement in the source-only admission
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0379. Add admission revision 3 and its registry role
+    (decisions 2, 3, 8), retire inside committed-promotion reconciliation behind
+    the reader floor (4, 5, 7, 11), admit a retired source through the ordinary
+    open (6, 9, 10), and amend SPEC 13.5 with the accepted wording (14).
+  requirements: [REP-005, REC-001, REC-004, STO-012, MIG-021, MIG-022]
+  required_adrs: [ADR-0379, ADR-0325]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0379-promotion-anchor-retirement-after-validated-promotion.md
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  deliverables:
+  - ReplicationPrimaryAdmissionV3 schema, codec, registry role, bounds, and frozen wire vectors.
+  - Retirement transition in reconcile_committed_promotion with the per-database reader floor.
+  - Ordinary source open, discovery, and readiness checks that honor an exact retirement.
+  - Real-daemon and process-crash tests for every ADR-0379 obligation, and compatibility fixtures.
+  - SPEC 13.5 amendment, handbook pages for promotion, upgrade, and downgrade limits, release notes.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-952
+  - ./scripts/check-adr-form
+  - ./scripts/adr-index --check
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: ADR-0379 is accepted by the maintainer, the revision 3 fixtures are
+    human reviewed, every obligation resolves to a passing public-boundary test,
+    and an online contract migration completes on a promoted node live and after restart.
+  standing_design_tests:
+    interface_safety: No public surface can request, skip, forge, or revert a
+      retirement, and an unretired promoted store is never ready.
+    scale: Two point reads per source open and one row replace per promotion,
+      with no scan and no growth with history.
+  human_review_triggers:
+  - Retirement is written without a matching Succeeded receipt and complete validation in the same owner.
+  - The retirement becomes replicated bytes, a catalog namespace, or a transferred backup or bootstrap fact.
+  - An existing admission, fence, or promotion revision or frozen vector changes.
+  - Any builder-must-verify item in ADR-0379 Consequences proves false.
+  - A reconciled-open mode or other stop-gap for unretired promoted stores is added.
