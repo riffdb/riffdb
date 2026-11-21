@@ -1101,6 +1101,19 @@ impl SagaCoordinationRepository for RedbSharedPorts {
         self.operational().compare_and_swap_saga(expected, next)
     }
 
+    fn drop_pending_saga_step_if_no_terminal(
+        &self,
+        expected_revision: riffdb_storage_api::SagaRevision,
+        next: &StoredSagaInstanceV1,
+        candidates: &riffdb_storage_api::IdempotencyLookupCandidatesV1,
+    ) -> Result<riffdb_storage_api::SagaDropPendingOutcomeV1, StorageError> {
+        self.operational().drop_pending_saga_step_if_no_terminal(
+            expected_revision,
+            next,
+            candidates,
+        )
+    }
+
     fn claim_due_sagas(
         &self,
         owner_id: [u8; 16],

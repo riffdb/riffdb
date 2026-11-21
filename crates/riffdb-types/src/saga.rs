@@ -1544,6 +1544,87 @@ pub enum SagaCasOutcomeV1 {
     Conflict(Option<Box<StoredSagaInstanceV1>>),
 }
 
+/// Outcome of the atomic drop of a pending forward step (`ADR-0378`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SagaDropPendingOutcomeV1 {
+    /// No terminal admission existed under the pending step's identity in the
+    /// same transaction, and the replacement without the step was committed.
+    Dropped(Box<StoredSagaInstanceV1>),
+    /// A committed or deterministically failed outcome is stored under the
+    /// pending step's identity. Nothing was written.
+    TerminalOutcomeExists,
+    /// The current record did not exist, did not match the expected revision,
+    /// or no longer carried the pending forward step. Nothing was written.
+    Conflict(Option<Box<StoredSagaInstanceV1>>),
+}
+
+/// The executor attempt one saga step command was submitted under (`ADR-0378`).
+///
+/// The value lives only in memory, beside the command's commit intent. The
+/// writer compares it with the transaction-current saga instance before the
+/// command may stage, so a step submitted by a superseded executor, or for an
+/// invocation that was dropped, cannot commit. It is never encoded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SagaStepFence {
+    saga_id: SagaId,
+    fencing_token: SagaFencingToken,
+    step_index: u16,
+    direction: SagaStepDirectionV1,
+}
+
+impl SagaStepFence {
+    /// Binds one step invocation to the fencing token its executor read.
+    #[must_use]
+    pub const fn new(
+        saga_id: SagaId,
+        fencing_token: SagaFencingToken,
+        step_index: u16,
+        direction: SagaStepDirectionV1,
+    ) -> Self {
+        Self {
+            saga_id,
+            fencing_token,
+            step_index,
+            direction,
+        }
+    }
+
+    /// The saga instance the step belongs to.
+    #[must_use]
+    pub const fn saga_id(&self) -> SagaId {
+        self.saga_id
+    }
+
+    /// The fencing token the executor held when it submitted the step.
+    #[must_use]
+    pub const fn fencing_token(&self) -> SagaFencingToken {
+        self.fencing_token
+    }
+
+    /// Index of the step in the compiled saga plan.
+    #[must_use]
+    pub const fn step_index(&self) -> u16 {
+        self.step_index
+    }
+
+    /// Whether the step is the forward or the compensating command.
+    #[must_use]
+    pub const fn direction(&self) -> SagaStepDirectionV1 {
+        self.direction
+    }
+
+    /// Returns whether `current` is the instance this attempt was submitted
+    /// under: the same saga and fencing token, still pending this invocation.
+    #[must_use]
+    pub fn admits(&self, current: &StoredSagaInstanceV1) -> bool {
+        current.saga_id() == self.saga_id
+            && current.fencing_token() == self.fencing_token
+            && current.pending_invocation().is_some_and(|pending| {
+                pending.step_index() == self.step_index && pending.direction() == self.direction
+            })
+    }
+}
+
 /// Computes a deterministic 64-bit partition hash for fair round-robin background scheduling.
 #[must_use]
 pub fn compute_saga_partition_hash(

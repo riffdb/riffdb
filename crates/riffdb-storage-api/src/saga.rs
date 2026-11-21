@@ -6,14 +6,14 @@ pub use riffdb_types::{
     MAX_SAGA_RETRY_COUNT_V1, MAX_SAGA_STEP_LEDGER_ENTRIES_V1, MAX_SAGA_STEPS_V1,
     MAX_SAGA_SYMBOL_BYTES_V1, MAX_SAGA_TERMINAL_PAYLOAD_BYTES_V1, PendingStepInvocationV1,
     SAGA_INSTANCE_MAGIC, SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1, SagaCompareExpectedV1,
-    SagaFencingToken, SagaId, SagaInstanceErrorV1, SagaLeaseStateV1, SagaLifecycleStatusV1,
-    SagaRetainedAuthorityV1, SagaRevision, SagaStepDirectionV1, SagaStepEffectDispositionV1,
-    SagaTerminalOutcomeRecordV1, StoredSagaInstanceV1, compute_saga_partition_hash,
-    derive_saga_step_idempotency_key, derive_saga_step_idempotency_uuid,
-    format_saga_delegated_actor_id, is_encoded_saga_instance_v1,
+    SagaDropPendingOutcomeV1, SagaFencingToken, SagaId, SagaInstanceErrorV1, SagaLeaseStateV1,
+    SagaLifecycleStatusV1, SagaRetainedAuthorityV1, SagaRevision, SagaStepDirectionV1,
+    SagaStepEffectDispositionV1, SagaStepFence, SagaTerminalOutcomeRecordV1, StoredSagaInstanceV1,
+    compute_saga_partition_hash, derive_saga_step_idempotency_key,
+    derive_saga_step_idempotency_uuid, format_saga_delegated_actor_id, is_encoded_saga_instance_v1,
 };
 
-use crate::StorageError;
+use crate::{IdempotencyLookupCandidatesV1, StorageError};
 
 /// Authoritative storage port for durable multi-step saga coordination (`ADR-0334`).
 pub trait SagaCoordinationRepository {
@@ -33,6 +33,26 @@ pub trait SagaCoordinationRepository {
         expected: SagaCompareExpectedV1,
         next: &StoredSagaInstanceV1,
     ) -> Result<SagaCasOutcomeV1, StorageError>;
+
+    /// Atomically drops the pending forward step of a `BlockedAuthority` saga
+    /// when no terminal admission exists under its identity (`ADR-0378`).
+    ///
+    /// In one write transaction, ordered with every command commit: the
+    /// stored revision must equal `expected_revision` and the stored instance
+    /// must be `BlockedAuthority` with a pending forward step whose identity
+    /// scope is that of `candidates`. The transaction-current admission state
+    /// is then read for each of the (at most eight) candidates. A stored
+    /// outcome or terminal execution failure returns
+    /// [`SagaDropPendingOutcomeV1::TerminalOutcomeExists`] and writes nothing.
+    /// Otherwise `next`, which must carry no pending step and a higher fencing
+    /// token, is written; a step command still queued under the dropped
+    /// invocation can then no longer commit.
+    fn drop_pending_saga_step_if_no_terminal(
+        &self,
+        expected_revision: SagaRevision,
+        next: &StoredSagaInstanceV1,
+        candidates: &IdempotencyLookupCandidatesV1,
+    ) -> Result<SagaDropPendingOutcomeV1, StorageError>;
 
     /// Claims up to `max_claims` due sagas in fair partition-hash order starting at `cursor_partition_hash`,
     /// atomically bumping each claimed instance's `revision` and `fencing_token` and assigning a worker lease.

@@ -1445,6 +1445,22 @@ impl riffdb_storage_api::SagaCoordinationRepository for SharedRedbOperationalPor
         })
     }
 
+    fn drop_pending_saga_step_if_no_terminal(
+        &self,
+        expected_revision: riffdb_types::SagaRevision,
+        next: &riffdb_types::StoredSagaInstanceV1,
+        candidates: &riffdb_storage_api::IdempotencyLookupCandidatesV1,
+    ) -> Result<riffdb_types::SagaDropPendingOutcomeV1, StorageError> {
+        self.with_saga(|ports| {
+            riffdb_storage_api::SagaCoordinationRepository::drop_pending_saga_step_if_no_terminal(
+                ports,
+                expected_revision,
+                next,
+                candidates,
+            )
+        })
+    }
+
     fn claim_due_sagas(
         &self,
         owner_id: [u8; 16],

@@ -6,9 +6,11 @@
 //!
 //! The daemon child carries the fixture-only saga step probe, driven through
 //! [`SagaStepBarrier`]: a hold keeps one step in flight so a saga is observably
-//! running, and two closed faults reproduce the states no client call can
-//! schedule, a forward step that committed before the saga was recorded
-//! `BlockedAuthority` and an outcome lookup that cannot be completed.
+//! running, and closed faults reproduce the states no client call can
+//! schedule: a forward step that committed before the saga was recorded
+//! `BlockedAuthority`, a step command still queued when it was, a cancel held
+//! between its read and its atomic drop, and a drop that cannot be completed
+//! (`ADR-0378`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -218,6 +220,23 @@ impl Fixture<'_> {
             .ok_or_else(|| format!("awaited saga {saga_id} not found"))?)
     }
 
+    /// Issues `cancel_saga` on its own connection, so the caller can drive
+    /// the barrier while the cancel is held inside the daemon.
+    async fn cancel_in_background(
+        &self,
+        saga_id: &str,
+        caller: &CallMetadata,
+    ) -> TestResult<
+        tokio::task::JoinHandle<Result<Option<ClientSagaInstanceView>, ApplicationClientError>>,
+    > {
+        let mut client = RiffDbClient::connect_verified_tls(&self.ws.tls_config()?).await?;
+        let saga_id = saga_id.to_owned();
+        let caller = caller.clone();
+        Ok(tokio::spawn(async move {
+            client.cancel_saga(&saga_id, budget(1), &caller).await
+        }))
+    }
+
     async fn balance(&mut self, organization: u32, account: u32) -> TestResult<i64> {
         let result = execute_grpc_query(
             &mut self.reader,
@@ -360,7 +379,12 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
     resume_of_a_running_saga_changes_nothing(&mut fixture).await?;
     no_wider_capability_replaces_authority_of_a_parked_saga(&mut fixture).await?;
     cancel_compensates_a_step_committed_before_blocked_authority(&mut fixture).await?;
-    cancel_keeps_a_blocked_invocation_without_a_stored_outcome(&mut fixture).await?;
+    cancel_drops_a_blocked_invocation_and_an_unavailable_drop_changes_nothing(&mut fixture).await?;
+    cancel_drops_a_blocked_forward_step_and_a_late_submission_cannot_commit(&mut fixture).await?;
+    cancel_compensates_when_the_blocked_forward_step_commits_before_the_drop(&mut fixture).await?;
+    cancel_of_a_saga_whose_capability_is_revoked_parks_on_compensation_until_resumed(&mut fixture)
+        .await?;
+    resume_racing_cancel_never_drops_a_resubmitted_step(&mut fixture).await?;
 
     drop(fixture);
     server.shutdown()?;
@@ -670,9 +694,10 @@ async fn cancel_compensates_a_step_committed_before_blocked_authority(
     Ok(())
 }
 
-/// With no stored outcome, cancel records the request and keeps the pending
-/// invocation; a lookup that cannot be completed is retryable and changes nothing.
-async fn cancel_keeps_a_blocked_invocation_without_a_stored_outcome(
+/// With no stored outcome under the blocked step's identity, cancel drops the
+/// step and the saga compensates what it had committed. A drop that cannot be
+/// completed is retryable and changes nothing.
+async fn cancel_drops_a_blocked_invocation_and_an_unavailable_drop_changes_nothing(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
     // Scoped to org_a: step 2 (org_b) is denied before it can commit.
@@ -699,12 +724,12 @@ async fn cancel_keeps_a_blocked_invocation_without_a_stored_outcome(
     assert!(!blocked.cancel_requested);
     assert_eq!(fixture.balance(ORG_A, 1).await?, 121);
 
-    fixture.barrier.fail_outcome_lookups(&saga_id);
+    fixture.barrier.fail_blocked_step_drops(&saga_id);
     let unavailable = fixture
         .sagas
         .cancel_saga(&saga_id, budget(1), &owner)
         .await
-        .expect_err("cancel must not proceed when the outcome lookup cannot be completed");
+        .expect_err("cancel must not proceed when the atomic drop cannot be completed");
     assert_eq!(
         public_kind(&unavailable),
         Some(PublicErrorKind::StorageUnavailable),
@@ -713,10 +738,10 @@ async fn cancel_keeps_a_blocked_invocation_without_a_stored_outcome(
     assert_eq!(
         fixture.view(&saga_id, &owner).await?,
         blocked,
-        "an unavailable outcome lookup must leave the saga untouched"
+        "an unavailable drop must leave the saga untouched"
     );
 
-    fixture.barrier.restore_outcome_lookups(&saga_id)?;
+    fixture.barrier.restore_blocked_step_drops(&saga_id)?;
     let cancelled = fixture
         .sagas
         .cancel_saga(&saga_id, budget(1), &owner)
@@ -724,22 +749,438 @@ async fn cancel_keeps_a_blocked_invocation_without_a_stored_outcome(
         .ok_or("blocked saga not found on cancel")?;
     assert!(cancelled.cancel_requested);
     assert_eq!(
+        (cancelled.status, cancelled.step_count),
+        (ClientSagaStatus::Compensating, 1),
+        "one cancel must drop the blocked step and start compensation: {cancelled:?}"
+    );
+    assert!(
+        cancelled.fencing_token > blocked.fencing_token,
+        "the drop supersedes every executor of the dropped step: {cancelled:?}"
+    );
+    let terminal = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "the cancelled saga must end Compensated: {terminal:?}"
+    );
+    // Step 1 is compensated once (`CreditAccount(.., delta_a)` again); the
+    // dropped step 2 never ran.
+    assert_eq!(fixture.balance(ORG_A, 1).await?, 128);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, 206);
+    Ok(())
+}
+
+/// `ADR-0378` obligation `drop-first-late-step-cannot-commit`.
+///
+/// Step 2's command is fully prepared under the saga's current fencing token
+/// and then withheld, and the saga is recorded `BlockedAuthority`: the state
+/// left when one of two executors sharing a token is denied while the other's
+/// command is still queued. Cancel drops the step. The queued command is then
+/// submitted while the saga is still compensating, with its capability still
+/// valid, so nothing but the saga step fence stands between it and a commit.
+async fn cancel_drops_a_blocked_forward_step_and_a_late_submission_cannot_commit(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "drop-first-owner",
+            file_stem: "drop-first-owner",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: None,
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+    let saga_id = uuid_str(605);
+    fixture.barrier.detach_forward_step(&saga_id, 1);
+    fixture.barrier.hold_compensating_step(&saga_id, 0);
+    fixture.admit(&saga_id, "drop-first", 9, 10, &owner).await?;
+    fixture
+        .barrier
+        .wait_forward_step_detached(&saga_id, 1)
+        .await?;
+    let blocked = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (
+            blocked.status,
+            blocked.step_count,
+            blocked.current_step_index
+        ),
+        (ClientSagaStatus::BlockedAuthority, 1, 1),
+        "the saga must be parked with step 2 pending and its command unsubmitted: {blocked:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 9);
+
+    let cancelled = fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &owner)
+        .await?
+        .ok_or("blocked saga not found on cancel")?;
+    assert!(cancelled.cancel_requested);
+    assert_eq!(
+        (cancelled.status, cancelled.step_count),
+        (ClientSagaStatus::Compensating, 1),
+        "cancel must drop the blocked step: {cancelled:?}"
+    );
+    assert!(cancelled.fencing_token > blocked.fencing_token);
+
+    // The saga is held compensating, so it is not terminal and its retained
+    // capability still authorizes the late command.
+    fixture
+        .barrier
+        .wait_compensating_step_held(&saga_id, 0)
+        .await?;
+    fixture.barrier.submit_detached_forward_step(&saga_id, 1);
+    fixture
+        .barrier
+        .wait_forward_step_result(&saga_id, 1, "superseded")
+        .await?;
+    assert!(
+        !fixture
+            .barrier
+            .forward_step_reported(&saga_id, 1, "committed"),
+        "the dropped step's late command must never commit"
+    );
+    assert_eq!(
+        fixture.balance(ORG_B, 2).await?,
+        balance_b,
+        "the late command applied nothing"
+    );
+
+    fixture.barrier.release_compensating_step(&saga_id, 0);
+    let terminal = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "the cancelled saga must terminate: {terminal:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 18);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
+    Ok(())
+}
+
+/// `ADR-0378` obligation `commit-first-cancel-compensates`.
+///
+/// The same queued command, in the other order: cancel has read the parked
+/// saga and is held immediately before its atomic drop when the command is
+/// submitted and commits. The drop then finds the stored outcome, writes
+/// nothing, and the saga compensates the step instead of losing it.
+async fn cancel_compensates_when_the_blocked_forward_step_commits_before_the_drop(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "commit-first-owner",
+            file_stem: "commit-first-owner",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: None,
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+    let saga_id = uuid_str(606);
+    fixture.barrier.detach_forward_step(&saga_id, 0);
+    fixture.barrier.hold_blocked_step_drop(&saga_id);
+    fixture
+        .admit(&saga_id, "commit-first", 11, 12, &owner)
+        .await?;
+    fixture
+        .barrier
+        .wait_forward_step_detached(&saga_id, 0)
+        .await?;
+    let blocked = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (
+            blocked.status,
+            blocked.step_count,
+            blocked.current_step_index
+        ),
+        (ClientSagaStatus::BlockedAuthority, 0, 0),
+        "the saga must be parked with step 1 pending and its command unsubmitted: {blocked:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a);
+
+    let cancel = fixture.cancel_in_background(&saga_id, &owner).await?;
+    fixture
+        .barrier
+        .wait_blocked_step_drop_held(&saga_id)
+        .await?;
+    fixture.barrier.submit_detached_forward_step(&saga_id, 0);
+    fixture
+        .barrier
+        .wait_forward_step_result(&saga_id, 0, "committed")
+        .await?;
+    assert_eq!(
+        fixture.balance(ORG_A, 1).await?,
+        balance_a + 11,
+        "the queued step committed between cancel's read and its drop"
+    );
+
+    fixture.barrier.release_blocked_step_drop(&saga_id);
+    let cancelled = cancel.await??.ok_or("blocked saga not found on cancel")?;
+    assert!(cancelled.cancel_requested);
+    assert_eq!(
+        cancelled.status,
+        ClientSagaStatus::Compensating,
+        "a step that committed before the drop is compensated, never dropped: {cancelled:?}"
+    );
+    let terminal = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "the ledger must hold the committed step and its compensation: {terminal:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 22);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
+    Ok(())
+}
+
+/// Cancel drops the blocked forward step, but compensation is a step like any
+/// other and runs under the saga's retained capability. When that capability
+/// is revoked the saga parks again, on the compensating step, which cancel
+/// never drops; a permitted capability then resumes it to its terminal state.
+async fn cancel_of_a_saga_whose_capability_is_revoked_parks_on_compensation_until_resumed(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let both = [ORG_A, ORG_B];
+    let revoked_capability_id = uuid_str(9_008);
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "revoked-owner",
+            file_stem: "revoked-owner",
+            organizations: Some(&both),
+            capability_id: Some(&revoked_capability_id),
+        })
+        .await?;
+    let renewed = fixture
+        .capability(SagaCapability {
+            principal_id: "revoked-owner",
+            file_stem: "revoked-owner-renewed",
+            organizations: Some(&both),
+            capability_id: None,
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+
+    let saga_id = uuid_str(608);
+    fixture.barrier.hold_forward_step(&saga_id, 1);
+    fixture.admit(&saga_id, "revoked", 15, 16, &owner).await?;
+    fixture.barrier.wait_forward_step_held(&saga_id, 1).await?;
+    require_cli_success(
+        run_cli(
+            [
+                "--config".into(),
+                fixture.ws.operator_config_path.clone().into_os_string(),
+                "capability".into(),
+                "revoke".into(),
+                revoked_capability_id.clone().into(),
+                "--reason".into(),
+                "replaced".into(),
+            ],
+            None,
+        )?,
+        "revoke the cancelled saga owner's capability",
+    )?;
+    fixture.barrier.release_forward_step(&saga_id, 1);
+    let parked = fixture.settled(&saga_id, &renewed).await?;
+    assert_eq!(
+        (parked.status, parked.step_count),
+        (ClientSagaStatus::BlockedAuthority, 1),
+        "step 2 must be denied under the revoked capability: {parked:?}"
+    );
+
+    let cancelled = fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &renewed)
+        .await?
+        .ok_or("blocked saga not found on cancel")?;
+    assert_eq!(
+        (cancelled.status, cancelled.step_count),
+        (ClientSagaStatus::Compensating, 1),
+        "cancel must drop the blocked forward step: {cancelled:?}"
+    );
+    let reparked = fixture.settled(&saga_id, &renewed).await?;
+    assert_eq!(
+        (
+            reparked.status,
+            reparked.step_count,
+            reparked.cancel_requested
+        ),
+        (ClientSagaStatus::BlockedAuthority, 1, true),
+        "compensation must be denied under the revoked capability: {reparked:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 15);
+
+    // A second cancel finds a compensating step pending and drops nothing.
+    let again = fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &renewed)
+        .await?
+        .ok_or("reparked saga not found on cancel")?;
+    assert_eq!(
+        (again.status, again.step_count),
+        (ClientSagaStatus::BlockedAuthority, 1),
+        "cancel never drops a compensating step: {again:?}"
+    );
+
+    let resumed = fixture
+        .sagas
+        .resume_saga(&saga_id, budget(1), &renewed)
+        .await?
+        .ok_or("reparked saga not found on resume")?;
+    assert_eq!(resumed.status, ClientSagaStatus::Compensating);
+    let terminal = fixture.settled(&saga_id, &renewed).await?;
+    assert_eq!(
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "the resumed saga must finish compensating: {terminal:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 30);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
+    Ok(())
+}
+
+/// `ADR-0378` obligation `resume-racing-cancel`, and cancel of a running saga.
+///
+/// Cancel has read a parked saga and is held before its drop when a resume
+/// restarts the saga and its executor resubmits the step. The drop loses its
+/// compare-and-swap: the resubmitted step is not dropped and the cancel is
+/// recorded against the running saga instead. That cancel advances the
+/// fencing token, so the step in flight is refused at commit with nothing
+/// applied, re-driven by the next claimant once the superseded executor's
+/// lease expires, and then compensated.
+async fn resume_racing_cancel_never_drops_a_resubmitted_step(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let both = [ORG_A, ORG_B];
+    let revoked_capability_id = uuid_str(9_007);
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "racing-owner",
+            file_stem: "racing-owner",
+            organizations: Some(&both),
+            capability_id: Some(&revoked_capability_id),
+        })
+        .await?;
+    let renewed = fixture
+        .capability(SagaCapability {
+            principal_id: "racing-owner",
+            file_stem: "racing-owner-renewed",
+            organizations: Some(&both),
+            capability_id: None,
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+
+    // The owner's capability is revoked while step 1 is held, so step 1 is
+    // denied before it can commit and the saga parks with it pending.
+    let saga_id = uuid_str(607);
+    fixture.barrier.hold_forward_step(&saga_id, 0);
+    fixture.admit(&saga_id, "racing", 13, 14, &owner).await?;
+    fixture.barrier.wait_forward_step_held(&saga_id, 0).await?;
+    require_cli_success(
+        run_cli(
+            [
+                "--config".into(),
+                fixture.ws.operator_config_path.clone().into_os_string(),
+                "capability".into(),
+                "revoke".into(),
+                revoked_capability_id.clone().into(),
+                "--reason".into(),
+                "replaced".into(),
+            ],
+            None,
+        )?,
+        "revoke the racing saga owner's capability",
+    )?;
+    fixture.barrier.release_forward_step(&saga_id, 0);
+    let parked = fixture.settled(&saga_id, &renewed).await?;
+    assert_eq!(
+        (parked.status, parked.step_count),
+        (ClientSagaStatus::BlockedAuthority, 0),
+        "step 1 must be denied under the revoked capability: {parked:?}"
+    );
+
+    fixture.barrier.hold_blocked_step_drop(&saga_id);
+    let cancel = fixture.cancel_in_background(&saga_id, &renewed).await?;
+    fixture
+        .barrier
+        .wait_blocked_step_drop_held(&saga_id)
+        .await?;
+
+    fixture.barrier.rearm_forward_step_hold(&saga_id, 0)?;
+    let resumed = fixture
+        .sagas
+        .resume_saga(&saga_id, budget(1), &renewed)
+        .await?
+        .ok_or("parked saga not found on resume")?;
+    assert_eq!(resumed.status, ClientSagaStatus::RunningForward);
+    fixture.barrier.wait_forward_step_held(&saga_id, 0).await?;
+    let running = fixture.view(&saga_id, &renewed).await?;
+    assert_eq!(
+        (running.status, running.step_count, running.cancel_requested),
+        (ClientSagaStatus::RunningForward, 0, false),
+        "the resumed executor holds the resubmitted step in flight: {running:?}"
+    );
+
+    fixture.barrier.release_blocked_step_drop(&saga_id);
+    let cancelled = cancel.await??.ok_or("resumed saga not found on cancel")?;
+    assert_eq!(
         (
             cancelled.status,
             cancelled.step_count,
-            cancelled.current_step_index
+            cancelled.cancel_requested
         ),
-        (ClientSagaStatus::BlockedAuthority, 1, 1),
-        "an absent outcome must not let cancel drop the pending invocation: {cancelled:?}"
+        (ClientSagaStatus::RunningForward, 0, true),
+        "the drop lost to the resume: the step is still pending and only the request is \
+         recorded: {cancelled:?}"
     );
-    // Nothing drives a parked saga: it stays blocked and nothing is compensated.
-    let still_blocked = fixture.view(&saga_id, &owner).await?;
+    assert!(
+        cancelled.fencing_token > running.fencing_token,
+        "cancel of a running saga supersedes its executor: {cancelled:?}"
+    );
+
+    // The executor's step was prepared under the token cancel just replaced.
+    fixture.barrier.release_forward_step(&saga_id, 0);
+    fixture
+        .barrier
+        .wait_forward_step_result(&saga_id, 0, "superseded")
+        .await?;
     assert_eq!(
-        (still_blocked.status, still_blocked.step_count),
-        (ClientSagaStatus::BlockedAuthority, 1)
+        fixture.balance(ORG_A, 1).await?,
+        balance_a,
+        "the superseded step applied nothing"
     );
-    assert!(still_blocked.cancel_requested);
-    assert_eq!(fixture.balance(ORG_A, 1).await?, 121);
-    assert_eq!(fixture.balance(ORG_B, 2).await?, 206);
+    let still_running = fixture.view(&saga_id, &renewed).await?;
+    assert_eq!(
+        (still_running.status, still_running.step_count),
+        (ClientSagaStatus::RunningForward, 0),
+        "the superseded executor changed nothing: {still_running:?}"
+    );
+
+    // The next claimant re-drives the step under the same identity; it
+    // commits, and the recorded cancel then compensates it.
+    let mut terminal = still_running;
+    for _ in 0..8 {
+        terminal = fixture.settled(&saga_id, &renewed).await?;
+        if terminal.status == ClientSagaStatus::Compensated {
+            break;
+        }
+    }
+    assert_eq!(
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "the re-driven step must commit once and be compensated: {terminal:?}"
+    );
+    assert!(
+        fixture
+            .barrier
+            .forward_step_reported(&saga_id, 0, "committed"),
+        "the re-drive committed under the step's original identity"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 26);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
     Ok(())
 }

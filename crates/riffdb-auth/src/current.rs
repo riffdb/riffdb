@@ -570,7 +570,12 @@ mod tests {
         )
         .expect("delegation");
         let forged_authority = SagaStepAuthority::new(
-            riffdb_types::SagaId::from_bytes(uuid_bytes(0x44)).expect("saga id"),
+            riffdb_types::SagaStepFence::new(
+                riffdb_types::SagaId::from_bytes(uuid_bytes(0x44)).expect("saga id"),
+                riffdb_types::SagaFencingToken::first(),
+                0,
+                riffdb_types::SagaStepDirectionV1::Forward,
+            ),
             capability_id(),
             NonZeroU64::MIN,
             ActorId::new("current-principal").expect("actor id"),

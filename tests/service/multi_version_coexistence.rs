@@ -944,6 +944,7 @@ fn create_org_scoped_saga_credential(
     credit_command_stable_id: u32,
     principal_id: &str,
     file_stem: &str,
+    capability_id: Option<&str>,
 ) -> TestResult<PathBuf> {
     let mut pk_builder = PartitionKeyBuilder::new(aggregate_type_id);
     pk_builder
@@ -994,20 +995,22 @@ fn create_org_scoped_saga_credential(
     fs::write(&req_path, serde_json::to_vec(&req_json)?)?;
     fs::set_permissions(&req_path, fs::Permissions::from_mode(0o600))?;
 
+    let mut arguments = vec![
+        "--config".into(),
+        ws.operator_config_path.clone().into_os_string(),
+        "capability".into(),
+        "create".into(),
+        "--request".into(),
+        req_path.into_os_string(),
+    ];
+    if let Some(capability_id) = capability_id {
+        arguments.push("--capability-id".into());
+        arguments.push(capability_id.into());
+    }
+    arguments.push("--credential-output".into());
+    arguments.push(cred_path.clone().into_os_string());
     require_cli_success(
-        run_cli(
-            [
-                "--config".into(),
-                ws.operator_config_path.clone().into_os_string(),
-                "capability".into(),
-                "create".into(),
-                "--request".into(),
-                req_path.into_os_string(),
-                "--credential-output".into(),
-                cred_path.clone().into_os_string(),
-            ],
-            None,
-        )?,
+        run_cli(arguments, None)?,
         "capability create org-a-scoped saga credential",
     )?;
     Ok(cred_path)
@@ -1514,11 +1517,139 @@ fn spawn_coexistence_server(
     })
 }
 
+async fn account_balance(
+    client: &mut riffdb_client_rust::StableApplicationClient,
+    metadata: &riffdb_client_rust::CallMetadata,
+    app: &VersionArtifacts,
+    organization: u32,
+    account: u32,
+) -> TestResult<i64> {
+    let result = execute_grpc_query(
+        client,
+        metadata,
+        app.build_query(
+            "GetAccount",
+            BTreeMap::from([
+                ("org_id".to_owned(), app_uuid(organization)),
+                ("account_id".to_owned(), app_uuid(account)),
+            ]),
+            None,
+        )?,
+    )
+    .await?;
+    match result.fields["account"]
+        .records
+        .first()
+        .and_then(|record| record.fields.get("balance"))
+    {
+        Some(ApplicationValue::I64(balance)) => Ok(*balance),
+        other => Err(format!("account {organization}/{account} balance missing: {other:?}").into()),
+    }
+}
+
+/// `ADR-0378` obligation `blocked-saga-terminates`.
+///
+/// `scope_blocked` sagas are parked on a step their live, org_a-scoped
+/// capability can never be authorized for, with step 1 committed; each owner
+/// cancels its own. `revoked` is parked on its first step because its
+/// capability was revoked; the unscoped full-role orchestrator cancels it.
+/// One cancel each drops the blocked step. The sagas then terminate without
+/// ever running the dropped step, and `retire-before` stops refusing.
+#[allow(clippy::too_many_arguments)]
+async fn a_blocked_authority_saga_terminates_after_cancel_and_unblocks_retire_before(
+    ws: &TestWorkspace,
+    sagas: &mut RiffDbClient,
+    reader: &mut riffdb_client_rust::StableApplicationClient,
+    reader_metadata: &riffdb_client_rust::CallMetadata,
+    reader_app: &VersionArtifacts,
+    scope_blocked: &[(&String, &riffdb_client_rust::CallMetadata, i64)],
+    revoked: (&String, &riffdb_client_rust::CallMetadata),
+    (org_a, org_b): (u32, u32),
+) -> TestResult<()> {
+    let budget = || AttemptBudget::new(3).expect("nonzero budget");
+    let retire_before = || {
+        run_cli(
+            [
+                "--config".into(),
+                ws.operator_config_path.clone().into_os_string(),
+                "contract".into(),
+                "retire-before".into(),
+                "2".into(),
+            ],
+            Some(&ws.app_dir),
+        )
+    };
+    let balance_a = account_balance(reader, reader_metadata, reader_app, org_a, 1).await?;
+    let balance_b = account_balance(reader, reader_metadata, reader_app, org_b, 2).await?;
+
+    let mut compensated = 0_i64;
+    for (saga_id, owner, delta_a) in scope_blocked {
+        let cancelled = sagas
+            .cancel_saga(saga_id, budget(), owner)
+            .await?
+            .ok_or("cancelled v1 saga not found")?;
+        assert!(cancelled.cancel_requested);
+        assert_eq!(
+            (cancelled.status, cancelled.step_count),
+            (ClientSagaStatus::Compensating, 1),
+            "one cancel must drop the scope-blocked step of v1 saga {saga_id}: {cancelled:?}"
+        );
+        assert!(
+            !retire_before()?.status.success(),
+            "retire-before 2 must keep refusing while a v1 saga is still non-terminal"
+        );
+        let terminal = sagas
+            .await_saga(saga_id, Duration::from_secs(10), budget(), owner)
+            .await?
+            .ok_or("awaited cancelled v1 saga not found")?;
+        assert_eq!(
+            (terminal.status, terminal.step_count),
+            (ClientSagaStatus::Compensated, 2),
+            "cancelled v1 saga {saga_id} must compensate step 1 and terminate: {terminal:?}"
+        );
+        compensated += delta_a;
+    }
+    assert!(
+        !retire_before()?.status.success(),
+        "retire-before 2 must refuse while the revoked-capability v1 saga is BlockedAuthority"
+    );
+
+    // The owner's capability is revoked, so only the orchestrator can cancel.
+    let (revoked_saga_id, orchestrator) = revoked;
+    let cancelled = sagas
+        .cancel_saga(revoked_saga_id, budget(), orchestrator)
+        .await?
+        .ok_or("revoked v1 saga not found on cancel")?;
+    assert!(cancelled.cancel_requested);
+    assert_eq!(
+        (cancelled.status, cancelled.step_count),
+        (ClientSagaStatus::AbortedClean, 0),
+        "one cancel must terminate a saga whose capability is revoked: {cancelled:?}"
+    );
+
+    // Each compensation credits org_a by the step's delta once more; no
+    // dropped step ever ran.
+    assert_eq!(
+        account_balance(reader, reader_metadata, reader_app, org_a, 1).await?,
+        balance_a + compensated
+    );
+    assert_eq!(
+        account_balance(reader, reader_metadata, reader_app, org_b, 2).await?,
+        balance_b,
+        "a dropped step must never reach org_b"
+    );
+    require_cli_success(
+        retire_before()?,
+        "contract retire-before 2 once every v1 saga is terminal",
+    )?;
+    Ok(())
+}
+
 async fn run_multi_version_coexistence() -> TestResult<()> {
-    // A scope-blocked v1 saga cannot be terminated by any permitted caller (a
-    // wider capability may not resume it and cancel never drops its pending
-    // step), so it keeps `retire-before` refused for good. Its proofs run in
-    // their own database; the full version lifecycle runs in a second one.
+    // A scope-blocked v1 saga cannot be resumed by a wider capability, and it
+    // keeps `retire-before` refused until a cancel drops its pending step and
+    // it terminates (`ADR-0378`). Those proofs end by retiring v1, so they run
+    // in their own database; the full version lifecycle runs in a second one.
     // Saga resume and cancel authority rules run against their own database too.
     saga_namespace_boundary::saga_namespace_principal_is_refused_at_capability_creation_and_authentication()
         .await?;
@@ -1686,6 +1817,7 @@ async fn run_multi_version_coexistence_in(
             credit_stable_id,
             "saga-org-a-only",
             "org-a-saga",
+            None,
         )?;
         let (_saga_restricted_app, meta_org_a_only) =
             ws.connect_app_client(&org_a_saga_cred).await?;
@@ -1699,6 +1831,7 @@ async fn run_multi_version_coexistence_in(
             credit_stable_id,
             "coex-app-service",
             "org-a-saga-same-principal",
+            None,
         )?;
         let (_saga_same_principal_app, meta_same_principal_org_a_only) =
             ws.connect_app_client(&same_principal_org_a_cred).await?;
@@ -1784,12 +1917,98 @@ async fn run_multi_version_coexistence_in(
             "same-principal org_a-scoped v1 saga must pause in BlockedAuthority on step 2 (org_b)"
         );
         assert_eq!(started_same_principal_saga.instance.step_count, 1);
-        blocked_apps = Some((_saga_restricted_app, _saga_same_principal_app));
+        // A third v1 saga whose capability is gone for good: it is revoked
+        // while step 1 is held, so step 1 is denied before it can commit.
+        let revoked_capability_id = uuid_str(9_101);
+        let revoked_saga_cred = create_org_scoped_saga_credential(
+            ws,
+            aggregate_type_id,
+            uuid_bytes_for(org_a),
+            credit_stable_id,
+            "saga-revoked-owner",
+            "org-a-saga-revoked",
+            Some(&revoked_capability_id),
+        )?;
+        let (_saga_revoked_app, meta_revoked) = ws.connect_app_client(&revoked_saga_cred).await?;
+        let revoked_saga_id = uuid_str(504);
+        saga_barrier.hold_forward_step(&revoked_saga_id, 0);
+        let started_revoked_saga = raw_client
+            .start_saga(
+                "CrossOrgCredit",
+                Some(&revoked_saga_id),
+                BTreeMap::from([
+                    (
+                        "request_id".to_owned(),
+                        ApplicationValue::String("saga-revoked-v1".to_owned()),
+                    ),
+                    ("org_a".to_owned(), app_uuid(org_a)),
+                    ("account_a".to_owned(), app_uuid(1)),
+                    (
+                        "req_a".to_owned(),
+                        ApplicationValue::String("saga-step-a-revoked-1".to_owned()),
+                    ),
+                    ("delta_a".to_owned(), ApplicationValue::I64(55)),
+                    ("org_b".to_owned(), app_uuid(org_b)),
+                    ("account_b".to_owned(), app_uuid(2)),
+                    (
+                        "req_b".to_owned(),
+                        ApplicationValue::String("saga-step-b-revoked-1".to_owned()),
+                    ),
+                    ("delta_b".to_owned(), ApplicationValue::I64(65)),
+                ]),
+                None,
+                AttemptBudget::new(3).expect("nonzero budget"),
+                &meta_revoked,
+            )
+            .await?;
+        assert_eq!(
+            started_revoked_saga.disposition,
+            ClientSagaDisposition::Admitted
+        );
+        saga_barrier
+            .wait_forward_step_held(&revoked_saga_id, 0)
+            .await?;
+        require_cli_success(
+            run_cli(
+                [
+                    "--config".into(),
+                    ws.operator_config_path.clone().into_os_string(),
+                    "capability".into(),
+                    "revoke".into(),
+                    revoked_capability_id.into(),
+                    "--reason".into(),
+                    "requested".into(),
+                ],
+                None,
+            )?,
+            "revoke the v1 saga owner's capability",
+        )?;
+        saga_barrier.release_forward_step(&revoked_saga_id, 0);
+        let revoked_parked = raw_client
+            .await_saga(
+                &revoked_saga_id,
+                Duration::from_secs(10),
+                AttemptBudget::new(3).expect("nonzero budget"),
+                &meta_v1,
+            )
+            .await?
+            .ok_or("revoked v1 saga not found")?;
+        assert_eq!(
+            (revoked_parked.status, revoked_parked.step_count),
+            (ClientSagaStatus::BlockedAuthority, 0),
+            "step 1 must be denied under the revoked capability: {revoked_parked:?}"
+        );
+        blocked_apps = Some((
+            _saga_restricted_app,
+            _saga_same_principal_app,
+            _saga_revoked_app,
+        ));
         blocked = Some((
             paused_saga_id,
             same_principal_paused_saga_id,
             meta_org_a_only,
             meta_same_principal_org_a_only,
+            revoked_saga_id,
         ));
     }
 
@@ -2378,6 +2597,7 @@ async fn run_multi_version_coexistence_in(
         same_principal_paused_saga_id,
         meta_org_a_only,
         meta_same_principal_org_a_only,
+        revoked_saga_id,
     )) = blocked.as_ref()
     {
         // 1g. Saga gating on `riffdb contract retire-before 2`:
@@ -2459,110 +2679,24 @@ async fn run_multi_version_coexistence_in(
             "org_b balance must remain untouched after denied widening resume attempts"
         );
 
-        // Cancel records the request but never drops the denied step-2 invocation:
-        // no stored outcome is not proof that the step can no longer commit. The
-        // sagas therefore stay `BlockedAuthority`, nothing is compensated, and
-        // `retire-before 2` keeps refusing.
-        let account_balance =
-            |fields: &BTreeMap<String, ApplicationValue>| fields.get("balance").cloned();
-        let a1_before_cancel = execute_grpc_query(
+        a_blocked_authority_saga_terminates_after_cancel_and_unblocks_retire_before(
+            ws,
+            &mut raw_client,
             &mut grpc_v2,
             &meta_v2,
-            v2_app.build_query(
-                "GetAccount",
-                BTreeMap::from([
-                    ("org_id".to_owned(), app_uuid(org_a)),
-                    ("account_id".to_owned(), app_uuid(1)),
-                ]),
-                None,
-            )?,
+            &v2_app,
+            &[
+                (paused_saga_id, meta_org_a_only, 25),
+                (
+                    same_principal_paused_saga_id,
+                    meta_same_principal_org_a_only,
+                    5,
+                ),
+            ],
+            (revoked_saga_id, &meta_v1),
+            (org_a, org_b),
         )
         .await?;
-        let a1_balance_before_cancel = account_balance(
-            &a1_before_cancel.fields["account"]
-                .records
-                .first()
-                .ok_or("missing a1 before cancel")?
-                .fields,
-        );
-        for (saga_id, owner_meta) in [
-            (paused_saga_id, meta_org_a_only),
-            (
-                same_principal_paused_saga_id,
-                meta_same_principal_org_a_only,
-            ),
-        ] {
-            let cancelled = raw_client
-                .cancel_saga(
-                    saga_id,
-                    AttemptBudget::new(3).expect("nonzero budget"),
-                    owner_meta,
-                )
-                .await?
-                .ok_or("cancelled v1 saga not found")?;
-            assert_eq!(
-                cancelled.status,
-                ClientSagaStatus::BlockedAuthority,
-                "cancel must keep the pending step of scope-blocked v1 saga {saga_id}: {cancelled:?}"
-            );
-            let awaited = raw_client
-                .await_saga(
-                    saga_id,
-                    Duration::from_millis(200),
-                    AttemptBudget::new(3).expect("nonzero budget"),
-                    owner_meta,
-                )
-                .await?
-                .ok_or("awaited cancelled v1 saga not found")?;
-            assert_eq!(awaited.status, ClientSagaStatus::BlockedAuthority);
-            assert!(
-                awaited.cancel_requested,
-                "the cancel request itself must be recorded durably"
-            );
-        }
-        for (account, org, expected) in [
-            (1, org_a, a1_balance_before_cancel),
-            (2, org_b, Some(ApplicationValue::I64(200))),
-        ] {
-            let after = execute_grpc_query(
-                &mut grpc_v2,
-                &meta_v2,
-                v2_app.build_query(
-                    "GetAccount",
-                    BTreeMap::from([
-                        ("org_id".to_owned(), app_uuid(org)),
-                        ("account_id".to_owned(), app_uuid(account)),
-                    ]),
-                    None,
-                )?,
-            )
-            .await?;
-            assert_eq!(
-                account_balance(
-                    &after.fields["account"]
-                        .records
-                        .first()
-                        .ok_or("missing account after cancel")?
-                        .fields
-                ),
-                expected,
-                "cancel of a scope-blocked saga must neither compensate nor run its pending step"
-            );
-        }
-        let still_blocked_retire_out = run_cli(
-            [
-                "--config".into(),
-                ws.operator_config_path.clone().into_os_string(),
-                "contract".into(),
-                "retire-before".into(),
-                "2".into(),
-            ],
-            Some(&ws.app_dir),
-        )?;
-        assert!(
-            !still_blocked_retire_out.status.success(),
-            "contract retire-before 2 must keep refusing while the cancelled v1 sagas are non-terminal"
-        );
         drop(grpc_v1);
         drop(grpc_v2);
         drop(raw_client);

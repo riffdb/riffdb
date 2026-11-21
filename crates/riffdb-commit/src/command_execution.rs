@@ -947,6 +947,11 @@ pub enum CommandExecutionErrorKind {
     /// The request identity conflicted with an existing durable audit lifecycle
     /// (for example, reusing a `request_id` on a fresh fused audit start).
     RequestConflict,
+    /// A saga step was submitted under a fencing token or pending invocation
+    /// the saga instance no longer carries (`ADR-0378`). Nothing was written
+    /// (no outcome or admission or audit row or sequence). The holder of the
+    /// current token re-drives the step under the same identity.
+    SagaStepSuperseded,
     /// Command snapshot or scan materialization exceeded a fixed storage resource limit.
     ResourceLimit,
     /// A descendant writer committed a schema value valid in `active_contract_version`
@@ -981,6 +986,7 @@ impl CommandExecutionErrorKind {
             Self::RequestConflict => {
                 "command request identity conflicts with an existing audit lifecycle"
             }
+            Self::SagaStepSuperseded => "saga step was superseded before commit",
             Self::ResourceLimit => "command exceeded a fixed resource limit",
             Self::ContractMismatch { .. } => "command execution requires refreshing the contract",
             Self::StorageUnavailable => "command storage is unavailable",
@@ -5314,6 +5320,7 @@ fn group_peer_terminal_error(error: &CommandExecutionError) -> Option<CommandExe
         | CommandExecutionErrorKind::CommitCheckRejected
         | CommandExecutionErrorKind::DuplicateTarget
         | CommandExecutionErrorKind::RequestConflict
+        | CommandExecutionErrorKind::SagaStepSuperseded
         | CommandExecutionErrorKind::ResourceLimit
         | CommandExecutionErrorKind::ContractMismatch { .. }
         | CommandExecutionErrorKind::StorageUnavailable => None,
@@ -5585,6 +5592,7 @@ where
         CommandCandidateChainStart::InputMismatch => {
             return CommandDriverContinuation::Complete(CommandExecutionResult::InputMismatch);
         }
+        CommandCandidateChainStart::SagaStepSuperseded => return saga_step_superseded(),
         CommandCandidateChainStart::StorageFailure(error) => {
             return proven_storage_failure(error, lifecycle);
         }
@@ -5912,6 +5920,7 @@ where
                 CommandExecutionResult::InputMismatch,
             ));
         }
+        CommandCandidateChainStart::SagaStepSuperseded => return Err(saga_step_superseded()),
         CommandCandidateChainStart::StorageFailure(error) => {
             return Err(proven_storage_failure(error, lifecycle));
         }
@@ -6062,6 +6071,7 @@ where
                 CommandExecutionResult::InputMismatch,
             ));
         }
+        CommandCandidateChainStart::SagaStepSuperseded => return Err(saga_step_superseded()),
         CommandCandidateChainStart::StorageFailure(error) => {
             return Err(proven_storage_failure(error, lifecycle));
         }
@@ -6223,6 +6233,7 @@ where
                 CommandExecutionResult::InputMismatch,
             ));
         }
+        CommandCandidateChainStart::SagaStepSuperseded => return Err(saga_step_superseded()),
         CommandCandidateChainStart::StorageFailure(error) => {
             return Err(proven_storage_failure(error, lifecycle));
         }
@@ -6567,6 +6578,14 @@ fn post_evaluation_authorization_failure(
         ),
         PostEvaluationAuthorizationError::Integrity => internal_defect(lifecycle),
     }
+}
+
+/// A non-terminal refusal of one saga step (`ADR-0378`): the candidate staged
+/// nothing, so the coordinator neither fences nor stops.
+fn saga_step_superseded() -> CommandDriverContinuation {
+    CommandDriverContinuation::Failed(CommandExecutionError::without_detail(
+        CommandExecutionErrorKind::SagaStepSuperseded,
+    ))
 }
 
 fn capacity_unavailable() -> CommandDriverContinuation {

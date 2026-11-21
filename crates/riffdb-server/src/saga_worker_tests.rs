@@ -93,12 +93,11 @@ fn checkout_saga_contract_source() -> &'static str {
 }
 
 /// Delegating authoritative read port whose exact command-outcome reservation
-/// can be made unavailable on demand, so saga recovery and cancellation are
-/// exercised when the outcome lookup cannot be completed.
+/// can be made unavailable on demand, so saga recovery is exercised when the
+/// outcome lookup cannot be completed, and cancellation is shown not to use it.
 struct FaultableOutcomeReadPort {
     inner: Arc<dyn AuthoritativeReadPort>,
     outcome_reads_unavailable: Arc<AtomicBool>,
-    outcome_reads_past_deadline: Arc<AtomicBool>,
 }
 
 impl AuthoritativeReadPort for FaultableOutcomeReadPort {
@@ -144,9 +143,6 @@ impl AuthoritativeReadPort for FaultableOutcomeReadPort {
         >,
         PortAdmissionError,
     > {
-        if self.outcome_reads_past_deadline.load(Ordering::Acquire) {
-            return Box::pin(async { Err(PortAdmissionError::DeadlineExceeded) });
-        }
         if self.outcome_reads_unavailable.load(Ordering::Acquire) {
             return Box::pin(async { Err(PortAdmissionError::Unavailable) });
         }
@@ -237,7 +233,6 @@ struct SagaTestServer {
     service: Arc<RiffDbService>,
     saga_notify: Arc<SagaWorkNotification>,
     outcome_reads_unavailable: Arc<AtomicBool>,
-    outcome_reads_past_deadline: Arc<AtomicBool>,
     coordinator: Option<RunningCommandCoordinator>,
     blocking: Option<BlockingPortDriver>,
     spawner: SupervisedServiceJobSpawner,
@@ -407,7 +402,6 @@ impl SagaTestServer {
         let catalog_adapter = Arc::new(ServerCatalogReadPort::new(storage.clone(), &blocking));
         let catalog: Arc<dyn CatalogReadPort> = catalog_adapter.clone();
         let outcome_reads_unavailable = Arc::new(AtomicBool::new(false));
-        let outcome_reads_past_deadline = Arc::new(AtomicBool::new(false));
         let authoritative: Arc<dyn AuthoritativeReadPort> = Arc::new(FaultableOutcomeReadPort {
             inner: Arc::new(ServerAuthoritativeReadPort::new(
                 catalog_adapter.as_ref(),
@@ -419,7 +413,6 @@ impl SagaTestServer {
                 &blocking,
             )),
             outcome_reads_unavailable: Arc::clone(&outcome_reads_unavailable),
-            outcome_reads_past_deadline: Arc::clone(&outcome_reads_past_deadline),
         });
 
         let conflicts: Arc<dyn ConflictManager> = Arc::new(
@@ -491,6 +484,11 @@ impl SagaTestServer {
             storage.clone(),
             &blocking,
             Arc::clone(&saga_notify),
+            crate::saga_worker::SagaStepIdentityResolver {
+                database_id: real.database_id,
+                environment: environment.clone(),
+                digests: Arc::clone(&idempotency_digests),
+            },
         ));
 
         let providers = ServiceProviders::new(
@@ -547,7 +545,6 @@ impl SagaTestServer {
             service,
             saga_notify,
             outcome_reads_unavailable,
-            outcome_reads_past_deadline,
             coordinator: Some(coordinator),
             blocking: Some(blocking),
             spawner,
@@ -2945,126 +2942,63 @@ async fn cancel_compensates_a_forward_step_that_committed_before_blocked_authori
 
 // req: WF-011, WF-012, ID-001, TXN-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_keeps_blocked_forward_invocation_when_outcome_lookup_is_unavailable() {
-    let server = SagaTestServer::new("saga-cancel-lookup-unavailable");
-    let owner = server.issue_principal("cancel-lookup-owner", 3600, 1);
+async fn cancel_drops_a_blocked_forward_invocation_without_reading_its_outcome() {
+    let server = SagaTestServer::new("saga-cancel-atomic-drop");
+    let owner = server.issue_principal("cancel-drop-owner", 3600, 1);
     seed_inventory_and_wallet(&server, &owner).await;
     let saga_id = SagaId::from_unix_milliseconds_and_random(721, [0x99; 10]).expect("saga id");
-    admit_checkout_without_await(&server, &owner, saga_id, "checkout-cancel-lookup", 721, 4).await;
+    admit_checkout_without_await(&server, &owner, saga_id, "checkout-cancel-drop", 721, 4).await;
     let prepared = prepare_reserve_step_as_worker(&server, saga_id, 4);
     let blocked = mark_prepared_step_blocked_authority(&server, &prepared);
 
+    // Cancel does not look the step's outcome up (`ADR-0378`): a published
+    // read could not prove the step will never commit. It drops the step in
+    // the saga writer's own transaction, so an unavailable outcome read port
+    // neither blocks it nor is consulted.
     server
         .outcome_reads_unavailable
         .store(true, Ordering::Release);
-    let unavailable = server
-        .service
-        .cancel_saga(
-            server.request_context(&owner, 4),
-            CancelSagaRequest::new(saga_id),
-        )
-        .await
-        .expect_err("cancel must not drop an invocation whose outcome cannot be looked up");
-    assert_eq!(
-        public_kind(&unavailable),
-        Some(riffdb_errors::PublicErrorKind::StorageUnavailable),
-        "expected retryable StorageUnavailable, got {unavailable:?}"
-    );
-    let kept = stored_saga(&server, saga_id);
-    assert_eq!(kept.revision(), blocked.revision());
-    assert_eq!(
-        kept.lifecycle_status(),
-        SagaLifecycleStatusV1::BlockedAuthority
-    );
-    assert!(kept.pending_invocation().is_some());
-    assert!(!kept.cancel_requested());
-
-    // A lookup that ran out of deadline is reported as a deadline, not as
-    // unavailable storage, and still changes nothing.
-    server
-        .outcome_reads_past_deadline
-        .store(true, Ordering::Release);
-    let past_deadline = server
-        .service
-        .cancel_saga(
-            server.request_context(&owner, 6),
-            CancelSagaRequest::new(saga_id),
-        )
-        .await
-        .expect_err("cancel must not drop an invocation whose lookup timed out");
-    assert!(
-        matches!(
-            past_deadline,
-            riffdb_service::ServiceFailure::DeadlineExceeded
-        ),
-        "expected DeadlineExceeded, got {past_deadline:?}"
-    );
-    assert_eq!(stored_saga(&server, saga_id).revision(), blocked.revision());
-    server
-        .outcome_reads_past_deadline
-        .store(false, Ordering::Release);
-
-    // An absent outcome is not proof the step can no longer commit: a command
-    // queued under the same identity leaves no durable trace until the
-    // coordinator processes it. Cancel records the request and keeps the
-    // invocation; it never drops it.
-    server
-        .outcome_reads_unavailable
-        .store(false, Ordering::Release);
     let cancelled = found_view(
         server
             .service
             .cancel_saga(
-                server.request_context(&owner, 5),
+                server.request_context(&owner, 4),
                 CancelSagaRequest::new(saga_id),
             )
             .await
-            .expect("cancel_saga records the request once the lookup is available"),
-    );
-    assert_eq!(
-        cancelled.lifecycle_status(),
-        SagaLifecycleStatusV1::BlockedAuthority
+            .expect("cancel_saga drops the blocked step"),
     );
     assert!(cancelled.cancel_requested());
-    assert!(cancelled.diagnostic_reason().is_some());
-    let kept = stored_saga(&server, saga_id);
-    assert!(
-        kept.pending_invocation().is_some(),
-        "an absent outcome must not let cancel drop the pending forward invocation"
-    );
     assert_eq!(
-        server.read_entity_u64_field("Inventory", 101, "available"),
-        Some(10)
+        cancelled.lifecycle_status(),
+        SagaLifecycleStatusV1::AbortedClean,
+        "no step had committed, so the dropped saga ends without compensation"
+    );
+    assert!(cancelled.diagnostic_reason().is_none());
+    let dropped = stored_saga(&server, saga_id);
+    assert!(dropped.pending_invocation().is_none());
+    assert!(dropped.revision() > blocked.revision());
+    assert!(
+        dropped.fencing_token() > blocked.fencing_token(),
+        "the drop supersedes every executor of the dropped step"
     );
 
-    // The saga terminates legitimately once its authority is restored: the
-    // kept invocation resolves through the executor and is then compensated.
+    // The step command the superseded executor had prepared is submitted
+    // late, under the fencing token it read. It cannot commit.
+    server
+        .outcome_reads_unavailable
+        .store(false, Ordering::Release);
     server
         .service
-        .resume_saga(
-            server.request_context(&owner, 7),
-            ResumeSagaRequest::new(saga_id),
-        )
+        .execute_prepared_saga_step_for_test(prepared)
         .await
-        .expect("owner resumes the cancel-requested saga");
-    let terminal = found_view(
-        server
-            .service
-            .await_saga(
-                server.request_context(&owner, 8),
-                AwaitSagaRequest::new(saga_id, Duration::from_secs(5)).unwrap(),
-            )
-            .await
-            .expect("await_saga succeeds"),
-    );
-    assert_eq!(
-        terminal.lifecycle_status(),
-        SagaLifecycleStatusV1::Compensated
-    );
+        .expect_err("a step of a dropped invocation must not commit");
     assert_eq!(
         server.read_entity_u64_field("Inventory", 101, "available"),
-        Some(10)
+        Some(10),
+        "the dropped step applied nothing"
     );
+    assert_eq!(stored_saga(&server, saga_id), dropped);
     server.spawner.wait_for_idle().await;
 }
 

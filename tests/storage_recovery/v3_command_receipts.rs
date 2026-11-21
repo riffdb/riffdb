@@ -9,6 +9,8 @@ mod prefix_predecessors;
 mod private_archive_prefix;
 #[path = "v3_saga_journal.rs"]
 mod saga_journal;
+#[path = "v3_saga_step_fence.rs"]
+mod saga_step_fence;
 
 use super::*;
 use riffdb_storage_api::{

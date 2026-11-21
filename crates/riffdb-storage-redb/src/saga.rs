@@ -7,10 +7,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use redb::ReadableTable;
 use riffdb_storage_api::{ChangelogAttributionV3, MAX_GROUPED_WRITE_TRANSITIONS};
 use riffdb_storage_api::{
-    SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1, SagaCompareExpectedV1,
-    SagaCoordinationRepository, SagaId, SagaLeaseStateV1, SagaLifecycleStatusV1, StorageError,
-    StorageErrorKind, StoredApplicationInstallationCampaignV1, StoredSagaInstanceV1,
-    is_encoded_saga_instance_v1,
+    IdempotencyLookupCandidatesV1, SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1,
+    SagaCompareExpectedV1, SagaCoordinationRepository, SagaDropPendingOutcomeV1, SagaId,
+    SagaLeaseStateV1, SagaLifecycleStatusV1, SagaRevision, StorageError, StorageErrorKind,
+    StoredApplicationInstallationCampaignV1, StoredSagaInstanceV1, is_encoded_saga_instance_v1,
 };
 use riffdb_types::{
     ApplicationInstallationCampaignId, ApplicationInstallationPlanHash, ContractBundleHash,
@@ -406,12 +406,20 @@ enum SagaWriteRequest {
         max_claims: usize,
         cursor_partition_hash: u64,
     },
+    /// ADR-0378: drop the pending forward step unless a terminal admission
+    /// exists under its identity in this same transaction.
+    DropPendingIfNoTerminal {
+        expected_revision: SagaRevision,
+        next: Box<StoredSagaInstanceV1>,
+        candidates: Box<IdempotencyLookupCandidatesV1>,
+    },
 }
 
 enum SagaWriteResponse {
     Admit(Result<SagaAdmissionStorageOutcomeV1, StorageError>),
     Cas(Result<SagaCasOutcomeV1, StorageError>),
     ClaimDue(Result<Vec<StoredSagaInstanceV1>, StorageError>),
+    DropPending(Result<SagaDropPendingOutcomeV1, StorageError>),
 }
 
 struct SagaBatchItem {
@@ -644,6 +652,19 @@ impl RedbOperationalPorts {
                     &mut mutation_count,
                 )?
                 .map(|outcome| SagaWriteResponse::ClaimDue(Ok(outcome))),
+                SagaWriteRequest::DropPendingIfNoTerminal {
+                    expected_revision,
+                    next,
+                    candidates,
+                } => Self::apply_drop_pending_in_tx(
+                    &access,
+                    &mut mem_state,
+                    *expected_revision,
+                    next,
+                    candidates,
+                    &mut mutation_count,
+                )?
+                .map(|outcome| SagaWriteResponse::DropPending(Ok(outcome))),
             };
             let Some(response) = outcome else { break };
             staged_responses.push(response);
@@ -686,6 +707,9 @@ impl RedbOperationalPorts {
                 }
                 SagaWriteRequest::ClaimDue { .. } => {
                     item.set_response(SagaWriteResponse::ClaimDue(Err(cloned_err)));
+                }
+                SagaWriteRequest::DropPendingIfNoTerminal { .. } => {
+                    item.set_response(SagaWriteResponse::DropPending(Err(cloned_err)));
                 }
             }
         }
@@ -771,6 +795,67 @@ impl RedbOperationalPorts {
 
         Ok(Self::stage_saga(access, mem_state, next, mutation_count)?
             .then(|| SagaCasOutcomeV1::Applied(Box::new(next.clone()))))
+    }
+
+    /// The atomic drop of `ADR-0378` decision 5.
+    ///
+    /// The admission state is read through this batch's own write access, so
+    /// it includes every command batch ordered before it, applied or merely
+    /// sealed and not yet acknowledged durable. A legacy `Pending` admission
+    /// does not block the drop: its attempt must still pass the saga step
+    /// fence, which the replacement written here supersedes.
+    fn apply_drop_pending_in_tx(
+        access: &RedbWriteAccess,
+        mem_state: &mut SagaMemoryState,
+        expected_revision: SagaRevision,
+        next: &StoredSagaInstanceV1,
+        candidates: &IdempotencyLookupCandidatesV1,
+        mutation_count: &mut usize,
+    ) -> Result<Option<SagaDropPendingOutcomeV1>, StorageError> {
+        let saga_id = next.saga_id();
+        let current = if let Some(cached) = mem_state.sagas_by_id.get(&saga_id).cloned() {
+            Some(cached)
+        } else {
+            Self::read_saga_in_write(access, saga_id)?
+        };
+        let Some(current) = current else {
+            return Ok(Some(SagaDropPendingOutcomeV1::Conflict(None)));
+        };
+        let droppable = current.revision() == expected_revision
+            && next.revision() > current.revision()
+            && next.fencing_token() > current.fencing_token()
+            && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority
+            && current.contract_lineage() == next.contract_lineage()
+            && current.saga_plan_hash() == next.saga_plan_hash()
+            && current.pending_invocation().is_some_and(|pending| {
+                let scope = &candidates.as_slice()[0];
+                pending.direction() == riffdb_types::SagaStepDirectionV1::Forward
+                    && scope.database_id() == current.database_id()
+                    && scope.environment() == current.environment()
+                    && scope.tenant_scope() == pending.tenant_scope()
+                    && scope.principal_id() == pending.delegated_actor_id()
+                    && scope.contract_lineage() == pending.contract_lineage()
+                    && scope.command_id() == pending.command_id()
+            });
+        if !droppable {
+            return Ok(Some(SagaDropPendingOutcomeV1::Conflict(Some(Box::new(
+                current,
+            )))));
+        }
+        if crate::application::matching_admissions(access, candidates)?
+            .iter()
+            .any(|state| {
+                matches!(
+                    state,
+                    riffdb_storage_api::StoredAdmissionStateV1::StoredOutcome(_)
+                        | riffdb_storage_api::StoredAdmissionStateV1::ExecutionFailed(_)
+                )
+            })
+        {
+            return Ok(Some(SagaDropPendingOutcomeV1::TerminalOutcomeExists));
+        }
+        Ok(Self::stage_saga(access, mem_state, next, mutation_count)?
+            .then(|| SagaDropPendingOutcomeV1::Dropped(Box::new(next.clone()))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1004,6 +1089,25 @@ impl RedbOperationalPorts {
     }
 }
 
+/// Reads the saga instance as one command batch's write transaction sees it
+/// (`ADR-0378`): the same point read the saga writer itself issues.
+pub(crate) fn read_saga_in_write_access(
+    access: &RedbWriteAccess,
+    id: SagaId,
+) -> Result<Option<StoredSagaInstanceV1>, StorageError> {
+    RedbOperationalPorts::read_saga_in_write(access, id)
+}
+
+#[cfg(feature = "test-fixtures")]
+impl RedbOperationalPorts {
+    /// Fixture-only observation of the single mutation gate, for proofs that a
+    /// lease is held across a span of storage calls. Normal builds omit it.
+    #[doc(hidden)]
+    pub fn mutation_gate_is_held_for_test(&self) -> Result<bool, StorageError> {
+        self.shared.mutation_gate.is_busy()
+    }
+}
+
 fn saga_inputs_match_for_idempotent_replay(
     existing: &StoredSagaInstanceV1,
     candidate: &StoredSagaInstanceV1,
@@ -1047,7 +1151,9 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
         }
         match self.submit_saga_write(SagaWriteRequest::Admit(Box::new(instance.clone()))) {
             SagaWriteResponse::Admit(res) => res,
-            SagaWriteResponse::Cas(_) | SagaWriteResponse::ClaimDue(_) => {
+            SagaWriteResponse::Cas(_)
+            | SagaWriteResponse::ClaimDue(_)
+            | SagaWriteResponse::DropPending(_) => {
                 Err(storage_error(StorageErrorKind::InvariantViolation))
             }
         }
@@ -1089,7 +1195,41 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
             next: Box::new(next.clone()),
         }) {
             SagaWriteResponse::Cas(res) => res,
-            SagaWriteResponse::Admit(_) | SagaWriteResponse::ClaimDue(_) => {
+            SagaWriteResponse::Admit(_)
+            | SagaWriteResponse::ClaimDue(_)
+            | SagaWriteResponse::DropPending(_) => {
+                Err(storage_error(StorageErrorKind::InvariantViolation))
+            }
+        }
+    }
+
+    fn drop_pending_saga_step_if_no_terminal(
+        &self,
+        expected_revision: SagaRevision,
+        next: &StoredSagaInstanceV1,
+        candidates: &IdempotencyLookupCandidatesV1,
+    ) -> Result<SagaDropPendingOutcomeV1, StorageError> {
+        // The replacement must be the dropped successor and nothing else: no
+        // pending step, a later revision, and a fencing token that supersedes
+        // every attempt submitted under the dropped invocation.
+        if next.revision() <= expected_revision
+            || next.pending_invocation().is_some()
+            || !matches!(
+                next.lifecycle_status(),
+                SagaLifecycleStatusV1::Compensating | SagaLifecycleStatusV1::AbortedClean
+            )
+        {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        match self.submit_saga_write(SagaWriteRequest::DropPendingIfNoTerminal {
+            expected_revision,
+            next: Box::new(next.clone()),
+            candidates: Box::new(candidates.clone()),
+        }) {
+            SagaWriteResponse::DropPending(res) => res,
+            SagaWriteResponse::Admit(_)
+            | SagaWriteResponse::Cas(_)
+            | SagaWriteResponse::ClaimDue(_) => {
                 Err(storage_error(StorageErrorKind::InvariantViolation))
             }
         }
@@ -1117,7 +1257,9 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
             cursor_partition_hash,
         }) {
             SagaWriteResponse::ClaimDue(res) => res,
-            SagaWriteResponse::Admit(_) | SagaWriteResponse::Cas(_) => {
+            SagaWriteResponse::Admit(_)
+            | SagaWriteResponse::Cas(_)
+            | SagaWriteResponse::DropPending(_) => {
                 Err(storage_error(StorageErrorKind::InvariantViolation))
             }
         }

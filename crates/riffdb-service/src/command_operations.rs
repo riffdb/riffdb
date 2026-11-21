@@ -3519,7 +3519,11 @@ fn map_command_execution(
                 TerminalKind::OutcomeUncertain,
             ),
         },
-        CommandExecutionErrorKind::InternalDefect => (
+        // Only a saga step carries a fence (`ADR-0378`), and the saga executor
+        // consumes that result itself: an application command reporting it
+        // contradicts the coordinator.
+        CommandExecutionErrorKind::InternalDefect
+        | CommandExecutionErrorKind::SagaStepSuperseded => (
             service.internal_failure(
                 ServiceOperationV1::ExecuteCommand,
                 InternalDefect::LowerIntegrity,

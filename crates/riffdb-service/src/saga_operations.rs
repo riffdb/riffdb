@@ -24,12 +24,13 @@ use riffdb_policy::{CommandExecutionClass, Decision, OperationRequest, Untrusted
 use riffdb_types::{
     CanonicalRecord, CanonicalString, CanonicalValue, CommandId, CommittedSagaStepRecordV1,
     FieldId, OutcomeId, PendingStepInvocationV1, RequestId, SagaAdmissionStorageOutcomeV1,
-    SagaCasOutcomeV1, SagaCompareExpectedV1, SagaFencingToken, SagaId, SagaLeaseStateV1,
-    SagaLifecycleStatusV1, SagaRetainedAuthorityV1, SagaRevision, SagaStepDirectionV1,
-    SagaStepEffectDispositionV1, SagaTerminalOutcomeRecordV1, ServiceIngressKindV1,
-    ServiceOperationV1, StoredSagaInstanceV1, Timestamp, compute_saga_partition_hash,
-    decode_canonical_value, derive_saga_step_idempotency_key, derive_saga_step_idempotency_uuid,
-    encode_canonical_command_input, encode_canonical_record, format_saga_delegated_actor_id,
+    SagaCasOutcomeV1, SagaCompareExpectedV1, SagaDropPendingOutcomeV1, SagaFencingToken, SagaId,
+    SagaLeaseStateV1, SagaLifecycleStatusV1, SagaRetainedAuthorityV1, SagaRevision,
+    SagaStepDirectionV1, SagaStepEffectDispositionV1, SagaStepFence, SagaTerminalOutcomeRecordV1,
+    ServiceIngressKindV1, ServiceOperationV1, StoredSagaInstanceV1, Timestamp,
+    compute_saga_partition_hash, decode_canonical_value, derive_saga_step_idempotency_key,
+    derive_saga_step_idempotency_uuid, encode_canonical_command_input, encode_canonical_record,
+    format_saga_delegated_actor_id,
 };
 
 use crate::command_operations::{
@@ -183,6 +184,7 @@ impl RiffDbService {
                 &control,
                 None,
                 instance.saga_id(),
+                instance.fencing_token(),
                 invocation,
                 instance.retained_authority(),
                 &saga_delegation,
@@ -658,18 +660,16 @@ async fn cancel_saga_impl(
         {
             break;
         }
-        let next_revision = current
-            .revision()
-            .checked_next()
-            .ok_or_else(PublicError::storage_unavailable)?;
-        let next_fencing = current
-            .fencing_token()
-            .checked_next()
-            .ok_or_else(PublicError::storage_unavailable)?;
         // `BlockedAuthority` does not by itself prove that the pending forward
-        // step never committed. Resolve its exact persisted idempotency
-        // identity against authoritative storage, for the revision this
-        // compare-and-swap replaces, so a committed step is compensated.
+        // step never committed, and a read of its outcome cannot prove that it
+        // never will: a command queued under the invocation leaves no durable
+        // trace until the writer processes it. So cancel does not look the
+        // outcome up. It asks the saga writer to drop the invocation in one
+        // transaction that also reads the step identity's admission state
+        // (`ADR-0378`). Every command commit is ordered with that transaction:
+        // a step ordered before it is seen and compensated, and a step ordered
+        // after it is refused by its saga step fence, because the drop
+        // advances the fencing token and removes the invocation.
         let blocked_forward_pending = current
             .pending_invocation()
             .filter(|pending| {
@@ -677,118 +677,69 @@ async fn cancel_saga_impl(
                     && pending.direction() == SagaStepDirectionV1::Forward
             })
             .cloned();
-        let blocked_forward_resolution = match &blocked_forward_pending {
-            None => None,
-            Some(pending) => Some(
-                match lookup_pending_invocation_outcome(
-                    &service,
-                    context.control(),
-                    current.saga_id(),
+        let mut blocked_step_committed = false;
+        if let Some(pending) = blocked_forward_pending {
+            let dropped = cancelled_saga_successor(
+                &service,
+                &current,
+                now,
+                CancelDisposition::DropBlockedForwardStep,
+            )?;
+            #[cfg(feature = "test-fixtures")]
+            if crate::saga_test_probe::observe(
+                crate::saga_test_probe::SagaStepTestPoint::BlockedStepDrop,
+                current.saga_id(),
+                &pending,
+            ) == crate::saga_test_probe::SagaStepProbeAction::DropUnavailable
+            {
+                return Err(PublicError::storage_unavailable().into());
+            }
+            match wait_with_control(
+                context.control(),
+                service.providers.deadline_scheduler.as_ref(),
+                port.drop_pending_if_no_terminal(
+                    current.revision(),
+                    dropped,
                     pending,
-                )
-                .await
-                {
-                    // No durable outcome exists under the invocation identity
-                    // at the instant of the read. That is not final: a command
-                    // submitted under this identity leaves no durable trace
-                    // until the coordinator processes it, its deadline is a
-                    // process-local monotonic instant that is not persisted
-                    // with the invocation, and the coordinator checks it only
-                    // at safe points before the storage transaction. Nothing
-                    // here can prove such a command can no longer commit, so
-                    // the invocation is kept and only the request is recorded.
-                    Ok(None) => BlockedForwardResolution::Absent,
-                    // The step reached a durable terminal outcome. Keep the
-                    // invocation and hand it to the executor, which records the
-                    // stored outcome in the ledger so compensation covers it.
-                    Ok(Some(
-                        AuthoritativeOutcomeSnapshot::Journaled { .. }
-                        | AuthoritativeOutcomeSnapshot::ExecutionFailed { .. },
-                    )) => BlockedForwardResolution::DurableOutcome,
-                    // Evaluation is still in flight, or the lookup could not be
-                    // completed: commit status is unknown, so nothing changes.
-                    Ok(Some(AuthoritativeOutcomeSnapshot::Pending(_))) => {
-                        return Err(PublicError::storage_unavailable().into());
-                    }
-                    Err(unavailable) => {
-                        return Err(match unavailable.wait_error() {
-                            Some(wait) => map_wait_error(wait),
-                            None => PublicError::storage_unavailable().into(),
-                        });
-                    }
-                },
-            ),
-        };
-        // A pending invocation is never dropped by cancel (ADR-0334: neither
-        // direction may advance past an invocation of unknown commit status).
-        let next_pending = current.pending_invocation().cloned();
-        let (next_status, next_step, next_lease) =
-            if blocked_forward_resolution == Some(BlockedForwardResolution::DurableOutcome) {
-                (
-                    SagaLifecycleStatusV1::Compensating,
-                    current.current_step_index(),
-                    None,
-                )
-            } else if next_pending.is_none() {
-                if let Some(comp_idx) = current.next_uncompensated_effectful_step_index() {
-                    (SagaLifecycleStatusV1::Compensating, comp_idx, None)
-                } else {
-                    (
-                        SagaLifecycleStatusV1::AbortedClean,
-                        current.current_step_index(),
-                        None,
-                    )
-                }
-            } else {
-                (
-                    current.lifecycle_status(),
-                    current.current_step_index(),
-                    current.lease().copied(),
-                )
-            };
-        let next_diagnostic =
-            if blocked_forward_resolution == Some(BlockedForwardResolution::DurableOutcome) {
-                None
-            } else {
-                current.diagnostic_reason().map(str::to_owned)
-            };
-        let updated = StoredSagaInstanceV1::new(
-            current.saga_id(),
-            current.database_id(),
-            current.environment().clone(),
-            current.tenant_scope().clone(),
-            current.contract_lineage().clone(),
-            current.contract_version(),
-            current.contract_bundle_hash(),
-            current.saga_plan_hash(),
-            current.saga_name().to_owned(),
-            current.execution_role().to_owned(),
-            current.delegated_actor_id().clone(),
-            current.partition_hash(),
-            current.caller_idempotency_key().clone(),
-            current.retained_authority().clone(),
-            next_revision,
-            next_fencing,
-            next_status,
-            next_step,
-            true,
-            0,
-            now,
-            next_lease,
-            current.saga_input_bytes().to_vec(),
-            next_pending,
-            current.step_ledger().to_vec(),
-            current.terminal_outcome().cloned(),
-            next_diagnostic,
-            current.created_at(),
-            now,
-        )
-        .map_err(|_| {
-            service.internal_failure(
-                ServiceOperationV1::ExecuteCommand,
-                InternalDefect::ProofMismatch,
+                    context.control(),
+                ),
             )
-        })?;
+            .await
+            .map_err(map_wait_error)?
+            .map_err(|error| map_saga_port_error(&service, error))?
+            {
+                // Final: no step under the dropped invocation can commit.
+                SagaDropPendingOutcomeV1::Dropped(applied) => {
+                    current = *applied;
+                    break;
+                }
+                // The saga changed between the read and the drop (a resume,
+                // another cancel, or a claim). Re-read, re-authorize, retry.
+                SagaDropPendingOutcomeV1::Conflict(Some(latest)) => {
+                    current = *latest;
+                    continue;
+                }
+                SagaDropPendingOutcomeV1::Conflict(None) => {
+                    return Ok(GetSagaResult::NotFound);
+                }
+                // The step reached a durable terminal outcome and nothing was
+                // dropped. Keep the invocation and hand it to the executor,
+                // which records the stored outcome so compensation covers it.
+                SagaDropPendingOutcomeV1::TerminalOutcomeExists => {
+                    blocked_step_committed = true;
+                }
+            }
+        }
+        let updated = cancelled_saga_successor(
+            &service,
+            &current,
+            now,
+            if blocked_step_committed {
+                CancelDisposition::CompensateCommittedBlockedStep
+            } else {
+                CancelDisposition::RecordRequest
+            },
+        )?;
         match wait_with_control(
             context.control(),
             service.providers.deadline_scheduler.as_ref(),
@@ -819,6 +770,114 @@ async fn cancel_saga_impl(
     let result = GetSagaResult::Found(Box::new(SagaInstanceView::from_stored(&current)));
     ensure_response_budget(&result)?;
     Ok(result)
+}
+
+/// How one `cancel_saga` attempt replaces the instance it read.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CancelDisposition {
+    /// Record the request. A pending invocation, its status, and its lease are
+    /// kept; with nothing pending the saga starts compensating or ends.
+    RecordRequest,
+    /// The blocked forward step is dropped by the atomic drop (`ADR-0378`).
+    DropBlockedForwardStep,
+    /// The blocked forward step has a stored outcome: keep it pending and let
+    /// the executor record and compensate it.
+    CompensateCommittedBlockedStep,
+}
+
+/// Builds the instance one `cancel_saga` attempt writes over `current`. Every
+/// attempt advances the fencing token, so an executor that still holds the
+/// previous token can neither advance the saga nor commit a step for it.
+fn cancelled_saga_successor(
+    service: &RiffDbServiceInner,
+    current: &StoredSagaInstanceV1,
+    now: Timestamp,
+    disposition: CancelDisposition,
+) -> ServiceResult<StoredSagaInstanceV1> {
+    let next_revision = current
+        .revision()
+        .checked_next()
+        .ok_or_else(PublicError::storage_unavailable)?;
+    let next_fencing = current
+        .fencing_token()
+        .checked_next()
+        .ok_or_else(PublicError::storage_unavailable)?;
+    // A pending invocation of unknown commit status is never dropped here
+    // (ADR-0334); only the atomic drop may remove one.
+    let next_pending = match disposition {
+        CancelDisposition::DropBlockedForwardStep => None,
+        CancelDisposition::RecordRequest | CancelDisposition::CompensateCommittedBlockedStep => {
+            current.pending_invocation().cloned()
+        }
+    };
+    let (next_status, next_step, next_lease) =
+        if disposition == CancelDisposition::CompensateCommittedBlockedStep {
+            (
+                SagaLifecycleStatusV1::Compensating,
+                current.current_step_index(),
+                None,
+            )
+        } else if next_pending.is_none() {
+            if let Some(comp_idx) = current.next_uncompensated_effectful_step_index() {
+                (SagaLifecycleStatusV1::Compensating, comp_idx, None)
+            } else {
+                (
+                    SagaLifecycleStatusV1::AbortedClean,
+                    current.current_step_index(),
+                    None,
+                )
+            }
+        } else {
+            (
+                current.lifecycle_status(),
+                current.current_step_index(),
+                current.lease().copied(),
+            )
+        };
+    // The reason a step was blocked no longer describes a saga that left
+    // `BlockedAuthority`.
+    let next_diagnostic = match disposition {
+        CancelDisposition::RecordRequest => current.diagnostic_reason().map(str::to_owned),
+        CancelDisposition::DropBlockedForwardStep
+        | CancelDisposition::CompensateCommittedBlockedStep => None,
+    };
+    StoredSagaInstanceV1::new(
+        current.saga_id(),
+        current.database_id(),
+        current.environment().clone(),
+        current.tenant_scope().clone(),
+        current.contract_lineage().clone(),
+        current.contract_version(),
+        current.contract_bundle_hash(),
+        current.saga_plan_hash(),
+        current.saga_name().to_owned(),
+        current.execution_role().to_owned(),
+        current.delegated_actor_id().clone(),
+        current.partition_hash(),
+        current.caller_idempotency_key().clone(),
+        current.retained_authority().clone(),
+        next_revision,
+        next_fencing,
+        next_status,
+        next_step,
+        true,
+        0,
+        now,
+        next_lease,
+        current.saga_input_bytes().to_vec(),
+        next_pending,
+        current.step_ledger().to_vec(),
+        current.terminal_outcome().cloned(),
+        next_diagnostic,
+        current.created_at(),
+        now,
+    )
+    .map_err(|_| {
+        service.internal_failure(
+            ServiceOperationV1::ExecuteCommand,
+            InternalDefect::ProofMismatch,
+        )
+    })
 }
 
 async fn resume_saga_impl(
@@ -1483,12 +1542,21 @@ async fn advance_saga_loop_with_catalog(
             control,
             active_catalog,
             current.saga_id(),
+            current.fencing_token(),
             &invocation,
             current.retained_authority(),
             &saga_delegation,
             pending_is_freshly_prepared,
         )
         .await?;
+        // ADR-0378: the saga moved on while this executor's step was in
+        // flight, and the writer refused the step with nothing written. This
+        // executor no longer holds the saga: it stops and changes nothing.
+        // Whoever holds the current fencing token re-drives the invocation
+        // under the same idempotency identity.
+        if matches!(step_outcome, StepExecutionOutcome::Superseded) {
+            break;
+        }
         #[cfg(feature = "test-fixtures")]
         let step_outcome = if pending_is_freshly_prepared
             && invocation.direction() == SagaStepDirectionV1::Forward
@@ -1986,6 +2054,10 @@ enum StepExecutionOutcome {
     ExecutionFailed(riffdb_types::ExecutionFailureCode),
     BlockedAuthority(String),
     RetryableTransient(String),
+    /// The writer refused the step because the saga no longer carries the
+    /// fencing token or pending invocation it was submitted under
+    /// (`ADR-0378`). Nothing was written.
+    Superseded,
 }
 
 fn derive_step_request_id(
@@ -2003,34 +2075,13 @@ fn derive_step_request_id(
     RequestId::from_bytes(bytes).map_err(|_| PublicError::storage_unavailable().into())
 }
 
-/// What an authoritative lookup proved about a `BlockedAuthority` saga's
-/// pending forward invocation at the moment `cancel_saga` inspected it.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum BlockedForwardResolution {
-    /// No durable outcome is stored under the invocation identity.
-    Absent,
-    /// A committed or deterministically failed outcome is stored.
-    DurableOutcome,
-}
-
 /// Why a pending invocation's durable outcome could not be observed.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OutcomeLookupUnavailable {
-    /// Read capacity was not granted; carries the request-control cause when
-    /// cancellation or the deadline, not capacity, ended the wait.
-    NotAdmitted(Option<ControlledWaitError>),
-    /// The admitted read failed or its driver stopped; carries the
-    /// request-control cause when one ended the wait.
-    ReadFailed(Option<ControlledWaitError>),
-}
-
-impl OutcomeLookupUnavailable {
-    /// Cancellation or deadline that ended the lookup, when that was the cause.
-    const fn wait_error(self) -> Option<ControlledWaitError> {
-        match self {
-            Self::NotAdmitted(wait) | Self::ReadFailed(wait) => wait,
-        }
-    }
+    /// Read capacity was not granted.
+    NotAdmitted,
+    /// The admitted read failed, or its driver or the request stopped.
+    ReadFailed,
 }
 
 /// Reads the durable outcome stored under the exact persisted idempotency
@@ -2058,7 +2109,7 @@ async fn lookup_pending_invocation_outcome(
         invocation,
     ) == crate::saga_test_probe::SagaStepProbeAction::OutcomeLookupUnavailable
     {
-        return Err(OutcomeLookupUnavailable::NotAdmitted(None));
+        return Err(OutcomeLookupUnavailable::NotAdmitted);
     }
     let permit = wait_with_control(
         control,
@@ -2069,16 +2120,8 @@ async fn lookup_pending_invocation_outcome(
             .reserve_read_outcome(control),
     )
     .await
-    .map_err(|wait| OutcomeLookupUnavailable::NotAdmitted(Some(wait)))?
-    .map_err(|admission| {
-        OutcomeLookupUnavailable::NotAdmitted(match admission {
-            crate::PortAdmissionError::Cancelled => Some(ControlledWaitError::Cancelled),
-            crate::PortAdmissionError::DeadlineExceeded => {
-                Some(ControlledWaitError::DeadlineExceeded)
-            }
-            crate::PortAdmissionError::Unavailable | crate::PortAdmissionError::Stopped => None,
-        })
-    })?;
+    .map_err(|_| OutcomeLookupUnavailable::NotAdmitted)?
+    .map_err(|_| OutcomeLookupUnavailable::NotAdmitted)?;
     let lookup = AuthoritativeOutcomeRequest::raw_key(
         invocation.contract_lineage().clone(),
         invocation.command_id(),
@@ -2088,7 +2131,7 @@ async fn lookup_pending_invocation_outcome(
     );
     let receipt = permit
         .submit(lookup)
-        .map_err(|_| OutcomeLookupUnavailable::NotAdmitted(None))?;
+        .map_err(|_| OutcomeLookupUnavailable::NotAdmitted)?;
     match wait_with_control(
         control,
         service.providers.deadline_scheduler.as_ref(),
@@ -2097,10 +2140,9 @@ async fn lookup_pending_invocation_outcome(
     .await
     {
         Ok(Ok(Ok(snapshot))) => Ok(snapshot),
-        Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) => {
-            Err(OutcomeLookupUnavailable::ReadFailed(None))
+        Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) | Err(_) => {
+            Err(OutcomeLookupUnavailable::ReadFailed)
         }
-        Err(wait) => Err(OutcomeLookupUnavailable::ReadFailed(Some(wait))),
     }
 }
 
@@ -2110,6 +2152,7 @@ async fn execute_or_resolve_saga_step(
     control: &RequestControl,
     active_catalog: Option<&riffdb_catalog::ActiveCatalogSnapshot>,
     saga_id: SagaId,
+    fencing_token: SagaFencingToken,
     invocation: &PendingStepInvocationV1,
     retained_authority: &SagaRetainedAuthorityV1,
     saga_delegation: &SagaExecutionDelegation,
@@ -2148,7 +2191,7 @@ async fn execute_or_resolve_saga_step(
                 ));
             }
             Ok(None) => {}
-            Err(OutcomeLookupUnavailable::ReadFailed(_)) => {
+            Err(OutcomeLookupUnavailable::ReadFailed) => {
                 return Ok(StepExecutionOutcome::RetryableTransient(
                     "outcome lookup temporarily unavailable".to_owned(),
                 ));
@@ -2156,7 +2199,7 @@ async fn execute_or_resolve_saga_step(
             // The read was never admitted. Resubmitting under the same identity
             // is still safe, but a denial may no longer be reported as "denied
             // before commit".
-            Err(OutcomeLookupUnavailable::NotAdmitted(_)) => recovered_outcome_unknown = true,
+            Err(OutcomeLookupUnavailable::NotAdmitted) => recovered_outcome_unknown = true,
         }
     }
     // `BlockedAuthority` asserts that this invocation has no durable outcome.
@@ -2175,8 +2218,17 @@ async fn execute_or_resolve_saga_step(
     };
 
     // Step 2: Verify live capability and role authority before submitting a new command execution.
+    // ADR-0378: the step is authorized, prepared, and committed as this
+    // executor's attempt at this invocation. The fencing token is the one on
+    // the saga instance this executor read; the writer refuses the command if
+    // the instance carries another token or another invocation when it commits.
     let step_authority = SagaStepAuthority::new(
-        saga_id,
+        SagaStepFence::new(
+            saga_id,
+            fencing_token,
+            invocation.step_index(),
+            invocation.direction(),
+        ),
         retained_authority.capability_id(),
         retained_authority.capability_revision(),
         retained_authority.principal_id().clone(),
@@ -2410,6 +2462,35 @@ async fn execute_or_resolve_saga_step(
         )
     })?;
 
+    #[cfg(feature = "test-fixtures")]
+    if pending_is_freshly_prepared
+        && crate::saga_test_probe::observe(
+            crate::saga_test_probe::SagaStepTestPoint::StepCommandPrepared,
+            saga_id,
+            invocation,
+        ) == crate::saga_test_probe::SagaStepProbeAction::DetachSubmission
+    {
+        let detached_invocation = invocation.clone();
+        service.providers.spawner.spawn(Box::pin(async move {
+            crate::saga_test_probe::observe(
+                crate::saga_test_probe::SagaStepTestPoint::DetachedStepCommandRelease,
+                saga_id,
+                &detached_invocation,
+            );
+            let completion = match permit.submit(preparation) {
+                Ok(receipt) => Some(receipt.completion().await),
+                Err(_) => None,
+            };
+            crate::saga_test_probe::observe_completion(
+                saga_id,
+                &detached_invocation,
+                step_command_outcome_class(completion.as_ref()),
+            );
+        }));
+        return Ok(StepExecutionOutcome::BlockedAuthority(
+            "saga step command denied by current capability or policy".to_owned(),
+        ));
+    }
     let receipt = match permit.submit(preparation) {
         Ok(receipt) => receipt,
         Err(_) => {
@@ -2418,7 +2499,14 @@ async fn execute_or_resolve_saga_step(
             ));
         }
     };
-    match receipt.completion().await {
+    let completion = receipt.completion().await;
+    #[cfg(feature = "test-fixtures")]
+    crate::saga_test_probe::observe_completion(
+        saga_id,
+        invocation,
+        step_command_outcome_class(Some(&completion)),
+    );
+    match completion {
         Ok(CoordinatorCommandResult::Committed(committed)) => Ok(StepExecutionOutcome::Committed {
             outcome_id: committed.stored_outcome().declared_outcome().outcome_id(),
             outcome_record: committed
@@ -2445,10 +2533,30 @@ async fn execute_or_resolve_saga_step(
                     riffdb_types::ExecutionFailureCode::ResourceLimit,
                 ))
             }
+            riffdb_commit::CommandExecutionErrorKind::SagaStepSuperseded => {
+                Ok(StepExecutionOutcome::Superseded)
+            }
             _ => Ok(StepExecutionOutcome::RetryableTransient(
                 "command execution transient contention or timeout".to_owned(),
             )),
         },
+    }
+}
+
+/// Fixture-only classification of one step command result for the probe.
+#[cfg(feature = "test-fixtures")]
+fn step_command_outcome_class(
+    completion: Option<&Result<CoordinatorCommandResult, riffdb_commit::CommandExecutionError>>,
+) -> crate::saga_test_probe::SagaStepCommandOutcome {
+    use crate::saga_test_probe::SagaStepCommandOutcome;
+    match completion {
+        Some(Ok(CoordinatorCommandResult::Committed(_))) => SagaStepCommandOutcome::Committed,
+        Some(Err(error))
+            if error.kind() == riffdb_commit::CommandExecutionErrorKind::SagaStepSuperseded =>
+        {
+            SagaStepCommandOutcome::Superseded
+        }
+        _ => SagaStepCommandOutcome::Other,
     }
 }
 
@@ -2471,6 +2579,8 @@ async fn advance_saga_step(
         .ok_or_else(PublicError::storage_unavailable)?;
 
     let updated = match outcome {
+        // A superseded executor writes nothing (`ADR-0378`).
+        StepExecutionOutcome::Superseded => return Ok(None),
         StepExecutionOutcome::Committed {
             outcome_id,
             outcome_record,

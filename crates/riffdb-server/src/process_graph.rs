@@ -952,6 +952,11 @@ impl ProductionGraphBuilder {
             storage.clone(),
             &blocking,
             Arc::clone(&saga_notify),
+            crate::saga_worker::SagaStepIdentityResolver {
+                database_id,
+                environment: environment.clone(),
+                digests: Arc::clone(&idempotency_digests),
+            },
         ));
         let saga_clock = clocks.authorization();
         let saga_worker_id = server_generation.bytes();

@@ -6,13 +6,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use riffdb_idempotency::{
+    CommandIdempotencyScopeV1, IdempotencyDigestProvider, prepare_idempotency_lookup,
+};
 use riffdb_policy::AuthorizationClock;
 use riffdb_service::{
     PortFuture, RequestControl, RiffDbService, SagaCoordinationPort, SagaPortError,
 };
 use riffdb_storage_api::{SagaCoordinationRepository, StorageError, StorageErrorKind};
 use riffdb_types::{
-    SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1, SagaCompareExpectedV1, SagaId,
+    DatabaseId, Environment, PendingStepInvocationV1, SagaAdmissionStorageOutcomeV1,
+    SagaCasOutcomeV1, SagaCompareExpectedV1, SagaDropPendingOutcomeV1, SagaId, SagaRevision,
     StoredSagaInstanceV1, Timestamp,
 };
 use tokio::sync::Notify;
@@ -95,7 +99,20 @@ pub(crate) struct ServerSagaCoordinator {
         SagaCasOutcomeV1,
         SagaPortError,
     >,
+    drop_pending: BlockingPortExecutor<
+        (SagaRevision, StoredSagaInstanceV1, PendingStepInvocationV1),
+        SagaDropPendingOutcomeV1,
+        SagaPortError,
+    >,
     notify: Arc<SagaWorkNotification>,
+}
+
+/// What the atomic drop needs to name a pending step's idempotency identity
+/// under every readable digest key, exactly as an outcome lookup does.
+pub(crate) struct SagaStepIdentityResolver {
+    pub(crate) database_id: DatabaseId,
+    pub(crate) environment: Environment,
+    pub(crate) digests: Arc<dyn IdempotencyDigestProvider>,
 }
 
 impl ServerSagaCoordinator {
@@ -103,11 +120,43 @@ impl ServerSagaCoordinator {
         storage: SharedRedbOperationalPorts,
         driver: &BlockingPortDriver,
         notify: Arc<SagaWorkNotification>,
+        identities: SagaStepIdentityResolver,
     ) -> Self {
         let admit_storage = storage.clone();
         let read_storage = storage.clone();
+        let drop_storage = storage.clone();
         let cas_storage = storage;
         Self {
+            drop_pending: driver.executor(move |request| {
+                let (expected_revision, next, pending): (
+                    SagaRevision,
+                    StoredSagaInstanceV1,
+                    PendingStepInvocationV1,
+                ) = request;
+                // The same bounded candidate set the writer rechecks for the
+                // step command: one identity per readable digest key.
+                let scope = CommandIdempotencyScopeV1::new(
+                    identities.database_id,
+                    identities.environment.clone(),
+                    pending.tenant_scope().clone(),
+                    pending.delegated_actor_id().clone(),
+                    pending.contract_lineage().clone(),
+                    pending.command_id(),
+                );
+                let lookup = prepare_idempotency_lookup(
+                    &scope,
+                    pending.caller_idempotency_key(),
+                    identities.digests.as_ref(),
+                )
+                .map_err(|_| SagaPortError::Unavailable)?;
+                drop_storage
+                    .drop_pending_saga_step_if_no_terminal(
+                        expected_revision,
+                        &next,
+                        lookup.lookup_candidates(),
+                    )
+                    .map_err(map_storage_error)
+            }),
             admit: driver.executor(move |candidate| {
                 admit_storage
                     .admit_or_get_saga(&candidate)
@@ -172,6 +221,25 @@ impl SagaCoordinationPort for ServerSagaCoordinator {
             let permit = permit.map_err(|_| SagaPortError::Unavailable)?;
             permit
                 .submit((expected, replacement))
+                .map_err(|_| SagaPortError::Unavailable)?
+                .completion()
+                .await
+                .map_err(|_| SagaPortError::Unavailable)?
+        })
+    }
+
+    fn drop_pending_if_no_terminal(
+        &self,
+        expected_revision: SagaRevision,
+        next: StoredSagaInstanceV1,
+        pending: PendingStepInvocationV1,
+        control: &RequestControl,
+    ) -> PortFuture<'_, SagaDropPendingOutcomeV1, SagaPortError> {
+        let permit = self.drop_pending.reserve(control);
+        Box::pin(async move {
+            let permit = permit.map_err(|_| SagaPortError::Unavailable)?;
+            permit
+                .submit((expected_revision, next, pending))
                 .map_err(|_| SagaPortError::Unavailable)?
                 .completion()
                 .await

@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use riffdb_service::saga_test_probe::{
-    SagaStepProbeAction, SagaStepProbeEvent, SagaStepTestPoint, install_saga_step_probe,
+    SagaStepCommandOutcome, SagaStepProbeAction, SagaStepProbeEvent, SagaStepTestPoint,
+    install_saga_step_probe,
 };
 use riffdb_types::SagaStepDirectionV1;
 
@@ -51,18 +52,30 @@ fn saga_hex_from_uuid(saga_id: &str) -> String {
         .collect()
 }
 
+/// Claims a one-shot marker: exactly one arrival wins the rename.
+fn claim_marker(dir: &Path, armed: &str, claimed: &str) -> bool {
+    fs::rename(dir.join(armed), dir.join(claimed)).is_ok()
+}
+
+fn wait_for_release(dir: &Path, name: &str) {
+    let release = dir.join(name);
+    let deadline = Instant::now() + HOLD_LIMIT;
+    while !release.exists() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+}
+
 fn observe(dir: &Path, event: &SagaStepProbeEvent) -> SagaStepProbeAction {
     let saga_hex = saga_hex_from_bytes(event.saga_id.into_bytes());
     let step = step_key(&saga_hex, event.direction, event.step_index);
     match event.point {
         SagaStepTestPoint::BeforeStepExecution => {
+            // Every executor that reaches an armed step is held until it is
+            // released, including one that claims the saga after a lease
+            // expired during the hold.
             if dir.join(format!("hold.{step}")).exists() {
                 publish_marker(dir, &format!("reached.{step}"));
-                let release = dir.join(format!("release.{step}"));
-                let deadline = Instant::now() + HOLD_LIMIT;
-                while !release.exists() && Instant::now() < deadline {
-                    std::thread::yield_now();
-                }
+                wait_for_release(dir, &format!("release.{step}"));
             }
             SagaStepProbeAction::Continue
         }
@@ -80,6 +93,41 @@ fn observe(dir: &Path, event: &SagaStepProbeEvent) -> SagaStepProbeAction {
             } else {
                 SagaStepProbeAction::Continue
             }
+        }
+        SagaStepTestPoint::StepCommandPrepared => {
+            if claim_marker(dir, &format!("detach.{step}"), &format!("detaching.{step}")) {
+                publish_marker(dir, &format!("reached-detach.{step}"));
+                SagaStepProbeAction::DetachSubmission
+            } else {
+                SagaStepProbeAction::Continue
+            }
+        }
+        SagaStepTestPoint::DetachedStepCommandRelease => {
+            wait_for_release(dir, &format!("release-detached.{step}"));
+            SagaStepProbeAction::Continue
+        }
+        SagaStepTestPoint::StepCommandCompleted => {
+            let outcome = match event.command_outcome {
+                Some(SagaStepCommandOutcome::Committed) => "committed",
+                Some(SagaStepCommandOutcome::Superseded) => "superseded",
+                Some(SagaStepCommandOutcome::Other) | None => "other",
+            };
+            publish_marker(dir, &format!("result.{step}.{outcome}"));
+            SagaStepProbeAction::Continue
+        }
+        SagaStepTestPoint::BlockedStepDrop => {
+            if dir.join(format!("drop-unavailable.{saga_hex}")).exists() {
+                return SagaStepProbeAction::DropUnavailable;
+            }
+            if claim_marker(
+                dir,
+                &format!("hold-drop.{saga_hex}"),
+                &format!("holding-drop.{saga_hex}"),
+            ) {
+                publish_marker(dir, &format!("reached-drop.{saga_hex}"));
+                wait_for_release(dir, &format!("release-drop.{saga_hex}"));
+            }
+            SagaStepProbeAction::Continue
         }
     }
 }
@@ -155,26 +203,160 @@ impl SagaStepBarrier {
         .await
     }
 
-    /// Makes every outcome lookup of the saga's pending invocation unavailable.
-    pub(crate) fn fail_outcome_lookups(&self, saga_id: &str) {
+    /// Makes the forward step's still-armed hold effective again, for the
+    /// executor that resubmits the step after the first hold was released.
+    pub(crate) fn rearm_forward_step_hold(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+    ) -> std::io::Result<()> {
+        let step = Self::forward(saga_id, step_index);
+        for spent in ["release", "reached"] {
+            fs::remove_file(self.dir.join(format!("{spent}.{step}")))?;
+        }
+        Ok(())
+    }
+
+    /// Arms a hold immediately before the compensating step executes.
+    pub(crate) fn hold_compensating_step(&self, saga_id: &str, step_index: u16) {
         publish_marker(
             &self.dir,
-            &format!("lookup-unavailable.{}", saga_hex_from_uuid(saga_id)),
+            &format!("hold.{}", Self::compensating(saga_id, step_index)),
         );
     }
 
-    /// Restores outcome lookups for the saga.
-    pub(crate) fn restore_outcome_lookups(&self, saga_id: &str) -> std::io::Result<()> {
-        fs::remove_file(self.dir.join(format!(
-            "lookup-unavailable.{}",
-            saga_hex_from_uuid(saga_id)
-        )))
+    /// Waits until the executor is parked at the armed compensating hold.
+    pub(crate) async fn wait_compensating_step_held(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+    ) -> Result<(), String> {
+        self.wait_for(&format!(
+            "reached.{}",
+            Self::compensating(saga_id, step_index)
+        ))
+        .await
+    }
+
+    /// Lets the held compensating step proceed.
+    pub(crate) fn release_compensating_step(&self, saga_id: &str, step_index: u16) {
+        publish_marker(
+            &self.dir,
+            &format!("release.{}", Self::compensating(saga_id, step_index)),
+        );
+    }
+
+    /// Arms the detached-submission fault for one forward step: the prepared
+    /// command is withheld and the saga is recorded `BlockedAuthority`.
+    pub(crate) fn detach_forward_step(&self, saga_id: &str, step_index: u16) {
+        publish_marker(
+            &self.dir,
+            &format!("detach.{}", Self::forward(saga_id, step_index)),
+        );
+    }
+
+    /// Waits until the forward step's command was detached.
+    pub(crate) async fn wait_forward_step_detached(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+    ) -> Result<(), String> {
+        self.wait_for(&format!(
+            "reached-detach.{}",
+            Self::forward(saga_id, step_index)
+        ))
+        .await
+    }
+
+    /// Submits the detached forward step command to the commit coordinator.
+    pub(crate) fn submit_detached_forward_step(&self, saga_id: &str, step_index: u16) {
+        publish_marker(
+            &self.dir,
+            &format!("release-detached.{}", Self::forward(saga_id, step_index)),
+        );
+    }
+
+    /// Waits until a command of the forward step reported `outcome`
+    /// (`committed`, `superseded`, or `other`) to its submitter.
+    pub(crate) async fn wait_forward_step_result(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+        outcome: &str,
+    ) -> Result<(), String> {
+        self.wait_for(&format!(
+            "result.{}.{outcome}",
+            Self::forward(saga_id, step_index)
+        ))
+        .await
+    }
+
+    /// Whether a command of the forward step has reported `outcome`.
+    pub(crate) fn forward_step_reported(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+        outcome: &str,
+    ) -> bool {
+        self.dir
+            .join(format!(
+                "result.{}.{outcome}",
+                Self::forward(saga_id, step_index)
+            ))
+            .exists()
+    }
+
+    /// Arms a hold in `cancel_saga` between its read of a blocked saga and
+    /// its atomic drop of the pending step.
+    pub(crate) fn hold_blocked_step_drop(&self, saga_id: &str) {
+        publish_marker(
+            &self.dir,
+            &format!("hold-drop.{}", saga_hex_from_uuid(saga_id)),
+        );
+    }
+
+    /// Waits until a cancel is parked immediately before its atomic drop.
+    pub(crate) async fn wait_blocked_step_drop_held(&self, saga_id: &str) -> Result<(), String> {
+        self.wait_for(&format!("reached-drop.{}", saga_hex_from_uuid(saga_id)))
+            .await
+    }
+
+    /// Lets the held cancel issue its atomic drop.
+    pub(crate) fn release_blocked_step_drop(&self, saga_id: &str) {
+        publish_marker(
+            &self.dir,
+            &format!("release-drop.{}", saga_hex_from_uuid(saga_id)),
+        );
+    }
+
+    /// Makes every atomic drop of the saga's blocked step unavailable.
+    pub(crate) fn fail_blocked_step_drops(&self, saga_id: &str) {
+        publish_marker(
+            &self.dir,
+            &format!("drop-unavailable.{}", saga_hex_from_uuid(saga_id)),
+        );
+    }
+
+    /// Restores atomic drops for the saga.
+    pub(crate) fn restore_blocked_step_drops(&self, saga_id: &str) -> std::io::Result<()> {
+        fs::remove_file(
+            self.dir
+                .join(format!("drop-unavailable.{}", saga_hex_from_uuid(saga_id))),
+        )
     }
 
     fn forward(saga_id: &str, step_index: u16) -> String {
         step_key(
             &saga_hex_from_uuid(saga_id),
             SagaStepDirectionV1::Forward,
+            step_index,
+        )
+    }
+
+    fn compensating(saga_id: &str, step_index: u16) -> String {
+        step_key(
+            &saga_hex_from_uuid(saga_id),
+            SagaStepDirectionV1::Compensate,
             step_index,
         )
     }

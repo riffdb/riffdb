@@ -7,7 +7,8 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{
     ActorId, ActorKind, Audience, CapabilityId, CommandId, ContractLineage, DatabaseId,
-    Environment, SagaId, TenantScope, TextIdError, Timestamp, format_saga_delegated_actor_id,
+    Environment, SagaId, SagaStepFence, TenantScope, TextIdError, Timestamp,
+    format_saga_delegated_actor_id,
 };
 use zeroize::Zeroizing;
 
@@ -228,7 +229,7 @@ impl fmt::Debug for SagaExecutionDelegation {
 /// construct a request context or invoke non-saga-step operations.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SagaStepAuthority {
-    saga_id: SagaId,
+    step_fence: SagaStepFence,
     capability_id: CapabilityId,
     capability_revision: std::num::NonZeroU64,
     principal_id: ActorId,
@@ -245,7 +246,7 @@ impl SagaStepAuthority {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub const fn new(
-        saga_id: SagaId,
+        step_fence: SagaStepFence,
         capability_id: CapabilityId,
         capability_revision: std::num::NonZeroU64,
         principal_id: ActorId,
@@ -256,7 +257,7 @@ impl SagaStepAuthority {
         delegation: SagaExecutionDelegation,
     ) -> Self {
         Self {
-            saga_id,
+            step_fence,
             capability_id,
             capability_revision,
             principal_id,
@@ -271,7 +272,15 @@ impl SagaStepAuthority {
     /// Returns the durable saga instance identity.
     #[must_use]
     pub const fn saga_id(&self) -> SagaId {
-        self.saga_id
+        self.step_fence.saga_id()
+    }
+
+    /// Returns the executor attempt this step is authorized for: the saga's
+    /// fencing token and the pending invocation the executor read (`ADR-0378`).
+    /// Every command authorized from this value carries it to the writer.
+    #[must_use]
+    pub const fn step_fence(&self) -> SagaStepFence {
+        self.step_fence
     }
 
     /// Returns the stable capability identity used for current-policy reloads.

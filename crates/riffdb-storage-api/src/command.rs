@@ -8,8 +8,8 @@ use riffdb_types::{
     AdmittedActorContext, ApprovalId, CanonicalInputHash, CanonicalRecord, ConflictKeyHash,
     ContractVersion, EntityVersion, EventTypeId, ExecutionFailureCode, FieldId, IndexEntryKey,
     LogicalTime, MAX_COMMIT_INTENT_SEMANTIC_BYTES, MAX_EVALUATED_COMMAND_SEMANTIC_BYTES, OutcomeId,
-    PartitionKey, PartitionKeyHash, ProvenanceId, ProvenanceReason, RequestId, SourceCommit,
-    SourceRepository, encode_canonical_record, hash_partition_key,
+    PartitionKey, PartitionKeyHash, ProvenanceId, ProvenanceReason, RequestId, SagaStepFence,
+    SourceCommit, SourceRepository, encode_canonical_record, hash_partition_key,
 };
 
 /// Server-validated causal context retained across admission and recovery.
@@ -425,6 +425,8 @@ struct PreEvaluationCommitContextInner {
     partition_hash: PartitionKeyHash,
     conflict_hashes: Vec<ConflictKeyHash>,
     non_runtime_semantic_bytes: usize,
+    /// In-memory only (`ADR-0378`): never encoded and never charged.
+    saga_step_fence: Option<SagaStepFence>,
 }
 
 impl PreEvaluationCommitContext {
@@ -456,7 +458,37 @@ impl PreEvaluationCommitContext {
             partition_hash,
             conflict_hashes,
             non_runtime_semantic_bytes,
+            saga_step_fence: None,
         })))
+    }
+
+    /// Binds the saga executor attempt this command was submitted under
+    /// (`ADR-0378`).
+    ///
+    /// Only an identity owned by a delegated saga actor may carry a fence, and
+    /// only one. The fence is process-local: it is not part of the pending
+    /// admission, the semantic byte charge, or any encoded record.
+    pub fn with_saga_step_fence(self, fence: SagaStepFence) -> Result<Self, StorageValueError> {
+        if self.0.saga_step_fence.is_some()
+            || !riffdb_types::is_saga_delegated_actor_namespace(
+                self.0.pending.identity().principal_id(),
+            )
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        Ok(Self(Arc::new(PreEvaluationCommitContextInner {
+            pending: self.0.pending.clone(),
+            partition_hash: self.0.partition_hash,
+            conflict_hashes: self.0.conflict_hashes.clone(),
+            non_runtime_semantic_bytes: self.0.non_runtime_semantic_bytes,
+            saga_step_fence: Some(fence),
+        })))
+    }
+
+    /// Returns the saga executor attempt this command was submitted under.
+    #[must_use]
+    pub fn saga_step_fence(&self) -> Option<SagaStepFence> {
+        self.0.saga_step_fence
     }
 
     /// Borrows the exact durable pending admission.
@@ -1340,6 +1372,14 @@ impl CommitIntent {
     #[must_use]
     pub fn admission_expectation(&self) -> &CommandAdmissionExpectationV1 {
         &self.0.admission_expectation
+    }
+
+    /// Returns the saga executor attempt this command was submitted under,
+    /// which the writer checks against the transaction-current saga instance
+    /// before the command may stage (`ADR-0378`). In-memory only.
+    #[must_use]
+    pub fn saga_step_fence(&self) -> Option<SagaStepFence> {
+        self.0.context.saga_step_fence()
     }
 
     /// Borrows the unchanged deterministic runtime result.

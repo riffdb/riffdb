@@ -1550,6 +1550,25 @@ macro_rules! impl_candidate_chain {
             fn recheck_admission(
                 self,
             ) -> Result<CandidateAdmissionResult<Self::Prior, Self::StateRead>, StorageError> {
+                // ADR-0378: before either admission expectation is rechecked,
+                // a saga step must still be the invocation its executor was
+                // fenced for. The saga instance is read through this batch's
+                // own write access, under the mutation lease that also stages
+                // the command, so no saga write can order between this check
+                // and the staging it permits.
+                match saga_step_fence_decision(&self.prior.core, &self.intent)? {
+                    SagaStepFenceDecision::Admitted => {}
+                    SagaStepFenceDecision::Superseded => {
+                        return Ok(CandidateAdmissionResult::SagaFenceSuperseded(
+                            AbandonedCandidate::new(self.prior, self.intent),
+                        ));
+                    }
+                    SagaStepFenceDecision::Unfenced => {
+                        return Ok(CandidateAdmissionResult::UnfencedSagaIdentity(
+                            AbandonedCandidate::new(self.prior, self.intent),
+                        ));
+                    }
+                }
                 let state = match self.intent.admission_expectation() {
                     CommandAdmissionExpectationV1::ExistingPending => read_candidate_admission(
                         &self.prior.core,
@@ -1893,6 +1912,49 @@ macro_rules! impl_candidate_chain {
             }
         }
     };
+}
+
+/// Closed transaction-current decision for one candidate's saga step fence
+/// (`ADR-0378`).
+enum SagaStepFenceDecision {
+    /// Not a saga step, or the saga instance still carries the fence.
+    Admitted,
+    /// The saga instance moved on: another executor holds it, or the
+    /// invocation was dropped or resolved.
+    Superseded,
+    /// A delegated saga actor's identity without a fence, or a fence on an
+    /// identity that is not one.
+    Unfenced,
+}
+
+/// Compares a candidate's in-memory saga step fence with the saga instance as
+/// this write transaction sees it. One point read, and only for a saga step.
+fn saga_step_fence_decision(
+    core: &BatchCore,
+    intent: &CommitIntent,
+) -> Result<SagaStepFenceDecision, StorageError> {
+    let principal = intent.pending().identity().principal_id();
+    let saga_identity = riffdb_types::is_saga_delegated_actor_namespace(principal);
+    let Some(fence) = intent.saga_step_fence() else {
+        return Ok(if saga_identity {
+            SagaStepFenceDecision::Unfenced
+        } else {
+            SagaStepFenceDecision::Admitted
+        });
+    };
+    if !saga_identity {
+        return Ok(SagaStepFenceDecision::Unfenced);
+    }
+    let current = crate::saga::read_saga_in_write_access(&core.access, fence.saga_id())?;
+    Ok(
+        if current.is_some_and(|current| {
+            fence.admits(&current) && current.delegated_actor_id() == principal
+        }) {
+            SagaStepFenceDecision::Admitted
+        } else {
+            SagaStepFenceDecision::Superseded
+        },
+    )
 }
 
 fn read_candidate_admission(
@@ -2809,7 +2871,7 @@ fn command_outcome_from_write_indexes(
     command_outcome_from_member(&segment, locator, identity).map(Some)
 }
 
-fn matching_admissions(
+pub(crate) fn matching_admissions(
     access: &RedbWriteAccess,
     candidates: &IdempotencyLookupCandidatesV1,
 ) -> Result<Vec<StoredAdmissionStateV1>, StorageError> {

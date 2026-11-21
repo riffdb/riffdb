@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use riffdb_types::{
     ActorId, CommittedSagaStepRecordV1, ContractBundleHash, ContractLineage, ContractVersion,
-    IdempotencyKey, PlanHash, SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1,
-    SagaCompareExpectedV1, SagaFencingToken, SagaId, SagaLifecycleStatusV1, SagaRevision,
-    SagaTerminalOutcomeRecordV1, StoredSagaInstanceV1, Timestamp,
+    IdempotencyKey, PendingStepInvocationV1, PlanHash, SagaAdmissionStorageOutcomeV1,
+    SagaCasOutcomeV1, SagaCompareExpectedV1, SagaDropPendingOutcomeV1, SagaFencingToken, SagaId,
+    SagaLifecycleStatusV1, SagaRevision, SagaTerminalOutcomeRecordV1, StoredSagaInstanceV1,
+    Timestamp,
 };
 
 use crate::{
@@ -440,6 +441,18 @@ pub trait SagaCoordinationPort: Send + Sync {
         next: StoredSagaInstanceV1,
         control: &'a RequestControl,
     ) -> PortFuture<'a, SagaCasOutcomeV1, SagaPortError>;
+
+    /// Atomically drops the pending forward step `pending` of a
+    /// `BlockedAuthority` saga at `expected_revision`, writing `next`, unless
+    /// a terminal outcome is stored under the step's idempotency identity in
+    /// the same storage transaction (`ADR-0378`).
+    fn drop_pending_if_no_terminal<'a>(
+        &'a self,
+        expected_revision: SagaRevision,
+        next: StoredSagaInstanceV1,
+        pending: PendingStepInvocationV1,
+        control: &'a RequestControl,
+    ) -> PortFuture<'a, SagaDropPendingOutcomeV1, SagaPortError>;
 
     /// Signals the background saga worker that claimable saga work is ready.
     fn notify_work(&self) {}

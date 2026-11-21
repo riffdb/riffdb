@@ -590,6 +590,7 @@ fn prepare_vacant(
     }
 
     let actor = parts.authorization.actor().clone();
+    let saga_step_fence = parts.authorization.saga_step_fence();
     let provenance_claims = lower_provenance_claims(&parts.authorization)?;
     let partition_key = parts.input_facts.partition_key().clone();
     let mut lowered = lower_preparation(parts, normalized_input, conflict_hasher)?;
@@ -618,6 +619,7 @@ fn prepare_vacant(
         hash_partition_key(pending.partition_key().as_bytes()),
         std::mem::take(&mut lowered.conflict_hashes),
     )
+    .and_then(|context| bind_saga_step_fence(context, saga_step_fence))
     .map_err(|_| CommandAdmissionError::Integrity)?;
     let _ = AdmissionRequestV1::new(lookup_candidates.clone(), &context)
         .map_err(|_| CommandAdmissionError::Integrity)?;
@@ -649,6 +651,20 @@ fn observe_service_values(
         values.push((schema.field().id(), value));
     }
     CanonicalRecord::new(values).map_err(|_| CommandAdmissionError::Integrity)
+}
+
+/// Copies the saga executor attempt of the authorizing proof into the commit
+/// context (`ADR-0378`). A saga step authorization always carries one, so a
+/// saga step cannot be prepared without it; storage refuses a fence on any
+/// identity that is not a delegated saga actor's.
+fn bind_saga_step_fence(
+    context: PreEvaluationCommitContext,
+    saga_step_fence: Option<riffdb_types::SagaStepFence>,
+) -> Result<PreEvaluationCommitContext, riffdb_storage_api::StorageValueError> {
+    match saga_step_fence {
+        Some(fence) => context.with_saga_step_fence(fence),
+        None => Ok(context),
+    }
 }
 
 fn admission_request_from_outcome(
@@ -703,12 +719,14 @@ fn resume_pending(
     {
         return Err(CommandAdmissionError::Integrity);
     }
+    let saga_step_fence = parts.authorization.saga_step_fence();
     let mut lowered = lower_preparation(parts, normalized_input, conflict_hasher)?;
     let context = PreEvaluationCommitContext::new(
         pending.clone(),
         hash_partition_key(pending.partition_key().as_bytes()),
         std::mem::take(&mut lowered.conflict_hashes),
     )
+    .and_then(|context| bind_saga_step_fence(context, saga_step_fence))
     .map_err(|_| CommandAdmissionError::Integrity)?;
     let lookup_candidates = IdempotencyLookupCandidatesV1::new(vec![pending.identity().clone()])
         .map_err(|_| CommandAdmissionError::Integrity)?;

@@ -817,6 +817,8 @@ pub(crate) struct CurrentAuthorizationIdentity {
     validity: CheckedCapabilityValidity,
     application_role_hash: Option<ApplicationRoleHash>,
     all_partition_scope: bool,
+    /// Present only on a proof issued for a saga step (`ADR-0378`).
+    saga_step_fence: Option<riffdb_types::SagaStepFence>,
 }
 
 impl CurrentAuthorizationIdentity {
@@ -837,7 +839,14 @@ impl CurrentAuthorizationIdentity {
             validity,
             application_role_hash,
             all_partition_scope,
+            saga_step_fence: None,
         }
+    }
+
+    /// Binds the saga executor attempt this identity was authorized for.
+    pub(crate) const fn for_saga_step(mut self, fence: riffdb_types::SagaStepFence) -> Self {
+        self.saga_step_fence = Some(fence);
+        self
     }
 }
 
@@ -1102,6 +1111,7 @@ impl AuthorizedOperation {
             agent_session_policy,
             row_policy_authority,
         )
+        .map(|execution| execution.for_saga_step(identity.saga_step_fence))
     }
 
     /// Consumes this proof into the exact catalog-deployment authority it checked.

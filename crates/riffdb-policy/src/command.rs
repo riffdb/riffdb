@@ -71,6 +71,8 @@ pub struct AuthorizedCommandExecution {
     provenance: AuthorizedProvenanceClaims,
     row_policy_authority: Option<AuthorizedRowPolicyAuthority>,
     source: CommandAuthorizationSource,
+    /// The saga executor attempt this proof was issued for (`ADR-0378`).
+    saga_step_fence: Option<riffdb_types::SagaStepFence>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,7 +138,26 @@ impl AuthorizedCommandExecution {
             provenance,
             row_policy_authority,
             source: CommandAuthorizationSource::Application,
+            saga_step_fence: None,
         })
+    }
+
+    /// Carries the saga executor attempt of the authorizing proof. Only the
+    /// current authorizer's saga step decision supplies one.
+    pub(crate) const fn for_saga_step(
+        mut self,
+        saga_step_fence: Option<riffdb_types::SagaStepFence>,
+    ) -> Self {
+        self.saga_step_fence = saga_step_fence;
+        self
+    }
+
+    /// Returns the saga executor attempt this command was authorized for, when
+    /// it is a saga step (`ADR-0378`). The commit coordinator carries it to
+    /// the writer, which refuses the command once the saga has moved on.
+    #[must_use]
+    pub const fn saga_step_fence(&self) -> Option<riffdb_types::SagaStepFence> {
+        self.saga_step_fence
     }
 
     pub(crate) fn bind_reimport(
@@ -187,6 +208,7 @@ impl AuthorizedCommandExecution {
             provenance: AuthorizedProvenanceClaims::from_approved_parts(None, None, None, None),
             row_policy_authority: Some(row_policy_authority),
             source: CommandAuthorizationSource::Reimport,
+            saga_step_fence: None,
         })
     }
 

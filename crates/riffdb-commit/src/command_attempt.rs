@@ -1124,6 +1124,9 @@ fn authorize_state_after_evaluation(
         && authorization.partition().lineage() == pending.plan().contract_lineage()
         && authorization.partition().partition_key() == pending.partition_key()
         && authorization.actor() == pending.actor()
+        // ADR-0378: the proof must be for the same saga executor attempt the
+        // commit context already carries, or for none when it carries none.
+        && authorization.saga_step_fence() == state.commit_context.saga_step_fence()
         && stored_claims == *pending.provenance_claims();
     if !exact {
         return Err(PostEvaluationAuthorizationError::Integrity);
@@ -3662,6 +3665,79 @@ contract AttemptMaterialization version {version} {{
             .block_on(competing)
             .expect("proven noncommit releases the old attempt lease")
             .release();
+    }
+
+    /// How a fixed storage recheck resolves the saga step fence (`ADR-0378`).
+    #[derive(Clone, Copy)]
+    enum FenceRecheck {
+        Superseded,
+        Unfenced,
+    }
+
+    struct FenceRecheckBatch(FenceRecheck);
+
+    struct FenceRecheckCandidate {
+        prior: FenceRecheckBatch,
+        intent: Box<CommitIntent>,
+    }
+
+    impl EmptyCommandBatch for FenceRecheckBatch {
+        type Candidate = FenceRecheckCandidate;
+
+        fn begin_candidate(
+            self,
+            intent: Box<CommitIntent>,
+        ) -> Result<Self::Candidate, StorageError> {
+            Ok(FenceRecheckCandidate {
+                prior: self,
+                intent,
+            })
+        }
+
+        fn rollback(self) {}
+    }
+
+    impl CommandCandidateAdmission for FenceRecheckCandidate {
+        type Prior = FenceRecheckBatch;
+        type StateRead = NeverCandidate<FenceRecheckBatch>;
+
+        fn recheck_admission(
+            self,
+        ) -> Result<CandidateAdmissionResult<Self::Prior, Self::StateRead>, StorageError> {
+            let mode = self.prior.0;
+            let abandoned = AbandonedCandidate::new(self.prior, self.intent);
+            Ok(match mode {
+                FenceRecheck::Superseded => {
+                    CandidateAdmissionResult::SagaFenceSuperseded(abandoned)
+                }
+                FenceRecheck::Unfenced => CandidateAdmissionResult::UnfencedSagaIdentity(abandoned),
+            })
+        }
+    }
+
+    // req: TXN-042
+    #[test]
+    fn saga_fence_refusals_are_non_terminal_when_superseded_and_integrity_when_unfenced() {
+        use crate::command_validation::{
+            CommandCandidateChainStart, begin_bound_command_candidate_on_empty,
+        };
+
+        let superseded = begin_bound_command_candidate_on_empty(
+            FenceRecheckBatch(FenceRecheck::Superseded),
+            candidate_chain_fixture().bound,
+        );
+        assert!(
+            matches!(superseded, CommandCandidateChainStart::SagaStepSuperseded),
+            "a superseded saga step is a closed, non-integrity refusal"
+        );
+        let unfenced = begin_bound_command_candidate_on_empty(
+            FenceRecheckBatch(FenceRecheck::Unfenced),
+            candidate_chain_fixture().bound,
+        );
+        assert!(
+            matches!(unfenced, CommandCandidateChainStart::Integrity),
+            "a saga identity without a fence is an integrity failure"
+        );
     }
 
     #[test]

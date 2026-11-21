@@ -559,7 +559,10 @@ where
                     current_validity(&current_facts),
                     unique_application_role_hash(&current_facts.grant),
                     current_facts.grant.partition_scope() == &PartitionScopeV1::All,
-                );
+                )
+                // ADR-0378: the command this proof authorizes can only be
+                // prepared together with the executor attempt it is for.
+                .for_saga_step(authority.step_fence());
                 let mut proof = AuthorizedOperation::new(
                     self.expected_database_id,
                     self.expected_environment.clone(),

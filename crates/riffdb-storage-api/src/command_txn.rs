@@ -718,6 +718,14 @@ pub enum CandidateAdmissionResult<P, N> {
     PendingMismatch(AbandonedCandidate<P>),
     /// A different canonical input already consumes the identity.
     InputMismatch(AbandonedCandidate<P>),
+    /// The transaction-current saga instance no longer carries the fencing
+    /// token or the pending invocation this saga step was submitted under
+    /// (`ADR-0378`). Nothing was staged and the identity is unchanged.
+    SagaFenceSuperseded(AbandonedCandidate<P>),
+    /// The candidate's idempotency identity belongs to a delegated saga actor
+    /// but the candidate carries no saga step fence (`ADR-0378`). Nothing was
+    /// staged.
+    UnfencedSagaIdentity(AbandonedCandidate<P>),
     /// The equal-input declared outcome already committed.
     StoredOutcome {
         /// Exact unchanged prior batch state.

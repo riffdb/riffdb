@@ -1269,6 +1269,8 @@ fn command_driver_public_surface_is_closed_and_has_no_storage_or_transport_autho
             "CommitCheckRejected",
             "DuplicateTarget",
             "RequestConflict",
+            // ADR-0378 decision 3: non-terminal refusal of one saga step.
+            "SagaStepSuperseded",
             "ResourceLimit",
             "ContractMismatch",
             "StorageUnavailable",

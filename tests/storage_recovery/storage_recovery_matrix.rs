@@ -844,6 +844,31 @@ fn build_command_fixture_with_value(
     delete: bool,
     value_override: Option<u64>,
 ) -> CommandFixture {
+    build_command_fixture_for_principal(
+        ordinal,
+        target_ordinal,
+        prior,
+        admission_shape,
+        delete,
+        value_override,
+        ActorId::new("principal-a").expect("principal"),
+        None,
+    )
+}
+
+/// The same fixture under an explicit idempotency principal, optionally
+/// carrying the in-memory saga step fence of `ADR-0378`.
+#[allow(clippy::too_many_arguments)]
+fn build_command_fixture_for_principal(
+    ordinal: u64,
+    target_ordinal: u64,
+    prior: Option<&CommandFixture>,
+    admission_shape: AdmissionShape,
+    delete: bool,
+    value_override: Option<u64>,
+    principal: ActorId,
+    saga_step_fence: Option<riffdb_types::SagaStepFence>,
+) -> CommandFixture {
     let plan = plan();
     let sequence = CommitSequence::new(ordinal).expect("fixture ordinal");
     let ordinal_u8 = u8::try_from(ordinal % 256).expect("bounded fixture ordinal");
@@ -879,7 +904,6 @@ fn build_command_fixture_with_value(
         IndexEpochPosition::Value(fixture.write_plan.index_epochs()[0].next())
     });
     let tenant_scope = TenantScope::Tenant(TenantId::new("tenant-a").expect("tenant"));
-    let principal = ActorId::new("principal-a").expect("principal");
     let actor = riffdb_types::AdmittedActorContext::new(
         principal.clone(),
         ActorKind::Human,
@@ -990,6 +1014,12 @@ fn build_command_fixture_with_value(
     let partition_hash = hash_partition_key(partition.as_bytes());
     let context = PreEvaluationCommitContext::new(pending.clone(), partition_hash, Vec::new())
         .expect("commit context");
+    let context = match saga_step_fence {
+        Some(fence) => context
+            .with_saga_step_fence(fence)
+            .expect("saga step fence on a delegated saga actor identity"),
+        None => context,
+    };
     let candidates =
         IdempotencyLookupCandidatesV1::new(vec![identity.clone()]).expect("lookup candidates");
     let intent = match admission_shape {

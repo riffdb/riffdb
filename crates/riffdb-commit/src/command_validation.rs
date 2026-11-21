@@ -83,6 +83,9 @@ pub(super) enum CommandCandidateChainStart<S> {
     ExecutionFailureReplay(StoredExecutionFailedV1),
     /// The same identity retained another canonical input.
     InputMismatch,
+    /// The saga instance no longer carries the fence this saga step was
+    /// submitted under (`ADR-0378`). Nothing was staged or sequenced.
+    SagaStepSuperseded,
     /// Opening or rechecking the short transaction failed.
     StorageFailure(StorageError),
     /// Storage returned state inconsistent with the exact bound attempt.
@@ -201,8 +204,22 @@ where
                 CommandCandidateChainStart::Integrity
             }
         }
+        CandidateAdmissionResult::SagaFenceSuperseded(abandoned) => {
+            let (prior, intent) = abandoned.into_parts();
+            let exact_intent = *intent == *attempt.commit_intent();
+            drop(prior);
+            drop(intent);
+            if exact_intent {
+                CommandCandidateChainStart::SagaStepSuperseded
+            } else {
+                CommandCandidateChainStart::Integrity
+            }
+        }
+        // ADR-0378 decision 4: a delegated saga actor's identity without a
+        // fence is refused as an integrity failure, like a missing admission.
         CandidateAdmissionResult::MissingPending(abandoned)
-        | CandidateAdmissionResult::PendingMismatch(abandoned) => {
+        | CandidateAdmissionResult::PendingMismatch(abandoned)
+        | CandidateAdmissionResult::UnfencedSagaIdentity(abandoned) => {
             let (prior, intent) = abandoned.into_parts();
             drop(prior);
             drop(intent);
