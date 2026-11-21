@@ -188,6 +188,19 @@ are not part of the `v0.2.5` artifacts.
   binding owned by another arm or consumed by another decision is refused as
   `RDB-C013` at the write, with the binding's declaration as the related
   span, instead of as `RDB-C023` at the command name.
+- **`cancel_saga` terminates an authority-blocked saga.** A saga that is
+  `BlockedAuthority` with a forward step pending used to stay blocked when
+  that step had no stored outcome, and kept `riffdb contract retire-before`
+  refusing. Cancel now drops the step atomically with a check of its outcome:
+  a step that committed is compensated, and a step that did not can never
+  commit afterwards. The saga compensates its earlier steps or ends
+  `AbortedClean`. No stored record, wire message, or SDK changes.
+- **A saga step is refused at commit once its saga has moved on.** A step
+  submitted by an executor that lost the saga (to a lease takeover, a resume,
+  or a cancel) writes nothing; the current executor runs the step again under
+  the same idempotency identity. Cancelling a running saga therefore refuses
+  the step in flight, which is re-run and then compensated after the
+  superseded executor's lease expires. See `docs/contracts/WORKFLOWS.md`.
 - **The `saga:` principal namespace is reserved.** `riffdb capability
   bootstrap` and `riffdb capability create` refuse a `principal_id` that
   begins with `saga:` as a validation error. A capability already stored
