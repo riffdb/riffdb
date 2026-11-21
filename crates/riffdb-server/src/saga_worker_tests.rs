@@ -3002,6 +3002,90 @@ async fn cancel_drops_a_blocked_forward_invocation_without_reading_its_outcome()
     server.spawner.wait_for_idle().await;
 }
 
+// req: WF-012, WF-013, TXN-042
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_executors_step_is_refused_by_the_coordinator_and_the_claimant_redrives_it() {
+    let server = SagaTestServer::new("saga-step-fence-schedule");
+    let owner = server.issue_principal("fence-owner", 3600, 1);
+    seed_inventory_and_wallet(&server, &owner).await;
+    let saga_id = SagaId::from_unix_milliseconds_and_random(723, [0x9B; 10]).expect("saga id");
+    admit_checkout_without_await(&server, &owner, saga_id, "checkout-fence", 723, 4).await;
+    let superseded = prepare_reserve_step_as_worker(&server, saga_id, 4);
+
+    // Another executor claims the saga: next revision, next fencing token,
+    // the same pending invocation.
+    let now = Timestamp::new(ISSUED_SECONDS + 10, 0).unwrap();
+    let claimed = StoredSagaInstanceV1::new(
+        superseded.saga_id(),
+        superseded.database_id(),
+        superseded.environment().clone(),
+        superseded.tenant_scope().clone(),
+        superseded.contract_lineage().clone(),
+        superseded.contract_version(),
+        superseded.contract_bundle_hash(),
+        superseded.saga_plan_hash(),
+        superseded.saga_name().to_owned(),
+        superseded.execution_role().to_owned(),
+        superseded.delegated_actor_id().clone(),
+        superseded.partition_hash(),
+        superseded.caller_idempotency_key().clone(),
+        superseded.retained_authority().clone(),
+        superseded.revision().checked_next().unwrap(),
+        superseded.fencing_token().checked_next().unwrap(),
+        superseded.lifecycle_status(),
+        superseded.current_step_index(),
+        superseded.cancel_requested(),
+        0,
+        now,
+        None,
+        superseded.saga_input_bytes().to_vec(),
+        superseded.pending_invocation().cloned(),
+        superseded.step_ledger().to_vec(),
+        None,
+        None,
+        superseded.created_at(),
+        now,
+    )
+    .unwrap();
+    assert!(matches!(
+        server
+            .real
+            .storage
+            .compare_and_swap_saga(
+                SagaCompareExpectedV1::fenced(superseded.revision(), superseded.fencing_token()),
+                &claimed,
+            )
+            .unwrap(),
+        riffdb_types::SagaCasOutcomeV1::Applied(_)
+    ));
+
+    // The superseded executor's command passes authorization (the retained
+    // capability and the pending invocation are unchanged) and is refused by
+    // the writer. The coordinator neither stops nor fences.
+    server
+        .service
+        .execute_prepared_saga_step_for_test(superseded)
+        .await
+        .expect_err("a superseded executor's step must not commit");
+    assert_eq!(
+        server.read_entity_u64_field("Inventory", 101, "available"),
+        Some(10),
+        "the refused step applied nothing"
+    );
+
+    // The claimant re-drives the same invocation under the same identity.
+    server
+        .service
+        .execute_prepared_saga_step_for_test(claimed)
+        .await
+        .expect("the current executor's step commits on the same coordinator");
+    assert_eq!(
+        server.read_entity_u64_field("Inventory", 101, "available"),
+        Some(6)
+    );
+    server.spawner.wait_for_idle().await;
+}
+
 // req: WF-011, ID-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_without_a_completed_outcome_lookup_never_reports_blocked_authority() {

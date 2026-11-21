@@ -374,6 +374,26 @@ fn assert_no_trace(ports: &RedbOperationalPorts, fixture: &CommandFixture) {
         assert_eq!(ports.read_durable_event(event.event_id()).unwrap(), None);
     }
     assert_eq!(ports.read_entity(&fixture.target).unwrap(), None);
+    // No service audit row, started or terminal, under the step's request.
+    let AdministrationAuditScan::ExactEnd { records } = ports
+        .scan_administration_audit(AdministrationAuditScanRequest::new(
+            None,
+            StorageScanLimit::new(64).unwrap(),
+        ))
+        .unwrap()
+    else {
+        panic!("the fixture audit stream fits one page");
+    };
+    assert!(
+        records
+            .into_iter()
+            .all(|record| match record.into_parts().0 {
+                StoredAdministrationAuditRecordV1::Service(service) =>
+                    service.request_id() != fixture.pending.admission_request_id(),
+                _ => true,
+            }),
+        "no audit row under the rejected step's request identity"
+    );
 }
 
 fn history(ports: &RedbOperationalPorts) -> ChangelogHistoryStateV3 {
@@ -668,28 +688,103 @@ fn cancel_drop_sees_a_step_staged_in_an_unacknowledged_commit_group() {
         apply_unpublished_command_fixture(ports.begin_deferred_command_epoch().unwrap(), &queued);
     let submitted = DeferredCommandEpoch::seal(epoch).unwrap();
     schedule.wait(Point::BeforeJournalSync);
-    assert!(!gate_held(&ports), "a sealed epoch released the gate");
+    // Everything observed while the sync is held is collected first and
+    // asserted only after the release, and the drop runs under a watchdog: a
+    // drop that wrongly wrote would wait behind the held sync, and must fail
+    // this test instead of hanging it.
+    let gate_released = !gate_held(&ports);
+    let published_before = ports.lookup_admission(queued.candidates.clone()).unwrap();
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let (drop_outcome, saga_after, published_after) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = dropped_tx.send(drop_blocked_step(&ports, &parked, &queued));
+        });
+        let drop_outcome = dropped_rx.recv_timeout(std::time::Duration::from_secs(30));
+        let saga_after = ports.read_saga(saga_id()).unwrap();
+        let published_after = ports.lookup_admission(queued.candidates.clone()).unwrap();
+        schedule.release(Point::BeforeJournalSync);
+        (drop_outcome, saga_after, published_after)
+    });
+    assert!(gate_released, "a sealed epoch released the gate");
     assert_eq!(
-        ports.lookup_admission(queued.candidates.clone()).unwrap(),
+        published_before,
         AdmissionLookupResultV1::NotFound,
         "the group is not acknowledged: a published read cannot see the step"
     );
-
     assert_eq!(
-        drop_blocked_step(&ports, &parked, &queued),
+        drop_outcome.expect("the drop must not wait for the held journal sync"),
         SagaDropPendingOutcomeV1::TerminalOutcomeExists,
         "the drop must see a step that is applied but not yet durable"
     );
-    assert_eq!(ports.read_saga(saga_id()).unwrap(), Some(parked));
+    assert_eq!(saga_after, Some(parked));
     assert_eq!(
-        ports.lookup_admission(queued.candidates.clone()).unwrap(),
+        published_after,
         AdmissionLookupResultV1::NotFound,
         "the drop neither wrote nor forced the group's acknowledgement"
     );
-
-    schedule.release(Point::BeforeJournalSync);
     assert_eq!(DeferredCommandFence::wait(submitted).unwrap().len(), 1);
     assert_command_graph(&ports, &queued);
+}
+
+/// A superseded executor cannot make the step identity terminal through the
+/// deterministic-failure lane either (`ADR-0378`): that lane is fenced by the
+/// same check, and the current executor's failure still terminalises.
+#[test]
+fn superseded_saga_step_cannot_terminalise_its_identity_as_execution_failed() {
+    let failure = |fixture: &CommandFixture, fence: Option<SagaStepFence>| {
+        ExecutionFailureTransitionRequestV1::new_for_vacant_terminal_admission(
+            fixture.pending.clone(),
+            fixture.candidates.clone(),
+            &fixture.snapshot,
+            ExecutionFailureCode::ArithmeticFault,
+        )
+        .unwrap()
+        .with_saga_step_fence(fence)
+    };
+    for profile in PROFILES {
+        let path = TestDatabasePath::new("saga-fence-failure-lane");
+        prepare_command_database(&path.0);
+        let ports = open(&path.0, profile);
+        let admitted = admit_running(&ports);
+        let stale = fence(admitted.fencing_token());
+        let claimed = claim(&ports, &admitted);
+        let step = step_fixture(1, Some(stale));
+        let before = history(&ports);
+
+        assert!(
+            matches!(
+                ports
+                    .begin_execution_failure(failure(&step, Some(stale)))
+                    .unwrap(),
+                ExecutionFailureAdmissionResult::SagaFenceSuperseded
+            ),
+            "{profile:?}: a superseded executor's failure must not become terminal"
+        );
+        assert!(
+            matches!(
+                ports.begin_execution_failure(failure(&step, None)).unwrap(),
+                ExecutionFailureAdmissionResult::UnfencedSagaIdentity
+            ),
+            "{profile:?}: a saga identity needs a fence on the failure lane too"
+        );
+        assert!(!gate_held(&ports));
+        assert_no_trace(&ports, &step);
+        assert_eq!(history(&ports), before);
+
+        let ExecutionFailureAdmissionResult::Rechecked(rechecked) = ports
+            .begin_execution_failure(failure(&step, Some(fence(claimed.fencing_token()))))
+            .unwrap()
+        else {
+            panic!("{profile:?}: the current executor's failure proceeds");
+        };
+        let (awaiting, _) = rechecked.read_transaction_current().unwrap();
+        awaiting.terminalize().unwrap();
+        assert!(matches!(
+            ports.lookup_admission(step.candidates.clone()).unwrap(),
+            AdmissionLookupResultV1::Found(state)
+                if matches!(*state, StoredAdmissionStateV1::ExecutionFailed(_))
+        ));
+    }
 }
 
 /// The reverse visibility (`ADR-0378` builder check 2): a saga write that is
@@ -793,6 +888,170 @@ fn atomic_drop_loses_to_a_resume_and_never_drops_a_running_step() {
         let resubmitted = step_fixture(1, Some(fence(resumed.fencing_token())));
         commit_step(&ports, profile, &resubmitted);
         assert_command_graph(&ports, &resubmitted);
+    }
+}
+
+/// A drop that storage could not complete reports a retryable failure and
+/// changes nothing; the same drop then completes.
+#[test]
+fn atomic_drop_that_storage_cannot_complete_changes_nothing_and_is_retryable() {
+    for profile in PROFILES {
+        let path = TestDatabasePath::new("saga-drop-unavailable");
+        prepare_command_database(&path.0);
+        let (admitted, parked) = parked_saga();
+        let queued = step_fixture(1, Some(fence(parked.fencing_token())));
+        {
+            let ports = open(&path.0, profile);
+            assert_eq!(admit_running(&ports), admitted);
+            assert_eq!(block(&ports, &admitted), parked);
+        }
+        let ports = open_operational_completed_fixture(
+            RedbStore::open_with_test_controller_and_commit_profile(
+                &path.0,
+                profile,
+                RedbTestController::return_before_commit(
+                    RedbTestOperation::ApplicationInstallationCampaign,
+                ),
+            )
+            .unwrap(),
+        );
+        let before = history(&ports);
+        let failed = ports
+            .drop_pending_saga_step_if_no_terminal(
+                parked.revision(),
+                &dropped(
+                    parked.revision().checked_next().unwrap(),
+                    parked.fencing_token().checked_next().unwrap(),
+                ),
+                &queued.candidates,
+            )
+            .expect_err("the armed storage fault must surface");
+        assert_eq!(
+            failed.kind(),
+            riffdb_storage_api::StorageErrorKind::Unavailable,
+            "{profile:?}: a drop that did not commit is retryable"
+        );
+        assert_eq!(ports.read_saga(saga_id()).unwrap(), Some(parked.clone()));
+        assert_eq!(history(&ports), before);
+        assert!(!gate_held(&ports));
+        assert!(matches!(
+            drop_blocked_step(&ports, &parked, &queued),
+            SagaDropPendingOutcomeV1::Dropped(_)
+        ));
+    }
+}
+
+const UNACKED_CRASH_PATH: &str = "RIFFDB_SAGA_DROP_UNACKED_CRASH_PATH";
+
+#[test]
+fn saga_drop_after_unacknowledged_step_crash_child() {
+    use riffdb_storage_redb::RedbCheckpointTestPoint as Point;
+
+    let Some(path) = std::env::var_os(UNACKED_CRASH_PATH).map(PathBuf::from) else {
+        return;
+    };
+    let (controller, schedule) = RedbTestController::checkpoint_schedule();
+    let ports = open_operational_completed_fixture(
+        RedbStore::open_with_test_controller_and_commit_profile(
+            &path,
+            RedbCommitProfile::Standard,
+            controller,
+        )
+        .unwrap(),
+    );
+    let (_, parked) = parked_saga();
+    let queued = step_fixture(1, Some(fence(parked.fencing_token())));
+    schedule.arm(Point::BeforeJournalSync);
+    let epoch =
+        apply_unpublished_command_fixture(ports.begin_deferred_command_epoch().unwrap(), &queued);
+    let _submitted = DeferredCommandEpoch::seal(epoch).unwrap();
+    schedule.wait(Point::BeforeJournalSync);
+    assert_eq!(
+        drop_blocked_step(&ports, &parked, &queued),
+        SagaDropPendingOutcomeV1::TerminalOutcomeExists
+    );
+    // What cancel writes next: keep the step and compensate. Its journal
+    // frame chains from the step's unsynced frame.
+    let compensating = saga_row(
+        parked.revision().checked_next().unwrap(),
+        parked.fencing_token().checked_next().unwrap(),
+        SagaLifecycleStatusV1::Compensating,
+        Some(pending_step()),
+        true,
+    );
+    let writer = ports.shared_ports();
+    let expected = parked.revision();
+    let (submitted_tx, submitted_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        submitted_tx.send(()).unwrap();
+        let _ = writer.compare_and_swap_saga(
+            SagaCompareExpectedV1::revision_only(expected),
+            &compensating,
+        );
+    });
+    submitted_rx.recv().unwrap();
+    // The process dies with the step's journal sync still held: neither the
+    // step nor anything ordered after it was ever acknowledged.
+    std::process::abort();
+}
+
+/// The drop saw a step whose commit group was never acknowledged, and the
+/// process then died. Journal recovery is prefix-ordered: every frame names
+/// its predecessor's hash and sequences, and replay stops at the first frame
+/// that is incomplete or does not chain. So whatever survives, the saga write
+/// that relied on the step cannot survive without the step.
+#[test]
+fn crash_after_a_drop_saw_an_unacknowledged_step_keeps_the_saga_and_the_step_consistent() {
+    let path = TestDatabasePath::new("saga-drop-unacked-crash");
+    prepare_command_database(&path.0);
+    let (admitted, parked) = parked_saga();
+    let queued = step_fixture(1, Some(fence(parked.fencing_token())));
+    {
+        let ports = open(&path.0, RedbCommitProfile::Standard);
+        assert_eq!(admit_running(&ports), admitted);
+        assert_eq!(block(&ports, &admitted), parked);
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(
+            "v3_command_receipts::saga_step_fence::saga_drop_after_unacknowledged_step_crash_child",
+        )
+        .env(UNACKED_CRASH_PATH, &path.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_child_aborted(child.status, "drop after unacknowledged step");
+
+    for _ in 0..2 {
+        let ports = open(&path.0, RedbCommitProfile::Standard);
+        let current = ports.read_saga(saga_id()).unwrap().expect("saga survives");
+        let step_committed = matches!(
+            ports.lookup_admission(queued.candidates.clone()).unwrap(),
+            AdmissionLookupResultV1::Found(_)
+        );
+        assert!(
+            current.pending_invocation().is_some(),
+            "no recovery may show the step dropped: {current:?}"
+        );
+        if current.lifecycle_status() == SagaLifecycleStatusV1::Compensating {
+            assert!(
+                step_committed,
+                "a saga write ordered after the step cannot survive without the step"
+            );
+        } else {
+            assert_eq!(current, parked);
+        }
+        // Cancel issued again converges on the recovered state.
+        if current == parked {
+            assert_eq!(
+                matches!(
+                    drop_blocked_step(&ports, &parked, &queued),
+                    SagaDropPendingOutcomeV1::TerminalOutcomeExists
+                ),
+                step_committed
+            );
+            return;
+        }
     }
 }
 

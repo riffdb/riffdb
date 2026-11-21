@@ -26,6 +26,9 @@ pub(super) enum ExecutionFailureTransitionStart<R> {
     ExecutionFailureReplay(StoredExecutionFailedV1),
     /// No terminal write was requested and storage could not open or recheck.
     StorageFailure(StorageError),
+    /// The saga no longer carries the fence the failed step was submitted
+    /// under (`ADR-0378`). Nothing was written.
+    SagaStepSuperseded,
     /// Durable admission state contradicted the retained attempt.
     Integrity,
 }
@@ -77,8 +80,12 @@ where
                 ExecutionFailureTransitionStart::Integrity
             }
         }
+        ExecutionFailureAdmissionResult::SagaFenceSuperseded => {
+            ExecutionFailureTransitionStart::SagaStepSuperseded
+        }
         ExecutionFailureAdmissionResult::Missing
-        | ExecutionFailureAdmissionResult::PendingMismatch => {
+        | ExecutionFailureAdmissionResult::PendingMismatch
+        | ExecutionFailureAdmissionResult::UnfencedSagaIdentity => {
             ExecutionFailureTransitionStart::Integrity
         }
     }
@@ -354,6 +361,7 @@ impl<R> fmt::Debug for ExecutionFailureTransitionStart<R> {
             Self::StorageFailure(_) => {
                 "ExecutionFailureTransitionStart::StorageFailure([REDACTED])"
             }
+            Self::SagaStepSuperseded => "ExecutionFailureTransitionStart::SagaStepSuperseded",
             Self::Integrity => "ExecutionFailureTransitionStart::Integrity",
         })
     }

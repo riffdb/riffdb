@@ -6420,6 +6420,7 @@ where
         ExecutionFailureTransitionStart::StorageFailure(error) => {
             return proven_storage_failure(error, lifecycle);
         }
+        ExecutionFailureTransitionStart::SagaStepSuperseded => return saga_step_superseded(),
         ExecutionFailureTransitionStart::Integrity => return internal_defect(lifecycle),
     };
     let terminal = match current.read_transaction_current() {

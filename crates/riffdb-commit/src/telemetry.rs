@@ -17,7 +17,6 @@ impl From<crate::CommandExecutionErrorKind> for CommitExecutionFailureKind {
             | crate::CommandExecutionErrorKind::CommitCheckRejected
             | crate::CommandExecutionErrorKind::DuplicateTarget
             | crate::CommandExecutionErrorKind::RequestConflict
-            | crate::CommandExecutionErrorKind::SagaStepSuperseded
             | crate::CommandExecutionErrorKind::ResourceLimit
             | crate::CommandExecutionErrorKind::ContractMismatch { .. } => {
                 Self::RetryBudgetExhausted
@@ -27,6 +26,7 @@ impl From<crate::CommandExecutionErrorKind> for CommitExecutionFailureKind {
             crate::CommandExecutionErrorKind::InternalDefect => Self::InternalDefect,
             crate::CommandExecutionErrorKind::CoordinatorStopped => Self::CoordinatorStopped,
             crate::CommandExecutionErrorKind::CoordinatorFenced => Self::CoordinatorFenced,
+            crate::CommandExecutionErrorKind::SagaStepSuperseded => Self::SagaStepSuperseded,
         }
     }
 }

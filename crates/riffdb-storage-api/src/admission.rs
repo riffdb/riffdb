@@ -335,6 +335,8 @@ pub struct ExecutionFailureTransitionRequestV1 {
     validation_request: ValidationReadRequest,
     read_dependencies: ReadDependencies,
     code: ExecutionFailureCode,
+    /// In-memory only (`ADR-0378`): never part of the terminal record.
+    saga_step_fence: Option<riffdb_types::SagaStepFence>,
 }
 
 impl ExecutionFailureTransitionRequestV1 {
@@ -353,7 +355,24 @@ impl ExecutionFailureTransitionRequestV1 {
             validation_request: snapshot.validation_request(),
             read_dependencies: snapshot.read_dependencies().clone(),
             code,
+            saga_step_fence: None,
         })
+    }
+
+    /// Carries the saga executor attempt of the failed command (`ADR-0378`).
+    /// A superseded executor must not make a step identity terminal either,
+    /// so the writer checks the fence before this transition as it does
+    /// before a commit.
+    #[must_use]
+    pub fn with_saga_step_fence(mut self, fence: Option<riffdb_types::SagaStepFence>) -> Self {
+        self.saga_step_fence = fence;
+        self
+    }
+
+    /// Returns the saga executor attempt the failed command was submitted under.
+    #[must_use]
+    pub const fn saga_step_fence(&self) -> Option<riffdb_types::SagaStepFence> {
+        self.saga_step_fence
     }
 
     /// Builds a fused terminal transition whose compatible identities were
@@ -433,6 +452,12 @@ pub enum ExecutionFailureAdmissionResult<R> {
     StoredOutcome(StoredOutcomeV1),
     /// The exact deterministic failure is already terminal.
     ExecutionFailed(StoredExecutionFailedV1),
+    /// The transaction-current saga instance no longer carries the fence the
+    /// failed saga step was submitted under (`ADR-0378`). Nothing was written.
+    SagaFenceSuperseded,
+    /// The identity belongs to a delegated saga actor but the request carries
+    /// no saga step fence (`ADR-0378`). Nothing was written.
+    UnfencedSagaIdentity,
 }
 
 /// Consuming state that may only read the request's complete current values.

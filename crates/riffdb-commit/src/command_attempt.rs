@@ -965,6 +965,7 @@ impl ExecutionFaultAttempt {
         } else {
             ExecutionFailureTransitionRequestV1::new(pending, snapshot, code)
         }
+        .map(|request| request.with_saga_step_fence(state.commit_context.saga_step_fence()))
         .map_err(|_| ())
     }
 

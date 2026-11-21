@@ -1370,6 +1370,21 @@ impl ExecutionFailureTransitionPort for RedbOperationalPorts {
         let access = self.begin_attributed_write(
             riffdb_storage_api::ChangelogAttributionV3::CommandExecutionFailure,
         )?;
+        // ADR-0378: a superseded executor must not make the step identity
+        // terminal. Same check, same lease as the one that writes the record.
+        match saga_step_fence_decision_in(
+            &access,
+            request.expected_pending().identity().principal_id(),
+            request.saga_step_fence(),
+        )? {
+            SagaStepFenceDecision::Admitted => {}
+            SagaStepFenceDecision::Superseded => {
+                return Ok(ExecutionFailureAdmissionResult::SagaFenceSuperseded);
+            }
+            SagaStepFenceDecision::Unfenced => {
+                return Ok(ExecutionFailureAdmissionResult::UnfencedSagaIdentity);
+            }
+        }
         let state = match request.admission_expectation() {
             CommandAdmissionExpectationV1::ExistingPending => {
                 read_admission(&access, request.expected_pending().identity())?
@@ -1933,9 +1948,20 @@ fn saga_step_fence_decision(
     core: &BatchCore,
     intent: &CommitIntent,
 ) -> Result<SagaStepFenceDecision, StorageError> {
-    let principal = intent.pending().identity().principal_id();
+    saga_step_fence_decision_in(
+        &core.access,
+        intent.pending().identity().principal_id(),
+        intent.saga_step_fence(),
+    )
+}
+
+fn saga_step_fence_decision_in(
+    access: &RedbWriteAccess,
+    principal: &riffdb_types::ActorId,
+    fence: Option<riffdb_types::SagaStepFence>,
+) -> Result<SagaStepFenceDecision, StorageError> {
     let saga_identity = riffdb_types::is_saga_delegated_actor_namespace(principal);
-    let Some(fence) = intent.saga_step_fence() else {
+    let Some(fence) = fence else {
         return Ok(if saga_identity {
             SagaStepFenceDecision::Unfenced
         } else {
@@ -1945,7 +1971,7 @@ fn saga_step_fence_decision(
     if !saga_identity {
         return Ok(SagaStepFenceDecision::Unfenced);
     }
-    let current = crate::saga::read_saga_in_write_access(&core.access, fence.saga_id())?;
+    let current = crate::saga::read_saga_in_write_access(access, fence.saga_id())?;
     Ok(
         if current.is_some_and(|current| {
             fence.admits(&current) && current.delegated_actor_id() == principal

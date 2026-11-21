@@ -25,6 +25,8 @@ pub enum CommitExecutionFailureKind {
     CoordinatorStopped,
     /// An earlier uncertain authoritative write fenced this work.
     CoordinatorFenced,
+    /// A saga step was refused because its saga had moved on (`ADR-0378`).
+    SagaStepSuperseded,
 }
 
 /// Durable or process-local phase whose uncertain write required same-key recovery.
