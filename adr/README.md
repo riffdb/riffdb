@@ -409,6 +409,7 @@ record with no front matter.
 | [0374](0374-pass-3-remediation-guarantees-pre-release-fixture-baseline-and-backlog-deferral.md) | Pass 3 Remediation Guarantees Pre-Release Fixture Baseline And Backlog Deferral | Accepted | guarantee |
 | [0375](0375-pass-4-hardening-tls-renewal-signed-installer-and-backlog-guarantees.md) | Pass 4 Hardening TLS Renewal Signed Installer And Backlog Guarantees | Accepted | guarantee |
 | [0376](0376-pass-5-security-migration-durability-and-governance-supersession.md) | Pass 5 Security Migration Durability And Governance Supersession | Accepted | guarantee |
+| [0377](0377-pass-6-policy-acknowledgement-cutoff-saga-authority-and-retirement-gating.md) | Pass 6 Policy Acknowledgement Cutoff Saga Authority And Retirement Gating | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

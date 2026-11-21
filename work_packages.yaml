@@ -36584,3 +36584,46 @@ work_packages:
     - REP-003
     - SEC-001
     - TXN-001
+- id: WP-950
+  name: Pass-6 policy acknowledgement cutoff, saga authority, and retirement gating
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0377 covering least-sufficient V27 selection and policy
+    acknowledgement checks, saga resume and cancel authority rules, follower
+    retirement gating, and the Pass-6 migration, TLS, upgrade, and storage fixes.
+  requirements: [MIG-015, SEC-001, MCP-001, REP-003, TXN-001, CMP-001, DSL-001, REC-001]
+  required_adrs: [ADR-0377, ADR-0376]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0377-pass-6-policy-acknowledgement-cutoff-saga-authority-and-retirement-gating.md
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/release-source-upgrade
+  deliverables:
+  - Least-sufficient V27 selection with acknowledgement checks at deploy, admission, and load.
+  - Saga resume and cancel authority rules with boundary regression tests.
+  - Lease-enforcing follower retirement gate and voter-scoped progress counts.
+  - Public-boundary proofs for every item under ADR-0377 Proof gaps.
+  acceptance_commands:
+  - ./scripts/check-adr-form
+  - ./scripts/adr-index --check
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/check-version-topology
+  - ./scripts/ci-all
+  exit_gate: ADR-0377 is accepted by the maintainer, every obligation and proof gap
+    resolves to a passing public-boundary test, and full workspace verification passes.
+  standing_design_tests:
+    interface_safety: No public surface can widen saga authority, change a role or
+      row policy without naming it, or retire a follower without a valid lease.
+    scale: Policy diffs, acknowledgement checks, and the dead-voter rule stay bounded
+      with no history scans.
+  human_review_triggers:
+  - Bundle format V27 is written for a successor with no role or row-policy change.
+  - Saga resume replaces retained authority on a running saga or with a wider grant.
+  - Saga cancel drops a pending forward step without a durable idempotency fence.
+  - Follower retirement proceeds without a valid primary lease.

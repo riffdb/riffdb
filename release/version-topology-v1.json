@@ -3074,7 +3074,7 @@
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "Decision record pending: role and row-policy acknowledgement cutoff V27"
+        "decision": "ADR-0377 (proposed): role and row-policy acknowledgement cutoff V27"
       }
     },
     {
@@ -3260,7 +3260,7 @@
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "Decision record pending: role and row-policy acknowledgement cutoff V27"
+        "decision": "ADR-0377 (proposed): role and row-policy acknowledgement cutoff V27"
       }
     },
     {
@@ -3447,7 +3447,7 @@
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "Decision record pending: role and row-policy acknowledgement cutoff V27"
+        "decision": "ADR-0377 (proposed): role and row-policy acknowledgement cutoff V27"
       }
     },
     {
