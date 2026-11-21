@@ -156,6 +156,15 @@ struct TailStream {
     claim_pending: bool,
     frames: u8,
 }
+/// Outcome of one stream open that kept the durable owner.
+enum Opened {
+    Stream(TailStream),
+    /// Stopped, or the open ran out of its deadline.
+    Idle,
+    /// Refused locally before any network use.
+    Refused(Failure),
+    Failed(Failure),
+}
 impl FollowerReceiver {
     /// Pins checked local authority for restricted promotion recovery. This
     /// neither connects nor publishes ordinary reads or projection workers.
@@ -270,10 +279,19 @@ impl FollowerReceiver {
         }
         self.stream = None;
         self.auto_failover = auto_failover;
+        self.bound_backfill_slices();
+    }
+
+    fn bound_backfill_slices(&mut self) {
+        let lease = self.renewal_lease();
+        if let Some(tracker) = self.online_migration.as_mut() {
+            tracker.set_lease_duration(lease);
+        }
     }
 
     pub(crate) fn set_lease_duration(&mut self, lease_duration: Option<Duration>) {
         self.lease_duration = lease_duration;
+        self.bound_backfill_slices();
     }
 
     pub(crate) fn has_pending_cutover(&self) -> bool {
@@ -470,10 +488,30 @@ impl FollowerReceiver {
             self.online_migration = Some(online_migration);
             if let Some(pending) = still_pending {
                 self.pending_cutover = Some(pending);
-                if let Some(stream) = stream
-                    && Instant::now() < stream.deadline
-                {
-                    self.stream = Some(stream);
+                let live = stream.filter(|stream| Instant::now() < stream.deadline);
+                let renew = self.renewal_lease().is_some()
+                    && self.auto_failover.as_ref().is_none_or(|coord| {
+                        coord.renews_acknowledgement_during_cutover_backfill(Instant::now().into())
+                    });
+                if live.is_some() || !renew {
+                    self.stream = live;
+                } else {
+                    // The backfill reads no frames, but a leased primary
+                    // still needs this voter's acknowledgement renewed. A
+                    // fresh stream opened from the durable position renews
+                    // exactly that: the position held before the cutover,
+                    // never the cutover itself. Its frames stay unread until
+                    // the backfill completes, and nothing is credited to the
+                    // primary's liveness (`F-48`). A failed renewal is
+                    // retried after the next slice; the backfill goes on.
+                    // Renewals end one lease period before the bounded
+                    // election, so the exclusion each one starts has lapsed
+                    // when this voter must be free to vote.
+                    let (returned, opened) = self.open_stream(owner, peer, stop).await?;
+                    owner = returned;
+                    if let Opened::Stream(stream) = opened {
+                        self.stream = Some(stream);
+                    }
                 }
                 self.owner = Some(owner);
                 publication_attempt.complete();
@@ -511,108 +549,27 @@ impl FollowerReceiver {
         let mut stream = match stream {
             Some(stream) => stream,
             None => {
-                let lineage = self.lineage;
-                let attachment = self.attachment;
-                let returned = run_step(owner, move |mut applier, flag| {
-                    let history = applier.durable_history()?;
-                    if history.lineage() != lineage
-                        || attachment.is_some_and(|manifest| {
-                            history.tail() != manifest.fence().history().tail()
-                        })
-                    {
-                        return Err(corrupt());
-                    }
-                    let position = applier.resume_stream()?;
-                    check_cancel(flag)?;
-                    if applier.acknowledge_durable_position()? != position {
-                        return Err(corrupt());
-                    }
-                    Ok((applier, position))
-                })
-                .await
-                .map_err(storage)?;
-                let (returned, position) = returned.separate();
+                let (returned, opened) = self.open_stream(owner, peer, stop).await?;
                 owner = returned;
-                let phase = match self.attachment {
-                    Some(manifest) => ReplicationPhase::Attach {
-                        manifest: manifest.encode().map_err(|_| storage(corrupt()))?,
-                    },
-                    None if self.report_pending
-                        || self.auto_failover.is_some()
-                        || self.lease_duration.is_some() =>
-                    {
-                        ReplicationPhase::Follower {
-                            hold_id: *self.hold_id.as_bytes(),
-                        }
+                match opened {
+                    Opened::Stream(stream) => stream,
+                    Opened::Idle => {
+                        self.owner = Some(owner);
+                        publication_attempt.complete();
+                        return Ok(None);
                     }
-                    None => ReplicationPhase::Tail,
-                };
-                let request = ReplicationRequest {
-                    database_id: lineage.database_id(),
-                    history_incarnation: lineage.history_incarnation(),
-                    leadership_epoch: lineage.leadership_epoch().get(),
-                    phase,
-                    after_sequence: position.sequence().get(),
-                    after_hash: position.history_hash(),
-                    after_frontier: position.frontier(),
-                    readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
-                    catalog_digest: lineage.catalog_digest(),
-                    maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
-                    maximum_transitions: MAX_STAGED_COMMANDS as u64,
-                    max_catalog_version:
-                        riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
-                };
-                if matches!(
-                    request.phase,
-                    ReplicationPhase::Follower { .. } | ReplicationPhase::Attach { .. }
-                ) && let Some(exclusion) = &self.voter_exclusion
-                    && !exclusion.record_acknowledgement_exclusion(
-                        lineage.leadership_epoch().get(),
-                        std::time::Instant::now(),
-                    )
-                {
-                    self.owner = Some(owner);
-                    publication_attempt.complete();
-                    return Err(Failure::Source(
-                        riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
-                    ));
-                }
-                let deadline = owner.deadline;
-                let open_deadline = match self
-                    .auto_failover
-                    .as_ref()
-                    .map(crate::replication_source::AutoFailoverCoordinator::lease_duration)
-                    .or(self.lease_duration)
-                {
-                    Some(lease) => deadline
-                        .min(Instant::now() + ((lease * 2) / 3).max(Duration::from_millis(50))),
-                    None => deadline.min(Instant::now() + Duration::from_secs(30)),
-                };
-                let source = match stop
-                    .network(async {
-                        tokio::time::timeout_at(open_deadline, peer.open(request)).await
-                    })
-                    .await
-                {
-                    Some(Ok(Ok(source))) => source,
-                    Some(Ok(Err(error))) => {
+                    Opened::Refused(error) => {
+                        self.owner = Some(owner);
+                        publication_attempt.complete();
+                        return Err(error);
+                    }
+                    Opened::Failed(error) => {
                         if transient(error) {
                             self.owner = Some(owner);
                             publication_attempt.complete();
                         }
                         return Err(error);
                     }
-                    None | Some(Err(_)) => {
-                        self.owner = Some(owner);
-                        publication_attempt.complete();
-                        return Ok(None);
-                    }
-                };
-                TailStream {
-                    source,
-                    deadline: open_deadline,
-                    claim_pending: self.report_pending,
-                    frames: 0,
                 }
             }
         };
@@ -891,6 +848,110 @@ impl FollowerReceiver {
         self.owner = Some(owner);
         publication_attempt.complete();
         Ok(Some(applied))
+    }
+
+    /// Opens one stream from the durable position, which is also this
+    /// follower's acknowledgement of it. Storage failure fuses the receiver;
+    /// every network outcome returns the owner.
+    async fn open_stream(
+        &mut self,
+        owner: Custody<RedbFollowerApplier>,
+        peer: &dyn ReplicationSourcePort,
+        stop: &mut worker::StopSignal,
+    ) -> Result<(Custody<RedbFollowerApplier>, Opened), Failure> {
+        let lineage = self.lineage;
+        let attachment = self.attachment;
+        let returned = run_step(owner, move |mut applier, flag| {
+            let history = applier.durable_history()?;
+            if history.lineage() != lineage
+                || attachment
+                    .is_some_and(|manifest| history.tail() != manifest.fence().history().tail())
+            {
+                return Err(corrupt());
+            }
+            let position = applier.resume_stream()?;
+            check_cancel(flag)?;
+            if applier.acknowledge_durable_position()? != position {
+                return Err(corrupt());
+            }
+            Ok((applier, position))
+        })
+        .await
+        .map_err(storage)?;
+        let (owner, position) = returned.separate();
+        let phase = match self.attachment {
+            Some(manifest) => ReplicationPhase::Attach {
+                manifest: manifest.encode().map_err(|_| storage(corrupt()))?,
+            },
+            None if self.report_pending
+                || self.auto_failover.is_some()
+                || self.lease_duration.is_some() =>
+            {
+                ReplicationPhase::Follower {
+                    hold_id: *self.hold_id.as_bytes(),
+                }
+            }
+            None => ReplicationPhase::Tail,
+        };
+        let request = ReplicationRequest {
+            database_id: lineage.database_id(),
+            history_incarnation: lineage.history_incarnation(),
+            leadership_epoch: lineage.leadership_epoch().get(),
+            phase,
+            after_sequence: position.sequence().get(),
+            after_hash: position.history_hash(),
+            after_frontier: position.frontier(),
+            readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
+            catalog_digest: lineage.catalog_digest(),
+            maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
+            maximum_transitions: MAX_STAGED_COMMANDS as u64,
+            max_catalog_version: riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
+        };
+        if matches!(
+            request.phase,
+            ReplicationPhase::Follower { .. } | ReplicationPhase::Attach { .. }
+        ) && let Some(exclusion) = &self.voter_exclusion
+            && !exclusion.record_acknowledgement_exclusion(
+                lineage.leadership_epoch().get(),
+                std::time::Instant::now(),
+            )
+        {
+            return Ok((
+                owner,
+                Opened::Refused(Failure::Source(
+                    riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
+                )),
+            ));
+        }
+        let deadline = owner.deadline;
+        let open_deadline = match self.renewal_lease() {
+            Some(lease) => {
+                deadline.min(Instant::now() + ((lease * 2) / 3).max(Duration::from_millis(50)))
+            }
+            None => deadline.min(Instant::now() + Duration::from_secs(30)),
+        };
+        let opened = match stop
+            .network(async { tokio::time::timeout_at(open_deadline, peer.open(request)).await })
+            .await
+        {
+            Some(Ok(Ok(source))) => Opened::Stream(TailStream {
+                source,
+                deadline: open_deadline,
+                claim_pending: self.report_pending,
+                frames: 0,
+            }),
+            Some(Ok(Err(error))) => Opened::Failed(error),
+            None | Some(Err(_)) => Opened::Idle,
+        };
+        Ok((owner, opened))
+    }
+
+    /// The lease period this follower renews its acknowledgement within.
+    fn renewal_lease(&self) -> Option<Duration> {
+        self.auto_failover
+            .as_ref()
+            .map(crate::replication_source::AutoFailoverCoordinator::lease_duration)
+            .or(self.lease_duration)
     }
 
     /// Drains the owned applier outside the async runtime, without writing the

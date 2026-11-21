@@ -538,6 +538,20 @@ impl AutoFailoverCoordinator {
         now.saturating_duration_since(self.last_primary_activity) >= self.effective_election_timeout
     }
 
+    /// Whether a follower behind a pending cutover backfill may still renew its
+    /// acknowledgement at `now` (`F-48`). Each renewal starts a voter exclusion
+    /// of one lease period, so renewals stop one lease period before the
+    /// bounded election is due: by then this voter is free to vote, whether
+    /// the primary is alive or not.
+    pub(crate) fn renews_acknowledgement_during_cutover_backfill(&self, now: Instant) -> bool {
+        let bound = self
+            .effective_election_timeout
+            .saturating_mul(PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE);
+        now.saturating_duration_since(self.last_primary_activity)
+            .saturating_add(self.lease_duration)
+            < bound
+    }
+
     /// Election decision while a pending cutover backfill keeps this follower
     /// from reading the stream (`F-48`). Nothing is credited to the primary:
     /// `last_primary_activity` is the last frame actually received. The
@@ -616,6 +630,33 @@ mod f126_tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn pending_cutover_backfill_renewals_stop_one_lease_before_the_bounded_election() {
+        // Manual clock: every instant is derived from `t0`.
+        let t0 = Instant::now();
+        let lease = Duration::from_millis(2_000);
+        let mut coord = AutoFailoverCoordinator::new(
+            vec![voter(1)],
+            voter(1),
+            lease,
+            Duration::from_millis(3_000),
+            t0,
+        )
+        .expect("coordinator");
+        let bound = coord.effective_election_timeout() * PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE;
+        let tick = Duration::from_nanos(1);
+        assert!(coord.renews_acknowledgement_during_cutover_backfill(t0));
+        assert!(coord.renews_acknowledgement_during_cutover_backfill(t0 + bound - lease - tick));
+        // The exclusion a renewal starts lasts one lease period: the last one
+        // allowed has lapsed when the bounded election is due.
+        assert!(!coord.renews_acknowledgement_during_cutover_backfill(t0 + bound - lease));
+        assert!(!coord.renews_acknowledgement_during_cutover_backfill(t0 + bound));
+        assert!(coord.should_start_election_during_cutover_backfill(t0 + bound));
+        // A frame actually received re-arms renewal with the election.
+        coord.record_primary_activity(t0 + bound);
+        assert!(coord.renews_acknowledgement_during_cutover_backfill(t0 + bound));
     }
 
     #[test]

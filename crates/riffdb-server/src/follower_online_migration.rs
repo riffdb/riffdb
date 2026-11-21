@@ -218,11 +218,29 @@ fn is_transient_or_resource_finding(code: &'static str) -> bool {
 #[derive(Default)]
 pub(crate) struct FollowerOnlineMigrationTracker {
     active: Option<ActiveFollowerMigrationStage>,
+    /// Upper bound of one backfill slice run while applying a frame, so a
+    /// leased follower returns to renew its acknowledgement in time.
+    slice_time_cap: Option<Duration>,
 }
 
 impl FollowerOnlineMigrationTracker {
     /// Returns `true` when a prepared follower online migration stage still has
     /// remaining backfill batches to execute incrementally between frames (F-48).
+    /// Bounds every backfill slice to a third of the lease period.
+    pub(crate) fn set_lease_duration(&mut self, lease: Option<Duration>) {
+        self.slice_time_cap = lease.map(|lease| lease / 3);
+    }
+
+    fn slice_time_budget(&self) -> Duration {
+        self.slice_time_cap
+            .map_or(FOLLOWER_BACKFILL_STEP_TIME_BUDGET, |cap| {
+                cap.clamp(
+                    Duration::from_millis(25),
+                    FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
+                )
+            })
+    }
+
     #[must_use]
     pub(crate) fn has_pending_backfill(&self) -> bool {
         self.active
@@ -289,6 +307,7 @@ impl FollowerOnlineMigrationTracker {
         startup_inputs: &StartupValidationInputs,
         cancellation: &Arc<AtomicBool>,
     ) -> Result<FollowerMigrationApplyOutcome, StorageError> {
+        let slice_time_budget = self.slice_time_budget();
         let mut prepare_in_frame: Option<(usize, OnlineMigrationPrepareV1)> = None;
         let mut abort_in_frame: Option<(usize, riffdb_types::ContractMigrationOperationId)> = None;
         let mut cutover_in_frame: Option<(usize, riffdb_storage_api::ContractMigrationCutoverV1)> =
@@ -325,10 +344,7 @@ impl FollowerOnlineMigrationTracker {
                     match advance_follower_backfill(
                         &mut stage,
                         cancellation,
-                        Some((
-                            MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
-                            FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
-                        )),
+                        Some((MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP, slice_time_budget)),
                     )? {
                         BackfillAdvanceOutcome::InProgress => {
                             self.active = Some(stage);
@@ -436,10 +452,7 @@ impl FollowerOnlineMigrationTracker {
                     match advance_follower_backfill(
                         active,
                         cancellation,
-                        Some((
-                            MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
-                            FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
-                        )),
+                        Some((MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP, slice_time_budget)),
                     )? {
                         BackfillAdvanceOutcome::InProgress => {}
                         BackfillAdvanceOutcome::ReadyForCatchUp => {
@@ -566,10 +579,7 @@ impl FollowerOnlineMigrationTracker {
             match advance_follower_backfill(
                 &mut active_stage,
                 cancellation,
-                Some((
-                    MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
-                    FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
-                )),
+                Some((MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP, slice_time_budget)),
             )? {
                 BackfillAdvanceOutcome::ReadyForCatchUp => {}
                 BackfillAdvanceOutcome::InProgress => {
@@ -621,10 +631,7 @@ impl FollowerOnlineMigrationTracker {
                 match advance_follower_backfill(
                     active,
                     cancellation,
-                    Some((
-                        MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP,
-                        FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
-                    )),
+                    Some((MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP, slice_time_budget)),
                 )? {
                     BackfillAdvanceOutcome::ReadyForCatchUp => {}
                     BackfillAdvanceOutcome::InProgress => {
