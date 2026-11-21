@@ -21,18 +21,9 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
         contract_migration_backup_build_metadata().map_err(|_| DaemonError::MaintenanceDriver)?;
     let shared_ports = graph.shared_read_ports();
     let storage = maintenance.storage();
-    let reconciled = {
-        let slot = storage.read().map_err(|_| DaemonError::MaintenanceDriver)?;
-        let maint = slot
-            .ordinary_ref()
-            .map_err(|_| DaemonError::MaintenanceDriver)?;
-        riffdb_storage_redb::RedbOnlineMigrationController::reconcile_after_reopen(
-            maint,
-            &shared_ports,
-            &build,
-        )
-        .map_err(DaemonError::MaintenanceStorage)?
-    };
+    let reconciled = maintenance
+        .reconcile_online_migration_after_reopen(&shared_ports, &build)
+        .map_err(DaemonError::MaintenanceStorage)?;
     let Some(receipt) = reconciled else {
         return Ok(None);
     };

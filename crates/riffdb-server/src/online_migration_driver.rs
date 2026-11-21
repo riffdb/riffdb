@@ -137,12 +137,12 @@ pub(crate) fn drive_online_migration_to_convergence(
             return Err(());
         }
         if let Some(reason) = sync_handle.stop_reason() {
-            return Ok(match reason {
-                OnlineWorkerStopReason::Pause => OnlineMigrationBackgroundOutcome::Paused,
-                OnlineWorkerStopReason::Abort => {
-                    OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id }
-                }
-            });
+            return Ok(honor_stop_request(
+                maintenance_storage,
+                shared_ports,
+                operation_id,
+                reason,
+            ));
         }
         let snapshot_res = (|| -> Result<
             riffdb_storage_api::OnlineContractMigrationReceiptV1,
@@ -237,6 +237,11 @@ pub(crate) fn drive_online_migration_to_convergence(
                     operation_id,
                     riffdb_storage_redb::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
                     |_, _| {
+                        #[cfg(feature = "test-fixtures")]
+                        crate::online_cutover_probe::observe(
+                            crate::online_cutover_probe::OnlineCutoverTestPoint::SnapshotStageCopy,
+                            None,
+                        );
                         if cancel.load(Ordering::Acquire) || sync_handle.stop_reason().is_some() {
                             Err(riffdb_storage_api::StorageError::new(
                                 riffdb_storage_api::StorageErrorKind::Unavailable,
@@ -282,10 +287,15 @@ pub(crate) fn drive_online_migration_to_convergence(
             Ok(updated) => receipt = updated,
             Err(_) if cancel.load(Ordering::Acquire) => return Err(()),
             Err(_) if sync_handle.stop_reason().is_some() => {
-                return Ok(match sync_handle.stop_reason() {
-                    Some(OnlineWorkerStopReason::Pause) => OnlineMigrationBackgroundOutcome::Paused,
-                    _ => OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id },
-                });
+                let reason = sync_handle
+                    .stop_reason()
+                    .unwrap_or(OnlineWorkerStopReason::Pause);
+                return Ok(honor_stop_request(
+                    maintenance_storage,
+                    shared_ports,
+                    operation_id,
+                    reason,
+                ));
             }
             Err(_)
                 if matches!(
@@ -332,12 +342,15 @@ pub(crate) fn drive_online_migration_to_convergence(
                 return Err(());
             }
             if let Some(reason) = sync_handle.stop_reason() {
-                return Ok(match reason {
-                    OnlineWorkerStopReason::Pause => OnlineMigrationBackgroundOutcome::Paused,
-                    OnlineWorkerStopReason::Abort => {
-                        OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id }
-                    }
-                });
+                // Close the stage before the receipt changes: an abort discards it.
+                drop(projections);
+                drop(stage);
+                return Ok(honor_stop_request(
+                    maintenance_storage,
+                    shared_ports,
+                    operation_id,
+                    reason,
+                ));
             }
             match inspect_phase_locked(maintenance_storage, operation_id)? {
                 OnlineMigrationPhaseV1::Paused => {
@@ -438,12 +451,15 @@ pub(crate) fn drive_online_migration_to_convergence(
                 return Err(());
             }
             if let Some(reason) = sync_handle.stop_reason() {
-                return Ok(match reason {
-                    OnlineWorkerStopReason::Pause => OnlineMigrationBackgroundOutcome::Paused,
-                    OnlineWorkerStopReason::Abort => {
-                        OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id }
-                    }
-                });
+                // Close the stage before the receipt changes: an abort discards it.
+                drop(projections);
+                drop(stage);
+                return Ok(honor_stop_request(
+                    maintenance_storage,
+                    shared_ports,
+                    operation_id,
+                    reason,
+                ));
             }
             match inspect_phase_locked(maintenance_storage, operation_id)? {
                 OnlineMigrationPhaseV1::Paused => {
@@ -887,6 +903,61 @@ fn fail_closed_locked(
     )
     .map(|_| ())
     .map_err(|_| ())
+}
+
+/// Records an operator stop request the worker has observed, so the receipt
+/// on disk matches the worker's exit whenever the worker stops (`F-143`).
+///
+/// The operator's control call may already have given up waiting; the request
+/// is then honoured late rather than lost, and never leaves a non-`Paused`
+/// receipt without a worker or a non-terminal receipt behind an abort. If the
+/// receipt cannot be written the worker still stops with its previous outcome:
+/// the receipt is unchanged, the migration claim stays held (it is released
+/// only for a terminal receipt), and the operator's retry performs the write.
+fn honor_stop_request(
+    maintenance_storage: &SharedMaintenanceStorage,
+    shared_ports: &RedbSharedPorts,
+    operation_id: ContractMigrationOperationId,
+    reason: OnlineWorkerStopReason,
+) -> OnlineMigrationBackgroundOutcome {
+    let unrecorded = match reason {
+        OnlineWorkerStopReason::Pause => OnlineMigrationBackgroundOutcome::Paused,
+        OnlineWorkerStopReason::Abort => {
+            OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id }
+        }
+    };
+    let recorded = (|| -> Result<OnlineMigrationPhaseV1, ()> {
+        let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
+        let slot = maintenance_storage.read().map_err(|_| ())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        let phase = maintenance
+            .read_online_contract_migration_receipt(operation_id)
+            .map_err(|_| ())?
+            .ok_or(())?
+            .current_phase();
+        match (reason, phase) {
+            (_, phase) if phase.is_terminal() => Ok(phase),
+            (_, OnlineMigrationPhaseV1::CuttingOver) => Err(()),
+            (OnlineWorkerStopReason::Pause, OnlineMigrationPhaseV1::Paused) => Ok(phase),
+            (OnlineWorkerStopReason::Pause, _) => {
+                RedbOnlineMigrationController::pause(maintenance, operation_id)
+                    .map(|receipt| receipt.current_phase())
+                    .map_err(|_| ())
+            }
+            (OnlineWorkerStopReason::Abort, _) => {
+                RedbOnlineMigrationController::abort(maintenance, shared_ports, operation_id)
+                    .map(|receipt| receipt.current_phase())
+                    .map_err(|_| ())
+            }
+        }
+    })();
+    match recorded {
+        Ok(OnlineMigrationPhaseV1::Paused) => OnlineMigrationBackgroundOutcome::Paused,
+        Ok(phase) if phase.is_terminal() => {
+            OnlineMigrationBackgroundOutcome::TerminalWithoutCutover { operation_id }
+        }
+        Ok(_) | Err(()) => unrecorded,
+    }
 }
 
 /// Operator action requesting a clean stop of the background online worker.

@@ -1469,6 +1469,289 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
     fixture.stop(&mut resumed_primary);
 }
 
+/// A real daemon whose online migration worker is parked inside the
+/// `Snapshotting` stage copy, where it cannot observe a stop request until the
+/// test releases it.
+#[cfg(feature = "test-fixtures")]
+struct ParkedSnapshotMigration {
+    fixture: ClusterFixture,
+    barrier_dir: PathBuf,
+    primary: ChildProcessController,
+    client: RiffDbClient,
+    app_meta: CallMetadata,
+    operation_id: ContractMigrationOperationId,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl ParkedSnapshotMigration {
+    async fn start(label: &str, seed: u8) -> Self {
+        let fixture = ClusterFixture::new(label);
+        let barrier_dir = fixture.root.path().join("cutover-barriers");
+        fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+        let mut boot = fixture.start("primary", None);
+        fixture.stop(&mut boot);
+        let (_lineage, admin_meta) = fixture.seed_primary_bootstrap();
+
+        let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
+        let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
+        let migration = compile_migration_source(GATE_A_MIGRATION, &v1_bundle, &v2_bundle)
+            .expect("compile mig");
+        let cand_bytes = v2_bundle.canonical_bytes().to_vec();
+        let plan = ValidatedMigrationPlan::from_artifacts(
+            ValidatedContractBundle::from_compiler_bundle(v1_bundle.clone()).expect("validate v1"),
+            ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("validate v2"),
+            migration,
+        )
+        .expect("plan");
+        let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+        let primary = fixture
+            .start_cutover_fixture(&barrier_dir, &[("RIFFDB_CUTOVER_PAUSE_IN_SNAPSHOT", "1")]);
+        let mut client = fixture.client("primary").await;
+        deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
+        let app_meta = create_union_capability(
+            &mut client,
+            &admin_meta,
+            GATE_A_LINEAGE,
+            &v1_bundle,
+            &v2_bundle,
+            seed,
+        )
+        .await;
+        for id in 1..=10_u64 {
+            exec_save_row(&mut client, &app_meta, Some(1), id, (id * 3) as i64).await;
+        }
+
+        let operation_id = operation_id(seed.wrapping_add(1));
+        let apply = client
+            .apply_contract_migration(
+                v1::ApplyContractMigrationRequest {
+                    request_id: next_request_id(),
+                    operation_id: operation_id.as_bytes().to_vec(),
+                    candidate_bundle: cand_bytes,
+                    migration_bundle: mig_bytes,
+                    confirmation:
+                        v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration as i32,
+                    confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                    offline: false,
+                },
+                &app_meta,
+            )
+            .await
+            .expect("ApplyContractMigration accepted online");
+        assert_eq!(
+            apply.disposition,
+            v1::ContractMigrationStartDisposition::Accepted as i32
+        );
+        wait_for_barrier_file(&barrier_dir, "reached.SnapshotStageCopy").await;
+        Self {
+            fixture,
+            barrier_dir,
+            primary,
+            client,
+            app_meta,
+            operation_id,
+        }
+    }
+
+    async fn online_phase(&mut self) -> v1::OnlineContractMigrationPhase {
+        let response = self
+            .client
+            .get_contract_migration_operation(
+                v1::GetContractMigrationOperationRequest {
+                    request_id: next_request_id(),
+                    operation_id: self.operation_id.as_bytes().to_vec(),
+                },
+                &self.app_meta,
+            )
+            .await
+            .expect("GetContractMigrationOperation");
+        let Some(v1::get_contract_migration_operation_response::Result::Found(operation)) =
+            response.result
+        else {
+            panic!("the accepted online migration must be observable");
+        };
+        v1::OnlineContractMigrationPhase::try_from(operation.online_phase).expect("online phase")
+    }
+
+    async fn wait_for_online_phase(&mut self, expected: v1::OnlineContractMigrationPhase) {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            let phase = self.online_phase().await;
+            if phase == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "online migration stayed in {phase:?}, expected {expected:?}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn release_worker(&self) {
+        release_barrier_file(&self.barrier_dir, "release.SnapshotStageCopy");
+    }
+}
+
+// req: MIG-021, MIG-024
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_that_outlives_the_worker_stop_wait_still_pauses_and_resume_completes() {
+    let mut parked = ParkedSnapshotMigration::start("online-pause-stop-timeout", 0xA1).await;
+
+    // The worker is parked mid-snapshot, so the stop wait expires.
+    let pause = parked
+        .client
+        .pause_contract_migration(
+            v1::PauseContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: parked.operation_id.as_bytes().to_vec(),
+            },
+            &parked.app_meta,
+        )
+        .await
+        .expect_err("Pause cannot be confirmed while the worker is still running");
+    assert_eq!(
+        pause.public_error().map(|error| error.kind()),
+        Some(PublicErrorKind::StorageUnavailable)
+    );
+    assert_eq!(
+        parked.online_phase().await,
+        v1::OnlineContractMigrationPhase::Snapshotting,
+        "an unconfirmed Pause must not rewrite the receipt under the live worker"
+    );
+
+    // Once the worker runs again it observes the request and records it: the
+    // receipt says Paused exactly when no worker is left.
+    parked.release_worker();
+    parked
+        .wait_for_online_phase(v1::OnlineContractMigrationPhase::Paused)
+        .await;
+
+    let resume = parked
+        .client
+        .resume_contract_migration(
+            v1::ResumeContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: parked.operation_id.as_bytes().to_vec(),
+            },
+            &parked.app_meta,
+        )
+        .await
+        .expect("Resume after the late Pause");
+    assert!(matches!(
+        resume.result,
+        Some(v1::resume_contract_migration_response::Result::Found(_))
+    ));
+    let terminal =
+        wait_for_migration_terminal(&mut parked.client, &parked.app_meta, parked.operation_id)
+            .await;
+    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    assert_eq!(
+        active_contract_version(&mut parked.client, &parked.app_meta).await,
+        2
+    );
+    parked.fixture.stop(&mut parked.primary);
+}
+
+// req: MIG-021, MIG-024
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_receipt_is_terminal() {
+    let mut parked = ParkedSnapshotMigration::start("online-abort-stop-timeout", 0xB1).await;
+
+    let abort = parked
+        .client
+        .abort_contract_migration(
+            v1::AbortContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: parked.operation_id.as_bytes().to_vec(),
+            },
+            &parked.app_meta,
+        )
+        .await
+        .expect_err("Abort cannot be confirmed while the worker is still running");
+    assert_eq!(
+        abort.public_error().map(|error| error.kind()),
+        Some(PublicErrorKind::StorageUnavailable)
+    );
+    assert_eq!(
+        parked.online_phase().await,
+        v1::OnlineContractMigrationPhase::Snapshotting
+    );
+
+    // The receipt is not terminal, so the migration claim must still be held:
+    // a different migration operation is refused.
+    let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
+    let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
+    let migration =
+        compile_migration_source(GATE_A_MIGRATION, &v1_bundle, &v2_bundle).expect("compile mig");
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(v1_bundle).expect("validate v1"),
+        ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("validate v2"),
+        migration,
+    )
+    .expect("plan");
+    let second_apply =
+        |operation: ContractMigrationOperationId| v1::ApplyContractMigrationRequest {
+            request_id: next_request_id(),
+            operation_id: operation.as_bytes().to_vec(),
+            candidate_bundle: v2_bundle.canonical_bytes().to_vec(),
+            migration_bundle: plan.canonical_migration_bundle().to_vec(),
+            confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                as i32,
+            confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+            offline: false,
+        };
+    let refused = parked
+        .client
+        .apply_contract_migration(second_apply(operation_id(0xB7)), &parked.app_meta)
+        .await;
+    assert!(
+        !matches!(
+            &refused,
+            Ok(response)
+                if response.disposition == v1::ContractMigrationStartDisposition::Accepted as i32
+        ),
+        "a second migration must not be accepted while the first receipt is non-terminal: {refused:?}"
+    );
+
+    // The worker observes the request, records the abort, and only then is
+    // the claim released.
+    parked.release_worker();
+    parked
+        .wait_for_online_phase(v1::OnlineContractMigrationPhase::Aborted)
+        .await;
+    assert_eq!(
+        active_contract_version(&mut parked.client, &parked.app_meta).await,
+        1
+    );
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        let accepted = parked
+            .client
+            .apply_contract_migration(second_apply(operation_id(0xB8)), &parked.app_meta)
+            .await;
+        if matches!(
+            &accepted,
+            Ok(response)
+                if response.disposition == v1::ContractMigrationStartDisposition::Accepted as i32
+        ) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the claim must be released once the receipt is Aborted: {accepted:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+    let terminal =
+        wait_for_migration_terminal(&mut parked.client, &parked.app_meta, operation_id(0xB8)).await;
+    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    parked.fixture.stop(&mut parked.primary);
+}
+
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn online_cutover_quiesces_all_writers_and_gates_sessions_before_tail_capture() {

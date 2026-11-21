@@ -35,10 +35,12 @@ fn main() -> std::process::ExitCode {
     let barrier_dir = std::env::var_os("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR").map(PathBuf::from);
     let pause_after_tail = std::env::var_os("RIFFDB_CUTOVER_PAUSE_AFTER_TAIL").is_some();
     let hold_slow_permit_once = std::env::var_os("RIFFDB_CUTOVER_HOLD_SLOW_PERMIT").is_some();
+    let pause_in_snapshot = std::env::var_os("RIFFDB_CUTOVER_PAUSE_IN_SNAPSHOT").is_some();
 
     if let Some(dir) = barrier_dir {
         let slow_permit_taken = Arc::new(AtomicBool::new(false));
         let tail_paused_once = Arc::new(AtomicBool::new(false));
+        let snapshot_paused_once = Arc::new(AtomicBool::new(false));
         let held_guard = Arc::new(Mutex::new(None));
 
         assert!(install_online_cutover_probe(move |point, gate| {
@@ -79,6 +81,16 @@ fn main() -> std::process::ExitCode {
                 }
                 Point::DeferredBackToCatchingUp => {
                     write_marker(&dir, "reached.DeferredBackToCatchingUp");
+                }
+                Point::SnapshotStageCopy => {
+                    if pause_in_snapshot && !snapshot_paused_once.swap(true, Ordering::AcqRel) {
+                        write_marker(&dir, "reached.SnapshotStageCopy");
+                        wait_for_marker(
+                            &dir,
+                            "release.SnapshotStageCopy",
+                            Duration::from_secs(120),
+                        );
+                    }
                 }
             }
         }));

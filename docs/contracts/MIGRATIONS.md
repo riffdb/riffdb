@@ -463,6 +463,15 @@ an active online migration (`riffdb migrate abort` cleanly removes
 `pre-migration-<operation-id>` backup intact and keeping live traffic
 uninterrupted).
 
+`pause` and `abort` first stop the background migration worker and wait up to
+10 seconds for it. If the worker is in a step it cannot interrupt for that
+long, the call returns `STORAGE_UNAVAILABLE` and the receipt is unchanged; the
+request is not withdrawn. The worker records it when it next checks, so the
+operation becomes `Paused` (and can be resumed) or `Aborted` without another
+call, and repeating the call is safe. The process-wide migration claim is
+released only once the receipt is terminal, so a new migration is refused
+until an abort has actually been recorded.
+
 Direct manifest-driven callers can also invoke the low-level administration
 verbs explicitly:
 

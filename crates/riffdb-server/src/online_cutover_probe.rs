@@ -16,6 +16,9 @@ pub enum OnlineCutoverTestPoint {
     AfterFinalTailCapture,
     /// Immediately after `CuttingOver` defers back to `CatchingUp` when hold budget is exceeded.
     DeferredBackToCatchingUp,
+    /// After each bounded slice of the `Snapshotting` stage copy, on the
+    /// background worker, before it checks for a stop request. No gate.
+    SnapshotStageCopy,
 }
 
 type Probe = dyn Fn(OnlineCutoverTestPoint, Option<&Arc<CutoverHoldGate>>) + Send + Sync;

@@ -628,6 +628,29 @@ impl MaintenanceController {
         ))
     }
 
+    /// Reconciles a persisted online migration receipt after `v1` reopens.
+    ///
+    /// Reconciliation rewrites the receipt, so it holds the online receipt
+    /// lock like every other mutator (`F-143`).
+    pub(crate) fn reconcile_online_migration_after_reopen(
+        &self,
+        shared_ports: &riffdb_storage_redb::RedbSharedPorts,
+        build: &riffdb_storage_api::BackupBuildMetadataV1,
+    ) -> Result<Option<riffdb_storage_api::OnlineContractMigrationReceiptV1>, StorageError> {
+        let unavailable = || StorageError::new(StorageErrorKind::Unavailable, None);
+        let _receipt_guard = self
+            .storage
+            .lock_online_receipt()
+            .map_err(|_| unavailable())?;
+        let slot = self.storage.read().map_err(|_| unavailable())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| unavailable())?;
+        riffdb_storage_redb::RedbOnlineMigrationController::reconcile_after_reopen(
+            maintenance,
+            shared_ports,
+            build,
+        )
+    }
+
     /// Clones the external maintenance-storage authority for the daemon driver.
     pub(crate) fn storage(&self) -> SharedMaintenanceStorage {
         self.storage.clone()
@@ -1649,6 +1672,9 @@ fn control_contract_migration(
                         aborted_now = true;
                     } else if online.current_phase() == O::CuttingOver {
                         saw_cutting_over = true;
+                    } else if online.current_phase() == O::Aborted {
+                        // The stopped worker recorded the abort itself (`F-143`).
+                        aborted_now = true;
                     }
                 }
             }
@@ -3302,7 +3328,7 @@ mod tests {
     }
 
     #[test]
-    fn f143_online_worker_stop_timeout_fails_closed_and_write_lock_serializes_mutations() {
+    fn f143_online_worker_stop_timeout_fails_closed_until_the_worker_finishes() {
         let directory = TestDirectory::new();
         let database = directory.0.join("primary.redb");
         let backups = directory.0.join("backups");
@@ -3327,6 +3353,12 @@ mod tests {
             )
             .expect_err("unstopped worker must fail closed");
         assert_eq!(err, ContractMigrationControlPortError::Unavailable);
+        // The request is not withdrawn: the worker still sees it and records
+        // it in the receipt when it stops.
+        assert_eq!(
+            worker_handle.stop_reason(),
+            Some(OnlineWorkerStopReason::Pause)
+        );
 
         // Once the worker signals completion, stop succeeds immediately.
         worker_handle.mark_finished();
@@ -3337,36 +3369,78 @@ mod tests {
                 Duration::from_millis(20),
             )
             .expect("finished worker allows control transition");
+    }
 
-        // Online receipt mutations serialize on `online_receipt_lock` without
-        // blocking concurrent `try_read()` observers (GetContractMigrationOperation).
-        let receipt_guard = controller
-            .storage
-            .try_lock_online_receipt()
-            .expect("first online receipt mutator acquires lock");
+    #[test]
+    fn f143_reconcile_after_reopen_takes_the_online_receipt_lock() {
+        let directory = TestDirectory::new();
+        let database = directory.0.join("primary.redb");
+        let backups = directory.0.join("backups");
+        let storage = RedbMaintenanceStorage::open_for_promotion_recovery(&database, &backups)
+            .expect("maintenance storage");
+        let lifecycle = Arc::new(MaintenanceLifecycle::ready());
+        let (triggers, _rx) = maintenance_trigger_channel();
+        let controller =
+            MaintenanceController::new(shared_maintenance_storage(storage), lifecycle, triggers);
+        let real = crate::real_storage_support::RealStorage::open("f143-reconcile-lock");
+        let shared_ports = real.storage.shared_read_ports();
+        let build = crate::maintenance_driver::contract_migration_backup_build_metadata()
+            .expect("build metadata");
+
+        // With the lock free and no receipt on disk there is nothing to reconcile.
         assert!(
-            matches!(
-                controller.storage.try_lock_online_receipt(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ),
-            "second concurrent receipt mutator must serialize on online_receipt_lock"
+            controller
+                .reconcile_online_migration_after_reopen(&shared_ports, &build)
+                .expect("reconcile with a free lock")
+                .is_none()
         );
-        let r1 = controller
-            .storage
-            .try_read()
-            .expect("read-only observer must not be blocked by online receipt lock");
-        let r2 = controller.storage.try_read().expect("second reader");
-        assert!(
-            matches!(
-                controller.storage.try_write(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ),
-            "offline write lock must block while readers hold maintenance storage"
-        );
-        drop((r1, r2, receipt_guard));
-        let _w = controller
-            .storage
-            .try_write()
-            .expect("offline write lock succeeds once readers drop");
+
+        // The lock serializes mutators without blocking read-only observers
+        // (GetContractMigrationOperation) or being confused with the offline
+        // write lock.
+        {
+            let receipt_guard = controller
+                .storage
+                .try_lock_online_receipt()
+                .expect("first online receipt mutator acquires lock");
+            assert!(
+                matches!(
+                    controller.storage.try_lock_online_receipt(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "second concurrent receipt mutator must serialize on online_receipt_lock"
+            );
+            let r1 = controller
+                .storage
+                .try_read()
+                .expect("read-only observer must not be blocked by online receipt lock");
+            let r2 = controller.storage.try_read().expect("second reader");
+            assert!(
+                matches!(
+                    controller.storage.try_write(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "offline write lock must block while readers hold maintenance storage"
+            );
+            drop((r1, r2, receipt_guard));
+            let _w = controller
+                .storage
+                .try_write()
+                .expect("offline write lock succeeds once readers drop");
+        }
+
+        // A mutator that died holding the lock poisons it. Reconciliation can
+        // only observe that if it acquires the lock itself: a reconcile that
+        // skipped the lock would report `Ok(None)` here.
+        let poisoner = controller.storage.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock_online_receipt().expect("lock before panic");
+            panic!("poison the online receipt lock");
+        })
+        .join();
+        let error = controller
+            .reconcile_online_migration_after_reopen(&shared_ports, &build)
+            .expect_err("reconcile must take the online receipt lock");
+        assert_eq!(error.kind(), StorageErrorKind::Unavailable);
     }
 }
