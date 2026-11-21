@@ -1125,6 +1125,37 @@ impl ProductionApplicationService {
         }
     }
 
+    /// Admits one follower retirement at monotonic instant `now` and runs
+    /// `commit` under the gate's decision (`D-09`): refused before committing,
+    /// committed then held for the acknowledgement quorum, or committed
+    /// without that wait for a positively dead target.
+    fn gated_retire<'a, T: Send + 'a>(
+        &'a self,
+        target: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        now: std::time::Instant,
+        commit: impl FnOnce() -> ServiceFuture<'a, T> + Send + 'a,
+    ) -> ServiceFuture<'a, T> {
+        if self
+            .primary_lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_permanently_fenced())
+        {
+            return unavailable();
+        }
+        let await_quorum = match self.retire_follower_gate(target, now) {
+            RetireFollowerGate::Refused => return unavailable(),
+            RetireFollowerGate::AwaitQuorum => true,
+            RetireFollowerGate::SkipQuorumWaitTargetDead => false,
+        };
+        Box::pin(async move {
+            let result = commit().await?;
+            if await_quorum {
+                self.wait_for_current_changelog_quorum().await?;
+            }
+            Ok(result)
+        })
+    }
+
     fn ensure_primary_lease_valid(&self) -> bool {
         self.primary_lease
             .as_ref()
@@ -1954,29 +1985,9 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: riffdb_service::RetireFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RetireFollowerResult> {
-        if self
-            .primary_lease
-            .as_ref()
-            .is_some_and(|lease| lease.is_permanently_fenced())
-        {
-            return unavailable();
-        }
-        // D-09: the lease is always enforced; only the quorum wait can be
-        // skipped, and only for a positively dead target whose absence leaves
-        // the quorum unreachable.
-        let await_quorum = match self
-            .retire_follower_gate(request.target().hold_id(), std::time::Instant::now())
-        {
-            RetireFollowerGate::Refused => return unavailable(),
-            RetireFollowerGate::AwaitQuorum => true,
-            RetireFollowerGate::SkipQuorumWaitTargetDead => false,
-        };
-        Box::pin(async move {
-            let result = self.service.retire_follower(context, request).await?;
-            if await_quorum {
-                self.wait_for_current_changelog_quorum().await?;
-            }
-            Ok(result)
+        let target = request.target().hold_id();
+        self.gated_retire(target, std::time::Instant::now(), move || {
+            self.service.retire_follower(context, request)
         })
     }
 
@@ -3496,8 +3507,8 @@ mod tests {
         service: ProductionApplicationService,
         voter_a: riffdb_storage_api::ReplicationSourceHoldIdV1,
         voter_b: riffdb_storage_api::ReplicationSourceHoldIdV1,
-        /// Monotonic instant the tracker began observing, far enough in the
-        /// past that silence since then is evidence of death.
+        /// Monotonic instant the tracker began observing, far enough before
+        /// `now` that silence since then is evidence of death.
         observing_since: std::time::Instant,
         now: std::time::Instant,
         /// Keeps the acknowledgement channel open so a quorum wait times out
@@ -3551,10 +3562,11 @@ mod tests {
                 "both voters must trail the tail"
             );
 
-            let now = std::time::Instant::now();
-            let observing_since = now
-                .checked_sub(RETIRE_GATE_LEASE * 10)
-                .expect("monotonic clock has run long enough for the fixture");
+            // A manual clock that only moves forward from the present, so it
+            // cannot underflow on a freshly booted host: the tracker starts
+            // observing now and the test's `now` lies ten lease periods ahead.
+            let observing_since = std::time::Instant::now();
+            let now = observing_since + RETIRE_GATE_LEASE * 10;
             let lease = crate::replication_source::PrimaryQuorumLeaseTracker::new(
                 vec![voter_a, voter_b],
                 RETIRE_GATE_LEASE,
@@ -3594,8 +3606,9 @@ mod tests {
             }
         }
 
-        /// Drives the real `retire_follower` entry point and reports whether
-        /// the gate let the request through to the inner service.
+        /// Drives the `retire_follower` path at the fixture's manual `now` and
+        /// reports whether the gate let the request through to the inner
+        /// service.
         async fn retire_reaches_inner_service(
             &self,
             target: riffdb_storage_api::ReplicationSourceHoldIdV1,
@@ -3656,7 +3669,9 @@ mod tests {
             let before = self.route.retire_admissions();
             let failure = self
                 .service
-                .retire_follower(context, request)
+                .gated_retire(target, self.now, || {
+                    self.service.service.retire_follower(context, request)
+                })
                 .await
                 .expect_err("the recording route never completes a retirement");
             assert_eq!(
@@ -3665,6 +3680,114 @@ mod tests {
             );
             self.route.retire_admissions() > before
         }
+    }
+
+    impl RetireGateFixture {
+        /// Runs a retirement whose commit succeeds, counting commits, so the
+        /// post-commit branch selected by the gate actually executes.
+        async fn retire_with_successful_commit(
+            &self,
+            target: riffdb_storage_api::ReplicationSourceHoldIdV1,
+            commits: &std::sync::atomic::AtomicUsize,
+        ) -> Result<(), riffdb_errors::PublicErrorKind> {
+            self.service
+                .gated_retire(target, self.now, || {
+                    commits.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Box::pin(async { Ok(()) })
+                })
+                .await
+                .map_err(|failure| failure.public_error().expect("public error").kind())
+        }
+
+        fn acknowledge_tail(&self, voter: riffdb_storage_api::ReplicationSourceHoldIdV1) {
+            use riffdb_storage_api::{ReplicationSourceHoldKindV1, ReplicationSourceHoldV1};
+            let shared = self.real.storage.shared_read_ports();
+            let history = shared
+                .observe_replication_source_progress_v3()
+                .expect("observe progress")
+                .history();
+            assert!(
+                shared
+                    .advance_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                        voter,
+                        ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                        history.lineage(),
+                        history.tail(),
+                    ))
+                    .expect("advance voter hold to the tail")
+            );
+        }
+    }
+
+    // req: REP-003, REP-005
+    #[tokio::test]
+    async fn d09_gate_decision_selects_the_post_commit_quorum_wait() {
+        use riffdb_errors::PublicErrorKind;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // AwaitQuorum: the commit runs, then the retirement is held for a
+        // quorum that the trailing voters have not given.
+        let waiting = RetireGateFixture::open("d09-wiring-await", 2);
+        for voter in [waiting.voter_a, waiting.voter_b] {
+            assert!(
+                waiting
+                    .lease
+                    .record_voter_acknowledgement(voter, waiting.now)
+            );
+        }
+        let commits = AtomicUsize::new(0);
+        assert_eq!(
+            waiting
+                .retire_with_successful_commit(waiting.voter_a, &commits)
+                .await,
+            Err(PublicErrorKind::OutcomeUnknown),
+            "a healthy target's retirement must wait for the quorum after committing"
+        );
+        assert_eq!(commits.load(Ordering::Acquire), 1);
+        // Once both voters acknowledge the tail the same path completes.
+        waiting.acknowledge_tail(waiting.voter_a);
+        waiting.acknowledge_tail(waiting.voter_b);
+        assert_eq!(
+            waiting
+                .retire_with_successful_commit(waiting.voter_a, &commits)
+                .await,
+            Ok(())
+        );
+        assert_eq!(commits.load(Ordering::Acquire), 2);
+
+        // SkipQuorumWaitTargetDead: the commit runs and completes although
+        // the quorum is unacknowledged and unreachable.
+        let dead = RetireGateFixture::open("d09-wiring-skip", 2);
+        assert!(
+            dead.lease
+                .record_voter_acknowledgement(dead.voter_b, dead.now)
+        );
+        let commits = AtomicUsize::new(0);
+        assert_eq!(
+            dead.retire_with_successful_commit(dead.voter_a, &commits)
+                .await,
+            Ok(()),
+            "a dead target's retirement must not wait for an unreachable quorum"
+        );
+        assert_eq!(commits.load(Ordering::Acquire), 1);
+        // The live peer on the same cluster still waits.
+        assert_eq!(
+            dead.retire_with_successful_commit(dead.voter_b, &commits)
+                .await,
+            Err(PublicErrorKind::OutcomeUnknown)
+        );
+        assert_eq!(commits.load(Ordering::Acquire), 2);
+
+        // Refused: nothing is committed.
+        let unleased = RetireGateFixture::open("d09-wiring-refused", 1);
+        let commits = AtomicUsize::new(0);
+        assert_eq!(
+            unleased
+                .retire_with_successful_commit(unleased.voter_a, &commits)
+                .await,
+            Err(PublicErrorKind::StorageUnavailable)
+        );
+        assert_eq!(commits.load(Ordering::Acquire), 0);
     }
 
     // req: REP-003, REP-005
