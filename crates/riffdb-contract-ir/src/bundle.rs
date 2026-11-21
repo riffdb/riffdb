@@ -9300,4 +9300,144 @@ mod tests {
             }
         }
     }
+
+    /// Encodes `instructions` and `decisions` exactly as a command entry does.
+    fn encode_effect_section(
+        instructions: &[Instruction],
+        decisions: &[crate::CommandDecisionPlanV1],
+    ) -> Vec<u8> {
+        let mut writer = Writer::new(MAX_BUNDLE_BYTES);
+        writer.u32(instructions.len() as u32).expect("count");
+        for instruction in instructions {
+            encode_instruction(&mut writer, instruction).expect("instruction");
+        }
+        writer.u32(decisions.len() as u32).expect("count");
+        for decision in decisions {
+            encode_command_decision(&mut writer, decision).expect("decision");
+        }
+        writer.finish()
+    }
+
+    /// F-100: the two write shapes that would let a decision command write a
+    /// row on a path that skips its owning arm are refused when a command is
+    /// decoded, by one rule that does not read the bundle version. Neither
+    /// plan can be constructed, so each is spliced into the canonical bytes
+    /// of a valid decision command and decoded under V25, V26, and V27.
+    // req: DSL-001, CMP-001
+    #[test]
+    fn decision_writes_outside_the_owning_arm_are_refused_at_every_ir_version() {
+        let bundle = ContractBundle::decode(include_bytes!(
+            "../../../fixtures/compatibility/contract-bundle-pre-v27/compiler-command-decision.contract.bundle"
+        ))
+        .expect("frozen decision bundle");
+        let command = bundle
+            .commands()
+            .iter()
+            .find(|command| command.name() == "ApplyState")
+            .expect("decision command");
+        let decision = &command.decisions()[0];
+        let crate::CommandDecisionActionV1::Apply {
+            bindings: owned,
+            instructions: arm_writes,
+        } = decision.when_arms()[0].action()
+        else {
+            panic!("first arm applies");
+        };
+        let owned_binding = *owned.first().expect("the arm owns its created binding");
+        let write_through = |target: crate::BindingId| {
+            arm_writes
+                .iter()
+                .find(|instruction| {
+                    matches!(instruction, Instruction::SetField { binding, .. } if *binding == target)
+                })
+                .expect("arm write")
+                .clone()
+        };
+
+        // (a) A mutation at the top level of a command that has decisions.
+        let mut top_level = vec![write_through(decision.binding())];
+        top_level.extend(command.instructions().iter().cloned());
+        let top_level_section = encode_effect_section(&top_level, command.decisions());
+
+        // (b) Another arm writes the binding the first arm owns.
+        let mut arms = decision.when_arms().to_vec();
+        assert!(matches!(
+            arms[1].action(),
+            crate::CommandDecisionActionV1::NoEffect
+        ));
+        arms[1] = crate::CommandDecisionArmV1::new(
+            arms[1].predicate(),
+            crate::CommandDecisionActionV1::Apply {
+                bindings: Vec::new(),
+                instructions: vec![write_through(owned_binding)],
+            },
+        );
+        let foreign = crate::CommandDecisionPlanV1::new(
+            decision.binding(),
+            decision.collection_local(),
+            arms,
+            decision.else_action().clone(),
+        )
+        .expect("structurally bounded decision");
+        let foreign_section = encode_effect_section(command.instructions(), &[foreign]);
+
+        let valid_section = encode_effect_section(command.instructions(), command.decisions());
+        for ir_version in [
+            EXECUTABLE_IR_VERSION_V25,
+            EXECUTABLE_IR_VERSION_V26,
+            EXECUTABLE_IR_VERSION_V27,
+        ] {
+            let mut writer = Writer::new(MAX_BUNDLE_BYTES);
+            encode_command_bundle_entry_versioned(
+                &mut writer,
+                command,
+                bundle.schema(),
+                ir_version,
+            )
+            .expect("valid command encodes");
+            let valid = writer.finish();
+            let decode = |bytes: &[u8]| {
+                decode_command_versioned(
+                    &mut Reader::new(bytes),
+                    bundle.lineage(),
+                    bundle.schema(),
+                    ir_version,
+                )
+            };
+            assert_eq!(
+                decode(&valid).expect("the unmodified command decodes"),
+                *command,
+                "V{ir_version}"
+            );
+            let positions = valid
+                .windows(valid_section.len())
+                .enumerate()
+                .filter(|(_, window)| *window == valid_section.as_slice())
+                .map(|(offset, _)| offset)
+                .collect::<Vec<_>>();
+            let [offset] = positions[..] else {
+                panic!("the effect section occurs exactly once: {positions:?}");
+            };
+            let splice = |section: &[u8]| {
+                let mut bytes = valid[..offset].to_vec();
+                bytes.extend_from_slice(section);
+                bytes.extend_from_slice(&valid[offset + valid_section.len()..]);
+                bytes
+            };
+            assert_eq!(
+                decode(&splice(&top_level_section)).expect_err("top-level mutation"),
+                IrValidationError::InvalidInstructionStream {
+                    reason: "decision command has effects outside its sealed arms",
+                },
+                "V{ir_version}"
+            );
+            assert_eq!(
+                decode(&splice(&foreign_section)).expect_err("foreign arm write"),
+                IrValidationError::InvalidDependency {
+                    reason: "decision apply arm references another arm's binding",
+                },
+                "V{ir_version}"
+            );
+        }
+    }
 }
