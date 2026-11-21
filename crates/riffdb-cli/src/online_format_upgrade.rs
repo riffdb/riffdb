@@ -2505,9 +2505,9 @@ enum DeclaredBackupRoot {
     FromConfig,
     /// The process environment could not be read, so an override cannot be
     /// ruled out. Fails closed.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     Unknown,
-    /// The platform has no procfs; only the executable name was checked.
+    /// The platform has no procfs, so the daemon's environment is not visible.
     #[cfg(not(target_os = "linux"))]
     Unobservable,
 }
@@ -2578,6 +2578,7 @@ fn check_declared_backup_root(
         // Signalling a daemon whose backup root may differ would leave its
         // owner lock unprobed and unheld. The operator can stop it themselves:
         // a pid that has exited never reaches this check.
+        #[cfg(target_os = "linux")]
         DeclaredBackupRoot::Unknown => return Err(PredecessorPidStopError::IdentityUnverified),
         #[cfg(not(target_os = "linux"))]
         DeclaredBackupRoot::Unobservable => return Ok(()),
@@ -2634,8 +2635,10 @@ async fn stop_predecessor_process(
 }
 
 /// Largest `/proc/<pid>/cmdline` accepted when verifying a predecessor pid.
+#[cfg(target_os = "linux")]
 const MAX_PREDECESSOR_CMDLINE_BYTES: u64 = 64 * 1024;
 /// Largest `/proc/<pid>/environ` accepted when verifying a predecessor pid.
+#[cfg(target_os = "linux")]
 const MAX_PREDECESSOR_ENVIRON_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What procfs reports about a candidate predecessor process.
@@ -2681,7 +2684,10 @@ impl InspectedProcess {
         match self.environment_value("RIFFDB_BACKUP_ROOT") {
             Ok(Some(root)) => DeclaredBackupRoot::Override(PathBuf::from(root)),
             Ok(None) => DeclaredBackupRoot::FromConfig,
+            #[cfg(target_os = "linux")]
             Err(()) => DeclaredBackupRoot::Unknown,
+            #[cfg(not(target_os = "linux"))]
+            Err(()) => DeclaredBackupRoot::Unobservable,
         }
     }
 
@@ -2786,29 +2792,39 @@ fn predecessor_pid_identity(pid: u32, server_config: &Path) -> PredecessorPidIde
     }
 }
 
-/// Without procfs only the executable name is observable without ambiguity:
-/// `ps` joins arguments with spaces, so the config operand cannot be compared.
+/// Without procfs the command line comes from `ps`, which joins arguments with
+/// spaces and exposes neither the environment nor the working directory. The
+/// daemon is therefore verified only when it was started with an absolute,
+/// whitespace-free `--config`; a daemon configured through `RIFFDB_CONFIG` or a
+/// relative path fails closed, and a `RIFFDB_BACKUP_ROOT` override is unobservable.
 #[cfg(not(target_os = "linux"))]
-fn predecessor_pid_identity(pid: u32, _server_config: &Path) -> PredecessorPidIdentity {
+fn predecessor_pid_identity(pid: u32, server_config: &Path) -> PredecessorPidIdentity {
     let Ok(output) = ProcessCommand::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .args(["-p", &pid.to_string(), "-o", "args="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
     else {
         return PredecessorPidIdentity::Unverified;
     };
-    let command = String::from_utf8_lossy(&output.stdout);
-    let command = command.trim();
-    if command.is_empty() {
+    let argv: Vec<OsString> = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(OsString::from)
+        .collect();
+    if argv.is_empty() {
         return if output.status.success() {
             PredecessorPidIdentity::Unverified
         } else {
             PredecessorPidIdentity::Exited
         };
     }
-    if Path::new(command).file_name() == Some(std::ffi::OsStr::new("riffdbd")) {
-        PredecessorPidIdentity::Verified(DeclaredBackupRoot::Unobservable)
+    let inspected = InspectedProcess {
+        argv,
+        environ: None,
+        cwd: None,
+    };
+    if inspected.is_riffdbd_for_config(server_config) {
+        PredecessorPidIdentity::Verified(inspected.declared_backup_root())
     } else {
         PredecessorPidIdentity::Unverified
     }
@@ -4107,6 +4123,7 @@ mod tests {
             backup_root: &root,
             config_backup_root: &root,
         };
+        #[cfg(target_os = "linux")]
         assert_eq!(
             check_declared_backup_root(DeclaredBackupRoot::Unknown, expected),
             Err(PredecessorPidStopError::IdentityUnverified)

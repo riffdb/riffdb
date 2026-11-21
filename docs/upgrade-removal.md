@@ -122,9 +122,11 @@ fails with `predecessor_identity_unverified`; so does a daemon whose
 environment the CLI is not permitted to read (for example when it runs as
 another user). On `predecessor_identity_unverified`, nothing was signalled and
 no file was moved: stop the daemon yourself (or run the CLI as a user allowed
-to inspect it), then rerun the same command. Outside Linux only the executable
-name (`riffdbd`) is checked, so make sure the PID belongs to the daemon for
-this database. A PID that has already exited counts as stopped. Stopping the named PID or unit is never taken as proof that
+to inspect it), then rerun the same command. Outside Linux the CLI
+reads the command line from `ps`, so the daemon is verified only when it was
+started with an absolute `--config` path containing no whitespace, and a
+`RIFFDB_BACKUP_ROOT` override in its environment cannot be seen: pass the same
+`RIFFDB_BACKUP_ROOT` to the CLI yourself. A PID that has already exited counts as stopped. Stopping the named PID or unit is never taken as proof that
 the database is free: immediately before every swap, first run or resumed, the
 CLI probes the database file, the retained predecessor file, and the backup
 root's `.maintenance/owner.lock`. If a live process still holds one of them (for
