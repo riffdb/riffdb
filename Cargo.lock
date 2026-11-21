@@ -1856,6 +1856,7 @@ version = "0.2.5"
 dependencies = [
  "futures-util",
  "getrandom 0.3.4",
+ "hyper",
  "riffdb-config",
  "riffdb-errors",
  "riffdb-proto",

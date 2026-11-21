@@ -223,16 +223,16 @@ pub(crate) fn checked_status(status: Status) -> ClientError {
     ClientError::Public(error)
 }
 
-/// How hyper describes a request its connection never accepted: the request
-/// was still queued for a connection that closed, or was offered to one that
-/// was not ready. Either way no byte of it was written.
-const HYPER_REQUEST_CANCELED: &str = "operation was canceled";
-/// Longest local source chain inspected for that description.
+/// Longest local source chain inspected for the transport's own error.
 const MAX_STATUS_SOURCE_DEPTH: usize = 8;
 
 /// Reports whether a call provably failed locally before it was handed to a
 /// connection, so no server can have received it. Every other failure,
 /// including an elapsed deadline, may have reached a server.
+///
+/// The transport reports this case with a typed cancellation: the request was
+/// still queued for a connection that closed, or was offered to one that was
+/// no longer accepting requests. No text is consulted.
 pub(crate) fn failed_before_dispatch(status: &Status) -> bool {
     if !status.details().is_empty() {
         return false;
@@ -242,7 +242,10 @@ pub(crate) fn failed_before_dispatch(status: &Status) -> bool {
         let Some(error) = source else {
             return false;
         };
-        if error.to_string() == HYPER_REQUEST_CANCELED {
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_canceled)
+        {
             return true;
         }
         source = error.source();
@@ -460,69 +463,152 @@ mod tests {
 
     impl Error for LocalTransportFailure {}
 
-    /// One link of a local error chain, described the way its origin does.
+    /// A local error that describes itself with fixed text and wraps another.
     #[derive(Debug)]
-    struct Link(&'static str, Option<Box<Link>>);
+    struct Wrapped(&'static str, Option<Box<dyn Error + Send + Sync>>);
 
-    impl fmt::Display for Link {
+    impl fmt::Display for Wrapped {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str(self.0)
         }
     }
 
-    impl Error for Link {
+    impl Error for Wrapped {
         fn source(&self) -> Option<&(dyn Error + 'static)> {
-            self.1.as_deref().map(|link| link as &(dyn Error + 'static))
+            self.1
+                .as_deref()
+                .map(|source| source as &(dyn Error + 'static))
         }
     }
 
-    fn local_status(code: Code, message: &'static str, chain: &[&'static str]) -> Status {
-        let mut status = Status::new(code, message);
-        let link = chain
-            .iter()
-            .rev()
-            .fold(None, |next, text| Some(Box::new(Link(text, next))));
-        if let Some(link) = link {
-            status.set_source(Arc::new(*link));
-        }
+    /// A status shaped like the channel's: the transport's error wrapping `source`.
+    fn transport_status(source: impl Error + Send + Sync + 'static) -> Status {
+        let mut status = Status::new(Code::Unknown, "transport error");
+        status.set_source(Arc::new(Wrapped("transport error", Some(Box::new(source)))));
         status
     }
 
+    /// Connection I/O that accepts every write, or refuses every one, and
+    /// never yields a byte.
+    struct SilentPeer {
+        refuses_writes: bool,
+    }
+
+    impl hyper::rt::Read for SilentPeer {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            _buffer: hyper::rt::ReadBufCursor<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl hyper::rt::Write for SilentPeer {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(if self.refuses_writes {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(buffer.len())
+            })
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Never runs a connection's background work: these connections are only
+    /// opened and dropped.
+    #[derive(Clone)]
+    struct NoBackgroundWork;
+
+    impl<F> hyper::rt::Executor<F> for NoBackgroundWork {
+        fn execute(&self, _future: F) {}
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(future).poll(&mut context) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("connection step unexpectedly waited"),
+        }
+    }
+
+    // req: DRV-001, DRV-012
     #[test]
-    fn only_a_request_its_connection_never_accepted_failed_before_dispatch() {
-        // What a call offered to a connection that had just closed reports.
-        assert!(failed_before_dispatch(&local_status(
-            Code::Cancelled,
+    fn a_request_offered_to_a_closed_connection_failed_before_dispatch() {
+        let (mut sender, connection) = ready(hyper::client::conn::http2::handshake::<
+            _,
+            _,
+            tonic::body::Body,
+        >(
+            NoBackgroundWork,
+            SilentPeer {
+                refuses_writes: false,
+            },
+        ))
+        .expect("open connection");
+        drop(connection);
+        let refused = ready(sender.send_request(tonic::codegen::http::Request::new(
+            tonic::body::Body::empty(),
+        )))
+        .expect_err("a closed connection accepts no request");
+        assert!(refused.is_canceled());
+        assert!(failed_before_dispatch(&transport_status(refused)));
+    }
+
+    // req: DRV-001, DRV-012
+    #[test]
+    fn other_local_failures_did_not_provably_fail_before_dispatch() {
+        // A real transport error that is not a refused request.
+        let broken = ready(hyper::client::conn::http2::handshake::<
+            _,
+            _,
+            tonic::body::Body,
+        >(
+            NoBackgroundWork,
+            SilentPeer {
+                refuses_writes: true,
+            },
+        ))
+        .err()
+        .expect("a connection that cannot write does not open");
+        assert!(!broken.is_canceled());
+        assert!(!failed_before_dispatch(&transport_status(broken)));
+
+        // The refusal's wording alone, from an error of another type.
+        assert!(!failed_before_dispatch(&transport_status(Wrapped(
             "operation was canceled",
-            &[
-                "transport error",
-                "operation was canceled",
-                "connection closed"
-            ],
-        )));
-        // A connection lost after the request was written.
-        assert!(!failed_before_dispatch(&local_status(
-            Code::Unknown,
-            "transport error",
-            &[
-                "transport error",
-                "connection error",
-                "stream closed because of a broken pipe",
-            ],
-        )));
+            Some(Box::new(Wrapped("connection closed", None))),
+        ))));
+
         // An elapsed request deadline: the request may have been served.
-        assert!(!failed_before_dispatch(&local_status(
+        assert!(!failed_before_dispatch(&Status::new(
             Code::Cancelled,
-            TONIC_TIMEOUT_EXPIRED,
-            &[],
+            TONIC_TIMEOUT_EXPIRED
         )));
+
         // A server-authored status is an answer, whatever accompanies it.
-        let answered = Status::with_details(
+        assert!(!failed_before_dispatch(&Status::with_details(
             Code::Unavailable,
             "operation was canceled",
             vec![1_u8].into(),
-        );
-        assert!(!failed_before_dispatch(&answered));
+        )));
     }
 
     #[test]

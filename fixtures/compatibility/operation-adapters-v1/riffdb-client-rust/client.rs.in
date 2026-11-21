@@ -2409,6 +2409,7 @@ mod tests {
         }
     }
 
+    // req: DRV-001
     #[test]
     fn outcome_recovery_reissues_a_query_that_never_reached_a_connection() {
         let request = outcome_request();
@@ -2432,6 +2433,7 @@ mod tests {
         );
     }
 
+    // req: DRV-001
     #[test]
     fn outcome_recovery_never_repeats_a_query_that_was_sent() {
         let request = outcome_request();
@@ -2465,6 +2467,7 @@ mod tests {
         assert_eq!(answered.requests.len(), 1);
     }
 
+    // req: DRV-001
     #[test]
     fn outcome_recovery_bounds_reissues_of_a_query_that_cannot_be_dispatched() {
         let request = outcome_request();

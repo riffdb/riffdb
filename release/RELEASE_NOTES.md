@@ -188,19 +188,35 @@ are not part of the `v0.2.5` artifacts.
   binding owned by another arm or consumed by another decision is refused as
   `RDB-C013` at the write, with the binding's declaration as the related
   span, instead of as `RDB-C023` at the command name.
-- **`cancel_saga` terminates an authority-blocked saga.** A saga that is
-  `BlockedAuthority` with a forward step pending used to stay blocked when
-  that step had no stored outcome, and kept `riffdb contract retire-before`
-  refusing. Cancel now drops the step atomically with a check of its outcome:
-  a step that committed is compensated, and a step that did not can never
-  commit afterwards. The saga compensates its earlier steps or ends
-  `AbortedClean`. No stored record, wire message, or SDK changes.
+- **`cancel_saga` settles an authority-blocked saga's pending step.** A saga
+  that is `BlockedAuthority` with a forward step pending used to stay blocked
+  when that step had no stored outcome, and kept `riffdb contract
+  retire-before` refusing. Cancel now drops the step atomically with a check
+  of its outcome: a step that committed is compensated, and a step that did
+  not can never commit afterwards. A saga with no committed effect ends
+  `AbortedClean` in that call. No stored record, wire message, or SDK changes.
+- **Cancel rebinds a saga to the canceller's capability when it is no wider.**
+  Compensation then runs under that capability, so a saga whose own capability
+  was revoked or has expired terminates through one cancel by a capability of
+  the same or a narrower grant. A wider canceller, such as an unscoped
+  orchestrator, still cancels but never becomes the saga's authority; such a
+  saga with effects to compensate parks until a no-wider capability resumes or
+  cancels it. A canceller that cannot execute a compensating command leaves
+  the saga parked with the reason, and a wider capability cannot then take it
+  over. See `docs/contracts/WORKFLOWS.md`.
 - **A saga step is refused at commit once its saga has moved on.** A step
   submitted by an executor that lost the saga (to a lease takeover, a resume,
   or a cancel) writes nothing; the current executor runs the step again under
   the same idempotency identity. Cancelling a running saga therefore refuses
   the step in flight, which is re-run and then compensated after the
   superseded executor's lease expires. See `docs/contracts/WORKFLOWS.md`.
+- **The Rust client re-issues an outcome lookup that never left the process.**
+  After an uncertain generated command the client looks its outcome up once
+  before reporting `OutcomeUnknown`. A lookup handed to the connection the
+  lost submission had just closed was cancelled locally and counted as that
+  one attempt. Such a lookup is now issued again on a fresh connection, at
+  most three dispatches; a lookup that was sent is never repeated and the
+  command is never resubmitted. See `docs/sdks/RUST.md`.
 - **The `saga:` principal namespace is reserved.** `riffdb capability
   bootstrap` and `riffdb capability create` refuse a `principal_id` that
   begins with `saga:` as a validation error. A capability already stored
