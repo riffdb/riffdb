@@ -67,6 +67,14 @@ struct Fixture<'a> {
 
 impl Fixture<'_> {
     async fn capability(&self, capability: SagaCapability<'_>) -> TestResult<CallMetadata> {
+        self.capability_with_lifetime(capability, 3600).await
+    }
+
+    async fn capability_with_lifetime(
+        &self,
+        capability: SagaCapability<'_>,
+        lifetime_seconds: u32,
+    ) -> TestResult<CallMetadata> {
         let partition_scope = match capability.organizations {
             None => serde_json::json!({"type": "all"}),
             Some(organizations) => {
@@ -93,7 +101,7 @@ impl Fixture<'_> {
         let request = serde_json::json!({
             "principal_id": capability.principal_id,
             "actor_kind": "agent",
-            "requested_lifetime_seconds": 3600,
+            "requested_lifetime_seconds": lifetime_seconds,
             "audiences": audiences,
             "grant": {
                 "tenant_scope": {"type": "global"},
@@ -382,8 +390,12 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
     cancel_drops_a_blocked_invocation_and_an_unavailable_drop_changes_nothing(&mut fixture).await?;
     cancel_drops_a_blocked_forward_step_and_a_late_submission_cannot_commit(&mut fixture).await?;
     cancel_compensates_when_the_blocked_forward_step_commits_before_the_drop(&mut fixture).await?;
-    cancel_of_a_saga_whose_capability_is_revoked_parks_on_compensation_until_resumed(&mut fixture)
+    cancel_rebinds_a_revoked_sagas_authority_to_a_no_wider_canceller_and_terminates(&mut fixture)
         .await?;
+    cancel_terminates_a_saga_whose_capability_expired(&mut fixture).await?;
+    cancel_by_a_narrower_capability_compensates_under_it(&mut fixture).await?;
+    cancel_by_a_wider_capability_leaves_authority_unchanged(&mut fixture).await?;
+    cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(&mut fixture).await?;
     resume_racing_cancel_never_drops_a_resubmitted_step(&mut fixture).await?;
 
     drop(fixture);
@@ -811,9 +823,13 @@ async fn cancel_drops_a_blocked_forward_step_and_a_late_submission_cannot_commit
     );
     assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 9);
 
+    // The unscoped orchestrator cancels: its wider capability leaves the
+    // saga's retained authority exactly as the queued command was authorized
+    // under, so that command still passes authorization when it is submitted.
+    let orchestrator = fixture.reader_meta.clone();
     let cancelled = fixture
         .sagas
-        .cancel_saga(&saga_id, budget(1), &owner)
+        .cancel_saga(&saga_id, budget(1), &orchestrator)
         .await?
         .ok_or("blocked saga not found on cancel")?;
     assert!(cancelled.cancel_requested);
@@ -935,11 +951,78 @@ async fn cancel_compensates_when_the_blocked_forward_step_commits_before_the_dro
     Ok(())
 }
 
-/// Cancel drops the blocked forward step, but compensation is a step like any
-/// other and runs under the saga's retained capability. When that capability
-/// is revoked the saga parks again, on the compensating step, which cancel
-/// never drops; a permitted capability then resumes it to its terminal state.
-async fn cancel_of_a_saga_whose_capability_is_revoked_parks_on_compensation_until_resumed(
+/// Parks a saga `BlockedAuthority` on step 2 with step 1 committed, by
+/// revoking `revoked_capability_id` while step 2 is held.
+async fn park_on_step_two_by_revocation(
+    fixture: &mut Fixture<'_>,
+    saga_id: &str,
+    tag: &str,
+    deltas: (i64, i64),
+    owner: &CallMetadata,
+    revoked_capability_id: &str,
+    observer: &CallMetadata,
+) -> TestResult<ClientSagaInstanceView> {
+    fixture.barrier.hold_forward_step(saga_id, 1);
+    fixture
+        .admit(saga_id, tag, deltas.0, deltas.1, owner)
+        .await?;
+    fixture.barrier.wait_forward_step_held(saga_id, 1).await?;
+    require_cli_success(
+        run_cli(
+            [
+                "--config".into(),
+                fixture.ws.operator_config_path.clone().into_os_string(),
+                "capability".into(),
+                "revoke".into(),
+                revoked_capability_id.to_owned().into(),
+                "--reason".into(),
+                "replaced".into(),
+            ],
+            None,
+        )?,
+        "revoke the saga owner's capability",
+    )?;
+    fixture.barrier.release_forward_step(saga_id, 1);
+    let parked = fixture.settled(saga_id, observer).await?;
+    assert_eq!(
+        (parked.status, parked.step_count),
+        (ClientSagaStatus::BlockedAuthority, 1),
+        "step 2 must be denied under the revoked capability: {parked:?}"
+    );
+    Ok(parked)
+}
+
+/// Parks a saga `BlockedAuthority` on step 2 with step 1 committed while its
+/// capability stays valid, by withholding step 2's command.
+async fn park_on_step_two_with_live_authority(
+    fixture: &mut Fixture<'_>,
+    saga_id: &str,
+    tag: &str,
+    deltas: (i64, i64),
+    owner: &CallMetadata,
+) -> TestResult<ClientSagaInstanceView> {
+    fixture.barrier.detach_forward_step(saga_id, 1);
+    fixture
+        .admit(saga_id, tag, deltas.0, deltas.1, owner)
+        .await?;
+    fixture
+        .barrier
+        .wait_forward_step_detached(saga_id, 1)
+        .await?;
+    let parked = fixture.settled(saga_id, owner).await?;
+    assert_eq!(
+        (parked.status, parked.step_count),
+        (ClientSagaStatus::BlockedAuthority, 1),
+        "the saga must be parked on step 2: {parked:?}"
+    );
+    Ok(parked)
+}
+
+/// Cancel moves the saga onto the canceller's capability when that capability
+/// is no wider than the retained one, so compensation runs under it and one
+/// cancel terminates a saga whose own capability was revoked. The revoked
+/// capability causes no further write.
+async fn cancel_rebinds_a_revoked_sagas_authority_to_a_no_wider_canceller_and_terminates(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
     let both = [ORG_A, ORG_B];
@@ -962,33 +1045,17 @@ async fn cancel_of_a_saga_whose_capability_is_revoked_parks_on_compensation_unti
         .await?;
     let balance_a = fixture.balance(ORG_A, 1).await?;
     let balance_b = fixture.balance(ORG_B, 2).await?;
-
     let saga_id = uuid_str(608);
-    fixture.barrier.hold_forward_step(&saga_id, 1);
-    fixture.admit(&saga_id, "revoked", 15, 16, &owner).await?;
-    fixture.barrier.wait_forward_step_held(&saga_id, 1).await?;
-    require_cli_success(
-        run_cli(
-            [
-                "--config".into(),
-                fixture.ws.operator_config_path.clone().into_os_string(),
-                "capability".into(),
-                "revoke".into(),
-                revoked_capability_id.clone().into(),
-                "--reason".into(),
-                "replaced".into(),
-            ],
-            None,
-        )?,
-        "revoke the cancelled saga owner's capability",
-    )?;
-    fixture.barrier.release_forward_step(&saga_id, 1);
-    let parked = fixture.settled(&saga_id, &renewed).await?;
-    assert_eq!(
-        (parked.status, parked.step_count),
-        (ClientSagaStatus::BlockedAuthority, 1),
-        "step 2 must be denied under the revoked capability: {parked:?}"
-    );
+    park_on_step_two_by_revocation(
+        fixture,
+        &saga_id,
+        "revoked",
+        (15, 16),
+        &owner,
+        &revoked_capability_id,
+        &renewed,
+    )
+    .await?;
 
     let cancelled = fixture
         .sagas
@@ -1000,28 +1067,190 @@ async fn cancel_of_a_saga_whose_capability_is_revoked_parks_on_compensation_unti
         (ClientSagaStatus::Compensating, 1),
         "cancel must drop the blocked forward step: {cancelled:?}"
     );
-    let reparked = fixture.settled(&saga_id, &renewed).await?;
+    let terminal = fixture.settled(&saga_id, &renewed).await?;
     assert_eq!(
-        (
-            reparked.status,
-            reparked.step_count,
-            reparked.cancel_requested
-        ),
-        (ClientSagaStatus::BlockedAuthority, 1, true),
-        "compensation must be denied under the revoked capability: {reparked:?}"
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "one cancel must terminate the saga under the canceller's capability: {terminal:?}"
     );
-    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 15);
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 30);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
+    Ok(())
+}
 
-    // A second cancel finds a compensating step pending and drops nothing.
-    let again = fixture
+/// The same for a capability that expired rather than being revoked.
+async fn cancel_terminates_a_saga_whose_capability_expired(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let both = [ORG_A, ORG_B];
+    let short_lived = fixture
+        .capability_with_lifetime(
+            SagaCapability {
+                principal_id: "expiring-owner",
+                file_stem: "expiring-owner",
+                organizations: Some(&both),
+                capability_id: None,
+            },
+            5,
+        )
+        .await?;
+    let renewed = fixture
+        .capability(SagaCapability {
+            principal_id: "expiring-owner",
+            file_stem: "expiring-owner-renewed",
+            organizations: Some(&both),
+            capability_id: None,
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+    let saga_id = uuid_str(609);
+    fixture.barrier.hold_forward_step(&saga_id, 1);
+    fixture
+        .admit(&saga_id, "expired", 17, 18, &short_lived)
+        .await?;
+    fixture.barrier.wait_forward_step_held(&saga_id, 1).await?;
+    // Wait on the observable condition, the credential no longer
+    // authenticating, not on elapsed time.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while fixture
+        .sagas
+        .get_saga(&saga_id, budget(1), &short_lived)
+        .await
+        .is_ok()
+    {
+        if std::time::Instant::now() >= deadline {
+            return Err("the short-lived capability never expired".into());
+        }
+        tokio::task::yield_now().await;
+    }
+    fixture.barrier.release_forward_step(&saga_id, 1);
+    let parked = fixture.settled(&saga_id, &renewed).await?;
+    assert_eq!(
+        (parked.status, parked.step_count),
+        (ClientSagaStatus::BlockedAuthority, 1),
+        "step 2 must be denied under the expired capability: {parked:?}"
+    );
+
+    let cancelled = fixture
         .sagas
         .cancel_saga(&saga_id, budget(1), &renewed)
         .await?
-        .ok_or("reparked saga not found on cancel")?;
+        .ok_or("blocked saga not found on cancel")?;
+    assert_eq!(cancelled.status, ClientSagaStatus::Compensating);
+    let terminal = fixture.settled(&saga_id, &renewed).await?;
     assert_eq!(
-        (again.status, again.step_count),
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "one cancel must terminate a saga whose capability expired: {terminal:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 34);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
+    Ok(())
+}
+
+/// A canceller whose capability is narrower than the retained one, but still
+/// covers the compensation, takes the saga over and finishes it.
+async fn cancel_by_a_narrower_capability_compensates_under_it(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "narrowed-owner",
+            file_stem: "narrowed-owner",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: None,
+        })
+        .await?;
+    let narrower = fixture
+        .capability(SagaCapability {
+            principal_id: "narrowed-owner",
+            file_stem: "narrowed-owner-org-a",
+            organizations: Some(&[ORG_A]),
+            capability_id: None,
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+    let saga_id = uuid_str(610);
+    park_on_step_two_with_live_authority(fixture, &saga_id, "narrowed", (19, 20), &owner).await?;
+
+    let cancelled = fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &narrower)
+        .await?
+        .ok_or("blocked saga not found on cancel")?;
+    assert_eq!(cancelled.status, ClientSagaStatus::Compensating);
+    let terminal = fixture.settled(&saga_id, &narrower).await?;
+    assert_eq!(
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "the narrower capability covers step 1's compensation: {terminal:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 38);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
+    Ok(())
+}
+
+/// An unscoped orchestrator may cancel any saga of its role, but its wider
+/// capability never becomes the saga's authority: the retained, revoked
+/// capability stays, compensation is denied under it, and a no-wider
+/// capability then resumes the saga to its terminal state.
+async fn cancel_by_a_wider_capability_leaves_authority_unchanged(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let revoked_capability_id = uuid_str(9_011);
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "widened-owner",
+            file_stem: "widened-owner",
+            organizations: Some(&[ORG_A]),
+            capability_id: Some(&revoked_capability_id),
+        })
+        .await?;
+    let renewed = fixture
+        .capability(SagaCapability {
+            principal_id: "widened-owner",
+            file_stem: "widened-owner-renewed",
+            organizations: Some(&[ORG_A]),
+            capability_id: None,
+        })
+        .await?;
+    let orchestrator = fixture.reader_meta.clone();
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+    let saga_id = uuid_str(611);
+    park_on_step_two_by_revocation(
+        fixture,
+        &saga_id,
+        "widened",
+        (21, 22),
+        &owner,
+        &revoked_capability_id,
+        &renewed,
+    )
+    .await?;
+
+    let cancelled = fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &orchestrator)
+        .await?
+        .ok_or("blocked saga not found on orchestrator cancel")?;
+    assert_eq!(
+        (cancelled.status, cancelled.step_count),
+        (ClientSagaStatus::Compensating, 1),
+        "the orchestrator's cancel still drops the blocked step: {cancelled:?}"
+    );
+    let reparked = fixture.settled(&saga_id, &renewed).await?;
+    assert_eq!(
+        (reparked.status, reparked.step_count),
         (ClientSagaStatus::BlockedAuthority, 1),
-        "cancel never drops a compensating step: {again:?}"
+        "a wider canceller must not become the saga's authority: {reparked:?}"
+    );
+    assert_eq!(
+        fixture.balance(ORG_A, 1).await?,
+        balance_a + 21,
+        "nothing ran under the wider capability or the revoked one"
     );
 
     let resumed = fixture
@@ -1033,11 +1262,68 @@ async fn cancel_of_a_saga_whose_capability_is_revoked_parks_on_compensation_unti
     let terminal = fixture.settled(&saga_id, &renewed).await?;
     assert_eq!(
         (terminal.status, terminal.step_count),
-        (ClientSagaStatus::Compensated, 2),
-        "the resumed saga must finish compensating: {terminal:?}"
+        (ClientSagaStatus::Compensated, 2)
     );
-    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 30);
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 42);
     assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
+    Ok(())
+}
+
+/// A no-wider canceller whose capability cannot execute the compensating
+/// command becomes the saga's authority all the same. Compensation is then
+/// refused by ordinary command authorization and the saga parks with the
+/// reason. Authority never widens afterwards, so the saga's original, wider
+/// capability can no longer resume it.
+async fn cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "stranded-owner",
+            file_stem: "stranded-owner",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: None,
+        })
+        .await?;
+    // Covers org_b only: step 1's compensation targets org_a.
+    let cannot_compensate = fixture
+        .capability(SagaCapability {
+            principal_id: "stranded-owner",
+            file_stem: "stranded-owner-org-b",
+            organizations: Some(&[ORG_B]),
+            capability_id: None,
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let saga_id = uuid_str(612);
+    park_on_step_two_with_live_authority(fixture, &saga_id, "stranded", (23, 24), &owner).await?;
+
+    let cancelled = fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &cannot_compensate)
+        .await?
+        .ok_or("blocked saga not found on cancel")?;
+    assert_eq!(cancelled.status, ClientSagaStatus::Compensating);
+    let reparked = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (
+            reparked.status,
+            reparked.step_count,
+            reparked.cancel_requested
+        ),
+        (ClientSagaStatus::BlockedAuthority, 1, true),
+        "compensation must be refused under the canceller's capability: {reparked:?}"
+    );
+    assert_eq!(
+        reparked.diagnostic_reason.as_deref(),
+        Some("saga step command denied by current capability or policy"),
+        "the saga must say why it is parked: {reparked:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 23);
+    expect_denied(
+        fixture.sagas.resume_saga(&saga_id, budget(1), &owner).await,
+        "resume by the original capability, now wider than the saga's authority",
+    )?;
     Ok(())
 }
 
@@ -1104,7 +1390,13 @@ async fn resume_racing_cancel_never_drops_a_resubmitted_step(
     );
 
     fixture.barrier.hold_blocked_step_drop(&saga_id);
-    let cancel = fixture.cancel_in_background(&saga_id, &renewed).await?;
+    // Cancelled by the unscoped orchestrator, whose wider capability never
+    // replaces the saga's authority: the step in flight is then refused by
+    // its fence alone.
+    let orchestrator = fixture.reader_meta.clone();
+    let cancel = fixture
+        .cancel_in_background(&saga_id, &orchestrator)
+        .await?;
     fixture
         .barrier
         .wait_blocked_step_drop_held(&saga_id)

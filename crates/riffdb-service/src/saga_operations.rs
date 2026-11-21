@@ -677,11 +677,14 @@ async fn cancel_saga_impl(
                     && pending.direction() == SagaStepDirectionV1::Forward
             })
             .cloned();
+        // Decided against the exact revision this attempt replaces.
+        let next_authority = cancelled_retained_authority(&service, context, &current).await?;
         let mut blocked_step_committed = false;
         if let Some(pending) = blocked_forward_pending {
             let dropped = cancelled_saga_successor(
                 &service,
                 &current,
+                &next_authority,
                 now,
                 CancelDisposition::DropBlockedForwardStep,
             )?;
@@ -706,8 +709,18 @@ async fn cancel_saga_impl(
             )
             .await
             .map_err(map_wait_error)?
-            .map_err(|error| map_saga_port_error(&service, error))?
-            {
+            // A request that ran out of time or was cancelled inside the
+            // storage port is reported as that, not as unavailable storage.
+            // Either way nothing was written.
+            .map_err(|error| {
+                if context.control().is_cancelled() {
+                    ServiceFailure::Cancelled
+                } else if context.control().is_deadline_exceeded() {
+                    ServiceFailure::DeadlineExceeded
+                } else {
+                    map_saga_port_error(&service, error)
+                }
+            })? {
                 // Final: no step under the dropped invocation can commit.
                 SagaDropPendingOutcomeV1::Dropped(applied) => {
                     current = *applied;
@@ -733,6 +746,7 @@ async fn cancel_saga_impl(
         let updated = cancelled_saga_successor(
             &service,
             &current,
+            &next_authority,
             now,
             if blocked_step_committed {
                 CancelDisposition::CompensateCommittedBlockedStep
@@ -791,6 +805,7 @@ enum CancelDisposition {
 fn cancelled_saga_successor(
     service: &RiffDbServiceInner,
     current: &StoredSagaInstanceV1,
+    next_authority: &SagaRetainedAuthorityV1,
     now: Timestamp,
     disposition: CancelDisposition,
 ) -> ServiceResult<StoredSagaInstanceV1> {
@@ -855,7 +870,7 @@ fn cancelled_saga_successor(
         current.delegated_actor_id().clone(),
         current.partition_hash(),
         current.caller_idempotency_key().clone(),
-        current.retained_authority().clone(),
+        next_authority.clone(),
         next_revision,
         next_fencing,
         next_status,
@@ -1099,6 +1114,60 @@ async fn resumed_retained_authority(
         return Err(PublicError::authorization_denied().into());
     }
     if current.lifecycle_status() != SagaLifecycleStatusV1::BlockedAuthority {
+        return Ok(retained.clone());
+    }
+    Ok(SagaRetainedAuthorityV1::new(
+        principal.capability_id(),
+        principal.capability_revision(),
+        principal.principal_id().clone(),
+        retained.actor_kind(),
+        retained.audience().clone(),
+        principal.tenant_scope().clone(),
+        principal.authenticated_at(),
+    ))
+}
+
+/// Retained authority a `cancel_saga` call leaves on the instance (`ADR-0378`).
+///
+/// Cancel moves the saga onto the canceller's capability under the rule
+/// `resume_saga` uses, so compensation can run after the original capability
+/// was revoked or expired: the same capability, or a different one whose
+/// live grant is no wider than the retained one and that carries the retained
+/// actor kind and audience. Where resume would deny a wider capability,
+/// cancel still records the request (an unscoped orchestrator may always
+/// stop a saga) but leaves the retained authority exactly as it was, so
+/// neither operation ever widens what a saga may do.
+async fn cancelled_retained_authority(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    current: &StoredSagaInstanceV1,
+) -> ServiceResult<SagaRetainedAuthorityV1> {
+    let principal = context.principal();
+    let retained = current.retained_authority();
+    if principal.capability_id() == retained.capability_id() {
+        return Ok(SagaRetainedAuthorityV1::new(
+            principal.capability_id(),
+            principal.capability_revision(),
+            principal.principal_id().clone(),
+            principal.actor_kind(),
+            principal.audience().clone(),
+            principal.tenant_scope().clone(),
+            principal.authenticated_at(),
+        ));
+    }
+    let retained_snapshot = read_capability_snapshot(service, context, retained.capability_id());
+    let caller_snapshot = read_capability_snapshot(service, context, principal.capability_id());
+    let (
+        crate::CapabilityRevokeTargetSnapshot::Present(retained_capability),
+        crate::CapabilityRevokeTargetSnapshot::Present(caller_capability),
+    ) = (retained_snapshot.await?, caller_snapshot.await?)
+    else {
+        return Ok(retained.clone());
+    };
+    if !riffdb_policy::grant_subset(caller_capability.grant(), retained_capability.grant())
+        || caller_capability.actor_kind() != retained.actor_kind()
+        || !caller_capability.audiences().contains(retained.audience())
+    {
         return Ok(retained.clone());
     }
     Ok(SagaRetainedAuthorityV1::new(
