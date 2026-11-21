@@ -96,7 +96,10 @@ schedule under both commit profiles. There is no 24-hour quorum run under
 **TLS.** Every listener and every replication link uses `direct_tls` with
 `auto_issue = true` and `validity_days = 1`, the product minimum. Renewal is
 due at two thirds of the lifetime, about hour 16, so every node renews once
-inside the run with no time compression. Clients pin the CA.
+inside the run with no time compression. Clients pin the CA. One natural
+renewal per node and about eight retention cycles per run are accepted as
+sufficient (maintainer, 2026-11-21); no setting is time-compressed to get
+more.
 
 **Machines, by specification only.**
 
@@ -115,7 +118,15 @@ inject and the oracle cannot explain, and a preempted load machine ends the
 run. It is acceptable for cloud shake-downs and calibration, whose receipts
 never qualify. Evidence records CPU model, vCPU count, memory, storage class,
 and operating-system version, and never a hostname, address, account, project,
-zone name, or home path. Host validity is the existing whole-window rule
+zone name, or home path.
+
+Cloud resources get discreet, generic names: instances `test1` to `test5`,
+their extra disks `test1-data` and so on, and the prepared image a similarly
+generic name. No instance, disk, image, network, or other resource name
+contains `riffdb` or any product or project name. The topology file maps slot
+names (a1 to a5) to these resource names; only slot names appear in evidence.
+
+Host validity is the existing whole-window rule
 applied per machine: more than 1.00 percent CPU steal, a reboot, hardware or
 counter drift, or an interfering process invalidates the run.
 
@@ -139,6 +150,27 @@ one hour (5 machine-hours), and is repeated only if the shapes change or the
 rates fail its rule. A failed attempt ends at the first violated invariant, so
 148 is a ceiling per attempt, not an average.
 
+Calibration is also the harness's first run on separate machines. WP-971 is
+built and gated without any cloud time; the separate-machines half of its exit
+gate (a five-node quorum cluster and a two-node pair from one topology
+description each, surviving a relayed partition and a kill) is proven by the
+calibration run, which therefore precedes the freeze.
+
+Two validator rules make the cost bound enforceable rather than advisory. The
+receipt records each machine's creation and deletion times and the
+machine-hours of each phase, and the validator rejects as non-qualifying:
+
+- an attempt whose recorded machine-hours exceed 148;
+- an attempt in which any created machine lacks a deletion record.
+
+Repeats. A run invalidated by host interference (steal, a reboot, hardware
+drift, an interfering process), not by a product failure, may be repeated
+without a product change at most twice per release candidate. A third repeat
+needs explicit maintainer approval, recorded with the attempt. A run that
+fails on a product invariant is repeated only after a product change. Every
+receipt records its attempt number for the release candidate and the
+classification of each earlier attempt.
+
 Teardown is part of the procedure, not a courtesy:
 
 - The two replica machines profile B does not use are deleted, with their
@@ -149,8 +181,8 @@ Teardown is part of the procedure, not a courtesy:
   between attempts. Every attempt starts on freshly created machines, so no
   state, warmed cache, or leftover process can carry from one attempt into
   the next, and host validity starts from a known boot.
-- A repeat attempt is a new attempt at the full ceiling; there is no partial
-  resume of a failed run.
+- A repeat attempt is a new attempt at the full ceiling, on newly created
+  machines; there is no partial resume of a failed run.
 
 Rejected alternatives, recorded with their machine-hours for the decision
 record: eight 8-vCPU machines running both profiles for 24 hours (208), profile
@@ -220,9 +252,25 @@ acknowledgements 8/s. Half of the reads go to followers.
   whichever node is primary.
 - **Projections.** A grouped count and sum keyed by organization, day, and
   assignee, sized to about 50,000 groups, below the source bound; the over-bound
-  projection in `wide`; one columnar view served on followers. A vector index
-  is in scope only as one small deterministic index, gated on the package that
-  proves vector followers across a prune.
+  projection in `wide`; one columnar view served on followers.
+- **Vectors.** Vector index writes and ANN (`nearest`) queries are in scope
+  and owned by WP-973: a projected vector field with a declared
+  `ann_threshold` and `recall_target_bps`, populated above the threshold in
+  some organizations so both the exact and the graph tier serve, written at
+  a fixed share of `desk` commands and queried on the primary and on
+  followers. Correctness: at each quiescent checkpoint, sampled ANN results
+  are recomputed exactly from exported vectors; results never leave the
+  caller's organization or policy, and recall over the sample meets the
+  declared target. The ANN graph cache has a fixed memory limit, but the
+  release binary exposes no gauge for its occupancy (the per-graph
+  accounting is compiled only into `test-fixtures` builds), and the campaign
+  adds no hook. The cache budget is therefore observed indirectly: its limit
+  is a declared term of each node's fixed-plus-retained memory model, and
+  oracle item 14 checks process memory against that model on every node,
+  including after restarts, when graphs reopen cold. If a public cache gauge
+  is later added under its own package, the campaign reads it instead.
+  Vector follower state across a prune rides on R1 to R3 and is gated with
+  them on the projection successor.
 - **Hosted MCP.** Eight concurrent hosted sessions per capability across three
   capabilities, reconnecting at the 900-second session lifetime.
 - **Follower reads.** `Causal` reads with tokens from the writing client,
@@ -436,7 +484,8 @@ guarantees no commit), or `unknown`.
 11. **RPO and RTO.** RPO is zero for every quorum-acknowledged write. RTO is
     measured per event from fault injection to the first acknowledged write
     and gated at ceilings for the chosen machine shape: 60 seconds for
-    automatic failover, 30 seconds of write pause for a switchover, 120
+    automatic failover, including promotion validation on the long-running
+    campaign store and not only on a fresh one, 30 seconds of write pause for a switchover, 120
     seconds for a restart, 480 seconds for a restore into an empty
     replacement. These are not product service levels. The upgrade outage is
     recorded with a frozen bound.
@@ -536,8 +585,10 @@ always `shake_down`. It is what a developer runs before asking for machines,
 and a seeded ten-minute subset is small enough for the full battery.
 
 The one-hour calibration on the campaign shapes (see Machine-hours per
-attempt) also serves as a cloud shake-down. Preemptible capacity is allowed
-for it, because its receipt never qualifies.
+attempt) also serves as the only cloud shake-down and as the
+separate-machines half of WP-971's exit gate. Preemptible capacity is allowed
+for it, because its receipt never qualifies. No other cloud time is spent
+while the harness is being built.
 
 ## What exists and what must be built
 

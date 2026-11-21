@@ -37549,10 +37549,13 @@ work_packages:
   - ./scripts/check-adr-obligations
   - ./scripts/ci-all
   exit_gate: From one topology description each, a five-node quorum cluster and
-    a two-node pair start from a release artifact in workstation containers and
-    on separate machines, survive a relayed partition and a kill under a
-    trivial workload, and produce a receipt the validator classifies, with
-    every rejection class proven by self-test.
+    a two-node pair start from a release artifact in workstation containers,
+    survive a relayed partition and a kill under a trivial workload, and
+    produce a receipt the validator classifies, with every rejection class
+    proven by self-test, including the 148 machine-hour ceiling and a created
+    machine without a deletion record. No cloud time is spent; the same check
+    on separate machines is part of the one-time calibration run before the
+    WP-975 freeze.
   standing_design_tests:
     interface_safety: No fault control, probe, or hook enters a product protocol or a release binary; the harness holds only operator and application credentials a deployment would.
     scale: Receipts, action results, waits, relay buffers, and diagnostics are bounded; nothing scales with run length except digested external artifacts.
@@ -37608,8 +37611,10 @@ work_packages:
     a TicketDesk campaign application with a chain of successor contracts; add
     a second example application with DSL sagas, compensations, and a
     conservation law; drive both, plus consumers, outbox, hosted MCP sessions,
-    and follower reads, at the manifest rates from four languages. Saga
-    abandon and pinned compensation paths wait for WP-954. Estimated 4,000 to
+    and follower reads, at the manifest rates from four languages. It owns
+    vector index writes and ANN queries, with the ANN cache limit declared as
+    a term of each node's memory model. Saga abandon and pinned compensation
+    paths wait for WP-954. Estimated 4,000 to
     6,000 lines.
   requirements: [END-005, END-006, REP-004]
   required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
@@ -37629,6 +37634,7 @@ work_packages:
   - Saga example application with generated bindings, seeds, and an independent conservation check.
   - Open-loop workers with an in-flight ceiling, hourly burst, fixed seeds, and per-language progress frontiers.
   - Hosted MCP session driver and follower-read drivers using standby and replica endpoints.
+  - Vector index writes and ANN queries on primary and followers, with a sampled exact-recomputation recall and organization-scope check at quiescent points.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-973
   - ./scripts/downstream-adapter-check
@@ -37706,7 +37712,7 @@ work_packages:
   - scripts/**
   - docs/**
   deliverables:
-  - Frozen manifest and schedule digests and the calibration receipt that justifies the rates.
+  - Frozen manifest and schedule digests and the calibration receipt that justifies the rates and proves the WP-971 harness on separate machines.
   - One qualifying receipt for profiles A and B bound to the release artifact, with the shake-down receipt covering quorum under the hardened profile, and every failed or interrupted attempt retained.
   - Release-receipt verification required by the release procedure and run by the full battery.
   - Handbook disclosure of what the campaign does and does not establish.
