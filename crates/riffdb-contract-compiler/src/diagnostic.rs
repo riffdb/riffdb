@@ -112,6 +112,9 @@ pub enum CompilerDiagnosticCause {
     AssignmentToKeyField,
     /// The same field was assigned more than once in one command.
     DuplicateFieldAssignment,
+    /// A decision arm wrote through a binding owned by another arm or
+    /// consumed by another decision.
+    WriteOutsideOwningDecisionArm,
     /// A cascade failure outcome was declared on a binding that does not
     /// delete a collection-local entity through a collection expansion.
     CascadeFailureOutsideCollectionDelete,
@@ -196,6 +199,9 @@ impl CompilerDiagnosticCause {
             Self::AssignmentToKeyField => "a primary-key field is immutable after creation",
             Self::DuplicateFieldAssignment => {
                 "the same field is assigned more than once in this command"
+            }
+            Self::WriteOutsideOwningDecisionArm => {
+                "a decision arm writes only its own bindings and the binding its decision consumes"
             }
             Self::CascadeFailureOutsideCollectionDelete => {
                 "a cascade failure belongs on a collection-local delete under a collection expansion"

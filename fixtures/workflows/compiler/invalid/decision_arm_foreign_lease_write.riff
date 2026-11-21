@@ -1,0 +1,77 @@
+contract LeaseDecisionWrites version 1 {
+  enum JobState { Open, Done }
+  entity Job {
+    key (tenant_id: uuid, job_id: uuid)
+    field state: JobState
+    field note: string<64>
+    field lease_owner: optional<uuid>
+    field lease_until: optional<timestamp>
+    field lease_token: u64
+    field revision: u64
+  }
+  entity Ticket {
+    key (tenant_id: uuid, job_id: uuid, ticket_id: uuid)
+    field open: bool
+    field revision: u64
+  }
+  aggregate Jobs {
+    root Job
+    child Ticket
+    partition_by tenant_id
+    conflict_key (tenant_id, job_id)
+  }
+  workflow JobLifecycle {
+    entity Job
+    state state
+    initial Open
+    transition Finish from (Open) to Done
+    lease execution {
+      owner lease_owner
+      expires_at lease_until
+      fencing_token lease_token
+      duration_seconds (5, 300)
+    }
+  }
+  command Annotate {
+    input request_id: uuid
+    input tenant_id: uuid
+    input job_id: uuid
+    input ticket_id: uuid
+    input owner_id: uuid
+    input fencing_token: u64
+    input expected_revision: u64
+    input note: string<64>
+    idempotency_key request_id
+    observe_or_initialize Job(tenant_id, job_id) as job initialize {
+      state: JobState.Open,
+      note: "init",
+      lease_owner: null,
+      lease_until: null,
+      lease_token: 0,
+      revision: 0,
+    }
+    decide job {
+      when job.revision == expected_revision => apply {
+        lease fence execution on job owner owner_id fencing_token fencing_token revision expected_revision
+          stale FenceStale {}
+          invalid FenceInvalid {}
+          expired FenceExpired {}
+        overwrite job.note = note
+      }
+      else => no_effect
+    }
+    observe_or_initialize Ticket(tenant_id, job_id, ticket_id) as ticket initialize {
+      open: false,
+      revision: 0,
+    }
+    decide ticket {
+      when ticket.open == false => apply {
+        overwrite ticket.open = true
+        set ticket.revision = ticket.revision + 1
+        set job.revision = job.revision + 1
+      }
+      else => no_effect
+    }
+    return Annotated {}
+  }
+}

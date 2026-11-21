@@ -760,6 +760,24 @@ diagnostic.0.primary=907..917
 diagnostic.0.related=none
 diagnostic.0.help=write `set`
 
+[decision-arm-foreign-lease-write]
+kind=semantic
+count=1
+diagnostic.0.code=RDB-C013
+diagnostic.0.message=the command mutation target is invalid
+diagnostic.0.primary=1946..1958
+diagnostic.0.related=1116..1303
+diagnostic.0.help=write one declared non-key field through a mutable binding
+
+[decision-top-level-lease-write]
+kind=semantic
+count=1
+diagnostic.0.code=RDB-C013
+diagnostic.0.message=the command mutation target is invalid
+diagnostic.0.primary=1976..2011
+diagnostic.0.related=none
+diagnostic.0.help=write one declared non-key field through a mutable binding
+
 [syntax]
 kind=syntax
 count=1

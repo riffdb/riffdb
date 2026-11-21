@@ -624,6 +624,17 @@ fn effect_span(effect: &HirEffect) -> Span {
     }
 }
 
+/// The binding an effect writes through, when it writes through one.
+fn effect_target_binding(effect: &HirEffect) -> Option<BindingId> {
+    match effect {
+        HirEffect::Set { binding, .. }
+        | HirEffect::Embed { binding, .. }
+        | HirEffect::WorkflowTransition { binding, .. }
+        | HirEffect::WorkflowLease { binding, .. } => Some(*binding),
+        HirEffect::Emit { .. } => None,
+    }
+}
+
 fn decision_effects(command: &HirCommand) -> Vec<&HirEffect> {
     command
         .decisions
@@ -668,6 +679,31 @@ fn analyze_decision_action<'a>(
             let mut states = base_states.clone();
             let mut written = BTreeSet::new();
             for effect in effects {
+                // An arm finalizes only the bindings it owns and the binding
+                // its decision consumes. A write through any other binding
+                // would run on a path that never executed that binding's own
+                // arm, including the lease operation a lease-protected entity
+                // requires there (F-100). The executable IR refuses the plan;
+                // name the write here so the refusal has a location. A shared
+                // read binding keeps its own unwritable-binding refusal below.
+                if let Some(target) = effect_target_binding(effect)
+                    && target != decision_binding
+                    && !bindings.contains(&target)
+                    && let Some(owner) = command
+                        .bindings
+                        .iter()
+                        .find(|binding| binding.id == target && binding.mode != BindingMode::Read)
+                {
+                    diagnostics.push(
+                        CompilerDiagnostic::new(
+                            CompilerDiagnosticCode::InvalidMutation,
+                            effect_span(effect),
+                        )
+                        .with_related_span(owner.span)
+                        .with_cause(CompilerDiagnosticCause::WriteOutsideOwningDecisionArm),
+                    );
+                    continue;
+                }
                 match effect {
                     HirEffect::Set {
                         target_span,

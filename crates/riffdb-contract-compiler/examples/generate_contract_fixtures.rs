@@ -3399,6 +3399,29 @@ fn diagnostic_snapshots() -> Result<String, Box<dyn Error>> {
         render_compilation_error(&mut output, &error)?;
     }
 
+    // F-100: a decision command writes a lease-protected binding only inside
+    // the arm that owns it.
+    for (name, source) in [
+        (
+            "decision-arm-foreign-lease-write",
+            include_str!(
+                "../../../fixtures/workflows/compiler/invalid/decision_arm_foreign_lease_write.riff"
+            ),
+        ),
+        (
+            "decision-top-level-lease-write",
+            include_str!(
+                "../../../fixtures/workflows/compiler/invalid/decision_top_level_lease_write.riff"
+            ),
+        ),
+    ] {
+        let code = CompilerDiagnosticCode::InvalidMutation;
+        let error = validate_contract_source(source).expect_err("invalid decision write fixture");
+        require_semantic_code(name, code, &error)?;
+        writeln!(output, "\n[{name}]")?;
+        render_compilation_error(&mut output, &error)?;
+    }
+
     let syntax = validate_contract_source("not a contract").expect_err("syntax fixture rejects");
     writeln!(output, "\n[syntax]")?;
     render_compilation_error(&mut output, &syntax)?;
