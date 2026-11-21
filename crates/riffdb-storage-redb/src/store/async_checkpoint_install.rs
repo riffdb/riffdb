@@ -136,7 +136,7 @@ impl SharedRedb {
         drop(checkpoint);
         match rebase_result {
             Ok(()) => {
-                crate::locator_snapshot::persist_for_shared(self);
+                crate::locator_snapshot::schedule_persist_for_shared(self);
                 Ok(())
             }
             Err(error) => {

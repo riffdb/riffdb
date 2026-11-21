@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn validate_snapshot(
     schema: &SchemaIr,
     plan: &CommandPlan,
-    input: &InputDerivedCommandFacts,
+    input: &BorrowedInputCommandFacts<'_>,
     snapshot: &ReadSnapshot,
     context: &TransactionContext,
 ) -> Result<(), ExecutionFault> {
@@ -20,7 +20,7 @@ pub(super) fn validate_snapshot(
     let key = selection
         .selected_key(snapshot)
         .map_err(|_| ExecutionFault::Integrity)?;
-    let facts = riffdb_invariant::resolve_selected_command_targets(plan, schema, input, key)
+    let facts = riffdb_invariant::resolve_selected_command_targets_ref(plan, schema, input, key)
         .map_err(|_| ExecutionFault::Integrity)?;
     if context.partition_key() != facts.partition_key()
         || snapshot.ranges().len() != 1

@@ -713,6 +713,8 @@ impl RedbStore {
                 command_segment_preparation,
                 test_controller,
                 transient_indexes: RwLock::new(TransientIndexState::Dormant),
+                locator_snapshot_state:
+                    crate::locator_snapshot::LocatorSnapshotPersistState::default(),
                 startup_validation_clean: AtomicBool::new(false),
                 checkpoint_write_failures: AtomicU64::new(0),
                 checkpoint_ignored: [(); 10].map(|()| AtomicU64::new(0)),

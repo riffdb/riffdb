@@ -646,6 +646,7 @@ pub(crate) struct SharedRedb {
     /// Set once, at the single open site, and never replaced: the publication
     /// edge therefore needs no lock to reach it and cannot be re-pointed at
     /// runtime. The default observes nothing.
+    pub(crate) locator_snapshot_state: crate::locator_snapshot::LocatorSnapshotPersistState,
     changelog_port: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
 }
 
@@ -8934,7 +8935,7 @@ impl SharedRedb {
             });
         }
         self.note_journal_checkpoint_finished();
-        crate::locator_snapshot::persist_for_shared(self);
+        crate::locator_snapshot::schedule_persist_for_shared(self);
         Ok(())
     }
 

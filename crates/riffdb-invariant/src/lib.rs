@@ -15,8 +15,9 @@ pub use source_evaluation_capacity::{
 };
 
 pub use input_facts::{
-    CommandTargetFacts, InputDerivedCommandFacts, derive_input_command_facts,
-    resolve_selected_command_targets,
+    BorrowedInputCommandFacts, CommandTargetFacts, InputDerivedCommandFacts,
+    derive_input_command_facts, derive_input_command_facts_ref, resolve_selected_command_targets,
+    resolve_selected_command_targets_ref,
 };
 
 use std::cmp::Ordering;
@@ -66,8 +67,18 @@ pub trait ExpressionValueSource {
         None
     }
 
+    /// Borrows a checked command-input field without cloning.
+    fn input_field_ref(&self, _field: FieldId) -> Option<&CanonicalValue> {
+        None
+    }
+
     /// Resolves a compiler-declared service-owned command value.
     fn service_value(&self, _field: FieldId) -> Option<CanonicalValue> {
+        None
+    }
+
+    /// Borrows a compiler-declared service-owned command value without cloning.
+    fn service_value_ref(&self, _field: FieldId) -> Option<&CanonicalValue> {
         None
     }
 
@@ -76,8 +87,18 @@ pub trait ExpressionValueSource {
         None
     }
 
+    /// Borrows the current submitted element in one compiler-owned collection expansion.
+    fn collection_element_ref(&self) -> Option<&CanonicalValue> {
+        None
+    }
+
     /// Resolves one stable field of the current record-valued collection element.
     fn collection_element_field(&self, _field: FieldId) -> Option<CanonicalValue> {
+        None
+    }
+
+    /// Borrows one stable field of the current record-valued collection element.
+    fn collection_element_field_ref(&self, _field: FieldId) -> Option<&CanonicalValue> {
         None
     }
 
@@ -91,8 +112,22 @@ pub trait ExpressionValueSource {
         None
     }
 
+    /// Borrows one field of a bound entity record without cloning.
+    fn bound_field_ref(&self, _binding: BindingId, _field: FieldId) -> Option<&CanonicalValue> {
+        None
+    }
+
     /// Resolves a field while evaluating an uninstantiated schema invariant.
     fn schema_field(&self, _entity_type: EntityTypeId, _field: FieldId) -> Option<CanonicalValue> {
+        None
+    }
+
+    /// Borrows a field while evaluating an uninstantiated schema invariant.
+    fn schema_field_ref(
+        &self,
+        _entity_type: EntityTypeId,
+        _field: FieldId,
+    ) -> Option<&CanonicalValue> {
         None
     }
 
@@ -105,8 +140,22 @@ pub trait ExpressionValueSource {
         None
     }
 
+    /// Borrows one field of a compiler-declared aggregate-root observation.
+    fn root_validation_field_ref(
+        &self,
+        _read: RootValidationReadId,
+        _field: FieldId,
+    ) -> Option<&CanonicalValue> {
+        None
+    }
+
     /// Resolves one projection source-event field.
     fn source_event_field(&self, _field: FieldId) -> Option<CanonicalValue> {
+        None
+    }
+
+    /// Borrows one projection source-event field without cloning.
+    fn source_event_field_ref(&self, _field: FieldId) -> Option<&CanonicalValue> {
         None
     }
 
@@ -118,6 +167,15 @@ pub trait ExpressionValueSource {
     /// Returns the date derived by projection orchestration from committed time.
     fn transaction_date(&self) -> Option<Date> {
         None
+    }
+
+    /// Reports whether every leaf value returned by this source has already
+    /// been validated against the checked command/schema type at the boundary.
+    ///
+    /// Defaults to `false` so external or custom sources keep full per-read
+    /// type validation.
+    fn values_prevalidated(&self) -> bool {
+        false
     }
 }
 
@@ -183,14 +241,17 @@ impl<'arena> ExpressionEvaluator<'arena> {
         }
     }
 
-    fn evaluate_shared(
+    fn evaluate_ref<'v>(
         &mut self,
         expression: ExprId,
-        values: &(impl ExpressionValueSource + ?Sized),
-    ) -> Result<Rc<CanonicalValue>, EvaluationError> {
+        values: &'v (impl ExpressionValueSource + ?Sized),
+    ) -> Result<EvalValue<'v>, EvaluationError>
+    where
+        'arena: 'v,
+    {
         let index = expression.get() as usize;
         if let Some(cached) = self.cache.get(index).and_then(Option::as_ref) {
-            return cached.clone();
+            return cached.clone().map(EvalValue::Owned);
         }
 
         let (kind, result_type) = self
@@ -198,10 +259,131 @@ impl<'arena> ExpressionEvaluator<'arena> {
             .get(expression)
             .map(|node| (node.kind(), node.result_type()))
             .ok_or(EvaluationError::Integrity)?;
+
+        // Fast zero-allocation paths for arena constants and borrowed leaf values.
+        match kind {
+            ExpressionKind::Constant(value) => {
+                return Ok(EvalValue::Borrowed(value));
+            }
+            ExpressionKind::InputField(field) => {
+                if let Some(value) = values.input_field_ref(*field) {
+                    if !values.values_prevalidated() {
+                        result_type
+                            .validate_value(value)
+                            .map_err(|_| EvaluationError::Integrity)?;
+                    }
+                    return Ok(EvalValue::Borrowed(value));
+                }
+            }
+            ExpressionKind::ServiceValue(field) => {
+                if let Some(value) = values.service_value_ref(*field) {
+                    if !values.values_prevalidated() {
+                        result_type
+                            .validate_value(value)
+                            .map_err(|_| EvaluationError::Integrity)?;
+                    }
+                    return Ok(EvalValue::Borrowed(value));
+                }
+            }
+            ExpressionKind::CollectionElement => {
+                if let Some(value) = values.collection_element_ref() {
+                    if !values.values_prevalidated() {
+                        result_type
+                            .validate_value(value)
+                            .map_err(|_| EvaluationError::Integrity)?;
+                    }
+                    return Ok(EvalValue::Borrowed(value));
+                }
+            }
+            ExpressionKind::CollectionElementField(field) => {
+                if let Some(value) = values.collection_element_field_ref(*field) {
+                    if !values.values_prevalidated() {
+                        result_type
+                            .validate_value(value)
+                            .map_err(|_| EvaluationError::Integrity)?;
+                    }
+                    return Ok(EvalValue::Borrowed(value));
+                }
+            }
+            ExpressionKind::BoundField { binding, field } => {
+                if let Some(value) = values.bound_field_ref(*binding, *field) {
+                    if !values.values_prevalidated() {
+                        result_type
+                            .validate_value(value)
+                            .map_err(|_| EvaluationError::Integrity)?;
+                    }
+                    return Ok(EvalValue::Borrowed(value));
+                }
+            }
+            ExpressionKind::SchemaField { entity_type, field } => {
+                if let Some(value) = values.schema_field_ref(*entity_type, *field) {
+                    if !values.values_prevalidated() {
+                        result_type
+                            .validate_value(value)
+                            .map_err(|_| EvaluationError::Integrity)?;
+                    }
+                    return Ok(EvalValue::Borrowed(value));
+                }
+            }
+            ExpressionKind::RootValidationField { read, field } => {
+                if let Some(value) = values.root_validation_field_ref(*read, *field) {
+                    if !values.values_prevalidated() {
+                        result_type
+                            .validate_value(value)
+                            .map_err(|_| EvaluationError::Integrity)?;
+                    }
+                    return Ok(EvalValue::Borrowed(value));
+                }
+            }
+            ExpressionKind::SourceEventField(field) => {
+                if let Some(value) = values.source_event_field_ref(*field) {
+                    if !values.values_prevalidated() {
+                        result_type
+                            .validate_value(value)
+                            .map_err(|_| EvaluationError::Integrity)?;
+                    }
+                    return Ok(EvalValue::Borrowed(value));
+                }
+            }
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Coalesce,
+                left,
+                right,
+            } => {
+                let left_val = self.evaluate_ref(*left, values)?;
+                let chosen = match left_val.as_ref() {
+                    CanonicalValue::Null => self.evaluate_ref(*right, values)?,
+                    _ => left_val,
+                };
+                if !values.values_prevalidated() {
+                    result_type
+                        .validate_value(chosen.as_ref())
+                        .map_err(|_| EvaluationError::Integrity)?;
+                }
+                return Ok(chosen);
+            }
+            _ => {}
+        }
+
+        let skip_leaf_validation = values.values_prevalidated()
+            && matches!(
+                kind,
+                ExpressionKind::InputField(_)
+                    | ExpressionKind::ServiceValue(_)
+                    | ExpressionKind::CollectionElement
+                    | ExpressionKind::CollectionElementField(_)
+                    | ExpressionKind::CompleteBinding(_)
+                    | ExpressionKind::BoundField { .. }
+                    | ExpressionKind::SchemaField { .. }
+                    | ExpressionKind::RootValidationField { .. }
+                    | ExpressionKind::SourceEventField(_)
+            );
         let result = self.evaluate_kind(kind, values).and_then(|value| {
-            result_type
-                .validate_value(value.as_ref())
-                .map_err(|_| EvaluationError::Integrity)?;
+            if !skip_leaf_validation {
+                result_type
+                    .validate_value(value.as_ref())
+                    .map_err(|_| EvaluationError::Integrity)?;
+            }
             Ok(value)
         });
         let slot = self
@@ -210,7 +392,7 @@ impl<'arena> ExpressionEvaluator<'arena> {
             .ok_or(EvaluationError::Integrity)?;
         *slot = Some(result.clone());
         self.visited.push(index);
-        result
+        result.map(EvalValue::Owned)
     }
 
     fn evaluate_kind(
@@ -242,13 +424,13 @@ impl<'arena> ExpressionEvaluator<'arena> {
             ExpressionKind::TransactionDate => values.transaction_date().map(CanonicalValue::Date),
             ExpressionKind::Unary { operator, operand } => Some(evaluate_unary(
                 *operator,
-                self.evaluate_shared(*operand, values)?.as_ref(),
+                self.evaluate_ref(*operand, values)?.as_ref(),
             )?),
             ExpressionKind::Binary {
                 operator,
                 left,
                 right,
-            } => Some(self.evaluate_binary(*operator, *left, *right, values)?),
+            } => return self.evaluate_binary(*operator, *left, *right, values),
         };
         value.map(Rc::new).ok_or(EvaluationError::Integrity)
     }
@@ -259,35 +441,62 @@ impl<'arena> ExpressionEvaluator<'arena> {
         left: ExprId,
         right: ExprId,
         values: &(impl ExpressionValueSource + ?Sized),
-    ) -> Result<CanonicalValue, EvaluationError> {
-        let left = self.evaluate_shared(left, values)?;
+    ) -> Result<Rc<CanonicalValue>, EvaluationError> {
+        let left = self.evaluate_ref(left, values)?;
         match (operator, left.as_ref()) {
             (BinaryOperator::And, CanonicalValue::Bool(false)) => {
-                return Ok(CanonicalValue::Bool(false));
+                return Ok(Rc::new(CanonicalValue::Bool(false)));
             }
             (BinaryOperator::Or, CanonicalValue::Bool(true)) => {
-                return Ok(CanonicalValue::Bool(true));
+                return Ok(Rc::new(CanonicalValue::Bool(true)));
             }
             (BinaryOperator::And | BinaryOperator::Or, CanonicalValue::Bool(_)) => {}
             (BinaryOperator::And | BinaryOperator::Or, _) => {
                 return Err(EvaluationError::Integrity);
             }
             (BinaryOperator::Coalesce, CanonicalValue::Null) => {
-                let right = self.evaluate_shared(right, values)?;
-                return Ok(right.as_ref().clone());
+                return Ok(self.evaluate_ref(right, values)?.into_rc());
             }
-            (BinaryOperator::Coalesce, non_null) => {
-                return Ok(non_null.clone());
+            (BinaryOperator::Coalesce, _) => {
+                return Ok(left.into_rc());
             }
             _ => {}
         }
-        let right = self.evaluate_shared(right, values)?;
-        evaluate_binary(operator, left.as_ref(), right.as_ref())
+        let right = self.evaluate_ref(right, values)?;
+        evaluate_binary(operator, left.as_ref(), right.as_ref()).map(Rc::new)
     }
 
     fn clear_visited(&mut self) {
         for index in self.visited.drain(..) {
             self.cache[index] = None;
+        }
+    }
+}
+
+enum EvalValue<'v> {
+    Borrowed(&'v CanonicalValue),
+    Owned(Rc<CanonicalValue>),
+}
+
+impl EvalValue<'_> {
+    fn as_ref(&self) -> &CanonicalValue {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value.as_ref(),
+        }
+    }
+
+    fn into_rc(self) -> Rc<CanonicalValue> {
+        match self {
+            Self::Borrowed(value) => Rc::new(value.clone()),
+            Self::Owned(value) => value,
+        }
+    }
+
+    fn into_owned(self) -> CanonicalValue {
+        match self {
+            Self::Borrowed(value) => value.clone(),
+            Self::Owned(value) => Rc::try_unwrap(value).unwrap_or_else(|rc| (*rc).clone()),
         }
     }
 }
@@ -302,15 +511,15 @@ impl<Values: ExpressionValueSource + ?Sized> EvaluationBatch<'_, '_, '_, Values>
     /// Evaluates one expression, reusing values already visited by this batch.
     pub fn evaluate(&mut self, expression: ExprId) -> Result<CanonicalValue, EvaluationError> {
         self.evaluator
-            .evaluate_shared(expression, self.values)
-            .map(|value| value.as_ref().clone())
+            .evaluate_ref(expression, self.values)
+            .map(EvalValue::into_owned)
     }
 
     /// Evaluates one expression and requires a Boolean result.
     pub fn evaluate_predicate(&mut self, expression: ExprId) -> Result<bool, EvaluationError> {
         match self
             .evaluator
-            .evaluate_shared(expression, self.values)?
+            .evaluate_ref(expression, self.values)?
             .as_ref()
         {
             CanonicalValue::Bool(value) => Ok(*value),
@@ -919,14 +1128,98 @@ mod tests {
         let values = Values::default();
 
         let first = evaluator
-            .evaluate_shared(ExprId::new(0), &values)
+            .evaluate_ref(ExprId::new(0), &values)
             .expect("first evaluation");
         let second = evaluator
-            .evaluate_shared(ExprId::new(0), &values)
-            .expect("memoized evaluation");
+            .evaluate_ref(ExprId::new(0), &values)
+            .expect("borrowed constant evaluation");
 
-        assert!(Rc::ptr_eq(&first, &second));
-        assert_eq!(evaluator.visited, vec![0]);
+        assert!(std::ptr::eq(first.as_ref(), second.as_ref()));
+        assert!(evaluator.visited.is_empty());
+
+        // Computed/owned expressions remain memoized in the arena cache without cloning.
+        let field = FieldId::first();
+        let computed_arena = ExpressionArena::new(vec![(
+            ExpressionKind::InputField(field),
+            ValueType::string(64 * 1024).expect("string type"),
+        )])
+        .expect("single input expression");
+        let mut computed_eval = ExpressionEvaluator::new(&computed_arena);
+        let owned_values = Values {
+            inputs: BTreeMap::from([(
+                field,
+                CanonicalValue::String(
+                    CanonicalString::new("y".repeat(64 * 1024)).expect("bounded string"),
+                ),
+            )]),
+            ..Values::default()
+        };
+        let first_owned = computed_eval
+            .evaluate_ref(ExprId::new(0), &owned_values)
+            .expect("first owned evaluation");
+        let second_owned = computed_eval
+            .evaluate_ref(ExprId::new(0), &owned_values)
+            .expect("memoized owned evaluation");
+        assert!(std::ptr::eq(first_owned.as_ref(), second_owned.as_ref()));
+        assert_eq!(computed_eval.visited, vec![0]);
+    }
+
+    #[test]
+    fn borrowed_value_source_and_coalesce_avoid_intermediate_cloning() {
+        struct BorrowedValues {
+            f1: FieldId,
+            v1: CanonicalValue,
+            f2: FieldId,
+            v2: CanonicalValue,
+        }
+        impl ExpressionValueSource for BorrowedValues {
+            fn input_field_ref(&self, field: FieldId) -> Option<&CanonicalValue> {
+                if field == self.f1 {
+                    Some(&self.v1)
+                } else if field == self.f2 {
+                    Some(&self.v2)
+                } else {
+                    None
+                }
+            }
+            fn values_prevalidated(&self) -> bool {
+                true
+            }
+        }
+
+        let f1 = FieldId::first();
+        let f2 = FieldId::new(2).expect("nonzero");
+        let values = BorrowedValues {
+            f1,
+            v1: CanonicalValue::Null,
+            f2,
+            v2: CanonicalValue::String(
+                CanonicalString::new("borrowed-fallback").expect("bounded string"),
+            ),
+        };
+        let str_type = ValueType::string(64).expect("string type");
+        let arena = ExpressionArena::new(vec![
+            (
+                ExpressionKind::InputField(f1),
+                ValueType::optional(str_type.clone()).expect("optional string"),
+            ),
+            (ExpressionKind::InputField(f2), str_type.clone()),
+            (
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::Coalesce,
+                    left: ExprId::new(0),
+                    right: ExprId::new(1),
+                },
+                str_type,
+            ),
+        ])
+        .expect("coalesce arena");
+        let mut evaluator = ExpressionEvaluator::new(&arena);
+        let evaluated = evaluator
+            .evaluate_ref(ExprId::new(2), &values)
+            .expect("coalesce succeeds");
+        assert!(std::ptr::eq(evaluated.as_ref(), &values.v2));
+        assert!(evaluator.visited.is_empty());
     }
 
     #[test]

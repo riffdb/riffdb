@@ -1986,24 +1986,21 @@ fn validate_workflow_initial_field_value(
     expressions: &crate::ExpressionArena,
 ) -> Result<(), IrValidationError> {
     if field == workflow.state_field() {
-        let Some(initial) = workflow.initial_state() else {
-            return Err(IrValidationError::InvalidInstructionStream {
-                reason: "workflow create sets state field without declared initial state",
-            });
-        };
-        let is_initial = matches!(
-            expressions.get(value).map(crate::TypedExpression::kind),
-            Some(crate::ExpressionKind::Constant(
-                riffdb_types::CanonicalValue::Enum {
-                    type_id,
-                    variant_id,
-                }
-            )) if *type_id == workflow.state_enum() && *variant_id == initial
-        );
-        if !is_initial {
-            return Err(IrValidationError::InvalidInstructionStream {
-                reason: "workflow create state field must equal declared initial state",
-            });
+        if let Some(initial) = workflow.initial_state() {
+            let is_initial = matches!(
+                expressions.get(value).map(crate::TypedExpression::kind),
+                Some(crate::ExpressionKind::Constant(
+                    riffdb_types::CanonicalValue::Enum {
+                        type_id,
+                        variant_id,
+                    }
+                )) if *type_id == workflow.state_enum() && *variant_id == initial
+            );
+            if !is_initial {
+                return Err(IrValidationError::InvalidInstructionStream {
+                    reason: "workflow create state field must equal declared initial state",
+                });
+            }
         }
         return Ok(());
     }

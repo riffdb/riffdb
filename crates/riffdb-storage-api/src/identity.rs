@@ -252,7 +252,7 @@ impl fmt::Debug for IdempotencyKeyDigest {
 }
 
 /// The complete semantic tuple used for durable command idempotency lookup.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct IdempotencyIdentity {
     database_id: DatabaseId,
     environment: Environment,

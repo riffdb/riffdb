@@ -141,6 +141,12 @@ impl IdempotencyPipelineFootprintV1 {
         Self { candidates }
     }
 
+    /// Borrows all retained candidate idempotency identities for hashed disjointness checks.
+    #[must_use]
+    pub fn candidates(&self) -> &[riffdb_storage_api::IdempotencyIdentity] {
+        self.candidates.as_slice()
+    }
+
     /// Report whether two pipeline footprints share any candidate idempotency identity.
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {

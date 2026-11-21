@@ -373,6 +373,35 @@ impl CanonicalRecord {
     pub fn into_fields(self) -> Vec<(FieldId, CanonicalValue)> {
         self.fields
     }
+
+    /// Inserts or replaces one field in place while preserving sorted order,
+    /// field-count limits, and nesting-depth bounds without re-validating
+    /// untouched sibling fields.
+    pub fn set_field(
+        &mut self,
+        field_id: FieldId,
+        value: CanonicalValue,
+    ) -> Result<(), ValueError> {
+        validate_child_depth(std::iter::once(&value))?;
+        match self
+            .fields
+            .binary_search_by_key(&field_id, |(existing_id, _)| *existing_id)
+        {
+            Ok(index) => {
+                self.fields[index].1 = value;
+            }
+            Err(index) => {
+                if self.fields.len() >= MAX_RECORD_FIELDS {
+                    return Err(ValueError::TooManyRecordFields {
+                        actual: self.fields.len() + 1,
+                        maximum: MAX_RECORD_FIELDS,
+                    });
+                }
+                self.fields.insert(index, (field_id, value));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A bounded-value construction failure.
@@ -522,5 +551,52 @@ mod tests {
             assert!(!output.contains(secret));
             assert!(!output.contains("4242424242"));
         }
+    }
+
+    #[test]
+    fn record_set_field_preserves_order_and_bounds_in_place() {
+        let f1 = FieldId::new(1).expect("nonzero");
+        let f5 = FieldId::new(5).expect("nonzero");
+        let f9 = FieldId::new(9).expect("nonzero");
+        let mut record = CanonicalRecord::new(vec![
+            (f9, CanonicalValue::I64(90)),
+            (f1, CanonicalValue::I64(10)),
+        ])
+        .expect("valid record");
+
+        // In-place insert preserves strictly increasing field-ID order.
+        record
+            .set_field(f5, CanonicalValue::I64(50))
+            .expect("insert middle field");
+        assert_eq!(
+            record
+                .fields()
+                .iter()
+                .map(|(id, val)| (*id, val.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (f1, CanonicalValue::I64(10)),
+                (f5, CanonicalValue::I64(50)),
+                (f9, CanonicalValue::I64(90)),
+            ]
+        );
+
+        // In-place replace updates value without adding duplicates.
+        record
+            .set_field(f5, CanonicalValue::I64(55))
+            .expect("replace existing field");
+        assert_eq!(record.len(), 3);
+        assert_eq!(record.fields()[1], (f5, CanonicalValue::I64(55)));
+
+        // Excess nesting depth is rejected without mutating existing fields.
+        let mut nested = CanonicalValue::Null;
+        for _ in 0..MAX_NESTING_DEPTH {
+            nested = CanonicalValue::List(CanonicalList::new(vec![nested]).expect("depth step"));
+        }
+        assert!(matches!(
+            record.set_field(f5, nested),
+            Err(ValueError::NestingTooDeep { .. })
+        ));
+        assert_eq!(record.fields()[1], (f5, CanonicalValue::I64(55)));
     }
 }

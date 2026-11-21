@@ -4880,10 +4880,11 @@ fn stage_restored_sealed_extents(
         if sha256_reader(&file)? != expected {
             return Err(corrupt());
         }
-        crate::journal::read_sealed_extent_with_media(
+        crate::journal::read_sealed_extent_with_verified_sha256(
             &crate::media::RealJournalMedia,
             artifact.path(),
             manifest.database_id(),
+            &expected,
         )
         .map_err(|_| corrupt())?;
         parent.verify()?;

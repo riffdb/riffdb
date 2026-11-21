@@ -143,10 +143,131 @@ impl CommandTargetFacts {
     }
 }
 
+/// Borrowed-input command locality and target facts for zero-clone runtime validation.
+///
+/// Shares the exact same derivation core as [`InputDerivedCommandFacts`], but
+/// borrows `normalized_input` instead of cloning up to 4 MiB of canonical input.
+#[must_use = "borrowed input-derived facts must remain bound to command validation"]
+pub struct BorrowedInputCommandFacts<'input> {
+    plan_hash: PlanHash,
+    normalized_input: &'input CanonicalRecord,
+    core: DerivedTargetFactsCore,
+}
+
+impl<'input> BorrowedInputCommandFacts<'input> {
+    /// Validated equality-prefix values, retained without changing command input.
+    #[must_use]
+    pub fn selection_prefix_values(&self) -> Option<&[CanonicalValue]> {
+        self.core.selection_prefix_values.as_deref()
+    }
+
+    /// Checks the exact plan hash and full normalized input bound to this proof.
+    #[must_use]
+    pub fn matches_command(&self, plan: &CommandPlan, normalized_input: &CanonicalRecord) -> bool {
+        self.plan_hash == plan.plan_hash() && self.normalized_input == normalized_input
+    }
+
+    /// Borrows the one derived aggregate partition key.
+    #[must_use]
+    pub const fn partition_key(&self) -> &PartitionKey {
+        &self.core.partition_key
+    }
+
+    /// Borrows derived mutation conflict keys in exact declaration order.
+    #[must_use]
+    pub fn declared_conflict_keys(&self) -> &[ConflictKey] {
+        &self.core.declared_conflict_keys
+    }
+
+    /// Borrows canonical entity keys in exact dense binding order.
+    #[must_use]
+    pub fn binding_entity_keys(&self) -> &[EntityKey] {
+        &self.core.binding_entity_keys
+    }
+
+    /// Borrows the checked plan-binding index corresponding to each concrete key.
+    #[must_use]
+    pub fn binding_plan_indices(&self) -> &[u32] {
+        &self.core.binding_plan_indices
+    }
+
+    /// Borrows the submitted element ordinal for each concrete binding key.
+    #[must_use]
+    pub fn binding_element_ordinals(&self) -> &[Option<u16>] {
+        &self.core.binding_element_ordinals
+    }
+
+    /// Borrows canonical entity keys in exact dense root-validation-read order.
+    #[must_use]
+    pub fn root_validation_entity_keys(&self) -> &[EntityKey] {
+        &self.core.root_validation_entity_keys
+    }
+
+    /// Borrows the checked root-validation plan index for each concrete key.
+    #[must_use]
+    pub fn root_validation_plan_indices(&self) -> &[u32] {
+        &self.core.root_validation_plan_indices
+    }
+
+    /// Borrows the submitted element ordinal for each concrete root read.
+    #[must_use]
+    pub fn root_validation_element_ordinals(&self) -> &[Option<u16>] {
+        &self.core.root_validation_element_ordinals
+    }
+}
+
+impl fmt::Debug for BorrowedInputCommandFacts<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("BorrowedInputCommandFacts([REDACTED])")
+    }
+}
+
+struct DerivedTargetFactsCore {
+    partition_key: PartitionKey,
+    declared_conflict_keys: Vec<ConflictKey>,
+    binding_entity_keys: Vec<EntityKey>,
+    binding_plan_indices: Vec<u32>,
+    binding_element_ordinals: Vec<Option<u16>>,
+    root_validation_entity_keys: Vec<EntityKey>,
+    root_validation_plan_indices: Vec<u32>,
+    root_validation_element_ordinals: Vec<Option<u16>>,
+    selection_prefix_values: Option<Vec<CanonicalValue>>,
+}
+
+impl DerivedTargetFactsCore {
+    fn duplicate(&self) -> Self {
+        Self {
+            partition_key: self.partition_key.clone(),
+            declared_conflict_keys: self.declared_conflict_keys.clone(),
+            binding_entity_keys: self.binding_entity_keys.clone(),
+            binding_plan_indices: self.binding_plan_indices.clone(),
+            binding_element_ordinals: self.binding_element_ordinals.clone(),
+            root_validation_entity_keys: self.root_validation_entity_keys.clone(),
+            root_validation_plan_indices: self.root_validation_plan_indices.clone(),
+            root_validation_element_ordinals: self.root_validation_element_ordinals.clone(),
+            selection_prefix_values: self.selection_prefix_values.clone(),
+        }
+    }
+}
+
 impl fmt::Debug for InputDerivedCommandFacts {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("InputDerivedCommandFacts([REDACTED])")
     }
+}
+
+/// Derives all pre-admission locality facts from one checked plan and borrowed
+/// normalized input without cloning the input record.
+pub fn derive_input_command_facts_ref<'input>(
+    plan: &CommandPlan,
+    normalized_input: &'input CanonicalRecord,
+) -> Result<BorrowedInputCommandFacts<'input>, EvaluationError> {
+    let core = derive_target_facts_core(plan, normalized_input)?;
+    Ok(BorrowedInputCommandFacts {
+        plan_hash: plan.plan_hash(),
+        normalized_input,
+        core,
+    })
 }
 
 /// Derives all pre-admission locality facts from one checked plan and input.
@@ -162,9 +283,29 @@ pub fn derive_input_command_facts(
     plan: &CommandPlan,
     normalized_input: CanonicalRecord,
 ) -> Result<InputDerivedCommandFacts, EvaluationError> {
-    validate_normalized_input(plan, &normalized_input)?;
+    let core = derive_target_facts_core(plan, &normalized_input)?;
+    Ok(InputDerivedCommandFacts(CommandTargetFacts {
+        selection_prefix_values: core.selection_prefix_values,
+        plan_hash: plan.plan_hash(),
+        normalized_input,
+        partition_key: core.partition_key,
+        declared_conflict_keys: core.declared_conflict_keys,
+        binding_entity_keys: core.binding_entity_keys,
+        binding_plan_indices: core.binding_plan_indices,
+        binding_element_ordinals: core.binding_element_ordinals,
+        root_validation_entity_keys: core.root_validation_entity_keys,
+        root_validation_plan_indices: core.root_validation_plan_indices,
+        root_validation_element_ordinals: core.root_validation_element_ordinals,
+    }))
+}
 
-    let collection_elements = collection_elements(plan, &normalized_input)?;
+fn derive_target_facts_core(
+    plan: &CommandPlan,
+    normalized_input: &CanonicalRecord,
+) -> Result<DerivedTargetFactsCore, EvaluationError> {
+    validate_normalized_input(plan, normalized_input)?;
+
+    let collection_elements = collection_elements(plan, normalized_input)?;
     let (
         partition_key,
         declared_conflict_keys,
@@ -179,7 +320,7 @@ pub fn derive_input_command_facts(
         let mut evaluator = ExpressionEvaluator::new(plan.expressions());
         let evaluate_partition = |evaluator: &mut ExpressionEvaluator<'_>, element| {
             let values = NormalizedInputValues {
-                input: &normalized_input,
+                input: normalized_input,
                 element,
                 selected_placeholders: &[],
             };
@@ -212,7 +353,7 @@ pub fn derive_input_command_facts(
         );
         for element in conflict_elements {
             let values = NormalizedInputValues {
-                input: &normalized_input,
+                input: normalized_input,
                 element,
                 selected_placeholders: &selected_placeholders,
             };
@@ -266,7 +407,7 @@ pub fn derive_input_command_facts(
             };
             for (ordinal, element) in elements {
                 let values = NormalizedInputValues {
-                    input: &normalized_input,
+                    input: normalized_input,
                     element,
                     selected_placeholders: &[],
                 };
@@ -317,7 +458,7 @@ pub fn derive_input_command_facts(
             };
             for (ordinal, element) in elements {
                 let values = NormalizedInputValues {
-                    input: &normalized_input,
+                    input: normalized_input,
                     element,
                     selected_placeholders: &[],
                 };
@@ -348,7 +489,7 @@ pub fn derive_input_command_facts(
         .indexed_selection()
         .map(|(_, selection)| {
             let values = NormalizedInputValues {
-                input: &normalized_input,
+                input: normalized_input,
                 element: None,
                 selected_placeholders: &[],
             };
@@ -361,10 +502,8 @@ pub fn derive_input_command_facts(
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
-    Ok(InputDerivedCommandFacts(CommandTargetFacts {
+    Ok(DerivedTargetFactsCore {
         selection_prefix_values,
-        plan_hash: plan.plan_hash(),
-        normalized_input,
         partition_key,
         declared_conflict_keys,
         binding_entity_keys,
@@ -373,7 +512,7 @@ pub fn derive_input_command_facts(
         root_validation_entity_keys,
         root_validation_plan_indices,
         root_validation_element_ordinals,
-    }))
+    })
 }
 
 fn collection_elements<'a>(
@@ -486,11 +625,15 @@ struct NormalizedInputValues<'input> {
 
 impl ExpressionValueSource for NormalizedInputValues<'_> {
     fn input_field(&self, field: riffdb_types::FieldId) -> Option<CanonicalValue> {
+        self.input_field_ref(field).cloned()
+    }
+
+    fn input_field_ref(&self, field: riffdb_types::FieldId) -> Option<&CanonicalValue> {
         self.input
             .fields()
             .binary_search_by_key(&field, |(candidate, _)| *candidate)
             .ok()
-            .map(|index| self.input.fields()[index].1.clone())
+            .map(|index| &self.input.fields()[index].1)
     }
 
     fn bound_field(
@@ -498,10 +641,18 @@ impl ExpressionValueSource for NormalizedInputValues<'_> {
         binding: riffdb_contract_ir::BindingId,
         field: riffdb_types::FieldId,
     ) -> Option<CanonicalValue> {
+        self.bound_field_ref(binding, field).cloned()
+    }
+
+    fn bound_field_ref(
+        &self,
+        binding: riffdb_contract_ir::BindingId,
+        field: riffdb_types::FieldId,
+    ) -> Option<&CanonicalValue> {
         self.selected_placeholders
             .iter()
             .find_map(|(candidate_binding, candidate_field, value)| {
-                (*candidate_binding == binding && *candidate_field == field).then(|| value.clone())
+                (*candidate_binding == binding && *candidate_field == field).then_some(value)
             })
     }
 
@@ -509,7 +660,18 @@ impl ExpressionValueSource for NormalizedInputValues<'_> {
         self.element.cloned()
     }
 
+    fn collection_element_ref(&self) -> Option<&CanonicalValue> {
+        self.element
+    }
+
     fn collection_element_field(&self, field: riffdb_types::FieldId) -> Option<CanonicalValue> {
+        self.collection_element_field_ref(field).cloned()
+    }
+
+    fn collection_element_field_ref(
+        &self,
+        field: riffdb_types::FieldId,
+    ) -> Option<&CanonicalValue> {
         let CanonicalValue::Record(record) = self.element? else {
             return None;
         };
@@ -517,8 +679,32 @@ impl ExpressionValueSource for NormalizedInputValues<'_> {
             .fields()
             .binary_search_by_key(&field, |(candidate, _)| *candidate)
             .ok()
-            .map(|index| record.fields()[index].1.clone())
+            .map(|index| &record.fields()[index].1)
     }
+
+    fn values_prevalidated(&self) -> bool {
+        true
+    }
+}
+
+/// Resolves selected targets from a snapshot's canonical entity key without
+/// cloning the caller's normalized input.
+pub fn resolve_selected_command_targets_ref<'input>(
+    plan: &CommandPlan,
+    schema: &riffdb_contract_ir::SchemaIr,
+    input: &BorrowedInputCommandFacts<'input>,
+    selected: Option<&EntityKey>,
+) -> Result<BorrowedInputCommandFacts<'input>, EvaluationError> {
+    if !input.matches_command(plan, input.normalized_input) {
+        return Err(EvaluationError::Integrity);
+    }
+    let mut core = input.core.duplicate();
+    resolve_selected_targets_core(plan, schema, input.normalized_input, selected, &mut core)?;
+    Ok(BorrowedInputCommandFacts {
+        plan_hash: input.plan_hash,
+        normalized_input: input.normalized_input,
+        core,
+    })
 }
 
 /// Resolves selected targets from a snapshot's canonical entity key. No input,
@@ -533,10 +719,43 @@ pub fn resolve_selected_command_targets(
     if !input.matches_command(plan, &input.normalized_input) {
         return Err(EvaluationError::Integrity);
     }
+    let mut core = DerivedTargetFactsCore {
+        partition_key: input.0.partition_key.clone(),
+        declared_conflict_keys: input.0.declared_conflict_keys.clone(),
+        binding_entity_keys: input.0.binding_entity_keys.clone(),
+        binding_plan_indices: input.0.binding_plan_indices.clone(),
+        binding_element_ordinals: input.0.binding_element_ordinals.clone(),
+        root_validation_entity_keys: input.0.root_validation_entity_keys.clone(),
+        root_validation_plan_indices: input.0.root_validation_plan_indices.clone(),
+        root_validation_element_ordinals: input.0.root_validation_element_ordinals.clone(),
+        selection_prefix_values: input.0.selection_prefix_values.clone(),
+    };
+    resolve_selected_targets_core(plan, schema, &input.normalized_input, selected, &mut core)?;
+    Ok(CommandTargetFacts {
+        plan_hash: input.0.plan_hash,
+        normalized_input: input.0.normalized_input.clone(),
+        partition_key: core.partition_key,
+        declared_conflict_keys: core.declared_conflict_keys,
+        binding_entity_keys: core.binding_entity_keys,
+        binding_plan_indices: core.binding_plan_indices,
+        binding_element_ordinals: core.binding_element_ordinals,
+        root_validation_entity_keys: core.root_validation_entity_keys,
+        root_validation_plan_indices: core.root_validation_plan_indices,
+        root_validation_element_ordinals: core.root_validation_element_ordinals,
+        selection_prefix_values: core.selection_prefix_values,
+    })
+}
+
+fn resolve_selected_targets_core(
+    plan: &CommandPlan,
+    schema: &riffdb_contract_ir::SchemaIr,
+    normalized_input: &CanonicalRecord,
+    selected: Option<&EntityKey>,
+    resolved: &mut DerivedTargetFactsCore,
+) -> Result<(), EvaluationError> {
     let (binding, selection) = plan.indexed_selection().ok_or(EvaluationError::Integrity)?;
-    let mut resolved = input.0.clone();
     let Some(key) = selected else {
-        return Ok(resolved);
+        return Ok(());
     };
     let entity = schema
         .entity(binding.entity_type())
@@ -547,7 +766,7 @@ pub fn resolve_selected_command_targets(
         .map_err(|_| EvaluationError::Integrity)?;
     let values = SelectedKeyValues {
         input: NormalizedInputValues {
-            input: &input.normalized_input,
+            input: normalized_input,
             element: None,
             selected_placeholders: &[],
         },
@@ -623,7 +842,7 @@ pub fn resolve_selected_command_targets(
             .root_validation_element_ordinals
             .insert(index, None);
     }
-    Ok(resolved)
+    Ok(())
 }
 
 struct SelectedKeyValues<'a> {
@@ -636,11 +855,24 @@ impl ExpressionValueSource for SelectedKeyValues<'_> {
     fn input_field(&self, field: riffdb_types::FieldId) -> Option<CanonicalValue> {
         self.input.input_field(field)
     }
+
+    fn input_field_ref(&self, field: riffdb_types::FieldId) -> Option<&CanonicalValue> {
+        self.input.input_field_ref(field)
+    }
+
     fn bound_field(
         &self,
         binding: riffdb_contract_ir::BindingId,
         field: riffdb_types::FieldId,
     ) -> Option<CanonicalValue> {
+        self.bound_field_ref(binding, field).cloned()
+    }
+
+    fn bound_field_ref(
+        &self,
+        binding: riffdb_contract_ir::BindingId,
+        field: riffdb_types::FieldId,
+    ) -> Option<&CanonicalValue> {
         if binding != self.binding {
             return None;
         }
@@ -648,6 +880,9 @@ impl ExpressionValueSource for SelectedKeyValues<'_> {
             .iter()
             .position(|id| *id == field)
             .and_then(|position| self.components.get(position))
-            .cloned()
+    }
+
+    fn values_prevalidated(&self) -> bool {
+        true
     }
 }

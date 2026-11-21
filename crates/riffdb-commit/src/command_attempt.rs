@@ -169,12 +169,14 @@ impl PendingCommandAttempts {
         }
     }
 
-    pub(crate) fn idempotency_footprint(
-        &self,
-    ) -> riffdb_idempotency::IdempotencyPipelineFootprintV1 {
-        riffdb_idempotency::IdempotencyPipelineFootprintV1::from_lookup_candidates(
-            self.lookup_candidates.clone(),
-        )
+    pub(crate) fn idempotency_candidates(&self) -> &[riffdb_storage_api::IdempotencyIdentity] {
+        self.lookup_candidates.as_slice()
+    }
+
+    /// Pre-checks caller cancellation and deadline before acquiring group leases
+    /// so an already-cancelled caller does not disturb healthy peers.
+    pub(crate) fn check_request_control_before_attempt(&self) -> Result<(), CommandAttemptError> {
+        check_request_control(self.core.deadline, &self.core.cancellation)
     }
 
     pub(crate) fn raw_conflict_keys(&self) -> &[ConflictKey] {
@@ -332,6 +334,14 @@ impl EvaluatedCommandAttempt {
         drop(snapshot);
         drop(lease);
         state
+    }
+
+    /// Releases an innocent peer's completed, uncommitted evaluation back to
+    /// pending after a peer-induced group rollback without consuming one of
+    /// this command's retry attempts.
+    pub(super) fn into_pending_uncounted_after_peer_rollback(mut self) -> PendingCommandAttempts {
+        self.state.core.completed_attempts = self.state.core.completed_attempts.saturating_sub(1);
+        self.into_pending_without_commit()
     }
 
     /// Rechecks advisory request control at the final pre-transaction safe point.

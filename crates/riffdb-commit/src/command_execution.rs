@@ -1295,14 +1295,14 @@ where
     let (groups, conflict_key_splits, exact_access_splits, commutative_shared_groups) =
         partition_pending_fifo_by_compatibility(pending);
     let pending_count = groups.iter().map(|group| group.items.len()).sum::<usize>();
-    let mut serial_identities = Vec::new();
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "IdempotencyIdentity Ord/Eq ignores OwnedCapacityTextV1 accounting mutex"
+    )]
+    let mut serial_identities = std::collections::BTreeSet::new();
     let serial_members_eligible = groups.iter().all(|group| {
         group.items.iter().all(|(_, state)| {
-            let identity = state.idempotency_identity();
-            let unique = !serial_identities.iter().any(|prior| prior == identity);
-            if unique {
-                serial_identities.push(identity.clone());
-            }
+            let unique = serial_identities.insert(state.idempotency_identity());
             let frontier_eligible = match evaluation_frontier {
                 CommandEvaluationFrontier::Published => state.serial_micro_batch_eligible(),
                 CommandEvaluationFrontier::WriterPrivate => state.has_audited_lifecycle(),
@@ -1630,7 +1630,7 @@ struct CompatibleCommandGroup {
     keys: std::collections::BTreeSet<riffdb_types::ConflictKey>,
     reads: std::collections::BTreeSet<EntityTarget>,
     writes: std::collections::BTreeSet<EntityTarget>,
-    idempotency_footprints: Vec<riffdb_idempotency::IdempotencyPipelineFootprintV1>,
+    idempotency_identities: std::collections::BTreeSet<riffdb_storage_api::IdempotencyIdentity>,
     all_commutative_child_appends: bool,
     shared_conflict_lease: bool,
 }
@@ -1645,17 +1645,18 @@ pub(super) struct DeferredPipelineFootprint {
     keys: std::collections::BTreeSet<riffdb_types::ConflictKey>,
     reads: std::collections::BTreeSet<EntityTarget>,
     writes: std::collections::BTreeSet<EntityTarget>,
-    idempotency_footprints: Vec<riffdb_idempotency::IdempotencyPipelineFootprintV1>,
+    idempotency_identities: std::collections::BTreeSet<riffdb_storage_api::IdempotencyIdentity>,
 }
 
 impl DeferredPipelineFootprint {
     pub(super) fn shares_idempotency_identity(&self, other: &Self) -> bool {
-        self.idempotency_footprints.iter().any(|left| {
-            other
-                .idempotency_footprints
-                .iter()
-                .any(|right| left.overlaps(right))
-        })
+        let (smaller, larger) =
+            if self.idempotency_identities.len() <= other.idempotency_identities.len() {
+                (&self.idempotency_identities, &other.idempotency_identities)
+            } else {
+                (&other.idempotency_identities, &self.idempotency_identities)
+            };
+        smaller.iter().any(|identity| larger.contains(identity))
     }
 
     #[cfg(test)]
@@ -1678,22 +1679,23 @@ pub(super) fn command_group_deferred_pipeline_footprint<'a>(
         keys: std::collections::BTreeSet::new(),
         reads: std::collections::BTreeSet::new(),
         writes: std::collections::BTreeSet::new(),
-        idempotency_footprints: Vec::new(),
+        idempotency_identities: std::collections::BTreeSet::new(),
     };
     let mut count = 0_usize;
     for preparation in preparations {
         count += 1;
         let candidate = preparation.deferred_pipeline_compatibility()?;
-        if footprint
-            .idempotency_footprints
+        if candidate
+            .idempotency_footprint
+            .candidates()
             .iter()
-            .any(|existing| existing.overlaps(&candidate.idempotency_footprint))
+            .any(|identity| footprint.idempotency_identities.contains(identity))
         {
             return None;
         }
         footprint
-            .idempotency_footprints
-            .push(candidate.idempotency_footprint);
+            .idempotency_identities
+            .extend(candidate.idempotency_footprint.candidates().iter().cloned());
         footprint.keys.extend(candidate.conflict_keys);
         for (mode, target) in candidate.binding_accesses {
             match mode {
@@ -1720,7 +1722,7 @@ impl Default for CompatibleCommandGroup {
             keys: std::collections::BTreeSet::new(),
             reads: std::collections::BTreeSet::new(),
             writes: std::collections::BTreeSet::new(),
-            idempotency_footprints: Vec::new(),
+            idempotency_identities: std::collections::BTreeSet::new(),
             all_commutative_child_appends: true,
             shared_conflict_lease: false,
         }
@@ -1738,30 +1740,68 @@ impl CompatibleCommandGroup {
         if state.has_indexed_selection() {
             return Err(CompatibilityFailure::ExactAccess);
         }
-        let mut reads = std::collections::BTreeSet::new();
-        let mut writes = std::collections::BTreeSet::new();
+        let candidates = state.idempotency_candidates();
+        if candidates
+            .iter()
+            .any(|identity| self.idempotency_identities.contains(identity))
+        {
+            return Err(CompatibilityFailure::ExactAccess);
+        }
+        let conflict_keys = state.raw_conflict_keys();
+        let is_commutative_child_append = state.commutative_child_append_proof().is_some();
+        let shares_conflict_key = conflict_keys.iter().any(|key| self.keys.contains(key));
+        if !shared_conflict_membership_is_compatible(
+            self.all_commutative_child_appends,
+            self.shared_conflict_lease,
+            shares_conflict_key,
+            is_commutative_child_append,
+        ) {
+            return Err(CompatibilityFailure::ConflictKey);
+        }
+        for (mode, target) in state.binding_accesses() {
+            let compatible = match mode {
+                riffdb_contract_ir::BindingMode::Read => !self.writes.contains(target),
+                riffdb_contract_ir::BindingMode::Mutate
+                | riffdb_contract_ir::BindingMode::Create
+                | riffdb_contract_ir::BindingMode::InitOrMutate
+                | riffdb_contract_ir::BindingMode::ObserveOrInitialize
+                | riffdb_contract_ir::BindingMode::Delete => {
+                    !self.writes.contains(target) && !self.reads.contains(target)
+                }
+            };
+            if !compatible {
+                return Err(CompatibilityFailure::ExactAccess);
+            }
+        }
+        if state
+            .root_validation_targets()
+            .iter()
+            .any(|target| self.writes.contains(target))
+        {
+            return Err(CompatibilityFailure::ExactAccess);
+        }
+        self.keys.extend(conflict_keys.iter().cloned());
         for (mode, target) in state.binding_accesses() {
             match mode {
                 riffdb_contract_ir::BindingMode::Read => {
-                    reads.insert(target.clone());
+                    self.reads.insert(target.clone());
                 }
                 riffdb_contract_ir::BindingMode::Mutate
                 | riffdb_contract_ir::BindingMode::Create
                 | riffdb_contract_ir::BindingMode::InitOrMutate
                 | riffdb_contract_ir::BindingMode::ObserveOrInitialize
                 | riffdb_contract_ir::BindingMode::Delete => {
-                    writes.insert(target.clone());
+                    self.writes.insert(target.clone());
                 }
             }
         }
-        reads.extend(state.root_validation_targets().iter().cloned());
-        self.try_insert_accesses(
-            state.raw_conflict_keys(),
-            reads,
-            writes,
-            state.idempotency_footprint(),
-            state.commutative_child_append_proof().is_some(),
-        )
+        self.reads
+            .extend(state.root_validation_targets().iter().cloned());
+        self.idempotency_identities
+            .extend(candidates.iter().cloned());
+        self.all_commutative_child_appends &= is_commutative_child_append;
+        self.shared_conflict_lease |= shares_conflict_key;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1795,6 +1835,7 @@ impl CompatibleCommandGroup {
         )
     }
 
+    #[cfg(test)]
     fn try_insert_accesses(
         &mut self,
         conflict_keys: &[riffdb_types::ConflictKey],
@@ -1803,10 +1844,10 @@ impl CompatibleCommandGroup {
         idempotency_footprint: riffdb_idempotency::IdempotencyPipelineFootprintV1,
         is_commutative_child_append: bool,
     ) -> Result<(), CompatibilityFailure> {
-        if self
-            .idempotency_footprints
+        if idempotency_footprint
+            .candidates()
             .iter()
-            .any(|existing| existing.overlaps(&idempotency_footprint))
+            .any(|identity| self.idempotency_identities.contains(identity))
         {
             return Err(CompatibilityFailure::ExactAccess);
         }
@@ -1828,7 +1869,8 @@ impl CompatibleCommandGroup {
         self.keys.extend(conflict_keys.iter().cloned());
         self.reads.extend(reads);
         self.writes.extend(writes);
-        self.idempotency_footprints.push(idempotency_footprint);
+        self.idempotency_identities
+            .extend(idempotency_footprint.candidates().iter().cloned());
         self.all_commutative_child_appends &= is_commutative_child_append;
         self.shared_conflict_lease |= shares_conflict_key;
         Ok(())
@@ -1978,7 +2020,11 @@ fn take_compatible_acquired_wave(
     acquired: &mut std::collections::VecDeque<(usize, AcquiredCommandAttempt)>,
 ) -> std::collections::VecDeque<(usize, AcquiredCommandAttempt)> {
     let mut wave = std::collections::VecDeque::new();
-    let mut identities = Vec::new();
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "IdempotencyIdentity Ord/Eq ignores OwnedCapacityTextV1 accounting mutex"
+    )]
+    let mut identities = std::collections::BTreeSet::new();
     let mut prior_reads = std::collections::BTreeSet::new();
     let mut prior_writes = std::collections::BTreeSet::new();
     while let Some((_, attempt)) = acquired.front() {
@@ -1987,51 +2033,63 @@ fn take_compatible_acquired_wave(
             break;
         }
         let identity = state.idempotency_identity();
-        if identities.iter().any(|prior| prior == identity) {
+        if identities.contains(identity) {
             break;
         }
-        let mut reads = std::collections::BTreeSet::new();
-        let mut writes = std::collections::BTreeSet::new();
+        let accesses_compatible = state.binding_accesses().all(|(mode, target)| match mode {
+            riffdb_contract_ir::BindingMode::Read => !prior_writes.contains(target),
+            riffdb_contract_ir::BindingMode::Mutate
+            | riffdb_contract_ir::BindingMode::Create
+            | riffdb_contract_ir::BindingMode::InitOrMutate
+            | riffdb_contract_ir::BindingMode::ObserveOrInitialize
+            | riffdb_contract_ir::BindingMode::Delete => {
+                !prior_writes.contains(target) && !prior_reads.contains(target)
+            }
+        }) && state
+            .root_validation_targets()
+            .iter()
+            .all(|target| !prior_writes.contains(target));
+        if !accesses_compatible {
+            break;
+        }
+        identities.insert(identity.clone());
         for (mode, target) in state.binding_accesses() {
             match mode {
                 riffdb_contract_ir::BindingMode::Read => {
-                    reads.insert(target.clone());
+                    prior_reads.insert(target.clone());
                 }
                 riffdb_contract_ir::BindingMode::Mutate
                 | riffdb_contract_ir::BindingMode::Create
                 | riffdb_contract_ir::BindingMode::InitOrMutate
                 | riffdb_contract_ir::BindingMode::ObserveOrInitialize
                 | riffdb_contract_ir::BindingMode::Delete => {
-                    writes.insert(target.clone());
+                    prior_writes.insert(target.clone());
                 }
             }
         }
-        reads.extend(state.root_validation_targets().iter().cloned());
-        if !exact_accesses_are_compatible(&prior_reads, &prior_writes, &reads, &writes) {
-            break;
-        }
-        identities.push(identity.clone());
-        prior_reads.extend(reads);
-        prior_writes.extend(writes);
+        prior_reads.extend(state.root_validation_targets().iter().cloned());
         wave.push_back(acquired.pop_front().expect("front checked"));
     }
     wave
 }
 
 fn pending_group_can_stage_detached(pending: &[(usize, PendingCommandAttempts)]) -> bool {
-    let mut identities = Vec::with_capacity(pending.len());
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "IdempotencyIdentity Ord/Eq ignores OwnedCapacityTextV1 accounting mutex"
+    )]
+    let mut identities = std::collections::BTreeSet::new();
     pending.iter().all(|(_, state)| {
-        let identity = state.idempotency_identity();
-        let unique = !identities.iter().any(|prior| prior == identity);
-        if unique {
-            identities.push(identity.clone());
-        }
-        unique && state.can_stage_detached()
+        state.can_stage_detached() && identities.insert(state.idempotency_identity())
     })
 }
 
 enum ParallelEvaluationPreparation {
-    Ready(Vec<(usize, EvaluatedCommandAttempt)>),
+    Ready {
+        evaluated: Vec<(usize, EvaluatedCommandAttempt)>,
+        completed: Vec<(usize, Result<CommandExecutionResult, CommandExecutionError>)>,
+        retry: Vec<(usize, PendingCommandAttempts)>,
+    },
     Complete(Vec<(usize, Result<CommandExecutionResult, CommandExecutionError>)>),
 }
 
@@ -2553,8 +2611,8 @@ where
         .iter()
         .all(|result| matches!(result, Ok(CommandAttemptResolution::Evaluated(_))))
     {
-        return ParallelEvaluationPreparation::Ready(
-            indices
+        return ParallelEvaluationPreparation::Ready {
+            evaluated: indices
                 .into_iter()
                 .zip(evaluated)
                 .filter_map(|(index, result)| match result {
@@ -2562,40 +2620,32 @@ where
                     _ => None,
                 })
                 .collect(),
-        );
+            completed: Vec::new(),
+            retry: Vec::new(),
+        };
     }
 
-    let rollback_reason = if evaluated
+    let has_integrity = evaluated
         .iter()
-        .any(|result| matches!(result, Err(CommandAttemptError::Integrity)))
-    {
-        Some(crate::PreparedEpochRollbackReason::ProofMismatch)
-    } else if evaluated
+        .any(|result| matches!(result, Err(CommandAttemptError::Integrity)));
+    let has_panic = evaluated
         .iter()
-        .any(|result| matches!(result, Err(CommandAttemptError::EvaluationPanicked)))
-    {
-        Some(crate::PreparedEpochRollbackReason::WorkerFailure)
-    } else if evaluated.iter().any(|result| {
+        .any(|result| matches!(result, Err(CommandAttemptError::EvaluationPanicked)));
+    let has_cancelled = evaluated.iter().any(|result| {
         matches!(
             result,
             Err(CommandAttemptError::Cancelled | CommandAttemptError::DeadlineExceeded)
         )
-    }) {
-        Some(crate::PreparedEpochRollbackReason::Cancelled)
-    } else {
-        None
-    };
-    if let Some(reason) = rollback_reason {
-        telemetry.record(CommitTelemetryEvent::PreparedEpochRolledBack { reason });
-    }
+    });
 
+    let mut ready = Vec::new();
     let mut completed = Vec::new();
-    let mut fallback = Vec::new();
+    let mut retry = Vec::new();
     let mut terminal_state = None;
     for (index, result) in indices.into_iter().zip(evaluated) {
         match result {
             Ok(CommandAttemptResolution::Evaluated(attempt)) => {
-                fallback.push((index, attempt.into_pending_without_commit()));
+                ready.push((index, attempt));
             }
             Ok(resolution) => {
                 let continuation = continuation_from_attempt_resolution(
@@ -2606,8 +2656,8 @@ where
                     resolution,
                 );
                 match continuation {
-                    CommandDriverContinuation::Retry(retry) => {
-                        fallback.push((index, *retry));
+                    CommandDriverContinuation::Retry(state) => {
+                        retry.push((index, *state));
                     }
                     continuation => {
                         terminal_state =
@@ -2623,12 +2673,43 @@ where
             }
         }
     }
+
     if let Some(terminal_state) = terminal_state {
-        completed.extend(fallback.into_iter().map(|(index, state)| {
+        let rollback_reason = if has_integrity {
+            Some(crate::PreparedEpochRollbackReason::ProofMismatch)
+        } else if has_panic {
+            Some(crate::PreparedEpochRollbackReason::WorkerFailure)
+        } else if has_cancelled {
+            Some(crate::PreparedEpochRollbackReason::Cancelled)
+        } else {
+            None
+        };
+        if let Some(reason) = rollback_reason {
+            telemetry.record(CommitTelemetryEvent::PreparedEpochRolledBack { reason });
+        }
+        completed.extend(ready.into_iter().map(|(index, attempt)| {
+            drop(attempt);
+            (index, Err(group_peer_error(terminal_state)))
+        }));
+        completed.extend(retry.into_iter().map(|(index, state)| {
             drop(state);
             (index, Err(group_peer_error(terminal_state)))
         }));
-    } else {
+        return ParallelEvaluationPreparation::Complete(completed);
+    }
+
+    if has_integrity || has_panic {
+        let reason = if has_integrity {
+            crate::PreparedEpochRollbackReason::ProofMismatch
+        } else {
+            crate::PreparedEpochRollbackReason::WorkerFailure
+        };
+        telemetry.record(CommitTelemetryEvent::PreparedEpochRolledBack { reason });
+        let mut fallback = ready
+            .into_iter()
+            .map(|(index, attempt)| (index, attempt.into_pending_uncounted_after_peer_rollback()))
+            .collect::<Vec<_>>();
+        fallback.extend(retry);
         completed.extend(
             drive_pending_items(
                 port,
@@ -2639,6 +2720,31 @@ where
                 lifecycle,
                 telemetry,
                 fallback,
+            )
+            .await,
+        );
+        return ParallelEvaluationPreparation::Complete(completed);
+    }
+
+    if !ready.is_empty() {
+        return ParallelEvaluationPreparation::Ready {
+            evaluated: ready,
+            completed,
+            retry,
+        };
+    }
+
+    if !retry.is_empty() {
+        completed.extend(
+            drive_pending_items(
+                port,
+                conflicts,
+                administration_clock,
+                provenance,
+                durability,
+                lifecycle,
+                telemetry,
+                retry,
             )
             .await,
         );
@@ -4523,6 +4629,21 @@ where
         CommandCandidateSequenceAssigned<Prior = FirstStagedBatch<P>, Staged = FirstStagedBatch<P>>,
 {
     let evaluation_started = Instant::now();
+    let mut completed = Vec::new();
+    let mut live_pending = Vec::with_capacity(pending.len());
+    for (index, state) in pending {
+        match state.check_request_control_before_attempt() {
+            Ok(()) => live_pending.push((index, state)),
+            Err(error) => {
+                let error = command_attempt_failure(error, lifecycle);
+                completed.push((index, Err(error)));
+            }
+        }
+    }
+    if live_pending.is_empty() {
+        return completed.into();
+    }
+    let pending = live_pending;
     let evaluation_pool = evaluation_pool.filter(|_| {
         !pending
             .iter()
@@ -4533,7 +4654,7 @@ where
     let mut pending = std::collections::VecDeque::from(pending);
     let mut retained_group = std::collections::VecDeque::new();
     let mut evaluated = Vec::with_capacity(pending.len());
-    let mut completed = Vec::new();
+    let mut carry_over: Vec<(usize, PendingCommandAttempts)> = Vec::new();
     if let Some(pool) = evaluation_pool {
         let owned_pending = pending.into_iter().collect();
         match prepare_parallel_compatible_group(
@@ -4550,8 +4671,19 @@ where
         )
         .await
         {
-            ParallelEvaluationPreparation::Ready(prepared) => evaluated = prepared,
-            ParallelEvaluationPreparation::Complete(completed) => return completed.into(),
+            ParallelEvaluationPreparation::Ready {
+                evaluated: prepared,
+                completed: pre_completed,
+                retry: pre_retry,
+            } => {
+                evaluated = prepared;
+                completed.extend(pre_completed);
+                carry_over.extend(pre_retry);
+            }
+            ParallelEvaluationPreparation::Complete(pre_completed) => {
+                completed.extend(pre_completed);
+                return completed.into();
+            }
         }
         pending = std::collections::VecDeque::new();
     } else if shared_conflict_lease {
@@ -4560,18 +4692,20 @@ where
         match acquire_commutative_command_group(states, conflicts).await {
             Ok(acquired) => retained_group = indices.into_iter().zip(acquired).collect(),
             Err((states, _error)) => {
-                return drive_pending_items(
-                    port,
-                    conflicts,
-                    administration_clock,
-                    provenance,
-                    durability,
-                    lifecycle,
-                    telemetry,
-                    indices.into_iter().zip(states).collect(),
-                )
-                .await
-                .into();
+                completed.extend(
+                    drive_pending_items(
+                        port,
+                        conflicts,
+                        administration_clock,
+                        provenance,
+                        durability,
+                        lifecycle,
+                        telemetry,
+                        indices.into_iter().zip(states).collect(),
+                    )
+                    .await,
+                );
+                return completed.into();
             }
         }
     }
@@ -4604,11 +4738,66 @@ where
                     resolution,
                 );
                 if let CommandDriverContinuation::Retry(retry) = continuation {
+                    carry_over.push((index, *retry));
+                    continue;
+                }
+                let terminal_state = group_peer_terminal(&continuation);
+                completed.push((index, terminal_continuation(continuation, lifecycle)));
+                if let Some(terminal_state) = terminal_state {
+                    completed.extend(evaluated.into_iter().map(|(index, attempt)| {
+                        drop(attempt);
+                        (index, Err(group_peer_error(terminal_state)))
+                    }));
+                    completed.extend(carry_over.into_iter().map(|(index, state)| {
+                        drop(state);
+                        (index, Err(group_peer_error(terminal_state)))
+                    }));
+                    completed.extend(pending.into_iter().map(|(index, state)| {
+                        drop(state);
+                        (index, Err(group_peer_error(terminal_state)))
+                    }));
+                    completed.extend(retained_group.into_iter().map(|(index, attempt)| {
+                        drop(attempt);
+                        (index, Err(group_peer_error(terminal_state)))
+                    }));
+                    return completed.into();
+                }
+            }
+            Err(error) => {
+                let group_fault = matches!(
+                    error,
+                    CommandAttemptError::Integrity | CommandAttemptError::EvaluationPanicked
+                );
+                let error = command_attempt_failure(error, lifecycle);
+                let terminal_state = group_peer_terminal_error(&error);
+                completed.push((index, Err(error)));
+                if let Some(terminal_state) = terminal_state {
+                    completed.extend(evaluated.into_iter().map(|(index, attempt)| {
+                        drop(attempt);
+                        (index, Err(group_peer_error(terminal_state)))
+                    }));
+                    completed.extend(carry_over.into_iter().map(|(index, state)| {
+                        drop(state);
+                        (index, Err(group_peer_error(terminal_state)))
+                    }));
+                    completed.extend(pending.into_iter().map(|(index, state)| {
+                        drop(state);
+                        (index, Err(group_peer_error(terminal_state)))
+                    }));
+                    completed.extend(retained_group.into_iter().map(|(index, attempt)| {
+                        drop(attempt);
+                        (index, Err(group_peer_error(terminal_state)))
+                    }));
+                    return completed.into();
+                }
+                if group_fault {
                     let mut fallback = evaluated
                         .into_iter()
-                        .map(|(index, attempt)| (index, attempt.into_pending_without_commit()))
+                        .map(|(index, attempt)| {
+                            (index, attempt.into_pending_uncounted_after_peer_rollback())
+                        })
                         .collect::<Vec<_>>();
-                    fallback.push((index, *retry));
+                    fallback.extend(carry_over);
                     fallback.extend(pending);
                     fallback.extend(retained_group.into_iter().map(|(index, attempt)| {
                         (index, attempt.into_pending_without_evaluation())
@@ -4628,96 +4817,30 @@ where
                     );
                     return completed.into();
                 }
-                let terminal_state = group_peer_terminal(&continuation);
-                completed.push((index, terminal_continuation(continuation, lifecycle)));
-                if let Some(terminal_state) = terminal_state {
-                    completed.extend(evaluated.into_iter().map(|(index, attempt)| {
-                        drop(attempt);
-                        (index, Err(group_peer_error(terminal_state)))
-                    }));
-                    completed.extend(pending.into_iter().map(|(index, state)| {
-                        drop(state);
-                        (index, Err(group_peer_error(terminal_state)))
-                    }));
-                    completed.extend(retained_group.into_iter().map(|(index, attempt)| {
-                        drop(attempt);
-                        (index, Err(group_peer_error(terminal_state)))
-                    }));
-                    return completed.into();
-                }
-                let mut fallback = evaluated
-                    .into_iter()
-                    .map(|(index, attempt)| (index, attempt.into_pending_without_commit()))
-                    .collect::<Vec<_>>();
-                fallback.extend(pending);
-                fallback.extend(
-                    retained_group
-                        .into_iter()
-                        .map(|(index, attempt)| (index, attempt.into_pending_without_evaluation())),
-                );
-                completed.extend(
-                    drive_pending_items(
-                        port,
-                        conflicts,
-                        administration_clock,
-                        provenance,
-                        durability,
-                        lifecycle,
-                        telemetry,
-                        fallback,
-                    )
-                    .await,
-                );
-                return completed.into();
-            }
-            Err(error) => {
-                let error = command_attempt_failure(error, lifecycle);
-                let terminal_state = group_peer_terminal_error(&error);
-                completed.push((index, Err(error)));
-                if let Some(terminal_state) = terminal_state {
-                    completed.extend(evaluated.into_iter().map(|(index, attempt)| {
-                        drop(attempt);
-                        (index, Err(group_peer_error(terminal_state)))
-                    }));
-                    completed.extend(pending.into_iter().map(|(index, state)| {
-                        drop(state);
-                        (index, Err(group_peer_error(terminal_state)))
-                    }));
-                    completed.extend(retained_group.into_iter().map(|(index, attempt)| {
-                        drop(attempt);
-                        (index, Err(group_peer_error(terminal_state)))
-                    }));
-                    return completed.into();
-                }
-                let mut fallback = evaluated
-                    .into_iter()
-                    .map(|(index, attempt)| (index, attempt.into_pending_without_commit()))
-                    .collect::<Vec<_>>();
-                fallback.extend(pending);
-                fallback.extend(
-                    retained_group
-                        .into_iter()
-                        .map(|(index, attempt)| (index, attempt.into_pending_without_evaluation())),
-                );
-                completed.extend(
-                    drive_pending_items(
-                        port,
-                        conflicts,
-                        administration_clock,
-                        provenance,
-                        durability,
-                        lifecycle,
-                        telemetry,
-                        fallback,
-                    )
-                    .await,
-                );
-                return completed.into();
             }
         }
     }
+    if evaluated.is_empty() {
+        if !carry_over.is_empty() {
+            completed.extend(
+                drive_pending_items(
+                    port,
+                    conflicts,
+                    administration_clock,
+                    provenance,
+                    durability,
+                    lifecycle,
+                    telemetry,
+                    carry_over,
+                )
+                .await,
+            );
+        }
+        return completed.into();
+    }
     if let Some(pool) = evaluation_pool
         && can_stage_detached
+        && carry_over.is_empty()
         && evaluated.len() > 1
     {
         let evaluation_elapsed = evaluation_started.elapsed();
@@ -4738,7 +4861,9 @@ where
                 completed.push((first_index, Err(storage_error(error, lifecycle))));
                 let fallback = evaluated
                     .into_iter()
-                    .map(|(index, attempt)| (index, attempt.into_pending_without_commit()))
+                    .map(|(index, attempt)| {
+                        (index, attempt.into_pending_uncounted_after_peer_rollback())
+                    })
                     .collect();
                 completed.extend(
                     drive_pending_items(
@@ -4756,7 +4881,7 @@ where
                 return completed.into();
             }
         };
-        return drive_detached_writer_private_group(
+        let outcome = drive_detached_writer_private_group(
             port,
             conflicts,
             administration_clock,
@@ -4772,6 +4897,22 @@ where
             std::collections::VecDeque::from(evaluated),
         )
         .await;
+        return match outcome {
+            IndexedCommandGroupDriveResult::Complete(rest) => {
+                completed.extend(rest);
+                IndexedCommandGroupDriveResult::Complete(completed)
+            }
+            IndexedCommandGroupDriveResult::Submitted {
+                completed: rest,
+                subgroup,
+            } => {
+                completed.extend(rest);
+                IndexedCommandGroupDriveResult::Submitted {
+                    completed,
+                    subgroup,
+                }
+            }
+        };
     }
     telemetry.record(CommitTelemetryEvent::CommandPipelineStageCompleted {
         stage: CommandPipelineStage::Evaluation,
@@ -4796,13 +4937,12 @@ where
     ) {
         Ok(staged) => staged,
         Err(CommandDriverContinuation::Retry(retry)) => {
-            let fallback = std::iter::once((first_index, *retry))
-                .chain(
-                    evaluated
-                        .into_iter()
-                        .map(|(index, attempt)| (index, attempt.into_pending_without_commit())),
-                )
-                .collect();
+            let mut fallback = std::iter::once((first_index, *retry))
+                .chain(evaluated.into_iter().map(|(index, attempt)| {
+                    (index, attempt.into_pending_uncounted_after_peer_rollback())
+                }))
+                .collect::<Vec<_>>();
+            fallback.extend(carry_over);
             completed.extend(
                 drive_pending_items(
                     port,
@@ -4826,12 +4966,19 @@ where
                     drop(attempt);
                     (index, Err(group_peer_error(terminal_state)))
                 }));
+                completed.extend(carry_over.into_iter().map(|(index, state)| {
+                    drop(state);
+                    (index, Err(group_peer_error(terminal_state)))
+                }));
                 return completed.into();
             }
-            let fallback = evaluated
+            let mut fallback = evaluated
                 .into_iter()
-                .map(|(index, attempt)| (index, attempt.into_pending_without_commit()))
-                .collect();
+                .map(|(index, attempt)| {
+                    (index, attempt.into_pending_uncounted_after_peer_rollback())
+                })
+                .collect::<Vec<_>>();
+            fallback.extend(carry_over);
             completed.extend(
                 drive_pending_items(
                     port,
@@ -4849,7 +4996,6 @@ where
         }
     };
     let mut staged_indices = vec![first_index];
-    let mut carry_over: Vec<(usize, PendingCommandAttempts)> = Vec::new();
 
     while let Some((index, attempt)) = evaluated.pop_front() {
         let (prior, entries, durability_mode) = staged.into_storage_and_entries();
@@ -4871,11 +5017,9 @@ where
             Ok(AppendEvaluatedOutcome::BatchFull { prior, retry }) => {
                 staged = CheckedStagedCommand::from_parts(prior, entries, durability_mode);
                 carry_over.push((index, *retry));
-                carry_over.extend(
-                    evaluated
-                        .into_iter()
-                        .map(|(index, attempt)| (index, attempt.into_pending_without_commit())),
-                );
+                carry_over.extend(evaluated.into_iter().map(|(index, attempt)| {
+                    (index, attempt.into_pending_uncounted_after_peer_rollback())
+                }));
                 break;
             }
             Err(CommandDriverContinuation::Retry(retry)) => {
@@ -4893,11 +5037,10 @@ where
                     }
                 };
                 fallback.push((index, *retry));
-                fallback.extend(
-                    evaluated
-                        .into_iter()
-                        .map(|(index, attempt)| (index, attempt.into_pending_without_commit())),
-                );
+                fallback.extend(evaluated.into_iter().map(|(index, attempt)| {
+                    (index, attempt.into_pending_uncounted_after_peer_rollback())
+                }));
+                fallback.extend(carry_over);
                 completed.extend(
                     drive_pending_items(
                         port,
@@ -4927,6 +5070,10 @@ where
                         drop(attempt);
                         (index, Err(group_peer_error(terminal_state)))
                     }));
+                    completed.extend(carry_over.into_iter().map(|(index, state)| {
+                        drop(state);
+                        (index, Err(group_peer_error(terminal_state)))
+                    }));
                     return completed.into();
                 }
                 let previous = entries
@@ -4941,11 +5088,10 @@ where
                         return completed.into();
                     }
                 };
-                fallback.extend(
-                    evaluated
-                        .into_iter()
-                        .map(|(index, attempt)| (index, attempt.into_pending_without_commit())),
-                );
+                fallback.extend(evaluated.into_iter().map(|(index, attempt)| {
+                    (index, attempt.into_pending_uncounted_after_peer_rollback())
+                }));
+                fallback.extend(carry_over);
                 completed.extend(
                     drive_pending_items(
                         port,
@@ -6636,7 +6782,7 @@ mod tests {
             keys: std::collections::BTreeSet::new(),
             reads,
             writes,
-            idempotency_footprints: Vec::new(),
+            idempotency_identities: std::collections::BTreeSet::new(),
         };
         let predecessor = footprint(
             std::collections::BTreeSet::from([first.clone()]),

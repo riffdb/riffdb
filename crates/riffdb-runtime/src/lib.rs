@@ -19,8 +19,8 @@ use riffdb_contract_ir::{
     WorkflowLeaseOperation,
 };
 use riffdb_invariant::{
-    EvaluationBatch, EvaluationError, ExpressionEvaluator, ExpressionValueSource,
-    InputDerivedCommandFacts, derive_input_command_facts,
+    BorrowedInputCommandFacts, EvaluationBatch, EvaluationError, ExpressionEvaluator,
+    ExpressionValueSource, derive_input_command_facts_ref,
 };
 use riffdb_storage_api::{
     DeclaredOutcome, DurableKeySchemaBindingV1, EmbeddingWriteIntentV1, EntityMutation,
@@ -1127,8 +1127,9 @@ fn execute_collection_decision_command(
         }
     }
     let facts =
-        derive_input_command_facts(plan, input.clone()).map_err(map_prepared_evaluation_error)?;
+        derive_input_command_facts_ref(plan, input).map_err(map_prepared_evaluation_error)?;
     validate_collection_decision_snapshot(plan, snapshot, context, &facts)?;
+    let slot_index = CollectionSlotIndex::build(&facts, elements.values().len())?;
     let delete_evidence = validate_collection_delete_evidence(
         bundle,
         plan,
@@ -1149,10 +1150,11 @@ fn execute_collection_decision_command(
     let mut evaluator = ExpressionEvaluator::new(plan.expressions());
     let mut records = vec![None; plan.bindings().len()];
     let mut roots = vec![None; plan.root_validation_reads().len()];
-    for (slot, observation) in snapshot.bindings().iter().enumerate() {
-        if facts.binding_element_ordinals().get(slot) != Some(&None) {
-            continue;
-        }
+    for &slot in slot_index.binding_slots(None)? {
+        let observation = snapshot
+            .bindings()
+            .get(slot)
+            .ok_or(ExecutionFault::Integrity)?;
         let index = facts.binding_plan_indices()[slot] as usize;
         let binding = plan
             .bindings()
@@ -1189,7 +1191,15 @@ fn execute_collection_decision_command(
             return finish_declared(plan, snapshot, budget, outcome, vec![], vec![], vec![]);
         }
     }
-    materialize_collection_roots(bundle, plan, snapshot, &facts, None, &mut roots)?;
+    materialize_collection_roots(
+        bundle,
+        plan,
+        snapshot,
+        &facts,
+        &slot_index,
+        None,
+        &mut roots,
+    )?;
 
     let mut mutations = Vec::new();
     let mut cascaded = false;
@@ -1219,6 +1229,7 @@ fn execute_collection_decision_command(
             context,
             budget,
             &facts,
+            &slot_index,
             &delete_evidence,
             &mut evaluator,
             &mut records,
@@ -1238,6 +1249,7 @@ fn execute_collection_decision_command(
             snapshot,
             context,
             &facts,
+            &slot_index,
             &mut evaluator,
             &mut records,
             &roots,
@@ -1253,10 +1265,11 @@ fn execute_collection_decision_command(
     for (element_index, element) in elements.values().iter().enumerate() {
         let ordinal = u16::try_from(element_index).map_err(|_| ExecutionFault::ResourceLimit)?;
         records[first_binding..binding_end].fill(None);
-        for (slot, observation) in snapshot.bindings().iter().enumerate() {
-            if facts.binding_element_ordinals().get(slot) != Some(&Some(ordinal)) {
-                continue;
-            }
+        for &slot in slot_index.binding_slots(Some(ordinal))? {
+            let observation = snapshot
+                .bindings()
+                .get(slot)
+                .ok_or(ExecutionFault::Integrity)?;
             let index = facts.binding_plan_indices()[slot] as usize;
             let binding = plan
                 .bindings()
@@ -1294,7 +1307,15 @@ fn execute_collection_decision_command(
                 return finish_declared(plan, snapshot, budget, outcome, vec![], vec![], vec![]);
             }
         }
-        materialize_collection_roots(bundle, plan, snapshot, &facts, Some(ordinal), &mut roots)?;
+        materialize_collection_roots(
+            bundle,
+            plan,
+            snapshot,
+            &facts,
+            &slot_index,
+            Some(ordinal),
+            &mut roots,
+        )?;
 
         let mut selected_local = BTreeSet::new();
         for decision in plan
@@ -1321,6 +1342,7 @@ fn execute_collection_decision_command(
                 context,
                 budget,
                 &facts,
+                &slot_index,
                 &delete_evidence,
                 &mut evaluator,
                 &mut records,
@@ -1340,6 +1362,7 @@ fn execute_collection_decision_command(
                 snapshot,
                 context,
                 &facts,
+                &slot_index,
                 &mut evaluator,
                 &mut records,
                 &roots,
@@ -1352,7 +1375,7 @@ fn execute_collection_decision_command(
             }
         }
         for binding_id in selected_local {
-            let slot = collection_binding_slot(&facts, binding_id, Some(ordinal))?;
+            let slot = slot_index.binding_slot(&facts, binding_id, Some(ordinal))?;
             let index = binding_id.get() as usize;
             cascaded |= append_collection_delete_children(
                 bundle,
@@ -1382,7 +1405,7 @@ fn execute_collection_decision_command(
 
     records[first_binding..binding_end].fill(None);
     for binding_id in selected_shared {
-        let slot = collection_binding_slot(&facts, binding_id, None)?;
+        let slot = slot_index.binding_slot(&facts, binding_id, None)?;
         let index = binding_id.get() as usize;
         cascaded |= append_collection_delete_children(
             bundle,
@@ -1447,7 +1470,7 @@ fn validate_collection_decision_snapshot(
     plan: &CommandPlan,
     snapshot: &ReadSnapshot,
     context: &TransactionContext,
-    facts: &InputDerivedCommandFacts,
+    facts: &BorrowedInputCommandFacts<'_>,
 ) -> Result<(), ExecutionFault> {
     if facts.partition_key() != context.partition_key()
         || facts.binding_entity_keys().len() != snapshot.bindings().len()
@@ -1491,33 +1514,103 @@ fn validate_collection_decision_snapshot(
     Ok(())
 }
 
-fn collection_binding_slot(
-    facts: &InputDerivedCommandFacts,
-    binding: BindingId,
-    ordinal: Option<u16>,
-) -> Result<usize, ExecutionFault> {
-    facts
-        .binding_plan_indices()
-        .iter()
-        .zip(facts.binding_element_ordinals())
-        .position(|(index, element)| {
-            *index as usize == binding.get() as usize && *element == ordinal
+struct CollectionSlotIndex {
+    shared_binding_slots: Vec<usize>,
+    element_binding_slots: Vec<Vec<usize>>,
+    shared_root_slots: Vec<usize>,
+    element_root_slots: Vec<Vec<usize>>,
+}
+
+impl CollectionSlotIndex {
+    fn build(
+        facts: &BorrowedInputCommandFacts<'_>,
+        element_count: usize,
+    ) -> Result<Self, ExecutionFault> {
+        let mut shared_binding_slots = Vec::new();
+        let mut element_binding_slots = vec![Vec::new(); element_count];
+        for (slot, ordinal) in facts.binding_element_ordinals().iter().enumerate() {
+            match *ordinal {
+                None => shared_binding_slots.push(slot),
+                Some(ordinal) => {
+                    element_binding_slots
+                        .get_mut(ordinal as usize)
+                        .ok_or(ExecutionFault::Integrity)?
+                        .push(slot);
+                }
+            }
+        }
+        let mut shared_root_slots = Vec::new();
+        let mut element_root_slots = vec![Vec::new(); element_count];
+        for (slot, ordinal) in facts.root_validation_element_ordinals().iter().enumerate() {
+            match *ordinal {
+                None => shared_root_slots.push(slot),
+                Some(ordinal) => {
+                    element_root_slots
+                        .get_mut(ordinal as usize)
+                        .ok_or(ExecutionFault::Integrity)?
+                        .push(slot);
+                }
+            }
+        }
+        Ok(Self {
+            shared_binding_slots,
+            element_binding_slots,
+            shared_root_slots,
+            element_root_slots,
         })
-        .ok_or(ExecutionFault::Integrity)
+    }
+
+    fn binding_slots(&self, ordinal: Option<u16>) -> Result<&[usize], ExecutionFault> {
+        match ordinal {
+            None => Ok(&self.shared_binding_slots),
+            Some(ordinal) => self
+                .element_binding_slots
+                .get(ordinal as usize)
+                .map(Vec::as_slice)
+                .ok_or(ExecutionFault::Integrity),
+        }
+    }
+
+    fn root_slots(&self, ordinal: Option<u16>) -> Result<&[usize], ExecutionFault> {
+        match ordinal {
+            None => Ok(&self.shared_root_slots),
+            Some(ordinal) => self
+                .element_root_slots
+                .get(ordinal as usize)
+                .map(Vec::as_slice)
+                .ok_or(ExecutionFault::Integrity),
+        }
+    }
+
+    fn binding_slot(
+        &self,
+        facts: &BorrowedInputCommandFacts<'_>,
+        binding: BindingId,
+        ordinal: Option<u16>,
+    ) -> Result<usize, ExecutionFault> {
+        let target_index = binding.get();
+        self.binding_slots(ordinal)?
+            .iter()
+            .copied()
+            .find(|&slot| facts.binding_plan_indices().get(slot) == Some(&target_index))
+            .ok_or(ExecutionFault::Integrity)
+    }
 }
 
 fn materialize_collection_roots(
     bundle: &ContractBundle,
     plan: &CommandPlan,
     snapshot: &ReadSnapshot,
-    facts: &InputDerivedCommandFacts,
+    facts: &BorrowedInputCommandFacts<'_>,
+    slot_index: &CollectionSlotIndex,
     ordinal: Option<u16>,
     roots: &mut [Option<CanonicalRecord>],
 ) -> Result<(), ExecutionFault> {
-    for (slot, observation) in snapshot.root_validations().iter().enumerate() {
-        if facts.root_validation_element_ordinals().get(slot) != Some(&ordinal) {
-            continue;
-        }
+    for &slot in slot_index.root_slots(ordinal)? {
+        let observation = snapshot
+            .root_validations()
+            .get(slot)
+            .ok_or(ExecutionFault::Integrity)?;
         let index = facts.root_validation_plan_indices()[slot] as usize;
         let read = plan
             .root_validation_reads()
@@ -1670,7 +1763,8 @@ fn handle_collection_decision_action<'action>(
     snapshot: &ReadSnapshot,
     context: &TransactionContext,
     budget: EvaluationBudget,
-    facts: &InputDerivedCommandFacts,
+    facts: &BorrowedInputCommandFacts<'_>,
+    slot_index: &CollectionSlotIndex,
     delete_evidence: &CollectionDeleteEvidence,
     evaluator: &mut ExpressionEvaluator<'_>,
     records: &mut [Option<CanonicalRecord>],
@@ -1725,7 +1819,7 @@ fn handle_collection_decision_action<'action>(
                     .get(index)
                     .ok_or(ExecutionFault::Integrity)?;
                 let ordinal = element.map(|(ordinal, _)| ordinal);
-                let slot = collection_binding_slot(facts, *binding_id, ordinal)?;
+                let slot = slot_index.binding_slot(facts, *binding_id, ordinal)?;
                 let observation = snapshot
                     .bindings()
                     .get(slot)
@@ -1767,7 +1861,7 @@ fn handle_collection_decision_action<'action>(
                 }
             }
             for binding_id in bindings {
-                let slot = collection_binding_slot(
+                let slot = slot_index.binding_slot(
                     facts,
                     *binding_id,
                     element.map(|(ordinal, _)| ordinal),
@@ -1844,7 +1938,8 @@ fn execute_collection_decision_effects(
     input: &CanonicalRecord,
     snapshot: &ReadSnapshot,
     context: &TransactionContext,
-    facts: &InputDerivedCommandFacts,
+    facts: &BorrowedInputCommandFacts<'_>,
+    slot_index: &CollectionSlotIndex,
     evaluator: &mut ExpressionEvaluator<'_>,
     records: &mut [Option<CanonicalRecord>],
     roots: &[Option<CanonicalRecord>],
@@ -1933,7 +2028,7 @@ fn execute_collection_decision_effects(
                     }
                 };
                 let ordinal = element.map(|(ordinal, _)| ordinal);
-                let slot = collection_binding_slot(facts, *binding, ordinal)?;
+                let slot = slot_index.binding_slot(facts, *binding, ordinal)?;
                 let target = snapshot
                     .bindings()
                     .get(slot)
@@ -1989,7 +2084,7 @@ fn execute_collection_decision_effects(
             Instruction::WorkflowTransition { binding, .. }
             | Instruction::WorkflowLease { binding, .. } => {
                 let ordinal = element.map(|(ordinal, _)| ordinal);
-                let slot = collection_binding_slot(facts, *binding, ordinal)?;
+                let slot = slot_index.binding_slot(facts, *binding, ordinal)?;
                 let observation = snapshot
                     .bindings()
                     .get(slot)
@@ -2523,7 +2618,8 @@ fn execute_collection_command(
         }
     }
     let facts =
-        derive_input_command_facts(plan, input.clone()).map_err(map_prepared_evaluation_error)?;
+        derive_input_command_facts_ref(plan, input).map_err(map_prepared_evaluation_error)?;
+    let slot_index = CollectionSlotIndex::build(&facts, elements.values().len())?;
     if facts.partition_key() != context.partition_key()
         || facts.binding_entity_keys().len() != snapshot.bindings().len()
         || facts.root_validation_entity_keys().len() != snapshot.root_validations().len()
@@ -2784,10 +2880,11 @@ fn execute_collection_command(
         let ordinal = u16::try_from(element_ordinal).map_err(|_| ExecutionFault::ResourceLimit)?;
         records[first_binding..binding_end].fill(None);
 
-        for (slot, observation) in snapshot.bindings().iter().enumerate() {
-            if facts.binding_element_ordinals().get(slot) != Some(&Some(ordinal)) {
-                continue;
-            }
+        for &slot in slot_index.binding_slots(Some(ordinal))? {
+            let observation = snapshot
+                .bindings()
+                .get(slot)
+                .ok_or(ExecutionFault::Integrity)?;
             let binding_index = *facts
                 .binding_plan_indices()
                 .get(slot)
@@ -2899,10 +2996,11 @@ fn execute_collection_command(
                 }
             }
         }
-        for (slot, observation) in snapshot.root_validations().iter().enumerate() {
-            if facts.root_validation_element_ordinals().get(slot) != Some(&Some(ordinal)) {
-                continue;
-            }
+        for &slot in slot_index.root_slots(Some(ordinal))? {
+            let observation = snapshot
+                .root_validations()
+                .get(slot)
+                .ok_or(ExecutionFault::Integrity)?;
             let read_index = *facts
                 .root_validation_plan_indices()
                 .get(slot)
@@ -3010,15 +3108,7 @@ fn execute_collection_command(
                             evaluation.evaluate(*model_version)?,
                         )
                     };
-                    let slot = facts
-                        .binding_plan_indices()
-                        .iter()
-                        .zip(facts.binding_element_ordinals())
-                        .position(|(plan_index, element_ordinal)| {
-                            *plan_index as usize == binding.get() as usize
-                                && *element_ordinal == Some(ordinal)
-                        })
-                        .ok_or(ExecutionFault::Integrity)?;
+                    let slot = slot_index.binding_slot(&facts, *binding, Some(ordinal))?;
                     let target = snapshot
                         .bindings()
                         .get(slot)
@@ -3064,10 +3154,11 @@ fn execute_collection_command(
             }
         }
 
-        for (slot, observation) in snapshot.bindings().iter().enumerate() {
-            if facts.binding_element_ordinals().get(slot) != Some(&Some(ordinal)) {
-                continue;
-            }
+        for &slot in slot_index.binding_slots(Some(ordinal))? {
+            let observation = snapshot
+                .bindings()
+                .get(slot)
+                .ok_or(ExecutionFault::Integrity)?;
             let binding_index = facts.binding_plan_indices()[slot] as usize;
             let binding = &plan.bindings()[binding_index];
             if binding.mode() == BindingMode::Read {
@@ -3426,7 +3517,7 @@ fn validate_snapshot_targets(
     evaluator: &mut ExpressionEvaluator<'_>,
 ) -> Result<(), ExecutionFault> {
     let facts =
-        derive_input_command_facts(plan, input.clone()).map_err(map_prepared_evaluation_error)?;
+        derive_input_command_facts_ref(plan, input).map_err(map_prepared_evaluation_error)?;
     if plan.indexed_selection().is_some() {
         return indexed_selection::validate_snapshot(schema, plan, &facts, snapshot, context);
     }
@@ -3438,20 +3529,42 @@ fn validate_snapshot_targets(
         return Err(ExecutionFault::Integrity);
     }
 
-    let input_values = InputValues { input };
-    let mut evaluation = evaluator.batch(&input_values);
-    let partition_value = evaluation
-        .evaluate(plan.locality().partition_expression())
-        .map_err(map_prepared_evaluation_error)?;
-    let partition = plan
-        .locality()
-        .partition_schema()
-        .encode_partition(&[partition_value])
-        .map_err(|_| ExecutionFault::Integrity)?;
-    if context.partition_key() != &partition {
+    if context.partition_key() != facts.partition_key() {
         return Err(ExecutionFault::Integrity);
     }
 
+    if facts.binding_entity_keys().len() == plan.bindings().len()
+        && facts.root_validation_entity_keys().len() == plan.root_validation_reads().len()
+    {
+        for ((binding, key), observation) in plan
+            .bindings()
+            .iter()
+            .zip(facts.binding_entity_keys())
+            .zip(snapshot.bindings())
+        {
+            if observation.target().entity_type_id() != binding.entity_type()
+                || observation.target().key() != key
+            {
+                return Err(ExecutionFault::Integrity);
+            }
+        }
+        for ((read, key), observation) in plan
+            .root_validation_reads()
+            .iter()
+            .zip(facts.root_validation_entity_keys())
+            .zip(snapshot.root_validations())
+        {
+            if observation.target().entity_type_id() != read.entity_type()
+                || observation.target().key() != key
+            {
+                return Err(ExecutionFault::Integrity);
+            }
+        }
+        return Ok(());
+    }
+
+    let input_values = InputValues { input };
+    let mut evaluation = evaluator.batch(&input_values);
     for (binding, observation) in plan.bindings().iter().zip(snapshot.bindings()) {
         let target = derive_target(
             binding.entity_type(),
@@ -3529,7 +3642,7 @@ struct CollectionDeleteEvidence {
 fn validate_collection_delete_evidence(
     bundle: &ContractBundle,
     plan: &CommandPlan,
-    facts: &InputDerivedCommandFacts,
+    facts: &BorrowedInputCommandFacts<'_>,
     snapshot: &ReadSnapshot,
     partition_key: &PartitionKey,
 ) -> Result<CollectionDeleteEvidence, ExecutionFault> {
@@ -3693,7 +3806,7 @@ fn exact_delete_range_position(
 
 fn delete_range_count(
     plan: &CommandPlan,
-    facts: &InputDerivedCommandFacts,
+    facts: &BorrowedInputCommandFacts<'_>,
 ) -> Result<usize, ExecutionFault> {
     let mut count = 0usize;
     for plan_index in facts.binding_plan_indices() {
@@ -3880,16 +3993,9 @@ fn set_working_field(
     validate_value(schema, field.value_type(), &value)?;
     let record = records
         .get_mut(binding_id.get() as usize)
+        .and_then(Option::as_mut)
         .ok_or(ExecutionFault::Integrity)?;
-    let mut fields = record
-        .take()
-        .ok_or(ExecutionFault::Integrity)?
-        .into_fields();
-    match fields.binary_search_by_key(&field_id, |(field, _)| *field) {
-        Ok(index) => fields[index].1 = value,
-        Err(index) => fields.insert(index, (field_id, value)),
-    }
-    *record = Some(CanonicalRecord::new(fields).map_err(map_value_error)?);
+    record.set_field(field_id, value).map_err(map_value_error)?;
     Ok(())
 }
 
@@ -3905,10 +4011,13 @@ fn construct_record<Values: ExpressionValueSource + ?Sized>(
     construction: &ObjectConstruction,
     evaluation: &mut EvaluationBatch<'_, '_, '_, Values>,
 ) -> Result<CanonicalRecord, ExecutionFault> {
+    static EMPTY_RECORD_ENCODED_LEN: std::sync::LazyLock<Option<usize>> =
+        std::sync::LazyLock::new(|| {
+            let empty = CanonicalRecord::new(Vec::new()).ok()?;
+            canonical_record_encoded_len(&empty).ok()
+        });
     let mut fields = Vec::with_capacity(construction.fields().len());
-    let empty = CanonicalRecord::new(Vec::new()).map_err(map_value_error)?;
-    let mut encoded_bytes =
-        canonical_record_encoded_len(&empty).map_err(map_canonical_codec_error)?;
+    let mut encoded_bytes = (*EMPTY_RECORD_ENCODED_LEN).ok_or(ExecutionFault::Integrity)?;
     for mapping in construction.fields() {
         let value = evaluation.evaluate(mapping.expression())?;
         let value_bytes = canonical_value_encoded_len(&value).map_err(map_canonical_codec_error)?;
@@ -4220,7 +4329,15 @@ struct InputValues<'a> {
 
 impl ExpressionValueSource for InputValues<'_> {
     fn input_field(&self, field: FieldId) -> Option<CanonicalValue> {
-        record_field(self.input, field).cloned()
+        self.input_field_ref(field).cloned()
+    }
+
+    fn input_field_ref(&self, field: FieldId) -> Option<&CanonicalValue> {
+        record_field(self.input, field)
+    }
+
+    fn values_prevalidated(&self) -> bool {
+        true
     }
 }
 
@@ -4269,19 +4386,35 @@ impl ExpressionValueSource for CollectionRuntimeValues<'_> {
         self.base.input_field(field)
     }
 
+    fn input_field_ref(&self, field: FieldId) -> Option<&CanonicalValue> {
+        self.base.input_field_ref(field)
+    }
+
     fn service_value(&self, field: FieldId) -> Option<CanonicalValue> {
         self.base.service_value(field)
+    }
+
+    fn service_value_ref(&self, field: FieldId) -> Option<&CanonicalValue> {
+        self.base.service_value_ref(field)
     }
 
     fn collection_element(&self) -> Option<CanonicalValue> {
         Some(self.element.clone())
     }
 
+    fn collection_element_ref(&self) -> Option<&CanonicalValue> {
+        Some(self.element)
+    }
+
     fn collection_element_field(&self, field: FieldId) -> Option<CanonicalValue> {
+        self.collection_element_field_ref(field).cloned()
+    }
+
+    fn collection_element_field_ref(&self, field: FieldId) -> Option<&CanonicalValue> {
         let CanonicalValue::Record(record) = self.element else {
             return None;
         };
-        record_field(record, field).cloned()
+        record_field(record, field)
     }
 
     fn complete_binding(&self, binding: BindingId) -> Option<CanonicalValue> {
@@ -4292,6 +4425,10 @@ impl ExpressionValueSource for CollectionRuntimeValues<'_> {
         self.base.bound_field(binding, field)
     }
 
+    fn bound_field_ref(&self, binding: BindingId, field: FieldId) -> Option<&CanonicalValue> {
+        self.base.bound_field_ref(binding, field)
+    }
+
     fn root_validation_field(
         &self,
         read: RootValidationReadId,
@@ -4300,25 +4437,45 @@ impl ExpressionValueSource for CollectionRuntimeValues<'_> {
         self.base.root_validation_field(read, field)
     }
 
+    fn root_validation_field_ref(
+        &self,
+        read: RootValidationReadId,
+        field: FieldId,
+    ) -> Option<&CanonicalValue> {
+        self.base.root_validation_field_ref(read, field)
+    }
+
     fn transaction_time(&self) -> Option<LogicalTime> {
         self.base.transaction_time()
+    }
+
+    fn values_prevalidated(&self) -> bool {
+        true
     }
 }
 
 impl ExpressionValueSource for RuntimeValues<'_> {
     fn input_field(&self, field: FieldId) -> Option<CanonicalValue> {
-        record_field(self.input, field).cloned()
+        self.input_field_ref(field).cloned()
+    }
+
+    fn input_field_ref(&self, field: FieldId) -> Option<&CanonicalValue> {
+        record_field(self.input, field)
     }
 
     fn service_value(&self, field: FieldId) -> Option<CanonicalValue> {
+        self.service_value_ref(field).cloned()
+    }
+
+    fn service_value_ref(&self, field: FieldId) -> Option<&CanonicalValue> {
         let value = self
             .plan
             .service_values()
             .binary_search_by_key(&field, |value| value.field().id())
             .ok()
             .map(|index| &self.plan.service_values()[index])?;
-        let sealed = record_field(self.service_values, field)?.clone();
-        match (value.kind(), &sealed) {
+        let sealed = record_field(self.service_values, field)?;
+        match (value.kind(), sealed) {
             (
                 riffdb_contract_ir::ServiceValueKind::TransactionTime,
                 CanonicalValue::Timestamp(_),
@@ -4345,11 +4502,14 @@ impl ExpressionValueSource for RuntimeValues<'_> {
     }
 
     fn bound_field(&self, binding: BindingId, field: FieldId) -> Option<CanonicalValue> {
+        self.bound_field_ref(binding, field).cloned()
+    }
+
+    fn bound_field_ref(&self, binding: BindingId, field: FieldId) -> Option<&CanonicalValue> {
         self.records
             .get(binding.get() as usize)
             .and_then(Option::as_ref)
             .and_then(|record| record_field(record, field))
-            .cloned()
     }
 
     fn root_validation_field(
@@ -4357,15 +4517,26 @@ impl ExpressionValueSource for RuntimeValues<'_> {
         read: RootValidationReadId,
         field: FieldId,
     ) -> Option<CanonicalValue> {
+        self.root_validation_field_ref(read, field).cloned()
+    }
+
+    fn root_validation_field_ref(
+        &self,
+        read: RootValidationReadId,
+        field: FieldId,
+    ) -> Option<&CanonicalValue> {
         self.roots
             .get(read.get() as usize)
             .and_then(Option::as_ref)
             .and_then(|record| record_field(record, field))
-            .cloned()
     }
 
     fn transaction_time(&self) -> Option<LogicalTime> {
         Some(self.tx_time)
+    }
+
+    fn values_prevalidated(&self) -> bool {
+        true
     }
 }
 

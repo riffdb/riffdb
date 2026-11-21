@@ -12,7 +12,8 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use redb::ReadableDatabase;
 use riffdb_storage_api::{
@@ -641,22 +642,153 @@ pub(crate) fn build_or_extend_for_stage(
     write_locator_snapshot_atomic(database_path, &built)
 }
 
-/// Best-effort persistence of `<db>.locator.riffsnapshot` for the current
-/// checkpointed `database.redb` frontier when `TransientIndexes` are `Ready`.
-pub(crate) fn persist_for_shared(shared: &SharedRedb) {
-    let _ = try_persist_for_shared(shared);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PersistedLocatorSnapshotKey {
+    database_id: DatabaseId,
+    history_incarnation: u64,
+    registry_digest: SchemaHash,
+    retention_watermark: Option<CommitSequence>,
+    checkpoint_application_sequence: Option<CommitSequence>,
+    checkpoint_administration_sequence: Option<AdministrationSequence>,
 }
 
-pub(crate) fn try_persist_for_shared(shared: &SharedRedb) -> Result<(), StorageError> {
+struct PendingLocatorSnapshotJob {
+    database_path: PathBuf,
+    generation: crate::transient::LocatorGeneration,
+    key: PersistedLocatorSnapshotKey,
+}
+
+struct AsyncLocatorSnapshotTrigger {
+    pending: Option<PendingLocatorSnapshotJob>,
+    stop: bool,
+}
+
+struct AsyncLocatorSnapshotWorker {
+    state: Arc<(Mutex<AsyncLocatorSnapshotTrigger>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for AsyncLocatorSnapshotWorker {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.stop = true;
+            guard.pending = None;
+            self.state.1.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Per-store deduplication and coalesced background persistence state for
+/// `<db>.locator.riffsnapshot` (`P-03`).
+///
+/// The background worker never retains `Arc<SharedRedb>` or `redb::Database`,
+/// so closing or dropping the store immediately releases the database file lock
+/// without racing against an in-flight snapshot write.
+#[derive(Default)]
+pub(crate) struct LocatorSnapshotPersistState {
+    persist_lock: Arc<Mutex<()>>,
+    last_persisted_key: Arc<Mutex<Option<PersistedLocatorSnapshotKey>>>,
+    async_worker: Mutex<Option<AsyncLocatorSnapshotWorker>>,
+}
+
+impl LocatorSnapshotPersistState {
+    fn matches_persisted(&self, key: &PersistedLocatorSnapshotKey, database_path: &Path) -> bool {
+        matches_persisted_key(&self.last_persisted_key, key, database_path)
+    }
+
+    #[cfg(test)]
+    fn record_persisted(&self, key: PersistedLocatorSnapshotKey) {
+        if let Ok(mut guard) = self.last_persisted_key.lock() {
+            *guard = Some(key);
+        }
+    }
+
+    fn schedule_job(&self, job: PendingLocatorSnapshotJob) -> bool {
+        let Ok(mut slot) = self.async_worker.lock() else {
+            return false;
+        };
+        if let Some(worker) = slot.as_ref() {
+            if let Ok(mut guard) = worker.state.0.lock()
+                && !guard.stop
+            {
+                guard.pending = Some(job);
+                worker.state.1.notify_one();
+                return true;
+            }
+            return false;
+        }
+        let state = Arc::new((
+            Mutex::new(AsyncLocatorSnapshotTrigger {
+                pending: Some(job),
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        let last_persisted_key = Arc::clone(&self.last_persisted_key);
+        let Ok(handle) = std::thread::Builder::new()
+            .name("riffdb-locator-snapshot".to_owned())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let Ok(mut guard) = worker_state.0.lock() else {
+                            return;
+                        };
+                        while guard.pending.is_none() && !guard.stop {
+                            let Ok(next) = worker_state.1.wait(guard) else {
+                                return;
+                            };
+                            guard = next;
+                        }
+                        if guard.stop {
+                            return;
+                        }
+                        guard.pending.take()
+                    };
+                    if let Some(job) = job {
+                        let _ = execute_persist_job(&persist_lock, &last_persisted_key, job);
+                    }
+                }
+            })
+        else {
+            return false;
+        };
+        *slot = Some(AsyncLocatorSnapshotWorker {
+            state,
+            handle: Some(handle),
+        });
+        true
+    }
+}
+
+fn matches_persisted_key(
+    last_persisted_key: &Mutex<Option<PersistedLocatorSnapshotKey>>,
+    key: &PersistedLocatorSnapshotKey,
+    database_path: &Path,
+) -> bool {
+    let matches = last_persisted_key
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.as_ref() == Some(key));
+    matches && locator_snapshot_path(database_path).is_file()
+}
+
+fn prepare_persist_job(
+    shared: &SharedRedb,
+) -> Result<Option<PendingLocatorSnapshotJob>, StorageError> {
     if !shared.is_native_file_backend_for_snapshot() {
-        return Ok(());
+        return Ok(None);
     }
     let generation = {
         let state = shared
             .transient_indexes_read_for_snapshot()
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
         let TransientIndexState::Ready(indexes) = &*state else {
-            return Ok(());
+            return Ok(None);
         };
         indexes.locator_generation()?
     };
@@ -693,35 +825,111 @@ pub(crate) fn try_persist_for_shared(shared: &SharedRedb) -> Result<(), StorageE
     let checkpoint_application_sequence = read_commit_tail(&read)?;
     let checkpoint_administration_sequence = read_administration_tail(&read)?;
     drop(read);
-    if let Some(c_seq) = checkpoint_application_sequence {
-        let covered_by_retention = retention_watermark.is_some_and(|w| w >= c_seq);
-        let covered_by_generation = generation.coverage().is_some_and(|cov| cov >= c_seq);
-        if !covered_by_retention && !covered_by_generation {
-            return Ok(());
-        }
-    }
-    let (tail_segment, segments) =
-        generation.snapshot_segments_through(checkpoint_application_sequence)?;
-    if let Some(last) = segments.last() {
-        if Some(last.last) != checkpoint_application_sequence {
-            return Ok(());
-        }
-    } else if let Some(c_seq) = checkpoint_application_sequence
-        && !retention_watermark.is_some_and(|w| w >= c_seq)
-    {
-        return Ok(());
-    }
-    let snapshot = RiffLocatorSnapshotV1 {
+    let key = PersistedLocatorSnapshotKey {
         database_id,
         history_incarnation,
         registry_digest,
         retention_watermark,
         checkpoint_application_sequence,
         checkpoint_administration_sequence,
+    };
+    let database_path = shared.database_path_for_snapshot().to_path_buf();
+    if shared
+        .locator_snapshot_state
+        .matches_persisted(&key, &database_path)
+    {
+        return Ok(None);
+    }
+    Ok(Some(PendingLocatorSnapshotJob {
+        database_path,
+        generation,
+        key,
+    }))
+}
+
+fn execute_persist_job(
+    persist_lock: &Mutex<()>,
+    last_persisted_key: &Mutex<Option<PersistedLocatorSnapshotKey>>,
+    job: PendingLocatorSnapshotJob,
+) -> Result<(), StorageError> {
+    let _persist_guard = persist_lock
+        .lock()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    if matches_persisted_key(last_persisted_key, &job.key, &job.database_path) {
+        return Ok(());
+    }
+    let key = job.key;
+    if let Some(c_seq) = key.checkpoint_application_sequence {
+        let covered_by_retention = key.retention_watermark.is_some_and(|w| w >= c_seq);
+        let covered_by_generation = job.generation.coverage().is_some_and(|cov| cov >= c_seq);
+        if !covered_by_retention && !covered_by_generation {
+            return Ok(());
+        }
+    }
+    let (tail_segment, segments) = job
+        .generation
+        .snapshot_segments_through(key.checkpoint_application_sequence)?;
+    if let Some(last) = segments.last() {
+        if Some(last.last) != key.checkpoint_application_sequence {
+            return Ok(());
+        }
+    } else if let Some(c_seq) = key.checkpoint_application_sequence
+        && !key.retention_watermark.is_some_and(|w| w >= c_seq)
+    {
+        return Ok(());
+    }
+    let snapshot = RiffLocatorSnapshotV1 {
+        database_id: key.database_id,
+        history_incarnation: key.history_incarnation,
+        registry_digest: key.registry_digest,
+        retention_watermark: key.retention_watermark,
+        checkpoint_application_sequence: key.checkpoint_application_sequence,
+        checkpoint_administration_sequence: key.checkpoint_administration_sequence,
         tail_segment,
         segments,
     };
-    write_locator_snapshot_atomic(shared.database_path_for_snapshot(), &snapshot)
+    match write_locator_snapshot_atomic(&job.database_path, &snapshot) {
+        Ok(()) => {
+            if let Ok(mut guard) = last_persisted_key.lock() {
+                *guard = Some(key);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if let Ok(mut guard) = last_persisted_key.lock() {
+                *guard = None;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Schedules coalesced best-effort background persistence of
+/// `<db>.locator.riffsnapshot` off the checkpoint mutation gate (`P-03`).
+pub(crate) fn schedule_persist_for_shared(shared: &SharedRedb) {
+    let Ok(Some(job)) = prepare_persist_job(shared) else {
+        return;
+    };
+    if !shared.locator_snapshot_state.schedule_job(job) {
+        let _ = try_persist_for_shared(shared);
+    }
+}
+
+/// Best-effort persistence of `<db>.locator.riffsnapshot` for the current
+/// checkpointed `database.redb` frontier when `TransientIndexes` are `Ready`.
+pub(crate) fn persist_for_shared(shared: &SharedRedb) {
+    let _ = try_persist_for_shared(shared);
+}
+
+pub(crate) fn try_persist_for_shared(shared: &SharedRedb) -> Result<(), StorageError> {
+    let Some(job) = prepare_persist_job(shared)? else {
+        return Ok(());
+    };
+    execute_persist_job(
+        &shared.locator_snapshot_state.persist_lock,
+        &shared.locator_snapshot_state.last_persisted_key,
+        job,
+    )
 }
 
 /// Reads the raw `<db>.locator.riffsnapshot` sidecar bytes when present (`ADR-0335`, `ADR-0352`).
@@ -906,5 +1114,49 @@ fn verify_snapshot_tail_against_access(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod persist_state_tests {
+    use super::*;
+
+    #[test]
+    fn persisted_locator_key_deduplicates_only_when_snapshot_file_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("database.redb");
+        let snap_path = locator_snapshot_path(&db_path);
+        let state = LocatorSnapshotPersistState::default();
+        let key = PersistedLocatorSnapshotKey {
+            database_id: DatabaseId::from_bytes([
+                0x01, 0x90, 0x00, 0x00, 0x00, 0x07, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x07,
+            ])
+            .expect("valid v7 database id"),
+            history_incarnation: 1,
+            registry_digest: SchemaHash::from_bytes([9; 32]),
+            retention_watermark: None,
+            checkpoint_application_sequence: CommitSequence::new(10),
+            checkpoint_administration_sequence: None,
+        };
+
+        assert!(!state.matches_persisted(&key, &db_path));
+        state.record_persisted(key);
+        // Without the file on disk, deduplication does not short-circuit.
+        assert!(!state.matches_persisted(&key, &db_path));
+
+        std::fs::write(&snap_path, b"placeholder").expect("write snapshot");
+        assert!(state.matches_persisted(&key, &db_path));
+
+        // Advancing checkpoint sequence invalidates the cached key.
+        let next_key = PersistedLocatorSnapshotKey {
+            checkpoint_application_sequence: CommitSequence::new(11),
+            ..key
+        };
+        assert!(!state.matches_persisted(&next_key, &db_path));
+
+        // Removing the file invalidates even the matching key.
+        std::fs::remove_file(&snap_path).expect("remove snapshot");
+        assert!(!state.matches_persisted(&key, &db_path));
     }
 }
