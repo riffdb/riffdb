@@ -865,56 +865,143 @@ fn generated_typescript_and_go_clients_connect_and_serialize_json_ergonomically(
     ));
 }
 
-// req: MCP-001, SEC-001
-#[test]
-fn f166_prioritizing_visible_selects_authorized_colliding_query_before_snake_case_dedup() {
-    let bundle = compile_contract_source(CONTRACT).expect("contract");
-    let query_a = r#"
-query listItem($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket_id) {
+/// Builds a stored legacy module whose two queries collide on one snake_case
+/// MCP tool name (`legacy_list_item`).
+///
+/// Fresh compilation rejects the collision, so the module is produced the way
+/// a pre-lint deployment reaches a current server: as canonical stored bytes
+/// accepted by `decode_and_validate`, which recompiles without the lint and
+/// byte-compares the result. The bytes are the shared module header, a query
+/// count of two, and the canonical query records of the two single-query
+/// modules that each compile on their own.
+fn stored_legacy_colliding_module(
+    bundle: &riffdb_contract_ir::ContractBundle,
+) -> (QueryModule, Vec<u8>) {
+    let query = |name: &str| {
+        NamedQuerySource::new(
+            name,
+            format!(
+                r#"
+query {name}($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket_id) {{
     one ticket from Ticket
         where organization_id == $organization_id && ticket_id == $ticket_id
         else NotFound
-    return Found { ticket: ticket { ticket_id } }
+    return Found {{ ticket: ticket {{ ticket_id }} }}
     outcomes Found | NotFound
-}
-"#;
-    let query_b = r#"
-query list_item($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket_id) {
-    one ticket from Ticket
-        where organization_id == $organization_id && ticket_id == $ticket_id
-        else NotFound
-    return Found { ticket: ticket { ticket_id } }
-    outcomes Found | NotFound
-}
-"#;
-    let colliding = QueryModuleCandidate::new(
-        QueryModuleName::new("legacy").expect("name"),
-        QueryModuleVersion::new(1).expect("version"),
-        vec![
-            NamedQuerySource::new("listItem", query_a).expect("listItem"),
-            NamedQuerySource::new("list_item", query_b).expect("list_item"),
-        ],
-    )
-    .expect("candidate");
-    let compile_err = QueryModule::compile(colliding, &bundle)
+}}
+"#
+            ),
+        )
+        .expect("query source")
+    };
+    let candidate = |names: &[&str]| {
+        QueryModuleCandidate::new(
+            QueryModuleName::new("legacy").expect("name"),
+            QueryModuleVersion::new(1).expect("version"),
+            names.iter().map(|name| query(name)).collect(),
+        )
+        .expect("candidate")
+    };
+    let compile_err = QueryModule::compile(candidate(&["listItem", "list_item"]), bundle)
         .expect_err("new query module compilation must reject colliding snake_case MCP tool names");
     assert_eq!(compile_err.kind(), QueryModuleErrorKind::DuplicateQuery);
 
-    let module = QueryModule::compile(candidate(false), &bundle).expect("valid module");
-    let (only_page, skipped) =
-        riffdb_query_module::generate_discoverable_mcp_tools_prioritizing_visible(&module, |op| {
-            op == "TicketPage"
-        });
-    assert_eq!(skipped, 0);
-    assert_eq!(only_page.len(), 2, "catalog cardinality stays invariant");
-    assert!(
-        only_page
+    // `<count: u32 BE = 1><name length: u32 BE><name>` opens the query list.
+    let single = |name: &str| {
+        let module = QueryModule::compile(candidate(&[name]), bundle).expect("single-query module");
+        let bytes = module.canonical_bytes().to_vec();
+        let mut marker = vec![
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            u8::try_from(name.len()).expect("short name"),
+        ];
+        marker.extend_from_slice(name.as_bytes());
+        let header_len = bytes
+            .windows(marker.len())
+            .position(|window| window == marker.as_slice())
+            .expect("query list marker");
+        (bytes, header_len)
+    };
+    let (first, header_len) = single("listItem");
+    let (second, second_header_len) = single("list_item");
+    assert_eq!(first[..header_len], second[..second_header_len]);
+    let mut stored = first[..header_len].to_vec();
+    stored.extend_from_slice(&2_u32.to_be_bytes());
+    stored.extend_from_slice(&first[header_len + 4..]);
+    stored.extend_from_slice(&second[second_header_len + 4..]);
+
+    let legacy = QueryModule::decode_and_validate(&stored, bundle)
+        .expect("stored legacy module with colliding tool names still loads");
+    assert!(legacy.query("listItem").is_some() && legacy.query("list_item").is_some());
+    (legacy, stored)
+}
+
+// req: MCP-001, SEC-001
+#[test]
+fn f166_stored_colliding_legacy_queries_keep_discovery_cardinality_and_authorized_loser() {
+    let bundle = compile_contract_source(CONTRACT).expect("contract");
+    let (legacy, _stored) = stored_legacy_colliding_module(&bundle);
+
+    // Strict generation still refuses the module; discovery must not use it.
+    assert!(generate_mcp_tools(&legacy).is_err());
+
+    // Both colliding queries are built, in one group, independent of any caller.
+    let (groups, unbuildable) = riffdb_query_module::generate_discoverable_mcp_tool_groups(&legacy);
+    assert_eq!(unbuildable, 0);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0]
             .iter()
-            .any(|(t, v)| t.operation_name == "TicketPage" && *v)
+            .map(|tool| (tool.name.as_str(), tool.operation_name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("legacy_list_item", "listItem"),
+            ("legacy_list_item", "list_item")
+        ]
     );
-    assert!(
-        only_page
-            .iter()
-            .any(|(t, v)| t.operation_name == "ListTickets" && !*v)
+
+    let select = |authorized: &[&str]| {
+        riffdb_query_module::generate_discoverable_mcp_tools_prioritizing_visible(&legacy, |op| {
+            authorized.contains(&op)
+        })
+    };
+    // A principal authorized ONLY for the losing name discovers that operation.
+    let (only_loser, skipped) = select(&["list_item"]);
+    assert_eq!(skipped, 1);
+    assert_eq!(only_loser.len(), 1);
+    assert_eq!(only_loser[0].0.name, "legacy_list_item");
+    assert_eq!(only_loser[0].0.operation_name, "list_item");
+    assert!(only_loser[0].1);
+
+    // A principal authorized only for the winning name discovers the winner.
+    let (only_winner, _) = select(&["listItem"]);
+    assert_eq!(only_winner.len(), 1);
+    assert_eq!(only_winner[0].0.operation_name, "listItem");
+    assert!(only_winner[0].1);
+
+    // Authorized for both: the canonical first candidate, deterministically.
+    let (both, _) = select(&["listItem", "list_item"]);
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0].0.operation_name, "listItem");
+    assert!(both[0].1);
+
+    // Authorized for neither: the entry stays (cardinality is the same for every
+    // principal) but is marked invisible.
+    let (neither, skipped_neither) = select(&[]);
+    assert_eq!(skipped_neither, 1);
+    assert_eq!(neither.len(), 1);
+    assert!(!neither[0].1);
+
+    // The colliding operations are distinct tools with their own schemas, so the
+    // per-principal choice is observable in what discovery returns.
+    assert_eq!(only_loser[0].0.module_hash, only_winner[0].0.module_hash);
+    assert_ne!(
+        only_loser[0].0.operation_name,
+        only_winner[0].0.operation_name
     );
 }

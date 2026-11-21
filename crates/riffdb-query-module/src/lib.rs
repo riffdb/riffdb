@@ -51,7 +51,7 @@ pub use exact_text_result_set::*;
 pub use generated_surface::GeneratedApplicationSurface;
 pub use generation::{
     GeneratedMcpCommand, GeneratedMcpReactiveTool, GeneratedMcpTool, GeneratedVectorInspectionTool,
-    McpToolGenerationError, generate_discoverable_mcp_tools,
+    McpToolGenerationError, generate_discoverable_mcp_tool_groups, generate_discoverable_mcp_tools,
     generate_discoverable_mcp_tools_prioritizing_visible, generate_mcp_commands,
     generate_mcp_reactive_tools, generate_mcp_tools, generate_rust_application_client,
     generate_rust_client, generate_sdk_only_query_tools, generate_typescript_application_client,

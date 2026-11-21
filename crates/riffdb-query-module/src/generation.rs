@@ -804,6 +804,41 @@ pub fn generate_discoverable_mcp_tools(module: &QueryModule) -> (Vec<GeneratedMc
     (entries.into_iter().map(|(tool, _)| tool).collect(), skipped)
 }
 
+/// Generates every buildable read-only MCP query tool, grouped by canonical
+/// `snake_case` tool name (`F-166`).
+///
+/// Each returned group is nonempty, holds the tools of every legacy query that
+/// maps to the same tool name in canonical module order, and is sorted by that
+/// name. The second value counts queries left out because their derived tool
+/// name is invalid or their tool could not be built.
+///
+/// Both values depend only on the immutable `QueryModule`, never on a caller.
+/// Discovery relies on that: a group exists for every principal or for none, so
+/// catalog cardinality stays stable under a cursor.
+pub fn generate_discoverable_mcp_tool_groups(
+    module: &QueryModule,
+) -> (Vec<Vec<GeneratedMcpTool>>, usize) {
+    let mut groups: BTreeMap<String, Vec<GeneratedMcpTool>> = BTreeMap::new();
+    let mut skipped = 0usize;
+    let module_snake = snake(module.name().as_str());
+    for query in module
+        .queries()
+        .iter()
+        .filter(|query| query.plan().secret_outputs().is_empty())
+    {
+        let name = format!("{}_{}", module_snake, snake(query.name()));
+        if validate_generated_mcp_tool_name(&name).is_err() {
+            skipped += 1;
+            continue;
+        }
+        match build_single_query_mcp_tool(module, query, name.clone()) {
+            Ok(tool) => groups.entry(name).or_default().push(tool),
+            Err(_) => skipped += 1,
+        }
+    }
+    (groups.into_values().collect(), skipped)
+}
+
 /// Generates discoverable read-only MCP query tools grouped by canonical
 /// `snake_case` tool name while selecting each principal's authorized operation
 /// BEFORE deduplication (`F-166`).
@@ -820,40 +855,19 @@ pub fn generate_discoverable_mcp_tools_prioritizing_visible<F>(
 where
     F: FnMut(&str) -> bool,
 {
-    let mut groups: BTreeMap<String, Vec<_>> = BTreeMap::new();
-    let mut skipped = 0usize;
-    let module_snake = snake(module.name().as_str());
-    for query in module
-        .queries()
-        .iter()
-        .filter(|query| query.plan().secret_outputs().is_empty())
-    {
-        let name = format!("{}_{}", module_snake, snake(query.name()));
-        if validate_generated_mcp_tool_name(&name).is_err() {
-            skipped += 1;
-            continue;
-        }
-        let visible = is_visible(query.name());
-        groups.entry(name).or_default().push((query, visible));
-    }
+    let (groups, mut skipped) = generate_discoverable_mcp_tool_groups(module);
     let mut tools = Vec::with_capacity(groups.len());
-    for (name, candidates) in groups {
-        let collision_skips = candidates.len().saturating_sub(1);
-        skipped += collision_skips;
+    for candidates in groups {
+        skipped += candidates.len().saturating_sub(1);
         // Prefer the first candidate authorized for this principal; fall back to
         // the first canonical candidate (marked invisible) so catalog cardinality
-        // stays invariant across mid-pagination revocations.
-        let chosen = candidates
+        // stays invariant across mid-pagination revocations. Every candidate was
+        // already built, so the choice can never remove the group.
+        let authorized = candidates
             .iter()
-            .copied()
-            .find(|(_, visible)| *visible)
-            .or_else(|| candidates.first().copied());
-        let Some((query, visible)) = chosen else {
-            continue;
-        };
-        match build_single_query_mcp_tool(module, query, name) {
-            Ok(tool) => tools.push((tool, visible)),
-            Err(_) => skipped += 1,
+            .position(|tool| is_visible(&tool.operation_name));
+        if let Some(tool) = candidates.into_iter().nth(authorized.unwrap_or(0)) {
+            tools.push((tool, authorized.is_some()));
         }
     }
     (tools, skipped)
