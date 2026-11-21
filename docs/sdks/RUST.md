@@ -154,6 +154,14 @@ the outcome is known. The stable client may retry only according to its bounded
 attempt policy. `OutcomeUnknown` means the server result could not be resolved;
 it does not mean the command failed.
 
+When a generated command's submissions end in uncertainty, the client looks the
+outcome up once by the same idempotency key before it reports `OutcomeUnknown`.
+The lost submission usually leaves a closed connection behind. A lookup that
+this connection refuses locally never reached a server, so the client issues it
+again on a fresh connection, at most three dispatches in all. A lookup that was
+sent is not repeated, whatever its result, and keeps the channel's request
+deadline. The command itself is never resubmitted by this recovery.
+
 ## Migration administration
 
 Contract migration is a kernel administration surface, not generated

@@ -45,6 +45,7 @@ use crate::command::{RetryDecision, RetryState, apply_overloaded_backoff};
 use crate::generated::{GeneratedCommand, GeneratedCommandError};
 use crate::status::{
     ClientError, ProtocolFailure, ProtocolFailureKind, checked_application_status, checked_status,
+    failed_before_dispatch,
 };
 use crate::{
     AbortContractMigration, ApplyContractMigration, AttemptBudget, BootstrapCallMetadata,
@@ -71,6 +72,27 @@ pub(crate) trait ExecuteRetryAttempt {
         request: v1::ExecuteCommandRequest,
         metadata: &CallMetadata,
     ) -> Result<v1::ExecuteCommandResponse, ClientError>;
+}
+
+/// Most dispatches of the outcome query one uncertainty recovery may make.
+/// Only a dispatch that failed before reaching a connection is followed by
+/// another, so at most one of them is ever seen by a server.
+const MAX_OUTCOME_RECOVERY_DISPATCHES: u32 = 3;
+
+/// Why one dispatch of the recovery outcome query failed.
+pub(crate) struct OutcomeAttemptFailure {
+    error: ClientError,
+    /// The query was refused locally by a connection that had already closed,
+    /// so no server received it.
+    before_dispatch: bool,
+}
+
+pub(crate) trait OutcomeRecoveryAttempt {
+    async fn submit_outcome_attempt(
+        &mut self,
+        request: v1::GetOutcomeRequest,
+        metadata: &CallMetadata,
+    ) -> Result<v1::GetOutcomeResponse, OutcomeAttemptFailure>;
 }
 
 trait NormalCapabilityRetryAttempt {
@@ -1777,6 +1799,11 @@ impl RiffDbClient {
 
     /// Executes a generated command and performs one exact same-key outcome
     /// lookup when the bounded submission loop ends in uncertainty.
+    ///
+    /// The uncertain submission usually leaves a severed connection behind. A
+    /// lookup that connection refuses locally never reached a server and is
+    /// issued again on a fresh connection, a bounded number of times. A lookup
+    /// that was sent is never repeated, and the command is never resubmitted.
     pub async fn execute_generated_with_recovery<C: GeneratedCommand>(
         &mut self,
         command: &C,
@@ -1801,11 +1828,13 @@ impl RiffDbClient {
                 let request = command
                     .outcome_request(request_id)
                     .map_err(GeneratedExecutionError::CommandShape)?;
-                let resolved = self.get_outcome(request, metadata).await.map_err(|_| {
-                    GeneratedExecutionError::Client(ClientError::OutcomeUnknown(
-                        crate::OutcomeUnknown,
-                    ))
-                })?;
+                let resolved = outcome_recovery_attempts(self, &request, metadata)
+                    .await
+                    .map_err(|_| {
+                        GeneratedExecutionError::Client(ClientError::OutcomeUnknown(
+                            crate::OutcomeUnknown,
+                        ))
+                    })?;
                 match resolved.result {
                     Some(v1::get_outcome_response::Result::Found(response)) => response,
                     Some(v1::get_outcome_response::Result::NotFound(_)) | None => {
@@ -1841,6 +1870,57 @@ impl ExecuteRetryAttempt for RiffDbClient {
             return session.execute_command(request).await;
         }
         self.execute(request, metadata).await
+    }
+}
+
+impl OutcomeRecoveryAttempt for RiffDbClient {
+    async fn submit_outcome_attempt(
+        &mut self,
+        request: v1::GetOutcomeRequest,
+        metadata: &CallMetadata,
+    ) -> Result<v1::GetOutcomeResponse, OutcomeAttemptFailure> {
+        let sent = |error| OutcomeAttemptFailure {
+            error,
+            before_dispatch: false,
+        };
+        validate_outbound(&request).map_err(sent)?;
+        let exchange_request = request.clone();
+        let mut outbound = Request::new(request);
+        metadata.apply(&mut outbound);
+        let response = match self.command.get_outcome(outbound).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                return Err(OutcomeAttemptFailure {
+                    before_dispatch: failed_before_dispatch(&status),
+                    error: checked_status(status),
+                });
+            }
+        };
+        validate_get_outcome_exchange(&exchange_request, &response)
+            .map_err(|_| sent(invalid_inbound()))?;
+        Ok(response)
+    }
+}
+
+/// Issues the recovery outcome query, repeating it only while it fails before
+/// reaching a connection. Each dispatch that is sent keeps the channel's own
+/// request deadline and ends the loop whatever its result.
+pub(crate) async fn outcome_recovery_attempts<T: OutcomeRecoveryAttempt>(
+    attempts: &mut T,
+    request: &v1::GetOutcomeRequest,
+    metadata: &CallMetadata,
+) -> Result<v1::GetOutcomeResponse, ClientError> {
+    let mut remaining = MAX_OUTCOME_RECOVERY_DISPATCHES;
+    loop {
+        remaining = remaining.saturating_sub(1);
+        match attempts
+            .submit_outcome_attempt(request.clone(), metadata)
+            .await
+        {
+            Ok(response) => return Ok(response),
+            Err(failure) if failure.before_dispatch && remaining > 0 => {}
+            Err(failure) => return Err(failure.error),
+        }
     }
 }
 
@@ -2279,6 +2359,136 @@ mod tests {
                 .pop_front()
                 .expect("scripted bootstrap-create result")
         }
+    }
+
+    struct OutcomeAttempts {
+        results: VecDeque<Result<v1::GetOutcomeResponse, OutcomeAttemptFailure>>,
+        requests: Vec<v1::GetOutcomeRequest>,
+    }
+
+    impl OutcomeAttempts {
+        fn new(
+            results: impl IntoIterator<Item = Result<v1::GetOutcomeResponse, OutcomeAttemptFailure>>,
+        ) -> Self {
+            Self {
+                results: results.into_iter().collect(),
+                requests: Vec::new(),
+            }
+        }
+    }
+
+    impl OutcomeRecoveryAttempt for OutcomeAttempts {
+        async fn submit_outcome_attempt(
+            &mut self,
+            request: v1::GetOutcomeRequest,
+            _metadata: &CallMetadata,
+        ) -> Result<v1::GetOutcomeResponse, OutcomeAttemptFailure> {
+            self.requests.push(request);
+            self.results.pop_front().expect("scripted outcome result")
+        }
+    }
+
+    fn outcome_never_dispatched() -> OutcomeAttemptFailure {
+        OutcomeAttemptFailure {
+            error: ClientError::DetailsFree(DetailsFreeStatus::TransportUnavailable),
+            before_dispatch: true,
+        }
+    }
+
+    fn outcome_lost_after_dispatch() -> OutcomeAttemptFailure {
+        OutcomeAttemptFailure {
+            error: ClientError::DetailsFree(DetailsFreeStatus::TransportUnavailable),
+            before_dispatch: false,
+        }
+    }
+
+    fn outcome_request() -> v1::GetOutcomeRequest {
+        v1::GetOutcomeRequest {
+            idempotency_key: "idem-recovery-1".to_owned(),
+            ..v1::GetOutcomeRequest::default()
+        }
+    }
+
+    #[test]
+    fn outcome_recovery_reissues_a_query_that_never_reached_a_connection() {
+        let request = outcome_request();
+        let mut attempts = OutcomeAttempts::new([
+            Err(outcome_never_dispatched()),
+            Ok(v1::GetOutcomeResponse::default()),
+        ]);
+        let resolved = block_on_ready(outcome_recovery_attempts(
+            &mut attempts,
+            &request,
+            &CallMetadata::default(),
+        ));
+        assert_eq!(
+            resolved.expect("re-issued lookup is answered"),
+            v1::GetOutcomeResponse::default()
+        );
+        assert_eq!(
+            attempts.requests,
+            [request.clone(), request],
+            "the re-issued lookup is the same exact lookup"
+        );
+    }
+
+    #[test]
+    fn outcome_recovery_never_repeats_a_query_that_was_sent() {
+        let request = outcome_request();
+        let mut attempts = OutcomeAttempts::new([
+            Err(outcome_lost_after_dispatch()),
+            Ok(v1::GetOutcomeResponse::default()),
+        ]);
+        let resolved = block_on_ready(outcome_recovery_attempts(
+            &mut attempts,
+            &request,
+            &CallMetadata::default(),
+        ));
+        assert!(matches!(
+            resolved,
+            Err(ClientError::DetailsFree(
+                DetailsFreeStatus::TransportUnavailable
+            ))
+        ));
+        assert_eq!(attempts.requests.len(), 1);
+
+        let mut answered = OutcomeAttempts::new([
+            Ok(v1::GetOutcomeResponse::default()),
+            Ok(v1::GetOutcomeResponse::default()),
+        ]);
+        block_on_ready(outcome_recovery_attempts(
+            &mut answered,
+            &request,
+            &CallMetadata::default(),
+        ))
+        .expect("answered lookup");
+        assert_eq!(answered.requests.len(), 1);
+    }
+
+    #[test]
+    fn outcome_recovery_bounds_reissues_of_a_query_that_cannot_be_dispatched() {
+        let request = outcome_request();
+        let mut attempts = OutcomeAttempts::new([
+            Err(outcome_never_dispatched()),
+            Err(outcome_never_dispatched()),
+            Err(outcome_never_dispatched()),
+            Ok(v1::GetOutcomeResponse::default()),
+        ]);
+        let resolved = block_on_ready(outcome_recovery_attempts(
+            &mut attempts,
+            &request,
+            &CallMetadata::default(),
+        ));
+        assert!(matches!(
+            resolved,
+            Err(ClientError::DetailsFree(
+                DetailsFreeStatus::TransportUnavailable
+            ))
+        ));
+        assert_eq!(
+            attempts.requests.len(),
+            MAX_OUTCOME_RECOVERY_DISPATCHES as usize
+        );
     }
 
     fn block_on_ready<T>(future: impl Future<Output = T>) -> T {

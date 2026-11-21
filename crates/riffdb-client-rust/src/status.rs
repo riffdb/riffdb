@@ -223,6 +223,33 @@ pub(crate) fn checked_status(status: Status) -> ClientError {
     ClientError::Public(error)
 }
 
+/// How hyper describes a request its connection never accepted: the request
+/// was still queued for a connection that closed, or was offered to one that
+/// was not ready. Either way no byte of it was written.
+const HYPER_REQUEST_CANCELED: &str = "operation was canceled";
+/// Longest local source chain inspected for that description.
+const MAX_STATUS_SOURCE_DEPTH: usize = 8;
+
+/// Reports whether a call provably failed locally before it was handed to a
+/// connection, so no server can have received it. Every other failure,
+/// including an elapsed deadline, may have reached a server.
+pub(crate) fn failed_before_dispatch(status: &Status) -> bool {
+    if !status.details().is_empty() {
+        return false;
+    }
+    let mut source = Error::source(status);
+    for _ in 0..MAX_STATUS_SOURCE_DEPTH {
+        let Some(error) = source else {
+            return false;
+        };
+        if error.to_string() == HYPER_REQUEST_CANCELED {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 pub(crate) fn checked_application_status(status: Status) -> ClientError {
     let details = status.details();
     if details.is_empty() {
@@ -432,6 +459,71 @@ mod tests {
     }
 
     impl Error for LocalTransportFailure {}
+
+    /// One link of a local error chain, described the way its origin does.
+    #[derive(Debug)]
+    struct Link(&'static str, Option<Box<Link>>);
+
+    impl fmt::Display for Link {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(self.0)
+        }
+    }
+
+    impl Error for Link {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.1.as_deref().map(|link| link as &(dyn Error + 'static))
+        }
+    }
+
+    fn local_status(code: Code, message: &'static str, chain: &[&'static str]) -> Status {
+        let mut status = Status::new(code, message);
+        let link = chain
+            .iter()
+            .rev()
+            .fold(None, |next, text| Some(Box::new(Link(text, next))));
+        if let Some(link) = link {
+            status.set_source(Arc::new(*link));
+        }
+        status
+    }
+
+    #[test]
+    fn only_a_request_its_connection_never_accepted_failed_before_dispatch() {
+        // What a call offered to a connection that had just closed reports.
+        assert!(failed_before_dispatch(&local_status(
+            Code::Cancelled,
+            "operation was canceled",
+            &[
+                "transport error",
+                "operation was canceled",
+                "connection closed"
+            ],
+        )));
+        // A connection lost after the request was written.
+        assert!(!failed_before_dispatch(&local_status(
+            Code::Unknown,
+            "transport error",
+            &[
+                "transport error",
+                "connection error",
+                "stream closed because of a broken pipe",
+            ],
+        )));
+        // An elapsed request deadline: the request may have been served.
+        assert!(!failed_before_dispatch(&local_status(
+            Code::Cancelled,
+            TONIC_TIMEOUT_EXPIRED,
+            &[],
+        )));
+        // A server-authored status is an answer, whatever accompanies it.
+        let answered = Status::with_details(
+            Code::Unavailable,
+            "operation was canceled",
+            vec![1_u8].into(),
+        );
+        assert!(!failed_before_dispatch(&answered));
+    }
 
     #[test]
     fn details_free_boundaries_require_exact_code_and_static_message() {
