@@ -638,6 +638,12 @@ migration PolicyCutoff from 1 to 2 {
         "catalog migration admission must accept explicit role and row_policy acknowledgements",
     );
 
+    assert_eq!(
+        v2_compiled.format_version(),
+        riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27,
+        "post-cutoff successor modifying role/row_policy must select BUNDLE_FORMAT_VERSION_V27"
+    );
+
     // 3. Construct a stored successor bundle whose persisted compatibility report omits the
     //    `role:` / `row_policy:` entries (`NoSemanticChange`), once at V27 (post-cutoff) and once
     //    re-framed to V26 (pre-cutoff).
@@ -659,7 +665,9 @@ migration PolicyCutoff from 1 to 2 {
             riffdb_contract_ir::CompatibilityReport::successor(vec![])
                 .expect("no-semantic-change compatibility report"),
         )
-        .expect("post-cutoff bundle with omitted role/row_policy entries builds");
+        .expect("omitted role/row_policy bundle builds")
+        .reencode_with_version_for_test(riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27)
+        .expect("post-cutoff V27 bundle encodes cleanly");
     assert_eq!(
         post_cutoff_omitted_ir.format_version(),
         riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27

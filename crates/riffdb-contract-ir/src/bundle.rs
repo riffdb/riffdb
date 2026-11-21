@@ -1215,7 +1215,11 @@ impl ContractBundle {
         mcp_command_names: McpCommandNameRegistryV2,
         compatibility: CompatibilityReport,
     ) -> Result<Self, IrValidationError> {
-        let version = if parent.is_some() {
+        let version = if parent.is_some()
+            && compatibility.entries().iter().any(|entry| {
+                entry.affected_path().starts_with("role:")
+                    || entry.affected_path().starts_with("row_policy:")
+            }) {
             BUNDLE_FORMAT_VERSION_V27
         } else if schema.requires_ir_v26() || commands.iter().any(CommandPlan::requires_ir_v26) {
             BUNDLE_FORMAT_VERSION_V26
