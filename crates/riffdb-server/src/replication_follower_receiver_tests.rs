@@ -730,63 +730,73 @@ async fn f48_auto_failover_election_is_suppressed_while_local_cutover_backfill_i
         .unwrap();
     let hold_id = fixture.manifest.fence().hold_id();
     let other_voter = ReplicationSourceHoldIdV1::new([0x73; 16]).unwrap();
-    let expired_coord = crate::replication_source::AutoFailoverCoordinator::new(
+    // Manual clock: one base instant, and every `now` is that instant plus an
+    // offset. Nothing is read from the clock again and nothing is subtracted
+    // from it, so the test cannot drift or underflow on a freshly booted host.
+    let t0 = std::time::Instant::now();
+    let at = |offset: Duration| -> Instant { (t0 + offset).into() };
+    let election_timeout = Duration::from_secs(20);
+    let coord = crate::replication_source::AutoFailoverCoordinator::new(
         vec![hold_id, other_voter],
         hold_id,
         Duration::from_secs(10),
-        Duration::from_secs(20),
-        std::time::Instant::now() - Duration::from_secs(25),
+        election_timeout,
+        t0,
     )
     .unwrap();
-    receiver.set_auto_failover(Some(expired_coord));
+    // This follower is voter rank 0, so its effective timeout has no offset.
+    assert_eq!(coord.effective_election_timeout(), election_timeout);
+    receiver.set_auto_failover(Some(coord));
+    let bound = election_timeout
+        * crate::replication_source::lease::PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE;
+    let tick = Duration::from_nanos(1);
 
     // Simulate a multi-slice local cutover backfill currently in progress on the follower.
     // Even if local backfill exceeds the election timeout, the follower MUST NOT start an
     // auto-failover election against a live primary while `pending_cutover` is active (F-48).
     receiver.pending_cutover = Some((vec![0x01], None));
-    assert!(
-        !receiver.should_start_auto_failover_election(Instant::now()),
-        "should_start_auto_failover_election must be false during pending_cutover backfill"
-    );
-    assert_eq!(
-        receiver.poll_auto_failover_election(Instant::now()),
-        None,
-        "poll_auto_failover_election must return None during pending_cutover backfill"
-    );
+    let promised = receiver.promised_epoch_handle();
+    let before = promised.load(Ordering::SeqCst);
+    for offset in [election_timeout, election_timeout * 2, bound - tick] {
+        assert!(
+            !receiver.should_start_auto_failover_election(at(offset)),
+            "the election must stay suppressed during pending_cutover backfill at {offset:?}"
+        );
+        assert_eq!(receiver.poll_auto_failover_election(at(offset)), None);
+    }
+    // Lease and vote state are not credited while suppressed.
+    assert_eq!(promised.load(Ordering::SeqCst), before);
 
-    // Suppression is bounded (F-48): the backfill observes no primary liveness,
-    // so once the primary has been silent for the bounded multiple of the
-    // election timeout the normal election applies even though the cutover is
-    // still pending. The coordinator last heard the primary 25 s ago with a
-    // 20 s election timeout; the manual clock below only moves `now`.
-    let last_activity = Instant::now() - Duration::from_secs(25);
-    let bound = Duration::from_secs(20)
-        * crate::replication_source::lease::PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE;
+    // Suppression is bounded: exactly at the bound the election applies even
+    // though the cutover is still pending.
     assert!(
-        !receiver
-            .should_start_auto_failover_election(last_activity + bound - Duration::from_secs(1)),
-        "suppression must hold until the bound"
-    );
-    let past_bound = last_activity + bound + Duration::from_secs(1);
-    assert!(
-        receiver.should_start_auto_failover_election(past_bound),
+        receiver.should_start_auto_failover_election(at(bound)),
         "election suppression during pending cutover backfill must be bounded"
     );
     assert!(receiver.pending_cutover.is_some());
-    // Lease and vote state are not credited: the promised epoch is untouched
-    // until the bounded election actually starts.
-    let promised = receiver.promised_epoch_handle();
-    let before = promised.load(Ordering::SeqCst);
-    assert_eq!(
-        receiver.poll_auto_failover_election(last_activity + bound - Duration::from_secs(1)),
-        None
-    );
-    assert_eq!(promised.load(Ordering::SeqCst), before);
-    assert!(receiver.poll_auto_failover_election(past_bound).is_some());
 
-    // Once pending_cutover clears (and without fresh primary activity), election eligibility resumes.
+    // Past the bound the election is submitted once per election timeout, not
+    // once per backfill slice.
+    for offset in [bound + tick, bound + election_timeout - tick] {
+        assert!(
+            !receiver.should_start_auto_failover_election(at(offset)),
+            "a second submission within one election timeout at {offset:?}"
+        );
+        assert_eq!(receiver.poll_auto_failover_election(at(offset)), None);
+    }
+    assert_eq!(promised.load(Ordering::SeqCst), before);
+    assert!(
+        receiver
+            .poll_auto_failover_election(at(bound + election_timeout))
+            .is_some()
+    );
+    assert!(!receiver.should_start_auto_failover_election(at(bound + election_timeout + tick)));
+
+    // Once pending_cutover clears (and without fresh primary activity), the
+    // normal, unpaced election eligibility resumes.
     receiver.pending_cutover = None;
-    assert!(receiver.should_start_auto_failover_election(Instant::now()));
+    assert!(receiver.should_start_auto_failover_election(at(election_timeout)));
+    assert!(receiver.should_start_auto_failover_election(at(election_timeout + tick)));
 }
 
 #[tokio::test]

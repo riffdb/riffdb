@@ -486,6 +486,8 @@ pub(crate) struct AutoFailoverCoordinator {
     lease_duration: Duration,
     effective_election_timeout: Duration,
     last_primary_activity: Instant,
+    /// Last election started past the pending-cutover bound (`F-48`).
+    last_backfill_election: Option<Instant>,
 }
 
 impl AutoFailoverCoordinator {
@@ -512,6 +514,7 @@ impl AutoFailoverCoordinator {
             lease_duration,
             effective_election_timeout,
             last_primary_activity: started_at,
+            last_backfill_election: None,
         })
     }
 
@@ -527,6 +530,7 @@ impl AutoFailoverCoordinator {
     pub(crate) fn record_primary_activity(&mut self, at: Instant) {
         if at > self.last_primary_activity {
             self.last_primary_activity = at;
+            self.last_backfill_election = None;
         }
     }
 
@@ -538,13 +542,23 @@ impl AutoFailoverCoordinator {
     /// from reading the stream (`F-48`). Nothing is credited to the primary:
     /// `last_primary_activity` is the last frame actually received. The
     /// follower only waits longer, up to
-    /// `PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE` election timeouts, after
-    /// which it elects exactly as it would without a pending cutover.
-    pub(crate) fn should_start_election_during_cutover_backfill(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.last_primary_activity)
-            >= self
-                .effective_election_timeout
-                .saturating_mul(PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE)
+    /// `PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE` effective election
+    /// timeouts. Past that bound it elects, and because the backfill loop asks
+    /// again after every slice, at most once per effective election timeout.
+    pub(crate) fn should_start_election_during_cutover_backfill(&mut self, now: Instant) -> bool {
+        let bound = self
+            .effective_election_timeout
+            .saturating_mul(PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE);
+        if now.saturating_duration_since(self.last_primary_activity) < bound {
+            return false;
+        }
+        if self.last_backfill_election.is_some_and(|last| {
+            now.saturating_duration_since(last) < self.effective_election_timeout
+        }) {
+            return false;
+        }
+        self.last_backfill_election = Some(now);
+        true
     }
 }
 
@@ -618,22 +632,25 @@ mod f126_tests {
         assert_eq!(effective, timeout + ELECTION_RANK_STEP);
         let bound = effective * PENDING_CUTOVER_ELECTION_TIMEOUT_MULTIPLE;
 
+        let tick = Duration::from_nanos(1);
         // Past the normal timeout a backfilling follower still waits...
         assert!(coord.should_start_election(t0 + effective));
         assert!(!coord.should_start_election_during_cutover_backfill(t0 + effective));
-        assert!(
-            !coord.should_start_election_during_cutover_backfill(
-                t0 + bound - Duration::from_millis(1)
-            )
-        );
-        // ...but only up to the bound, however long the backfill runs.
+        assert!(!coord.should_start_election_during_cutover_backfill(t0 + bound - tick));
+        // ...but only up to the bound, however long the backfill runs,
         assert!(coord.should_start_election_during_cutover_backfill(t0 + bound));
+        // and then once per effective election timeout, not once per slice.
+        assert!(!coord.should_start_election_during_cutover_backfill(t0 + bound + tick));
+        assert!(
+            !coord.should_start_election_during_cutover_backfill(t0 + bound + effective - tick)
+        );
+        assert!(coord.should_start_election_during_cutover_backfill(t0 + bound + effective));
         assert!(coord.should_start_election_during_cutover_backfill(t0 + bound * 10));
 
-        // Only real primary activity moves the deadline.
-        let heard = t0 + bound;
+        // Only real primary activity moves the deadline, and it re-arms pacing.
+        let heard = t0 + bound * 10 + tick;
         coord.record_primary_activity(heard);
-        assert!(!coord.should_start_election_during_cutover_backfill(heard + effective));
+        assert!(!coord.should_start_election_during_cutover_backfill(heard + bound - tick));
         assert!(coord.should_start_election_during_cutover_backfill(heard + bound));
     }
 

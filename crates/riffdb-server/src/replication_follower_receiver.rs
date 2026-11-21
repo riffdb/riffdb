@@ -284,9 +284,11 @@ impl FollowerReceiver {
     /// primary cannot be observed. The election is then deferred, but only up
     /// to the coordinator's bounded multiple of the election timeout since the
     /// last real primary activity (`F-48`); nothing is credited to the primary.
-    pub(crate) fn should_start_auto_failover_election(&self, now: Instant) -> bool {
+    /// Past the bound a `true` answer is given at most once per election
+    /// timeout, so the per-slice backfill loop cannot flood the election.
+    pub(crate) fn should_start_auto_failover_election(&mut self, now: Instant) -> bool {
         let pending_cutover = self.pending_cutover.is_some();
-        self.auto_failover.as_ref().is_some_and(|coord| {
+        self.auto_failover.as_mut().is_some_and(|coord| {
             if pending_cutover {
                 coord.should_start_election_during_cutover_backfill(now.into())
             } else {
