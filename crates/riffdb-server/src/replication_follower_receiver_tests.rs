@@ -722,6 +722,44 @@ async fn follower_worker_auto_failover_refreshes_on_primary_activity_and_fences_
 }
 
 #[tokio::test]
+async fn f48_auto_failover_election_is_suppressed_while_local_cutover_backfill_is_pending() {
+    let (fixture, build) = fixture().await;
+    let mut receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    let hold_id = fixture.manifest.fence().hold_id();
+    let other_voter = ReplicationSourceHoldIdV1::new([0x73; 16]).unwrap();
+    let expired_coord = crate::replication_source::AutoFailoverCoordinator::new(
+        vec![hold_id, other_voter],
+        hold_id,
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        std::time::Instant::now() - Duration::from_secs(25),
+    )
+    .unwrap();
+    receiver.set_auto_failover(Some(expired_coord));
+
+    // Simulate a multi-slice local cutover backfill currently in progress on the follower.
+    // Even if local backfill exceeds the election timeout, the follower MUST NOT start an
+    // auto-failover election against a live primary while `pending_cutover` is active (F-48).
+    receiver.pending_cutover = Some((vec![0x01], None));
+    assert!(
+        !receiver.should_start_auto_failover_election(Instant::now()),
+        "should_start_auto_failover_election must be false during pending_cutover backfill"
+    );
+    assert_eq!(
+        receiver.poll_auto_failover_election(Instant::now()),
+        None,
+        "poll_auto_failover_election must return None during pending_cutover backfill"
+    );
+
+    // Once pending_cutover clears (and without fresh primary activity), election eligibility resumes.
+    receiver.pending_cutover = None;
+    assert!(receiver.should_start_auto_failover_election(Instant::now()));
+}
+
+#[tokio::test]
 async fn idle_primary_quorum_lease_stays_alive_with_connected_follower_worker() {
     let (fixture, build) = fixture().await;
     let mut receiver = build

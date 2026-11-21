@@ -1307,9 +1307,13 @@ contract P08RecoveryTest version 1 {
             .expect("commit")
         };
 
-        // Commit 1 seeds groups 1 and 2. Commit 2 updates groups 1, 2, and adds group 3.
-        let c1 = make_commit(1, &[(1, 10), (2, 20)]);
-        let c2 = make_commit(2, &[(1, 5), (2, 7), (3, 100)]);
+        // Commit 1 seeds groups 2 and 3. Commit 2 introduces NEW group 1 FIRST
+        // (overflowing `running_byte_limit` on the very first key of commit 2!)
+        // and then updates existing groups 2 and 3. Because group 1 is processed
+        // before groups 2 and 3, an unfixed implementation that cleared `running`
+        // mid-commit would lose `Present(seq1)` for groups 2 and 3!
+        let c1 = make_commit(1, &[(2, 20), (3, 30)]);
+        let c2 = make_commit(2, &[(1, 100), (2, 5), (3, 7)]);
         let repo = MemCommitScan {
             commits: vec![c1, c2],
         };
@@ -1318,7 +1322,7 @@ contract P08RecoveryTest version 1 {
         let head = FrontierPosition::AppliedThrough(seq2);
 
         // Run once uncapped (ground truth) and once with a cap that fits the
-        // 2 entries from commit 1 but overflows mid-commit during commit 2!
+        // 2 entries from commit 1 but overflows on the VERY FIRST key of commit 2!
         let mut uncapped = FencedReplay::new(
             &repo,
             &resolved,
@@ -1339,23 +1343,29 @@ contract P08RecoveryTest version 1 {
             head,
             None,
         );
-        // Set limit so commit 1 (2 keys) fits, then commit 2 (3rd key) crosses the cap mid-commit!
+        // Set limit so commit 1 (groups 2 & 3) fits, then group 1 (first key in commit 2) overflows!
         let _ = capped.replay_apply_request(seq1).expect("capped c1");
         assert!(!capped.running_capped);
-        capped.running_byte_limit = capped.running_bytes; // Adding key 3 in commit 2 will overflow!
+        capped.running_byte_limit = capped.running_bytes;
         let actual_c2 = capped.replay_apply_request(seq2).expect("capped c2");
         assert!(capped.running_capped, "commit 2 must trigger cap crossing");
         assert_eq!(
             actual_c2.apply_hash(),
             expected_c2.apply_hash(),
-            "mid-commit cap crossing must produce the exact same apply request and priors"
+            "mid-commit cap crossing on first key must preserve Present(seq1) for subsequent keys 2 and 3"
         );
-        // Verify groups 1 and 2 both kept Present(seq1) rather than being emitted as Absent.
+        // Verify groups 2 and 3 both kept Present(seq1) rather than being emitted as Absent.
         let present_count = actual_c2
             .row_updates()
             .iter()
             .filter(|u| u.prior() == ProjectionRowPrior::Present(seq1))
             .count();
         assert_eq!(present_count, 2);
+        let absent_count = actual_c2
+            .row_updates()
+            .iter()
+            .filter(|u| u.prior() == ProjectionRowPrior::Absent)
+            .count();
+        assert_eq!(absent_count, 1);
     }
 }

@@ -226,3 +226,115 @@ fn follower_columnar_admission_checks_source_frontier_and_v2_identity_without_se
     let renamed = resolve_columnar_bindings(&[renamed], Some(&bundle)).unwrap();
     validate_follower_columnar_controls(&renamed, &[good], 1, head).unwrap();
 }
+
+#[test]
+fn f197_follower_rebind_rejects_typos_and_skips_only_migration_dropped_projections() {
+    struct MapRepo(Vec<riffdb_storage_api::StoredContractBundleV1>);
+    impl riffdb_storage_api::CatalogRepository for MapRepo {
+        fn read_active_catalog(
+            &self,
+        ) -> Result<
+            Option<riffdb_storage_api::ActiveCatalogPointerV1>,
+            riffdb_storage_api::StorageError,
+        > {
+            Ok(None)
+        }
+        fn read_contract_bundle(
+            &self,
+            lineage: &riffdb_types::ContractLineage,
+            contract_version: riffdb_types::ContractVersion,
+        ) -> Result<
+            Option<riffdb_storage_api::StoredContractBundleV1>,
+            riffdb_storage_api::StorageError,
+        > {
+            Ok(self
+                .0
+                .iter()
+                .find(|b| b.lineage() == lineage && b.contract_version() == contract_version)
+                .cloned())
+        }
+    }
+
+    let v1_source = r#"
+contract ColumnarDrop version 1 {
+  entity Ticket {
+    key (org_id: uuid, ticket_id: uuid)
+    field title: string<64>
+    field legacy_tag: string<32>
+  }
+  aggregate Tickets {
+    root Ticket
+    partition_by org_id
+    conflict_key (org_id, ticket_id)
+  }
+}
+"#;
+    let v2_source = r#"
+contract ColumnarDrop version 2 {
+  entity Ticket {
+    key (org_id: uuid, ticket_id: uuid)
+    field title: string<64>
+  }
+  aggregate Tickets {
+    root Ticket
+    partition_by org_id
+    conflict_key (org_id, ticket_id)
+  }
+}
+"#;
+    let v1 = riffdb_contract_compiler::compile_contract_source(v1_source).expect("v1 compiles");
+    let v2 =
+        riffdb_contract_compiler::compile_contract_successor(v2_source, &v1).expect("v2 compiles");
+    let v1_stored = riffdb_storage_api::StoredContractBundleV1::new(
+        v1.lineage().clone(),
+        v1.contract_version(),
+        v1.bundle_hash(),
+        v1.canonical_bytes().to_vec(),
+    )
+    .expect("v1 stored");
+    let v2_stored = riffdb_storage_api::StoredContractBundleV1::new(
+        v2.lineage().clone(),
+        v2.contract_version(),
+        v2.bundle_hash(),
+        v2.canonical_bytes().to_vec(),
+    )
+    .expect("v2 stored");
+    let repo = MapRepo(vec![v1_stored, v2_stored]);
+
+    // 1. A typo'd entity or field that NEVER existed in any ancestor MUST fail closed!
+    let typo_entity = ConfiguredProjection::for_test("bad_ent", "Tikcet", &["title"], "org_id");
+    assert!(
+        crate::columnar_adapter::admission::resolve_columnar_bindings_for_rebind(
+            &[typo_entity],
+            Some(&v2),
+            &repo
+        )
+        .is_err(),
+        "typo'd entity name on follower must fail closed"
+    );
+    let typo_field = ConfiguredProjection::for_test("bad_fld", "Ticket", &["tltle"], "org_id");
+    assert!(
+        crate::columnar_adapter::admission::resolve_columnar_bindings_for_rebind(
+            &[typo_field],
+            Some(&v2),
+            &repo
+        )
+        .is_err(),
+        "typo'd field name on follower must fail closed"
+    );
+
+    // 2. A projection referencing `legacy_tag` that existed in ancestor `v1` and was dropped in
+    //    `v2` skips cleanly while surviving projections remain bound!
+    let surviving = ConfiguredProjection::for_test("live_proj", "Ticket", &["title"], "org_id");
+    let dropped = ConfiguredProjection::for_test("old_proj", "Ticket", &["legacy_tag"], "org_id");
+    let (bindings, dropped_names) =
+        crate::columnar_adapter::admission::resolve_columnar_bindings_for_rebind(
+            &[surviving, dropped],
+            Some(&v2),
+            &repo,
+        )
+        .expect("migration-dropped configured projection must skip cleanly on follower");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].name, "live_proj");
+    assert_eq!(dropped_names, vec!["old_proj".to_owned()]);
+}

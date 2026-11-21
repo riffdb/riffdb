@@ -865,6 +865,51 @@ impl BulkRowsDatabase {
         digest_seed: u8,
         admission_request_seed: u8,
     ) -> CommandExecutionPreparation {
+        self.prepare_extra_child_with_cancel(
+            ports,
+            row_id,
+            child_id,
+            input_request_seed,
+            digest_seed,
+            admission_request_seed,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_cancelled_extra_child(
+        &self,
+        ports: &RedbOperationalPorts,
+        row_id: [u8; 16],
+        child_id: [u8; 16],
+        input_request_seed: u8,
+        digest_seed: u8,
+        admission_request_seed: u8,
+    ) -> CommandExecutionPreparation {
+        self.prepare_extra_child_with_cancel(
+            ports,
+            row_id,
+            child_id,
+            input_request_seed,
+            digest_seed,
+            admission_request_seed,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_extra_child_with_cancel_handle(
+        &self,
+        ports: &RedbOperationalPorts,
+        row_id: [u8; 16],
+        child_id: [u8; 16],
+        input_request_seed: u8,
+        digest_seed: u8,
+        admission_request_seed: u8,
+    ) -> (
+        CommandExecutionPreparation,
+        riffdb_commit::CommandCancellationHandle,
+    ) {
         let plan = self.command_plan("PutExtraChild");
         let input = input_record(
             plan.input().record(),
@@ -879,7 +924,7 @@ impl BulkRowsDatabase {
             ],
         );
         let caller_key = canonical_uuid_text(input_request_seed);
-        self.prepare_command(
+        self.prepare_command_with_handle(
             ports,
             plan,
             input,
@@ -887,6 +932,31 @@ impl BulkRowsDatabase {
             digest_seed,
             admission_request_seed,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_extra_child_with_cancel(
+        &self,
+        ports: &RedbOperationalPorts,
+        row_id: [u8; 16],
+        child_id: [u8; 16],
+        input_request_seed: u8,
+        digest_seed: u8,
+        admission_request_seed: u8,
+        pre_cancel: bool,
+    ) -> CommandExecutionPreparation {
+        let (prep, handle) = self.prepare_extra_child_with_cancel_handle(
+            ports,
+            row_id,
+            child_id,
+            input_request_seed,
+            digest_seed,
+            admission_request_seed,
+        );
+        if pre_cancel {
+            handle.cancel();
+        }
+        prep
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -945,6 +1015,30 @@ impl BulkRowsDatabase {
         digest_seed: u8,
         admission_request_seed: u8,
     ) -> CommandExecutionPreparation {
+        self.prepare_command_with_handle(
+            ports,
+            plan,
+            input,
+            caller_key_text,
+            digest_seed,
+            admission_request_seed,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_command_with_handle(
+        &self,
+        ports: &RedbOperationalPorts,
+        plan: &CommandPlan,
+        input: CanonicalRecord,
+        caller_key_text: &str,
+        digest_seed: u8,
+        admission_request_seed: u8,
+    ) -> (
+        CommandExecutionPreparation,
+        riffdb_commit::CommandCancellationHandle,
+    ) {
         let reference = ExecutablePlanRef::new(
             self.checked_bundle.lineage().clone(),
             self.checked_bundle.contract_version(),
@@ -990,12 +1084,12 @@ impl BulkRowsDatabase {
             self.checked_bundle.lineage().clone(),
             facts.partition_key().clone(),
         );
-        let (control, _cancellation) = CommandRequestControl::new(
+        let (control, cancellation) = CommandRequestControl::new(
             Instant::now()
                 .checked_add(Duration::from_secs(30))
                 .expect("representable bulk command deadline"),
         );
-        CommandExecutionPreparation::new(
+        let prep = CommandExecutionPreparation::new(
             database_id(),
             &environment(),
             resolved,
@@ -1013,7 +1107,8 @@ impl BulkRowsDatabase {
         ))))
         .expect("attach exact bulk audit lifecycle")
         .with_post_evaluation_authorizer(Box::new(post_evaluation_authorization))
-        .expect("attach exact bulk post-evaluation authorization")
+        .expect("attach exact bulk post-evaluation authorization");
+        (prep, cancellation)
     }
 
     pub(crate) fn assert_rows_present(

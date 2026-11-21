@@ -2826,20 +2826,28 @@ fn swap_promoted_store_into_place_journaled(
 fn predecessor_database_lock_is_contended(
     database_path: &Path,
     primary_backup_root: &Path,
-) -> bool {
+    retained_database_path: Option<&Path>,
+) -> Result<bool, io::Error> {
     let maintenance_owner_lock = primary_backup_root.join(".maintenance").join("owner.lock");
-    for candidate in [&maintenance_owner_lock, database_path] {
-        if !candidate.is_file() {
-            continue;
-        }
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(candidate) else {
-            continue;
+    let mut candidates = vec![maintenance_owner_lock.as_path(), database_path];
+    if let Some(retained) = retained_database_path {
+        candidates.push(retained);
+    }
+    for candidate in candidates {
+        let file = match OpenOptions::new().read(true).write(true).open(candidate) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         };
-        if matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)) {
-            return true;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+            }
+            Err(fs::TryLockError::WouldBlock) => return Ok(true),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
         }
     }
-    false
+    Ok(false)
 }
 
 fn read_stage_meta(path: &Path) -> Option<OnlineUpgradeStageMetaV1> {
@@ -2878,7 +2886,11 @@ async fn try_resume_interrupted_online_upgrade_swap(
         let stage_meta_path = stage_root.join(STAGE_META_FILE);
         if journal_path.is_file() {
             let Ok(journal) = read_swap_journal(&journal_path) else {
-                continue;
+                return Some(local_error(
+                    identity,
+                    "corrupt_swap_journal",
+                    "interrupted online upgrade swap journal is unreadable or corrupt; inspect stage directory before retrying",
+                ));
             };
             let target_matches = journal.target_db == database_path
                 || (fs::canonicalize(&journal.target_db)
@@ -2896,8 +2908,10 @@ async fn try_resume_interrupted_online_upgrade_swap(
             if !target_matches || journal.phase == SwapJournalPhaseV1::Completed {
                 continue;
             }
-            // F-09/F-49: never rename database files while a live predecessor
-            // daemon could still hold them open.
+            // F-09/F-49: stop any requested predecessor first, then UNCONDITIONALLY
+            // probe database, maintenance, and retained locks fail-closed so a
+            // supervisor-restarted daemon or dead --predecessor-pid can never be
+            // renamed under.
             if let Some(pid) = predecessor_pid {
                 if stop_predecessor_process(pid).await.is_err() {
                     return Some(local_error(
@@ -2914,12 +2928,28 @@ async fn try_resume_interrupted_online_upgrade_swap(
                         "failed to stop systemd riffdbd.service cleanly before resuming interrupted swap journal",
                     ));
                 }
-            } else if predecessor_database_lock_is_contended(database_path, primary_backup_root) {
-                return Some(local_error(
-                    identity,
-                    "predecessor_still_running",
-                    "database lock is held by a live process; stop riffdbd or pass --predecessor-pid/--predecessor-systemd before resuming swap",
-                ));
+            }
+            let retained_db_path = journal.retained_dir.join(db_file_name_str);
+            match predecessor_database_lock_is_contended(
+                database_path,
+                primary_backup_root,
+                Some(&retained_db_path),
+            ) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Some(local_error(
+                        identity,
+                        "predecessor_still_running",
+                        "database lock is held by a live process; stop riffdbd or pass --predecessor-pid/--predecessor-systemd before resuming swap",
+                    ));
+                }
+                Err(_) => {
+                    return Some(local_error(
+                        identity,
+                        "predecessor_lock_probe_failed",
+                        "unable to verify predecessor database lock state; refuse swap resume fail-closed",
+                    ));
+                }
             }
             if resume_online_upgrade_swap_journal(
                 &journal_path,
@@ -3439,7 +3469,8 @@ mod tests {
         fs::write(&owner_lock_path, b"").unwrap();
 
         assert!(
-            !predecessor_database_lock_is_contended(&db_path, &backup_root),
+            !predecessor_database_lock_is_contended(&db_path, &backup_root, None)
+                .expect("unlocked probe succeeds"),
             "unlocked files must not report contention"
         );
 
@@ -3450,14 +3481,146 @@ mod tests {
             .unwrap();
         held.try_lock().expect("acquire owner.lock");
         assert!(
-            predecessor_database_lock_is_contended(&db_path, &backup_root),
+            predecessor_database_lock_is_contended(&db_path, &backup_root, None)
+                .expect("contended probe succeeds"),
             "held .maintenance/owner.lock must report predecessor_still_running contention"
         );
         drop(held);
         assert!(
-            !predecessor_database_lock_is_contended(&db_path, &backup_root),
+            !predecessor_database_lock_is_contended(&db_path, &backup_root, None)
+                .expect("released probe succeeds"),
             "releasing owner.lock must clear contention"
         );
+
+        // F-09/F-49: lock held on retained predecessor database file is also detected.
+        let retained_db = dir.join("retained.redb");
+        fs::write(&retained_db, b"retained").unwrap();
+        let retained_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&retained_db)
+            .unwrap();
+        retained_lock.try_lock().expect("acquire retained db lock");
+        assert!(
+            predecessor_database_lock_is_contended(&db_path, &backup_root, Some(&retained_db))
+                .expect("retained probe succeeds"),
+            "held retained database lock must report contention"
+        );
+        drop(retained_lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // req: REP-005, REC-001
+    #[tokio::test]
+    async fn f09_f49_resume_swap_probes_locks_even_with_dead_predecessor_pid_and_fails_closed_on_corrupt_journal()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "riffdb-f09-f49-swap-resume-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_dir = dir.join(".riffdb-online-upgrade-f09");
+        let stage_data = stage_dir.join("data");
+        let retained_dir = stage_dir.join("predecessor-retained");
+        let backup_root = dir.join("backups");
+        let maint_dir = backup_root.join(".maintenance");
+        fs::create_dir_all(&stage_data).unwrap();
+        fs::create_dir_all(&retained_dir).unwrap();
+        fs::create_dir_all(&maint_dir).unwrap();
+
+        let target_db = dir.join("riffdb.redb");
+        let stage_db = stage_data.join("riffdb.redb");
+        let journal_path = stage_dir.join(SWAP_JOURNAL_FILE);
+        fs::write(&target_db, b"old-db").unwrap();
+        fs::write(&stage_db, b"new-db").unwrap();
+        let owner_lock_path = maint_dir.join("owner.lock");
+        fs::write(&owner_lock_path, b"").unwrap();
+
+        // Case 1: corrupt swap.journal must fail closed with corrupt_swap_journal (never silently skipped).
+        fs::write(&journal_path, b"{not-valid-json").unwrap();
+        let corrupt = try_resume_interrupted_online_upgrade_swap(
+            CommandIdentity::StorageUpgrade,
+            &dir,
+            &target_db,
+            "riffdb.redb",
+            &backup_root,
+            None,
+            None,
+        )
+        .await
+        .expect("corrupt swap.journal must return terminal error");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        corrupt.emit(crate::cli::OutputMode::Json, &mut stdout, &mut stderr);
+        let corrupt_out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            corrupt_out.contains("corrupt_swap_journal"),
+            "corrupt swap.journal must fail closed with corrupt_swap_journal, got: {corrupt_out}"
+        );
+
+        // Case 2: valid in-progress swap.journal + dead --predecessor-pid + live held owner.lock
+        // (simulating a supervisor-restarted daemon) MUST refuse with predecessor_still_running.
+        let journal = OnlineUpgradeSwapJournalV1 {
+            schema: SWAP_JOURNAL_SCHEMA_V1.to_owned(),
+            database_id: "018f0f8b-7c6d-7e31-8a4f-2c2d37a52b10".to_owned(),
+            fence_operation_id: "00112233445566778899aabbccddeeff".to_owned(),
+            promote_operation_id: "ffeeddccbbaa99887766554433221100".to_owned(),
+            target_db: target_db.clone(),
+            stage_db: stage_db.clone(),
+            retained_dir: retained_dir.clone(),
+            predecessor_suffixes: vec![String::new()],
+            successor_suffixes: vec![String::new()],
+            phase: SwapJournalPhaseV1::MovingPredecessor,
+            completed_predecessor_count: 0,
+            completed_successor_count: 0,
+            original_uid: None,
+            original_gid: None,
+        };
+        write_swap_journal(&journal_path, &journal).unwrap();
+
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&owner_lock_path)
+            .unwrap();
+        held.try_lock().expect("hold owner.lock");
+
+        // Use a PID that is guaranteed not alive (outside Linux pid_max=4194304).
+        let dead_pid = 4_194_300_u32;
+        let refused = try_resume_interrupted_online_upgrade_swap(
+            CommandIdentity::StorageUpgrade,
+            &dir,
+            &target_db,
+            "riffdb.redb",
+            &backup_root,
+            Some(dead_pid),
+            None,
+        )
+        .await
+        .expect("contended lock must refuse swap resume even when --predecessor-pid is dead");
+        stdout.clear();
+        stderr.clear();
+        refused.emit(crate::cli::OutputMode::Json, &mut stdout, &mut stderr);
+        let refused_out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            refused_out.contains("predecessor_still_running"),
+            "dead --predecessor-pid must still run lock probe and refuse contended lock, got: {refused_out}"
+        );
+        assert_eq!(
+            fs::read(&target_db).unwrap(),
+            b"old-db",
+            "refused swap resume must not touch target database"
+        );
+        drop(held);
 
         let _ = fs::remove_dir_all(&dir);
     }

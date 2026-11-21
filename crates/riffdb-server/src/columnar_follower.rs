@@ -87,6 +87,7 @@ impl FollowerColumnarRuntime {
         let (bindings, dropped_configured) = resolve_columnar_bindings_for_rebind(
             projections,
             view.catalog().map(|c| c.bundle().bundle()),
+            view.snapshot(),
         )?;
         if !dropped_configured.is_empty() {
             tracing::warn!(
@@ -156,6 +157,7 @@ impl FollowerColumnarRuntime {
             crate::columnar_adapter::admission::resolve_columnar_bindings_for_rebind(
                 &self.projections,
                 catalog_bundle,
+                view.snapshot(),
             )
             .map_err(|_| {
                 if catalog_bundle.is_none() {

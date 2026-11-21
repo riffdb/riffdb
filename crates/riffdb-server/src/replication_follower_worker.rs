@@ -159,7 +159,7 @@ async fn run(
                         riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
                     ));
                 }
-                if receiver.take_immediate_ack_flush() {
+                if receiver.has_pending_cutover() || receiver.take_immediate_ack_flush() {
                     continue;
                 }
             }

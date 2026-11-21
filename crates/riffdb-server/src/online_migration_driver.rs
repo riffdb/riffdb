@@ -144,27 +144,140 @@ pub(crate) fn drive_online_migration_to_convergence(
                 }
             });
         }
-        let snapshot_res = {
-            let slot = maintenance_storage.read().map_err(|_| ())?;
-            let maintenance = slot.ordinary_ref().map_err(|_| ())?;
-            RedbOnlineMigrationController::finish_snapshotting_with_pacing(
-                maintenance,
-                shared_ports,
-                operation_id,
-                build,
-                riffdb_storage_redb::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
-                |_, _| {
-                    if cancel.load(Ordering::Acquire) || sync_handle.stop_reason().is_some() {
-                        Err(riffdb_storage_api::StorageError::new(
-                            riffdb_storage_api::StorageErrorKind::Unavailable,
+        let snapshot_res = (|| -> Result<
+            riffdb_storage_api::OnlineContractMigrationReceiptV1,
+            riffdb_storage_api::StorageError,
+        > {
+            let (backup_name, identity, history, current) = {
+                let slot = maintenance_storage.read().map_err(|_| {
+                    riffdb_storage_api::StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::Unavailable,
+                        None,
+                    )
+                })?;
+                let maintenance = slot.ordinary_ref().map_err(|_| {
+                    riffdb_storage_api::StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::Unavailable,
+                        None,
+                    )
+                })?;
+                let cur = maintenance
+                    .read_online_contract_migration_receipt(operation_id)?
+                    .ok_or_else(|| {
+                        riffdb_storage_api::StorageError::new(
+                            riffdb_storage_api::StorageErrorKind::CorruptData,
                             None,
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                },
-            )
-        };
+                        )
+                    })?;
+                if cur.current_phase() != OnlineMigrationPhaseV1::Snapshotting {
+                    return Ok(cur);
+                }
+                let (candidate_bundle, migration_bundle) =
+                    maintenance.read_online_contract_migration_artifacts(operation_id)?;
+                shared_ports.emit_online_migration_prepare_v3(
+                    cur.database_id(),
+                    operation_id,
+                    cur.input_hash(),
+                    cur.artifacts(),
+                    &candidate_bundle,
+                    &migration_bundle,
+                )?;
+                let (backup_name, _, identity, history) = maintenance
+                    .snapshot_online_contract_migration_backup(shared_ports, operation_id, build)?;
+                (backup_name, identity, history, cur)
+            };
+            let after_backup = if current.backup_manifest().is_none() {
+                let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| {
+                    riffdb_storage_api::StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::Unavailable,
+                        None,
+                    )
+                })?;
+                let slot = maintenance_storage.read().map_err(|_| {
+                    riffdb_storage_api::StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::Unavailable,
+                        None,
+                    )
+                })?;
+                let maintenance = slot.ordinary_ref().map_err(|_| {
+                    riffdb_storage_api::StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::Unavailable,
+                        None,
+                    )
+                })?;
+                let updated = current
+                    .clone()
+                    .with_pinned_anchor(Some(history.lineage()), Some(history.tail()))
+                    .and_then(|r| r.with_backup(backup_name, identity))
+                    .map_err(|_| {
+                        riffdb_storage_api::StorageError::new(
+                            riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                            None,
+                        )
+                    })?;
+                maintenance.replace_online_contract_migration_receipt(&updated, &current)?;
+                updated
+            } else {
+                current
+            };
+            let (_, stage_identity) = {
+                let slot = maintenance_storage.read().map_err(|_| {
+                    riffdb_storage_api::StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::Unavailable,
+                        None,
+                    )
+                })?;
+                let maintenance = slot.ordinary_ref().map_err(|_| {
+                    riffdb_storage_api::StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::Unavailable,
+                        None,
+                    )
+                })?;
+                maintenance.materialize_online_contract_migration_stage_paced(
+                    operation_id,
+                    riffdb_storage_redb::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+                    |_, _| {
+                        if cancel.load(Ordering::Acquire) || sync_handle.stop_reason().is_some() {
+                            Err(riffdb_storage_api::StorageError::new(
+                                riffdb_storage_api::StorageErrorKind::Unavailable,
+                                None,
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )?
+            };
+            let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| {
+                riffdb_storage_api::StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::Unavailable,
+                    None,
+                )
+            })?;
+            let slot = maintenance_storage.read().map_err(|_| {
+                riffdb_storage_api::StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::Unavailable,
+                    None,
+                )
+            })?;
+            let maintenance = slot.ordinary_ref().map_err(|_| {
+                riffdb_storage_api::StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::Unavailable,
+                    None,
+                )
+            })?;
+            let backfilling = after_backup
+                .clone()
+                .begin_backfilling(stage_identity)
+                .map_err(|_| {
+                    riffdb_storage_api::StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                        None,
+                    )
+                })?;
+            maintenance.replace_online_contract_migration_receipt(&backfilling, &after_backup)?;
+            Ok(backfilling)
+        })();
         match snapshot_res {
             Ok(updated) => receipt = updated,
             Err(_) if cancel.load(Ordering::Acquire) => return Err(()),
@@ -267,6 +380,8 @@ pub(crate) fn drive_online_migration_to_convergence(
                         checked_rows,
                         changed_rows,
                     )?;
+                    let _receipt_guard =
+                        maintenance_storage.lock_online_receipt().map_err(|_| ())?;
                     let slot = maintenance_storage.read().map_err(|_| ())?;
                     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
                     if let Some(cur) = maintenance
@@ -610,6 +725,7 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
     drop(ports);
 
     {
+        let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
         let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
         match maintenance
@@ -644,6 +760,7 @@ pub(crate) fn publish_and_complete_online_cutover(
     operation_id: ContractMigrationOperationId,
     administration_sequence: AdministrationSequence,
 ) -> Result<(), ()> {
+    let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
     let slot = maintenance_storage.read().map_err(|_| ())?;
     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
     let receipt = maintenance
@@ -701,6 +818,7 @@ fn update_backfill_progress_locked(
     checked_rows: u64,
     changed_rows: u64,
 ) -> Result<(), ()> {
+    let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
     let slot = maintenance_storage.read().map_err(|_| ())?;
     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
     let Some(current) = maintenance
@@ -729,6 +847,7 @@ fn update_catch_up_progress_locked(
     lag_commits: u64,
     catch_up_lagging: bool,
 ) -> Result<(), ()> {
+    let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
     let slot = maintenance_storage.read().map_err(|_| ())?;
     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
     let Some(current) = maintenance
@@ -756,6 +875,7 @@ fn fail_closed_locked(
     failure: ContractMigrationReceiptFailureV1,
     finding_code: Option<&str>,
 ) -> Result<(), ()> {
+    let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
     let slot = maintenance_storage.read().map_err(|_| ())?;
     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
     RedbOnlineMigrationController::fail_closed(
@@ -833,7 +953,7 @@ impl OnlineWorkerSyncHandle {
         true
     }
 
-    fn mark_finished(&self) {
+    pub(crate) fn mark_finished(&self) {
         if let Ok(mut done) = self.finished.0.lock() {
             *done = true;
             self.finished.1.notify_all();

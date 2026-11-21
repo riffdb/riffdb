@@ -6373,6 +6373,7 @@ struct ReloadingTlsIncoming {
     identity: ReloadableTlsIdentity,
     handshake_timeout: Duration,
     maximum_handshakes: usize,
+    renewal_timer: Option<Pin<Box<tokio::time::Interval>>>,
 }
 
 impl ReloadingTlsIncoming {
@@ -6381,6 +6382,11 @@ impl ReloadingTlsIncoming {
         identity: ReloadableTlsIdentity,
         bounds: ListenerBounds,
     ) -> Self {
+        let renewal_timer = identity.has_auto_issue_renewal().then(|| {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            Box::pin(interval)
+        });
         Self {
             incoming,
             incoming_ended: false,
@@ -6388,6 +6394,7 @@ impl ReloadingTlsIncoming {
             identity,
             handshake_timeout: bounds.handshake_timeout(),
             maximum_handshakes: bounds.max_connections().get() as usize,
+            renewal_timer,
         }
     }
 }
@@ -6396,6 +6403,15 @@ impl Stream for ReloadingTlsIncoming {
     type Item = Result<TlsConnection, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        if let Some(timer) = this.renewal_timer.as_mut() {
+            while timer.as_mut().poll_tick(context).is_ready() {
+                // F-189: proactively renew and reload auto-issued leaves while
+                // idle so the first post-idle handshake never observes an
+                // expired leaf certificate.
+                this.identity.poll_auto_issue_reload_and_renewal();
+            }
+        }
         'poll: loop {
             while !self.incoming_ended && self.handshakes.len() < self.maximum_handshakes {
                 match Pin::new(&mut self.incoming).poll_next(context) {
@@ -6553,7 +6569,23 @@ impl ReloadableTlsIdentity {
         })
     }
 
+    fn has_auto_issue_renewal(&self) -> bool {
+        self.auto_issue_renewal.is_some()
+    }
+
+    fn poll_auto_issue_reload_and_renewal(&mut self) {
+        self.try_reload_tls_files();
+        self.maybe_renew_auto_issued_leaf();
+    }
+
     fn maybe_renew_auto_issued_leaf(&mut self) {
+        struct InFlightResetGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for InFlightResetGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
         let Some(renewal) = self.auto_issue_renewal.as_ref() else {
             return;
         };
@@ -6587,6 +6619,8 @@ impl ReloadableTlsIdentity {
         let in_flight = Arc::clone(&renewal.in_flight);
         let next_retry_at = Arc::clone(&renewal.next_retry_at);
         tokio::task::spawn_blocking(move || {
+            // F-189: RAII guard ensures `in_flight` resets even if renewal panics.
+            let _in_flight_guard = InFlightResetGuard(in_flight);
             let renewed = renew_auto_issued_tls_files_at(
                 &certificate_path,
                 &private_key_path,
@@ -6600,17 +6634,17 @@ impl ReloadableTlsIdentity {
             );
             if let Ok(mut retry_guard) = next_retry_at.lock() {
                 *retry_guard = if renewed.is_ok() {
-                    None
+                    // Brief cooldown so concurrent handshakes reload the newly
+                    // written leaf before re-triggering keygen.
+                    Some(std::time::Instant::now() + Duration::from_secs(5))
                 } else {
                     Some(std::time::Instant::now() + Duration::from_secs(30))
                 };
             }
-            in_flight.store(false, Ordering::Release);
         });
     }
 
-    fn snapshot_for_new_handshake(&mut self) -> TlsHandshakeSnapshot {
-        self.maybe_renew_auto_issued_leaf();
+    fn try_reload_tls_files(&mut self) {
         let observed = tls_file_pair_identity(
             &self.certificate_path,
             &self.private_key_path,
@@ -6625,11 +6659,11 @@ impl ReloadableTlsIdentity {
                 );
                 self.unavailable_reported = true;
             }
-            return self.current_snapshot();
+            return;
         };
         self.unavailable_reported = false;
         if observed == self.current_files || self.rejected_files.as_ref() == Some(&observed) {
-            return self.current_snapshot();
+            return;
         }
         match load_tls_snapshot(
             &self.certificate_path,
@@ -6656,8 +6690,22 @@ impl ReloadableTlsIdentity {
                     },
                 );
                 self.rejected_files = Some(observed);
+                // F-189: Back off auto-renewal when reload rejects the written
+                // files so subsequent handshakes do not spin keygen in a loop.
+                if let Some(renewal) = self.auto_issue_renewal.as_ref()
+                    && let Ok(mut retry_guard) = renewal.next_retry_at.lock()
+                {
+                    *retry_guard = Some(std::time::Instant::now() + Duration::from_secs(30));
+                }
             }
         }
+    }
+
+    fn snapshot_for_new_handshake(&mut self) -> TlsHandshakeSnapshot {
+        // F-189: Reload newly written TLS files (updating `renew_at`) BEFORE
+        // checking whether to spawn another renewal.
+        self.try_reload_tls_files();
+        self.maybe_renew_auto_issued_leaf();
         self.current_snapshot()
     }
 
@@ -6761,43 +6809,45 @@ fn renew_auto_issued_tls_files_at(
         load_client_ca_root_store(client_ca)?;
     }
 
-    // F-189: If the existing local CA certificate and key are present and the CA
-    // itself is still valid, re-issue ONLY the leaf certificates under the
-    // existing CA so existing clients pinning `ca.pem` do not break.
+    // F-189: If an existing local CA certificate or key is already present on
+    // disk, NEVER silently mint a replacement CA and overwrite `ca.pem` (which
+    // would invalidate every pinned client). Re-issue ONLY the leaf under the
+    // existing CA, failing closed if the existing CA is expired, not-yet-valid,
+    // near expiry, corrupt, or unreadable.
     let mut reused_existing_ca = false;
-    let bundle = if ca_cert_path.exists() && ca_key_path.exists() {
-        let ca_valid = read_transport_file(ca_cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)
-            .ok()
-            .and_then(|(cert_bytes, _)| String::from_utf8(cert_bytes).ok())
-            .and_then(|ca_cert_pem| {
-                let (ca_nb, ca_na) =
-                    riffdb_config::certificate_validity_window_unix(&ca_cert_pem).ok()?;
-                let now_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()?
-                    .as_secs();
-                if now_unix < ca_nb || now_unix >= ca_na {
-                    return None;
-                }
-                let (key_bytes, _) =
-                    read_transport_file(ca_key_path, MAX_PRIVATE_KEY_BYTES, true).ok()?;
-                let ca_key_pem = String::from_utf8(key_bytes).ok()?;
-                riffdb_config::reissue_leaf_bundle_from_ca_pem(
-                    &ca_cert_pem,
-                    &ca_key_pem,
-                    endpoint,
-                    validity_days,
-                    issue_client,
-                )
-                .ok()
-            });
-        if let Some(bundle) = ca_valid {
-            reused_existing_ca = true;
-            bundle
-        } else {
-            riffdb_config::issue_tls_bundle(endpoint, validity_days, issue_client)
-                .map_err(|_| DaemonError::TlsConfiguration)?
+    let bundle = if ca_cert_path.exists() || ca_key_path.exists() {
+        if !ca_cert_path.exists() || !ca_key_path.exists() {
+            return Err(DaemonError::TlsConfiguration);
         }
+        let (cert_bytes, _) = read_transport_file(ca_cert_path, MAX_CERTIFICATE_CHAIN_BYTES, false)
+            .map_err(|_| DaemonError::TlsConfiguration)?;
+        let ca_cert_pem =
+            String::from_utf8(cert_bytes).map_err(|_| DaemonError::TlsConfiguration)?;
+        let (ca_nb, ca_na) = riffdb_config::certificate_validity_window_unix(&ca_cert_pem)
+            .map_err(|_| DaemonError::TlsConfiguration)?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| DaemonError::TlsConfiguration)?
+            .as_secs();
+        if now_unix < ca_nb || now_unix >= ca_na {
+            return Err(DaemonError::TlsConfiguration);
+        }
+        let (key_bytes, _) = read_transport_file(ca_key_path, MAX_PRIVATE_KEY_BYTES, true)
+            .map_err(|_| DaemonError::TlsConfiguration)?;
+        let ca_key_pem = String::from_utf8(key_bytes).map_err(|_| DaemonError::TlsConfiguration)?;
+        let bundle = riffdb_config::reissue_leaf_bundle_from_ca_pem(
+            &ca_cert_pem,
+            &ca_key_pem,
+            endpoint,
+            validity_days,
+            issue_client,
+        )
+        .map_err(|_| DaemonError::TlsConfiguration)?;
+        reused_existing_ca = true;
+        bundle
+    } else if force_leaf_renewal {
+        // Runtime leaf renewal must never mint a brand-new CA if the CA files disappeared.
+        return Err(DaemonError::TlsConfiguration);
     } else {
         riffdb_config::issue_tls_bundle(endpoint, validity_days, issue_client)
             .map_err(|_| DaemonError::TlsConfiguration)?
@@ -8863,5 +8913,115 @@ mod tests {
         }
         let unmatched = TlsServerIdentity::parse("unmatched.example.com").expect("unmatched");
         assert!(verify_certificate_identity(cert_pem, &unmatched).is_err());
+    }
+
+    // req: NET-001, NET-003
+    #[test]
+    fn f189_auto_issue_renewal_fails_closed_on_existing_ca_and_reload_updates_schedule() {
+        let root =
+            std::env::temp_dir().join(format!("riffdb-f189-renewal-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("protect root");
+        }
+
+        let endpoint = riffdb_config::CanonicalHttpsEndpoint::parse("https://127.0.0.1:4443")
+            .expect("endpoint");
+        let ca_cert = root.join("ca.pem");
+        let ca_key = root.join("ca.key");
+        let server_cert = root.join("server.pem");
+        let server_key = root.join("server.key");
+
+        // 1. Initial auto-issue provisions CA + leaf cleanly.
+        renew_auto_issued_tls_files_at(
+            &server_cert,
+            &server_key,
+            &ca_cert,
+            &ca_key,
+            None,
+            &endpoint,
+            30,
+            false,
+            false,
+        )
+        .expect("initial auto-issue succeeds");
+        let original_ca_pem = fs::read_to_string(&ca_cert).expect("read original ca");
+        let original_server_pem = fs::read_to_string(&server_cert).expect("read original leaf");
+
+        // 2. Forced leaf renewal under valid CA reissues leaf while preserving CA byte-for-byte.
+        renew_auto_issued_tls_files_at(
+            &server_cert,
+            &server_key,
+            &ca_cert,
+            &ca_key,
+            None,
+            &endpoint,
+            30,
+            false,
+            true,
+        )
+        .expect("forced leaf renewal under valid CA succeeds");
+        assert_eq!(
+            fs::read_to_string(&ca_cert).expect("ca after reissue"),
+            original_ca_pem,
+            "leaf renewal must preserve existing CA byte-for-byte"
+        );
+        assert_ne!(
+            fs::read_to_string(&server_cert).expect("leaf after reissue"),
+            original_server_pem,
+            "forced leaf renewal must write a fresh leaf certificate"
+        );
+
+        // 3. Corrupt existing CA key MUST fail closed and NEVER overwrite ca.pem!
+        riffdb_config::write_protected_pem_file(&ca_key, "not-a-valid-ca-key", true)
+            .expect("write corrupt ca key");
+        let corrupt_err = renew_auto_issued_tls_files_at(
+            &server_cert,
+            &server_key,
+            &ca_cert,
+            &ca_key,
+            None,
+            &endpoint,
+            30,
+            false,
+            true,
+        );
+        assert!(
+            matches!(corrupt_err, Err(DaemonError::TlsConfiguration)),
+            "corrupt existing CA must fail closed with TlsConfiguration, got {corrupt_err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&ca_cert).expect("ca preserved on failure"),
+            original_ca_pem,
+            "existing ca.pem must never be silently overwritten on renewal failure"
+        );
+
+        // 4. force_leaf_renewal with missing CA files MUST fail closed rather than minting a new CA.
+        let _ = fs::remove_file(&ca_cert);
+        let _ = fs::remove_file(&ca_key);
+        let missing_err = renew_auto_issued_tls_files_at(
+            &server_cert,
+            &server_key,
+            &ca_cert,
+            &ca_key,
+            None,
+            &endpoint,
+            30,
+            false,
+            true,
+        );
+        assert!(
+            matches!(missing_err, Err(DaemonError::TlsConfiguration)),
+            "force_leaf_renewal with missing CA must fail closed, got {missing_err:?}"
+        );
+        assert!(
+            !ca_cert.exists() && !ca_key.exists(),
+            "force_leaf_renewal must not mint a replacement CA when CA files are absent"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

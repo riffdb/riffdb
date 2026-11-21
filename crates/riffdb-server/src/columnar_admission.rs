@@ -27,26 +27,59 @@ pub(super) fn resolve_columnar_bindings(
     projections: &[ConfiguredProjection],
     bundle: Option<&ContractBundle>,
 ) -> Result<Vec<ColumnarControlBinding>, ColumnarRegistrationError> {
-    let (bindings, _) = resolve_columnar_bindings_inner(projections, bundle, false)?;
+    let (bindings, _) = resolve_columnar_bindings_inner(projections, bundle, None)?;
     Ok(bindings)
 }
 
 /// Runtime rebinding helper for attached followers (F-197): keeps all
-/// contract-declared columnar/vector specs and configuration bounds strictly
-/// fail-closed, while skipping static `[[databases.projections]]` entries whose
-/// entity or field was dropped by a replicated successor contract so surviving
-/// projections keep advancing without terminating the follower worker.
+/// contract-declared columnar/vector specs, configuration bounds, and unknown
+/// (typo'd) configured entities/fields strictly fail-closed, while skipping
+/// static `[[databases.projections]]` entries whose entity or field existed in
+/// an ancestor contract in the replicated lineage and was dropped by a
+/// replicated successor migration.
 pub(crate) fn resolve_columnar_bindings_for_rebind(
     projections: &[ConfiguredProjection],
     bundle: Option<&ContractBundle>,
+    catalog_repo: &dyn riffdb_storage_api::CatalogRepository,
 ) -> Result<(Vec<ColumnarControlBinding>, Vec<String>), ColumnarRegistrationError> {
-    resolve_columnar_bindings_inner(projections, bundle, true)
+    resolve_columnar_bindings_inner(projections, bundle, Some(catalog_repo))
+}
+
+fn configured_projection_existed_in_ancestor(
+    configured: &ConfiguredProjection,
+    active_bundle: &ContractBundle,
+    catalog_repo: &dyn riffdb_storage_api::CatalogRepository,
+) -> bool {
+    const MAX_ANCESTOR_HOPS: usize = 1024;
+    let lineage = active_bundle.lineage();
+    let mut parent = active_bundle.parent();
+    for _ in 0..MAX_ANCESTOR_HOPS {
+        let Some(parent_ref) = parent else {
+            return false;
+        };
+        let Ok(Some(stored)) =
+            catalog_repo.read_contract_bundle(lineage, parent_ref.contract_version())
+        else {
+            return false;
+        };
+        let Ok(ancestor) = ContractBundle::decode(stored.canonical_bytes()) else {
+            return false;
+        };
+        if ancestor.bundle_hash() != parent_ref.bundle_hash() {
+            return false;
+        }
+        if resolve_configured_projection(configured, &ancestor).is_ok() {
+            return true;
+        }
+        parent = ancestor.parent();
+    }
+    false
 }
 
 fn resolve_columnar_bindings_inner(
     projections: &[ConfiguredProjection],
     bundle: Option<&ContractBundle>,
-    drop_incompatible_configured: bool,
+    ancestor_repo: Option<&dyn riffdb_storage_api::CatalogRepository>,
 ) -> Result<(Vec<ColumnarControlBinding>, Vec<String>), ColumnarRegistrationError> {
     validate_columnar_configuration(projections)?;
     let Some(bundle) = bundle else {
@@ -71,7 +104,15 @@ fn resolve_columnar_bindings_inner(
         let name = configured.name().to_owned();
         let definition = match resolve_configured_projection(configured, bundle) {
             Ok(definition) => definition,
-            Err(_) if drop_incompatible_configured => {
+            Err(error)
+                if matches!(
+                    error.kind,
+                    ColumnarRegistrationErrorKind::UnknownEntity
+                        | ColumnarRegistrationErrorKind::UnknownField { .. }
+                ) && ancestor_repo.is_some_and(|repo| {
+                    configured_projection_existed_in_ancestor(configured, bundle, repo)
+                }) =>
+            {
                 dropped_configured.push(name);
                 continue;
             }
@@ -173,6 +214,7 @@ pub(crate) fn validate_follower_columnar_admission(
     let (bindings, dropped_configured) = resolve_columnar_bindings_for_rebind(
         projections,
         view.catalog().map(|active| active.bundle().bundle()),
+        view.snapshot(),
     )?;
     if !dropped_configured.is_empty() {
         tracing::warn!(

@@ -276,7 +276,14 @@ impl FollowerReceiver {
         self.lease_duration = lease_duration;
     }
 
+    pub(crate) fn has_pending_cutover(&self) -> bool {
+        self.pending_cutover.is_some()
+    }
+
     pub(crate) fn should_start_auto_failover_election(&self, now: Instant) -> bool {
+        if self.pending_cutover.is_some() {
+            return false;
+        }
         self.auto_failover
             .as_ref()
             .is_some_and(|coord| coord.should_start_election(now.into()))
@@ -299,6 +306,9 @@ impl FollowerReceiver {
         &mut self,
         now: Instant,
     ) -> Option<riffdb_types::LeadershipEpochV1> {
+        if self.pending_cutover.is_some() {
+            return None;
+        }
         let should_elect = self
             .auto_failover
             .as_ref()
@@ -487,6 +497,9 @@ impl FollowerReceiver {
                 }
             } else {
                 self.report_pending |= meaningful;
+            }
+            if let Some(coord) = self.auto_failover.as_mut() {
+                coord.record_primary_activity(Instant::now().into());
             }
             self.reads.publish(view, &changed).map_err(storage)?;
             self.source_head = pending_head;

@@ -79,7 +79,70 @@ pub(crate) const MAINTENANCE_TRIGGER_BUFFER: usize = 1;
 /// Shared read locks permit concurrent online migration observation and worker
 /// progress while exclusive write locks serialize offline maintenance, loans,
 /// and online backup/scrub custody without pinning `BlockingPortDriver` workers.
-pub(crate) type SharedMaintenanceStorage = Arc<RwLock<SourceOfflineStorageSlotV1>>;
+/// Online migration receipt read-compare-write-rename updates additionally
+/// serialize on `online_receipt_lock` (`F-143`) so concurrent worker progress
+/// and Pause/Resume/Abort/Start control operations never overwrite each other
+/// while keeping read-only `GetContractMigrationOperation` observations lock-free.
+#[derive(Clone)]
+pub(crate) struct SharedMaintenanceStorage {
+    slot: Arc<RwLock<SourceOfflineStorageSlotV1>>,
+    online_receipt_lock: Arc<Mutex<()>>,
+}
+
+impl SharedMaintenanceStorage {
+    pub(crate) fn read(
+        &self,
+    ) -> Result<
+        std::sync::RwLockReadGuard<'_, SourceOfflineStorageSlotV1>,
+        std::sync::PoisonError<std::sync::RwLockReadGuard<'_, SourceOfflineStorageSlotV1>>,
+    > {
+        self.slot.read()
+    }
+
+    pub(crate) fn try_read(
+        &self,
+    ) -> Result<
+        std::sync::RwLockReadGuard<'_, SourceOfflineStorageSlotV1>,
+        TryLockError<std::sync::RwLockReadGuard<'_, SourceOfflineStorageSlotV1>>,
+    > {
+        self.slot.try_read()
+    }
+
+    pub(crate) fn write(
+        &self,
+    ) -> Result<
+        std::sync::RwLockWriteGuard<'_, SourceOfflineStorageSlotV1>,
+        std::sync::PoisonError<std::sync::RwLockWriteGuard<'_, SourceOfflineStorageSlotV1>>,
+    > {
+        self.slot.write()
+    }
+
+    pub(crate) fn try_write(
+        &self,
+    ) -> Result<
+        std::sync::RwLockWriteGuard<'_, SourceOfflineStorageSlotV1>,
+        TryLockError<std::sync::RwLockWriteGuard<'_, SourceOfflineStorageSlotV1>>,
+    > {
+        self.slot.try_write()
+    }
+
+    /// Serializes read-compare-write-rename updates to online migration
+    /// receipts (`F-143`) without blocking concurrent read-only observers.
+    /// Always acquire BEFORE `read()` / `try_read()`.
+    pub(crate) fn lock_online_receipt(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, std::sync::PoisonError<std::sync::MutexGuard<'_, ()>>>
+    {
+        self.online_receipt_lock.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_online_receipt(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, TryLockError<std::sync::MutexGuard<'_, ()>>> {
+        self.online_receipt_lock.try_lock()
+    }
+}
 
 /// Read-only exact migration-receipt capability for installation reconciliation.
 #[derive(Clone)]
@@ -209,7 +272,10 @@ pub(crate) fn maintenance_trigger_channel() -> (
 pub(crate) fn shared_maintenance_storage(
     storage: RedbMaintenanceStorage,
 ) -> SharedMaintenanceStorage {
-    Arc::new(RwLock::new(SourceOfflineStorageSlotV1::new(storage)))
+    SharedMaintenanceStorage {
+        slot: Arc::new(RwLock::new(SourceOfflineStorageSlotV1::new(storage))),
+        online_receipt_lock: Arc::new(Mutex::new(())),
+    }
 }
 
 /// Move-only work owned by the daemon after durable receipt admission.
@@ -435,15 +501,31 @@ impl MaintenanceController {
         &self,
         operation_id: ContractMigrationOperationId,
         reason: OnlineWorkerStopReason,
-    ) {
+    ) -> Result<(), ContractMigrationControlPortError> {
+        self.stop_online_worker_if_matching_with_timeout(
+            operation_id,
+            reason,
+            Duration::from_secs(10),
+        )
+    }
+
+    fn stop_online_worker_if_matching_with_timeout(
+        &self,
+        operation_id: ContractMigrationOperationId,
+        reason: OnlineWorkerStopReason,
+        timeout: Duration,
+    ) -> Result<(), ContractMigrationControlPortError> {
         let handle = self.active_online_worker.lock().ok().and_then(|slot| {
             slot.as_ref()
                 .filter(|h| h.operation_id() == operation_id)
                 .cloned()
         });
-        if let Some(handle) = handle {
-            let _ = handle.request_stop_and_wait(reason, Duration::from_secs(10));
+        if let Some(handle) = handle
+            && !handle.request_stop_and_wait(reason, timeout)
+        {
+            return Err(ContractMigrationControlPortError::Unavailable);
         }
+        Ok(())
     }
 
     fn wait_until_not_cutting_over(
@@ -548,7 +630,7 @@ impl MaintenanceController {
 
     /// Clones the external maintenance-storage authority for the daemon driver.
     pub(crate) fn storage(&self) -> SharedMaintenanceStorage {
-        Arc::clone(&self.storage)
+        self.storage.clone()
     }
 
     /// Closed, presently unactivated root handoff of the actual offline owner.
@@ -577,7 +659,7 @@ impl MaintenanceController {
     /// Narrows maintenance authority to exact migration-receipt observation.
     pub(crate) fn installation_migration_receipts(&self) -> InstallationMigrationReceiptReader {
         InstallationMigrationReceiptReader {
-            storage: Arc::clone(&self.storage),
+            storage: self.storage.clone(),
         }
     }
 
@@ -933,6 +1015,10 @@ fn admit_contract_migration_start(
         return Err(ContractMigrationStartPortError::Integrity);
     }
 
+    let _receipt_guard = controller
+        .storage
+        .lock_online_receipt()
+        .map_err(|_| ContractMigrationStartPortError::Integrity)?;
     let maintenance_slot = match controller.storage.try_read() {
         Ok(slot) => slot,
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1429,8 +1515,13 @@ fn control_contract_migration(
             ContractMigrationControlAction::Pause,
             O::Snapshotting | O::Backfilling | O::CatchingUp,
         ) => {
-            controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause);
+            controller
+                .stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause)?;
             let saw_cutting_over = {
+                let _receipt_guard = controller
+                    .storage
+                    .lock_online_receipt()
+                    .map_err(|_| ContractMigrationControlPortError::Integrity)?;
                 let maintenance_slot = match controller.storage.try_read() {
                     Ok(slot) => slot,
                     Err(std::sync::TryLockError::WouldBlock) => {
@@ -1471,7 +1562,12 @@ fn control_contract_migration(
             O::Paused | O::Complete | O::FailedClosed | O::Aborted | O::CuttingOver,
         ) => {}
         (ContractMigrationControlAction::Resume, O::Paused) => {
-            controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause);
+            controller
+                .stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause)?;
+            let _receipt_guard = controller
+                .storage
+                .lock_online_receipt()
+                .map_err(|_| ContractMigrationControlPortError::Integrity)?;
             let maintenance_slot = match controller.storage.try_read() {
                 Ok(slot) => slot,
                 Err(std::sync::TryLockError::WouldBlock) => {
@@ -1515,11 +1611,16 @@ fn control_contract_migration(
             ContractMigrationControlAction::Abort,
             O::Snapshotting | O::Backfilling | O::Paused | O::CatchingUp,
         ) => {
-            controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Abort);
+            controller
+                .stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Abort)?;
             let shared_ports = storage.shared_read_ports();
             let mut aborted_now = false;
             let mut saw_cutting_over = false;
             {
+                let _receipt_guard = controller
+                    .storage
+                    .lock_online_receipt()
+                    .map_err(|_| ContractMigrationControlPortError::Integrity)?;
                 let maintenance_slot = match controller.storage.try_read() {
                     Ok(slot) => slot,
                     Err(std::sync::TryLockError::WouldBlock) => {
@@ -3198,5 +3299,74 @@ mod tests {
                 .reserved_bytes,
             0
         );
+    }
+
+    #[test]
+    fn f143_online_worker_stop_timeout_fails_closed_and_write_lock_serializes_mutations() {
+        let directory = TestDirectory::new();
+        let database = directory.0.join("primary.redb");
+        let backups = directory.0.join("backups");
+        let storage = RedbMaintenanceStorage::open_for_promotion_recovery(&database, &backups)
+            .expect("maintenance storage");
+        let lifecycle = Arc::new(MaintenanceLifecycle::ready());
+        let (triggers, _rx) = maintenance_trigger_channel();
+        let controller =
+            MaintenanceController::new(shared_maintenance_storage(storage), lifecycle, triggers);
+
+        let op_id = migration_operation_id(77);
+        let worker_handle = Arc::new(OnlineWorkerSyncHandle::new(op_id));
+        controller.register_online_worker(Arc::clone(&worker_handle));
+
+        // While the worker has not exited, Pause/Abort MUST fail closed with Unavailable rather
+        // than proceeding to overwrite the receipt concurrently with the live worker (F-143).
+        let err = controller
+            .stop_online_worker_if_matching_with_timeout(
+                op_id,
+                OnlineWorkerStopReason::Pause,
+                Duration::from_millis(20),
+            )
+            .expect_err("unstopped worker must fail closed");
+        assert_eq!(err, ContractMigrationControlPortError::Unavailable);
+
+        // Once the worker signals completion, stop succeeds immediately.
+        worker_handle.mark_finished();
+        controller
+            .stop_online_worker_if_matching_with_timeout(
+                op_id,
+                OnlineWorkerStopReason::Pause,
+                Duration::from_millis(20),
+            )
+            .expect("finished worker allows control transition");
+
+        // Online receipt mutations serialize on `online_receipt_lock` without
+        // blocking concurrent `try_read()` observers (GetContractMigrationOperation).
+        let receipt_guard = controller
+            .storage
+            .try_lock_online_receipt()
+            .expect("first online receipt mutator acquires lock");
+        assert!(
+            matches!(
+                controller.storage.try_lock_online_receipt(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "second concurrent receipt mutator must serialize on online_receipt_lock"
+        );
+        let r1 = controller
+            .storage
+            .try_read()
+            .expect("read-only observer must not be blocked by online receipt lock");
+        let r2 = controller.storage.try_read().expect("second reader");
+        assert!(
+            matches!(
+                controller.storage.try_write(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "offline write lock must block while readers hold maintenance storage"
+        );
+        drop((r1, r2, receipt_guard));
+        let _w = controller
+            .storage
+            .try_write()
+            .expect("offline write lock succeeds once readers drop");
     }
 }

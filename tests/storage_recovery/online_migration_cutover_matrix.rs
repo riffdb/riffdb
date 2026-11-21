@@ -926,7 +926,14 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
                 .expect("foreground read must never fail across online migration");
 
             next_id += 1;
-            updated_base_id = (updated_base_id % 80) + 1;
+            // Row 1 is updated ONCE pre-snapshot (total_ops == 0) and never touched
+            // again, so post-cutover row 1 MUST satisfy strict `doubled == value * 2`.
+            // Rows 2..=80 continue mutating across cutover to exercise shimmed v1 writes.
+            updated_base_id = if updated_base_id >= 80 {
+                2
+            } else {
+                updated_base_id + 1
+            };
             total_ops += 1;
             if total_ops >= 8
                 && let Some(tx) = first_signaled.take()
@@ -964,7 +971,47 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
     );
 
     // Poll `GetContractMigrationOperation` until `Succeeded` while the writer keeps hammering Primary!
-    let final_op = wait_for_migration_terminal(&mut admin_client, &app_meta, mig_op_id).await;
+    // On the first observed active migration phase (Snapshotting/Backfilling/CatchingUp),
+    // update dedicated row 84 ONCE (value = 777) while still at v1 so row 84 is strictly a
+    // mid-migration catch-up delta never touched post-cutover.
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    let mut mid_migration_delta_written = false;
+    let final_op = loop {
+        let resp = admin_client
+            .get_contract_migration_operation(
+                v1::GetContractMigrationOperationRequest {
+                    request_id: next_request_id(),
+                    operation_id: mig_op_id.as_bytes().to_vec(),
+                },
+                &app_meta,
+            )
+            .await
+            .expect("GetContractMigrationOperation must succeed across online migration");
+        if let Some(v1::get_contract_migration_operation_response::Result::Found(op)) = resp.result
+        {
+            match v1::ContractMigrationPhase::try_from(op.phase) {
+                Ok(
+                    v1::ContractMigrationPhase::Succeeded
+                    | v1::ContractMigrationPhase::FailedClosed
+                    | v1::ContractMigrationPhase::FailedRolledBack,
+                ) => break op,
+                Ok(
+                    v1::ContractMigrationPhase::Staging
+                    | v1::ContractMigrationPhase::Transforming
+                    | v1::ContractMigrationPhase::RebuildingProjections,
+                ) if !mid_migration_delta_written => {
+                    exec_update_row(&mut app_client, &app_meta, Some(1), 84, 777).await;
+                    mid_migration_delta_written = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for online migration {mig_op_id} to reach terminal phase"
+        );
+        tokio::task::yield_now().await;
+    };
     assert_eq!(
         final_op.phase,
         v1::ContractMigrationPhase::Succeeded as i32,
@@ -989,25 +1036,35 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
             .is_none()
     );
     let mut primary_rows = std::collections::BTreeMap::new();
-    for check_id in [1_u64, 50, 85, 1_000, max_written_id, 9_001, 9_002] {
+    for check_id in [1_u64, 50, 84, 85, 1_000, max_written_id, 9_001, 9_002] {
         let fields = read_row_i64_fields(&mut app_client, &app_meta, check_id, &[2, 3])
             .await
             .unwrap_or_else(|| panic!("row {check_id} must exist on v2 primary"));
-        if matches!(check_id, 1 | 50) {
-            // Rows 1..=80 are mutated by the background v1 UpdateRow loop; if a
-            // shimmed v1 mutate runs after cutover, D-15/F-151 preserves the
-            // existing v2 `doubled` value (initial seeded `(id * 2) * 2`) rather
-            // than overwriting it with the migration default expression.
+        if check_id == 50 {
+            // Rows 2..=80 are continuously mutated by the background v1 UpdateRow loop
+            // across cutover; if a shimmed v1 mutate runs after cutover, D-15/F-151
+            // preserves the existing v2 `doubled` value (`initial_doubled`).
             let initial_doubled = (check_id as i64) * 4;
             assert!(
                 fields[1] == fields[0] * 2 || fields[1] == initial_doubled,
-                "row {check_id} must have doubled == value * 2 or preserved pre-cutover value {initial_doubled}, got {fields:?}"
+                "row 50 must have doubled == value * 2 or preserved pre-cutover value {initial_doubled}, got {fields:?}"
+            );
+        } else if check_id == 84 && mid_migration_delta_written {
+            // Row 84 was updated strictly mid-migration (during Backfilling/CatchingUp)
+            // and never mutated post-cutover: strict catch-up delta proof!
+            assert_eq!(
+                fields,
+                vec![777, 1_554],
+                "mid-migration catch-up delta row 84 must have strict [777, 1554], got {fields:?}"
             );
         } else {
+            // Includes row 1 (mutated pre-snapshot only -> value=5, doubled=10),
+            // row 85 (seeded pre-snapshot), 1_000/max_written_id (created via v1),
+            // and 9_001/9_002 (post-cutover v1/v2).
             assert_eq!(
                 fields[1],
                 fields[0] * 2,
-                "row {check_id} must have doubled == value * 2"
+                "row {check_id} must have strict doubled == value * 2, got {fields:?}"
             );
         }
         primary_rows.insert(check_id, fields);
@@ -1025,7 +1082,7 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
             .await
             .is_none()
     );
-    for check_id in [1_u64, 50, 85, 1_000, max_written_id, 9_001, 9_002] {
+    for check_id in [1_u64, 50, 84, 85, 1_000, max_written_id, 9_001, 9_002] {
         let f_fields = read_row_i64_fields(&mut follower_client, &app_meta, check_id, &[2, 3])
             .await
             .unwrap_or_else(|| panic!("row {check_id} must exist on v2 follower"));

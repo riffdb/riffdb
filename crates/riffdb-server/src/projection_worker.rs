@@ -345,13 +345,21 @@ fn registry_for(
     ProjectionSchemaRegistry::new(schemas).map_err(ProjectionWorkerError::Projection)
 }
 
-fn drive_projection(
-    storage: ProjectionWorkerRepository<SharedRedbOperationalPorts>,
+fn drive_projection<R>(
+    storage: R,
     notifier: ProjectionNotifier,
     resolved: &ResolvedProjectionPlan,
     schema: CheckedProjectionSchema,
     state: &mut ProjectionWorkerState,
-) -> Result<(), ProjectionWorkerError> {
+) -> Result<(), ProjectionWorkerError>
+where
+    R: AuthoritativeScanReader
+        + ProjectionQueryReader
+        + ProjectionMutationRepository
+        + riffdb_storage_api::ProjectionApplySnapshotReader
+        + riffdb_storage_api::ProjectionRecoveryRepository
+        + CatalogRepository,
+{
     let identity = schema.identity().clone();
     let mut controller = ProjectionController::new(storage, notifier);
     for _ in 0..MAX_CONTROL_TRANSITIONS_PER_PASS {
@@ -423,8 +431,11 @@ fn drive_projection(
                     .candidate()
                     .map(ProjectionGenerationPosition::generation)
                     .ok_or(ProjectionWorkerError::Integrity)?;
-                if apply_generation(&mut controller, resolved, &schema, published)?
-                    == ApplyProgress::StateChanged
+                let published_suspended = status.published_apply_mode()
+                    == Some(riffdb_storage_api::PublishedApplyModeV1::Suspended);
+                if (!published_suspended
+                    && apply_generation(&mut controller, resolved, &schema, published)?
+                        == ApplyProgress::StateChanged)
                     || apply_generation(&mut controller, resolved, &schema, candidate)?
                         == ApplyProgress::StateChanged
                 {
@@ -465,12 +476,18 @@ enum ValidationProgress {
     StateChanged,
 }
 
-fn validate_retained_generations(
-    controller: &mut ProjectionController<ProjectionWorkerRepository<SharedRedbOperationalPorts>>,
+fn validate_retained_generations<R>(
+    controller: &mut ProjectionController<R>,
     resolved: &ResolvedProjectionPlan,
     schema: &CheckedProjectionSchema,
     status: &riffdb_storage_api::ProjectionStatus,
-) -> Result<ValidationProgress, ProjectionWorkerError> {
+) -> Result<ValidationProgress, ProjectionWorkerError>
+where
+    R: AuthoritativeScanReader
+        + ProjectionQueryReader
+        + ProjectionMutationRepository
+        + riffdb_storage_api::ProjectionRecoveryRepository,
+{
     if status.lifecycle() == ProjectionLifecycleV1::Degraded {
         if status
             .failure()
@@ -499,10 +516,18 @@ fn validate_retained_generations(
         NonZeroU16::new(RECOVERY_PAGE_ROWS).expect("the fixed recovery page is nonzero"),
     )
     .map_err(|_| ProjectionWorkerError::Integrity)?;
-    for generation in [control.published(), control.candidate()]
-        .into_iter()
-        .flatten()
-        .map(ProjectionGenerationPosition::generation)
+    let published_suspended = control.published_apply_mode()
+        == Some(riffdb_storage_api::PublishedApplyModeV1::Suspended)
+        && control.candidate().is_some();
+    for generation in [
+        (!published_suspended)
+            .then_some(control.published())
+            .flatten(),
+        control.candidate(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(ProjectionGenerationPosition::generation)
     {
         match validate_and_recover_projection_generation(
             controller,
@@ -778,12 +803,18 @@ fn apply_migration_generation(
     }
 }
 
-fn apply_generation(
-    controller: &mut ProjectionController<ProjectionWorkerRepository<SharedRedbOperationalPorts>>,
+fn apply_generation<R>(
+    controller: &mut ProjectionController<R>,
     resolved: &ResolvedProjectionPlan,
     schema: &CheckedProjectionSchema,
     generation: ProjectionGeneration,
-) -> Result<ApplyProgress, ProjectionWorkerError> {
+) -> Result<ApplyProgress, ProjectionWorkerError>
+where
+    R: AuthoritativeScanReader
+        + ProjectionQueryReader
+        + ProjectionMutationRepository
+        + riffdb_storage_api::ProjectionApplySnapshotReader,
+{
     let status = controller
         .repository()
         .read_projection_status(schema.identity())
@@ -806,10 +837,23 @@ fn apply_generation(
         }
     };
     loop {
-        let page = controller
-            .repository()
-            .scan_commits(scan)
-            .map_err(ProjectionWorkerError::Storage)?;
+        let page = match controller.repository().scan_commits(scan) {
+            Ok(page) => page,
+            Err(error) if error.kind() == riffdb_storage_api::StorageErrorKind::HistoryPruned => {
+                let missing_seq = match frontier {
+                    FrontierPosition::BeforeFirst => CommitSequence::first(),
+                    FrontierPosition::AppliedThrough(seq) => seq.checked_next().unwrap_or(seq),
+                };
+                return record_generation_failure(
+                    controller,
+                    schema.identity(),
+                    generation,
+                    ProjectionFailureCodeV1::MissingCommit,
+                    missing_seq,
+                );
+            }
+            Err(error) => return Err(ProjectionWorkerError::Storage(error)),
+        };
         let inclusive_upper = page.inclusive_upper();
         if inclusive_upper < frontier {
             return Err(ProjectionWorkerError::Integrity);
@@ -910,25 +954,52 @@ fn apply_generation(
     }
 }
 
-fn rebuild_blocked_by_pruned_history(
-    repository: &ProjectionWorkerRepository<SharedRedbOperationalPorts>,
+fn rebuild_blocked_by_pruned_history<R: AuthoritativeScanReader>(
+    repository: &R,
     status: &riffdb_storage_api::ProjectionStatus,
 ) -> Result<bool, ProjectionWorkerError> {
     let one = StorageScanLimit::new(1).ok_or(ProjectionWorkerError::Integrity)?;
-    let page = repository
-        .scan_commits(CommitScanRequest::initial(one))
-        .map_err(ProjectionWorkerError::Storage)?;
-    if page.inclusive_upper() == FrontierPosition::BeforeFirst {
-        return Ok(false);
+    match repository.scan_commits(CommitScanRequest::initial(one)) {
+        Ok(page) => {
+            if page.inclusive_upper() == FrontierPosition::BeforeFirst {
+                return Ok(false);
+            }
+            let earliest_retained = page
+                .records()
+                .first()
+                .map(|record| record.value().commit_sequence());
+            Ok(rebuild_blocked_for_earliest_retained(
+                status,
+                earliest_retained,
+            ))
+        }
+        Err(error) if error.kind() == riffdb_storage_api::StorageErrorKind::HistoryPruned => {
+            // Commit 1 has been pruned. A fresh rebuild from commit 1 is impossible;
+            // recovery can succeed ONLY if the failure is on `published` and an
+            // existing `candidate` generation already starts at or past the prune floor.
+            let failure_is_published = status
+                .failure()
+                .zip(status.published())
+                .is_some_and(|(failure, published)| failure.generation() == published.generation());
+            if failure_is_published
+                && let Some(candidate) = status.candidate()
+                && let FrontierPosition::AppliedThrough(applied) = candidate.frontier()
+            {
+                match repository.scan_commits(CommitScanRequest::initial_after(applied, one)) {
+                    Ok(_) => return Ok(false),
+                    Err(probe_err)
+                        if probe_err.kind()
+                            == riffdb_storage_api::StorageErrorKind::HistoryPruned =>
+                    {
+                        return Ok(true);
+                    }
+                    Err(probe_err) => return Err(ProjectionWorkerError::Storage(probe_err)),
+                }
+            }
+            Ok(true)
+        }
+        Err(error) => Err(ProjectionWorkerError::Storage(error)),
     }
-    let earliest_retained = page
-        .records()
-        .first()
-        .map(|record| record.value().commit_sequence());
-    Ok(rebuild_blocked_for_earliest_retained(
-        status,
-        earliest_retained,
-    ))
 }
 
 /// Returns `true` only when `recover_degraded` cannot advance from retained
@@ -984,8 +1055,8 @@ fn flush_projection_batch<R: ProjectionMutationRepository + ProjectionQueryReade
     }
 }
 
-fn handle_evaluation_failure(
-    controller: &mut ProjectionController<ProjectionWorkerRepository<SharedRedbOperationalPorts>>,
+fn handle_evaluation_failure<R: ProjectionMutationRepository + ProjectionQueryReader>(
+    controller: &mut ProjectionController<R>,
     identity: &ProjectionIdentity,
     generation: ProjectionGeneration,
     sequence: CommitSequence,
@@ -997,8 +1068,8 @@ fn handle_evaluation_failure(
     }
 }
 
-fn record_generation_failure(
-    controller: &mut ProjectionController<ProjectionWorkerRepository<SharedRedbOperationalPorts>>,
+fn record_generation_failure<R: ProjectionMutationRepository + ProjectionQueryReader>(
+    controller: &mut ProjectionController<R>,
     identity: &ProjectionIdentity,
     generation: ProjectionGeneration,
     code: ProjectionFailureCodeV1,
@@ -1280,5 +1351,407 @@ mod tests {
             &status_with_candidate,
             Some(seq10),
         ));
+    }
+
+    #[test]
+    fn f12_worker_recovers_degraded_published_with_candidate_past_prune_floor_without_livelock() {
+        use riffdb_storage_api::{
+            ActiveCatalogPointerV1, AuthoritativeIndexScanPage, AuthoritativeIndexScanRequest,
+            CommitScanPageV1, ProjectionApplyResult, ProjectionControlOperation,
+            ProjectionControlScanV1, ProjectionFailureV1, ProjectionQueryRequest,
+            ProjectionQueryResult, ProjectionRecoveryContinuationV1, ProjectionRecoveryRepository,
+            ProjectionRecoveryValidationRequestV1, ProjectionRecoveryValidationResultV1,
+            ProjectionStatus, PublishedApplyModeV1, StoredContractBundleV1,
+            StoredProjectionStateV1, evaluate_projection_control_operation,
+        };
+
+        let bundle = ValidatedContractBundle::from_compiler_bundle(
+            compile_contract_source(SHUTDOWN_CONTRACT).expect("projection contract"),
+        )
+        .expect("validated bundle");
+        let stored_bundle = bundle.to_stored().expect("stored bundle");
+        let catalog = ShutdownCatalog {
+            bundle: stored_bundle.clone(),
+        };
+        let active = ActiveCatalogSnapshot::read(&catalog)
+            .expect("catalog read")
+            .expect("active catalog");
+        let plan = bundle.bundle().projections().first().expect("projection");
+        let schema = CheckedProjectionSchema::new(
+            bundle
+                .bundle()
+                .bound_projection_group_schema(plan.projection_id())
+                .expect("bound group schema"),
+        );
+        let resolved = active
+            .resolve_projection(schema.identity())
+            .expect("resolved projection");
+        let identity = schema.identity().clone();
+        let registry =
+            ProjectionSchemaRegistry::new(vec![schema.clone()]).expect("schema registry");
+
+        #[derive(Clone)]
+        struct PrunedWorkerRepo {
+            bundle: ValidatedContractBundle,
+            stored_bundle: StoredContractBundleV1,
+            control: Arc<Mutex<StoredProjectionControlV1>>,
+            head: CommitSequence,
+            earliest_retained: CommitSequence,
+            candidate_has_checkpoint: bool,
+        }
+
+        impl CatalogRepository for PrunedWorkerRepo {
+            fn read_active_catalog(&self) -> Result<Option<ActiveCatalogPointerV1>, StorageError> {
+                Ok(Some(ActiveCatalogPointerV1::from_bundle(
+                    &self.stored_bundle,
+                )))
+            }
+            fn read_contract_bundle(
+                &self,
+                lineage: &riffdb_types::ContractLineage,
+                version: riffdb_types::ContractVersion,
+            ) -> Result<Option<StoredContractBundleV1>, StorageError> {
+                Ok((self.stored_bundle.lineage() == lineage
+                    && self.stored_bundle.contract_version() == version)
+                    .then(|| self.stored_bundle.clone()))
+            }
+        }
+
+        impl AuthoritativeScanReader for PrunedWorkerRepo {
+            fn scan_index(
+                &self,
+                _: AuthoritativeIndexScanRequest,
+            ) -> Result<AuthoritativeIndexScanPage, StorageError> {
+                unreachable!()
+            }
+            fn scan_commits(
+                &self,
+                request: CommitScanRequest,
+            ) -> Result<CommitScanPageV1, StorageError> {
+                let first_expected = match request.after() {
+                    None => CommitSequence::first(),
+                    Some(seq) => seq.checked_next().unwrap_or(seq),
+                };
+                if first_expected < self.earliest_retained {
+                    return Err(StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::HistoryPruned,
+                        None,
+                    ));
+                }
+                let mut records = Vec::new();
+                for raw in first_expected.get()..=self.head.get() {
+                    let seq = CommitSequence::new(raw).expect("nonzero seq");
+                    let (commit, _) = shutdown_replay_commit(&self.bundle, seq);
+                    let encoded = riffdb_storage_api::encode_commit_record_v1(&commit)
+                        .expect("encode commit");
+                    let charge =
+                        riffdb_storage_api::EncodedContentCharge::new(encoded.as_bytes().len())
+                            .expect("charge");
+                    records.push(riffdb_storage_api::EncodedPageItem::new(commit, charge));
+                    if records.len() >= usize::from(request.limit().get()) {
+                        break;
+                    }
+                }
+                if let Some(last) = records.last().map(|r| r.value().commit_sequence())
+                    && last < self.head
+                {
+                    CommitScanPageV1::page(
+                        request,
+                        FrontierPosition::AppliedThrough(self.head),
+                        records,
+                        last,
+                    )
+                } else {
+                    CommitScanPageV1::exact_end(
+                        request,
+                        FrontierPosition::AppliedThrough(self.head),
+                        records,
+                    )
+                }
+                .map_err(|_| {
+                    StorageError::new(
+                        riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                        None,
+                    )
+                })
+            }
+        }
+
+        impl ProjectionQueryReader for PrunedWorkerRepo {
+            fn query_projection(
+                &self,
+                _: &ProjectionQueryRequest,
+            ) -> Result<ProjectionQueryResult, StorageError> {
+                unreachable!()
+            }
+            fn read_projection_status(
+                &self,
+                _: &ProjectionIdentity,
+            ) -> Result<ProjectionStatus, StorageError> {
+                let control = self.control.lock().unwrap();
+                Ok(ProjectionStatus::from_control(
+                    &control,
+                    FrontierPosition::AppliedThrough(self.head),
+                ))
+            }
+        }
+
+        impl ProjectionRecoveryRepository for PrunedWorkerRepo {
+            fn scan_projection_controls(
+                &self,
+                _: Option<&ProjectionIdentity>,
+                _: ProjectionRecoveryPageLimit,
+            ) -> Result<ProjectionControlScanV1, StorageError> {
+                unreachable!()
+            }
+            fn read_projection_recovery_checkpoint(
+                &self,
+                _: &CheckedProjectionSchema,
+                generation: ProjectionGeneration,
+            ) -> Result<Option<(CommitSequence, Vec<StoredProjectionStateV1>)>, StorageError>
+            {
+                let control = self.control.lock().unwrap();
+                if self.candidate_has_checkpoint
+                    && control
+                        .candidate()
+                        .is_some_and(|c| c.generation() == generation)
+                {
+                    Ok(Some((CommitSequence::new(2).expect("seq2"), vec![])))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn validate_projection_recovery_page(
+                &self,
+                request: &ProjectionRecoveryValidationRequestV1,
+            ) -> Result<ProjectionRecoveryValidationResultV1, StorageError> {
+                let control = self.control.lock().unwrap().clone();
+                if request.expected_control() != &control {
+                    return Ok(ProjectionRecoveryValidationResultV1::FenceChanged);
+                }
+                let position = ProjectionGenerationPosition::new(
+                    request.generation(),
+                    control
+                        .frontier_for(request.generation())
+                        .expect("frontier"),
+                );
+                match request.continuation() {
+                    None | Some(ProjectionRecoveryContinuationV1::Markers { .. }) => {
+                        Ok(ProjectionRecoveryValidationResultV1::Page {
+                            continuation: ProjectionRecoveryContinuationV1::Rows {
+                                after: None,
+                                validated_rows: 0,
+                            },
+                        })
+                    }
+                    Some(ProjectionRecoveryContinuationV1::Rows { .. }) => {
+                        let clean = riffdb_storage_api::CleanProjectionGenerationV1::new(
+                            control.identity().clone(),
+                            position,
+                            0,
+                        );
+                        Ok(ProjectionRecoveryValidationResultV1::ExactEnd(clean))
+                    }
+                }
+            }
+        }
+
+        struct PrunedBatchSnapshot(StoredProjectionControlV1);
+        impl riffdb_storage_api::ProjectionApplySnapshotReader for PrunedBatchSnapshot {
+            fn read_apply_snapshot(
+                &self,
+                request: &riffdb_storage_api::ProjectionApplySnapshotRequest,
+            ) -> Result<riffdb_storage_api::ProjectionApplySnapshot, StorageError> {
+                let rows = request
+                    .group_keys()
+                    .iter()
+                    .map(|k| riffdb_storage_api::ProjectionApplyRowObservation::Absent(k.clone()))
+                    .collect();
+                Ok(riffdb_storage_api::ProjectionApplySnapshot::new(
+                    request,
+                    self.0.frontier_for(request.generation()).expect("frontier"),
+                    rows,
+                )
+                .expect("snapshot"))
+            }
+        }
+        impl riffdb_storage_api::ProjectionBatchSnapshot for PrunedBatchSnapshot {
+            fn control(&self) -> &StoredProjectionControlV1 {
+                &self.0
+            }
+        }
+        impl riffdb_storage_api::ProjectionApplySnapshotReader for PrunedWorkerRepo {
+            fn capture_apply_batch_snapshot(
+                &self,
+                _identity: &ProjectionIdentity,
+            ) -> Result<Box<dyn riffdb_storage_api::ProjectionBatchSnapshot>, StorageError>
+            {
+                let control = self.control.lock().unwrap().clone();
+                Ok(Box::new(PrunedBatchSnapshot(control)))
+            }
+            fn read_apply_snapshot(
+                &self,
+                request: &riffdb_storage_api::ProjectionApplySnapshotRequest,
+            ) -> Result<riffdb_storage_api::ProjectionApplySnapshot, StorageError> {
+                let control = self.control.lock().unwrap().clone();
+                let rows = request
+                    .group_keys()
+                    .iter()
+                    .map(|k| riffdb_storage_api::ProjectionApplyRowObservation::Absent(k.clone()))
+                    .collect();
+                Ok(riffdb_storage_api::ProjectionApplySnapshot::new(
+                    request,
+                    control
+                        .frontier_for(request.generation())
+                        .expect("frontier"),
+                    rows,
+                )
+                .expect("snapshot"))
+            }
+        }
+
+        impl ProjectionMutationRepository for PrunedWorkerRepo {
+            fn apply_projection_batch(
+                &mut self,
+                request: &riffdb_storage_api::ProjectionApplyBatchV1,
+            ) -> Result<ProjectionApplyBatchResult, StorageError> {
+                let mut current = self.control.lock().unwrap();
+                if request.expected() != &*current {
+                    return Ok(ProjectionApplyBatchResult::StateChanged);
+                }
+                let Some(last) = request.members().last() else {
+                    return Ok(ProjectionApplyBatchResult::AlreadyApplied);
+                };
+                let next_frontier = FrontierPosition::AppliedThrough(last.sequence());
+                let updated = StoredProjectionControlV1::new(
+                    current.identity().clone(),
+                    current.highest_allocated_generation(),
+                    current.published().map(|p| {
+                        if p.generation() == last.generation() {
+                            ProjectionGenerationPosition::new(p.generation(), next_frontier)
+                        } else {
+                            p
+                        }
+                    }),
+                    current.candidate().map(|c| {
+                        if c.generation() == last.generation() {
+                            ProjectionGenerationPosition::new(c.generation(), next_frontier)
+                        } else {
+                            c
+                        }
+                    }),
+                    current.published_apply_mode(),
+                    current.lifecycle(),
+                    current.failure().cloned(),
+                )
+                .expect("updated control");
+                *current = updated.clone();
+                Ok(ProjectionApplyBatchResult::Applied(updated))
+            }
+            fn apply_projection(
+                &mut self,
+                _request: &riffdb_storage_api::ProjectionApplyRequestV1,
+            ) -> Result<ProjectionApplyResult, StorageError> {
+                unreachable!("worker uses apply_projection_batch")
+            }
+            fn transition_projection_control(
+                &mut self,
+                operation: ProjectionControlOperation,
+            ) -> Result<ProjectionControlResult, StorageError> {
+                let mut current = self.control.lock().unwrap();
+                let result = evaluate_projection_control_operation(
+                    Some(&*current),
+                    &operation,
+                    FrontierPosition::AppliedThrough(self.head),
+                )
+                .expect("valid transition");
+                if let ProjectionControlResult::Updated(ref updated) = result {
+                    *current = updated.clone();
+                }
+                Ok(result)
+            }
+        }
+
+        let gen1 = ProjectionGeneration::first();
+        let gen2 = gen1.checked_next().expect("gen2");
+        let seq1 = CommitSequence::first();
+        let seq2 = CommitSequence::new(2).expect("seq2");
+        let seq3 = CommitSequence::new(3).expect("seq3");
+        let seq4 = CommitSequence::new(4).expect("seq4");
+
+        // Initial state: published gen1 failed at seq1 (MissingCommit, Suspended),
+        // candidate gen2 already at seq2 (>= earliest_retained - 1 = 2), commits 1..=2 pruned!
+        let degraded_control = StoredProjectionControlV1::new(
+            identity.clone(),
+            gen2,
+            Some(ProjectionGenerationPosition::new(
+                gen1,
+                FrontierPosition::AppliedThrough(seq1),
+            )),
+            Some(ProjectionGenerationPosition::new(
+                gen2,
+                FrontierPosition::AppliedThrough(seq2),
+            )),
+            Some(PublishedApplyModeV1::Suspended),
+            ProjectionLifecycleV1::Degraded,
+            Some(ProjectionFailureV1::new(
+                gen1,
+                ProjectionFailureCodeV1::MissingCommit,
+                Some(seq2),
+            )),
+        )
+        .expect("degraded control");
+
+        // Case A: candidate gen2 has a checkpoint at seq2 -> worker MUST converge cleanly to Ready
+        // at seq4 without hitting TransitionLimit livelock!
+        let repo_a_state = Arc::new(Mutex::new(degraded_control.clone()));
+        let repo_checkpointed = PrunedWorkerRepo {
+            bundle: bundle.clone(),
+            stored_bundle: stored_bundle.clone(),
+            control: Arc::clone(&repo_a_state),
+            head: seq4,
+            earliest_retained: seq3,
+            candidate_has_checkpoint: true,
+        };
+        let mut state_a = ProjectionWorkerState::default();
+        drive_projection(
+            repo_checkpointed,
+            ProjectionNotifier::from_registry(&registry),
+            &resolved,
+            schema.clone(),
+            &mut state_a,
+        )
+        .expect(
+            "worker must converge checkpointed candidate to Ready without TransitionLimit livelock",
+        );
+        let final_a = repo_a_state.lock().unwrap().clone();
+        assert_eq!(final_a.lifecycle(), ProjectionLifecycleV1::Ready);
+        assert_eq!(
+            final_a.published().map(|p| (p.generation(), p.frontier())),
+            Some((gen2, FrontierPosition::AppliedThrough(seq4)))
+        );
+
+        // Case B: candidate gen2 has NO checkpoint -> worker MUST transition cleanly to Invalid
+        // instead of cycling Degraded <-> Rebuilding until TransitionLimit!
+        let repo_b_state = Arc::new(Mutex::new(degraded_control));
+        let repo_uncheckpointed = PrunedWorkerRepo {
+            bundle,
+            stored_bundle,
+            control: Arc::clone(&repo_b_state),
+            head: seq4,
+            earliest_retained: seq3,
+            candidate_has_checkpoint: false,
+        };
+        let mut state_b = ProjectionWorkerState::default();
+        drive_projection(
+            repo_uncheckpointed,
+            ProjectionNotifier::from_registry(&registry),
+            &resolved,
+            schema,
+            &mut state_b,
+        )
+        .expect("worker must converge uncheckpointed candidate to Invalid without TransitionLimit livelock");
+        let final_b = repo_b_state.lock().unwrap().clone();
+        assert_eq!(final_b.lifecycle(), ProjectionLifecycleV1::Invalid);
     }
 }

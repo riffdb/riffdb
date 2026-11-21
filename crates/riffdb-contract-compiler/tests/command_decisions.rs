@@ -259,3 +259,96 @@ contract DecisionCost version 1 {{
         .expect("aggregate-bounded graph proof also charges the maximum selected arm");
     assert_eq!(aggregate_bundle.format_version(), BUNDLE_FORMAT_VERSION_V25);
 }
+
+// req: IR-001, IR-003
+#[test]
+fn f100_f171_workflow_lease_decision_compiles_and_round_trips_while_unleased_is_rejected() {
+    const V1_SOURCE: &str = r#"
+contract LeaseDecisionCompat version 1 {
+  enum JobState { Open, Done }
+  entity Job {
+    key (tenant_id: uuid, job_id: uuid)
+    field state: JobState
+    field note: string<64>
+    field lease_owner: optional<uuid>
+    field lease_until: optional<timestamp>
+    field lease_token: u64
+    field revision: u64
+  }
+  aggregate Jobs {
+    root Job
+    partition_by tenant_id
+    conflict_key (tenant_id, job_id)
+  }
+  workflow JobLifecycle {
+    entity Job
+    state state
+    initial Open
+    transition Finish from (Open) to Done
+    lease execution {
+      owner lease_owner
+      expires_at lease_until
+      fencing_token lease_token
+      duration_seconds (5, 300)
+    }
+  }
+  command UpdateThroughDecision {
+    input request_id: uuid
+    input tenant_id: uuid
+    input job_id: uuid
+    input owner_id: uuid
+    input fencing_token: u64
+    input expected_revision: u64
+    input note: string<64>
+    idempotency_key request_id
+    observe_or_initialize Job(tenant_id, job_id) as job initialize {
+      state: JobState.Open,
+      note: "init",
+      lease_owner: null,
+      lease_until: null,
+      lease_token: 0,
+      revision: 0,
+    }
+    decide job {
+      when job.revision == expected_revision => apply {
+        lease fence execution on job owner owner_id fencing_token fencing_token revision expected_revision
+          stale FenceStale {}
+          invalid FenceInvalid {}
+          expired FenceExpired {}
+        overwrite job.note = note
+      }
+      else => no_effect
+    }
+    return Updated {}
+  }
+}
+"#;
+
+    // Valid lease-fenced workflow decision compiles at V25 and round-trips through decode.
+    let v1 = compile_contract_source(V1_SOURCE).expect("fenced workflow decision compiles");
+    assert_eq!(v1.format_version(), BUNDLE_FORMAT_VERSION_V25);
+    assert_eq!(v1.ir_version(), EXECUTABLE_IR_VERSION_V25);
+    let decoded_v1 =
+        ContractBundle::decode(v1.canonical_bytes()).expect("V25 workflow decision decodes");
+    assert_eq!(decoded_v1.bundle_hash(), v1.bundle_hash());
+
+    // V27 successor with the same fenced workflow decision compiles and decodes cleanly.
+    let v2_source = V1_SOURCE.replace("version 1", "version 2");
+    let v2 = riffdb_contract_compiler::compile_contract_successor(&v2_source, &v1)
+        .expect("V27 fenced workflow decision compiles");
+    let decoded_v2 =
+        ContractBundle::decode(v2.canonical_bytes()).expect("V27 workflow decision decodes");
+    assert_eq!(decoded_v2.bundle_hash(), v2.bundle_hash());
+
+    // Removing the WorkflowLease fence from the apply arm MUST be rejected.
+    let unfenced = V1_SOURCE.replace(
+        "        lease fence execution on job owner owner_id fencing_token fencing_token revision expected_revision\n          stale FenceStale {}\n          invalid FenceInvalid {}\n          expired FenceExpired {}\n",
+        "",
+    );
+    let unfenced_err = compile_contract_source(&unfenced)
+        .expect_err("unleased workflow decision apply arm must reject");
+    assert!(
+        format!("{unfenced_err:?}").contains("InvalidWorkflowLease"),
+        "expected InvalidWorkflowLease diagnostic, got {unfenced_err:?}"
+    );
+}

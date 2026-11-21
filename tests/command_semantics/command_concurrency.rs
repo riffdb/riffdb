@@ -2267,43 +2267,198 @@ fn duplicate_request_id_in_group_isolates_offending_command_as_request_conflict(
         .expect("drain duplicate-request-id coordinator");
 }
 
+// req: COM-001, COM-003
 #[test]
 fn cancelled_peer_in_grouped_batch_commits_survivor_without_stopping_coordinator() {
-    let database = BudgetDatabase::create("cancelled-peer-group-survivor");
-    let ports = database.open();
-    // Mark the first request already cancelled before it enters grouped staging
-    // so pre-filtering drops it and reduces the 2-command group to 1 survivor (P-01).
-    let cancelled_req =
-        database.prepare_cancelled_budget_for_request(&ports, [0x91; 16], 0x61, 0x61);
-    let survivor_a = database.prepare_budget_for_request(&ports, [0x92; 16], 0x62, 0x62);
-    let survivor_b = database.prepare_budget_for_request(&ports, [0x93; 16], 0x63, 0x63);
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+    struct GatedConflictManager {
+        inner: ShardedConflictManager,
+        armed: AtomicBool,
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl riffdb_conflict::ConflictManager for GatedConflictManager {
+        fn acquire_mut(
+            &self,
+            keys: Vec<riffdb_types::ConflictKey>,
+            deadline: std::time::Instant,
+            cancellation: riffdb_conflict::CancellationToken,
+        ) -> riffdb_conflict::AcquisitionFuture<'_> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let entered = self.entered.lock().expect("entered lock").take();
+                let release = self.release.lock().expect("release lock").take();
+                return Box::pin(async move {
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                    Err(riffdb_conflict::ConflictError::Cancelled)
+                });
+            }
+            self.inner.acquire_mut(keys, deadline, cancellation)
+        }
+
+        fn try_acquire_mut(
+            &self,
+            keys: Vec<riffdb_types::ConflictKey>,
+            deadline: std::time::Instant,
+            cancellation: riffdb_conflict::CancellationToken,
+        ) -> Result<Option<riffdb_conflict::MutationLease>, riffdb_conflict::ConflictError>
+        {
+            self.inner.try_acquire_mut(keys, deadline, cancellation)
+        }
+    }
+
+    #[derive(Default)]
+    struct SharedGroupTelemetry {
+        commutative_shared_groups: AtomicU64,
+        partitions: std::sync::Mutex<Vec<(u16, u16, u16, u16, u16)>>,
+    }
+
+    impl riffdb_commit::CommitTelemetry for SharedGroupTelemetry {
+        fn record(&self, event: riffdb_commit::CommitTelemetryEvent) {
+            if let riffdb_commit::CommitTelemetryEvent::CommandGroupPartitioned {
+                selected,
+                completion_groups,
+                conflict_key_splits,
+                exact_access_splits,
+                commutative_shared_groups,
+            } = event
+            {
+                self.partitions.lock().expect("partitions lock").push((
+                    selected,
+                    completion_groups,
+                    conflict_key_splits,
+                    exact_access_splits,
+                    commutative_shared_groups,
+                ));
+                self.commutative_shared_groups
+                    .fetch_add(u64::from(commutative_shared_groups), Ordering::SeqCst);
+            }
+        }
+    }
+
+    let database = support::BulkRowsDatabase::create("cancelled-peer-shared-lease-survivor");
+    let shared_row = [0x44; 16];
+    // 1. Seed the parent row durably in a predecessor coordinator and shut it down
+    //    so the coordinator under test starts with an empty deferred-publication
+    //    queue (`CommandEvaluationFrontier::Published`).
+    {
+        let seed_ports = database.open();
+        let seed_row = database.prepare_put(&seed_ports, &[shared_row], 0x51, 0x51, 0x51);
+        let seed_coord = start_group_coordinator_with_notifications(
+            seed_ports,
+            Arc::new(FixedAdmissionClock::new(command_timestamp())),
+            Arc::new(IncrementingProvenanceSource::new(0xb1)),
+            Arc::new(RecordingApplicationCommitNotifications::default()),
+        );
+        let seed_exec = seed_coord.command_executor();
+        let seed_res = runtime().block_on(async {
+            seed_exec
+                .reserve_capacity()
+                .await
+                .unwrap()
+                .submit(seed_row)
+                .unwrap()
+                .completion()
+                .await
+        });
+        assert!(
+            matches!(seed_res, Ok(CommandExecutionResult::Committed(_))),
+            "seed row must commit: {seed_res:?}"
+        );
+        drop(seed_exec);
+        seed_coord.shutdown().expect("drain seed coordinator");
+    }
+
+    let ports = database.open();
+    let (blocker_child, blocker_cancel) = database
+        .prepare_extra_child_with_cancel_handle(&ports, shared_row, [0x60; 16], 0x50, 0x50, 0x50);
+    // Two commutative PutExtraChild commands targeting the EXACT SAME parent
+    // `(ORGANIZATION_ID, shared_row)` conflict key: peer 1 is pre-cancelled so
+    // `partition_pending_fifo_by_compatibility` sets `shared_conflict_lease = true`
+    // and then `drive_compatible_pending_group` pre-filters peer 1 leaving 1 survivor (P-01).
+    let cancelled_child =
+        database.prepare_cancelled_extra_child(&ports, shared_row, [0x61; 16], 0x52, 0x52, 0x52);
+    let survivor_child =
+        database.prepare_extra_child(&ports, shared_row, [0x62; 16], 0x53, 0x53, 0x53);
+    let followup_child =
+        database.prepare_extra_child(&ports, shared_row, [0x63; 16], 0x54, 0x54, 0x54);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let conflicts = Arc::new(GatedConflictManager {
+        inner: ShardedConflictManager::new(ConflictManagerConfig::default())
+            .expect("start conflict manager"),
+        armed: AtomicBool::new(true),
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
     let notifications = Arc::new(RecordingApplicationCommitNotifications::default());
-    let coordinator = start_group_coordinator_with_notifications(
+    let telemetry = Arc::new(SharedGroupTelemetry::default());
+    let coordinator = riffdb_commit::RunningCommandCoordinator::start_with_commit_telemetry(
+        riffdb_commit::CoordinatorWorkloadCapacity::new(8).expect("nonzero coordinator capacity"),
+        riffdb_commit::CoordinatorDurability::Group,
         ports,
+        conflicts,
         Arc::new(FixedAdmissionClock::new(command_timestamp())),
+        Arc::new(support::FixedServiceUuidV7Source),
+        Arc::new(support::FixedAdministrationClock(support::timestamp(
+            1_700_000_200,
+        ))),
+        Arc::new(support::FixedAuthorizationClock(support::timestamp(200))),
         Arc::new(IncrementingProvenanceSource::new(0xc1)),
         notifications,
-    );
+        telemetry.clone(),
+    )
+    .expect("start shared-group telemetry coordinator");
     let executor = coordinator.command_executor();
 
-    let (cancelled_res, survivor_a_res, survivor_b_res) = runtime().block_on(async {
+    let (blocker_res, cancelled_res, survivor_res, followup_res) = runtime().block_on(async {
+        // 2. Park the single coordinator writer inside `blocker_child` conflict
+        //    acquisition on `Published` frontier while we enqueue BOTH commutative
+        //    peers into the intake queue together.
+        let pb = executor.reserve_capacity().await.unwrap();
+        let rb = pb.submit(blocker_child).unwrap();
+        entered_rx
+            .await
+            .expect("blocker must park inside conflict acquisition");
+
         let p1 = executor.reserve_capacity().await.unwrap();
         let p2 = executor.reserve_capacity().await.unwrap();
-        let r1 = p1.submit(cancelled_req).unwrap();
-        let r2 = p2.submit(survivor_a).unwrap();
-        let (c_res, a_res) = tokio::join!(r1.completion(), r2.completion());
+        let r1 = p1.submit(cancelled_child).unwrap();
+        let r2 = p2.submit(survivor_child).unwrap();
+        blocker_cancel.cancel();
+        release_tx.send(()).expect("release blocker conflict gate");
+
+        let (bk_res, c_res, a_res) =
+            tokio::join!(rb.completion(), r1.completion(), r2.completion());
         let b_res = executor
             .reserve_capacity()
             .await
             .unwrap()
-            .submit(survivor_b)
+            .submit(followup_child)
             .unwrap()
             .completion()
             .await;
-        (c_res, a_res, b_res)
+        (bk_res, c_res, a_res, b_res)
     });
 
+    assert_eq!(
+        blocker_res
+            .expect_err("gated blocker must cancel without writing")
+            .kind(),
+        riffdb_commit::CommandExecutionErrorKind::Cancelled
+    );
+    assert!(
+        telemetry.commutative_shared_groups.load(Ordering::SeqCst) >= 1,
+        "test must actually exercise a shared_conflict_lease commutative group; observed partitions: {:?}",
+        telemetry.partitions.lock().expect("partitions lock")
+    );
     assert_eq!(
         cancelled_res
             .expect_err("pre-cancelled peer must fail as Cancelled")
@@ -2311,17 +2466,17 @@ fn cancelled_peer_in_grouped_batch_commits_survivor_without_stopping_coordinator
         riffdb_commit::CommandExecutionErrorKind::Cancelled
     );
     assert!(
-        matches!(survivor_a_res, Ok(CommandExecutionResult::Committed(_))),
-        "single surviving peer in group must commit cleanly: {survivor_a_res:?}"
+        matches!(survivor_res, Ok(CommandExecutionResult::Committed(_))),
+        "single surviving peer in shared commutative group must commit cleanly: {survivor_res:?}"
     );
     assert!(
-        matches!(survivor_b_res, Ok(CommandExecutionResult::Committed(_))),
-        "coordinator must remain Accepting after single-survivor group commit: {survivor_b_res:?}"
+        matches!(followup_res, Ok(CommandExecutionResult::Committed(_))),
+        "coordinator must remain Accepting after single-survivor shared-lease group commit: {followup_res:?}"
     );
     drop(executor);
     coordinator
         .shutdown()
-        .expect("drain cancelled-peer group coordinator");
+        .expect("drain cancelled-peer shared-lease coordinator");
 }
 
 #[cfg(feature = "test-fixtures")]

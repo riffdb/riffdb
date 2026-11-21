@@ -1566,7 +1566,7 @@ impl ContractBundle {
             })
             .into());
         }
-        validate_commands_against_workflows(&commands, &workflows)?;
+        validate_commands_against_workflows(&commands, &workflows, ir_version)?;
         validate_saga_plans_against_commands(&schema, &commands)?;
         validate_operational_index_layouts(&schema)?;
         if commands.iter().any(|command| {
@@ -2073,6 +2073,7 @@ fn validate_workflow_initial_field_value(
 fn validate_commands_against_workflows(
     commands: &[CommandPlan],
     workflows: &WorkflowCatalog,
+    ir_version: u32,
 ) -> Result<(), IrValidationError> {
     if workflows.workflows().is_empty() {
         return Ok(());
@@ -2114,9 +2115,13 @@ fn validate_commands_against_workflows(
                 workflows,
             )?;
         }
-        // F-100: every mutating binding on a lease-protected workflow entity
+        // F-100/F-171: every mutating binding on a lease-protected workflow entity
         // must be guarded by a WorkflowLease instruction on every active effect
-        // path (matching `riffdb-contract-compiler::command_analysis`).
+        // path. For legacy pre-V27 bundles (`ir_version <= V26`), match the
+        // historical compiler `command_effect_paths` scope so already-stored
+        // bundles remain decodable; enforce strict top-level and common-binding
+        // arm-write guarding on V27+ bundles.
+        let strict_lease_v27 = ir_version >= EXECUTABLE_IR_VERSION_V27;
         let top_leased: BTreeSet<crate::BindingId> = command
             .instructions()
             .iter()
@@ -2146,7 +2151,9 @@ fn validate_commands_against_workflows(
             if !needs_lease || top_leased.contains(&binding.id()) {
                 continue;
             }
-            if command.decisions().is_empty() || top_mutated.contains(&binding.id()) {
+            if command.decisions().is_empty()
+                || (strict_lease_v27 && top_mutated.contains(&binding.id()))
+            {
                 return Err(IrValidationError::InvalidInstructionStream {
                     reason: "mutating binding on lease-protected workflow entity lacks WorkflowLease",
                 });
@@ -2162,13 +2169,14 @@ fn validate_commands_against_workflows(
                     };
                     let active = arm_bindings.contains(&binding.id())
                         || decision_binding == binding.id()
-                        || instructions.iter().any(|inst| match inst {
-                            crate::Instruction::SetField { binding: b, .. }
-                            | crate::Instruction::WorkflowTransition { binding: b, .. } => {
-                                *b == binding.id()
-                            }
-                            _ => false,
-                        });
+                        || (strict_lease_v27
+                            && instructions.iter().any(|inst| match inst {
+                                crate::Instruction::SetField { binding: b, .. }
+                                | crate::Instruction::WorkflowTransition { binding: b, .. } => {
+                                    *b == binding.id()
+                                }
+                                _ => false,
+                            }));
                     !active
                     || instructions.iter().any(|inst| {
                         matches!(inst, crate::Instruction::WorkflowLease { binding: b, .. } if *b == binding.id())
