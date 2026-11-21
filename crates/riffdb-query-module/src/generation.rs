@@ -795,6 +795,33 @@ pub fn generate_mcp_tools(
     })
 }
 
+/// Generates discoverable read-only MCP query tools while skipping any legacy
+/// query whose derived MCP tool name is invalid or collides in snake_case
+/// (`F-166`), returning `(tools, skipped_count)` so one legacy module cannot
+/// break tool discovery for every principal.
+pub fn generate_discoverable_mcp_tools(module: &QueryModule) -> (Vec<GeneratedMcpTool>, usize) {
+    let mut names = BTreeSet::new();
+    let mut tools = Vec::new();
+    let mut skipped = 0usize;
+    let module_snake = snake(module.name().as_str());
+    for query in module
+        .queries()
+        .iter()
+        .filter(|query| query.plan().secret_outputs().is_empty())
+    {
+        let name = format!("{}_{}", module_snake, snake(query.name()));
+        if validate_generated_mcp_tool_name(&name).is_err() || !names.insert(name.clone()) {
+            skipped += 1;
+            continue;
+        }
+        match build_single_query_mcp_tool(module, query, name) {
+            Ok(tool) => tools.push(tool),
+            Err(_) => skipped += 1,
+        }
+    }
+    (tools, skipped)
+}
+
 /// Generates SDK-only query registry entries excluded from MCP invocation.
 pub fn generate_sdk_only_query_tools(
     module: &QueryModule,
@@ -956,6 +983,92 @@ fn validate_generated_mcp_tool_name(name: &str) -> Result<(), McpToolGenerationE
     Ok(())
 }
 
+fn build_single_query_mcp_tool(
+    module: &QueryModule,
+    query: &crate::CompiledNamedQuery,
+    name: String,
+) -> Result<GeneratedMcpTool, McpToolGenerationError> {
+    let schemas = query.plan().schemas();
+    let pagination = mcp_pagination_parameter(query);
+    let input = mcp_query_input_schema(query, pagination);
+    let branches = schemas
+        .results()
+        .iter()
+        .map(|branch| {
+            let mut fields = Map::new();
+            fields.insert(
+                "outcome".to_owned(),
+                json!({"const": branch.name(), "type": "string"}),
+            );
+            let mut required = vec![Value::String("outcome".to_owned())];
+            for field in branch.fields() {
+                fields.insert(field.name().to_owned(), mcp_type_schema(field.value_type()));
+                required.push(Value::String(field.name().to_owned()));
+            }
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": fields,
+                "required": required,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut business_result = json!({
+        "$schema": MCP_SCHEMA_DIALECT,
+        "oneOf": branches,
+    });
+    let result = if pagination.is_some() {
+        business_result
+            .as_object_mut()
+            .expect("generated business result is an object")
+            .remove("$schema");
+        json!({
+            "$schema": MCP_SCHEMA_DIALECT,
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "result": business_result,
+                "page": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "next_cursor": mcp_nullable_cursor_schema(),
+                    },
+                    "required": ["next_cursor"],
+                },
+            },
+            "required": ["result", "page"],
+            "x-riffdb-resultProfile": "paginated-envelope-v1",
+        })
+    } else {
+        business_result
+            .as_object_mut()
+            .expect("generated business result is an object")
+            .insert("type".to_owned(), Value::String("object".to_owned()));
+        business_result
+    };
+    let input_schema =
+        serde_json::to_string(&input).map_err(|_| McpToolGenerationError::InvalidSchema)?;
+    let result_schema =
+        serde_json::to_string(&result).map_err(|_| McpToolGenerationError::InvalidSchema)?;
+    if input_schema.len() > 65_536 || result_schema.len() > 65_536 {
+        return Err(McpToolGenerationError::InvalidSchema);
+    }
+    Ok(GeneratedMcpTool {
+        operation_name: query.name().to_owned(),
+        title: format!("Run {}", query.name()),
+        description: format!(
+            "Execute the exact {} named query from immutable module {}.",
+            query.name(),
+            module.name().as_str()
+        ),
+        name,
+        input_schema,
+        result_schema,
+        module_hash: *module.identity().as_bytes(),
+    })
+}
+
 fn generate_all_query_tools(
     module: &QueryModule,
 ) -> Result<Vec<GeneratedMcpTool>, McpToolGenerationError> {
@@ -969,85 +1082,7 @@ fn generate_all_query_tools(
             if !names.insert(name.clone()) {
                 return Err(McpToolGenerationError::NameCollision);
             }
-            let schemas = query.plan().schemas();
-            let pagination = mcp_pagination_parameter(query);
-            let input = mcp_query_input_schema(query, pagination);
-            let branches = schemas
-                .results()
-                .iter()
-                .map(|branch| {
-                    let mut fields = Map::new();
-                    fields.insert(
-                        "outcome".to_owned(),
-                        json!({"const": branch.name(), "type": "string"}),
-                    );
-                    let mut required = vec![Value::String("outcome".to_owned())];
-                    for field in branch.fields() {
-                        fields.insert(field.name().to_owned(), mcp_type_schema(field.value_type()));
-                        required.push(Value::String(field.name().to_owned()));
-                    }
-                    json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": fields,
-                        "required": required,
-                    })
-                })
-                .collect::<Vec<_>>();
-            let mut business_result = json!({
-                "$schema": MCP_SCHEMA_DIALECT,
-                "oneOf": branches,
-            });
-            let result = if pagination.is_some() {
-                business_result
-                    .as_object_mut()
-                    .expect("generated business result is an object")
-                    .remove("$schema");
-                json!({
-                    "$schema": MCP_SCHEMA_DIALECT,
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "result": business_result,
-                        "page": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "next_cursor": mcp_nullable_cursor_schema(),
-                            },
-                            "required": ["next_cursor"],
-                        },
-                    },
-                    "required": ["result", "page"],
-                    "x-riffdb-resultProfile": "paginated-envelope-v1",
-                })
-            } else {
-                business_result
-                    .as_object_mut()
-                    .expect("generated business result is an object")
-                    .insert("type".to_owned(), Value::String("object".to_owned()));
-                business_result
-            };
-            let input_schema =
-                serde_json::to_string(&input).map_err(|_| McpToolGenerationError::InvalidSchema)?;
-            let result_schema = serde_json::to_string(&result)
-                .map_err(|_| McpToolGenerationError::InvalidSchema)?;
-            if input_schema.len() > 65_536 || result_schema.len() > 65_536 {
-                return Err(McpToolGenerationError::InvalidSchema);
-            }
-            Ok(GeneratedMcpTool {
-                operation_name: query.name().to_owned(),
-                title: format!("Run {}", query.name()),
-                description: format!(
-                    "Execute the exact {} named query from immutable module {}.",
-                    query.name(),
-                    module.name().as_str()
-                ),
-                name,
-                input_schema,
-                result_schema,
-                module_hash: *module.identity().as_bytes(),
-            })
+            build_single_query_mcp_tool(module, query, name)
         })
         .collect()
 }

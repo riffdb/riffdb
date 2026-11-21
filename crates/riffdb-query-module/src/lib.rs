@@ -51,10 +51,10 @@ pub use exact_text_result_set::*;
 pub use generated_surface::GeneratedApplicationSurface;
 pub use generation::{
     GeneratedMcpCommand, GeneratedMcpReactiveTool, GeneratedMcpTool, GeneratedVectorInspectionTool,
-    McpToolGenerationError, generate_mcp_commands, generate_mcp_reactive_tools, generate_mcp_tools,
-    generate_rust_application_client, generate_rust_client, generate_sdk_only_query_tools,
-    generate_typescript_application_client, generate_typescript_client,
-    generate_vector_inspection_tools,
+    McpToolGenerationError, generate_discoverable_mcp_tools, generate_mcp_commands,
+    generate_mcp_reactive_tools, generate_mcp_tools, generate_rust_application_client,
+    generate_rust_client, generate_sdk_only_query_tools, generate_typescript_application_client,
+    generate_typescript_client, generate_vector_inspection_tools,
 };
 pub use go_generation::{generate_go_application_client, generate_go_client};
 pub use projection_result_set::*;
@@ -915,7 +915,7 @@ impl QueryModule {
     ) -> Result<Self, QueryModuleError> {
         let catalog = SymbolicCatalog::from_bundle(contract)
             .map_err(|_| QueryModuleError::new(QueryModuleErrorKind::InvalidContract))?;
-        Self::compile_with_catalog(candidate, contract, &catalog)
+        Self::compile_with_catalog(candidate, contract, &catalog, true)
     }
 
     /// Compiles against a complete ordered contract lineage for presence proofs.
@@ -928,38 +928,45 @@ impl QueryModule {
             .ok_or_else(|| QueryModuleError::new(QueryModuleErrorKind::InvalidContract))?;
         let catalog = SymbolicCatalog::from_lineage(contracts)
             .map_err(|_| QueryModuleError::new(QueryModuleErrorKind::InvalidContract))?;
-        Self::compile_with_catalog(candidate, contract, &catalog)
+        Self::compile_with_catalog(candidate, contract, &catalog, true)
     }
 
     fn compile_with_catalog(
         candidate: QueryModuleCandidate,
         contract: &ContractBundle,
         catalog: &SymbolicCatalog,
+        enforce_mcp_tool_name_lint: bool,
     ) -> Result<Self, QueryModuleError> {
         let module_snake = generation::snake(candidate.name.as_str());
-        if module_snake.is_empty()
-            || !module_snake.as_bytes()[0].is_ascii_lowercase()
-            || module_snake == "riffdb"
-            || module_snake.starts_with("riffdb_")
+        if enforce_mcp_tool_name_lint
+            && (module_snake.is_empty()
+                || !module_snake.as_bytes()[0].is_ascii_lowercase()
+                || module_snake == "riffdb"
+                || module_snake.starts_with("riffdb_"))
         {
             return Err(QueryModuleError::new(QueryModuleErrorKind::InvalidName));
         }
         let mut mcp_tool_names = BTreeSet::new();
         let mut queries = Vec::with_capacity(candidate.queries.len());
         for submitted in candidate.queries {
-            let query_snake = generation::snake(submitted.name.as_str());
-            let tool_name = format!("{module_snake}_{query_snake}");
-            if query_snake.is_empty() || tool_name.len() > 128 || tool_name.starts_with("riffdb_") {
-                return Err(QueryModuleError::named(
-                    QueryModuleErrorKind::InvalidName,
-                    submitted.name,
-                ));
-            }
-            if !mcp_tool_names.insert(tool_name) {
-                return Err(QueryModuleError::named(
-                    QueryModuleErrorKind::DuplicateQuery,
-                    submitted.name,
-                ));
+            if enforce_mcp_tool_name_lint {
+                let query_snake = generation::snake(submitted.name.as_str());
+                let tool_name = format!("{module_snake}_{query_snake}");
+                if query_snake.is_empty()
+                    || tool_name.len() > 128
+                    || tool_name.starts_with("riffdb_")
+                {
+                    return Err(QueryModuleError::named(
+                        QueryModuleErrorKind::InvalidName,
+                        submitted.name,
+                    ));
+                }
+                if !mcp_tool_names.insert(tool_name) {
+                    return Err(QueryModuleError::named(
+                        QueryModuleErrorKind::DuplicateQuery,
+                        submitted.name,
+                    ));
+                }
             }
             let document = parse_query(&submitted.source).map_err(|diagnostics| {
                 QueryModuleError::query(
@@ -1046,7 +1053,9 @@ impl QueryModule {
                 QueryModuleErrorKind::ContractMismatch,
             ));
         }
-        let module = Self::compile(decoded.candidate, contract)?;
+        let catalog = SymbolicCatalog::from_bundle(contract)
+            .map_err(|_| QueryModuleError::new(QueryModuleErrorKind::InvalidContract))?;
+        let module = Self::compile_with_catalog(decoded.candidate, contract, &catalog, false)?;
         if module.canonical_bytes != bytes {
             return Err(QueryModuleError::new(
                 QueryModuleErrorKind::IdentityMismatch,
@@ -1076,7 +1085,9 @@ impl QueryModule {
                 QueryModuleErrorKind::ContractMismatch,
             ));
         }
-        let module = Self::compile_with_lineage(decoded.candidate, contracts)?;
+        let catalog = SymbolicCatalog::from_lineage(contracts)
+            .map_err(|_| QueryModuleError::new(QueryModuleErrorKind::InvalidContract))?;
+        let module = Self::compile_with_catalog(decoded.candidate, contract, &catalog, false)?;
         if module.canonical_bytes != bytes {
             return Err(QueryModuleError::new(
                 QueryModuleErrorKind::IdentityMismatch,

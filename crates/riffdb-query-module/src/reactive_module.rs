@@ -195,7 +195,12 @@ pub fn decode_and_validate_reactive_module(
     if bytes.is_empty() || bytes.len() > MAX_REACTIVE_MODULE_BYTES {
         return Err(ReactiveModuleCompilationError::ArtifactLimit);
     }
-    let module = compile_reactive_source(source, contract, modules)?;
+    let canonical = canonicalize_reactive_source(source)?;
+    let document = parse_module(&canonical).map_err(ReactiveModuleCompilationError::Syntax)?;
+    let catalog = reactive_query_catalog(contract, modules)?;
+    let module =
+        riffdb_query_compiler::compile_stored_reactive_module(&document, contract, &catalog)
+            .map_err(ReactiveModuleCompilationError::Semantic)?;
     if module.canonical_bytes() != bytes {
         return Err(ReactiveModuleCompilationError::IdentityMismatch);
     }

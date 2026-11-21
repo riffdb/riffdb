@@ -94,57 +94,7 @@ pub enum MediaFile {
     Port(Box<dyn JournalMediaFile>),
 }
 
-/// Open-fd filesystem continuity metadata for sealed extent footer caching (`P-04`).
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct MediaFileContinuity {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    ctime_sec: i64,
-    ctime_nsec: i64,
-}
-
-#[cfg(unix)]
-impl MediaFileContinuity {
-    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            len: metadata.len(),
-            mtime_sec: metadata.mtime(),
-            mtime_nsec: metadata.mtime_nsec(),
-            ctime_sec: metadata.ctime(),
-            ctime_nsec: metadata.ctime_nsec(),
-        }
-    }
-
-    pub(crate) fn from_path(path: &Path) -> Option<Self> {
-        std::fs::metadata(path)
-            .ok()
-            .as_ref()
-            .map(Self::from_metadata)
-    }
-}
-
 impl MediaFile {
-    /// Captures open-fd continuity metadata for real OS files, or `None` for
-    /// simulated media ports.
-    #[cfg(unix)]
-    pub(crate) fn continuity(&self) -> Option<MediaFileContinuity> {
-        match self {
-            Self::Fs(file) => file
-                .metadata()
-                .ok()
-                .as_ref()
-                .map(MediaFileContinuity::from_metadata),
-            Self::Port(_) => None,
-        }
-    }
-
     pub(crate) fn finish_retained_frame_read(&mut self) -> io::Result<()> {
         match self {
             Self::Fs(_) => Ok(()),

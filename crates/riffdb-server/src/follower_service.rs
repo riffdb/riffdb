@@ -206,6 +206,9 @@ impl ReplicationEpochVoteHandler for FollowerEpochVoteService {
                 let (granted, effective_epoch) = if !up_to_date || proposed < current_promised {
                     (false, current_promised.max(proposed))
                 } else {
+                    // F-05: Fail closed when no voter exclusion fence is active;
+                    // a node outside a lease-tracked voter set must never grant
+                    // an unfenced higher-epoch vote.
                     let admission = if let Some(fence) = &voter_exclusion {
                         fence.try_admit_vote(proposed.get(), std::time::Instant::now(), || {
                             owner
@@ -213,14 +216,8 @@ impl ReplicationEpochVoteHandler for FollowerEpochVoteService {
                                 .persist_promised_leadership_epoch(proposed, target.hold_id())
                                 .map_err(|_| PublicError::storage_unavailable())
                         })?
-                    } else if owner
-                        .ordinary_ref()
-                        .persist_promised_leadership_epoch(proposed, target.hold_id())
-                        .map_err(|_| PublicError::storage_unavailable())?
-                    {
-                        crate::replication_source::VoteAdmission::Granted
                     } else {
-                        crate::replication_source::VoteAdmission::Rejected
+                        crate::replication_source::VoteAdmission::Excluded
                     };
                     match admission {
                         crate::replication_source::VoteAdmission::Granted => {

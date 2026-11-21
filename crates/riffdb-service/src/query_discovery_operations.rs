@@ -26,7 +26,7 @@ use riffdb_policy::{
     ResourceDiscoveryVisibility, resolve_authorized_vector_inspection_row_policy_context,
 };
 use riffdb_query_executor::{VectorInspectionSnapshotV1, VectorInspectionTargetV1};
-use riffdb_query_module::generate_mcp_tools;
+use riffdb_query_module::generate_discoverable_mcp_tools;
 use riffdb_types::{
     CanonicalRecord, CanonicalValue, ContractLineage, EntityKey, FieldId, FrontierPosition,
     HashDomain, MAX_CAPABILITY_FIELD_VISIBILITY, PartitionKey, PartitionScopeV1,
@@ -1957,25 +1957,9 @@ async fn discover_command_tools(
     command_entries.sort_unstable_by(|left, right| left.1.name().cmp(right.1.name()));
     let mut query_entries = Vec::new();
     if let Some(module) = active_query_module.as_ref() {
-        let generated = match generate_mcp_tools(module.module()) {
-            Ok(generated) => generated,
-            Err(_) => {
-                let failure = lower_integrity_failure(&service, OPERATION);
-                return Err(finish_failure(&service, &context, &begun, failure).await);
-            }
-        };
-        let tool_queries = module
-            .module()
-            .queries()
-            .iter()
-            .filter(|query| query.plan().secret_outputs().is_empty())
-            .collect::<Vec<_>>();
-        if generated.len() != tool_queries.len() {
-            let failure = lower_integrity_failure(&service, OPERATION);
-            return Err(finish_failure(&service, &context, &begun, failure).await);
-        }
-        for (query, generated) in tool_queries.into_iter().zip(generated) {
-            let query_name = match QueryOperationName::new(query.name().to_owned()) {
+        let (generated, _skipped_legacy) = generate_discoverable_mcp_tools(module.module());
+        for generated in generated {
+            let query_name = match QueryOperationName::new(generated.operation_name) {
                 Ok(query_name) => query_name,
                 Err(_) => {
                     let failure = lower_integrity_failure(&service, OPERATION);
@@ -2008,10 +1992,7 @@ async fn discover_command_tools(
                 result_schema,
             ) {
                 Ok(descriptor) => descriptor,
-                Err(_) => {
-                    let failure = lower_integrity_failure(&service, OPERATION);
-                    return Err(finish_failure(&service, &context, &begun, failure).await);
-                }
+                Err(_) => continue,
             };
             query_entries.push((
                 NamedQueryToolCandidate::new(

@@ -1003,17 +1003,28 @@ impl PublicGrpcMcpBackend {
             if let Some(v1::discover_command_tools_response::Result::Page(page)) =
                 response.result.as_ref()
             {
+                let mut passed_target = false;
                 for item in &page.items {
                     let candidate = match item.item.as_ref() {
-                        Some(v1::command_tool_discovery_item::Item::CommandTool(tool))
-                            if tool.tool_name == exact_name =>
-                        {
-                            Some(resolved_dynamic_command_from_public(tool.clone())?)
+                        Some(v1::command_tool_discovery_item::Item::CommandTool(tool)) => {
+                            if tool.tool_name == exact_name {
+                                Some(resolved_dynamic_command_from_public(tool.clone())?)
+                            } else {
+                                if tool.tool_name.as_str() > exact_name.as_str() {
+                                    passed_target = true;
+                                }
+                                None
+                            }
                         }
-                        Some(v1::command_tool_discovery_item::Item::NamedQueryTool(tool))
-                            if tool.tool_name == exact_name =>
-                        {
-                            Some(resolved_dynamic_query_from_public(tool.clone())?)
+                        Some(v1::command_tool_discovery_item::Item::NamedQueryTool(tool)) => {
+                            if tool.tool_name == exact_name {
+                                Some(resolved_dynamic_query_from_public(tool.clone())?)
+                            } else {
+                                if tool.tool_name.as_str() > exact_name.as_str() {
+                                    passed_target = true;
+                                }
+                                None
+                            }
                         }
                         _ => None,
                     };
@@ -1025,6 +1036,11 @@ impl PublicGrpcMcpBackend {
                 }
                 if let Some(candidate) = matched {
                     return Ok(candidate);
+                }
+                // F-167: Dynamic tools are emitted in strict ascending
+                // lexicographical order; stop paging once past `exact_name`.
+                if passed_target {
+                    return Err(McpBackendError::TargetUnavailable);
                 }
             }
             let page =

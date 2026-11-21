@@ -76,6 +76,7 @@ fn validate_with_digest_cap(
     let commits = transaction.open_table(COMMITS).map_err(table_error)?;
     let mut digests: Vec<[u8; 32]> = Vec::new();
     let mut overflowed = false;
+    let mut total_digests: usize = 0;
     let mut predecessor = None;
     for row in commits.iter().map_err(precommit_storage_error)? {
         if cancellation.load(Ordering::Acquire) {
@@ -101,6 +102,7 @@ fn validate_with_digest_cap(
             return Err(corrupt());
         }
         predecessor = Some(segment.segment_digest());
+        total_digests = total_digests.saturating_add(segment.commands().len().saturating_mul(4));
         if !overflowed {
             for_each_segment_digest(segment, |digest| {
                 if !overflowed {
@@ -119,12 +121,25 @@ fn validate_with_digest_cap(
         return check_sorted_unique(&mut digests);
     }
 
-    // Bounded radix-prefix passes when total history exceeds `cap` digests:
-    // peak memory never exceeds `cap * 32` bytes regardless of history length.
-    let mut prefixes: Vec<Vec<u8>> = (0u8..=u8::MAX).rev().map(|byte| vec![byte]).collect();
-    while let Some(prefix) = prefixes.pop() {
+    // Adaptive byte-range partitioning when total history exceeds `cap` digests (P-20):
+    // chooses the smallest power-of-two partition count (2..=256) giving >= 2x headroom
+    // per bucket and bisects only buckets that overflow, preserving the strict `cap * 32`
+    // byte memory ceiling without running 256 full COMMITS scans right above the threshold.
+    let buckets = (total_digests.saturating_mul(2) / cap)
+        .max(2)
+        .next_power_of_two()
+        .min(256);
+    let width = 256 / buckets;
+    let mut ranges: Vec<(Vec<u8>, u8, u8)> = Vec::with_capacity(buckets);
+    for idx in (0..buckets).rev() {
+        let lo = u8::try_from(idx * width).map_err(|_| invariant())?;
+        let hi = u8::try_from((idx + 1) * width - 1).map_err(|_| invariant())?;
+        ranges.push((Vec::new(), lo, hi));
+    }
+    while let Some((prefix, lo, hi)) = ranges.pop() {
         digests.clear();
         let mut bucket_overflowed = false;
+        let depth = prefix.len();
         for row in commits.iter().map_err(precommit_storage_error)? {
             if cancellation.load(Ordering::Acquire) {
                 return Err(storage_error(StorageErrorKind::Unavailable));
@@ -138,7 +153,10 @@ fn validate_with_digest_cap(
                 Err(error) => return Err(crate::error::codec_error(error)),
             };
             for_each_segment_digest(decoded.value(), |digest| {
-                if !bucket_overflowed && digest.starts_with(&prefix) {
+                if !bucket_overflowed
+                    && digest.starts_with(&prefix)
+                    && (lo..=hi).contains(&digest[depth])
+                {
                     if digests.len() >= cap {
                         bucket_overflowed = true;
                     } else {
@@ -151,15 +169,20 @@ fn validate_with_digest_cap(
             }
         }
         if bucket_overflowed {
-            if prefix.len() >= 32 {
-                // Identical 32-byte digests exceed cap -> guaranteed duplicate.
-                return Err(corrupt());
-            }
-            for byte in (0u8..=u8::MAX).rev() {
-                let mut child = Vec::with_capacity(prefix.len() + 1);
+            if lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                ranges.push((prefix.clone(), mid + 1, hi));
+                ranges.push((prefix, lo, mid));
+            } else {
+                if depth + 1 >= 32 {
+                    // Identical 32-byte digests exceed cap -> guaranteed duplicate.
+                    return Err(corrupt());
+                }
+                let mut child = Vec::with_capacity(depth + 1);
                 child.extend_from_slice(&prefix);
-                child.push(byte);
-                prefixes.push(child);
+                child.push(lo);
+                ranges.push((child.clone(), 128, 255));
+                ranges.push((child, 0, 127));
             }
         } else {
             check_sorted_unique(&mut digests)?;

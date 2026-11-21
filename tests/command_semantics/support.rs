@@ -2360,7 +2360,28 @@ impl BudgetDatabase {
                 ("approved_amount", decimal(10000)),
             ],
         );
-        self.prepare_plan(ports, plan, input, &key, seed, request_seed)
+        self.prepare_plan_with_cancel(ports, plan, input, &key, seed, request_seed, false)
+    }
+
+    pub(crate) fn prepare_cancelled_budget_for_request(
+        &self,
+        ports: &RedbOperationalPorts,
+        organization: [u8; 16],
+        seed: u8,
+        request_seed: u8,
+    ) -> CommandExecutionPreparation {
+        let plan = self.command_plan();
+        let key = format!("budget-{seed}");
+        let input = input_record(
+            plan.input().record(),
+            [
+                ("idempotency_key", CanonicalValue::string(&key).unwrap()),
+                ("organization_id", CanonicalValue::Uuid(organization)),
+                ("fiscal_year", CanonicalValue::I64(FISCAL_YEAR)),
+                ("approved_amount", decimal(10000)),
+            ],
+        );
+        self.prepare_plan_with_cancel(ports, plan, input, &key, seed, request_seed, true)
     }
 
     pub(crate) fn prepare_plan(
@@ -2371,6 +2392,28 @@ impl BudgetDatabase {
         caller_key_text: &str,
         digest_seed: u8,
         request_seed: u8,
+    ) -> CommandExecutionPreparation {
+        self.prepare_plan_with_cancel(
+            ports,
+            plan,
+            input,
+            caller_key_text,
+            digest_seed,
+            request_seed,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_plan_with_cancel(
+        &self,
+        ports: &RedbOperationalPorts,
+        plan: &CommandPlan,
+        input: CanonicalRecord,
+        caller_key_text: &str,
+        digest_seed: u8,
+        request_seed: u8,
+        pre_cancel: bool,
     ) -> CommandExecutionPreparation {
         let reference = ExecutablePlanRef::new(
             self.checked_bundle.lineage().clone(),
@@ -2417,11 +2460,14 @@ impl BudgetDatabase {
             self.checked_bundle.lineage().clone(),
             facts.partition_key().clone(),
         );
-        let (control, _cancellation) = CommandRequestControl::new(
+        let (control, cancellation) = CommandRequestControl::new(
             Instant::now()
                 .checked_add(Duration::from_secs(30))
                 .expect("representable command deadline"),
         );
+        if pre_cancel {
+            cancellation.cancel();
+        }
 
         CommandExecutionPreparation::new(
             database_id(),

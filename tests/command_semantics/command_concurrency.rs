@@ -2267,6 +2267,63 @@ fn duplicate_request_id_in_group_isolates_offending_command_as_request_conflict(
         .expect("drain duplicate-request-id coordinator");
 }
 
+#[test]
+fn cancelled_peer_in_grouped_batch_commits_survivor_without_stopping_coordinator() {
+    let database = BudgetDatabase::create("cancelled-peer-group-survivor");
+    let ports = database.open();
+    // Mark the first request already cancelled before it enters grouped staging
+    // so pre-filtering drops it and reduces the 2-command group to 1 survivor (P-01).
+    let cancelled_req =
+        database.prepare_cancelled_budget_for_request(&ports, [0x91; 16], 0x61, 0x61);
+    let survivor_a = database.prepare_budget_for_request(&ports, [0x92; 16], 0x62, 0x62);
+    let survivor_b = database.prepare_budget_for_request(&ports, [0x93; 16], 0x63, 0x63);
+
+    let notifications = Arc::new(RecordingApplicationCommitNotifications::default());
+    let coordinator = start_group_coordinator_with_notifications(
+        ports,
+        Arc::new(FixedAdmissionClock::new(command_timestamp())),
+        Arc::new(IncrementingProvenanceSource::new(0xc1)),
+        notifications,
+    );
+    let executor = coordinator.command_executor();
+
+    let (cancelled_res, survivor_a_res, survivor_b_res) = runtime().block_on(async {
+        let p1 = executor.reserve_capacity().await.unwrap();
+        let p2 = executor.reserve_capacity().await.unwrap();
+        let r1 = p1.submit(cancelled_req).unwrap();
+        let r2 = p2.submit(survivor_a).unwrap();
+        let (c_res, a_res) = tokio::join!(r1.completion(), r2.completion());
+        let b_res = executor
+            .reserve_capacity()
+            .await
+            .unwrap()
+            .submit(survivor_b)
+            .unwrap()
+            .completion()
+            .await;
+        (c_res, a_res, b_res)
+    });
+
+    assert_eq!(
+        cancelled_res
+            .expect_err("pre-cancelled peer must fail as Cancelled")
+            .kind(),
+        riffdb_commit::CommandExecutionErrorKind::Cancelled
+    );
+    assert!(
+        matches!(survivor_a_res, Ok(CommandExecutionResult::Committed(_))),
+        "single surviving peer in group must commit cleanly: {survivor_a_res:?}"
+    );
+    assert!(
+        matches!(survivor_b_res, Ok(CommandExecutionResult::Committed(_))),
+        "coordinator must remain Accepting after single-survivor group commit: {survivor_b_res:?}"
+    );
+    drop(executor);
+    coordinator
+        .shutdown()
+        .expect("drain cancelled-peer group coordinator");
+}
+
 #[cfg(feature = "test-fixtures")]
 fn start_parallel_group_coordinator(
     ports: riffdb_storage_redb::RedbOperationalPorts,

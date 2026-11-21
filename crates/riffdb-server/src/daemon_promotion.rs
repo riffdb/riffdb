@@ -742,22 +742,17 @@ pub(crate) async fn collect_quorum_fence_evidence(
         if !can_self_promise {
             return Err(Failure::FenceInvalid);
         }
-        let admission = if let Some(fence) = voter_exclusion {
+        // F-05: Fail closed if no voter exclusion fence is configured.
+        let Some(fence) = voter_exclusion else {
+            return Err(Failure::FenceInvalid);
+        };
+        let admission =
             fence.try_admit_vote(proposed_epoch.get(), std::time::Instant::now(), || {
                 storage
                     .ordinary_ref()
                     .persist_promised_leadership_epoch(proposed_epoch, source.hold)
                     .map_err(|_| Failure::StorageUnavailable)
-            })?
-        } else if storage
-            .ordinary_ref()
-            .persist_promised_leadership_epoch(proposed_epoch, source.hold)
-            .map_err(|_| Failure::StorageUnavailable)?
-        {
-            crate::replication_source::VoteAdmission::Granted
-        } else {
-            crate::replication_source::VoteAdmission::Rejected
-        };
+            })?;
         match admission {
             crate::replication_source::VoteAdmission::Granted => {}
             crate::replication_source::VoteAdmission::Excluded => {

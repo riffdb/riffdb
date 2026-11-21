@@ -90,6 +90,16 @@ impl fmt::Debug for LifecycleApplicationService {
     }
 }
 
+fn retire_follower_requires_quorum(
+    progress: riffdb_storage_api::ReplicationSourceProgressV3,
+    required_followers: std::num::NonZeroU32,
+) -> bool {
+    let live_followers = progress
+        .follower_count()
+        .saturating_sub(progress.degraded_followers());
+    live_followers > required_followers.get()
+}
+
 fn unavailable<T>() -> ServiceFuture<'static, T> {
     Box::pin(async { Err(PublicError::storage_unavailable().into()) })
 }
@@ -1907,10 +1917,7 @@ impl AdministrationApplication for ProductionApplicationService {
                 else {
                     return unavailable();
                 };
-                let live_followers = progress
-                    .follower_count()
-                    .saturating_sub(progress.degraded_followers());
-                live_followers > required_followers.get()
+                retire_follower_requires_quorum(progress, required_followers)
             }
         };
         if await_quorum && !self.ensure_primary_lease_valid() {
@@ -3417,5 +3424,43 @@ mod tests {
         drop(deploy_fut);
         assert_eq!(gate.parked_waiter_count(), 0);
         gate.release_hold();
+    }
+
+    #[test]
+    fn retire_follower_requires_quorum_counts_only_live_non_degraded_followers() {
+        use riffdb_storage_api::{
+            ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
+            ChangelogTransactionSequence, ReplicationSourceProgressV3,
+        };
+        use riffdb_types::{DatabaseId, DualFrontier, LeadershipEpochV1};
+        let lineage = ChangelogLineageV3::new(
+            DatabaseId::from_unix_milliseconds_and_random(1, [0x11; 10]).expect("db id"),
+            1,
+            LeadershipEpochV1::initial(),
+        )
+        .expect("lineage");
+        let tail = ChangelogHistoryPointV3::new(
+            ChangelogTransactionSequence::new(1).expect("seq1"),
+            [0x22; 32],
+            DualFrontier::new(None, None),
+        );
+        let history = ChangelogHistoryStateV3::new(lineage, tail, tail, tail).expect("history");
+        let req_one = std::num::NonZeroU32::new(1).expect("nonzero");
+
+        // 3-node cluster (2 registered followers), both healthy -> live = 2 > 1 -> must enforce quorum.
+        let two_live = ReplicationSourceProgressV3::new(history, 2, Some(tail)).expect("progress");
+        assert!(retire_follower_requires_quorum(two_live, req_one));
+
+        // 3-node cluster with both followers dead/degraded -> live = 0 <= 1 -> bypass to avoid deadlock.
+        let both_degraded = two_live
+            .with_degraded_followers(2)
+            .expect("degraded followers");
+        assert!(!retire_follower_requires_quorum(both_degraded, req_one));
+
+        // 3-node cluster with 1 degraded follower -> live = 1 <= 1 -> bypass so dead follower can retire.
+        let one_degraded = two_live
+            .with_degraded_followers(1)
+            .expect("one degraded follower");
+        assert!(!retire_follower_requires_quorum(one_degraded, req_one));
     }
 }

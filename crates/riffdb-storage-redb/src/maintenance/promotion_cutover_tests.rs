@@ -364,9 +364,19 @@ fn promotion_cutover_refuses_live_readers_missing_ledger_and_incompatible_marker
             )
             .unwrap();
         }
-        assert!(
-            owner.apply_promotion_cutover(&record).is_err(),
-            "damage {damage}"
+        let expected_kind = if damage == 0 {
+            riffdb_storage_api::StorageErrorKind::Unavailable
+        } else {
+            riffdb_storage_api::StorageErrorKind::CorruptData
+        };
+        let err = owner
+            .apply_promotion_cutover(&record)
+            .expect_err(&format!("damage {damage} must fail closed"));
+        assert_eq!(
+            err.kind(),
+            expected_kind,
+            "damage {damage} expected {expected_kind:?}, got {:?}",
+            err.kind()
         );
         drop(live);
         let database = redb::Database::open(&path).unwrap();

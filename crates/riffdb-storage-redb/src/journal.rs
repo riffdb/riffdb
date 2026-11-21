@@ -4045,30 +4045,8 @@ pub(crate) fn seal_extent_with_media(
     media
         .sync_parent_all(&sealed)
         .map_err(|_| JournalIoError::Io)?;
-    #[cfg(all(unix, not(test)))]
-    if end >= 256 * 1024
-        && let Some(continuity) = crate::media::MediaFileContinuity::from_path(&sealed)
-    {
-        store_cached_sealed_extent_footer(
-            continuity,
-            database_id,
-            extent.generation,
-            tail,
-            end,
-            &footer,
-        );
-    }
     Ok(Some(sealed))
 }
-
-#[cfg(unix)]
-type SealedExtentContinuityCacheKey = (
-    crate::media::MediaFileContinuity,
-    DatabaseId,
-    u64,
-    usize,
-    usize,
-);
 
 type SealedExtentShaCacheKey = (
     riffdb_storage_api::BackupIntegrityChecksumV1,
@@ -4112,45 +4090,8 @@ impl<K: Eq> BoundedSealedFooterCache<K> {
     }
 }
 
-#[cfg(all(unix, not(test)))]
-static SEALED_EXTENT_FOOTER_CACHE: Mutex<BoundedSealedFooterCache<SealedExtentContinuityCacheKey>> =
-    Mutex::new(BoundedSealedFooterCache::new());
-
 static SEALED_EXTENT_VERIFIED_SHA_CACHE: Mutex<BoundedSealedFooterCache<SealedExtentShaCacheKey>> =
     Mutex::new(BoundedSealedFooterCache::new());
-
-#[cfg(all(unix, not(test)))]
-fn lookup_cached_sealed_extent_footer(
-    continuity: crate::media::MediaFileContinuity,
-    database_id: DatabaseId,
-    generation: u64,
-    anchor: usize,
-    file_len: usize,
-) -> Option<SealedExtentFooter> {
-    if file_len < 256 * 1024 {
-        return None;
-    }
-    let key = (continuity, database_id, generation, anchor, file_len);
-    SEALED_EXTENT_FOOTER_CACHE.lock().ok()?.get(&key)
-}
-
-#[cfg(all(unix, not(test)))]
-fn store_cached_sealed_extent_footer(
-    continuity: crate::media::MediaFileContinuity,
-    database_id: DatabaseId,
-    generation: u64,
-    anchor: usize,
-    file_len: usize,
-    footer: &SealedExtentFooter,
-) {
-    if file_len < 256 * 1024 {
-        return;
-    }
-    let key = (continuity, database_id, generation, anchor, file_len);
-    if let Ok(mut guard) = SEALED_EXTENT_FOOTER_CACHE.lock() {
-        guard.insert(key, footer.clone());
-    }
-}
 
 fn lookup_cached_verified_sha_footer(
     verified_sha256: &riffdb_storage_api::BackupIntegrityChecksumV1,
@@ -4311,31 +4252,6 @@ fn read_sealed_extent_inner(
     {
         return Ok(footer);
     }
-    #[cfg(all(unix, not(test)))]
-    let continuity = file.continuity();
-    #[cfg(all(unix, not(test)))]
-    if let Some(continuity) = continuity
-        && let Some(cached) = lookup_cached_sealed_extent_footer(
-            continuity,
-            database_id,
-            extent.generation,
-            extent.anchor_position,
-            file_len,
-        )
-        && cached == footer
-    {
-        if let Some(sha) = verified_sha256 {
-            store_cached_verified_sha_footer(
-                sha,
-                database_id,
-                extent.generation,
-                extent.anchor_position,
-                file_len,
-                &footer,
-            );
-        }
-        return Ok(footer);
-    }
     let mut entries = Vec::with_capacity(footer.entries.len());
     let walk = walk_extent_frames(
         &mut file,
@@ -4354,17 +4270,6 @@ fn read_sealed_extent_inner(
     if let Some(sha) = verified_sha256 {
         store_cached_verified_sha_footer(
             sha,
-            database_id,
-            extent.generation,
-            extent.anchor_position,
-            file_len,
-            &footer,
-        );
-    }
-    #[cfg(all(unix, not(test)))]
-    if let Some(continuity) = continuity {
-        store_cached_sealed_extent_footer(
-            continuity,
             database_id,
             extent.generation,
             extent.anchor_position,
@@ -9859,20 +9764,13 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn sealed_extent_continuity_cache_invalidates_on_file_change_and_bounds_capacity() {
-        let dir = TestPath::new("sealed-footer-continuity-cache");
-        let file_path = dir.0.with_extension("extent");
-        std::fs::write(&file_path, b"initial-content").expect("write initial");
-        let c1 = crate::media::MediaFileContinuity::from_path(&file_path).expect("path continuity");
-        let open = crate::media::RealJournalMedia
-            .open_read(&file_path)
-            .expect("open real media");
-        assert_eq!(open.continuity(), Some(c1));
-        drop(open);
-
-        let mut cache: BoundedSealedFooterCache<SealedExtentContinuityCacheKey> =
+    fn sealed_extent_verified_sha_cache_invalidates_on_digest_change_and_bounds_capacity() {
+        let sha1 =
+            riffdb_storage_api::BackupIntegrityChecksumV1::new(vec![0x11; 32]).expect("sha1");
+        let sha2 =
+            riffdb_storage_api::BackupIntegrityChecksumV1::new(vec![0x22; 32]).expect("sha2");
+        let mut cache: BoundedSealedFooterCache<SealedExtentShaCacheKey> =
             BoundedSealedFooterCache::new();
         let footer = SealedExtentFooter {
             generation: 7,
@@ -9880,23 +9778,23 @@ mod tests {
             entries: Vec::new(),
         };
         let db = database_id(42);
-        let key1 = (c1, db, 7, 4096, 512 * 1024);
-        cache.insert(key1, footer.clone());
+        let key1 = (sha1.clone(), db, 7, 4096, 512 * 1024);
+        cache.insert(key1.clone(), footer.clone());
         assert_eq!(cache.get(&key1), Some(footer.clone()));
 
-        // File length change alters continuity so stale entry misses.
-        std::fs::write(&file_path, b"longer-tampered-content").expect("rewrite");
-        let c2 = crate::media::MediaFileContinuity::from_path(&file_path).expect("new continuity");
-        assert_ne!(c1, c2);
-        assert_eq!(cache.get(&(c2, db, 7, 4096, 512 * 1024)), None);
+        // Any content mutation alters the verified SHA-256 digest and misses.
+        assert_eq!(cache.get(&(sha2.clone(), db, 7, 4096, 512 * 1024)), None);
 
         // Capacity stays bounded at 64 entries with FIFO eviction.
         for generation in 0..80_u64 {
-            cache.insert((c2, db, generation, 4096, 512 * 1024), footer.clone());
+            cache.insert(
+                (sha2.clone(), db, generation, 4096, 512 * 1024),
+                footer.clone(),
+            );
         }
         assert_eq!(cache.entries.len(), 64);
-        assert_eq!(cache.get(&(c2, db, 0, 4096, 512 * 1024)), None);
-        assert_eq!(cache.get(&(c2, db, 79, 4096, 512 * 1024)), Some(footer));
+        assert_eq!(cache.get(&(sha2.clone(), db, 0, 4096, 512 * 1024)), None);
+        assert_eq!(cache.get(&(sha2, db, 79, 4096, 512 * 1024)), Some(footer));
     }
 }
 

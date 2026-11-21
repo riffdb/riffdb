@@ -52,6 +52,7 @@ impl RedbFollowerStore {
     /// missing replication metadata, replays a source journal, or promotes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref();
+        crate::complete_interrupted_follower_online_migration_cutover_if_needed(path)?;
         let preflight =
             preflight_durable_format_path(path).map_err(format_preflight_storage_error)?;
         if !matches!(

@@ -2975,7 +2975,7 @@ fn fresh_consumer_empty_prefix_pull_advances_checkpoint_without_integrity_error(
     ));
     commit_two_phase_command_fixture(&ports, &command);
     let event_id = command.records.events()[0].event_id();
-    let partition_hash = PartitionKeyHash::from_bytes([0x91; 32]);
+    let partition_hash = command.records.commit().partition_hash();
     let observed_at = Timestamp::new(1_700_000_010, 0).expect("selection time");
     let expires_at = Timestamp::new(1_700_000_020, 0).expect("lease expiry");
 
@@ -2993,8 +2993,12 @@ fn fresh_consumer_empty_prefix_pull_advances_checkpoint_without_integrity_error(
             tokens: vec![EventLeaseToken::from_bytes([0x96; 32])],
             batch_limit: 1,
             in_flight_limit: 1,
-            admission: EventPolicyAdmissionFenceV1::new(capability, observed_at, Vec::new())
-                .expect("empty protected admission"),
+            admission: EventPolicyAdmissionFenceV1::new(
+                capability.clone(),
+                observed_at,
+                Vec::new(),
+            )
+            .expect("empty protected admission"),
         })
         .expect("fresh protected consumer empty-prefix pull must succeed without CorruptData");
     assert_eq!(
@@ -3039,6 +3043,33 @@ fn fresh_consumer_empty_prefix_pull_advances_checkpoint_without_integrity_error(
             .expect("created unprotected consumer status")
             .checkpoint,
         riffdb_storage_api::ConsumerCheckpointV1::After(event_id)
+    );
+
+    // 3. F-123 storage-side verification rejects a forged `scanned_upper` not routed on `partition_hash`.
+    let forged_identity = protected_consumer_identity(0x99);
+    let forged_err = ports
+        .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
+            identity: forged_identity,
+            partition_hash: PartitionKeyHash::from_bytes([0x91; 32]),
+            history_incarnation: 1,
+            observed_at,
+            expires_at,
+            selected_events: Vec::new(),
+            scanned_upper: Some(event_id),
+            tokens: vec![EventLeaseToken::from_bytes([0x9a; 32])],
+            batch_limit: 1,
+            in_flight_limit: 1,
+            admission: EventPolicyAdmissionFenceV1::new(
+                capability.clone(),
+                observed_at,
+                Vec::new(),
+            )
+            .expect("empty protected admission"),
+        })
+        .expect_err("forged scanned_upper absent from partition EVENT_ROUTES must fail closed");
+    assert_eq!(
+        forged_err.kind(),
+        riffdb_storage_api::StorageErrorKind::CorruptData
     );
 }
 
@@ -4332,7 +4363,7 @@ fn independent_command_audit_links_resolve_every_member_of_one_segment() {
 }
 
 #[test]
-fn retention_splits_a_segment_and_rechains_the_retained_suffix() {
+fn retention_aligns_mid_segment_prune_target_to_segment_boundary() {
     let path = TestDatabasePath::new("retention-split-command-segment");
     prepare_command_database(&path.0);
     let ports = open_operational_completed_fixture(

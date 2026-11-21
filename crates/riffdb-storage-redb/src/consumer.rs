@@ -571,6 +571,16 @@ impl RedbOperationalPorts {
         } else {
             None
         };
+        if let Some(upper) = empty_prefix_target
+            && !verify_empty_prefix_anchor_in_write(transaction, request.partition_hash, upper)?
+        {
+            access.abort()?;
+            return Ok(CoordinateConsumerLeaseResultV1 {
+                transition: EventConsumerTransitionResultV1::StateChanged,
+                leases: Vec::new(),
+                status: current.as_ref().map(status_from_snapshot),
+            });
+        }
 
         let (checkpoint, sparse) = if let Some(upper) = empty_prefix_target {
             let retained = base
@@ -1137,6 +1147,40 @@ impl EventConsumerRepository for RedbOperationalPorts {
                 .map_err(table_error)?;
             read_snapshot_from_tables(&consumers, &deliveries, database_id, identity)?
         };
+        let empty_prefix_anchor = match &transition {
+            EventConsumerTransitionV1::CreateAndLease {
+                consumer,
+                candidates,
+            } if candidates.is_empty() => match consumer.checkpoint() {
+                riffdb_storage_api::ConsumerCheckpointV1::After(upper) => {
+                    Some((consumer.partition_hash(), upper))
+                }
+                riffdb_storage_api::ConsumerCheckpointV1::BeforeFirst => None,
+            },
+            EventConsumerTransitionV1::Lease {
+                replacement_consumer,
+                candidates,
+                ..
+            } if candidates.is_empty()
+                && current.as_ref().is_some_and(|snapshot| {
+                    snapshot.consumer().checkpoint() != replacement_consumer.checkpoint()
+                }) =>
+            {
+                match replacement_consumer.checkpoint() {
+                    riffdb_storage_api::ConsumerCheckpointV1::After(upper) => {
+                        Some((replacement_consumer.partition_hash(), upper))
+                    }
+                    riffdb_storage_api::ConsumerCheckpointV1::BeforeFirst => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((partition_hash, upper)) = empty_prefix_anchor
+            && !verify_empty_prefix_anchor_in_write(transaction, partition_hash, upper)?
+        {
+            access.abort()?;
+            return Ok(EventConsumerTransitionResultV1::StateChanged);
+        }
         let evaluated =
             evaluate_event_consumer_transition(current.clone(), transition).map_err(state_error)?;
         match evaluated {
@@ -1190,6 +1234,72 @@ impl EventConsumerRepository for RedbOperationalPorts {
             .map_err(table_error)?;
         retention_low_water_from_table(&consumers, database_id)
     }
+}
+
+/// Verifies in O(1) inside the write transaction that an empty-prefix
+/// `scanned_upper` checkpoint names an authoritative event on `partition_hash`
+/// (`F-123`). Returns `Ok(false)` when the anchor was concurrently pruned below
+/// `META_RETENTION_WATERMARK` (so the caller aborts with `StateChanged`), and
+/// fails closed with `InvalidShape` if the anchor never existed.
+fn verify_empty_prefix_anchor_in_write(
+    transaction: &crate::store::OperationalWriteTransaction,
+    partition_hash: PartitionKeyHash,
+    upper: EventId,
+) -> Result<bool, StorageError> {
+    let anchor_present = {
+        let commits = transaction.open_table(COMMITS).map_err(table_error)?;
+        let events = transaction.open_table(EVENTS).map_err(table_error)?;
+        match command_member_at(&commits, &events, upper.commit_sequence())? {
+            Some(CommandAuthorityMember::CapsuleV2(capsule)) => {
+                capsule.base().commit().partition_hash() == partition_hash
+                    && capsule
+                        .events()
+                        .iter()
+                        .any(|event| event.event_id() == upper)
+            }
+            Some(CommandAuthorityMember::CapsuleV1(capsule)) => {
+                capsule.commit().partition_hash() == partition_hash
+                    && capsule
+                        .commit()
+                        .events()
+                        .iter()
+                        .any(|event| event.event_id() == upper)
+            }
+            None => {
+                let routes = transaction.open_table(EVENT_ROUTES).map_err(table_error)?;
+                routes
+                    .get(encode_event_route_key(partition_hash, upper).as_slice())
+                    .map_err(precommit_storage_error)?
+                    .is_some()
+                    && events
+                        .get(encode_event_key(upper).as_slice())
+                        .map_err(precommit_storage_error)?
+                        .is_some()
+            }
+        }
+    };
+    if anchor_present {
+        return Ok(true);
+    }
+    let watermark = {
+        let meta = transaction.open_table(META).map_err(table_error)?;
+        match meta
+            .get(crate::layout::META_RETENTION_WATERMARK)
+            .map_err(precommit_storage_error)?
+        {
+            Some(encoded) => {
+                riffdb_storage_api::proto_codec::decode_retention_watermark_v1(encoded.value())
+                    .map_err(crate::error::codec_error)?
+                    .value()
+                    .watermark_sequence()
+            }
+            None => 0,
+        }
+    };
+    if upper.commit_sequence().get() <= watermark {
+        return Ok(false);
+    }
+    Err(state_error(ConsumerStateError::InvalidShape))
 }
 
 fn read_database_id_from_read(

@@ -198,20 +198,22 @@ async fn start_inner(
         receiver.record_promised_leadership_epoch(promised);
         initial_promised = initial_promised.max(promised.get());
     }
-    let voter_exclusion =
-        if database.replication().auto_failover && !database.replication().voters.is_empty() {
-            let fence = crate::replication_source::VoterExclusionFence::new(
-                database.replication().lease_duration,
-                source.lineage.leadership_epoch().get(),
-                initial_promised,
-                std::time::Instant::now(),
-                true,
-            );
-            receiver.set_voter_exclusion(Some(Arc::clone(&fence)));
-            Some(fence)
-        } else {
-            None
-        };
+    // F-05: Always enforce voter exclusion windows whenever this node participates
+    // in a configured voter set, even when `auto_failover = false`, so a passive
+    // voter that renewed the primary's lease cannot grant an overlapping higher-epoch vote.
+    let voter_exclusion = if !database.replication().voters.is_empty() {
+        let fence = crate::replication_source::VoterExclusionFence::new(
+            database.replication().lease_duration,
+            source.lineage.leadership_epoch().get(),
+            initial_promised,
+            std::time::Instant::now(),
+            true,
+        );
+        receiver.set_voter_exclusion(Some(Arc::clone(&fence)));
+        Some(fence)
+    } else {
+        None
+    };
     if !database.replication().voters.is_empty() {
         receiver.set_lease_duration(Some(database.replication().lease_duration));
     }

@@ -3421,4 +3421,44 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    // req: REP-005, REC-001
+    #[test]
+    fn online_upgrade_lock_probe_detects_live_predecessor_owner_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "riffdb-upgrade-lock-probe-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db_path = dir.join("riffdb.redb");
+        let backup_root = dir.join("backups");
+        let maint_dir = backup_root.join(".maintenance");
+        fs::create_dir_all(&maint_dir).unwrap();
+        fs::write(&db_path, b"db").unwrap();
+        let owner_lock_path = maint_dir.join("owner.lock");
+        fs::write(&owner_lock_path, b"").unwrap();
+
+        assert!(
+            !predecessor_database_lock_is_contended(&db_path, &backup_root),
+            "unlocked files must not report contention"
+        );
+
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&owner_lock_path)
+            .unwrap();
+        held.try_lock().expect("acquire owner.lock");
+        assert!(
+            predecessor_database_lock_is_contended(&db_path, &backup_root),
+            "held .maintenance/owner.lock must report predecessor_still_running contention"
+        );
+        drop(held);
+        assert!(
+            !predecessor_database_lock_is_contended(&db_path, &backup_root),
+            "releasing owner.lock must clear contention"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -131,7 +131,19 @@ pub fn compile_reactive_module(
     contract: &ContractBundle,
     query_catalog: &[ReactiveQueryCatalogEntry],
 ) -> Result<ReactiveModulePlanV1, Vec<ReactiveCompileDiagnostic>> {
-    Compiler::new(contract, query_catalog)
+    Compiler::new(contract, query_catalog, true)
+        .compile(source)
+        .map_err(|error| vec![error])
+}
+
+/// Recompiles a previously persisted reactive module while tolerating legacy
+/// MCP tool-name lints (`F-166`) so stored modules remain decodable on upgrade.
+pub fn compile_stored_reactive_module(
+    source: &Module,
+    contract: &ContractBundle,
+    query_catalog: &[ReactiveQueryCatalogEntry],
+) -> Result<ReactiveModulePlanV1, Vec<ReactiveCompileDiagnostic>> {
+    Compiler::new(contract, query_catalog, false)
         .compile(source)
         .map_err(|error| vec![error])
 }
@@ -140,10 +152,15 @@ struct Compiler<'a> {
     contract: &'a ContractBundle,
     queries: BTreeMap<&'a str, &'a ReactiveQueryCatalogEntry>,
     streams: BTreeMap<String, CompiledReactiveOperationV1>,
+    enforce_tool_name_lint: bool,
 }
 
 impl<'a> Compiler<'a> {
-    fn new(contract: &'a ContractBundle, queries: &'a [ReactiveQueryCatalogEntry]) -> Self {
+    fn new(
+        contract: &'a ContractBundle,
+        queries: &'a [ReactiveQueryCatalogEntry],
+        enforce_tool_name_lint: bool,
+    ) -> Self {
         Self {
             contract,
             queries: queries
@@ -151,6 +168,7 @@ impl<'a> Compiler<'a> {
                 .map(|query| (query.query_name.as_str(), query))
                 .collect(),
             streams: BTreeMap::new(),
+            enforce_tool_name_lint,
         }
     }
 
@@ -159,10 +177,11 @@ impl<'a> Compiler<'a> {
         source: &Module,
     ) -> Result<ReactiveModulePlanV1, ReactiveCompileDiagnostic> {
         let module_snake = snake_tool_segment(source.name());
-        if module_snake.is_empty()
-            || !module_snake.as_bytes()[0].is_ascii_lowercase()
-            || module_snake == "riffdb"
-            || module_snake.starts_with("riffdb_")
+        if self.enforce_tool_name_lint
+            && (module_snake.is_empty()
+                || !module_snake.as_bytes()[0].is_ascii_lowercase()
+                || module_snake == "riffdb"
+                || module_snake.starts_with("riffdb_"))
         {
             return Err(ReactiveCompileDiagnostic::new(
                 ReactiveCompileDiagnosticCode::DefinitionMismatch,
@@ -183,51 +202,53 @@ impl<'a> Compiler<'a> {
             operations.push(self.compile_subscription(subscription)?);
         }
         let mut reactive_tool_names = std::collections::BTreeSet::new();
-        for operation in &operations {
-            let op_snake = snake_tool_segment(operation.name().as_str());
-            if op_snake.is_empty() {
-                return Err(ReactiveCompileDiagnostic::new(
-                    ReactiveCompileDiagnosticCode::DefinitionMismatch,
-                    source.span(),
-                ));
-            }
-            let actions: Vec<String> = match operation.plan() {
-                ReactiveOperationPlanV1::Stream { .. } => {
-                    vec![
-                        "next".to_owned(),
-                        "ack".to_owned(),
-                        "nack".to_owned(),
-                        "seek".to_owned(),
-                        "status".to_owned(),
-                    ]
-                }
-                ReactiveOperationPlanV1::Watch { .. } => vec!["watch".to_owned()],
-                ReactiveOperationPlanV1::Subscription { reactions, .. } => {
-                    let mut list = vec![
-                        "next".to_owned(),
-                        "ack".to_owned(),
-                        "nack".to_owned(),
-                        "status".to_owned(),
-                    ];
-                    for reaction in reactions {
-                        list.push(format!(
-                            "react_{}",
-                            snake_tool_segment(reaction.reaction_name())
-                        ));
-                    }
-                    list
-                }
-            };
-            for action in actions {
-                let tool_name = format!("{module_snake}_{op_snake}_{action}");
-                if tool_name.len() > 128
-                    || tool_name.starts_with("riffdb_")
-                    || !reactive_tool_names.insert(tool_name)
-                {
+        if self.enforce_tool_name_lint {
+            for operation in &operations {
+                let op_snake = snake_tool_segment(operation.name().as_str());
+                if op_snake.is_empty() {
                     return Err(ReactiveCompileDiagnostic::new(
                         ReactiveCompileDiagnosticCode::DefinitionMismatch,
                         source.span(),
                     ));
+                }
+                let actions: Vec<String> = match operation.plan() {
+                    ReactiveOperationPlanV1::Stream { .. } => {
+                        vec![
+                            "next".to_owned(),
+                            "ack".to_owned(),
+                            "nack".to_owned(),
+                            "seek".to_owned(),
+                            "status".to_owned(),
+                        ]
+                    }
+                    ReactiveOperationPlanV1::Watch { .. } => vec!["watch".to_owned()],
+                    ReactiveOperationPlanV1::Subscription { reactions, .. } => {
+                        let mut list = vec![
+                            "next".to_owned(),
+                            "ack".to_owned(),
+                            "nack".to_owned(),
+                            "status".to_owned(),
+                        ];
+                        for reaction in reactions {
+                            list.push(format!(
+                                "react_{}",
+                                snake_tool_segment(reaction.reaction_name())
+                            ));
+                        }
+                        list
+                    }
+                };
+                for action in actions {
+                    let tool_name = format!("{module_snake}_{op_snake}_{action}");
+                    if tool_name.len() > 128
+                        || tool_name.starts_with("riffdb_")
+                        || !reactive_tool_names.insert(tool_name)
+                    {
+                        return Err(ReactiveCompileDiagnostic::new(
+                            ReactiveCompileDiagnosticCode::DefinitionMismatch,
+                            source.span(),
+                        ));
+                    }
                 }
             }
         }

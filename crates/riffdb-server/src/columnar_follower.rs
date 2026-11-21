@@ -3,7 +3,7 @@
 use super::{
     ColumnarActivationWake, ColumnarControlBinding, ColumnarRegistrationError,
     admission::{
-        FollowerColumnarControlValidationError, resolve_columnar_bindings,
+        FollowerColumnarControlValidationError, resolve_columnar_bindings_for_rebind,
         validate_follower_columnar_controls, validate_follower_columnar_controls_classified,
     },
 };
@@ -84,8 +84,16 @@ impl FollowerColumnarRuntime {
         let view = reads
             .latest()
             .map_err(|_| ColumnarRegistrationError::synchronization())?;
-        let bindings =
-            resolve_columnar_bindings(projections, view.catalog().map(|c| c.bundle().bundle()))?;
+        let (bindings, dropped_configured) = resolve_columnar_bindings_for_rebind(
+            projections,
+            view.catalog().map(|c| c.bundle().bundle()),
+        )?;
+        if !dropped_configured.is_empty() {
+            tracing::warn!(
+                dropped_projections = ?dropped_configured,
+                "skipping statically configured follower columnar projections incompatible with the active replicated catalog during runtime open"
+            );
+        }
         let controls = view
             .snapshot()
             .read_columnar_projection_controls()

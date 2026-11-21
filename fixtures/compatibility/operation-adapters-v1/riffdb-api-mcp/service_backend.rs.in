@@ -262,18 +262,24 @@ impl HostedServiceMcpBackend {
                 .await
                 .map_err(collapse_dynamic_resolution_error)?;
             let mut matched: Option<McpDynamicToolDefinition> = None;
+            let mut passed_target = false;
             for item in page.items() {
-                if let McpToolDiscoveryItem::Dynamic(tool) = item
-                    && tool.name() == exact_name
-                {
-                    if matched.is_some() {
-                        return Err(McpBackendError::TargetUnavailable);
+                if let McpToolDiscoveryItem::Dynamic(tool) = item {
+                    if tool.name() == exact_name {
+                        if matched.is_some() {
+                            return Err(McpBackendError::TargetUnavailable);
+                        }
+                        matched = Some((**tool).clone());
+                    } else if tool.name() > exact_name {
+                        passed_target = true;
                     }
-                    matched = Some((**tool).clone());
                 }
             }
             if let Some(tool) = matched {
                 return Ok(tool);
+            }
+            if passed_target {
+                return Err(McpBackendError::TargetUnavailable);
             }
             observed = observed
                 .checked_add(page.items().len())
@@ -328,30 +334,38 @@ impl HostedServiceMcpBackend {
             }
             observed_fence.get_or_insert_with(|| page.observed_fence().clone());
             let mut matched: Option<ResolvedServiceApplicationTool> = None;
+            let mut passed_target = false;
             for item in page.items() {
-                if let CommandToolDiscoveryItem::Command(descriptor) = item
-                    && descriptor.name().as_str() == exact_name
-                {
-                    if matched.is_some() {
-                        return Err(McpBackendError::TargetUnavailable);
+                if let CommandToolDiscoveryItem::Command(descriptor) = item {
+                    if descriptor.name().as_str() == exact_name {
+                        if matched.is_some() {
+                            return Err(McpBackendError::TargetUnavailable);
+                        }
+                        matched = Some(ResolvedServiceApplicationTool::Command(
+                            (**descriptor).clone(),
+                        ));
+                    } else if descriptor.name().as_str() > exact_name {
+                        passed_target = true;
                     }
-                    matched = Some(ResolvedServiceApplicationTool::Command(
-                        (**descriptor).clone(),
-                    ));
                 }
-                if let CommandToolDiscoveryItem::NamedQuery(descriptor) = item
-                    && descriptor.name() == exact_name
-                {
-                    if matched.is_some() {
-                        return Err(McpBackendError::TargetUnavailable);
+                if let CommandToolDiscoveryItem::NamedQuery(descriptor) = item {
+                    if descriptor.name() == exact_name {
+                        if matched.is_some() {
+                            return Err(McpBackendError::TargetUnavailable);
+                        }
+                        matched = Some(ResolvedServiceApplicationTool::NamedQuery(
+                            (**descriptor).clone(),
+                        ));
+                    } else if descriptor.name() > exact_name {
+                        passed_target = true;
                     }
-                    matched = Some(ResolvedServiceApplicationTool::NamedQuery(
-                        (**descriptor).clone(),
-                    ));
                 }
             }
             if let Some(tool) = matched {
                 return Ok(tool);
+            }
+            if passed_target {
+                return Err(McpBackendError::TargetUnavailable);
             }
             observed = observed
                 .checked_add(page.items().len())

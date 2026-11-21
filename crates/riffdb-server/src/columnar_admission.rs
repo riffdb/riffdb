@@ -170,10 +170,16 @@ pub(crate) fn validate_follower_columnar_admission(
     view: &crate::replication_bootstrap::FollowerReadView,
     projections: &[ConfiguredProjection],
 ) -> Result<(), ColumnarRegistrationError> {
-    let bindings = resolve_columnar_bindings(
+    let (bindings, dropped_configured) = resolve_columnar_bindings_for_rebind(
         projections,
         view.catalog().map(|active| active.bundle().bundle()),
     )?;
+    if !dropped_configured.is_empty() {
+        tracing::warn!(
+            dropped_projections = ?dropped_configured,
+            "skipping statically configured follower columnar projections incompatible with the active replicated catalog during startup"
+        );
+    }
     let controls = view
         .snapshot()
         .read_columnar_projection_controls()

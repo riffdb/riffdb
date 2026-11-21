@@ -11248,18 +11248,6 @@ async fn prove_application_successor(
         ));
     }
     if !saga_names.is_empty() {
-        let probe_saga_id = riffdb_types::SagaId::from_unix_milliseconds_and_random(
-            1,
-            [0x5a; 10],
-        )
-        .map_err(|_| {
-            local_error(
-                identity,
-                "rotation_successor_handshake_invalid",
-                "could not construct saga authority probe identifier",
-            )
-        })?
-        .to_string();
         let attempts = riffdb_client_rust::AttemptBudget::new(1).ok_or_else(|| {
             local_error(
                 identity,
@@ -11267,26 +11255,61 @@ async fn prove_application_successor(
                 "invalid attempt budget for saga authority probe",
             )
         })?;
-        match client.get_saga(&probe_saga_id, attempts, &metadata).await {
-            Ok(_) => {}
-            Err(riffdb_client_rust::ApplicationClientError::Client(ClientError::Public(error)))
-                if error.kind() == riffdb_client_rust::PublicErrorKind::AuthorizationDenied =>
+        for (idx, saga_name) in saga_names.iter().enumerate() {
+            let mut entropy = [0x5a_u8; 10];
+            entropy[0] = u8::try_from(idx & 0xff).unwrap_or(0);
+            entropy[1] = u8::try_from((idx >> 8) & 0xff).unwrap_or(0);
+            let probe_saga_id =
+                riffdb_types::SagaId::from_unix_milliseconds_and_random(1, entropy)
+                    .map_err(|_| {
+                        local_error(
+                            identity,
+                            "rotation_successor_handshake_invalid",
+                            "could not construct saga authority probe identifier",
+                        )
+                    })?
+                    .to_string();
+            // Send an undeclared field so authorization runs per saga name
+            // (`authorize_saga_role`) and input normalization rejects cleanly
+            // with `PublicErrorKind::Validation` before any write/admission.
+            let mut probe_input = std::collections::BTreeMap::new();
+            probe_input.insert(
+                "__riffdb_authority_probe__".to_owned(),
+                riffdb_client_rust::ApplicationValue::Bool(true),
+            );
+            match client
+                .start_saga(
+                    saga_name,
+                    Some(&probe_saga_id),
+                    probe_input,
+                    None,
+                    attempts,
+                    &metadata,
+                )
+                .await
             {
-                return Err(local_error(
-                    identity,
-                    "rotation_successor_authority_mismatch",
-                    "the successor application credential lacks required saga authority",
-                ));
-            }
-            Err(riffdb_client_rust::ApplicationClientError::Client(error)) => {
-                return Err(client_error(identity, &error));
-            }
-            Err(_) => {
-                return Err(local_error(
-                    identity,
-                    "rotation_successor_handshake_invalid",
-                    "the successor application saga authority probe returned an invalid response",
-                ));
+                Err(riffdb_client_rust::ApplicationClientError::Client(ClientError::Public(
+                    error,
+                ))) if error.kind() == riffdb_client_rust::PublicErrorKind::Validation => {}
+                Err(riffdb_client_rust::ApplicationClientError::Client(ClientError::Public(
+                    error,
+                ))) if error.kind() == riffdb_client_rust::PublicErrorKind::AuthorizationDenied => {
+                    return Err(local_error(
+                        identity,
+                        "rotation_successor_authority_mismatch",
+                        "the successor application credential lacks required saga authority",
+                    ));
+                }
+                Err(riffdb_client_rust::ApplicationClientError::Client(error)) => {
+                    return Err(client_error(identity, &error));
+                }
+                Ok(_) | Err(_) => {
+                    return Err(local_error(
+                        identity,
+                        "rotation_successor_handshake_invalid",
+                        "the successor application saga authority probe returned an invalid response",
+                    ));
+                }
             }
         }
     }

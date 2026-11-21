@@ -1168,38 +1168,137 @@ pub fn publish_follower_online_migration_stage(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
     }
-    let stage_marker = crate::durable_format_marker_path(&stage_path);
-    let target_marker = crate::durable_format_marker_path(follower_db_path);
-    let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage_path);
-    let target_locator = crate::locator_snapshot::locator_snapshot_path(follower_db_path);
-    let stage_has_locator = stage_locator
-        .try_exists()
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    crate::store::discard_replaced_derived_sidecar(follower_db_path)?;
+    crate::backup::sync_parent(follower_db_path)?;
+    // Commit point: replace the authoritative `.redb` file BEFORE mutating any
+    // target sidecar so a pre-rename crash leaves the predecessor store intact
+    // and a post-rename crash is completed on reopen (F-130/F-131).
     std::fs::rename(&stage_path, follower_db_path)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    let stage_derived = crate::store::derived_store_path(&stage_path);
-    if stage_derived
+    crate::backup::sync_parent(follower_db_path)?;
+    finalize_published_follower_online_migration_sidecars(follower_db_path, &stage_path)
+}
+
+fn finalize_published_follower_online_migration_sidecars(
+    follower_db_path: &Path,
+    stage_path: &Path,
+) -> Result<(), StorageError> {
+    let stage_marker = crate::durable_format_marker_path(stage_path);
+    let target_marker = crate::durable_format_marker_path(follower_db_path);
+    let stage_locator = crate::locator_snapshot::locator_snapshot_path(stage_path);
+    let target_locator = crate::locator_snapshot::locator_snapshot_path(follower_db_path);
+    let stage_derived = crate::store::derived_store_path(stage_path);
+    let stage_has_derived = stage_derived
         .try_exists()
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-    {
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    if stage_has_derived {
+        crate::store::discard_replaced_derived_sidecar(follower_db_path)?;
         let target_derived = crate::store::derived_store_path(follower_db_path);
         std::fs::rename(&stage_derived, &target_derived)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    } else if !crate::store::derived_store_path(follower_db_path)
+        .try_exists()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+    {
+        // Already discarded or no derived sidecar in stage.
     }
+    let stage_has_locator = stage_locator
+        .try_exists()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     if stage_has_locator {
         std::fs::rename(&stage_locator, &target_locator)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    } else {
+    } else if stage_marker
+        .try_exists()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+    {
+        // Only discard target locator while stage_marker has not yet been finalized.
         crate::locator_snapshot::discard_locator_snapshot_files(follower_db_path);
     }
     // F-65: sync parent directory before renaming the format marker so the
     // marker cannot become durable ahead of derived-sidecar replacement.
     crate::backup::sync_parent(follower_db_path)?;
-    std::fs::rename(&stage_marker, &target_marker)
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    if stage_marker
+        .try_exists()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+    {
+        std::fs::rename(&stage_marker, &target_marker)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    }
     crate::backup::sync_parent(follower_db_path)?;
     Ok(())
+}
+
+/// Completes a follower online-migration cutover interrupted after
+/// `fs::rename(&stage_path, follower_db_path)` and before all stage sidecars
+/// (derived store, locator snapshot, format marker) were moved into place
+/// (F-130/F-131).
+///
+/// Because `discard_follower_stage_path` removes `stage_marker` before the base
+/// `.stage` file, finding a missing `.stage` paired with an existing
+/// `.stage.riffdb-format*` marker alongside `follower_db_path` unambiguously
+/// proves the base rename already committed.
+pub fn complete_interrupted_follower_online_migration_cutover_if_needed(
+    follower_db_path: &Path,
+) -> Result<bool, StorageError> {
+    if !follower_db_path
+        .try_exists()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+    {
+        return Ok(false);
+    }
+    let Some(parent) = follower_db_path.parent() else {
+        return Ok(false);
+    };
+    let Some(file_name) = follower_db_path.file_name().and_then(|s| s.to_str()) else {
+        return Ok(false);
+    };
+    let prefix = format!(".{file_name}.follower-migration-");
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    };
+    let mut interrupted_stages: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some((op_str, _)) = rest.split_once(".stage.") else {
+            continue;
+        };
+        if op_str.len() != 36 || !op_str.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            continue;
+        }
+        let stage_path = parent.join(format!("{prefix}{op_str}.stage"));
+        if interrupted_stages.contains(&stage_path) {
+            continue;
+        }
+        let base_exists = stage_path
+            .try_exists()
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let marker_exists = crate::durable_format_marker_path(&stage_path)
+            .try_exists()
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        if !base_exists && marker_exists {
+            interrupted_stages.push(stage_path);
+        }
+    }
+    if interrupted_stages.is_empty() {
+        return Ok(false);
+    }
+    if interrupted_stages.len() > 1 {
+        return Err(storage_error(StorageErrorKind::CorruptData));
+    }
+    finalize_published_follower_online_migration_sidecars(
+        follower_db_path,
+        &interrupted_stages[0],
+    )?;
+    Ok(true)
 }
 
 /// Discards any sibling follower online migration stage and sidecars (`MIG-023`).
@@ -1228,6 +1327,15 @@ fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
     crate::store::discard_replaced_derived_sidecar(stage_path)?;
     crate::locator_snapshot::discard_locator_snapshot_files(stage_path);
     crate::backup::remove_sealed_extents_beside(stage_path)?;
+    // Remove the format marker before the base `.stage` file so an interrupted
+    // discard can never look like an interrupted post-rename cutover
+    // (`!stage.exists() && stage_marker.exists()`, F-130/F-131).
+    let stage_marker = crate::durable_format_marker_path(stage_path);
+    match std::fs::remove_file(&stage_marker) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    }
     for owned in crate::store::owned_store_files(stage_path) {
         match std::fs::remove_file(&owned) {
             Ok(()) => {}
@@ -1514,5 +1622,85 @@ mod sweep_tests {
                 "orphan2 sidecar {suffix} removed even when base .stage was absent"
             );
         }
+    }
+
+    // req: REP-005, REC-001
+    #[test]
+    fn interrupted_follower_post_rename_cutover_finalizes_sidecars_and_ignores_discarded_stage() {
+        let dir = crate::test_path::ScopedDirectory::new("follower-cutover-resume");
+        let follower_db = dir.join("follower.redb");
+        let op = ContractMigrationOperationId::from_unix_milliseconds_and_random(21, [0x44; 10])
+            .expect("op id");
+        let stage_path = follower_online_migration_stage_path(&follower_db, op);
+
+        // Simulate crash immediately after `fs::rename(&stage_path, &follower_db)`:
+        // target db has v2 bytes, base `.stage` is gone, stage sidecars + marker remain.
+        std::fs::write(&follower_db, b"v2-db").unwrap();
+        std::fs::write(
+            crate::store::derived_store_path(&follower_db),
+            b"v1-derived",
+        )
+        .unwrap();
+        std::fs::write(
+            crate::durable_format_marker_path(&follower_db),
+            b"v1-marker",
+        )
+        .unwrap();
+        std::fs::write(crate::store::derived_store_path(&stage_path), b"v2-derived").unwrap();
+        std::fs::write(
+            crate::locator_snapshot::locator_snapshot_path(&stage_path),
+            b"v2-locator",
+        )
+        .unwrap();
+        std::fs::write(crate::durable_format_marker_path(&stage_path), b"v2-marker").unwrap();
+
+        let resumed =
+            complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
+                .expect("resume interrupted follower cutover");
+        assert!(
+            resumed,
+            "interrupted post-rename follower cutover must be resumed"
+        );
+        assert_eq!(
+            std::fs::read(crate::store::derived_store_path(&follower_db)).unwrap(),
+            b"v2-derived"
+        );
+        assert_eq!(
+            std::fs::read(crate::locator_snapshot::locator_snapshot_path(&follower_db)).unwrap(),
+            b"v2-locator"
+        );
+        assert_eq!(
+            std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
+            b"v2-marker"
+        );
+        assert!(!crate::durable_format_marker_path(&stage_path).exists());
+
+        // Re-running after completion is an idempotent no-op.
+        assert!(
+            !complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
+                .expect("idempotent second resume")
+        );
+
+        // A discarded stage (marker removed before base) is never misidentified as interrupted cutover.
+        let discarded_op =
+            ContractMigrationOperationId::from_unix_milliseconds_and_random(22, [0x55; 10])
+                .expect("discarded op");
+        let discarded_stage = follower_online_migration_stage_path(&follower_db, discarded_op);
+        std::fs::write(&discarded_stage, b"aborted-stage").unwrap();
+        std::fs::write(
+            crate::durable_format_marker_path(&discarded_stage),
+            b"aborted-marker",
+        )
+        .unwrap();
+        discard_follower_online_migration_stage(&follower_db, discarded_op)
+            .expect("discard follower stage");
+        assert!(
+            !complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
+                .expect("discarded stage must not resume")
+        );
+        assert_eq!(
+            std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
+            b"v2-marker"
+        );
     }
 }
