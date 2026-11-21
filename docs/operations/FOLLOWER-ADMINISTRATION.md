@@ -268,6 +268,11 @@ follower's partial migration stage, and `riffdbd` logs `RDB-LOG-0306`
 their stages were discarded. The migration is not carried over and has to be
 applied again on the new primary.
 
+An online contract migration requested on a database that was promoted from
+follower does not complete: it ends `FailedClosed`, releasing its retention hold
+and stage, and the database keeps serving the previous contract, including
+across a restart.
+
 Success reports the exact applied application sequence, new incarnation and
 leadership epoch, administration sequence and application-sequence RPO.
 Scoped causal tokens from the former incarnation return `RDB-HISTORY-0101`

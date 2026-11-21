@@ -753,3 +753,105 @@ async fn a_renewing_voter_behind_a_pending_cutover_keeps_its_primary_leased_and_
     cluster.fixture.stop(&mut cluster.follower);
     cluster.fixture.stop(&mut cluster.primary);
 }
+
+impl MidBackfillCluster {
+    /// Polls the operation on `role` until its online phase is terminal.
+    async fn terminal_online_phase_on(&self, role: &str) -> i32 {
+        const TERMINAL: [v1::OnlineContractMigrationPhase; 3] = [
+            v1::OnlineContractMigrationPhase::Complete,
+            v1::OnlineContractMigrationPhase::FailedClosed,
+            v1::OnlineContractMigrationPhase::Aborted,
+        ];
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            match self.operation_on(role).await {
+                Ok(Some(operation)) => {
+                    if TERMINAL
+                        .iter()
+                        .any(|phase| *phase as i32 == operation.online_phase)
+                    {
+                        return operation.online_phase;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the online migration stalled in phase {} with a non-terminal receipt",
+                        operation.online_phase
+                    );
+                }
+                Ok(None) => panic!("the accepted operation is retained"),
+                // A terminal outcome withheld until the quorum holds it.
+                Err(kind) => assert_eq!(kind, Some(PublicErrorKind::OutcomeUnknown)),
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The contract version a terminal online phase leaves active.
+    fn contract_version_after(online_phase: i32) -> u64 {
+        if online_phase == v1::OnlineContractMigrationPhase::Complete as i32 {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+// An online migration on a promoted primary never stalls: its receipt reaches
+// a terminal phase, the database keeps serving the contract that phase leaves
+// active, and the node restarts as a primary. When storage refuses the
+// migration's private stage the driver fails the migration closed instead of
+// ending its worker with the receipt still claiming progress.
+// req: MIG-020, MIG-022, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_online_migration_on_a_promoted_primary_ends_terminal_and_survives_restart() {
+    let mut cluster =
+        MidBackfillCluster::start_with("promoted-primary-terminal", None, "", false).await;
+    let fence_operation = cluster.fence_primary().await;
+    cluster
+        .promote_follower(&fence_operation, false)
+        .await
+        .expect("promote the caught-up follower");
+    let mut promoted = cluster.fixture.client("follower").await;
+    let accepted = promoted
+        .apply_contract_migration(
+            apply_request(&cluster.artifacts, cluster.operation),
+            &cluster.app,
+        )
+        .await
+        .expect("online migration accepted on the promoted primary");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    let online_phase = cluster.terminal_online_phase_on("follower").await;
+    let version = MidBackfillCluster::contract_version_after(online_phase);
+    // The routes may be swapped by a cutover; a new connection sees the result.
+    drop(promoted);
+    let mut promoted = cluster.fixture.client("follower").await;
+    assert_eq!(
+        active_contract_version(&mut promoted, &cluster.app).await,
+        version
+    );
+    exec_save_row(&mut promoted, &cluster.app, Some(version), 7_003, 31).await;
+    drop(promoted);
+
+    // The terminal receipt is what a restart finds: the node comes back as a
+    // primary with nothing to resume.
+    cluster.fixture.stop(&mut cluster.follower);
+    cluster.follower = cluster
+        .fixture
+        .start_backfill_held_follower(&cluster.hold_dir);
+    assert_eq!(
+        cluster.terminal_online_phase_on("follower").await,
+        online_phase
+    );
+    let mut restarted = cluster.fixture.client("follower").await;
+    assert_eq!(
+        active_contract_version(&mut restarted, &cluster.app).await,
+        version
+    );
+    exec_save_row(&mut restarted, &cluster.app, Some(version), 7_004, 41).await;
+    drop(restarted);
+    cluster.fixture.stop(&mut cluster.follower);
+    cluster.fixture.stop(&mut cluster.primary);
+}

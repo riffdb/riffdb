@@ -17,7 +17,9 @@ use riffdb_storage_api::{
     BackupBuildMetadataV1, ChangelogHistoryPointV3, ContractMigrationReceiptFailureV1,
     OnlineMigrationDeltaStagePort, OnlineMigrationPhaseV1,
 };
-use riffdb_storage_redb::{RedbCommitProfile, RedbOnlineMigrationController, RedbSharedPorts};
+use riffdb_storage_redb::{
+    RedbCommitProfile, RedbContractMigrationStage, RedbOnlineMigrationController, RedbSharedPorts,
+};
 use riffdb_types::{
     AdministrationSequence, ContractMigrationOperationId, ContractMigrationValidationDigest,
     ProjectionId,
@@ -330,10 +332,20 @@ pub(crate) fn drive_online_migration_to_convergence(
 
     if receipt.current_phase() == OnlineMigrationPhaseV1::Backfilling {
         let mut stage = {
-            let slot = maintenance_storage.read().map_err(|_| ())?;
-            let maintenance = slot.ordinary_ref().map_err(|_| ())?;
-            RedbOnlineMigrationController::open_stage(maintenance, operation_id, commit_profile)
-                .map_err(|_| ())?
+            match open_stage_or_fail_closed(
+                maintenance_storage,
+                shared_ports,
+                operation_id,
+                commit_profile,
+            )? {
+                StageOpen::Opened(stage) => *stage,
+                StageOpen::Paused => return Ok(OnlineMigrationBackgroundOutcome::Paused),
+                StageOpen::Terminal => {
+                    return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover {
+                        operation_id,
+                    });
+                }
+            }
         };
         let projection_ports = stage.projection_ports();
         let mut projections = MigrationProjectionBuilder::new(&plan, projection_ports);
@@ -432,10 +444,20 @@ pub(crate) fn drive_online_migration_to_convergence(
 
     if receipt.current_phase() == OnlineMigrationPhaseV1::CatchingUp {
         let mut stage = {
-            let slot = maintenance_storage.read().map_err(|_| ())?;
-            let maintenance = slot.ordinary_ref().map_err(|_| ())?;
-            RedbOnlineMigrationController::open_stage(maintenance, operation_id, commit_profile)
-                .map_err(|_| ())?
+            match open_stage_or_fail_closed(
+                maintenance_storage,
+                shared_ports,
+                operation_id,
+                commit_profile,
+            )? {
+                StageOpen::Opened(stage) => *stage,
+                StageOpen::Paused => return Ok(OnlineMigrationBackgroundOutcome::Paused),
+                StageOpen::Terminal => {
+                    return Ok(OnlineMigrationBackgroundOutcome::TerminalWithoutCutover {
+                        operation_id,
+                    });
+                }
+            }
         };
         let lineage = stage
             .stage_v3_history()
@@ -597,7 +619,7 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
         return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1);
     }
 
-    let mut stage = {
+    {
         let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
         match maintenance
@@ -613,8 +635,16 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
             }
             _ => return Err(()),
         }
-        RedbOnlineMigrationController::open_stage(maintenance, operation_id, commit_profile)
-            .map_err(|_| ())?
+    }
+    let mut stage = match open_stage_or_fail_closed(
+        maintenance_storage,
+        v1_shared_ports,
+        operation_id,
+        commit_profile,
+    )? {
+        StageOpen::Opened(stage) => *stage,
+        StageOpen::Paused => return Ok(OnlineCutoverStageOutcome::PausedKeepV1),
+        StageOpen::Terminal => return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1),
     };
 
     let lineage = stage
@@ -813,6 +843,61 @@ pub(crate) fn classify_online_migration_finding(
     finding: &MigrationFinding,
 ) -> ContractMigrationReceiptFailureV1 {
     crate::maintenance_migration::classify_preflight_finding(*finding)
+}
+
+/// What became of a request to open the sibling stage.
+enum StageOpen {
+    Opened(Box<RedbContractMigrationStage>),
+    /// The receipt is `Paused`; the stage and V3 hold stay as they are.
+    Paused,
+    /// The receipt is terminal, either already or because the open was refused.
+    Terminal,
+}
+
+/// Opens the sibling stage, and fails the migration closed when storage
+/// refuses the open (`MIG-020`).
+///
+/// A migration whose stage cannot be opened can never converge. Returning an
+/// error here would end the worker and leave the receipt in a phase that
+/// claims progress, with the V3 hold and the stage retained and every later
+/// start-up resuming into the same refusal. The receipt becomes `FailedClosed`
+/// instead, which releases both and leaves `v1` serving.
+fn open_stage_or_fail_closed(
+    maintenance_storage: &SharedMaintenanceStorage,
+    shared_ports: &RedbSharedPorts,
+    operation_id: ContractMigrationOperationId,
+    commit_profile: RedbCommitProfile,
+) -> Result<StageOpen, ()> {
+    let refusal = {
+        let slot = maintenance_storage.read().map_err(|_| ())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        match RedbOnlineMigrationController::open_stage(maintenance, operation_id, commit_profile) {
+            Ok(stage) => return Ok(StageOpen::Opened(Box::new(stage))),
+            Err(refusal) => refusal,
+        }
+    };
+    // The receipt may have left the phases a stage is opened in.
+    match inspect_phase_locked(maintenance_storage, operation_id)? {
+        OnlineMigrationPhaseV1::Paused => return Ok(StageOpen::Paused),
+        phase if phase.is_terminal() => return Ok(StageOpen::Terminal),
+        _ => {}
+    }
+    let failure = match refusal.kind() {
+        riffdb_storage_api::StorageErrorKind::CorruptData
+        | riffdb_storage_api::StorageErrorKind::InvariantViolation
+        | riffdb_storage_api::StorageErrorKind::IncompatibleFormat => {
+            ContractMigrationReceiptFailureV1::StageCorrupt
+        }
+        _ => ContractMigrationReceiptFailureV1::DiskUnavailable,
+    };
+    fail_closed_locked(
+        maintenance_storage,
+        shared_ports,
+        operation_id,
+        failure,
+        None,
+    )?;
+    Ok(StageOpen::Terminal)
 }
 
 fn inspect_phase_locked(
