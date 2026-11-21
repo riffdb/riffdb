@@ -37498,3 +37498,211 @@ work_packages:
   - A running server opens or replicates a catalog V2 store.
   - A typed refusal changes a byte of the refused store.
   - The SPEC amendment says more than the one stated step.
+- id: WP-971
+  name: Multi-node endurance orchestration, fault injection, manifest, and receipt validator
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0385 decisions 2 to 5, 10, 16, 17, and 19 as a harness
+    with no scenarios of its own. It starts, tracks, and stops the profile A and
+    profile B clusters from a release artifact on several machines or as local
+    processes, owns the per-link relay, I/O throttle, clock step, and signals,
+    and validates the versioned manifest, schedule, action results, and receipt.
+    It registers the END wording of decision 20 in SPEC.md. Estimated 6,000 to
+    8,000 lines.
+  requirements: [END-005, END-007, END-010]
+  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0385-twenty-four-hour-multi-node-endurance-campaign.md
+  - SPEC.md
+  - scripts/**
+  - fixtures/endurance/**
+  - crates/riffdb-testkit-server/**
+  - tests/**
+  - docs/**
+  - release/evidence/multi-node-endurance/**
+  deliverables:
+  - Campaign script with setup, teardown, role tracking, per-machine host validity, and a validator self-test that rejects each receipt failure class.
+  - Per-link relay that can sever, drop one direction, and delay; storage write throttle; wall-clock step; all orchestrator-only.
+  - Checked manifest and schedule schemas with drift rejection, and the receipt classification rule.
+  - SPEC.md END requirements for the campaign and the design page kept current.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-971
+  - ./scripts/check-adr-obligations
+  - ./scripts/ci-all
+  exit_gate: A five-node quorum cluster and a two-node pair start from a release
+    artifact, survive a relayed partition and a kill under a trivial workload,
+    and produce a receipt the validator classifies, with every rejection class
+    proven by self-test.
+  standing_design_tests:
+    interface_safety: No fault control, probe, or hook enters a product protocol or a release binary; the harness holds only operator and application credentials a deployment would.
+    scale: Receipts, action results, waits, relay buffers, and diagnostics are bounded; nothing scales with run length except digested external artifacts.
+  human_review_triggers:
+  - A fault control is added to a product crate or a failpoint build is used for a qualifying receipt.
+  - Evidence would record a hostname, address, account, or home path.
+- id: WP-972
+  name: Client history recorder and consistency oracle
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0385 decisions 12 to 15. Record every client operation
+    from the four language workers with one monotonic clock and check the
+    history, continuously over a window and completely at the end, for lost
+    acknowledged writes, visible failed writes, per-key order, exactly-once
+    idempotency, a single writable primary, contract-version monotonicity,
+    recovery bounds, honest percentiles, and explained retries. Estimated 4,000
+    to 6,000 lines.
+  requirements: [END-007, END-008, REP-004, REP-005]
+  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0385-twenty-four-hour-multi-node-endurance-campaign.md
+  - SPEC.md
+  - scripts/**
+  - crates/riffdb-testkit-server/**
+  - examples/ticketdesk/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - History record format and recorders for Rust, Go, TypeScript, and Python workers.
+  - Linear-time checker for the per-key append model, the idempotency rule, the primary rule, and the version rule, with a bounded minimal counterexample on failure.
+  - Injected-defect tests proving the checker reports a lost acknowledged write, a duplicate effect, a stale or non-monotonic read, two primaries, a version regression, an overflowed latency sample, and an unexplained retry.
+  - Latency histogram with exact maximum and no overflow bucket, shared by the four languages.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-972
+  - ./scripts/check-adr-obligations
+  - ./scripts/ci-all
+  exit_gate: Every injected defect class is detected from a recorded history
+    and a clean recorded history from a real two-node run passes.
+  standing_design_tests:
+    interface_safety: The oracle reads only what public responses and supported export carry; it needs no kernel read and no server-side hook.
+    scale: Checking is linear in recorded operations and streams from disk; memory is bounded by keys and open operations, not by history length.
+  human_review_triggers:
+  - An invariant is weakened or a result class is added that lets a lost write pass.
+  - The checker depends on server-reported health in place of client observation.
+- id: WP-973
+  name: Campaign workload, saga example application, and TicketDesk additions
+  tier: guarantee
+  depends_on: [WP-972]
+  objective: Implement ADR-0385 decisions 6 and 7. Add the per-key append entity,
+    the grouped projection, the over-bound projection, and the columnar view to
+    a TicketDesk campaign application with a chain of successor contracts; add
+    a second example application with DSL sagas, compensations, and a
+    conservation law; drive both, plus consumers, outbox, hosted MCP sessions,
+    and follower reads, at the manifest rates from four languages. Saga
+    abandon and pinned compensation paths wait for WP-954. Estimated 4,000 to
+    6,000 lines.
+  requirements: [END-005, END-006, REP-004]
+  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0385-twenty-four-hour-multi-node-endurance-campaign.md
+  - SPEC.md
+  - examples/**
+  - scripts/**
+  - clients/**
+  - fixtures/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - TicketDesk campaign contract, successor chain including a role and row-policy change, and generated bindings in four languages.
+  - Saga example application with generated bindings, seeds, and an independent conservation check.
+  - Open-loop workers with an in-flight ceiling, hourly burst, fixed seeds, and per-language progress frontiers.
+  - Hosted MCP session driver and follower-read drivers using standby and replica endpoints.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-973
+  - ./scripts/downstream-adapter-check
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: Both applications sustain the shake-down rates on a local cluster
+    in all four languages with a history the WP-972 oracle accepts.
+  standing_design_tests:
+    interface_safety: Workers use generated facades, public named operations, and least-authority roles; no benchmark-only mutation or broad credential exists.
+    scale: Key spaces, group counts, session counts, and in-flight work are fixed by the manifest; the over-bound projection is the one deliberate exception and is isolated in its own database.
+  human_review_triggers:
+  - A contract or language change is needed to express the workload.
+  - A worker bypasses the driver host or retries outside the declared budget.
+- id: WP-974
+  name: Multi-node endurance scenario set and shake-down profile
+  tier: guarantee
+  depends_on: [WP-971, WP-972, WP-973]
+  objective: Implement ADR-0385 decisions 8, 9, 11, and 18, the 56 scenarios of the
+    design page as scheduled action sequences with their evidence, and the
+    45-minute shake-down. Built incrementally. The 25 scenarios marked "now"
+    come first; each remaining scenario is enabled when the package it names
+    is complete (WP-950 to WP-960 and the projection packages that replace
+    WP-961 to WP-964), and until then the receipt lists it as skipped and is
+    partial. Estimated 6,000 to 9,000 lines.
+  requirements: [END-005, END-006, END-008, REP-005, REP-006, REP-011]
+  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0385-twenty-four-hour-multi-node-endurance-campaign.md
+  - SPEC.md
+  - scripts/**
+  - fixtures/endurance/**
+  - crates/riffdb-testkit-server/**
+  - tests/**
+  - docs/**
+  - release/evidence/multi-node-endurance/**
+  deliverables:
+  - One action sequence per scenario with a bounded action result, frontier evidence, and its prerequisite package recorded in the schedule.
+  - Four-lap schedule with rotated variants, the continuous saga, client, and MCP track, and seeded random kills.
+  - Shake-down profile on one machine and a seeded ten-minute subset wired into the full battery.
+  - Skipped-scenario accounting that makes a receipt partial.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-974
+  - ./scripts/check-adr-obligations
+  - ./scripts/ci-all
+  exit_gate: A shake-down on the release candidate runs all 56 scenarios with
+    none skipped and a clean oracle verdict, under both commit profiles.
+  standing_design_tests:
+    interface_safety: Scenarios act only through operator commands, signals, relays, and files a deployment exposes; no stopped-store edit or synthetic observation satisfies one.
+    scale: Each scenario has a bounded duration and a bounded recovery wait; the schedule validator rejects overlap that would hide a failure.
+  human_review_triggers:
+  - A scenario is removed, merged, or marked passing while its prerequisite is incomplete.
+  - A scenario exposes a product defect; the defect is fixed under its own package, never worked around in the schedule.
+- id: WP-975
+  name: Twenty-four-hour multi-node qualification for release 0.3.0
+  tier: guarantee
+  depends_on: [WP-974, WP-950, WP-951, WP-952, WP-953, WP-954, WP-955, WP-956, WP-957, WP-958, WP-959, WP-960, WP-961, WP-962, WP-963, WP-964]
+  objective: Implement ADR-0385 decisions 1 and 19. Freeze the manifest, schedule,
+    thresholds, error table, and hardware inventory, then run the exact frozen
+    campaign for 24 uninterrupted hours on the release candidate on machines
+    described by specification, preserve every failed attempt, and wire
+    release-receipt verification into the release procedure. The projection
+    dependencies follow whichever packages replace WP-961 to WP-964. Under
+    1,000 lines plus the run.
+  requirements: [END-005, END-006, END-007, END-008, END-010, REP-004, REP-005, REP-006, REP-011]
+  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0385-twenty-four-hour-multi-node-endurance-campaign.md
+  - SPEC.md
+  - release/evidence/multi-node-endurance/**
+  - release/RELEASE_NOTES.md
+  - scripts/**
+  - docs/**
+  deliverables:
+  - Frozen manifest and schedule digests and the calibration receipt that justifies the rates.
+  - One qualifying receipt for profiles A and B bound to the release artifact, with the hardened shake-down receipt, and every failed or interrupted attempt retained.
+  - Release-receipt verification required by the release procedure and run by the full battery.
+  - Handbook disclosure of what the campaign does and does not establish.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-975
+  - ./scripts/check-adr-obligations
+  - ./scripts/ci-all
+  exit_gate: A qualifying 24-hour receipt for the exact release artifact
+    verifies, with no skipped scenario, no weakened threshold, and no ignored
+    failure.
+  standing_design_tests:
+    interface_safety: The run uses the shipped artifact and public interfaces only; qualification grants no test authority to any client.
+    scale: Committed evidence is bounded digests and summaries; raw histories and logs stay outside the repository.
+  human_review_triggers:
+  - A threshold, scenario, or rate changes after the freeze.
+  - A run is repeated after a failure without a recorded cause and decision.
+  - Evidence would disclose a machine address, name, account, or credential.

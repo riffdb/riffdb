@@ -417,6 +417,7 @@ record with no front matter.
 | [0382](0382-compiler-sealed-idempotency-binding-for-client-outcome-recovery.md) | Compiler Sealed Idempotency Binding For Client Outcome Recovery | Proposed | guarantee |
 | [0383](0383-projection-recovery-base-across-retention-pruning.md) | Projection Recovery Base Across Retention Pruning | Proposed | guarantee |
 | [0384](0384-catalog-v3-production-foundation-and-offline-catalog-cut.md) | Catalog V3 Production Foundation And Offline Catalog Cut | Proposed | guarantee |
+| [0385](0385-twenty-four-hour-multi-node-endurance-campaign.md) | Twenty Four Hour Multi Node Endurance Campaign | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
