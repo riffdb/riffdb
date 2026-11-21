@@ -2307,7 +2307,31 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
     );
 
     // Terminate the two blocked org_a-scoped sagas via cancel so Scenario 3 `retire-before 2`
-    // sees all v1 sagas in a terminal state.
+    // sees all v1 sagas in a terminal state. Cancel proves from authoritative storage that the
+    // denied step-2 invocation has no outcome before dropping it, then compensates step 1.
+    let a1_before_cancel = execute_grpc_query(
+        &mut grpc_v2,
+        &meta_v2,
+        v2_app.build_query(
+            "GetAccount",
+            BTreeMap::from([
+                ("org_id".to_owned(), app_uuid(org_a)),
+                ("account_id".to_owned(), app_uuid(1)),
+            ]),
+            None,
+        )?,
+    )
+    .await?;
+    let Some(ApplicationValue::I64(a1_balance_before_cancel)) = a1_before_cancel.fields["account"]
+        .records
+        .first()
+        .ok_or("missing a1 before cancel")?
+        .fields
+        .get("balance")
+        .cloned()
+    else {
+        return Err("a1 balance before cancel is not an i64".into());
+    };
     for (saga_id, owner_meta) in [
         (&paused_saga_id, &meta_org_a_only),
         (
@@ -2336,11 +2360,63 @@ async fn run_multi_version_coexistence_in(ws: &TestWorkspace) -> TestResult<()> 
                 .await?
                 .ok_or("awaited cancelled v1 saga not found")?
         };
-        assert!(
-            terminal.status.is_terminal(),
-            "cancelled v1 saga {saga_id} must reach terminal status, got {terminal:?}"
+        assert_eq!(
+            terminal.status,
+            ClientSagaStatus::Compensated,
+            "cancelled v1 saga {saga_id} committed step 1 on org_a and must end Compensated, \
+             never a clean abort that leaves the step uncompensated: {terminal:?}"
         );
     }
+
+    // Each cancelled saga ran its step-1 compensation exactly once. In this fixture the
+    // declared compensation is `CreditAccount(req_a, org_a, account_a, delta_a)`, so org_a/acc_1
+    // moves by exactly delta_a per saga (25 + 5); org_b/acc_2 is still untouched.
+    let a1_after_cancel = execute_grpc_query(
+        &mut grpc_v2,
+        &meta_v2,
+        v2_app.build_query(
+            "GetAccount",
+            BTreeMap::from([
+                ("org_id".to_owned(), app_uuid(org_a)),
+                ("account_id".to_owned(), app_uuid(1)),
+            ]),
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        a1_after_cancel.fields["account"]
+            .records
+            .first()
+            .ok_or("missing a1 after cancel")?
+            .fields
+            .get("balance"),
+        Some(&ApplicationValue::I64(a1_balance_before_cancel + 30)),
+        "step-1 compensation must have committed exactly once for each cancelled saga"
+    );
+    let b2_after_cancel = execute_grpc_query(
+        &mut grpc_v2,
+        &meta_v2,
+        v2_app.build_query(
+            "GetAccount",
+            BTreeMap::from([
+                ("org_id".to_owned(), app_uuid(org_b)),
+                ("account_id".to_owned(), app_uuid(2)),
+            ]),
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        b2_after_cancel.fields["account"]
+            .records
+            .first()
+            .ok_or("missing b2 after cancel")?
+            .fields
+            .get("balance"),
+        Some(&ApplicationValue::I64(200)),
+        "the dropped step-2 invocation must never have touched org_b"
+    );
 
     // Also start and complete a brand-new v1-pinned saga while v2 is active!
     let new_v1_saga_cmd = ApplicationCommand::new(

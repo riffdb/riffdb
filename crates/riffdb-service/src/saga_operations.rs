@@ -665,37 +665,75 @@ async fn cancel_saga_impl(
             .fencing_token()
             .checked_next()
             .ok_or_else(PublicError::storage_unavailable)?;
-        // A `BlockedAuthority` forward step was denied before commit, so
-        // cancelling the saga may drop that uncommitted forward invocation and
-        // immediately transition into compensation (or `AbortedClean`).
-        let clear_blocked_forward_pending = current.lifecycle_status()
-            == SagaLifecycleStatusV1::BlockedAuthority
-            && current
-                .pending_invocation()
-                .is_some_and(|pending| pending.direction() == SagaStepDirectionV1::Forward);
+        // `BlockedAuthority` does not by itself prove that the pending forward
+        // step never committed. Before the invocation may be dropped, resolve
+        // its exact persisted idempotency identity against authoritative
+        // storage for the revision this compare-and-swap replaces.
+        let blocked_forward_pending = current
+            .pending_invocation()
+            .filter(|pending| {
+                current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority
+                    && pending.direction() == SagaStepDirectionV1::Forward
+            })
+            .cloned();
+        let blocked_forward_resolution = match &blocked_forward_pending {
+            None => None,
+            Some(pending) => Some(
+                match lookup_pending_invocation_outcome(&service, context.control(), pending).await
+                {
+                    // No durable outcome exists under the invocation identity.
+                    // This is absence at the instant of the read, not a fence:
+                    // nothing durably consumes the identity, so a submission
+                    // accepted by the coordinator before the denial, or made by
+                    // a superseded executor, could still commit afterwards.
+                    Ok(None) => BlockedForwardResolution::Absent,
+                    // The step reached a durable terminal outcome. Keep the
+                    // invocation and hand it to the executor, which records the
+                    // stored outcome in the ledger so compensation covers it.
+                    Ok(Some(
+                        AuthoritativeOutcomeSnapshot::Journaled { .. }
+                        | AuthoritativeOutcomeSnapshot::ExecutionFailed { .. },
+                    )) => BlockedForwardResolution::DurableOutcome,
+                    // Evaluation is still in flight, or the lookup could not be
+                    // completed: commit status is unknown, so nothing changes.
+                    Ok(Some(AuthoritativeOutcomeSnapshot::Pending(_))) | Err(_) => {
+                        return Err(PublicError::storage_unavailable().into());
+                    }
+                },
+            ),
+        };
+        let clear_blocked_forward_pending =
+            blocked_forward_resolution == Some(BlockedForwardResolution::Absent);
         let next_pending = if clear_blocked_forward_pending {
             None
         } else {
             current.pending_invocation().cloned()
         };
-        let (next_status, next_step, next_lease) = if next_pending.is_none() {
-            if let Some(comp_idx) = current.next_uncompensated_effectful_step_index() {
-                (SagaLifecycleStatusV1::Compensating, comp_idx, None)
-            } else {
+        let (next_status, next_step, next_lease) =
+            if blocked_forward_resolution == Some(BlockedForwardResolution::DurableOutcome) {
                 (
-                    SagaLifecycleStatusV1::AbortedClean,
+                    SagaLifecycleStatusV1::Compensating,
                     current.current_step_index(),
                     None,
                 )
-            }
-        } else {
-            (
-                current.lifecycle_status(),
-                current.current_step_index(),
-                current.lease().copied(),
-            )
-        };
-        let next_diagnostic = if clear_blocked_forward_pending {
+            } else if next_pending.is_none() {
+                if let Some(comp_idx) = current.next_uncompensated_effectful_step_index() {
+                    (SagaLifecycleStatusV1::Compensating, comp_idx, None)
+                } else {
+                    (
+                        SagaLifecycleStatusV1::AbortedClean,
+                        current.current_step_index(),
+                        None,
+                    )
+                }
+            } else {
+                (
+                    current.lifecycle_status(),
+                    current.current_step_index(),
+                    current.lease().copied(),
+                )
+            };
+        let next_diagnostic = if blocked_forward_resolution.is_some() {
             None
         } else {
             current.diagnostic_reason().map(str::to_owned)
@@ -2005,6 +2043,70 @@ fn derive_step_request_id(
     RequestId::from_bytes(bytes).map_err(|_| PublicError::storage_unavailable().into())
 }
 
+/// What an authoritative lookup proved about a `BlockedAuthority` saga's
+/// pending forward invocation at the moment `cancel_saga` inspected it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BlockedForwardResolution {
+    /// No durable outcome is stored under the invocation identity.
+    Absent,
+    /// A committed or deterministically failed outcome is stored.
+    DurableOutcome,
+}
+
+/// Why a pending invocation's durable outcome could not be observed.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutcomeLookupUnavailable {
+    /// Read capacity was not granted (unavailable, deadline, or cancellation).
+    NotAdmitted,
+    /// The admitted read failed or its driver stopped.
+    ReadFailed,
+}
+
+/// Reads the durable outcome stored under the exact persisted idempotency
+/// identity of one pending step invocation.
+///
+/// An error means the lookup could not be completed; the commit status is then
+/// unknown and callers must not treat it as absence.
+async fn lookup_pending_invocation_outcome(
+    service: &RiffDbServiceInner,
+    control: &RequestControl,
+    invocation: &PendingStepInvocationV1,
+) -> Result<Option<AuthoritativeOutcomeSnapshot>, OutcomeLookupUnavailable> {
+    let permit = wait_with_control(
+        control,
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .authoritative
+            .reserve_read_outcome(control),
+    )
+    .await
+    .map_err(|_| OutcomeLookupUnavailable::NotAdmitted)?
+    .map_err(|_| OutcomeLookupUnavailable::NotAdmitted)?;
+    let lookup = AuthoritativeOutcomeRequest::raw_key(
+        invocation.contract_lineage().clone(),
+        invocation.command_id(),
+        invocation.delegated_actor_id().clone(),
+        invocation.tenant_scope().clone(),
+        invocation.caller_idempotency_key().clone(),
+    );
+    let receipt = permit
+        .submit(lookup)
+        .map_err(|_| OutcomeLookupUnavailable::NotAdmitted)?;
+    match wait_with_control(
+        control,
+        service.providers.deadline_scheduler.as_ref(),
+        receipt,
+    )
+    .await
+    {
+        Ok(Ok(Ok(snapshot))) => Ok(snapshot),
+        Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) | Err(_) => {
+            Err(OutcomeLookupUnavailable::ReadFailed)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_or_resolve_saga_step(
     service: &RiffDbServiceInner,
@@ -2031,57 +2133,46 @@ async fn execute_or_resolve_saga_step(
     // under the exact persisted IdempotencyIdentity when recovering an existing PendingStepInvocationV1.
     // This guarantees crash recovery between PrepareSagaStep and AdvanceSagaStep even if the capability
     // was later revoked.
-    if !pending_is_freshly_prepared
-        && let Ok(Ok(permit)) = wait_with_control(
-            control,
-            service.providers.deadline_scheduler.as_ref(),
-            service
-                .providers
-                .authoritative
-                .reserve_read_outcome(control),
-        )
-        .await
-    {
-        let lookup = AuthoritativeOutcomeRequest::raw_key(
-            invocation.contract_lineage().clone(),
-            invocation.command_id(),
-            invocation.delegated_actor_id().clone(),
-            invocation.tenant_scope().clone(),
-            invocation.caller_idempotency_key().clone(),
-        );
-        if let Ok(receipt) = permit.submit(lookup) {
-            match wait_with_control(
-                control,
-                service.providers.deadline_scheduler.as_ref(),
-                receipt,
-            )
-            .await
-            {
-                Ok(Ok(Ok(Some(AuthoritativeOutcomeSnapshot::Journaled { result, .. })))) => {
-                    return Ok(StepExecutionOutcome::Committed {
-                        outcome_id: result.outcome_id(),
-                        outcome_record: result.value().clone(),
-                    });
-                }
-                Ok(Ok(Ok(Some(AuthoritativeOutcomeSnapshot::ExecutionFailed {
-                    code, ..
-                })))) => {
-                    return Ok(StepExecutionOutcome::ExecutionFailed(code));
-                }
-                Ok(Ok(Ok(Some(AuthoritativeOutcomeSnapshot::Pending(_))))) => {
-                    return Ok(StepExecutionOutcome::RetryableTransient(
-                        "step command outcome is pending".to_owned(),
-                    ));
-                }
-                Ok(Ok(Ok(None))) => {}
-                Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) | Err(_) => {
-                    return Ok(StepExecutionOutcome::RetryableTransient(
-                        "outcome lookup temporarily unavailable".to_owned(),
-                    ));
-                }
+    let mut recovered_outcome_unknown = false;
+    if !pending_is_freshly_prepared {
+        match lookup_pending_invocation_outcome(service, control, invocation).await {
+            Ok(Some(AuthoritativeOutcomeSnapshot::Journaled { result, .. })) => {
+                return Ok(StepExecutionOutcome::Committed {
+                    outcome_id: result.outcome_id(),
+                    outcome_record: result.value().clone(),
+                });
             }
+            Ok(Some(AuthoritativeOutcomeSnapshot::ExecutionFailed { code, .. })) => {
+                return Ok(StepExecutionOutcome::ExecutionFailed(code));
+            }
+            Ok(Some(AuthoritativeOutcomeSnapshot::Pending(_))) => {
+                return Ok(StepExecutionOutcome::RetryableTransient(
+                    "step command outcome is pending".to_owned(),
+                ));
+            }
+            Ok(None) => {}
+            Err(OutcomeLookupUnavailable::ReadFailed) => {
+                return Ok(StepExecutionOutcome::RetryableTransient(
+                    "outcome lookup temporarily unavailable".to_owned(),
+                ));
+            }
+            // The read was never admitted. Resubmitting under the same identity
+            // is still safe, but a denial may no longer be reported as "denied
+            // before commit".
+            Err(OutcomeLookupUnavailable::NotAdmitted) => recovered_outcome_unknown = true,
         }
     }
+    // `BlockedAuthority` asserts that this invocation has no durable outcome.
+    // A recovery that could not complete its lookup cannot make that claim.
+    let blocked_authority = |reason: &str| {
+        if recovered_outcome_unknown {
+            StepExecutionOutcome::RetryableTransient(
+                "outcome lookup temporarily unavailable".to_owned(),
+            )
+        } else {
+            StepExecutionOutcome::BlockedAuthority(reason.to_owned())
+        }
+    };
 
     // Step 2: Verify live capability and role authority before submitting a new command execution.
     let step_authority = SagaStepAuthority::new(
@@ -2164,8 +2255,8 @@ async fn execute_or_resolve_saga_step(
     {
         Ok(Decision::Allow(auth)) => auth,
         Ok(Decision::Deny(_)) | Ok(Decision::PrepareCapabilityMutation(_)) => {
-            return Ok(StepExecutionOutcome::BlockedAuthority(
-                "saga step command denied by current capability or policy".to_owned(),
+            return Ok(blocked_authority(
+                "saga step command denied by current capability or policy",
             ));
         }
         Err(_) => {
@@ -2180,8 +2271,8 @@ async fn execute_or_resolve_saga_step(
     ) {
         Ok(auth) => auth,
         Err(_) => {
-            return Ok(StepExecutionOutcome::BlockedAuthority(
-                "saga delegated actor context rejected by session policy".to_owned(),
+            return Ok(blocked_authority(
+                "saga delegated actor context rejected by session policy",
             ));
         }
     };
@@ -2346,12 +2437,9 @@ async fn execute_or_resolve_saga_step(
             StepExecutionOutcome::RetryableTransient("command preparation changed".to_owned()),
         ),
         Err(error) => match error.kind() {
-            riffdb_commit::CommandExecutionErrorKind::AuthorizationDenied => {
-                Ok(StepExecutionOutcome::BlockedAuthority(
-                    "saga step denied by post-evaluation row policy or revoked capability"
-                        .to_owned(),
-                ))
-            }
+            riffdb_commit::CommandExecutionErrorKind::AuthorizationDenied => Ok(blocked_authority(
+                "saga step denied by post-evaluation row policy or revoked capability",
+            )),
             riffdb_commit::CommandExecutionErrorKind::ResourceLimit => {
                 Ok(StepExecutionOutcome::ExecutionFailed(
                     riffdb_types::ExecutionFailureCode::ResourceLimit,

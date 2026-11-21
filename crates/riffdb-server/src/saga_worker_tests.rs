@@ -2,7 +2,7 @@
 
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use riffdb_auth::{
@@ -26,14 +26,20 @@ use riffdb_policy::{
 };
 use riffdb_projection::{ProjectionNotifier, ProjectionSchemaRegistry};
 use riffdb_service::{
-    AuthoritativeReadPort, AwaitSagaRequest, BuildInfo, CancelSagaRequest, CapabilityTokenIssuer,
-    CatalogReadPort, CommandApplication, CurrentPolicyPort, CursorMonotonicClock,
-    CursorTokenGenerator, ExecuteCommandRequest, GetSagaRequest, GetSagaResult,
-    OperationalStatusPort, ProjectionQueryPort, RequestContext, RequestControl,
-    RequestDeadlineScheduler, ResumeSagaRequest, RiffDbService, SagaApplication,
-    ServiceDiagnostics, ServiceExecutors, ServiceHealthHooks, ServiceIdentity, ServiceJobSpawner,
-    ServiceProcessMetadata, ServiceProviders, ServiceTelemetry, SourceName, StartSagaDisposition,
-    StartSagaRequest, SubmittedField, SubmittedFieldIdentity, SubmittedRecord, SubmittedValue,
+    AuthoritativeCommitPage, AuthoritativeCommitScanRequest, AuthoritativeCommitSnapshot,
+    AuthoritativeCommitSubscriptionRequest, AuthoritativeEntityRequest,
+    AuthoritativeEntitySnapshot, AuthoritativeIndexPage, AuthoritativeIndexRequest,
+    AuthoritativeOutcomeRequest, AuthoritativeOutcomeSnapshot, AuthoritativeProvenanceSnapshot,
+    AuthoritativeReadError, AuthoritativeReadPort, AwaitSagaRequest, BoxPortCapacityPermit,
+    BuildInfo, CancelSagaRequest, CapabilityRevokeTargetSnapshot, CapabilityTokenIssuer,
+    CatalogReadPort, CommandApplication, CommitNotificationSource, CurrentPolicyPort,
+    CursorMonotonicClock, CursorTokenGenerator, ExecuteCommandRequest, GetSagaRequest,
+    GetSagaResult, OperationalStatusPort, PortAdmissionError, PortFuture, ProjectionQueryPort,
+    RequestContext, RequestControl, RequestDeadlineScheduler, ResumeSagaRequest, RiffDbService,
+    SagaApplication, ServiceDiagnostics, ServiceExecutors, ServiceHealthHooks, ServiceIdentity,
+    ServiceJobSpawner, ServiceProcessMetadata, ServiceProviders, ServiceTelemetry, SourceName,
+    StartSagaDisposition, StartSagaRequest, SubmittedField, SubmittedFieldIdentity,
+    SubmittedRecord, SubmittedValue,
 };
 use riffdb_storage_api::{
     AuditPrincipalV1, AuthoritativePointReader, BootstrapDigestCandidatesV1,
@@ -86,6 +92,133 @@ fn checkout_saga_contract_source() -> &'static str {
     include_str!("../../../tests/grpc/fixtures/checkout_saga.riff")
 }
 
+/// Delegating authoritative read port whose exact command-outcome reservation
+/// can be made unavailable on demand, so saga recovery and cancellation are
+/// exercised when the outcome lookup cannot be completed.
+struct FaultableOutcomeReadPort {
+    inner: Arc<dyn AuthoritativeReadPort>,
+    outcome_reads_unavailable: Arc<AtomicBool>,
+}
+
+impl AuthoritativeReadPort for FaultableOutcomeReadPort {
+    fn reserve_read_entity<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            AuthoritativeEntityRequest,
+            Option<AuthoritativeEntitySnapshot>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        self.inner.reserve_read_entity(control)
+    }
+
+    fn reserve_scan_index<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            AuthoritativeIndexRequest,
+            AuthoritativeIndexPage,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        self.inner.reserve_scan_index(control)
+    }
+
+    fn reserve_read_outcome<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            AuthoritativeOutcomeRequest,
+            Option<AuthoritativeOutcomeSnapshot>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        if self.outcome_reads_unavailable.load(Ordering::Acquire) {
+            return Box::pin(async { Err(PortAdmissionError::Unavailable) });
+        }
+        self.inner.reserve_read_outcome(control)
+    }
+
+    fn reserve_read_commit<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            riffdb_types::CommitSequence,
+            Option<AuthoritativeCommitSnapshot>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        self.inner.reserve_read_commit(control)
+    }
+
+    fn reserve_scan_commits<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            AuthoritativeCommitScanRequest,
+            AuthoritativeCommitPage,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        self.inner.reserve_scan_commits(control)
+    }
+
+    fn reserve_subscribe_to_commits<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            AuthoritativeCommitSubscriptionRequest,
+            Box<dyn CommitNotificationSource>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        self.inner.reserve_subscribe_to_commits(control)
+    }
+
+    fn reserve_trace_provenance<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            riffdb_policy::ProvenanceSelector,
+            Option<AuthoritativeProvenanceSnapshot>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        self.inner.reserve_trace_provenance(control)
+    }
+
+    fn read_capability_revoke_target<'a>(
+        &'a self,
+        control: &'a RequestControl,
+        capability_id: CapabilityId,
+    ) -> PortFuture<'a, CapabilityRevokeTargetSnapshot, AuthoritativeReadError> {
+        self.inner
+            .read_capability_revoke_target(control, capability_id)
+    }
+}
+
 struct SagaTestServer {
     real: RealStorage,
     bundle: ValidatedContractBundle,
@@ -99,6 +232,7 @@ struct SagaTestServer {
     bootstrap_capability_id: CapabilityId,
     service: Arc<RiffDbService>,
     saga_notify: Arc<SagaWorkNotification>,
+    outcome_reads_unavailable: Arc<AtomicBool>,
     coordinator: Option<RunningCommandCoordinator>,
     blocking: Option<BlockingPortDriver>,
     spawner: SupervisedServiceJobSpawner,
@@ -267,8 +401,9 @@ impl SagaTestServer {
         );
         let catalog_adapter = Arc::new(ServerCatalogReadPort::new(storage.clone(), &blocking));
         let catalog: Arc<dyn CatalogReadPort> = catalog_adapter.clone();
-        let authoritative: Arc<dyn AuthoritativeReadPort> =
-            Arc::new(ServerAuthoritativeReadPort::new(
+        let outcome_reads_unavailable = Arc::new(AtomicBool::new(false));
+        let authoritative: Arc<dyn AuthoritativeReadPort> = Arc::new(FaultableOutcomeReadPort {
+            inner: Arc::new(ServerAuthoritativeReadPort::new(
                 catalog_adapter.as_ref(),
                 Arc::clone(&idempotency_digests),
                 readable_idempotency_digests,
@@ -276,7 +411,9 @@ impl SagaTestServer {
                 environment.clone(),
                 notifications.clone(),
                 &blocking,
-            ));
+            )),
+            outcome_reads_unavailable: Arc::clone(&outcome_reads_unavailable),
+        });
 
         let conflicts: Arc<dyn ConflictManager> = Arc::new(
             ShardedConflictManager::with_observer(
@@ -402,6 +539,7 @@ impl SagaTestServer {
             bootstrap_capability_id,
             service,
             saga_notify,
+            outcome_reads_unavailable,
             coordinator: Some(coordinator),
             blocking: Some(blocking),
             spawner,
@@ -2346,6 +2484,158 @@ fn public_kind(failure: &riffdb_service::ServiceFailure) -> Option<riffdb_errors
     failure.public_error().map(riffdb_errors::PublicError::kind)
 }
 
+/// Claims the admitted saga as an external worker, persists the step-0
+/// (`ReserveInventory`) `PendingStepInvocationV1`, and returns the prepared
+/// `RunningForward` instance exactly as `PrepareSagaStep` would have left it.
+fn prepare_reserve_step_as_worker(
+    server: &SagaTestServer,
+    saga_id: SagaId,
+    quantity: u64,
+) -> StoredSagaInstanceV1 {
+    let now = Timestamp::new(ISSUED_SECONDS + 10, 0).unwrap();
+    let lease_expires_at = Timestamp::new(ISSUED_SECONDS + 40, 0).unwrap();
+    let claimed = server
+        .real
+        .storage
+        .claim_due_sagas([0xAA; 16], now, lease_expires_at, 8, 0)
+        .expect("claim_due_sagas")
+        .into_iter()
+        .find(|claimed| claimed.saga_id() == saga_id)
+        .expect("saga is due");
+    let reserve_cmd = server
+        .bundle
+        .bundle()
+        .commands()
+        .iter()
+        .find(|cmd| cmd.name() == "ReserveInventory")
+        .expect("ReserveInventory plan");
+    let field = |name: &str| {
+        reserve_cmd
+            .input()
+            .record()
+            .fields()
+            .iter()
+            .find(|f| f.name() == name)
+            .expect("input field")
+            .id()
+    };
+    let step_idem_key =
+        derive_saga_step_idempotency_key(saga_id, 0, SagaStepDirectionV1::Forward).unwrap();
+    let step_record = CanonicalRecord::new(vec![
+        (
+            field("idempotency_key"),
+            CanonicalValue::string(step_idem_key.expose_secret()).unwrap(),
+        ),
+        (field("sku"), CanonicalValue::U64(101)),
+        (field("quantity"), CanonicalValue::U64(quantity)),
+    ])
+    .unwrap();
+    let pending = riffdb_types::PendingStepInvocationV1::new(
+        0,
+        SagaStepDirectionV1::Forward,
+        reserve_cmd.command_id(),
+        server.lineage.clone(),
+        claimed.contract_version(),
+        claimed.contract_bundle_hash(),
+        reserve_cmd.plan_hash(),
+        riffdb_types::encode_canonical_command_input(&step_record).unwrap(),
+        claimed.tenant_scope().clone(),
+        claimed.delegated_actor_id().clone(),
+        step_idem_key,
+    )
+    .unwrap();
+    let prepared = restated_saga(
+        &claimed,
+        SagaLifecycleStatusV1::RunningForward,
+        claimed.lease().copied(),
+        Some(pending),
+        None,
+        now,
+    );
+    assert!(matches!(
+        server
+            .real
+            .storage
+            .compare_and_swap_saga(
+                SagaCompareExpectedV1::fenced(claimed.revision(), claimed.fencing_token()),
+                &prepared,
+            )
+            .unwrap(),
+        riffdb_types::SagaCasOutcomeV1::Applied(_)
+    ));
+    prepared
+}
+
+fn restated_saga(
+    current: &StoredSagaInstanceV1,
+    status: SagaLifecycleStatusV1,
+    lease: Option<riffdb_types::SagaLeaseStateV1>,
+    pending: Option<riffdb_types::PendingStepInvocationV1>,
+    diagnostic: Option<String>,
+    now: Timestamp,
+) -> StoredSagaInstanceV1 {
+    StoredSagaInstanceV1::new(
+        current.saga_id(),
+        current.database_id(),
+        current.environment().clone(),
+        current.tenant_scope().clone(),
+        current.contract_lineage().clone(),
+        current.contract_version(),
+        current.contract_bundle_hash(),
+        current.saga_plan_hash(),
+        current.saga_name().to_owned(),
+        current.execution_role().to_owned(),
+        current.delegated_actor_id().clone(),
+        current.partition_hash(),
+        current.caller_idempotency_key().clone(),
+        current.retained_authority().clone(),
+        current.revision().checked_next().unwrap(),
+        current.fencing_token(),
+        status,
+        current.current_step_index(),
+        current.cancel_requested(),
+        0,
+        now,
+        lease,
+        current.saga_input_bytes().to_vec(),
+        pending,
+        current.step_ledger().to_vec(),
+        None,
+        diagnostic,
+        current.created_at(),
+        now,
+    )
+    .unwrap()
+}
+
+/// Durably records the prepared forward invocation as `BlockedAuthority`, the
+/// state a recovering worker leaves when step authorization is denied.
+fn mark_prepared_step_blocked_authority(
+    server: &SagaTestServer,
+    prepared: &StoredSagaInstanceV1,
+) -> StoredSagaInstanceV1 {
+    let blocked = restated_saga(
+        prepared,
+        SagaLifecycleStatusV1::BlockedAuthority,
+        None,
+        prepared.pending_invocation().cloned(),
+        Some("saga step command denied by current capability or policy".to_owned()),
+        Timestamp::new(ISSUED_SECONDS + 10, 0).unwrap(),
+    );
+    assert!(matches!(
+        server
+            .real
+            .storage
+            .compare_and_swap_saga(
+                SagaCompareExpectedV1::fenced(prepared.revision(), prepared.fencing_token()),
+                &blocked,
+            )
+            .unwrap(),
+        riffdb_types::SagaCasOutcomeV1::Applied(_)
+    ));
+    blocked
+}
+
 // req: WF-005, WF-013
 #[tokio::test]
 async fn different_capability_cannot_take_over_a_running_saga_and_owner_can_still_resume() {
@@ -2552,4 +2842,197 @@ async fn no_wider_capability_replaces_retained_authority_only_when_blocked_autho
             .capability_id(),
         renewed_narrower.capability_id()
     );
+}
+
+// req: WF-011, WF-012, ID-001, TXN-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_compensates_a_forward_step_that_committed_before_blocked_authority() {
+    let server = SagaTestServer::new("saga-cancel-committed-blocked");
+    let owner = server.issue_principal("cancel-owner", 3600, 1);
+    seed_inventory_and_wallet(&server, &owner).await;
+    let saga_id = SagaId::from_unix_milliseconds_and_random(720, [0x98; 10]).expect("saga id");
+    admit_checkout_without_await(
+        &server,
+        &owner,
+        saga_id,
+        "checkout-cancel-committed",
+        720,
+        4,
+    )
+    .await;
+
+    // The forward step commits, then the saga is recorded `BlockedAuthority`
+    // with that invocation still pending (a recovery whose outcome lookup was
+    // not completed before authorization was denied).
+    let prepared = prepare_reserve_step_as_worker(&server, saga_id, 4);
+    server
+        .service
+        .execute_prepared_saga_step_for_test(prepared.clone())
+        .await
+        .expect("step 0 command commits");
+    assert_eq!(
+        server.read_entity_u64_field("Inventory", 101, "available"),
+        Some(6)
+    );
+    mark_prepared_step_blocked_authority(&server, &prepared);
+
+    let cancelled = found_view(
+        server
+            .service
+            .cancel_saga(
+                server.request_context(&owner, 4),
+                CancelSagaRequest::new(saga_id),
+            )
+            .await
+            .expect("cancel_saga succeeds"),
+    );
+    assert!(cancelled.cancel_requested());
+    assert_eq!(
+        cancelled.lifecycle_status(),
+        SagaLifecycleStatusV1::Compensating,
+        "a committed forward step must be compensated, never dropped"
+    );
+
+    let terminal = found_view(
+        server
+            .service
+            .await_saga(
+                server.request_context(&owner, 5),
+                AwaitSagaRequest::new(saga_id, Duration::from_secs(5)).unwrap(),
+            )
+            .await
+            .expect("await_saga succeeds"),
+    );
+    assert_eq!(
+        terminal.lifecycle_status(),
+        SagaLifecycleStatusV1::Compensated
+    );
+    assert!(terminal.step_ledger().iter().any(|entry| {
+        entry.step_index() == 0
+            && entry.direction() == SagaStepDirectionV1::Forward
+            && entry.effect_disposition() == SagaStepEffectDispositionV1::Effectful
+    }));
+    assert_eq!(
+        server.read_entity_u64_field("Inventory", 101, "available"),
+        Some(10),
+        "the committed reservation must be released by compensation"
+    );
+    server.spawner.wait_for_idle().await;
+}
+
+// req: WF-011, WF-012, ID-001, TXN-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_keeps_blocked_forward_invocation_when_outcome_lookup_is_unavailable() {
+    let server = SagaTestServer::new("saga-cancel-lookup-unavailable");
+    let owner = server.issue_principal("cancel-lookup-owner", 3600, 1);
+    seed_inventory_and_wallet(&server, &owner).await;
+    let saga_id = SagaId::from_unix_milliseconds_and_random(721, [0x99; 10]).expect("saga id");
+    admit_checkout_without_await(&server, &owner, saga_id, "checkout-cancel-lookup", 721, 4).await;
+    let prepared = prepare_reserve_step_as_worker(&server, saga_id, 4);
+    let blocked = mark_prepared_step_blocked_authority(&server, &prepared);
+
+    server
+        .outcome_reads_unavailable
+        .store(true, Ordering::Release);
+    let unavailable = server
+        .service
+        .cancel_saga(
+            server.request_context(&owner, 4),
+            CancelSagaRequest::new(saga_id),
+        )
+        .await
+        .expect_err("cancel must not drop an invocation whose outcome cannot be looked up");
+    assert_eq!(
+        public_kind(&unavailable),
+        Some(riffdb_errors::PublicErrorKind::StorageUnavailable),
+        "expected retryable StorageUnavailable, got {unavailable:?}"
+    );
+    let kept = stored_saga(&server, saga_id);
+    assert_eq!(kept.revision(), blocked.revision());
+    assert_eq!(
+        kept.lifecycle_status(),
+        SagaLifecycleStatusV1::BlockedAuthority
+    );
+    assert!(kept.pending_invocation().is_some());
+    assert!(!kept.cancel_requested());
+
+    // Once the lookup proves no outcome exists the uncommitted invocation is
+    // dropped and the saga aborts cleanly with no effect to compensate.
+    server
+        .outcome_reads_unavailable
+        .store(false, Ordering::Release);
+    let cancelled = found_view(
+        server
+            .service
+            .cancel_saga(
+                server.request_context(&owner, 5),
+                CancelSagaRequest::new(saga_id),
+            )
+            .await
+            .expect("cancel_saga succeeds once the lookup is available"),
+    );
+    assert_eq!(
+        cancelled.lifecycle_status(),
+        SagaLifecycleStatusV1::AbortedClean
+    );
+    assert_eq!(
+        server.read_entity_u64_field("Inventory", 101, "available"),
+        Some(10)
+    );
+    server.spawner.wait_for_idle().await;
+}
+
+// req: WF-011, ID-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_without_a_completed_outcome_lookup_never_reports_blocked_authority() {
+    let server = SagaTestServer::new("saga-recovery-lookup-unavailable");
+    let operator = server.issue_principal("recovery-operator", 3600, 1);
+    seed_inventory_and_wallet(&server, &operator).await;
+    let short_lived_owner = server.issue_principal("recovery-owner", 60, 2);
+    let saga_id = SagaId::from_unix_milliseconds_and_random(722, [0x9A; 10]).expect("saga id");
+    admit_checkout_without_await(
+        &server,
+        &short_lived_owner,
+        saga_id,
+        "checkout-recovery-lookup",
+        722,
+        4,
+    )
+    .await;
+    let prepared = prepare_reserve_step_as_worker(&server, saga_id, 4);
+    server
+        .service
+        .execute_prepared_saga_step_for_test(prepared)
+        .await
+        .expect("step 0 command commits");
+
+    // The worker lease and the owner's capability both expire; the recovering
+    // executor cannot complete its outcome lookup and authorization is denied.
+    server
+        .clock_seconds
+        .store(ISSUED_SECONDS + 120, Ordering::Release);
+    server
+        .outcome_reads_unavailable
+        .store(true, Ordering::Release);
+    let recovered = found_view(
+        server
+            .service
+            .await_saga(
+                server.request_context(&operator, 4),
+                AwaitSagaRequest::new(saga_id, Duration::from_millis(200)).unwrap(),
+            )
+            .await
+            .expect("await_saga returns"),
+    );
+    assert_ne!(
+        recovered.lifecycle_status(),
+        SagaLifecycleStatusV1::BlockedAuthority,
+        "a committed step must not be reported as denied-before-commit"
+    );
+    assert_eq!(
+        recovered.lifecycle_status(),
+        SagaLifecycleStatusV1::BlockedRetryable
+    );
+    assert!(stored_saga(&server, saga_id).pending_invocation().is_some());
+    server.spawner.wait_for_idle().await;
 }
