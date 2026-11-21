@@ -36572,3 +36572,15 @@ work_packages:
   - Hosted MCP pre-auth bypass succeeds without constant-time session credential match.
   - A post-V27 migration modifies roles or row policies without explicit .riffm declaration.
   - Accepted ADR text is edited in place instead of superseded by a proposed record.
+  closure:
+    status: complete
+    completed_at: '2026-11-21'
+    requirements_satisfied:
+    - CMP-001
+    - DSL-001
+    - MCP-001
+    - MIG-015
+    - REC-001
+    - REP-003
+    - SEC-001
+    - TXN-001

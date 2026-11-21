@@ -1,9 +1,11 @@
 ---
 adr: "0376"
 title: Pass 5 Security Migration Durability And Governance Supersession
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-20
+accepted: 2026-11-21
+acceptance: 'maintainer, in session, 2026-11-21: "Approved"'
 requires: [ADR-0334, ADR-0337, ADR-0352, ADR-0353, ADR-0358, ADR-0370, ADR-0373, ADR-0374, ADR-0375]
 amends: [ADR-0334, ADR-0337, ADR-0352, ADR-0353, ADR-0358, ADR-0370, ADR-0373, ADR-0374, ADR-0375]
 supersedes: []
