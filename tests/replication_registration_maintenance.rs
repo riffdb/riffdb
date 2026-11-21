@@ -171,6 +171,41 @@ fn configured_expiry_persists_health_first_and_budget_alone_never_releases_reten
     }
 }
 
+// req: REP-003, REP-006
+#[test]
+fn voter_filtered_progress_counts_degraded_followers_over_the_voter_population() {
+    let path = TestDatabasePath::new("registration-voter-population");
+    let (mut ports, capability) =
+        prepare_protected_command_database(&path.0, RedbTestController::observe_index_migration());
+    // Registration 0x76 has a one-commit budget; one command exhausts it.
+    register(&ports, &capability, false);
+    let fixture = command_fixture_at(1);
+    commit_command_fixture(&ports, &fixture);
+    deliver_command_event(&mut ports, &fixture);
+    let shared = ports.shared_ports();
+    let registered = ReplicationSourceHoldIdV1::new([0x76; 16]).unwrap();
+    let absent_voter = ReplicationSourceHoldIdV1::new([0x77; 16]).unwrap();
+
+    let unfiltered = shared.observe_replication_source_progress_v3().unwrap();
+    assert_eq!(unfiltered.follower_count(), 1);
+    assert_eq!(unfiltered.degraded_followers(), 1);
+    assert!(unfiltered.registration_maintenance_pending());
+
+    // The degraded registration is not a voter: the voter view must still be
+    // readable and must not charge a non-voter against the voter population.
+    let voters_only = shared
+        .observe_replication_source_progress_for_voters_v3(Some(&[absent_voter]))
+        .expect("a degraded non-voter must not make the voter progress read fail");
+    assert_eq!(voters_only.follower_count(), 0);
+    assert_eq!(voters_only.degraded_followers(), 0);
+
+    let as_voter = shared
+        .observe_replication_source_progress_for_voters_v3(Some(&[registered]))
+        .unwrap();
+    assert_eq!(as_voter.follower_count(), 1);
+    assert_eq!(as_voter.degraded_followers(), 1);
+}
+
 #[test]
 fn registered_maintenance_crash_child() {
     let Some(path) = std::env::var_os("RIFFDB_REGISTRATION_MAINTENANCE_PATH") else {

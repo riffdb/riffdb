@@ -85,6 +85,12 @@ pub(crate) fn observe_for_voters(
         if key.value() != hold.storage_key() || hold.lineage() != history.lineage() {
             return Err(corrupt().into());
         }
+        // Health and quorum rankings are counted over one population: follower
+        // acknowledgement holds of the configured voters (every such hold when
+        // no voter set is configured). A non-voter registration is validated
+        // but never charged against the voter count.
+        let counted = hold.kind() == Kind::FollowerAcknowledgement
+            && voters.is_none_or(|voter_ids| voter_ids.contains(&hold.id()));
         if let riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) = state {
             if !policy.registered_at().precedes_or_equals(history.tail())
                 || policy.generation() > history.tail().sequence()
@@ -106,9 +112,11 @@ pub(crate) fn observe_for_voters(
             let expired = policy
                 .expires_at()
                 .is_some_and(|expiry| Some(expiry) <= history.tail().frontier().application());
-            maintenance_pending |= expired || (exhausted && policy.degraded_at().is_none());
-            if exhausted || expired {
-                degraded = degraded.checked_add(1).ok_or_else(limit)?;
+            if counted {
+                maintenance_pending |= expired || (exhausted && policy.degraded_at().is_none());
+                if exhausted || expired {
+                    degraded = degraded.checked_add(1).ok_or_else(limit)?;
+                }
             }
         }
         // Startup and the source-control writer prove exact receipt ancestry.
@@ -121,9 +129,7 @@ pub(crate) fn observe_for_voters(
             hold.fence(),
         )
         .map_err(value_error)?;
-        if hold.kind() == Kind::FollowerAcknowledgement
-            && voters.is_none_or(|voter_ids| voter_ids.contains(&hold.id()))
-        {
+        if counted {
             count = count.checked_add(1).ok_or_else(limit)?;
             insert_top_acknowledged(&mut top_acknowledged, hold.fence());
             if oldest.is_none_or(|point| hold.fence().sequence() < point.sequence()) {
@@ -142,18 +148,19 @@ pub(crate) fn observe_for_voters(
         .map_err(|e| value_error(e).into())
 }
 
-/// Per-target follower retirement health snapshot observed from `SOURCE_HOLDS`
-/// in a single composite read (`D-09`).
+/// Registration facts for one follower retirement, observed from
+/// `SOURCE_HOLDS` in a single composite read (`D-09`).
+///
+/// This carries no liveness judgement: how far a hold trails the tail says
+/// nothing about whether its follower is alive. Liveness evidence belongs to the
+/// caller, which passes the voters it has not ruled out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FollowerRetireAssessmentV3 {
-    /// Whether the target follower exists as an active (non-retired) registration.
+    /// Whether the target follower holds a non-retired acknowledgement hold.
     pub target_registered: bool,
-    /// Whether the target follower is non-degraded AND caught up to `history.tail()`.
-    pub target_healthy_and_caught_up: bool,
-    /// Count of OTHER (non-target) voter followers that are non-degraded AND caught up to `history.tail()`.
-    pub other_caught_up_healthy_followers: u32,
-    /// Total voter followers that are non-degraded AND caught up to `history.tail()`.
-    pub total_caught_up_healthy_followers: u32,
+    /// Non-retired acknowledgement holds, other than the target, that belong to
+    /// the supplied voter set (every other hold when no set is supplied).
+    pub other_registered_followers: u32,
 }
 
 pub(crate) fn observe_follower_retire_assessment_for_voters(
@@ -186,9 +193,7 @@ pub(crate) fn observe_follower_retire_assessment_for_voters(
         return Err(limit().into());
     }
     let mut target_registered = false;
-    let mut target_healthy_and_caught_up = false;
-    let mut other_caught_up_healthy_followers = 0_u32;
-    let mut total_caught_up_healthy_followers = 0_u32;
+    let mut other_registered_followers = 0_u32;
     for (index, row) in table.iter().map_err(precommit_storage_error)?.enumerate() {
         if u64::try_from(index).map_err(|_| limit())? >= MAX_REPLICATION_SOURCE_HOLDS_V1 {
             return Err(limit().into());
@@ -204,46 +209,24 @@ pub(crate) fn observe_follower_retire_assessment_for_voters(
         if key.value() != hold.storage_key() || hold.lineage() != history.lineage() {
             return Err(corrupt().into());
         }
-        let mut is_degraded = false;
-        if let riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) = state {
-            if policy.phase() == riffdb_storage_api::FollowerRegistrationPhaseV1::Retired {
-                continue;
-            }
-            let exhausted = policy
-                .budget()
-                .observe(hold, history)
-                .map_err(value_error)?
-                .is_exhausted();
-            let expired = policy
-                .expires_at()
-                .is_some_and(|expiry| Some(expiry) <= history.tail().frontier().application());
-            is_degraded = exhausted || expired;
+        if let riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) = state
+            && policy.phase() == riffdb_storage_api::FollowerRegistrationPhaseV1::Retired
+        {
+            continue;
         }
         if hold.kind() != Kind::FollowerAcknowledgement {
             continue;
         }
-        let caught_up_healthy =
-            !is_degraded && hold.fence().frontier() == history.tail().frontier();
-        let is_target = hold.id() == target_hold_id;
-        if is_target {
+        if hold.id() == target_hold_id {
             target_registered = true;
-            target_healthy_and_caught_up = caught_up_healthy;
-        }
-        if voters.is_none_or(|voter_ids| voter_ids.contains(&hold.id())) && caught_up_healthy {
-            total_caught_up_healthy_followers = total_caught_up_healthy_followers
+        } else if voters.is_none_or(|voter_ids| voter_ids.contains(&hold.id())) {
+            other_registered_followers = other_registered_followers
                 .checked_add(1)
                 .ok_or_else(limit)?;
-            if !is_target {
-                other_caught_up_healthy_followers = other_caught_up_healthy_followers
-                    .checked_add(1)
-                    .ok_or_else(limit)?;
-            }
         }
     }
     Ok(FollowerRetireAssessmentV3 {
         target_registered,
-        target_healthy_and_caught_up,
-        other_caught_up_healthy_followers,
-        total_caught_up_healthy_followers,
+        other_registered_followers,
     })
 }

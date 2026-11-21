@@ -143,11 +143,19 @@ strict majority and the source lease needs at least `ceil(N / 2)` live
 voters. A configured quorum acknowledgement must be between `ceil(N / 2)`
 and `N`. The lease and acknowledgement thresholds each intersect a strict
 majority. Invalid voter entries and duplicate holds are configuration errors.
-When `commit_acknowledgement = "quorum"`, `retire_follower` enforces primary
-lease and quorum acknowledgement whenever remaining live (non-degraded)
-followers exceed `quorum_ack_followers`, bypassing only when retirement drops
-live followers to or below quorum so dead followers can be retired without
-deadlock.
+`retire_follower` always requires a valid primary lease when `auto_failover`
+is enabled; a primary that has not established or has lost its lease refuses
+the request. After committing, it waits for the configured quorum
+acknowledgement like any other administrative write. The wait is skipped only
+when the target is a configured voter the primary has not received an
+authenticated acknowledgement from for three lease periods
+(`3 * lease_duration_ms`) and fewer than `quorum_ack_followers` other
+registered voters remain that are not silent for the same period, so a dead
+follower can be retired when the quorum could not be reached without it. A
+follower that is merely behind the changelog tail is not treated as dead.
+Without `auto_failover` the primary has no acknowledgement recency signal and
+the retirement always waits for the quorum; it returns `OutcomeUnknown` on
+timeout and an exact retry returns the original receipt.
 
 - **Quorum Commit Durability (`commit_acknowledgement = "quorum"`):** The primary commits locally to the authoritative journal and holds external command outcome release until `quorum_ack_followers` distinct registered followers durably acknowledge the committed sequence. If the quorum barrier times out (`quorum_ack_timeout_ms`), `riffdbd` returns `OutcomeUnknown` so idempotent retry resolves the outcome safely.
 - **Unreachable-Primary Quorum Epoch Fencing (`QuorumFenceCertificateV1`):** When the former primary is unreachable during promotion, a voter follower requests `RequestReplicationEpochVote` across configured `voters`. Each voter durably persists `promised_leadership_epoch` in `.maintenance/promised-epoch.v1` before granting a vote—immediately fencing out any frames from older epochs—and only grants its vote if the candidate's durable frontier is at least as up to date as the voter's own.

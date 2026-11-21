@@ -90,26 +90,16 @@ impl fmt::Debug for LifecycleApplicationService {
     }
 }
 
-/// Decides whether `retire_follower` must enforce primary lease + quorum wait (`D-09`).
-///
-/// - Retiring a healthy, caught-up follower ALWAYS enforces lease + quorum so an
-///   unrelated degraded follower cannot open an unleased retirement bypass.
-/// - Retiring a degraded or lagging (dead) follower enforces lease + quorum when
-///   remaining caught-up healthy followers still satisfy `required_followers`, and
-///   bypasses only when fewer than `required_followers` caught-up healthy followers
-///   remain (breaking dead-follower quorum deadlocks even before budget exhaustion).
-fn retire_follower_requires_quorum(
-    assessment: riffdb_storage_redb::FollowerRetireAssessmentV3,
-    required_followers: std::num::NonZeroU32,
-) -> bool {
-    if assessment.target_registered {
-        if assessment.target_healthy_and_caught_up {
-            return true;
-        }
-        assessment.other_caught_up_healthy_followers >= required_followers.get()
-    } else {
-        assessment.total_caught_up_healthy_followers >= required_followers.get()
-    }
+/// Outcome of the `retire_follower` admission gate (`D-09`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetireFollowerGate {
+    /// The primary lease is not valid, or the evidence could not be read.
+    Refused,
+    /// Commit, then wait for the configured acknowledgement quorum.
+    AwaitQuorum,
+    /// Commit under a valid lease without waiting: the target is positively
+    /// dead and the voters not known to be dead cannot reach the quorum.
+    SkipQuorumWaitTargetDead,
 }
 
 fn unavailable<T>() -> ServiceFuture<'static, T> {
@@ -1077,6 +1067,64 @@ impl ProductionApplicationService {
         self
     }
 
+    /// Decides how `retire_follower` is admitted at monotonic instant `now`.
+    ///
+    /// The primary lease is enforced in every case. The quorum wait is skipped
+    /// only on positive evidence that waiting cannot succeed: the lease tracker
+    /// has heard nothing from the target voter for
+    /// `DEAD_VOTER_LEASE_MULTIPLE` lease periods, and fewer than
+    /// `required_followers` other registered voters remain that are not
+    /// presumed dead by the same measure. A follower that merely trails the
+    /// tail, a non-voter target, and a primary without a lease tracker (which
+    /// has no acknowledgement recency signal) always wait.
+    fn retire_follower_gate(
+        &self,
+        target: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        now: std::time::Instant,
+    ) -> RetireFollowerGate {
+        if self
+            .primary_lease
+            .as_ref()
+            .is_some_and(|lease| !lease.check_or_fence(now))
+        {
+            return RetireFollowerGate::Refused;
+        }
+        let crate::config::CommitAcknowledgementMode::Quorum {
+            required_followers, ..
+        } = self.commit_acknowledgement
+        else {
+            return RetireFollowerGate::AwaitQuorum;
+        };
+        let Some(lease) = self.primary_lease.as_ref() else {
+            return RetireFollowerGate::AwaitQuorum;
+        };
+        let Some(presumed_dead) = lease.voters_presumed_dead(now) else {
+            return RetireFollowerGate::AwaitQuorum;
+        };
+        if !presumed_dead.contains(&target) {
+            return RetireFollowerGate::AwaitQuorum;
+        }
+        let possibly_live_others: Vec<_> = lease
+            .voters()
+            .iter()
+            .copied()
+            .filter(|voter| *voter != target && !presumed_dead.contains(voter))
+            .collect();
+        // Fail closed if replication source holds cannot be read.
+        let Ok(assessment) = self
+            .storage
+            .shared_read_ports()
+            .observe_follower_retire_assessment_for_voters_v3(Some(&possibly_live_others), target)
+        else {
+            return RetireFollowerGate::Refused;
+        };
+        if assessment.other_registered_followers >= required_followers.get() {
+            RetireFollowerGate::AwaitQuorum
+        } else {
+            RetireFollowerGate::SkipQuorumWaitTargetDead
+        }
+    }
+
     fn ensure_primary_lease_valid(&self) -> bool {
         self.primary_lease
             .as_ref()
@@ -1913,32 +1961,16 @@ impl AdministrationApplication for ProductionApplicationService {
         {
             return unavailable();
         }
-        // D-09: Only bypass lease/quorum gating when retiring a degraded or
-        // lagging (dead) follower and fewer than `required_followers` other
-        // caught-up healthy followers remain (breaking dead-follower deadlocks
-        // immediately without allowing unleased retirement of a healthy follower).
-        // Fail closed if replication source holds cannot be read.
-        let await_quorum = match self.commit_acknowledgement {
-            crate::config::CommitAcknowledgementMode::Local => false,
-            crate::config::CommitAcknowledgementMode::Quorum {
-                required_followers, ..
-            } => {
-                let Ok(assessment) = self
-                    .storage
-                    .shared_read_ports()
-                    .observe_follower_retire_assessment_for_voters_v3(
-                        self.quorum_voters.as_deref(),
-                        request.target().hold_id(),
-                    )
-                else {
-                    return unavailable();
-                };
-                retire_follower_requires_quorum(assessment, required_followers)
-            }
+        // D-09: the lease is always enforced; only the quorum wait can be
+        // skipped, and only for a positively dead target whose absence leaves
+        // the quorum unreachable.
+        let await_quorum = match self
+            .retire_follower_gate(request.target().hold_id(), std::time::Instant::now())
+        {
+            RetireFollowerGate::Refused => return unavailable(),
+            RetireFollowerGate::AwaitQuorum => true,
+            RetireFollowerGate::SkipQuorumWaitTargetDead => false,
         };
-        if await_quorum && !self.ensure_primary_lease_valid() {
-            return unavailable();
-        }
         Box::pin(async move {
             let result = self.service.retire_follower(context, request).await?;
             if await_quorum {
@@ -2771,6 +2803,14 @@ mod tests {
     struct RecordingRoute {
         deployments: Mutex<Vec<GrpcDeploymentCompletion>>,
         gate: Option<Arc<crate::cutover_hold_gate::CutoverHoldGate>>,
+        retire_admissions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecordingRoute {
+        fn retire_admissions(&self) -> usize {
+            self.retire_admissions
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
     }
 
     impl GrpcLifecycleRoute for RecordingRoute {
@@ -2782,8 +2822,12 @@ mod tests {
 
         fn admit_authenticated(
             &self,
-            _operation: ServiceOperationV1,
+            operation: ServiceOperationV1,
         ) -> Option<Arc<dyn riffdb_service::ApplicationService>> {
+            if operation == ServiceOperationV1::RetireFollower {
+                self.retire_admissions
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
             None
         }
 
@@ -3350,6 +3394,7 @@ mod tests {
         let route = Arc::new(RecordingRoute {
             deployments: Mutex::new(Vec::new()),
             gate: Some(Arc::clone(&gate)),
+            ..RecordingRoute::default()
         });
         let proxy = LifecycleApplicationService::new(route);
 
@@ -3442,143 +3487,377 @@ mod tests {
         gate.release_hold();
     }
 
+    /// A primary with two configured follower voters over real storage, a
+    /// real lease tracker and the lifecycle proxy as the recorded inner service.
+    struct RetireGateFixture {
+        real: crate::real_storage_support::RealStorage,
+        route: Arc<RecordingRoute>,
+        lease: Arc<crate::replication_source::PrimaryQuorumLeaseTracker>,
+        service: ProductionApplicationService,
+        voter_a: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        voter_b: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        /// Monotonic instant the tracker began observing, far enough in the
+        /// past that silence since then is evidence of death.
+        observing_since: std::time::Instant,
+        now: std::time::Instant,
+        /// Keeps the acknowledgement channel open so a quorum wait times out
+        /// instead of observing a closed channel.
+        _ack_tx: tokio::sync::watch::Sender<u64>,
+    }
+
+    const RETIRE_GATE_LEASE: Duration = Duration::from_secs(20);
+
+    impl RetireGateFixture {
+        /// Registers both voters at the tail, then commits once so that both
+        /// trail the tail the way healthy followers do under write load.
+        fn open(label: &str, required_followers: u32) -> Self {
+            use riffdb_storage_api::{
+                ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
+            };
+
+            let real = crate::real_storage_support::RealStorage::open(label);
+            let shared = real.storage.shared_read_ports();
+            let history = shared
+                .observe_replication_source_progress_v3()
+                .expect("observe initial source progress")
+                .history();
+            let voter_a = ReplicationSourceHoldIdV1::new([0xA1; 16]).expect("voter a");
+            let voter_b = ReplicationSourceHoldIdV1::new([0xB2; 16]).expect("voter b");
+            for voter in [voter_a, voter_b] {
+                assert!(
+                    shared
+                        .register_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                            voter,
+                            ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                            history.lineage(),
+                            history.tail(),
+                        ))
+                        .expect("register voter hold")
+                );
+            }
+            shared
+                .record_application_commit_sequence_for_test(
+                    riffdb_types::CommitSequence::new(1).expect("commit sequence 1"),
+                )
+                .expect("advance the tail past both voter holds");
+            let progress = shared
+                .observe_replication_source_progress_for_voters_v3(Some(&[voter_a, voter_b]))
+                .expect("observe voter progress");
+            assert!(
+                !progress.has_quorum_acknowledged_changelog_sequence(
+                    progress.history().tail().sequence(),
+                    std::num::NonZeroU32::MIN,
+                ),
+                "both voters must trail the tail"
+            );
+
+            let now = std::time::Instant::now();
+            let observing_since = now
+                .checked_sub(RETIRE_GATE_LEASE * 10)
+                .expect("monotonic clock has run long enough for the fixture");
+            let lease = crate::replication_source::PrimaryQuorumLeaseTracker::new(
+                vec![voter_a, voter_b],
+                RETIRE_GATE_LEASE,
+                RETIRE_GATE_LEASE * 2,
+                crate::runtime_support::RuntimeRoutingState::new(),
+                observing_since,
+            )
+            .expect("lease tracker");
+            let route = Arc::new(RecordingRoute::default());
+            let (ack_tx, ack_rx) = tokio::sync::watch::channel(0_u64);
+            let service = ProductionApplicationService::new(
+                Arc::new(LifecycleApplicationService::new(route.clone())),
+                real.storage.clone(),
+                Arc::new(DeterministicDigestProvider),
+                real.database_id,
+                Environment::new("production").expect("environment"),
+            )
+            .with_commit_quorum(
+                crate::config::CommitAcknowledgementMode::Quorum {
+                    required_followers: std::num::NonZeroU32::new(required_followers)
+                        .expect("required followers"),
+                    timeout: Duration::from_millis(100),
+                },
+                Some(ack_rx),
+            )
+            .with_primary_lease(Some(lease.clone()));
+            Self {
+                real,
+                route,
+                lease,
+                service,
+                voter_a,
+                voter_b,
+                observing_since,
+                now,
+                _ack_tx: ack_tx,
+            }
+        }
+
+        /// Drives the real `retire_follower` entry point and reports whether
+        /// the gate let the request through to the inner service.
+        async fn retire_reaches_inner_service(
+            &self,
+            target: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        ) -> bool {
+            use riffdb_service::RequestControl;
+            use riffdb_storage_api::{
+                CapabilityGrantV1, CapabilityPermissionKindV1, CapabilityPermissionV1,
+                CapabilityPermissionsV1, PartitionScopeV1,
+            };
+            use riffdb_testkit::authorization::{
+                AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes,
+            };
+            use riffdb_types::{ActorId, ActorKind, Audience, RequestId, Timestamp};
+
+            let grant = CapabilityGrantV1::new(
+                TenantScope::Global,
+                PartitionScopeV1::All,
+                CapabilityPermissionsV1::new(vec![
+                    CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::ReadHealth)
+                        .expect("perm"),
+                ])
+                .expect("perms"),
+                Vec::new(),
+                std::num::NonZeroU16::MIN,
+                Vec::new(),
+            )
+            .expect("grant");
+            let auth = AuthorizationFixture::new(AuthorizationFixtureConfig::new(
+                self.real.database_id,
+                Environment::new("production").expect("env"),
+                ActorId::new("retire-gate-operator").expect("actor id"),
+                ActorKind::Service,
+                Audience::new("riffdb-retire-gate-test").expect("audience"),
+                AuthorizationFixtureTimes::new(
+                    Timestamp::new(10, 0).expect("t1"),
+                    Timestamp::new(20, 0).expect("t2"),
+                    Timestamp::new(14, 0).expect("t3"),
+                ),
+                grant,
+            ))
+            .expect("auth fixture");
+            let context = RequestContext::from_authenticated_mcp_http(
+                RequestId::from_unix_milliseconds_and_random(10, [7; 10]).expect("req id"),
+                auth.authenticated_principal().clone(),
+                RequestControl::new(std::time::Instant::now() + Duration::from_secs(30)).0,
+                None,
+            );
+            let request = riffdb_service::RetireFollowerRequest::new(
+                riffdb_types::ReplicationFollowerAuditTargetV1::new(
+                    self.real.database_id,
+                    1,
+                    riffdb_types::LeadershipEpochV1::initial(),
+                    target,
+                )
+                .expect("retire target"),
+                riffdb_storage_api::ChangelogTransactionSequence::new(1).expect("generation"),
+            );
+            let before = self.route.retire_admissions();
+            let failure = self
+                .service
+                .retire_follower(context, request)
+                .await
+                .expect_err("the recording route never completes a retirement");
+            assert_eq!(
+                failure.public_error().expect("public error").kind(),
+                riffdb_errors::PublicErrorKind::StorageUnavailable
+            );
+            self.route.retire_admissions() > before
+        }
+    }
+
     // req: REP-003, REP-005
-    #[test]
-    fn d09_retire_follower_requires_quorum_protects_healthy_targets_and_breaks_dead_follower_deadlock()
-     {
-        use riffdb_storage_redb::FollowerRetireAssessmentV3;
-        let req_one = std::num::NonZeroU32::new(1).expect("nonzero");
+    #[tokio::test]
+    async fn d09_retire_is_refused_without_a_valid_lease_in_every_case() {
+        // No voter has acknowledged: the lease was never established.
+        let never_leased = RetireGateFixture::open("d09-retire-no-lease", 1);
+        for target in [never_leased.voter_a, never_leased.voter_b] {
+            assert!(
+                !never_leased.retire_reaches_inner_service(target).await,
+                "retiring a trailing follower without a lease must be refused"
+            );
+        }
 
-        // 1. 3-node cluster, both followers healthy and caught up -> retiring either enforces quorum.
-        let both_healthy = FollowerRetireAssessmentV3 {
-            target_registered: true,
-            target_healthy_and_caught_up: true,
-            other_caught_up_healthy_followers: 1,
-            total_caught_up_healthy_followers: 2,
-        };
-        assert!(retire_follower_requires_quorum(both_healthy, req_one));
-
-        // 2. 3-node cluster, 1 degraded/dead + 1 healthy: retiring the HEALTHY follower MUST STILL
-        //    enforce lease & quorum (no unleased bypass when another follower is degraded!).
-        let retiring_healthy_while_other_degraded = FollowerRetireAssessmentV3 {
-            target_registered: true,
-            target_healthy_and_caught_up: true,
-            other_caught_up_healthy_followers: 0,
-            total_caught_up_healthy_followers: 1,
-        };
+        // Same, when the quorum also needs both followers.
+        let never_leased_two = RetireGateFixture::open("d09-retire-no-lease-k2", 2);
         assert!(
-            retire_follower_requires_quorum(retiring_healthy_while_other_degraded, req_one),
-            "retiring a healthy caught-up follower must always require primary lease and quorum"
+            !never_leased_two
+                .retire_reaches_inner_service(never_leased_two.voter_a)
+                .await
         );
 
-        // 3. 3-node cluster, 1 degraded/dead + 1 healthy: retiring the DEGRADED follower still has
-        //    1 remaining caught-up healthy follower (>= required_followers), so quorum is enforceable.
-        let retiring_degraded_with_healthy_peer = FollowerRetireAssessmentV3 {
-            target_registered: true,
-            target_healthy_and_caught_up: false,
-            other_caught_up_healthy_followers: 1,
-            total_caught_up_healthy_followers: 1,
-        };
+        // A deposed primary: both voters acknowledged long ago, then silence.
+        // Both are positively dead, which must not open an unleased path.
+        let deposed = RetireGateFixture::open("d09-retire-expired-lease", 1);
+        for voter in [deposed.voter_a, deposed.voter_b] {
+            assert!(
+                deposed
+                    .lease
+                    .record_voter_acknowledgement(voter, deposed.observing_since)
+            );
+        }
+        assert!(deposed.lease.check_or_fence(deposed.observing_since));
+        assert_eq!(
+            deposed
+                .service
+                .retire_follower_gate(deposed.voter_a, deposed.now),
+            RetireFollowerGate::Refused
+        );
         assert!(
-            retire_follower_requires_quorum(retiring_degraded_with_healthy_peer, req_one),
-            "retiring degraded follower with live quorum peer must enforce quorum"
+            !deposed.retire_reaches_inner_service(deposed.voter_a).await,
+            "a primary whose lease expired must not retire a follower"
+        );
+        assert!(deposed.lease.is_permanently_fenced());
+
+        // An unregistered target gets no exemption either.
+        let unregistered = riffdb_storage_api::ReplicationSourceHoldIdV1::new([0xEE; 16])
+            .expect("unregistered hold");
+        assert!(
+            !never_leased
+                .retire_reaches_inner_service(unregistered)
+                .await
+        );
+    }
+
+    // req: REP-003, REP-005
+    #[tokio::test]
+    async fn d09_two_healthy_followers_trailing_under_write_load_enforce_lease_and_quorum() {
+        for required_followers in [1, 2] {
+            let fixture =
+                RetireGateFixture::open("d09-retire-healthy-trailing", required_followers);
+            // Both voters acknowledge (they are alive) but neither is at the tail.
+            for voter in [fixture.voter_a, fixture.voter_b] {
+                assert!(
+                    fixture
+                        .lease
+                        .record_voter_acknowledgement(voter, fixture.now)
+                );
+            }
+            for target in [fixture.voter_a, fixture.voter_b] {
+                assert_eq!(
+                    fixture.service.retire_follower_gate(target, fixture.now),
+                    RetireFollowerGate::AwaitQuorum,
+                    "trailing the tail is not evidence of death"
+                );
+                assert!(fixture.retire_reaches_inner_service(target).await);
+            }
+            // The wait the gate selected is real: no voter has acknowledged the
+            // tail, so it ends in OUTCOME_UNKNOWN instead of a silent success.
+            let error = fixture
+                .service
+                .wait_for_current_changelog_quorum()
+                .await
+                .expect_err("trailing voters have not acknowledged the tail");
+            assert_eq!(error.kind(), riffdb_errors::PublicErrorKind::OutcomeUnknown);
+        }
+    }
+
+    // req: REP-003, REP-005
+    #[tokio::test]
+    async fn d09_dead_target_in_three_node_cluster_retires_without_quorum_deadlock() {
+        // required_followers = 2: with voter A dead the quorum is unreachable,
+        // so waiting for it could never succeed.
+        let fixture = RetireGateFixture::open("d09-retire-dead-target", 2);
+        // B is alive; A has been silent since the tracker began observing.
+        assert!(
+            fixture
+                .lease
+                .record_voter_acknowledgement(fixture.voter_b, fixture.now)
+        );
+        assert_eq!(
+            fixture
+                .service
+                .retire_follower_gate(fixture.voter_a, fixture.now),
+            RetireFollowerGate::SkipQuorumWaitTargetDead
+        );
+        assert!(
+            fixture.retire_reaches_inner_service(fixture.voter_a).await,
+            "the dead follower's retirement must be admitted under the valid lease"
+        );
+        let error = fixture
+            .service
+            .wait_for_current_changelog_quorum()
+            .await
+            .expect_err("the skipped wait is the one that could not have succeeded");
+        assert_eq!(error.kind(), riffdb_errors::PublicErrorKind::OutcomeUnknown);
+
+        // Retiring the live follower B is never exempt, dead peer or not.
+        assert_eq!(
+            fixture
+                .service
+                .retire_follower_gate(fixture.voter_b, fixture.now),
+            RetireFollowerGate::AwaitQuorum
         );
 
-        // 4. 3-node cluster, BOTH followers dead/lagging (even BEFORE retention budget expires!):
-        //    target is not caught up AND 0 other caught-up healthy followers remain -> bypass so
-        //    operator can retire dead follower and break quorum deadlock immediately.
-        let both_dead_or_lagging = FollowerRetireAssessmentV3 {
-            target_registered: true,
-            target_healthy_and_caught_up: false,
-            other_caught_up_healthy_followers: 0,
-            total_caught_up_healthy_followers: 0,
-        };
+        // required_followers = 1: live B can still satisfy the quorum without
+        // A, so the dead target's retirement waits for it like any other write.
+        let reachable = RetireGateFixture::open("d09-retire-dead-target-k1", 1);
         assert!(
-            !retire_follower_requires_quorum(both_dead_or_lagging, req_one),
-            "retiring dead/lagging follower when quorum is unreachable must bypass deadlock"
+            reachable
+                .lease
+                .record_voter_acknowledgement(reachable.voter_b, reachable.now)
+        );
+        assert_eq!(
+            reachable
+                .service
+                .retire_follower_gate(reachable.voter_a, reachable.now),
+            RetireFollowerGate::AwaitQuorum
         );
 
-        // 5. Unregistered/replayed target with no caught-up healthy followers -> bypass; with live
-        //    caught-up follower -> enforce quorum.
-        assert!(!retire_follower_requires_quorum(
-            FollowerRetireAssessmentV3 {
-                target_registered: false,
-                target_healthy_and_caught_up: false,
-                other_caught_up_healthy_followers: 0,
-                total_caught_up_healthy_followers: 0,
-            },
-            req_one
-        ));
-        assert!(retire_follower_requires_quorum(
-            FollowerRetireAssessmentV3 {
-                target_registered: false,
-                target_healthy_and_caught_up: false,
-                other_caught_up_healthy_followers: 1,
-                total_caught_up_healthy_followers: 1,
-            },
-            req_one
-        ));
+        // Silence shorter than the dead-voter window is not evidence of death.
+        let recent = RetireGateFixture::open("d09-retire-recently-silent", 2);
+        let just_inside = recent.now
+            - RETIRE_GATE_LEASE * crate::replication_source::lease::DEAD_VOTER_LEASE_MULTIPLE
+            + Duration::from_millis(1);
+        assert!(
+            recent
+                .lease
+                .record_voter_acknowledgement(recent.voter_a, just_inside)
+        );
+        assert!(
+            recent
+                .lease
+                .record_voter_acknowledgement(recent.voter_b, recent.now)
+        );
+        assert_eq!(
+            recent
+                .service
+                .retire_follower_gate(recent.voter_a, recent.now),
+            RetireFollowerGate::AwaitQuorum
+        );
     }
 
     // req: REP-003, REP-005
     #[test]
-    fn d09_real_storage_assessment_tracks_target_health_and_caught_up_peers() {
-        use riffdb_storage_api::{
-            ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
-        };
+    fn d09_retire_assessment_counts_registered_peers_of_the_supplied_voters() {
+        let fixture = RetireGateFixture::open("d09-retire-assessment", 1);
+        let shared = fixture.real.storage.shared_read_ports();
+        let (a, b) = (fixture.voter_a, fixture.voter_b);
 
-        let real = crate::real_storage_support::RealStorage::open("d09-retire-assessment");
-        let shared = real.storage.shared_read_ports();
-        let initial_progress = shared
-            .observe_replication_source_progress_v3()
-            .expect("observe initial source progress");
-        let initial_history = initial_progress.history();
-        let lineage = initial_history.lineage();
-        let req_one = std::num::NonZeroU32::new(1).expect("nonzero");
+        let all = shared
+            .observe_follower_retire_assessment_for_voters_v3(None, a)
+            .expect("observe assessment");
+        assert!(all.target_registered);
+        assert_eq!(all.other_registered_followers, 1);
 
-        let hold_a = ReplicationSourceHoldIdV1::new([0xA1; 16]).expect("hold a");
-        let hold_b = ReplicationSourceHoldIdV1::new([0xB2; 16]).expect("hold b");
-        assert!(
-            shared
-                .register_replication_source_hold_v3(ReplicationSourceHoldV1::new(
-                    hold_a,
-                    ReplicationSourceHoldKindV1::FollowerAcknowledgement,
-                    lineage,
-                    initial_history.tail(),
-                ))
-                .expect("register hold a")
-        );
-        assert!(
-            shared
-                .register_replication_source_hold_v3(ReplicationSourceHoldV1::new(
-                    hold_b,
-                    ReplicationSourceHoldKindV1::FollowerAcknowledgement,
-                    lineage,
-                    initial_history.tail(),
-                ))
-                .expect("register hold b")
-        );
+        // The target is never its own peer, and a peer outside the supplied
+        // voter set is not counted.
+        let only_target = shared
+            .observe_follower_retire_assessment_for_voters_v3(Some(&[a]), a)
+            .expect("observe filtered assessment");
+        assert_eq!(only_target.other_registered_followers, 0);
+        let with_peer = shared
+            .observe_follower_retire_assessment_for_voters_v3(Some(&[b]), a)
+            .expect("observe peer assessment");
+        assert_eq!(with_peer.other_registered_followers, 1);
 
-        let assess_a = shared
-            .observe_follower_retire_assessment_for_voters_v3(None, hold_a)
-            .expect("observe assessment for caught-up hold_a");
-        assert!(assess_a.target_registered);
-        assert!(assess_a.target_healthy_and_caught_up);
-        assert_eq!(assess_a.other_caught_up_healthy_followers, 1);
-        assert_eq!(assess_a.total_caught_up_healthy_followers, 2);
-        assert!(retire_follower_requires_quorum(assess_a, req_one));
-
-        // Voter filter restricting quorum voters to `[hold_a]` excludes `hold_b`
-        // from `other_caught_up_healthy_followers`, yet retiring healthy `hold_a`
-        // STILL enforces lease and quorum.
-        let assess_a_filtered = shared
-            .observe_follower_retire_assessment_for_voters_v3(Some(&[hold_a]), hold_a)
-            .expect("observe voter-filtered assessment");
-        assert!(assess_a_filtered.target_healthy_and_caught_up);
-        assert_eq!(assess_a_filtered.other_caught_up_healthy_followers, 0);
-        assert!(
-            retire_follower_requires_quorum(assess_a_filtered, req_one),
-            "retiring a healthy caught-up follower must enforce lease + quorum even when 0 other voters exist"
-        );
+        let unknown =
+            riffdb_storage_api::ReplicationSourceHoldIdV1::new([0xEE; 16]).expect("unknown hold");
+        let absent = shared
+            .observe_follower_retire_assessment_for_voters_v3(None, unknown)
+            .expect("observe absent target");
+        assert!(!absent.target_registered);
+        assert_eq!(absent.other_registered_followers, 2);
     }
 }

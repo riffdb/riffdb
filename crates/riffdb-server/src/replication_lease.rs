@@ -14,6 +14,12 @@ use crate::runtime_support::RuntimeStopReason;
 /// Deterministic priority step per voter index so higher-priority voters bid first.
 pub(crate) const ELECTION_RANK_STEP: Duration = Duration::from_millis(50);
 
+/// Lease periods of acknowledgement silence after which a voter is presumed
+/// dead for follower retirement (`D-09`). A live voter acknowledges at least
+/// every third of a lease period, so this is nine consecutive missed
+/// acknowledgements and twice the smallest admissible election timeout.
+pub(crate) const DEAD_VOTER_LEASE_MULTIPLE: u32 = 3;
+
 /// Monotonic primary quorum lease phase (`ADR-0358`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrimaryLeasePhase {
@@ -47,6 +53,10 @@ pub(crate) struct PrimaryQuorumLeaseTracker {
     voters: Vec<ReplicationSourceHoldIdV1>,
     required_voters: usize,
     lease_duration: Duration,
+    /// Monotonic instant this tracker began observing acknowledgements. Silence
+    /// is only ever measured from here, never from before the process could
+    /// have heard a voter.
+    observing_since: Instant,
     state: Mutex<PrimaryLeaseState>,
     routing: RuntimeRoutingState,
     coordinator_fence: Option<riffdb_commit::CoordinatorFenceHandle>,
@@ -79,7 +89,7 @@ impl PrimaryQuorumLeaseTracker {
         election_timeout: Duration,
         routing: RuntimeRoutingState,
         coordinator_fence: Option<riffdb_commit::CoordinatorFenceHandle>,
-        _started_at: Instant,
+        started_at: Instant,
     ) -> Option<Arc<Self>> {
         if voters.is_empty()
             || voters.len() > riffdb_types::MAX_REPLICATION_VOTERS_V1
@@ -100,6 +110,7 @@ impl PrimaryQuorumLeaseTracker {
             voters,
             required_voters,
             lease_duration,
+            observing_since: started_at,
             state: Mutex::new(PrimaryLeaseState {
                 phase: PrimaryLeasePhase::AwaitingInitialLease,
                 last_voter_ack: BTreeMap::new(),
@@ -140,6 +151,38 @@ impl PrimaryQuorumLeaseTracker {
                 })
             })
             .count()
+    }
+
+    /// Returns the configured voters for which this primary holds positive
+    /// evidence of death at `now`: no authenticated acknowledgement for
+    /// `DEAD_VOTER_LEASE_MULTIPLE` lease periods, measured on the same
+    /// monotonic clock as the lease and never from before this tracker began
+    /// observing. A voter that merely trails the changelog tail keeps
+    /// acknowledging and is never listed.
+    ///
+    /// Returns `None` when no judgement is available (poisoned state); callers
+    /// must then treat every voter as possibly alive.
+    pub(crate) fn voters_presumed_dead(
+        &self,
+        now: Instant,
+    ) -> Option<Vec<ReplicationSourceHoldIdV1>> {
+        let silence_limit = self
+            .lease_duration
+            .saturating_mul(DEAD_VOTER_LEASE_MULTIPLE);
+        let state = self.state.lock().ok()?;
+        Some(
+            self.voters
+                .iter()
+                .copied()
+                .filter(|voter| {
+                    let last_heard = state
+                        .last_voter_ack
+                        .get(voter)
+                        .map_or(self.observing_since, |&ack| ack.max(self.observing_since));
+                    now.saturating_duration_since(last_heard) >= silence_limit
+                })
+                .collect(),
+        )
     }
 
     /// Records an authenticated durable voter acknowledgement at `at` if the

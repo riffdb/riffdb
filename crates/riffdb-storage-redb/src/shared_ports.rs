@@ -330,8 +330,9 @@ impl RedbSharedPorts {
         crate::changelog_v3_cursor::progress::observe_for_voters(&access, voters)
     }
 
-    /// Observes per-target follower health and remaining caught-up voter count
-    /// in a single composite read for quorum-aware retirement gating (`D-09`).
+    /// Observes whether the target follower is registered and how many other
+    /// registered followers of `voters` remain, in a single composite read for
+    /// retirement gating (`D-09`).
     pub fn observe_follower_retire_assessment_for_voters_v3(
         &self,
         voters: Option<&[riffdb_storage_api::ReplicationSourceHoldIdV1]>,
