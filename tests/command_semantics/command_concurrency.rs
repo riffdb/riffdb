@@ -2313,10 +2313,20 @@ fn cancelled_peer_in_grouped_batch_commits_survivor_without_stopping_coordinator
         }
     }
 
+    #[derive(Debug)]
+    #[expect(dead_code, reason = "fields rendered via Debug on assertion failure")]
+    struct PartitionObservation {
+        selected: u16,
+        completion_groups: u16,
+        conflict_key_splits: u16,
+        exact_access_splits: u16,
+        commutative_shared_groups: u16,
+    }
+
     #[derive(Default)]
     struct SharedGroupTelemetry {
         commutative_shared_groups: AtomicU64,
-        partitions: std::sync::Mutex<Vec<(u16, u16, u16, u16, u16)>>,
+        partitions: std::sync::Mutex<Vec<PartitionObservation>>,
     }
 
     impl riffdb_commit::CommitTelemetry for SharedGroupTelemetry {
@@ -2329,13 +2339,16 @@ fn cancelled_peer_in_grouped_batch_commits_survivor_without_stopping_coordinator
                 commutative_shared_groups,
             } = event
             {
-                self.partitions.lock().expect("partitions lock").push((
-                    selected,
-                    completion_groups,
-                    conflict_key_splits,
-                    exact_access_splits,
-                    commutative_shared_groups,
-                ));
+                self.partitions
+                    .lock()
+                    .expect("partitions lock")
+                    .push(PartitionObservation {
+                        selected,
+                        completion_groups,
+                        conflict_key_splits,
+                        exact_access_splits,
+                        commutative_shared_groups,
+                    });
                 self.commutative_shared_groups
                     .fetch_add(u64::from(commutative_shared_groups), Ordering::SeqCst);
             }

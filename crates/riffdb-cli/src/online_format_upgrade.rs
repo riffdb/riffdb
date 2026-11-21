@@ -2920,14 +2920,14 @@ async fn try_resume_interrupted_online_upgrade_swap(
                         "failed to stop --predecessor-pid cleanly before resuming interrupted swap journal",
                     ));
                 }
-            } else if let Some(scope) = predecessor_systemd {
-                if stop_predecessor_systemd_unit(scope).await.is_err() {
-                    return Some(local_error(
-                        identity,
-                        "predecessor_stop_failed",
-                        "failed to stop systemd riffdbd.service cleanly before resuming interrupted swap journal",
-                    ));
-                }
+            } else if let Some(scope) = predecessor_systemd
+                && stop_predecessor_systemd_unit(scope).await.is_err()
+            {
+                return Some(local_error(
+                    identity,
+                    "predecessor_stop_failed",
+                    "failed to stop systemd riffdbd.service cleanly before resuming interrupted swap journal",
+                ));
             }
             let retained_db_path = journal.retained_dir.join(db_file_name_str);
             match predecessor_database_lock_is_contended(
