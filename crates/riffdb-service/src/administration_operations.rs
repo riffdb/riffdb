@@ -511,6 +511,21 @@ async fn create_capability_normal(
         .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     service.classify_intrinsic_prestart(&context, OPERATION, targets.clone())?;
 
+    // The `saga:` principal namespace is reserved for compiler-derived
+    // delegated saga actors (`ADR-0378`): a capability named in it could
+    // commit under a saga step's idempotency identity.
+    if riffdb_types::is_saga_delegated_actor_namespace(request.requested().principal_id()) {
+        let failure = root_validation(ValidationCode::InvalidValue).into();
+        return Err(finish_create_capability_prestart_failure(
+            &service,
+            &context,
+            targets,
+            ServiceAuditPhaseV1::Failed,
+            failure,
+        )
+        .await);
+    }
+
     if matches!(
         request.requested().grant().partition_scope(),
         PartitionScopeV1::Explicit(_)
@@ -706,6 +721,8 @@ async fn create_capability_bootstrap(
             request.requested().grant().partition_scope(),
             PartitionScopeV1::Explicit(_)
         )
+        // Reserved for delegated saga actors (`ADR-0378`).
+        || riffdb_types::is_saga_delegated_actor_namespace(request.requested().principal_id())
     {
         return Err(root_validation(ValidationCode::InvalidValue).into());
     }

@@ -95,6 +95,19 @@ logging](configuration.md#server-operational-logging).
   delivery (`kind = "http_webhook"`) require verified `https://` or literal
   loopback `http://` endpoints; remote cleartext HTTP is rejected at
   configuration parse time (`NET-002`).
+- Principal identifiers that begin with `saga:` are reserved. RiffDB derives
+  the identity each saga executes its steps under as
+  `saga:<lineage>:<saga>:<role>`, so `riffdb capability bootstrap` and
+  `riffdb capability create` refuse a `principal_id` with that prefix as a
+  validation error. A bootstrap attempt that fails, for this or any other
+  reason, stops the daemon accepting requests until it is restarted. A
+  capability stored under such a name before the reservation no longer
+  authenticates on any transport: the credential is rejected as
+  unauthenticated, the daemon starts normally, and the
+  `reserved_principal_namespace` authentication rejection is counted once for
+  each such capability in a process. `riffdb capability list` shows each
+  capability's principal; revoke the affected one and issue a replacement
+  under another name.
 - A TCP or HTTP/2 proxy may forward verified TLS, but forwarded identity,
   tenant, database, principal, and authorization assertions are ignored. The
   normal RiffDB bearer credential and database selector remain mandatory.

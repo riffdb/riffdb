@@ -951,6 +951,7 @@ const fn authentication_rejection_tag(reason: AuthenticationRejection) -> u8 {
         AuthenticationRejection::InactiveCapability => 3,
         AuthenticationRejection::BoundaryMismatch => 4,
         AuthenticationRejection::OutsideValidityInterval => 5,
+        AuthenticationRejection::ReservedPrincipalNamespace => 6,
     }
 }
 

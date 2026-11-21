@@ -16,7 +16,7 @@ use crate::{
 
 const SERVICE_OPERATION_COUNT: usize = ServiceOperationV1::ALL.len();
 const SERVICE_TERMINAL_COUNT: usize = ServiceTerminalClass::ALL.len();
-const AUTH_REJECTION_COUNT: usize = 5;
+const AUTH_REJECTION_COUNT: usize = 6;
 const AUTH_DEFECT_COUNT: usize = 5;
 const POLICY_CODE_COUNT: usize = AuthorizationDenial::ALL.len();
 const POLICY_DEFECT_COUNT: usize = 2;
@@ -1494,6 +1494,7 @@ const fn authentication_rejection_index(reason: AuthenticationRejection) -> usiz
         AuthenticationRejection::InactiveCapability => 2,
         AuthenticationRejection::BoundaryMismatch => 3,
         AuthenticationRejection::OutsideValidityInterval => 4,
+        AuthenticationRejection::ReservedPrincipalNamespace => 5,
     }
 }
 
@@ -1550,6 +1551,7 @@ fn authentication_rejections() -> impl Iterator<Item = AuthenticationRejection> 
         AuthenticationRejection::InactiveCapability,
         AuthenticationRejection::BoundaryMismatch,
         AuthenticationRejection::OutsideValidityInterval,
+        AuthenticationRejection::ReservedPrincipalNamespace,
     ]
     .into_iter()
 }
@@ -1723,6 +1725,7 @@ const fn authentication_rejection_label(reason: AuthenticationRejection) -> Metr
             AuthenticationRejection::InactiveCapability => "inactive_capability",
             AuthenticationRejection::BoundaryMismatch => "boundary_mismatch",
             AuthenticationRejection::OutsideValidityInterval => "outside_validity_interval",
+            AuthenticationRejection::ReservedPrincipalNamespace => "reserved_principal_namespace",
         },
     }
 }

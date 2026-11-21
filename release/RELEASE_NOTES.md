@@ -188,6 +188,13 @@ are not part of the `v0.2.5` artifacts.
   binding owned by another arm or consumed by another decision is refused as
   `RDB-C013` at the write, with the binding's declaration as the related
   span, instead of as `RDB-C023` at the command name.
+- **The `saga:` principal namespace is reserved.** `riffdb capability
+  bootstrap` and `riffdb capability create` refuse a `principal_id` that
+  begins with `saga:` as a validation error. A capability already stored
+  under such a name stops authenticating on gRPC, HTTP/JSON, and MCP after
+  the upgrade; revoke it and issue a replacement under another name. The
+  daemon does not refuse to start and nothing is migrated. See
+  `docs/security.md`.
 
 ## Product Binaries
 

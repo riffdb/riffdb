@@ -1410,6 +1410,19 @@ pub fn is_encoded_saga_instance_v1(bytes: &[u8]) -> bool {
     bytes.starts_with(SAGA_INSTANCE_MAGIC)
 }
 
+/// Principal-identifier prefix reserved for compiler-derived delegated saga
+/// actors (`ADR-0378`). No capability may name a principal under it.
+pub const SAGA_DELEGATED_ACTOR_NAMESPACE_PREFIX: &str = "saga:";
+
+/// Returns whether an actor identity lies in the namespace reserved for
+/// delegated saga actors (`ADR-0378`).
+#[must_use]
+pub fn is_saga_delegated_actor_namespace(actor: &ActorId) -> bool {
+    actor
+        .as_str()
+        .starts_with(SAGA_DELEGATED_ACTOR_NAMESPACE_PREFIX)
+}
+
 /// Formats the deterministic delegated saga actor identity (`saga:<lineage>:<saga_name>:<role>`).
 pub fn format_saga_delegated_actor_id(
     lineage: &ContractLineage,
@@ -1417,7 +1430,7 @@ pub fn format_saga_delegated_actor_id(
     execution_role: &str,
 ) -> Result<ActorId, TextIdError> {
     ActorId::new(format!(
-        "saga:{}:{saga_name}:{execution_role}",
+        "{SAGA_DELEGATED_ACTOR_NAMESPACE_PREFIX}{}:{saga_name}:{execution_role}",
         lineage.as_str()
     ))
 }

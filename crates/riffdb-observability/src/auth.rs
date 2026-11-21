@@ -13,6 +13,9 @@ pub enum AuthenticationRejection {
     BoundaryMismatch,
     /// Authentication time is outside the capability's half-open interval.
     OutsideValidityInterval,
+    /// The capability names a principal in the namespace reserved for
+    /// delegated saga actors (`ADR-0378`).
+    ReservedPrincipalNamespace,
 }
 
 /// Redaction-safe internal defect retained only by trusted telemetry.

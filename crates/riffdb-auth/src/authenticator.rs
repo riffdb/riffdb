@@ -551,6 +551,18 @@ where
                 ));
             return Err(AuthenticationFailure::CapabilityRevoked);
         }
+        // The `saga:` principal namespace belongs to delegated saga actors
+        // (`ADR-0378`). A capability stored under it before the reservation
+        // never authenticates; it must be revoked and re-issued by name.
+        if riffdb_types::is_saga_delegated_actor_namespace(record.principal_id()) {
+            if first_reserved_namespace_report(record.capability_id()) {
+                self.telemetry
+                    .record(AuthenticationTelemetryEvent::Rejected(
+                        AuthenticationRejection::ReservedPrincipalNamespace,
+                    ));
+            }
+            return Err(AuthenticationFailure::Unauthenticated);
+        }
         if record.database_id() != context.database_id
             || record.environment() != &context.environment
             || !record.audiences().contains(&context.audience)
@@ -582,6 +594,21 @@ where
             authenticated_at,
         })
     }
+}
+
+/// Most reserved-namespace capabilities reported by one process. Further ones
+/// are still denied; only their report is dropped.
+const MAX_REPORTED_RESERVED_NAMESPACE_CAPABILITIES: usize = 256;
+
+/// Returns whether this process has not yet reported the capability as named
+/// in the reserved saga principal namespace, recording that it now has.
+fn first_reserved_namespace_report(capability_id: CapabilityId) -> bool {
+    static REPORTED: std::sync::Mutex<std::collections::BTreeSet<CapabilityId>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut reported = REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reported.len() < MAX_REPORTED_RESERVED_NAMESPACE_CAPABILITIES && reported.insert(capability_id)
 }
 
 fn reject<T: AuthenticationTelemetry + ?Sized>(
@@ -748,6 +775,24 @@ mod tests {
         environment: Environment,
         audiences: Vec<Audience>,
     ) -> StoredCapabilityRecordV1 {
+        active_record_for(
+            capability_id(),
+            "test-principal",
+            token_digest,
+            database,
+            environment,
+            audiences,
+        )
+    }
+
+    fn active_record_for(
+        capability_id: CapabilityId,
+        principal_id: &str,
+        token_digest: CapabilityTokenDigest,
+        database: DatabaseId,
+        environment: Environment,
+        audiences: Vec<Audience>,
+    ) -> StoredCapabilityRecordV1 {
         let permissions = CapabilityPermissionsV1::new(Vec::<CapabilityPermissionV1>::new())
             .expect("empty permission set");
         let grant = CapabilityGrantV1::new(
@@ -762,7 +807,7 @@ mod tests {
         let requested = CapabilityRequestedRecordV1::new(
             database,
             environment,
-            ActorId::new("test-principal").expect("actor ID"),
+            ActorId::new(principal_id).expect("actor ID"),
             ActorKind::Agent,
             NonZeroU32::new(100).expect("duration"),
             audiences,
@@ -770,7 +815,7 @@ mod tests {
         )
         .expect("requested record");
         StoredCapabilityRecordV1::active(
-            capability_id(),
+            capability_id,
             token_digest,
             requested,
             timestamp(100),
@@ -831,6 +876,58 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].len(), 2);
         assert_eq!(calls[0][1], digest_for_key(&keys, 1));
+    }
+
+    // req: SEC-001
+    #[test]
+    fn stored_capability_in_the_saga_principal_namespace_never_authenticates() {
+        let keys = key_provider();
+        // The report is deduplicated per process, so this capability identity
+        // is used by no other test.
+        let reserved_capability =
+            CapabilityId::from_bytes(uuid_bytes(0x2a)).expect("UUIDv7 capability ID");
+        let record = active_record_for(
+            reserved_capability,
+            "saga:Lineage:PlaceOrder:CheckoutService",
+            digest_for_key(&keys, 0),
+            database_id(),
+            environment(),
+            vec![audience()],
+        );
+        let reader = FakeReader::new(Ok(CapabilityLookupResult::Found(Box::new(record))));
+        let clock = SequenceClock::new(Vec::new());
+        let telemetry = RecordingTelemetry::default();
+        let authenticator = CapabilityAuthenticator::new(&reader, &keys, &clock, &telemetry);
+        for _ in 0..3 {
+            assert_eq!(
+                authenticator.authenticate(OpaqueCredential::new(TOKEN), &context()),
+                Err(AuthenticationFailure::Unauthenticated),
+                "an otherwise valid capability named in the saga namespace is denied"
+            );
+        }
+        assert_eq!(
+            telemetry.events(),
+            vec![AuthenticationTelemetryEvent::Rejected(
+                AuthenticationRejection::ReservedPrincipalNamespace
+            )],
+            "the reserved-namespace capability is reported once per process"
+        );
+        // A principal that merely contains the prefix elsewhere is ordinary.
+        let ordinary = active_record_for(
+            capability_id(),
+            "not-saga:Lineage",
+            digest_for_key(&keys, 0),
+            database_id(),
+            environment(),
+            vec![audience()],
+        );
+        let reader = FakeReader::new(Ok(CapabilityLookupResult::Found(Box::new(ordinary))));
+        let clock = SequenceClock::new(vec![Ok(timestamp(100))]);
+        let telemetry = RecordingTelemetry::default();
+        CapabilityAuthenticator::new(&reader, &keys, &clock, &telemetry)
+            .authenticate(OpaqueCredential::new(TOKEN), &context())
+            .expect("a principal outside the reserved namespace authenticates");
+        assert!(telemetry.events().is_empty());
     }
 
     #[test]

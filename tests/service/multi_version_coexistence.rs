@@ -35,6 +35,7 @@ mod support;
 mod saga_step_barrier;
 
 mod saga_authority_boundary;
+mod saga_namespace_boundary;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1519,6 +1520,9 @@ async fn run_multi_version_coexistence() -> TestResult<()> {
     // step), so it keeps `retire-before` refused for good. Its proofs run in
     // their own database; the full version lifecycle runs in a second one.
     // Saga resume and cancel authority rules run against their own database too.
+    saga_namespace_boundary::saga_namespace_principal_is_refused_at_capability_creation_and_authentication()
+        .await?;
+    eprintln!("[multi_version_coexistence] saga principal namespace scenarios passed");
     let saga_authority = TestWorkspace::new("coex-saga-authority")?;
     saga_authority_boundary::run_saga_authority_boundary(&saga_authority).await?;
     eprintln!("[multi_version_coexistence] saga authority boundary scenarios passed");
