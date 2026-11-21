@@ -287,6 +287,33 @@ cancelled or resumed. Both operations return the same retained failure and
 step ledger. The compensating command has a fixed idempotency identity, which
 resolves to its recorded outcome.
 
+**Resume.** `resume_saga` restarts a parked saga (`BlockedAuthority` or
+`BlockedRetryable`). On a saga that is running it is authorised, returns the
+current state, and changes nothing: it does not interrupt the worker executing
+the saga. Which capability the saga runs under afterwards follows one rule:
+
+- The capability the saga already retains may always resume it.
+- A different capability may resume it only if its grant is no wider than the
+  retained one in every dimension (scopes, permissions, field visibility, row
+  policy, export, re-import and vector-inspection grants, scan bound, approval
+  requirements) and it has the same actor kind and audience. A wider
+  capability is denied with `AuthorizationDenied`, whatever the saga's state.
+  Sharing a principal id with the saga's owner grants nothing.
+- A different, no-wider capability becomes the saga's retained authority only
+  when the saga is `BlockedAuthority`. Expiry is not compared, so a renewed
+  capability can take over from an expired one; every step still checks that
+  the retained capability is currently valid.
+
+**Cancel.** `cancel_saga` requests reverse compensation. A saga with committed
+effectful steps ends `Compensated`, not `AbortedClean`, once each has been
+compensated; `AbortedClean` means no effectful step had committed. When the saga
+is `BlockedAuthority` with a forward step pending, cancel first reads that
+step's durable outcome. If the step committed, it is recorded and compensated
+with the others. If no outcome exists, the pending step is dropped. If the
+outcome cannot be determined yet, cancel changes nothing and returns a
+retryable error (`StorageUnavailable`, or the request's own deadline or
+cancellation); retry it.
+
 Wait windows are bounded (`<= 30,000 ms`). If a saga is still running when the
 wait window elapses—or if a client disconnects—the saga continues executing
 durably in the background and returns its current status handle (`RunningForward`
