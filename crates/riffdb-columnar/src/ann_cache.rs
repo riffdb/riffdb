@@ -17,6 +17,17 @@ const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 const MAX_READY_GRAPHS: usize = 16;
 const MAX_PENDING_GRAPHS: usize = 4;
+/// Stack of the one builder thread a population may occupy.
+const BUILDER_STACK_BYTES: usize = 256 * 1024;
+/// The population and graph owners with their `Arc` counters.
+const RETAINED_HEADER_BYTES: usize =
+    size_of::<Population>() + size_of::<CachedGraph>() + 4 * size_of::<usize>();
+/// Per-row headers beside the owned key and component bytes: the cloned
+/// `(key, version)` and vector headers, and the builder's borrowed vector
+/// slice entry.
+const ROW_HEADER_BYTES: usize = size_of::<(PrimaryKeyBytes, EntityVersion)>()
+    + size_of::<CanonicalVector>()
+    + size_of::<&CanonicalVector>();
 static MEMORY_USED: AtomicUsize = AtomicUsize::new(0);
 
 struct Reservation(usize);
@@ -146,20 +157,26 @@ impl Population {
         {
             return None;
         }
-        // P-13: HNSW uses degree 16 (32 on layer 0) and up to 9 levels. Reserve
-        // a monotonic 384 B/node (sized for degree-16 neighbor lists plus
-        // per-node capacity rounding) plus a fixed 320 KiB builder stack and
-        // bookkeeping overhead so memory reservations never drop at a cliff.
-        const NODE_OVERHEAD_BYTES: usize = 384;
-        let mut bytes = 320_usize.checked_mul(1024)?;
-        bytes = bytes
+        // P-13: reserve a true upper bound of what this population and its
+        // graph allocate, derived from the types rather than a per-node guess.
+        // The graph keeps at most 16 neighbours per node on every layer
+        // (layer 0 included) with list capacity bounded at 17, and a node
+        // occupies one to nine layers as a pure function of its index, so the
+        // graph term is exact in the layer count and strictly increasing in
+        // the row count. Every other term is a sum of per-row sizes, so the
+        // reservation never drops as a population grows.
+        let rows = view.vectors.len();
+        let mut bytes = BUILDER_STACK_BYTES
+            .checked_add(RETAINED_HEADER_BYTES)?
             .checked_add(view.context.len())?
-            .checked_add(view.org.len())?;
+            .checked_add(view.org.len())?
+            .checked_add(PartitionedHnswIndex::retained_bytes_upper_bound(rows)?)?
+            .checked_add(PartitionedHnswIndex::build_scratch_bytes_upper_bound(rows)?)?
+            .checked_add(rows.checked_mul(ROW_HEADER_BYTES)?)?;
         for ((key, _), vector) in view.rows.iter().zip(view.vectors) {
             bytes = bytes
-                .checked_add(NODE_OVERHEAD_BYTES)?
                 .checked_add(key.as_bytes().len())?
-                .checked_add(vector.components().len().checked_mul(4)?)?;
+                .checked_add(vector.components().len().checked_mul(size_of::<f32>())?)?;
         }
         let reservation = Reservation::acquire(bytes)?;
         Some(Arc::new(Self {
@@ -334,7 +351,7 @@ impl NearestGraphCache {
         let owner = Arc::downgrade(&self.shared);
         let spawned = std::thread::Builder::new()
             .name("riffdb-ann-build".into())
-            .stack_size(256 * 1024)
+            .stack_size(BUILDER_STACK_BYTES)
             .spawn(move || build_loop(owner, population));
         if spawned.is_err() {
             state.active = None;
@@ -636,5 +653,76 @@ mod tests {
             pop_500._reservation.0,
             pop_501._reservation.0
         );
+    }
+
+    fn measured_population_bytes(population: &Population) -> usize {
+        // Owned key and component buffers are exact clones, so their length is
+        // their capacity.
+        size_of::<Population>()
+            + population.context.capacity()
+            + population.org.capacity()
+            + population.rows.capacity() * size_of::<(PrimaryKeyBytes, EntityVersion)>()
+            + population
+                .rows
+                .iter()
+                .map(|(key, _)| key.0.capacity())
+                .sum::<usize>()
+            + population.vectors.capacity() * size_of::<CanonicalVector>()
+            + population
+                .vectors
+                .iter()
+                .map(|vector| size_of_val(vector.components()))
+                .sum::<usize>()
+    }
+
+    #[test]
+    fn p13_reservation_bounds_measured_graph_and_row_header_bytes() {
+        // Sizes straddle the first saturated neighbour lists, the large-shard
+        // construction threshold, and the shard split.
+        for rows in [1_usize, 2, 17, 18, 500, 501, 2_049, 6_000, 66_000] {
+            let mut seed = 0x2545_f491_4f6c_dd1d_u64 ^ rows as u64;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 40) as f32 / 16_777_216.0 + 0.001
+            };
+            let keys: Vec<_> = (0..rows)
+                .map(|row| PrimaryKeyBytes::from_entity_key_bytes((row as u64).to_be_bytes()))
+                .collect();
+            let vectors: Vec<_> = (0..rows)
+                .map(|_| CanonicalVector::new(vec![next(), next(), next()]).unwrap())
+                .collect();
+            let row_refs: Vec<_> = keys
+                .iter()
+                .map(|key| (key, EntityVersion::first()))
+                .collect();
+            let vector_refs: Vec<_> = vectors.iter().collect();
+            let population = Population::retain(
+                &PopulationView {
+                    context: b"ctx",
+                    org: b"org",
+                    field: FieldId::new(1).unwrap(),
+                    metric: DistanceMetric::Euclidean,
+                    rows: &row_refs,
+                    vectors: &vector_refs,
+                },
+                [3; 32],
+            )
+            .expect("retain");
+            // The builder's own view of the retained vectors, as in `build_loop_inner`.
+            let build_refs = population.vectors.iter().collect::<Vec<_>>();
+            let index = PartitionedHnswIndex::build(&build_refs, population.metric).unwrap();
+            let graph_bytes = index.retained_bytes();
+            let measured = graph_bytes
+                + measured_population_bytes(&population)
+                + build_refs.capacity() * size_of::<&CanonicalVector>()
+                + size_of::<CachedGraph>();
+            let reserved = population._reservation.0;
+            assert!(
+                measured <= reserved,
+                "{rows} rows: measured {measured} B (graph {graph_bytes} B) exceeds the {reserved} B reservation"
+            );
+        }
     }
 }

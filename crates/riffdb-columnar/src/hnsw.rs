@@ -15,6 +15,11 @@ use crate::nearest::{NearestError, ScoredCandidate, compute_distance};
 
 const MAX_LEVEL: usize = 8;
 const MAX_NEIGHBORS: usize = 16;
+/// Largest capacity any neighbour list ever holds: a full list plus the one
+/// back-edge that triggers pruning. Lists grow only through
+/// [`push_neighbor`] and are pruned in place, so this bounds both the build's
+/// peak and the retained graph.
+const MAX_NEIGHBOR_CAPACITY: usize = MAX_NEIGHBORS + 1;
 const EF_CONSTRUCTION: usize = 64;
 const LARGE_SHARD_EF_CONSTRUCTION: usize = 48;
 const MAX_EF_SEARCH: usize = 512;
@@ -167,6 +172,42 @@ impl HnswIndex {
                 .sum::<usize>()
     }
 
+    /// Upper bound on the heap bytes a graph over `rows` vectors holds at any
+    /// point of its build and afterwards.
+    ///
+    /// Derived from the types: the node table is allocated once at `rows`
+    /// entries, each node owns exactly one list header per layer it occupies
+    /// (levels are a pure function of the node index), and no list's capacity
+    /// exceeds [`MAX_NEIGHBOR_CAPACITY`]. Strictly increasing in `rows`.
+    pub(crate) fn retained_bytes_upper_bound(rows: usize) -> Option<usize> {
+        let layer_bytes = size_of::<Vec<usize>>()
+            .checked_add(MAX_NEIGHBOR_CAPACITY.checked_mul(size_of::<usize>())?)?;
+        let mut layers = 0_usize;
+        for node_index in 0..rows {
+            layers = layers.checked_add(deterministic_level(node_index) + 1)?;
+        }
+        rows.checked_mul(size_of::<Node>())?
+            .checked_add(layers.checked_mul(layer_bytes)?)
+    }
+
+    /// Heap bytes this graph holds, measured from buffer capacities.
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Node>()
+            + self
+                .nodes
+                .iter()
+                .map(|node| {
+                    node.neighbors.capacity() * size_of::<Vec<usize>>()
+                        + node
+                            .neighbors
+                            .iter()
+                            .map(|neighbors| neighbors.capacity() * size_of::<usize>())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
     fn insert(
         &mut self,
         node_index: usize,
@@ -205,7 +246,7 @@ impl HnswIndex {
                 .collect::<Vec<_>>();
             self.nodes[node_index].neighbors[layer] = selected.clone();
             for neighbor in selected {
-                self.nodes[neighbor].neighbors[layer].push(node_index);
+                push_neighbor(&mut self.nodes[neighbor].neighbors[layer], node_index);
                 self.prune_neighbors(neighbor, layer, vectors);
             }
             if let Some(best) = candidates.first() {
@@ -222,10 +263,9 @@ impl HnswIndex {
         if self.nodes[node].neighbors[layer].len() <= MAX_NEIGHBORS {
             return;
         }
-        let neighbors = std::mem::take(&mut self.nodes[node].neighbors[layer]);
-        let mut scored = neighbors
-            .into_iter()
-            .map(|index| {
+        let mut scored = self.nodes[node].neighbors[layer]
+            .iter()
+            .map(|&index| {
                 RankedCandidate(ScoredCandidate {
                     index,
                     distance: compute_distance(
@@ -238,10 +278,12 @@ impl HnswIndex {
             .collect::<Vec<_>>();
         scored.sort_unstable();
         scored.truncate(MAX_NEIGHBORS);
-        self.nodes[node].neighbors[layer] = scored
-            .into_iter()
-            .map(|candidate| candidate.0.index)
-            .collect();
+        // Rewrite the list in its own buffer. Collecting the scored candidates
+        // into a new list would reuse their wider allocation and leave twice
+        // the capacity behind every pruned list.
+        let neighbors = &mut self.nodes[node].neighbors[layer];
+        neighbors.clear();
+        neighbors.extend(scored.into_iter().map(|candidate| candidate.0.index));
     }
 
     fn greedy_closest(
@@ -609,6 +651,60 @@ impl PartitionedHnswIndex {
                 .sum::<usize>()
     }
 
+    /// Upper bound on the heap bytes an index over `rows` vectors holds at
+    /// any point of its build and afterwards: every shard's graph plus the
+    /// shard table. Strictly increasing in `rows`; `None` on overflow.
+    pub(crate) fn retained_bytes_upper_bound(rows: usize) -> Option<usize> {
+        let full_shards = rows / MAX_HNSW_SHARD_ROWS;
+        let mut bytes = HnswIndex::retained_bytes_upper_bound(rows % MAX_HNSW_SHARD_ROWS)?;
+        if full_shards != 0 {
+            bytes = bytes.checked_add(
+                HnswIndex::retained_bytes_upper_bound(MAX_HNSW_SHARD_ROWS)?
+                    .checked_mul(full_shards)?,
+            )?;
+        }
+        bytes.checked_add(MAX_HNSW_SEGMENTS_PER_PARTITION.checked_mul(size_of::<(
+            usize,
+            usize,
+            HnswIndex,
+        )>())?)
+    }
+
+    /// Upper bound on the scratch bytes one build over `rows` vectors holds
+    /// beside the graph: the visited marks of the shard under construction
+    /// and the per-insert candidate buffers. Non-decreasing in `rows`.
+    pub(crate) fn build_scratch_bytes_upper_bound(rows: usize) -> Option<usize> {
+        // Per insert and layer: the frontier heap receives the entry plus at
+        // most one candidate per neighbour of each of `EF_CONSTRUCTION`
+        // expansions, the result heap at most `EF_CONSTRUCTION` (and is then
+        // sorted in place); doubling growth at most doubles either. Pruning
+        // scores one over-full list, and selection copies one full list.
+        let frontier = EF_CONSTRUCTION
+            .checked_mul(MAX_NEIGHBORS)?
+            .checked_add(1)?
+            .checked_mul(2)?;
+        let candidates = frontier
+            .checked_add(EF_CONSTRUCTION.checked_mul(2)?)?
+            .checked_add(MAX_NEIGHBOR_CAPACITY)?
+            .checked_mul(size_of::<RankedCandidate>())?;
+        rows.min(MAX_HNSW_SHARD_ROWS)
+            .checked_mul(size_of::<u32>())?
+            .checked_add(candidates)?
+            .checked_add(MAX_NEIGHBORS.checked_mul(size_of::<usize>())?)
+    }
+
+    /// Heap bytes this index holds, measured from buffer capacities.
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.first_shard.retained_bytes()
+            + self.extra_shards.capacity() * size_of::<(usize, usize, HnswIndex)>()
+            + self
+                .extra_shards
+                .iter()
+                .map(|(_, _, shard)| shard.retained_bytes())
+                .sum::<usize>()
+    }
+
     pub(crate) fn search(
         &self,
         query: &CanonicalVector,
@@ -656,6 +752,20 @@ impl PartitionedHnswIndex {
         }
         acc
     }
+}
+
+/// Appends one back-edge, growing the list by doubling but never beyond
+/// [`MAX_NEIGHBOR_CAPACITY`].
+fn push_neighbor(neighbors: &mut Vec<usize>, node_index: usize) {
+    if neighbors.len() == neighbors.capacity() {
+        let target = neighbors
+            .capacity()
+            .saturating_mul(2)
+            .clamp(4, MAX_NEIGHBOR_CAPACITY)
+            .max(neighbors.len() + 1);
+        neighbors.reserve_exact(target - neighbors.len());
+    }
+    neighbors.push(node_index);
 }
 
 fn deterministic_level(index: usize) -> usize {
@@ -849,6 +959,36 @@ mod tests {
             !thresholds.is_satisfied(0, 2, 251),
             "wall-clock age lag breach must reject"
         );
+    }
+
+    #[test]
+    fn neighbor_list_capacity_never_exceeds_the_reserved_bound() {
+        let mut rng = StdRng::seed_from_u64(0x13);
+        for rows in [1_usize, 16, 17, 18, 300, 3_000] {
+            let vectors = (0..rows)
+                .map(|_| random_vector(&mut rng, 4))
+                .collect::<Vec<_>>();
+            let refs = vectors.iter().collect::<Vec<_>>();
+            let index = HnswIndex::build(&refs, DistanceMetric::Euclidean).unwrap();
+            assert_eq!(index.nodes.capacity(), rows);
+            for (node_index, node) in index.nodes.iter().enumerate() {
+                assert_eq!(
+                    node.neighbors.capacity(),
+                    deterministic_level(node_index) + 1
+                );
+                for layer in &node.neighbors {
+                    assert!(layer.len() <= MAX_NEIGHBORS);
+                    assert!(
+                        layer.capacity() <= MAX_NEIGHBOR_CAPACITY,
+                        "{rows} rows: list capacity {} exceeds {MAX_NEIGHBOR_CAPACITY}",
+                        layer.capacity()
+                    );
+                }
+            }
+            let bound = HnswIndex::retained_bytes_upper_bound(rows).unwrap();
+            assert!(index.retained_bytes() <= bound);
+            assert!(bound > HnswIndex::retained_bytes_upper_bound(rows - 1).unwrap());
+        }
     }
 
     #[test]
