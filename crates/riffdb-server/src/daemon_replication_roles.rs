@@ -99,16 +99,19 @@ pub(super) fn prepare_role(
             }) {
                 return Err(DaemonError::MaintenanceDriver);
             }
-            Some(
-                crate::startup::promotion::reconcile_promoted_redb_startup(
-                    &mut owner,
-                    &record,
-                    inputs,
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    profile,
-                )
-                .map_err(DaemonError::Startup)?,
+            let reconciled = crate::startup::promotion::reconcile_promoted_redb_startup(
+                &mut owner,
+                &record,
+                inputs,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                profile,
             )
+            .map_err(DaemonError::Startup)?;
+            // Finishes a discard that a crash cut short after the cutover.
+            crate::startup::promotion::discard_abandoned_follower_migration_stages(
+                owner.configured_database_file(),
+            );
+            Some(reconciled)
         }
         None if needs_reconciliation => {
             if !promotions

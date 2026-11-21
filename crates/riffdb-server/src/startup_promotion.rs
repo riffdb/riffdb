@@ -8,6 +8,49 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// Discards the follower-side stages of contract migrations that a promotion
+/// abandoned, and reports them.
+///
+/// A follower stages an online contract migration beside its store and swaps
+/// the stage in when the primary's cutover arrives. A follower promoted before
+/// that swap becomes a primary on the previous contract: the cutover belongs
+/// to the lineage it left, no frame will ever complete the stage, and follower
+/// startup, which is the only sweep of these files, never runs again. The
+/// caller must hold the store exclusively with no receiver running. A failed
+/// discard is reported in the event and retried by the next promoted startup,
+/// which finds the files again.
+pub(crate) fn discard_abandoned_follower_migration_stages(database: &std::path::Path) {
+    let (Some(parent), Some(file_name)) = (
+        database.parent(),
+        database.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return;
+    };
+    let prefix = format!(".{file_name}.follower-migration-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    // Bounded by the directory listing; one operation owns several sidecars.
+    let operations: std::collections::BTreeSet<String> = entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter_map(|name| {
+            let (operation, _) = name.strip_prefix(&prefix)?.split_once(".stage")?;
+            Some(operation.to_owned())
+        })
+        .collect();
+    if operations.is_empty() {
+        return;
+    }
+    let stages_discarded =
+        riffdb_storage_redb::sweep_orphaned_follower_online_migration_stages(database, &[]).is_ok();
+    crate::operational_logging::emit(
+        crate::operational_logging::OperationalEvent::PromotionAbandonedMigration {
+            operations: operations.len(),
+            stages_discarded,
+        },
+    );
+}
+
 /// Resumes committed authority only. The owner remains exclusively held and no
 /// peer, clock, fresh identifier, or new cutover is selected by this path.
 pub(crate) fn reconcile_promoted_redb_startup(

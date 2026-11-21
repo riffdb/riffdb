@@ -556,6 +556,11 @@ async fn execute(
     })
     .await
     .map_err(|_| Failure::StorageUnavailable)??;
+    // The receiver is drained and the cutover is committed: whatever migration
+    // this follower was still staging belongs to the lineage it just left.
+    crate::startup::promotion::discard_abandoned_follower_migration_stages(
+        database.database_path(),
+    );
     crate::replication_role_state::persist_role_state(
         database.database_path(),
         database.alias(),

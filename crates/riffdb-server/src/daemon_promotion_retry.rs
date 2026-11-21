@@ -329,6 +329,9 @@ pub(super) async fn await_retry(
         };
         match outcome {
             Ok((startup, result)) => {
+                crate::startup::promotion::discard_abandoned_follower_migration_stages(
+                    database.database_path(),
+                );
                 crate::replication_role_state::persist_role_state(
                     database.database_path(),
                     database.alias(),

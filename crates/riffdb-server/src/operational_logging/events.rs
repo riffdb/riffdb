@@ -93,6 +93,12 @@ pub(crate) enum OperationalEvent<'a> {
         site: crate::retention_worker::RetentionRefusalSite,
         kind: riffdb_storage_api::StorageErrorKind,
     },
+    /// A promoted store still held follower stages of contract migrations
+    /// the former primary had not finished replicating.
+    PromotionAbandonedMigration {
+        operations: usize,
+        stages_discarded: bool,
+    },
     Lifecycle(Lifecycle),
     ReloadUnavailable,
     ReloadRejected {
@@ -209,6 +215,12 @@ impl OperationalEvent<'_> {
                 "RDB-LOG-0305",
                 "durable local outbox archive unavailable",
                 Component::Outbox,
+                Level::WARN,
+            ),
+            Self::PromotionAbandonedMigration { .. } => (
+                "RDB-LOG-0306",
+                "promotion abandoned an unfinished contract migration; this primary serves the previous contract until the migration is applied again",
+                Component::Replication,
                 Level::WARN,
             ),
             Self::RetentionRefused { .. } => (
@@ -357,6 +369,12 @@ impl OperationalEvent<'_> {
                     ),
                 };
                 json!({"cause": cause, "fix": fix})
+            }
+            Self::PromotionAbandonedMigration {
+                operations,
+                stages_discarded,
+            } => {
+                json!({"operations": operations, "follower_stages_discarded": stages_discarded, "fix": "apply_the_contract_migration_again_on_this_primary"})
             }
             Self::RetentionRefused { site, kind } => {
                 json!({"diagnostic": crate::retention_worker::format_retention_refusal(*site, *kind)})
