@@ -623,21 +623,29 @@ fn online_upgrade_stage_sigkill_aborts_fast_cleans_up_and_retries_cleanly() -> T
         &fence_cred,
     )?;
 
-    // Build a candidate wrapper that starts real `riffdbd`, waits
-    // deterministically for the `riffdbd-ready-v1` line, emits it, and then
-    // delivers SIGKILL immediately without an arbitrary post-readiness sleep.
+    // Build a candidate that becomes the real `riffdbd` (`exec`), so the
+    // process the command supervises is the daemon itself, as in production.
+    // A wrapper that stayed the supervised child would outlive the daemon it
+    // killed, and the command would then correctly report an unreachable but
+    // still running stage instead of an exited one. The daemon's stdout goes
+    // to a file; a helper waits deterministically for the `riffdbd-ready-v1`
+    // line, relays it, and delivers SIGKILL immediately, without an arbitrary
+    // post-readiness sleep. `$$` in the helper is the pid the daemon took over.
     let ready_log = work.join("stage-ready.log");
     let crashing_candidate = work.join("crashing-riffdbd.sh");
     let script = format!(
         concat!(
             "#!/bin/sh\n",
             "rm -f {ready_log:?}\n",
-            "{riffdbd:?} \"$@\" > {ready_log:?} &\n",
-            "child=$!\n",
-            "while ! grep -q 'riffdbd-ready-v1' {ready_log:?} 2>/dev/null; do sleep 0.01; done\n",
-            "cat {ready_log:?}\n",
-            "kill -KILL \"$child\" 2>/dev/null || true\n",
-            "wait \"$child\"\n",
+            "(\n",
+            "  while ! grep -q 'riffdbd-ready-v1' {ready_log:?}; do\n",
+            "    kill -0 $$ || exit 0\n",
+            "    sleep 0.01\n",
+            "  done\n",
+            "  cat {ready_log:?}\n",
+            "  kill -KILL $$\n",
+            ") 2>/dev/null &\n",
+            "exec {riffdbd:?} \"$@\" > {ready_log:?}\n",
         ),
         ready_log = ready_log,
         riffdbd = bins.riffdbd,
