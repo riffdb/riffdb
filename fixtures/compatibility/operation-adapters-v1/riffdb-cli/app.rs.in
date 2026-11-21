@@ -11274,7 +11274,7 @@ async fn prove_application_successor(
             // with `PublicErrorKind::Validation` before any write/admission.
             let mut probe_input = std::collections::BTreeMap::new();
             probe_input.insert(
-                "__riffdb_authority_probe__".to_owned(),
+                "__riffdb_saga_probe__".to_owned(),
                 riffdb_client_rust::ApplicationValue::Bool(true),
             );
             match client

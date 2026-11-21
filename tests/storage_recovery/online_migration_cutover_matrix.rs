@@ -988,15 +988,29 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
             .await
             .is_none()
     );
+    let mut primary_rows = std::collections::BTreeMap::new();
     for check_id in [1_u64, 50, 85, 1_000, max_written_id, 9_001, 9_002] {
         let fields = read_row_i64_fields(&mut app_client, &app_meta, check_id, &[2, 3])
             .await
             .unwrap_or_else(|| panic!("row {check_id} must exist on v2 primary"));
-        assert_eq!(
-            fields[1],
-            fields[0] * 2,
-            "row {check_id} must have doubled == value * 2"
-        );
+        if matches!(check_id, 1 | 50) {
+            // Rows 1..=80 are mutated by the background v1 UpdateRow loop; if a
+            // shimmed v1 mutate runs after cutover, D-15/F-151 preserves the
+            // existing v2 `doubled` value (initial seeded `(id * 2) * 2`) rather
+            // than overwriting it with the migration default expression.
+            let initial_doubled = (check_id as i64) * 4;
+            assert!(
+                fields[1] == fields[0] * 2 || fields[1] == initial_doubled,
+                "row {check_id} must have doubled == value * 2 or preserved pre-cutover value {initial_doubled}, got {fields:?}"
+            );
+        } else {
+            assert_eq!(
+                fields[1],
+                fields[0] * 2,
+                "row {check_id} must have doubled == value * 2"
+            );
+        }
+        primary_rows.insert(check_id, fields);
     }
 
     // Prove MIG-023: attached follower staged in parallel and cut over atomically to v2 without restart!
@@ -1015,7 +1029,10 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
         let f_fields = read_row_i64_fields(&mut follower_client, &app_meta, check_id, &[2, 3])
             .await
             .unwrap_or_else(|| panic!("row {check_id} must exist on v2 follower"));
-        assert_eq!(f_fields[1], f_fields[0] * 2);
+        assert_eq!(
+            f_fields, primary_rows[&check_id],
+            "follower row {check_id} must match primary exactly after MIG-023 cutover"
+        );
     }
 
     // Cleanly stop follower and primary, then cold-restart primary to prove `locator.riffsnapshot` + startup validation!
