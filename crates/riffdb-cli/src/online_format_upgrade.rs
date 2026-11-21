@@ -2822,6 +2822,8 @@ fn execute_resumable_swap_step(
     let dst_exists = fs::symlink_metadata(dst).is_ok();
     match (src_exists, dst_exists) {
         (true, false) => {
+            #[cfg(test)]
+            swap_rename_observer::notify();
             fs::rename(src, dst)?;
             #[cfg(unix)]
             if let Some((uid, gid)) = original_owner {
@@ -2853,6 +2855,28 @@ fn execute_resumable_swap_step(
         (false, false) => Err(io::Error::other(
             "missing swap file: neither source nor destination file exists",
         )),
+    }
+}
+
+/// Test-only observation point immediately before each swap rename.
+#[cfg(test)]
+mod swap_rename_observer {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OBSERVER: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set(observer: Option<Box<dyn FnMut()>>) {
+        OBSERVER.with(|slot| *slot.borrow_mut() = observer);
+    }
+
+    pub(super) fn notify() {
+        OBSERVER.with(|slot| {
+            if let Some(observer) = slot.borrow_mut().as_mut() {
+                observer();
+            }
+        });
     }
 }
 
@@ -2971,23 +2995,94 @@ fn predecessor_lock_probe_failed_error(identity: CommandIdentity) -> Terminal {
     )
 }
 
+/// Exclusive hold on the maintenance `owner.lock` for the duration of a swap.
+///
+/// Storage refuses to open a store whose backup root's `owner.lock` it cannot
+/// take, and that file is never renamed by the swap, so holding it from the
+/// probe to the last rename and directory sync keeps a supervisor-restarted
+/// daemon from opening the old database files while they are being moved.
+struct SwapOwnerLockGuard {
+    owner_lock: Option<fs::File>,
+}
+
+impl Drop for SwapOwnerLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.owner_lock.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// Outcome of probing one lock candidate.
+enum LockCandidate {
+    Absent,
+    Free(fs::File),
+}
+
+/// Takes a non-blocking exclusive `flock`, the lock storage takes on both the
+/// maintenance `owner.lock` and (as redb's legacy whole-file lock) the database.
+fn try_lock_candidate(path: &Path) -> Result<LockCandidate, PromotedStoreSwapError> {
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LockCandidate::Absent),
+        Err(_) => return Err(PromotedStoreSwapError::LockProbeFailed),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(LockCandidate::Free(file)),
+        Err(fs::TryLockError::WouldBlock) => Err(PromotedStoreSwapError::DatabaseLockHeld),
+        Err(fs::TryLockError::Error(_)) => Err(PromotedStoreSwapError::LockProbeFailed),
+    }
+}
+
 /// F-09/F-49: the single gate every swap path passes before any database file is
 /// renamed. A stopped `--predecessor-pid` or systemd unit proves nothing about a
 /// supervisor-restarted or differently-identified daemon; the lock does.
-fn refuse_swap_while_database_lock_is_held(
+///
+/// The gate refuses when a live process holds the owner lock, the database file,
+/// or the retained predecessor file. It also refuses when it had nothing
+/// authoritative to check: with no `owner.lock` under `primary_backup_root` (for
+/// example because the daemon runs with a different backup root) the database
+/// file itself must have been probed. The database file is legitimately absent
+/// only while a journaled swap is moving files (`MovingPredecessor` after its
+/// first step, `MovingSuccessor` before its first step); it then sits in the
+/// retained directory, and that copy must have been probed instead. With no
+/// journal, or a journal still at `ReceiptsCopied`, an absent database file
+/// fails closed. `Completed` journals never reach the gate.
+fn acquire_swap_owner_lock(
     database_path: &Path,
     primary_backup_root: &Path,
     retained_database_path: &Path,
-) -> Result<(), PromotedStoreSwapError> {
-    match predecessor_database_lock_is_contended(
-        database_path,
-        primary_backup_root,
-        Some(retained_database_path),
-    ) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(PromotedStoreSwapError::DatabaseLockHeld),
-        Err(_) => Err(PromotedStoreSwapError::LockProbeFailed),
+    journal_phase: Option<SwapJournalPhaseV1>,
+) -> Result<SwapOwnerLockGuard, PromotedStoreSwapError> {
+    let owner_lock_path = primary_backup_root.join(".maintenance").join("owner.lock");
+    let owner_lock = match try_lock_candidate(&owner_lock_path)? {
+        LockCandidate::Free(file) => Some(file),
+        LockCandidate::Absent => None,
+    };
+    let guard = SwapOwnerLockGuard { owner_lock };
+    // The database files are about to be renamed, so their locks are released
+    // again; only the owner lock, which stays in place, is kept.
+    let mut probed_database = false;
+    let mut probed_retained = false;
+    for (candidate, probed) in [
+        (database_path, &mut probed_database),
+        (retained_database_path, &mut probed_retained),
+    ] {
+        if let LockCandidate::Free(file) = try_lock_candidate(candidate)? {
+            let _ = file.unlock();
+            *probed = true;
+        }
     }
+    if guard.owner_lock.is_none() && !probed_database {
+        let database_may_be_renamed_away = matches!(
+            journal_phase,
+            Some(SwapJournalPhaseV1::MovingPredecessor | SwapJournalPhaseV1::MovingSuccessor)
+        );
+        if !(database_may_be_renamed_away && probed_retained) {
+            return Err(PromotedStoreSwapError::LockProbeFailed);
+        }
+    }
+    Ok(guard)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3008,10 +3103,18 @@ fn swap_promoted_store_into_place_journaled(
     let probe_database_name = target_db
         .file_name()
         .ok_or_else(|| io::Error::other("invalid database file name"))?;
-    refuse_swap_while_database_lock_is_held(
+    let journal_phase = if journal_path.exists() {
+        Some(read_swap_journal(&journal_path)?.phase)
+    } else {
+        None
+    };
+    // Held until this function returns, i.e. past the last rename and
+    // directory sync performed by `resume_online_upgrade_swap_journal`.
+    let _owner_lock_guard = acquire_swap_owner_lock(
         target_db,
         primary_backups,
         &retained_dir.join(probe_database_name),
+        journal_phase,
     )?;
     #[cfg(unix)]
     let original_owner = {
@@ -3115,33 +3218,6 @@ fn swap_promoted_store_into_place_journaled(
         original_owner,
     )?;
     Ok(())
-}
-
-fn predecessor_database_lock_is_contended(
-    database_path: &Path,
-    primary_backup_root: &Path,
-    retained_database_path: Option<&Path>,
-) -> Result<bool, io::Error> {
-    let maintenance_owner_lock = primary_backup_root.join(".maintenance").join("owner.lock");
-    let mut candidates = vec![maintenance_owner_lock.as_path(), database_path];
-    if let Some(retained) = retained_database_path {
-        candidates.push(retained);
-    }
-    for candidate in candidates {
-        let file = match OpenOptions::new().read(true).write(true).open(candidate) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        match file.try_lock() {
-            Ok(()) => {
-                let _ = file.unlock();
-            }
-            Err(fs::TryLockError::WouldBlock) => return Ok(true),
-            Err(fs::TryLockError::Error(error)) => return Err(error),
-        }
-    }
-    Ok(false)
 }
 
 const CORRUPT_SWAP_JOURNAL_MESSAGE: &str = "interrupted online upgrade swap journal for this database is unreadable or corrupt; no file was moved; follow the corrupt swap journal recovery in the upgrade documentation before retrying";
@@ -3270,16 +3346,21 @@ async fn try_resume_interrupted_online_upgrade_swap(
                 ));
             }
             let retained_db_path = journal.retained_dir.join(db_file_name_str);
-            if let Err(error) = refuse_swap_while_database_lock_is_held(
+            // Held until the resumed swap below has made its last rename.
+            let _owner_lock_guard = match acquire_swap_owner_lock(
                 database_path,
                 primary_backup_root,
                 &retained_db_path,
+                Some(journal.phase),
             ) {
-                return Some(error.terminal(
-                    identity,
-                    "failed to resume interrupted online upgrade swap journal; inspect stage directory before retrying",
-                ));
-            }
+                Ok(guard) => guard,
+                Err(error) => {
+                    return Some(error.terminal(
+                        identity,
+                        "failed to resume interrupted online upgrade swap journal; inspect stage directory before retrying",
+                    ));
+                }
+            };
             if resume_online_upgrade_swap_journal(
                 &journal_path,
                 #[cfg(unix)]
@@ -3831,6 +3912,228 @@ mod tests {
             !process(vec![os("bash")], env_config(&config)).is_riffdbd_for_config(&config),
             "a process that inherited RIFFDB_CONFIG but is not riffdbd must not be matched"
         );
+    }
+
+    /// Runs the swap gate and reports whether a live holder refused it.
+    fn predecessor_database_lock_is_contended(
+        database_path: &Path,
+        primary_backup_root: &Path,
+        retained_database_path: Option<&Path>,
+    ) -> Result<bool, io::Error> {
+        let no_retained = database_path.with_extension("no-retained-copy");
+        match acquire_swap_owner_lock(
+            database_path,
+            primary_backup_root,
+            retained_database_path.unwrap_or(&no_retained),
+            None,
+        ) {
+            Ok(_guard) => Ok(false),
+            Err(PromotedStoreSwapError::DatabaseLockHeld) => Ok(true),
+            Err(_) => Err(io::Error::other("lock probe failed")),
+        }
+    }
+
+    struct SwapFixture {
+        _temp: tempfile::TempDir,
+        target_db: PathBuf,
+        stage_db: PathBuf,
+        retained_dir: PathBuf,
+        stage_backups: PathBuf,
+        backup_root: PathBuf,
+        journal_path: PathBuf,
+    }
+
+    impl SwapFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            let stage_dir =
+                root.join(".riffdb-online-upgrade-riffdb.redb-0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a");
+            let retained_dir = stage_dir.join("predecessor-retained");
+            fs::create_dir_all(stage_dir.join("data")).unwrap();
+            fs::create_dir_all(&retained_dir).unwrap();
+            Self {
+                target_db: root.join("riffdb.redb"),
+                stage_db: stage_dir.join("data").join("riffdb.redb"),
+                retained_dir,
+                stage_backups: stage_dir.join("backups"),
+                backup_root: root.join("backups"),
+                journal_path: stage_dir.join(SWAP_JOURNAL_FILE),
+                _temp: temp,
+            }
+        }
+
+        fn owner_lock_path(&self) -> PathBuf {
+            self.backup_root.join(".maintenance").join("owner.lock")
+        }
+
+        fn create_owner_lock(&self) {
+            fs::create_dir_all(self.backup_root.join(".maintenance")).unwrap();
+            fs::write(self.owner_lock_path(), b"").unwrap();
+        }
+
+        fn write_journal(&self, phase: SwapJournalPhaseV1, completed_predecessor_count: usize) {
+            write_swap_journal(
+                &self.journal_path,
+                &OnlineUpgradeSwapJournalV1 {
+                    schema: SWAP_JOURNAL_SCHEMA_V1.to_owned(),
+                    database_id: "018f0f8b-7c6d-7e31-8a4f-2c2d37a52b10".to_owned(),
+                    fence_operation_id: "00112233445566778899aabbccddeeff".to_owned(),
+                    promote_operation_id: "ffeeddccbbaa99887766554433221100".to_owned(),
+                    target_db: self.target_db.clone(),
+                    stage_db: self.stage_db.clone(),
+                    retained_dir: self.retained_dir.clone(),
+                    predecessor_suffixes: vec![String::new()],
+                    successor_suffixes: vec![String::new()],
+                    phase,
+                    completed_predecessor_count,
+                    completed_successor_count: 0,
+                    original_uid: None,
+                    original_gid: None,
+                },
+            )
+            .unwrap();
+        }
+
+        fn swap(&self) -> Result<(), PromotedStoreSwapError> {
+            swap_promoted_store_into_place_journaled(
+                "018f0f8b-7c6d-7e31-8a4f-2c2d37a52b10",
+                "00112233445566778899aabbccddeeff",
+                "ffeeddccbbaa99887766554433221100",
+                &self.target_db,
+                &self.stage_db,
+                &self.retained_dir,
+                &self.stage_backups,
+                &self.backup_root,
+            )
+        }
+    }
+
+    /// What a daemon starting now would see: storage takes `owner.lock` with a
+    /// non-blocking exclusive `flock` and refuses to start when it is held.
+    fn daemon_could_take_owner_lock(path: &Path) -> bool {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        match file.try_lock() {
+            Ok(()) => {
+                file.unlock().unwrap();
+                true
+            }
+            Err(fs::TryLockError::WouldBlock) => false,
+            Err(fs::TryLockError::Error(error)) => panic!("owner.lock probe failed: {error}"),
+        }
+    }
+
+    // F-09/F-49: the swap keeps the maintenance owner lock from the probe to the
+    // last rename, so a supervisor-restarted daemon cannot open the old store
+    // between the probe and the renames.
+    // req: REP-005, REC-001
+    #[test]
+    fn swap_holds_owner_lock_across_every_rename_and_releases_it_after() {
+        let fixture = SwapFixture::new();
+        fixture.create_owner_lock();
+        fs::write(&fixture.target_db, b"old-db").unwrap();
+        fs::write(&fixture.stage_db, b"new-db").unwrap();
+        fixture.write_journal(SwapJournalPhaseV1::ReceiptsCopied, 0);
+
+        let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorder = std::rc::Rc::clone(&observed);
+        let owner_lock = fixture.owner_lock_path();
+        swap_rename_observer::set(Some(Box::new(move || {
+            recorder
+                .borrow_mut()
+                .push(daemon_could_take_owner_lock(&owner_lock));
+        })));
+        let outcome = fixture.swap();
+        swap_rename_observer::set(None);
+
+        outcome.expect("swap completes");
+        assert_eq!(
+            *observed.borrow(),
+            vec![false, false],
+            "a daemon start must be refused at both the predecessor and the successor rename"
+        );
+        assert_eq!(fs::read(&fixture.target_db).unwrap(), b"new-db");
+        assert_eq!(
+            fs::metadata(fixture.owner_lock_path()).unwrap().len(),
+            0,
+            "owner.lock must stay empty or storage rejects it as corrupt"
+        );
+        assert!(
+            daemon_could_take_owner_lock(&fixture.owner_lock_path()),
+            "the owner lock must be released once the swap has finished"
+        );
+    }
+
+    // F-09/F-49: a probe that found neither an owner lock nor a database file has
+    // verified nothing and must not let the swap proceed.
+    // req: REP-005, REC-001
+    #[test]
+    fn swap_fails_closed_when_the_lock_probe_had_nothing_to_check() {
+        // No journal: the database file must exist, so its absence is not a pass.
+        let fresh = SwapFixture::new();
+        fs::write(&fresh.stage_db, b"new-db").unwrap();
+        assert!(matches!(
+            fresh.swap(),
+            Err(PromotedStoreSwapError::LockProbeFailed)
+        ));
+        assert_eq!(fs::read(&fresh.stage_db).unwrap(), b"new-db");
+
+        // Journal has not started moving files: same.
+        let not_started = SwapFixture::new();
+        fs::write(&not_started.stage_db, b"new-db").unwrap();
+        not_started.write_journal(SwapJournalPhaseV1::ReceiptsCopied, 0);
+        assert!(matches!(
+            not_started.swap(),
+            Err(PromotedStoreSwapError::LockProbeFailed)
+        ));
+        assert_eq!(fs::read(&not_started.stage_db).unwrap(), b"new-db");
+
+        // Mid-swap with the database renamed away but no retained copy either:
+        // nothing at all was probed.
+        let nothing = SwapFixture::new();
+        fs::write(&nothing.stage_db, b"new-db").unwrap();
+        nothing.write_journal(SwapJournalPhaseV1::MovingSuccessor, 1);
+        assert!(matches!(
+            nothing.swap(),
+            Err(PromotedStoreSwapError::LockProbeFailed)
+        ));
+
+        // Legitimate mid-swap states: the database file was renamed into the
+        // retained directory, which is probed instead.
+        for (phase, completed) in [
+            (SwapJournalPhaseV1::MovingPredecessor, 0),
+            (SwapJournalPhaseV1::MovingPredecessor, 1),
+            (SwapJournalPhaseV1::MovingSuccessor, 1),
+        ] {
+            let resumed = SwapFixture::new();
+            fs::write(resumed.retained_dir.join("riffdb.redb"), b"old-db").unwrap();
+            fs::write(&resumed.stage_db, b"new-db").unwrap();
+            resumed.write_journal(phase, completed);
+            resumed.swap().expect("mid-swap resume completes");
+            assert_eq!(fs::read(&resumed.target_db).unwrap(), b"new-db");
+        }
+
+        // A held retained copy still refuses the resume.
+        let held = SwapFixture::new();
+        let retained = held.retained_dir.join("riffdb.redb");
+        fs::write(&retained, b"old-db").unwrap();
+        fs::write(&held.stage_db, b"new-db").unwrap();
+        held.write_journal(SwapJournalPhaseV1::MovingSuccessor, 1);
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&retained)
+            .unwrap();
+        holder.try_lock().unwrap();
+        assert!(matches!(
+            held.swap(),
+            Err(PromotedStoreSwapError::DatabaseLockHeld)
+        ));
+        assert!(!held.target_db.exists());
     }
 
     // req: REP-005, REC-001
