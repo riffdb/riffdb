@@ -1172,8 +1172,8 @@ const FOLLOWER_CUTOVER_INTENT_LOCATOR: u8 = 0b10;
 /// rename and removed only after the marker rename is durable. It is a
 /// separate versioned file so the format marker's encoding is unchanged; a
 /// cutover interrupted by a binary that predates it has no sentinel, and one
-/// whose sentinel cannot be decoded is treated the same: both keep the
-/// conservative discard.
+/// whose sentinel is garbage is treated the same: both keep the conservative
+/// discard. A sentinel of an unknown version refuses the open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FollowerCutoverIntentV1 {
     derived: bool,
@@ -1212,6 +1212,15 @@ impl FollowerCutoverIntentV1 {
     }
 }
 
+/// Whether undecodable sentinel bytes still carry the format's magic: an
+/// unknown version of any length, or a well-formed v1 with unknown flags.
+fn follower_cutover_intent_is_recognised(bytes: &[u8]) -> bool {
+    let (prefix, version) = FOLLOWER_CUTOVER_INTENT_MAGIC_V1.split_at(7);
+    bytes.len() >= FOLLOWER_CUTOVER_INTENT_MAGIC_V1.len()
+        && bytes[..7] == *prefix
+        && (bytes[7] != version[0] || bytes.len() == FOLLOWER_CUTOVER_INTENT_MAGIC_V1.len() + 1)
+}
+
 fn follower_cutover_intent_path(stage_path: &Path) -> PathBuf {
     let mut os = stage_path.as_os_str().to_os_string();
     os.push(FOLLOWER_CUTOVER_INTENT_SUFFIX);
@@ -1234,11 +1243,16 @@ fn read_follower_cutover_intent(
     stage_path: &Path,
 ) -> Result<Option<FollowerCutoverIntentV1>, StorageError> {
     match std::fs::read(follower_cutover_intent_path(stage_path)) {
-        // A sentinel this binary cannot decode (damaged, or a later version)
-        // is treated as absent. Both sidecars it describes are rebuildable,
-        // so the conservative discard is always correct, while refusing would
-        // leave the follower unable to open over a hint file.
-        Ok(bytes) => Ok(FollowerCutoverIntentV1::decode(&bytes).ok()),
+        // The recognised magic with a version or flags this binary does not
+        // know refuses: a later format may describe state that must not be
+        // discarded. Anything else undecodable is garbage and is treated as
+        // absent; the v1 sidecars are rebuildable, so the conservative
+        // discard is correct and the follower is not held shut by a hint file.
+        Ok(bytes) => match FollowerCutoverIntentV1::decode(&bytes) {
+            Ok(intent) => Ok(Some(intent)),
+            Err(error) if follower_cutover_intent_is_recognised(&bytes) => Err(error),
+            Err(_) => Ok(None),
+        },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
     }
@@ -1940,32 +1954,67 @@ mod sweep_tests {
             );
         }
 
-        // An unreadable sentinel beside an interrupted cutover is treated as
-        // absent: both sidecars are rebuildable, so the resume falls back to
-        // the conservative discard instead of refusing the open.
-        let dir = crate::test_path::ScopedDirectory::new("follower-cutover-intent-corrupt");
-        let follower_db = dir.join("follower.redb");
-        let op = ContractMigrationOperationId::from_unix_milliseconds_and_random(31, [0x71; 10])
-            .expect("op id");
-        let stage_path = follower_online_migration_stage_path(&follower_db, op);
-        std::fs::write(&follower_db, b"v2-db").unwrap();
-        std::fs::write(crate::store::derived_store_path(&follower_db), b"derived").unwrap();
-        std::fs::write(crate::durable_format_marker_path(&stage_path), b"v2-marker").unwrap();
-        std::fs::write(
-            follower_cutover_intent_path(&stage_path),
-            b"RFCUTIN\x09\x01",
-        )
-        .unwrap();
-        assert!(
-            complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
-                .expect("unknown sentinel version falls back to the conservative discard")
-        );
-        assert!(!crate::store::derived_store_path(&follower_db).exists());
-        assert_eq!(
-            std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
-            b"v2-marker"
-        );
-        assert!(!follower_cutover_intent_path(&stage_path).exists());
+        // A sentinel with the recognised magic but an unknown version (or
+        // unknown flags) refuses the open: a later format may describe state
+        // this binary must not discard.
+        for (seed, sentinel) in [
+            (0x71_u8, b"RFCUTIN\x09\x01".as_slice()),
+            (0x73, b"RFCUTIN\x02"),
+            (0x74, b"RFCUTIN\x01\x04"),
+        ] {
+            let dir = crate::test_path::ScopedDirectory::new("follower-cutover-intent-unknown");
+            let follower_db = dir.join("follower.redb");
+            let op =
+                ContractMigrationOperationId::from_unix_milliseconds_and_random(31, [seed; 10])
+                    .expect("op id");
+            let stage_path = follower_online_migration_stage_path(&follower_db, op);
+            std::fs::write(&follower_db, b"v2-db").unwrap();
+            std::fs::write(crate::store::derived_store_path(&follower_db), b"derived").unwrap();
+            std::fs::write(crate::durable_format_marker_path(&stage_path), b"v2-marker").unwrap();
+            std::fs::write(follower_cutover_intent_path(&stage_path), sentinel).unwrap();
+            assert_eq!(
+                complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
+                    .expect_err("unknown sentinel version")
+                    .kind(),
+                StorageErrorKind::CorruptData
+            );
+            assert_eq!(
+                std::fs::read(crate::store::derived_store_path(&follower_db)).unwrap(),
+                b"derived",
+                "a refused resume must not touch the target sidecar"
+            );
+        }
+
+        // Garbage (wrong magic or length) is treated as absent: both sidecars
+        // are rebuildable, so the resume falls back to the conservative
+        // discard instead of refusing the open.
+        for (seed, sentinel) in [
+            (0x75_u8, b"".as_slice()),
+            (0x76, b"not-a-sentinel"),
+            (0x77, b"RFCUTIN\x01"),
+            (0x78, b"RFCUTIN\x01\x01\x00"),
+        ] {
+            let dir = crate::test_path::ScopedDirectory::new("follower-cutover-intent-garbage");
+            let follower_db = dir.join("follower.redb");
+            let op =
+                ContractMigrationOperationId::from_unix_milliseconds_and_random(31, [seed; 10])
+                    .expect("op id");
+            let stage_path = follower_online_migration_stage_path(&follower_db, op);
+            std::fs::write(&follower_db, b"v2-db").unwrap();
+            std::fs::write(crate::store::derived_store_path(&follower_db), b"derived").unwrap();
+            std::fs::write(crate::durable_format_marker_path(&stage_path), b"v2-marker").unwrap();
+            std::fs::write(follower_cutover_intent_path(&stage_path), sentinel).unwrap();
+            assert!(
+                complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
+                    .expect("garbage sentinel falls back to the conservative discard")
+            );
+            assert!(!crate::store::derived_store_path(&follower_db).exists());
+            assert_eq!(
+                std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
+                b"v2-marker"
+            );
+            assert!(!follower_cutover_intent_path(&stage_path).exists());
+        }
     }
 
     // req: REP-005, REC-001
