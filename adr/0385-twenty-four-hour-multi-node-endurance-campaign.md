@@ -34,85 +34,86 @@ drill. No long run included a follower, a failover, an online contract
 migration, a format upgrade, a saga, or hosted MCP traffic, and the defects
 found by real-daemon tests in the week of 2026-11-16 were all in those
 combinations. The maintainer decided in session on 2026-11-21 to plan another
-24-hour campaign, multi-node, as a gate for release 0.3.0. That authorizes
-this draft, not its acceptance.
+24-hour campaign, multi-node, as a gate for release 0.3.0, at controlled
+machine cost. That authorizes this draft, not its acceptance.
 
 The behaviour the campaign must prove is still being built under proposed
 ADR-0377 to ADR-0384, which this record cannot require. It therefore fixes the
 campaign's shape, oracle, and evidence rules, and names per scenario what must
-land first. The full scenario matrix and oracle are in
-`docs/performance/multi-node-endurance.md`; this record decides and that page
-details. Existing END requirements and the alpha 72-hour gate are unchanged.
+land first. `docs/performance/multi-node-endurance.md` holds the scenario
+matrix, oracle, and cost options. Existing END requirements are unchanged.
 
 ## Decision
 
 1. **Gate.** Release 0.3.0 is not tagged without one uninterrupted, valid,
    24-hour multi-node endurance receipt, classified `qualifying`, bound to the
    exact release artifact. WP-971 to WP-975 are registered as
-   `multi-node-endurance`. The alpha 72-hour gate, the ADR-0265 rehearsal, and
-   every performance gate keep their own authority; this campaign claims no
-   `PERF-*` requirement.
-2. **Profile A (main).** Five machines: a primary, three voter followers, and
-   one rotating slot used for fresh bootstrap, restore, and a non-voter read
-   follower. `commit_acknowledgement = "quorum"` with two required followers,
-   `auto_failover = true`, lease and election timeouts at product defaults,
-   commit profile `standard`. Three voters, because with two an election needs
-   both and no follower fault could overlap a primary fault.
-3. **Profile B (secondary).** Two machines, concurrent for the same 24 hours:
-   primary and one follower, local acknowledgement, no voters, commit profile
-   `hardened`. It exists for direct-fence promotion, accepted-loss promotion
-   with a recorded non-zero RPO, and retirement without a lease tracker, none
-   of which profile A can reach. Profile A's shake-down schedule also runs once
-   under `hardened` on the release candidate and is bound into the receipt.
+   `multi-node-endurance`. No existing gate changes and no `PERF-*`
+   requirement is claimed.
+2. **Profile A (main, 24 hours).** A primary and three voter followers, one
+   per machine, and a rotating slot (fresh bootstrap, restore target,
+   non-voter read follower) on the load machine with its own disk.
+   `commit_acknowledgement = "quorum"` with two required followers,
+   `auto_failover = true`, default lease and election timeouts, commit profile
+   `standard`. Three voters, because with two an election needs both and no
+   follower fault could overlap a primary fault.
+3. **Profile B (secondary, 6 hours).** After profile A, on two of the same
+   machines: primary and one follower, local acknowledgement, no voters,
+   commit profile `hardened`, one lap. It exists for direct-fence promotion,
+   accepted-loss promotion with a recorded non-zero RPO, and retirement
+   without a lease tracker, which profile A cannot reach. Quorum under
+   `hardened` is covered by the shake-down only; no second 24-hour run.
 4. **Databases and TLS.** Profile A replicates three named databases:
    TicketDesk, a saga application, and one holding a projection above the
    65,536-group source bound. Every listener and link uses `direct_tls` with
    auto-issued leaves at the one-day minimum, so each node renews once near
-   hour 16 with no compressed clock. No setting is shortened below a value the
-   product accepts in production.
-5. **Machines.** Each database machine is 8 vCPU, 32 GiB, at least 500 GiB
-   durable SSD, same zone, private network; one 16-vCPU load machine hosts
-   clients, relays, recorder, and controller and supplies the single
-   monotonic clock for recorded operations. The ADR-0146 whole-window host
-   validity rule applies per machine. Evidence describes machines by
-   specification only.
-6. **Rates.** Profile A offers 200 commands/s and 800 reads/s, half the reads
-   on followers, with a ten-minute 600 commands/s burst each hour and at most
-   64 in flight; profile B offers 50 and 200 with a 150 burst and 16 in
-   flight. The manifest may be frozen only if the steady rate is at most 25
-   percent and the burst at most 75 percent of the quorum-acknowledged
-   capacity the shake-down measures on the campaign machines.
+   hour 16 with no compressed clock.
+5. **Machines and cost.** Four replica machines of 4 vCPU, 16 GiB, and 250
+   GiB durable SSD, and one load machine of 8 vCPU, 32 GiB, and a second
+   independent disk; same zone, private network; about 150 machine-hours per
+   attempt. Every replica has its own machine and disk; no two voters share
+   either. Machines are created per attempt and deleted after it. Preemptible
+   capacity is never used for a qualifying run, since a preemption cannot be
+   told from a product fault; it is allowed for shake-downs. The ADR-0146
+   host-validity rule applies per machine. Evidence describes machines by
+   specification only. Orchestration takes the topology as data, so a
+   workstation shake-down and the qualifying run execute the same code.
+6. **Rates.** The purpose is correctness under combined faults, not
+   throughput. Profile A offers 100 commands/s and 400 reads/s, half the
+   reads on followers, with a ten-minute 300 commands/s burst each hour and
+   at most 32 in flight; profile B offers a quarter of each. The manifest may
+   be frozen only if the steady rate is at most 25 percent and the burst at
+   most 75 percent of the capacity calibration measures on these machines.
 7. **Workload.** Rust drives the sustained rate; Go, TypeScript, and Python
    each hold a fixed share through the driver host with standby and replica
    endpoints, and each records a full history. The workload includes
    idempotent appends of unique elements to per-key logs, DSL sagas with
    compensations in a new example application (no example has one today),
-   events, the durable outbox and two consumers, a grouped projection of about
-   50,000 groups, a columnar view on followers, hosted MCP sessions, and
-   causal, bounded, and available follower reads. Clients use public named
-   operations and least-authority roles only.
+   events, the outbox and two consumers, a 50,000-group projection, a columnar
+   view on followers, hosted MCP sessions, and follower reads at every
+   consistency policy. Clients use public named operations only.
 8. **Schedule.** Four six-hour laps. Each lap runs every scenario family
    (retention, contract migration, promotion and retirement, backup and
    restore, network, disk and clock, certificates) with the variant rotated,
    so each of the 56 scenarios runs at least twice, except the upgrade and
-   per-node certificate renewal, which run once. Combinations are forced
-   three ways: scenarios are sequences (prune, then promote; propose, then
-   kill), the saga, client, and MCP track never pauses, and a seeded random
-   kill lands about every 30 minutes. The last 90 minutes are fault-free.
+   per-node certificate renewal, which run once. Combinations are forced:
+   scenarios are sequences (prune, then promote), the saga, client, and MCP
+   track never pauses, and a seeded random kill lands about every 30
+   minutes. The last 90 minutes are fault-free.
 9. **Prerequisites.** Each scenario names the packages that must be complete
    before it can pass. A run that skips any scenario is `partial`, lists each
    skip with the package it waits for, and cannot qualify. Scenarios needing
-   nothing unbuilt are implemented first, so the campaign grows with the
-   feature work and runs in full only on the release candidate.
+   nothing unbuilt are implemented first.
 10. **Release binary only.** The qualifying run uses the release artifact.
     Failpoints exist only in `test-fixtures` builds, so kills are placed by
     observing public status and files; exact crash tables stay in the
     process-cut tests. Fault controls belong to the orchestrator: per-link
     relays, an I/O throttle, a clock step, and signals.
-11. **Upgrade.** The cluster starts lap 1 on the published previous release,
-    pinned by digest, and is upgraded under load by the documented procedure,
-    including the offline conversion step; a mixed pair must refuse typed.
-    The write outage is measured against a frozen bound.
+11. **Upgrade.** Lap 1 starts on the published 0.2.5 release artifact,
+    installed by the signed installer and pinned by digest in the frozen
+    manifest, never built from the tag. The cluster is upgraded under load by
+    the documented 0.2.5 to 0.3.0 procedure, whatever it finally is, and the
+    write outage is measured against a frozen bound.
 12. **History oracle.** Every client operation is recorded with invoke and
     return times, key, idempotency key, input digest, result class (`ok`,
     `failed`, `unknown`), and the sequence, incarnation, epoch, contract
@@ -137,13 +138,15 @@ details. Existing END requirements and the alpha 72-hour gate are unchanged.
 14. **Recovery bounds.** RPO is zero for every quorum-acknowledged write; in
     profile B the only permitted loss is the exact range a promotion receipt
     records. RTO is measured for every event from injection to the first
-    acknowledged write: 30 s automatic failover, 15 s switchover write pause,
-    60 s restart, 240 s restore into an empty replacement.
+    acknowledged write and gated at ceilings for this machine shape, not
+    product service levels: 60 s automatic failover, 30 s switchover write
+    pause, 120 s restart, 480 s restore into an empty replacement.
 15. **Measurement.** Five-minute windows report p50, p95, p99, p99.9, and the
     exact maximum from a histogram spanning 1 microsecond to 120 s; a sample
     outside it fails the window, and there is no overflow bucket. Fault
-    windows are reported, not dropped. Fault-free windows sustain the offered
-    rates with p95 under 100 ms and p99 under 250 ms. A logical operation has
+    windows are reported, not dropped. Latency and throughput are recorded,
+    not claimed: fault-free windows must sustain the offered rates with p99
+    under 1 s, a liveness guard only. A logical operation has
     at most three retries, each inside a scheduled fault window plus 60 s;
     attempts reconcile exactly. Resource growth stays inside the declared
     fixed-plus-retained model on every node. Every error is typed and
@@ -164,8 +167,9 @@ details. Existing END requirements and the alpha 72-hour gate are unchanged.
     or tool output. A validator self-test in the full battery rejects each
     failure class the oracle and receipt rules name.
 18. **Shake-down.** A 45-minute profile runs every scenario once on one
-    machine with local processes and relayed links. Its receipt is always
-    `shake_down`. A seeded ten-minute subset runs in the full battery.
+    workstation, in containers with injected network faults, under both
+    commit profiles. Its receipt is always `shake_down` and claims no timing.
+    A seeded ten-minute subset runs in the full battery.
 19. **Freeze.** Workload, schedule, thresholds, error table, resource model,
     and hardware inventory are frozen by digest before the qualifying run.
     An unmet threshold blocks the release; it is not lowered.
@@ -176,49 +180,45 @@ details. Existing END requirements and the alpha 72-hour gate are unchanged.
 
 ## Options considered
 
-1. **Extend the alpha harness to several nodes:** rejected as the vehicle; its
-   validator, fault script, and fixed 20-minute cadence assume one daemon. Its
-   conventions are kept.
-2. **Primary and two voters:** rejected for the main profile (decision 2); the
-   pair survives as profile B's distinct code paths.
-3. **Simulator only:** rejected; it models storage, not network or replication.
-4. **Failpoint build for the qualifying run:** rejected; evidence binds what ships.
+1. **Extend the alpha harness:** rejected as the vehicle; its validator and
+   fault script assume one daemon. Its conventions are kept.
+2. **Eight 8-vCPU machines, both profiles for 24 hours:** rejected on cost.
+3. **Profile B as extra processes beside profile A:** rejected; shared CPU
+   and machine-wide faults would blur both verdicts for a small saving.
+4. **Three 2-vCPU machines with two voters:** rejected; the overlap scenarios
+   become unavailability and CPU starvation causes spurious elections.
+5. **Simulator only, or a failpoint build:** rejected; the simulator has no
+   network, and evidence binds what ships.
 
 ## Consequences
 
 - Replication, failover, migration, upgrade, sagas, and MCP are qualified
-  together for the first time, by a client-side history rather than by
-  server-reported health.
-- Cost: eight machines for a day per attempt, plus shake-downs; about 20,000
-  to 28,000 lines of harness, oracle, workload, and scenarios.
+  together for the first time, by a client-side history.
+- Cost: about 150 machine-hours (720 vCPU-hours) per attempt against 208
+  (1,872) for the first draft; about 20,000 to 28,000 lines of harness.
+- Given up for cost: latency and RTO as service-level claims, 24 hours of
+  profile B, and an isolated machine for the rotating slot.
 - Buildable now: WP-971, WP-972, most of WP-973, and 25 of 56 scenarios.
-  Waiting: 31 scenarios on WP-950 to WP-960 and on the projection work
-  (ADR-0383, to be rewritten on ADR-0384), and WP-975 on all of them.
+  Waiting: 31 scenarios on WP-950 to WP-970, and WP-975 on all of them.
 - A campaign defect and a product defect look alike in a red receipt; the
   injected-defect tests of WP-972 are what make the oracle trustworthy.
-- **Open questions.** (a) Where it runs and at what cost per attempt. (b)
-  Whether one natural certificate renewal and roughly eight retention cycles
-  in 24 hours are enough, or a longer run is wanted. (c) Whether the published
-  0.2.5 artifact is the upgrade source, or a build from its tag. (d) Whether a
-  run invalidated by host interference may be repeated without a product
-  change, and how many times. (e) Whether quorum under `hardened` needs its
-  own 24 hours. (f) Whether the 30 s failover bound should include promotion
-  validation on a large store. (g) Whether a vector index is in scope. (h)
-  Whether the initial latency bounds, taken from ADR-0265's single node, are
-  right under quorum acknowledgement.
+- **Open questions.** (a) Whether one natural certificate renewal and about
+  eight retention cycles are enough. (b) Whether a run invalidated by host
+  interference may be repeated without a product change, and how often. (c)
+  Whether the failover ceiling should include promotion validation on a
+  large store. (d) Whether a vector index is in scope. (e) Whether six hours
+  of profile B is enough.
 - Out of scope: throughput qualification and any change to product behaviour.
 
 ## Standing design tests
 
 - **Interface safety:** the campaign adds no product surface. Fault controls,
-  history recording, and probes live in the orchestrator and clients; no
-  application or operator interface gains a bypass, and the release binary
-  carries no campaign hook.
+  recording, and probes live in the orchestrator and clients; no interface
+  gains a bypass and the release binary carries no campaign hook.
 - **Scale:** the history check is linear in recorded operations; receipts,
   action results, waits, queues, and diagnostics are bounded.
 
 ## Checks
 
-- Validator and oracle self-tests with injected defects, and a seeded
-  shake-down subset, in `./scripts/ci-all`.
+- Oracle self-tests with injected defects and a shake-down subset in CI.
 - Release-receipt verification for the exact tagged artifact.

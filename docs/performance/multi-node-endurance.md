@@ -15,6 +15,12 @@ drill. No long run has included a follower, a failover, an online contract
 migration, a format upgrade, a saga, or hosted MCP traffic, and the defects
 found by real-daemon tests in November 2026 were all in those combinations.
 
+This page is maintainer evidence, not handbook content. `docs/performance/**`
+is listed in `docs/handbook-exclusions.txt`, so it is deliberately outside
+`docs/SUMMARY.md`. That is correct for it: the campaign adds no product
+behavior, interface, or operator procedure. What users need to know about the
+qualification is a handbook disclosure owned by WP-975.
+
 Names introduced here (`multi-node-endurance`, the schema strings, scenario
 identifiers, the `orderdesk` example) are proposals for the implementing
 packages WP-971 to WP-975.
@@ -38,21 +44,28 @@ packages WP-971 to WP-975.
 
 ## Topology
 
-**Profile A, main (24 hours).** Five node slots on separate machines:
+The topology is chosen for controlled cost. What the invariants need is that
+no two replicas share a machine or a disk, so that a partition is a real
+network event and a storage stall or loss is independent per replica. They do
+not need large machines: the purpose is correctness under combined faults, not
+throughput.
 
-| Slot | Role at start | Notes |
+**Profile A, main (24 hours).**
+
+| Slot | Role at start | Placement |
 |---|---|---|
-| a1 | primary | `commit_acknowledgement = "quorum"`, `quorum_ack_followers = 2`, `auto_failover = true`, lease 3000 ms, election timeout 6000 ms (product defaults) |
-| a2, a3, a4 | voter followers | all three listed in `voters` with endpoints, so each is switchover-eligible |
-| a5 | rotating slot | fresh bootstrap target, restore target, and between those a registered non-voter read follower |
+| a1 | primary: `commit_acknowledgement = "quorum"`, `quorum_ack_followers = 2`, `auto_failover = true`, lease 3000 ms, election timeout 6000 ms (product defaults) | replica machine 1 |
+| a2, a3, a4 | voter followers, all listed in `voters` with endpoints | replica machines 2 to 4 |
+| a5 | rotating slot: fresh bootstrap target, restore target, and between those a registered non-voter read follower | load machine, own disk |
 
 Three voters, not two: with two voters an election needs both, so any follower
 fault that overlaps a primary fault is declared unavailability rather than a
 failover, and the combinations this campaign exists for could not occur. With
 `N = 3`, `K = 2` satisfies ADR-0366 (`ceil(N/2) <= K <= N`), an election needs
 two votes, and one follower may be down while the primary is killed or a
-cutover is proposed. Roles move during the run; the slot table names starting
-roles only.
+cutover is proposed. Roles move during the run. The rotating slot never votes
+and never counts toward the quorum, so sharing the load machine costs it
+latency fidelity only.
 
 Profile A serves three named databases, each replicated:
 
@@ -65,35 +78,75 @@ Profile A serves three named databases, each replicated:
 
 Commit profile: `standard` (group commit), the production default.
 
-**Profile B, secondary (24 hours, concurrent, own machines).** Two nodes,
+**Profile B, secondary (6 hours, after profile A, same machines).** Profile A
+is torn down and two of the replica machines are reused with fresh stores:
 primary and one follower, `commit_acknowledgement = "local"`, no voters, no
-automatic failover, commit profile `hardened`. It is needed because three code
-paths are unreachable in profile A: direct-fence promotion without voters
-(ADR-0380 decision 13), accepted-loss promotion with a non-zero recorded RPO,
-and follower retirement without a lease tracker (ADR-0377 decision 9). It also
-carries the `hardened` profile for a full 24 hours.
+automatic failover, commit profile `hardened`, one lap. It is needed because
+three code paths are unreachable in profile A: direct-fence promotion without
+voters (ADR-0380 decision 13), accepted-loss promotion with a non-zero
+recorded RPO, and follower retirement without a lease tracker (ADR-0377
+decision 9). It also carries the `hardened` profile on real disks.
 
-**Hardened under quorum.** Profile A additionally runs its complete shake-down
-schedule once under `hardened` on the release candidate. That short receipt is
-bound into the qualifying receipt. A second 24-hour quorum run under
-`hardened` is an open question, not a default.
+**Hardened under quorum.** Covered by the shake-down, which runs the profile A
+schedule under both commit profiles. There is no 24-hour quorum run under
+`hardened` (maintainer, 2026-11-21).
 
 **TLS.** Every listener and every replication link uses `direct_tls` with
 `auto_issue = true` and `validity_days = 1`, the product minimum. Renewal is
 due at two thirds of the lifetime, about hour 16, so every node renews once
 inside the run with no time compression. Clients pin the CA.
 
-**Machines, by specification only.** Seven database machines (five for A, two
-for B) of 8 vCPU, 32 GiB memory, and at least 500 GiB of durable SSD each, in
-one availability zone on a private network, and one load machine of 16 vCPU and
-32 GiB that hosts the four driver-host pools, the workers, the relays, the
-history recorder, and the controller. One clock, the load machine's monotonic
-clock, timestamps every recorded client operation. Evidence records CPU model,
-vCPU count, memory, storage class, and operating-system version, and never a
-hostname, address, account, project, zone name, or home path. Host validity is
-the existing whole-window rule applied per machine: more than 1.00 percent CPU
-steal, a reboot, hardware or counter drift, or an interfering process
-invalidates the run.
+**Machines, by specification only.**
+
+| Role | Count | Shape | Why this much |
+|---|---:|---|---|
+| Replica | 4 | 4 vCPU, 16 GiB, 250 GiB durable SSD | One core for the single writer or applier, one for storage sync and the journal, two for the request runtime, projections, columnar maintenance, and backup. Below this, CPU starvation expires the 3-second lease and elections become harness noise. Memory covers three databases and a restore; the disk covers the retained-history model at the rates below with headroom. |
+| Load | 1 | 8 vCPU, 32 GiB, system disk plus one independent 250 GiB durable SSD | Four driver-host pools, workers, relays, recorder, continuous checker, controller, and the rotating slot on the second disk. |
+
+Same zone, private network. The load machine's monotonic clock timestamps
+every recorded client operation, and the clock scenario never targets it.
+Machines are created for an attempt from a prepared image and deleted, with
+their disks, once digests and summaries are copied out; nothing is left
+running between attempts. Preemptible capacity is not used for a qualifying
+run on any role: a preempted replica is a machine loss the schedule did not
+inject and the oracle cannot explain, and a preempted load machine ends the
+run. It is acceptable for cloud shake-downs and calibration, whose receipts
+never qualify. Evidence records CPU model, vCPU count, memory, storage class,
+and operating-system version, and never a hostname, address, account, project,
+zone name, or home path. Host validity is the existing whole-window rule
+applied per machine: more than 1.00 percent CPU steal, a reboot, hardware or
+counter drift, or an interfering process invalidates the run.
+
+### Cost options
+
+Machine-hours per qualifying attempt are count times hours, with vCPU-hours
+beside them because shapes differ. Each includes two hours of setup,
+calibration, and teardown. No prices are recorded here.
+
+| Option | Machines | Machine-hours | vCPU-hours | Gives up |
+|---|---|---:|---:|---|
+| First draft | 7 replicas of 8 vCPU and one 16-vCPU load machine, both profiles for 24 hours | 208 | 1,872 | nothing; rejected on cost |
+| 1. Lean separated (recommended) | 4 replicas of 4 vCPU and one 8-vCPU load machine for 26 hours; then two of the replicas and the load machine for 6 more | 148 | 720 | latency and RTO as service-level claims; 18 of profile B's 24 hours; an isolated machine for the rotating slot |
+| 2. Co-located B | the same five machines for 26 hours, profile B as extra processes on two replica machines with their own disks and ports | 130 | 624 | everything in option 1 except B's duration, plus independence: A and B share CPU and kernel on two machines, and a clock step or machine fault hits both, so a red verdict is harder to attribute |
+| 3. Minimum | 3 replicas of 2 vCPU (primary and two voters) and one 4-vCPU load machine for 26 hours, B afterwards for 6 | 122 | 308 | the overlap scenarios (a follower fault during a primary fault becomes unavailability), about a third of the matrix's value; rates halved again; CPU starvation makes elections and every timing bound unreliable |
+
+Recommendation: option 1. It keeps every correctness invariant and every
+scenario, with real network separation and an independent disk for every
+replica, at well under half the first draft. Option 2 saves 18 machine-hours
+and pays for it in attribution. Option 3 is cheaper again but no longer tests
+the combinations that motivated the campaign.
+
+What smaller machines change in the claims:
+
+- Correctness invariants (oracle items 1 to 10, 13, and 15) are unchanged at
+  any size.
+- RTO is still measured and gated for every event, but the gates are ceilings
+  for this machine shape, doubled from the first draft, and are not product
+  service levels.
+- Latency and throughput become records, not claims. The only latency gate is
+  a liveness guard in fault-free windows.
+- The workstation shake-down claims no timing at all, and its storage-stall
+  scenarios are weak because containers share one device.
 
 ## Workload
 
@@ -103,30 +156,30 @@ quietly lower rate.
 
 | Profile | Steady commands/s | Burst commands/s | Reads/s | In flight |
 |---|---:|---:|---:|---:|
-| A (`standard`, quorum) | 200 | 600 for 10 minutes each hour | 800 | 64 |
-| B (`hardened`, local) | 50 | 150 for 10 minutes each hour | 200 | 16 |
+| A (`standard`, quorum) | 100 | 300 for 10 minutes each hour | 400 | 32 |
+| B (`hardened`, local) | 25 | 75 for 10 minutes each hour | 100 | 8 |
 
 Reasons. Four operations per second never queued anything behind the single
 writer, and replication, quorum waits, and follower apply were therefore never
-under pressure. ADR-0265 already holds 100 commands and 400 reads per second
-on one node. Profile A doubles that, which is about 23 million commands in 24
-hours: enough to recycle journal generations continuously, to cross every
-retention threshold several times, and to give each follower a real apply
-backlog after a restart. The hourly burst is what makes followers lag in
-sequences and exercises hold budgets and quorum timeouts. Both figures stay
-well under the single-writer ceiling so that a fault, not saturation, explains
-every slow window. A calibration rule keeps that honest across hosts: the
-shake-down measures closed-loop quorum-acknowledged capacity on the campaign
-machines, and the manifest may be frozen only if the steady rate is at most 25
-percent and the burst at most 75 percent of it. If not, the rates are revised
-before the freeze, never after. This campaign makes no `PERF-*` claim.
+under pressure. Profile A matches the rates ADR-0265 already holds on one
+node, which is about 11 million commands in 24 hours: enough to recycle
+journal generations continuously, to cross every retention threshold several
+times, and to give each follower a real apply backlog after a restart. The
+first draft offered twice this; the rates were halved to fit 4-vCPU replicas,
+because a fault, not saturation, must explain every slow window. Follower lag
+is produced by the delay, stall, and restart scenarios rather than by raw
+rate. A calibration rule keeps that honest: calibration measures closed-loop
+quorum-acknowledged capacity on the campaign machines, and the manifest may
+be frozen only if the steady rate is at most 25 percent and the burst at most
+75 percent of it. If not, the rates are revised before the freeze, never
+after. This campaign makes no `PERF-*` claim.
 
-Composition of profile A commands: `desk` 140/s, `orders` 15 saga starts/s
-(about 45 step commits/s), hosted MCP tool calls 5/s, consumer and reaction
-acknowledgements 10/s. Half of the reads go to followers.
+Composition of profile A commands: `desk` 65/s, `orders` 8 saga starts/s
+(about 24 step commits/s), hosted MCP tool calls 3/s, consumer and reaction
+acknowledgements 8/s. Half of the reads go to followers.
 
 - **Four languages.** Rust drives the sustained rate. Go, TypeScript, and
-  Python each hold a fixed 10 commands/s and 20 reads/s through the driver
+  Python each hold a fixed 5 commands/s and 10 reads/s through the driver
   host with `standby_endpoints` and `read_replica_endpoints` configured, and
   each records a full history. A stalled language frontier fails the run.
 - **History model.** `desk` gains an append-only per-key log entity: each
@@ -154,7 +207,8 @@ acknowledgements 10/s. Half of the reads go to followers.
 
 ## Schedule
 
-The 24 hours are four six-hour laps. Each lap runs every family below; the
+Profile A's 24 hours are four six-hour laps; profile B runs one lap of the
+families that apply to it. Each lap runs every family below; the
 variant rotates per lap so that every scenario runs at least twice, except the
 upgrade (once, lap 1) and certificate renewal (once per node, lap 3). Three
 things run across everything else and are what produce combinations: the
@@ -176,8 +230,9 @@ fault-free. A quiescent checkpoint closes each lap.
 
 "Requires" names what must have landed before a scenario can pass. "now" means
 it can be built and pass on the current tree. ADR-0383 is being rewritten on
-the catalog foundation of proposed ADR-0384; "projection successor" means
-whichever accepted record and packages replace it (today WP-961 to WP-964).
+the catalog foundation of proposed ADR-0384 (WP-965 to WP-970); "projection
+successor" means that foundation plus whichever accepted record and packages
+replace ADR-0383 (today WP-961 to WP-964).
 
 ### Retention
 
@@ -229,9 +284,9 @@ whichever accepted record and packages replace it (today WP-961 to WP-964).
 
 | Id | Scenario | Requires |
 |---|---|---|
-| C1 | The TLS relay severs a connection after the commit; all four languages recover the stored outcome | WP-957 |
+| C1 | The TLS relay severs a connection after the commit; all four languages recover the stored outcome | WP-957 and the `RecoverOutcome` call |
 | C2 | Same idempotency key with different input is refused typed; no second effect | now |
-| C3 | Sever, then kill the primary before the lookup; recovery completes on the promoted node or reports `OutcomeUnknown`, and the oracle resolves it | WP-957 |
+| C3 | Sever, then kill the primary before the lookup; recovery completes on the promoted node or reports `OutcomeUnknown`, and the oracle resolves it | WP-957 and the `RecoverOutcome` call |
 | C4 | A causal token or cursor from a previous incarnation is refused after a failover and still honoured after a switchover | now |
 | C5 | A consumer is killed after its command and before its acknowledgement while the primary fails over; redelivery replays the stored outcome | now |
 
@@ -258,14 +313,25 @@ whichever accepted record and packages replace it (today WP-961 to WP-964).
 
 | Id | Scenario | Requires |
 |---|---|---|
-| U1 | The cluster starts on the previous release under load, then every node is stopped, converted offline, and started on the candidate, in the documented order; the write outage is measured | WP-956 |
-| U2 | A converted node and an unconverted node refuse each other typed until both are upgraded | WP-960 |
-| U3 | The converted stores include saga rows in flight and one store promoted under the previous release | WP-954, WP-956 |
+| U1 | The cluster starts on the published 0.2.5 release under load and is taken to the candidate by the documented 0.2.5 to 0.3.0 procedure, whatever it finally is; the write outage is measured against a frozen bound | WP-956, WP-965 to WP-970 |
+| U2 | A node that has taken the procedure and one that has not refuse each other typed | WP-960 |
+| U3 | The stores carried through the procedure include saga rows in flight and one store promoted under 0.2.5 | WP-954, WP-956, WP-965 to WP-970 |
 
-The previous-release binary is the published 0.2.5 artifact, fetched once
-outside the run and pinned by SHA-256 in the manifest. The release-pairs
-fixture is the authority for which upgrade edges exist; every edge it declares
-into the candidate runs once.
+The procedure is still moving. As of this revision it involves an offline
+conversion run as a daemon mode, `riffdbd --convert-storage <ALIAS>` with the
+node's normal start arguments, and proposed ADR-0384 would add an offline
+catalog cut for every existing store and a re-bootstrap of followers. The
+scenario is written against the handbook's upgrade page as shipped with the
+candidate, not against any one of those drafts.
+
+The source is the published 0.2.5 artifact and nothing else; it is never built
+from the tag. Setup obtains it once, before the run, with the shipped signed
+installer, which verifies the publisher's signature and checksum. The frozen
+manifest pins the artifact's SHA-256 and each binary's SHA-256; setup refuses
+on any mismatch, and the receipt records the same digests. Client applications
+start on the bindings generated by 0.2.5 and are regenerated as the procedure
+requires. The release-pairs fixture is the authority for which upgrade edges
+exist; every edge it declares into the candidate runs once.
 
 ### Certificates
 
@@ -345,16 +411,18 @@ guarantees no commit), or `unknown`.
 10. **Retention.** No registered follower inside its hold budget receives
     `history_pruned`; no projection becomes invalid because of a prune.
 11. **RPO and RTO.** RPO is zero for every quorum-acknowledged write. RTO is
-    measured per event from fault injection to the first acknowledged write:
-    at most 30 seconds for automatic failover, 15 seconds of write pause for a
-    switchover, 60 seconds for a restart, 240 seconds for a restore into an
-    empty replacement. The upgrade outage is recorded with a frozen bound.
+    measured per event from fault injection to the first acknowledged write
+    and gated at ceilings for the chosen machine shape: 60 seconds for
+    automatic failover, 30 seconds of write pause for a switchover, 120
+    seconds for a restart, 480 seconds for a restore into an empty
+    replacement. These are not product service levels. The upgrade outage is
+    recorded with a frozen bound.
 12. **Latency and throughput.** Five-minute windows report p50, p95, p99,
     p99.9, and the exact maximum from a histogram that covers 1 microsecond to
     120 seconds; a sample outside it fails the window instead of landing in an
-    overflow bucket. Fault windows are reported, not dropped. Fault-free
-    windows sustain the offered rates with p95 under 100 ms and p99 under
-    250 ms.
+    overflow bucket. Fault windows are reported, not dropped. Latency and
+    throughput are records, not claims: the gate is that fault-free windows
+    sustain the offered rates with p99 under one second.
 13. **Retries.** At most three outer retries per logical operation, each
     inside a scheduled fault window plus 60 seconds. A retry outside one is an
     unexplained error.
@@ -376,7 +444,7 @@ the `Cargo.lock` digest, the digests of the installed release artifact and of
 each binary, the previous-release artifact digest, the manifest and schedule
 digests, per-machine host-validity records, the observation and action-result
 digests, the history digest and operation counts, the checker's own identity,
-and the bound `hardened` shake-down receipt.
+and the shake-down receipt that covers quorum under `hardened`.
 
 `classification` is one of `qualifying`, `shake_down`, `partial`, `failed`,
 `interrupted`; `qualifies_release` is true only for `qualifying`. A run with
@@ -430,13 +498,22 @@ next free END identifiers, shown here as END-012 to END-018.
 
 ## Shake-down profile
 
-Forty-five minutes, every scenario once, both profiles, on one developer
-machine: all nodes as local processes on loopback, every link through the
-relay, storage stalls by process stop instead of an I/O throttle, the clock
-scenario skipped and listed. Rates are a tenth of the campaign's. Its receipt
-is always `shake_down`. It is what a developer runs before asking for the
-24-hour run, and a seeded ten-minute subset is small enough for the full
-battery.
+Forty-five minutes, every scenario once, profile A under both commit profiles
+and profile B, on one workstation. The orchestration takes a topology
+description as data (slots, placement, disks, links), so the shake-down and
+the qualifying run execute the same code with a different description: here
+every node is a container, every link passes through the relay, and
+partitions, one-way drops, and delay are injected there. Rates are a tenth of
+the campaign's. This is sound for logic and ordering and weak for storage:
+the containers share one device, so stall scenarios use a process stop and
+prove little about sync behavior, and no latency or RTO figure means
+anything. The clock scenario runs only where the container runtime can give
+a node its own wall clock; otherwise it is skipped and listed. Its receipt is
+always `shake_down`. It is what a developer runs before asking for machines,
+and a seeded ten-minute subset is small enough for the full battery.
+
+A cloud shake-down on the option 1 machines (about one hour, preemptible
+capacity allowed) doubles as calibration for the rate and bound freeze.
 
 ## What exists and what must be built
 
