@@ -347,6 +347,7 @@ fn resolve_riffdbd_binary() -> TestResult<PathBuf> {
         if path.is_file() {
             return Ok(path);
         }
+        return Err(format!("{SERVER_ENV} does not point to a file: {}", path.display()).into());
     }
     let cli = PathBuf::from(env!("CARGO_BIN_EXE_riffdb"));
     if let Some(sibling) = cli.parent().map(|dir| dir.join("riffdbd"))
@@ -358,30 +359,14 @@ fn resolve_riffdbd_binary() -> TestResult<PathBuf> {
         .parent()
         .and_then(Path::parent)
         .ok_or("failed to locate workspace root")?;
-    let target_dir = workspace_root.join("target/public-process-riffdbd");
-    let status = Command::new(env!("CARGO"))
-        .current_dir(workspace_root)
-        .args([
-            "build",
-            "--locked",
-            "--quiet",
-            "-p",
-            "riffdb-server",
-            "--bin",
-            "riffdbd",
-            "--target-dir",
-        ])
-        .arg(&target_dir)
-        .status()?;
-    if !status.success() {
-        return Err(format!("cargo build riffdbd failed with {status}").into());
+    let workspace_debug = workspace_root.join("target/debug/riffdbd");
+    if workspace_debug.is_file() {
+        return Ok(workspace_debug);
     }
-    let built = target_dir.join("debug").join("riffdbd");
-    if built.is_file() {
-        Ok(built)
-    } else {
-        Err(format!("expected riffdbd binary at {}", built.display()).into())
-    }
+    Err(format!(
+        "missing prebuilt riffdbd binary; run `cargo build -p riffdb-server --bin riffdbd` or set {SERVER_ENV}"
+    )
+    .into())
 }
 
 #[test]

@@ -623,8 +623,9 @@ fn online_upgrade_stage_sigkill_aborts_fast_cleans_up_and_retries_cleanly() -> T
         &fence_cred,
     )?;
 
-    // Build a candidate wrapper that starts real `riffdbd`, lets it bootstrap and emit
-    // readiness, and delivers SIGKILL mid-catch-up.
+    // Build a candidate wrapper that starts real `riffdbd`, waits
+    // deterministically for the `riffdbd-ready-v1` line, emits it, and then
+    // delivers SIGKILL immediately without an arbitrary post-readiness sleep.
     let ready_log = work.join("stage-ready.log");
     let crashing_candidate = work.join("crashing-riffdbd.sh");
     let script = format!(
@@ -633,9 +634,8 @@ fn online_upgrade_stage_sigkill_aborts_fast_cleans_up_and_retries_cleanly() -> T
             "rm -f {ready_log:?}\n",
             "{riffdbd:?} \"$@\" > {ready_log:?} &\n",
             "child=$!\n",
-            "while [ ! -s {ready_log:?} ]; do sleep 0.01; done\n",
+            "while ! grep -q 'riffdbd-ready-v1' {ready_log:?} 2>/dev/null; do sleep 0.01; done\n",
             "cat {ready_log:?}\n",
-            "sleep 0.06\n",
             "kill -KILL \"$child\" 2>/dev/null || true\n",
             "wait \"$child\"\n",
         ),
@@ -2288,26 +2288,26 @@ impl Binaries {
             .ok_or_else(|| err("riffdb binary parent missing"))?;
         let candidate_daemon = profile_dir.join("riffdbd");
         let candidate_mcp = profile_dir.join("riffdb-mcp");
-        let riffdbd = if candidate_daemon.is_file() {
+        let riffdbd = if let Ok(path) = std::env::var("RIFFDB_SERVER_BIN") {
+            let path = PathBuf::from(path);
+            if !path.is_file() {
+                return Err(err(format!(
+                    "RIFFDB_SERVER_BIN does not point to a file: {}",
+                    path.display()
+                )));
+            }
+            path
+        } else if candidate_daemon.is_file() {
             candidate_daemon
         } else {
-            let isolated = work.join("isolated-target");
-            let status = Command::new("cargo")
-                .current_dir(workspace_root())
-                .args([
-                    "build",
-                    "-p",
-                    "riffdb-server",
-                    "--bin",
-                    "riffdbd",
-                    "--target-dir",
-                ])
-                .arg(&isolated)
-                .status()?;
-            if !status.success() {
-                return Err(err("failed to build riffdbd"));
+            let workspace_debug = workspace_root().join("target/debug/riffdbd");
+            if workspace_debug.is_file() {
+                workspace_debug
+            } else {
+                return Err(err(
+                    "missing prebuilt riffdbd binary; run `cargo build -p riffdb-server --bin riffdbd` or set RIFFDB_SERVER_BIN",
+                ));
             }
-            isolated.join("debug/riffdbd")
         };
         let riffdb_mcp = if candidate_mcp.is_file() {
             candidate_mcp

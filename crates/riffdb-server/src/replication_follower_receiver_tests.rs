@@ -758,9 +758,21 @@ async fn idle_primary_quorum_lease_stays_alive_with_connected_follower_worker() 
     receiver.set_auto_failover(Some(coord));
     let worker = super::worker::RunningFollowerReceiver::start(receiver, source).unwrap();
 
-    // Remain completely idle for > 3.5x lease_duration; periodic idle stream
-    // refreshes must keep the primary quorum lease alive and unfenced.
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    // Wait deterministically until the idle voter follower has delivered
+    // multiple periodic stream refreshes across > 2x lease_duration; the
+    // primary quorum lease must stay alive and unfenced throughout.
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tracker.voter_refresh_count() < 4 || started.elapsed() < lease_duration * 2 {
+            assert!(
+                !tracker.is_fenced() && primary_routing.is_routing_allowed(),
+                "connected idle voter follower must keep primary quorum lease alive across refreshes"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle voter follower must deliver >=4 quorum lease refreshes within timeout");
     assert!(
         !tracker.is_fenced() && primary_routing.is_routing_allowed(),
         "connected idle voter follower must refresh primary quorum lease within lease_duration"

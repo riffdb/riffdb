@@ -50,6 +50,8 @@ pub(crate) struct PrimaryQuorumLeaseTracker {
     state: Mutex<PrimaryLeaseState>,
     routing: RuntimeRoutingState,
     coordinator_fence: Option<riffdb_commit::CoordinatorFenceHandle>,
+    #[cfg(test)]
+    voter_refresh_count: std::sync::atomic::AtomicU64,
 }
 
 impl PrimaryQuorumLeaseTracker {
@@ -104,6 +106,8 @@ impl PrimaryQuorumLeaseTracker {
             }),
             routing,
             coordinator_fence,
+            #[cfg(test)]
+            voter_refresh_count: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -172,6 +176,9 @@ impl PrimaryQuorumLeaseTracker {
         {
             state.phase = PrimaryLeasePhase::Active;
         }
+        #[cfg(test)]
+        self.voter_refresh_count
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         true
     }
 
@@ -254,6 +261,12 @@ impl PrimaryQuorumLeaseTracker {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn voter_refresh_count(&self) -> u64 {
+        self.voter_refresh_count
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[cfg(test)]
