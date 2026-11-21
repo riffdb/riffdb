@@ -100,6 +100,48 @@ verifies the predecessor is stopped (failing closed if the database ownership
 lock is still contended), resumes the persisted swap journal or `promoted_stopped`
 stage, and restores the original file UID/GID on Unix.
 
+`--predecessor-pid` is signalled only after the CLI proves the PID is a
+`riffdbd` process started with `--config` naming the same file as
+`--server-config`. Any other live process is left untouched and the command
+fails with `predecessor_identity_unverified`. A PID that has already exited
+counts as stopped. Stopping the named PID or unit is never taken as proof that
+the database is free: immediately before every swap, first run or resumed, the
+CLI probes the database file, the retained predecessor file, and the backup
+root's `.maintenance/owner.lock`. If a live process still holds one of them (for
+example a supervisor restarted `riffdbd`, or the PID file was stale) the command
+fails with `predecessor_still_running` and moves no file. Stop the running
+daemon, or pass its current PID, and rerun the same command.
+
+#### Recovering from `corrupt_swap_journal`
+
+The swap records its progress in `swap-journal.json` inside the stage directory
+`.riffdb-online-upgrade-<database-file>-<id>/` beside the database. If that
+journal is unreadable, a rerun fails with `corrupt_swap_journal`, prints the
+journal path, and moves nothing. Only a journal in a stage directory of the
+database being upgraded blocks it; other databases in the same directory are
+unaffected. The swap never deletes a store file: it first moves every
+predecessor file (the database file, then its sidecars) into
+`<stage>/predecessor-retained/`, and only then moves the successor files from
+`<stage>/data/` to the database directory. To finish by hand:
+
+1. Keep `riffdbd` stopped for this database and copy the database directory,
+   including the stage directory, somewhere safe.
+2. Find how far the swap got, using the database file name (for example
+   `default.redb`):
+   - `predecessor-retained/default.redb` is absent: nothing moved. Go to step 4,
+     then rerun `storage upgrade --online` with the same arguments.
+   - `predecessor-retained/default.redb` and `data/default.redb` both exist: the
+     database directory holds only predecessor files. Move the remaining
+     `default.redb.*` sidecars into `predecessor-retained/`, then move every
+     `default.redb*` file from `data/` into the database directory.
+   - `predecessor-retained/default.redb` exists and `data/default.redb` does
+     not: the database directory holds only successor files. Move the remaining
+     `default.redb.*` files from `data/` into the database directory.
+3. Restore the daemon user's ownership on the moved files.
+4. Rename the unreadable journal out of the way (for example to
+   `swap-journal.json.corrupt`), then start the candidate `riffdbd`, or rerun
+   the upgrade if step 2 said so.
+
 ### Multi-Node HA Rolling Binary Upgrade (`riffdb follower switchover`)
 
 For replicated deployments, upgrade followers first and execute a coordinated lossless

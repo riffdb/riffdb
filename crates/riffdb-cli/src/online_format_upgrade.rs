@@ -801,8 +801,11 @@ pub(crate) async fn online_storage_upgrade(
         &database_path,
         db_file_name_str,
         &parsed_server.primary_backup_root,
-        args.predecessor_pid,
-        args.predecessor_systemd,
+        PredecessorStopRequest {
+            server_config_path: &server_config_path,
+            pid: args.predecessor_pid,
+            systemd: args.predecessor_systemd,
+        },
     )
     .await
     {
@@ -1687,12 +1690,8 @@ pub(crate) async fn online_storage_upgrade(
     }
 
     let swap_requested = if let Some(pid) = args.predecessor_pid {
-        if stop_predecessor_process(pid).await.is_err() {
-            return local_error(
-                identity,
-                "predecessor_stop_failed",
-                "failed to stop --predecessor-pid cleanly before database swap",
-            );
+        if let Err(error) = stop_predecessor_process(pid, &server_config_path).await {
+            return error.terminal(identity);
         }
         true
     } else if let Some(systemd_scope) = args.predecessor_systemd {
@@ -1709,7 +1708,7 @@ pub(crate) async fn online_storage_upgrade(
     };
 
     if swap_requested {
-        if swap_promoted_store_into_place_journaled(
+        if let Err(error) = swap_promoted_store_into_place_journaled(
             &database_id_str,
             &fence_op_id_hex,
             &promote_op_id_hex,
@@ -1718,15 +1717,12 @@ pub(crate) async fn online_storage_upgrade(
             &retained_predecessor_dir,
             &stage_backups_dir,
             &parsed_server.primary_backup_root,
-        )
-        .is_err()
-        {
+        ) {
             eprintln!(
                 "online upgrade interrupted fence_operation_id={fence_op_id_hex} promote_operation_id={promote_op_id_hex} phase=swapping"
             );
-            return local_error(
+            return error.terminal(
                 identity,
-                "online_swap_failed",
                 "failed to swap promoted successor database into configured path; swap journal and predecessor artifacts remain in stage directory for resumption",
             );
         }
@@ -2425,9 +2421,54 @@ impl Drop for StageDaemon {
     }
 }
 
-async fn stop_predecessor_process(pid: u32) -> Result<(), ()> {
+/// Why `--predecessor-pid` could not be stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PredecessorPidStopError {
+    /// The pid is live but could not be proven to be the riffdbd serving the
+    /// configured server config. It was not signalled.
+    IdentityUnverified,
+    /// The verified riffdbd could not be signalled or did not exit in time.
+    StopFailed,
+}
+
+impl PredecessorPidStopError {
+    fn terminal(self, identity: CommandIdentity) -> Terminal {
+        match self {
+            Self::IdentityUnverified => local_error(
+                identity,
+                "predecessor_identity_unverified",
+                "--predecessor-pid is not a riffdbd process running the configured --server-config; it was not signalled and no database file was moved",
+            ),
+            Self::StopFailed => local_error(
+                identity,
+                "predecessor_stop_failed",
+                "failed to stop --predecessor-pid cleanly before database swap",
+            ),
+        }
+    }
+}
+
+/// Result of checking that a pid is the riffdbd for `server_config`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PredecessorPidIdentity {
+    Verified,
+    /// The process exited before it could be inspected.
+    Exited,
+    Unverified,
+}
+
+/// Stops the riffdbd named by `--predecessor-pid`.
+///
+/// A pid that is already dead counts as stopped and nothing is signalled. A live
+/// pid is signalled only after its command line proves it is `riffdbd --config
+/// <server_config>`; anything else fails closed. Success never proves the
+/// database is free: every swap path still runs the database lock probe.
+async fn stop_predecessor_process(
+    pid: u32,
+    server_config: &Path,
+) -> Result<(), PredecessorPidStopError> {
     if pid <= 1 {
-        return Err(());
+        return Err(PredecessorPidStopError::IdentityUnverified);
     }
     let pid_str = pid.to_string();
     let kill_bin = if Path::new("/bin/kill").is_file() {
@@ -2435,24 +2476,153 @@ async fn stop_predecessor_process(pid: u32) -> Result<(), ()> {
     } else {
         "kill"
     };
+    if !process_is_alive(kill_bin, &pid_str) {
+        return Ok(());
+    }
+    match predecessor_pid_identity(pid, server_config) {
+        PredecessorPidIdentity::Verified => {}
+        PredecessorPidIdentity::Exited => return Ok(()),
+        PredecessorPidIdentity::Unverified => {
+            return Err(PredecessorPidStopError::IdentityUnverified);
+        }
+    }
     let status = ProcessCommand::new(kill_bin)
         .args(["-TERM", &pid_str])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|_| ())?;
+        .map_err(|_| PredecessorPidStopError::StopFailed)?;
     if !status.success() && process_is_alive(kill_bin, &pid_str) {
-        return Err(());
+        return Err(PredecessorPidStopError::StopFailed);
     }
     let deadline = Instant::now() + PREDECESSOR_EXIT_TIMEOUT;
     while process_is_alive(kill_bin, &pid_str) {
         if Instant::now() >= deadline {
-            return Err(());
+            return Err(PredecessorPidStopError::StopFailed);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(())
+}
+
+/// Largest `/proc/<pid>/cmdline` accepted when verifying a predecessor pid.
+const MAX_PREDECESSOR_CMDLINE_BYTES: u64 = 64 * 1024;
+
+/// Decides whether argv is `riffdbd --config <server_config>`. A relative config
+/// operand is resolved against `cwd`, the inspected process's working directory.
+fn argv_is_riffdbd_for_config(argv: &[OsString], cwd: Option<&Path>, server_config: &Path) -> bool {
+    let Some(program) = argv.first() else {
+        return false;
+    };
+    if Path::new(program).file_name() != Some(std::ffi::OsStr::new("riffdbd")) {
+        return false;
+    }
+    let mut configured: Option<PathBuf> = None;
+    let mut operands = argv.iter().skip(1);
+    while let Some(operand) = operands.next() {
+        if operand == "--config" {
+            configured = operands.next().map(PathBuf::from);
+            break;
+        }
+        if let Some(value) = operand
+            .to_str()
+            .and_then(|text| text.strip_prefix("--config="))
+        {
+            configured = Some(PathBuf::from(value));
+            break;
+        }
+    }
+    let Some(configured) = configured else {
+        return false;
+    };
+    let configured = if configured.is_absolute() {
+        configured
+    } else {
+        match cwd {
+            Some(cwd) => cwd.join(configured),
+            None => return false,
+        }
+    };
+    match (
+        fs::canonicalize(configured),
+        fs::canonicalize(server_config),
+    ) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn predecessor_pid_identity(pid: u32, server_config: &Path) -> PredecessorPidIdentity {
+    use std::os::unix::ffi::OsStringExt;
+
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let raw = match fs::File::open(proc_dir.join("cmdline")) {
+        Ok(file) => {
+            let mut raw = Vec::new();
+            if file
+                .take(MAX_PREDECESSOR_CMDLINE_BYTES + 1)
+                .read_to_end(&mut raw)
+                .is_err()
+                || raw.len() as u64 > MAX_PREDECESSOR_CMDLINE_BYTES
+            {
+                return PredecessorPidIdentity::Unverified;
+            }
+            raw
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return PredecessorPidIdentity::Exited;
+        }
+        Err(_) => return PredecessorPidIdentity::Unverified,
+    };
+    let argv: Vec<OsString> = raw
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| OsString::from_vec(part.to_vec()))
+        .collect();
+    if argv.is_empty() {
+        // An exiting process and a kernel thread both report an empty command line.
+        return if process_is_alive("kill", &pid.to_string()) {
+            PredecessorPidIdentity::Unverified
+        } else {
+            PredecessorPidIdentity::Exited
+        };
+    }
+    let cwd = fs::read_link(proc_dir.join("cwd")).ok();
+    if argv_is_riffdbd_for_config(&argv, cwd.as_deref(), server_config) {
+        PredecessorPidIdentity::Verified
+    } else {
+        PredecessorPidIdentity::Unverified
+    }
+}
+
+/// Without procfs only the executable name is observable without ambiguity:
+/// `ps` joins arguments with spaces, so the config operand cannot be compared.
+#[cfg(not(target_os = "linux"))]
+fn predecessor_pid_identity(pid: u32, _server_config: &Path) -> PredecessorPidIdentity {
+    let Ok(output) = ProcessCommand::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return PredecessorPidIdentity::Unverified;
+    };
+    let command = String::from_utf8_lossy(&output.stdout);
+    let command = command.trim();
+    if command.is_empty() {
+        return if output.status.success() {
+            PredecessorPidIdentity::Unverified
+        } else {
+            PredecessorPidIdentity::Exited
+        };
+    }
+    if Path::new(command).file_name() == Some(std::ffi::OsStr::new("riffdbd")) {
+        PredecessorPidIdentity::Verified
+    } else {
+        PredecessorPidIdentity::Unverified
+    }
 }
 
 fn process_is_alive(kill_bin: &str, pid_str: &str) -> bool {
@@ -2706,6 +2876,69 @@ fn resume_online_upgrade_swap_journal(
     Ok(journal)
 }
 
+/// Why the promoted successor was not swapped into the configured path.
+#[derive(Debug)]
+enum PromotedStoreSwapError {
+    /// A live process holds the database, maintenance, or retained-store lock.
+    /// No file was renamed by this attempt.
+    DatabaseLockHeld,
+    /// Lock state could not be established. No file was renamed by this attempt.
+    LockProbeFailed,
+    /// The journaled swap itself failed; the journal remains for resumption.
+    Swap,
+}
+
+impl From<io::Error> for PromotedStoreSwapError {
+    fn from(_: io::Error) -> Self {
+        Self::Swap
+    }
+}
+
+impl PromotedStoreSwapError {
+    fn terminal(&self, identity: CommandIdentity, swap_failed: &'static str) -> Terminal {
+        match self {
+            Self::DatabaseLockHeld => predecessor_still_running_error(identity),
+            Self::LockProbeFailed => predecessor_lock_probe_failed_error(identity),
+            Self::Swap => local_error(identity, "online_swap_failed", swap_failed),
+        }
+    }
+}
+
+fn predecessor_still_running_error(identity: CommandIdentity) -> Terminal {
+    local_error(
+        identity,
+        "predecessor_still_running",
+        "database lock is held by a live process; stop riffdbd or pass --predecessor-pid/--predecessor-systemd for the running daemon before the database swap; no database file was moved",
+    )
+}
+
+fn predecessor_lock_probe_failed_error(identity: CommandIdentity) -> Terminal {
+    local_error(
+        identity,
+        "predecessor_lock_probe_failed",
+        "unable to verify predecessor database lock state; refusing the database swap fail-closed",
+    )
+}
+
+/// F-09/F-49: the single gate every swap path passes before any database file is
+/// renamed. A stopped `--predecessor-pid` or systemd unit proves nothing about a
+/// supervisor-restarted or differently-identified daemon; the lock does.
+fn refuse_swap_while_database_lock_is_held(
+    database_path: &Path,
+    primary_backup_root: &Path,
+    retained_database_path: &Path,
+) -> Result<(), PromotedStoreSwapError> {
+    match predecessor_database_lock_is_contended(
+        database_path,
+        primary_backup_root,
+        Some(retained_database_path),
+    ) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(PromotedStoreSwapError::DatabaseLockHeld),
+        Err(_) => Err(PromotedStoreSwapError::LockProbeFailed),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn swap_promoted_store_into_place_journaled(
     database_id: &str,
@@ -2716,11 +2949,19 @@ fn swap_promoted_store_into_place_journaled(
     retained_dir: &Path,
     stage_backups: &Path,
     primary_backups: &Path,
-) -> io::Result<()> {
+) -> Result<(), PromotedStoreSwapError> {
     let stage_root = retained_dir
         .parent()
         .ok_or_else(|| io::Error::other("invalid retained predecessor directory"))?;
     let journal_path = stage_root.join(SWAP_JOURNAL_FILE);
+    let probe_database_name = target_db
+        .file_name()
+        .ok_or_else(|| io::Error::other("invalid database file name"))?;
+    refuse_swap_while_database_lock_is_held(
+        target_db,
+        primary_backups,
+        &retained_dir.join(probe_database_name),
+    )?;
     #[cfg(unix)]
     let original_owner = {
         use std::os::unix::fs::MetadataExt;
@@ -2750,8 +2991,10 @@ fn swap_promoted_store_into_place_journaled(
     for suffix in &predecessor {
         match fs::symlink_metadata(with_sidecar_suffix(&retained_database, suffix)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-            Ok(_) => return Err(io::Error::other("retained store already contains a file")),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(io::Error::other("retained store already contains a file").into());
+            }
         }
     }
 
@@ -2850,6 +3093,18 @@ fn predecessor_database_lock_is_contended(
     Ok(false)
 }
 
+const CORRUPT_SWAP_JOURNAL_MESSAGE: &str = "interrupted online upgrade swap journal for this database is unreadable or corrupt; no file was moved; follow the corrupt swap journal recovery in the upgrade documentation before retrying";
+
+/// Error payload naming the swap journal that blocks this database's upgrade.
+#[derive(Serialize)]
+struct CorruptSwapJournalView {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    code: &'static str,
+    message: &'static str,
+    journal_path: String,
+}
+
 fn read_stage_meta(path: &Path) -> Option<OnlineUpgradeStageMetaV1> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > MAX_STAGE_META_BYTES {
@@ -2859,15 +3114,28 @@ fn read_stage_meta(path: &Path) -> Option<OnlineUpgradeStageMetaV1> {
     serde_json::from_slice(&raw).ok()
 }
 
+/// How the operator asked for the predecessor daemon to be stopped before a swap.
+#[derive(Clone, Copy)]
+struct PredecessorStopRequest<'a> {
+    /// Canonical `--server-config`, used to verify `--predecessor-pid` identity.
+    server_config_path: &'a Path,
+    pid: Option<u32>,
+    systemd: Option<crate::cli::PredecessorSystemdScope>,
+}
+
 async fn try_resume_interrupted_online_upgrade_swap(
     identity: CommandIdentity,
     db_parent: &Path,
     database_path: &Path,
     db_file_name_str: &str,
     primary_backup_root: &Path,
-    predecessor_pid: Option<u32>,
-    predecessor_systemd: Option<crate::cli::PredecessorSystemdScope>,
+    predecessor: PredecessorStopRequest<'_>,
 ) -> Option<Terminal> {
+    let PredecessorStopRequest {
+        server_config_path,
+        pid: predecessor_pid,
+        systemd: predecessor_systemd,
+    } = predecessor;
     let entries = fs::read_dir(db_parent).ok()?;
     let mut stage_dirs: Vec<PathBuf> = entries
         .filter_map(Result::ok)
@@ -2886,10 +3154,35 @@ async fn try_resume_interrupted_online_upgrade_swap(
         let stage_meta_path = stage_root.join(STAGE_META_FILE);
         if journal_path.is_file() {
             let Ok(journal) = read_swap_journal(&journal_path) else {
-                return Some(local_error(
+                // An unreadable journal cannot name its own target, so ownership
+                // comes from the stage directory name. Another database's stage
+                // must not block this one; a legacy unscoped stage may be ours
+                // and still fails closed.
+                let belongs_to_other_database = stage_root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_none_or(|name| {
+                        matches!(
+                            classify_stage_dir_for_database(name, db_file_name_str),
+                            StageDirDatabaseMatch::DifferentOrUnrecognized
+                        )
+                    });
+                if belongs_to_other_database {
+                    continue;
+                }
+                let journal_display = journal_path.display().to_string();
+                eprintln!("corrupt online upgrade swap journal: {journal_display}");
+                return Some(local_error_with(
                     identity,
+                    &CorruptSwapJournalView {
+                        kind: "local",
+                        code: "corrupt_swap_journal",
+                        message: CORRUPT_SWAP_JOURNAL_MESSAGE,
+                        journal_path: journal_display,
+                    },
                     "corrupt_swap_journal",
-                    "interrupted online upgrade swap journal is unreadable or corrupt; inspect stage directory before retrying",
+                    CORRUPT_SWAP_JOURNAL_MESSAGE,
+                    2,
                 ));
             };
             let target_matches = journal.target_db == database_path
@@ -2913,12 +3206,8 @@ async fn try_resume_interrupted_online_upgrade_swap(
             // supervisor-restarted daemon or dead --predecessor-pid can never be
             // renamed under.
             if let Some(pid) = predecessor_pid {
-                if stop_predecessor_process(pid).await.is_err() {
-                    return Some(local_error(
-                        identity,
-                        "predecessor_stop_failed",
-                        "failed to stop --predecessor-pid cleanly before resuming interrupted swap journal",
-                    ));
+                if let Err(error) = stop_predecessor_process(pid, server_config_path).await {
+                    return Some(error.terminal(identity));
                 }
             } else if let Some(scope) = predecessor_systemd
                 && stop_predecessor_systemd_unit(scope).await.is_err()
@@ -2930,26 +3219,15 @@ async fn try_resume_interrupted_online_upgrade_swap(
                 ));
             }
             let retained_db_path = journal.retained_dir.join(db_file_name_str);
-            match predecessor_database_lock_is_contended(
+            if let Err(error) = refuse_swap_while_database_lock_is_held(
                 database_path,
                 primary_backup_root,
-                Some(&retained_db_path),
+                &retained_db_path,
             ) {
-                Ok(false) => {}
-                Ok(true) => {
-                    return Some(local_error(
-                        identity,
-                        "predecessor_still_running",
-                        "database lock is held by a live process; stop riffdbd or pass --predecessor-pid/--predecessor-systemd before resuming swap",
-                    ));
-                }
-                Err(_) => {
-                    return Some(local_error(
-                        identity,
-                        "predecessor_lock_probe_failed",
-                        "unable to verify predecessor database lock state; refuse swap resume fail-closed",
-                    ));
-                }
+                return Some(error.terminal(
+                    identity,
+                    "failed to resume interrupted online upgrade swap journal; inspect stage directory before retrying",
+                ));
             }
             if resume_online_upgrade_swap_journal(
                 &journal_path,
@@ -3003,12 +3281,8 @@ async fn try_resume_interrupted_online_upgrade_swap(
             let retained_predecessor_dir = stage_root.join("predecessor-retained");
             let stage_backups_dir = stage_root.join("backups");
             let swap_requested = if let Some(pid) = predecessor_pid {
-                if stop_predecessor_process(pid).await.is_err() {
-                    return Some(local_error(
-                        identity,
-                        "predecessor_stop_failed",
-                        "failed to stop --predecessor-pid cleanly before resuming database swap",
-                    ));
+                if let Err(error) = stop_predecessor_process(pid, server_config_path).await {
+                    return Some(error.terminal(identity));
                 }
                 true
             } else if let Some(scope) = predecessor_systemd {
@@ -3026,7 +3300,7 @@ async fn try_resume_interrupted_online_upgrade_swap(
             if swap_requested {
                 let fence_id = meta.fence_operation_id.clone().unwrap_or_default();
                 let promote_id = meta.promote_operation_id.clone().unwrap_or_default();
-                if swap_promoted_store_into_place_journaled(
+                if let Err(error) = swap_promoted_store_into_place_journaled(
                     &meta.database_id,
                     &fence_id,
                     &promote_id,
@@ -3035,12 +3309,9 @@ async fn try_resume_interrupted_online_upgrade_swap(
                     &retained_predecessor_dir,
                     &stage_backups_dir,
                     primary_backup_root,
-                )
-                .is_err()
-                {
-                    return Some(local_error(
+                ) {
+                    return Some(error.terminal(
                         identity,
-                        "online_swap_failed",
                         "failed to swap promoted successor database into configured path during resume; swap journal and predecessor artifacts remain in stage directory",
                     ));
                 }
@@ -3520,7 +3791,9 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let stage_dir = dir.join(".riffdb-online-upgrade-f09");
+        let stage_dir =
+            dir.join(".riffdb-online-upgrade-riffdb.redb-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f");
+        let server_config = dir.join("server.toml");
         let stage_data = stage_dir.join("data");
         let retained_dir = stage_dir.join("predecessor-retained");
         let backup_root = dir.join("backups");
@@ -3528,6 +3801,7 @@ mod tests {
         fs::create_dir_all(&stage_data).unwrap();
         fs::create_dir_all(&retained_dir).unwrap();
         fs::create_dir_all(&maint_dir).unwrap();
+        fs::write(&server_config, b"").unwrap();
 
         let target_db = dir.join("riffdb.redb");
         let stage_db = stage_data.join("riffdb.redb");
@@ -3537,6 +3811,30 @@ mod tests {
         let owner_lock_path = maint_dir.join("owner.lock");
         fs::write(&owner_lock_path, b"").unwrap();
 
+        // Case 0: a corrupt swap journal in ANOTHER database's stage directory
+        // must not block this database's upgrade.
+        let sibling_stage =
+            dir.join(".riffdb-online-upgrade-other.redb-1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e");
+        fs::create_dir_all(&sibling_stage).unwrap();
+        fs::write(sibling_stage.join(SWAP_JOURNAL_FILE), b"{not-valid-json").unwrap();
+        assert!(
+            try_resume_interrupted_online_upgrade_swap(
+                CommandIdentity::StorageUpgrade,
+                &dir,
+                &target_db,
+                "riffdb.redb",
+                &backup_root,
+                PredecessorStopRequest {
+                    server_config_path: &server_config,
+                    pid: None,
+                    systemd: None,
+                },
+            )
+            .await
+            .is_none(),
+            "a sibling database's corrupt swap journal must not block this database"
+        );
+
         // Case 1: corrupt swap.journal must fail closed with corrupt_swap_journal (never silently skipped).
         fs::write(&journal_path, b"{not-valid-json").unwrap();
         let corrupt = try_resume_interrupted_online_upgrade_swap(
@@ -3545,8 +3843,11 @@ mod tests {
             &target_db,
             "riffdb.redb",
             &backup_root,
-            None,
-            None,
+            PredecessorStopRequest {
+                server_config_path: &server_config,
+                pid: None,
+                systemd: None,
+            },
         )
         .await
         .expect("corrupt swap.journal must return terminal error");
@@ -3561,6 +3862,10 @@ mod tests {
         assert!(
             corrupt_out.contains("corrupt_swap_journal"),
             "corrupt swap.journal must fail closed with corrupt_swap_journal, got: {corrupt_out}"
+        );
+        assert!(
+            corrupt_out.contains(&journal_path.display().to_string()),
+            "corrupt_swap_journal must name the offending journal path, got: {corrupt_out}"
         );
 
         // Case 2: valid in-progress swap.journal + dead --predecessor-pid + live held owner.lock
@@ -3598,8 +3903,11 @@ mod tests {
             &target_db,
             "riffdb.redb",
             &backup_root,
-            Some(dead_pid),
-            None,
+            PredecessorStopRequest {
+                server_config_path: &server_config,
+                pid: Some(dead_pid),
+                systemd: None,
+            },
         )
         .await
         .expect("contended lock must refuse swap resume even when --predecessor-pid is dead");

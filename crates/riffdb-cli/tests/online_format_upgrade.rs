@@ -2733,3 +2733,303 @@ fn f68_release_source_upgrade_rolls_back_on_candidate_failure_and_stop_timeout()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// A live Epoch-1 primary prepared for `riffdb storage upgrade --online`, used by the
+/// F-09/F-49 predecessor lock and identity regressions.
+struct OnlineUpgradeFixture {
+    bins: Binaries,
+    certs: TlsMaterial,
+    primary: DaemonProcess,
+    primary_endpoint: String,
+    primary_cfg: PathBuf,
+    primary_db: PathBuf,
+    upgrade_cred: PathBuf,
+}
+
+impl OnlineUpgradeFixture {
+    fn start(work: &Path) -> TestResult<Self> {
+        let bins = Binaries::resolve(work)?;
+        let certs = TlsMaterial::copy_from_fixtures(work)?;
+        let primary_port = reserve_loopback_port()?;
+        let primary_endpoint = format!("https://127.0.0.1:{primary_port}");
+        let primary_dir = work.join("primary");
+        fs::create_dir_all(&primary_dir)?;
+        fs::set_permissions(&primary_dir, fs::Permissions::from_mode(0o700))?;
+        let primary_cfg = write_primary_config(&primary_dir, primary_port, &certs)?;
+        let primary_db = primary_dir.join("data/default.redb");
+
+        let mut primary = DaemonProcess::spawn(&bins.riffdbd, &primary_cfg, None)?;
+        primary.wait_ready()?;
+
+        let admin_cred = work.join("admin.credential");
+        bootstrap_admin(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+        )?;
+        let contract_file = work.join("contract.riff");
+        fs::write(&contract_file, CONTRACT_SOURCE)?;
+        let deploy = run_admin_cli_json(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            &["contract", "deploy", path_str(&contract_file)?],
+        )?;
+        assert_eq!(deploy["ok"], true, "{deploy}");
+        for idx in 1..=4_u64 {
+            execute_upsert(
+                &bins.riffdb,
+                work,
+                &primary_endpoint,
+                &certs.ca_pem,
+                &admin_cred,
+                idx,
+            )?;
+        }
+        let upgrade_cred = work.join("upgrade-operator.credential");
+        create_service_capability(
+            &bins.riffdb,
+            work,
+            &primary_endpoint,
+            &certs.ca_pem,
+            &admin_cred,
+            "lock-probe-upgrade-operator",
+            &[
+                json!({"type": "read_health"}),
+                json!({"type": "read_statistics"}),
+                json!({"type": "create_capability"}),
+                json!({"type": "administer_capabilities"}),
+                json!({"type": "replicate_changelog"}),
+                json!({"type": "fence_replication_primary"}),
+            ],
+            &upgrade_cred,
+        )?;
+        let epoch_1_marker = DurableFormatMarker::new(
+            StorageFormatEpoch::new(1).unwrap(),
+            REDB_LAYOUT_VERSION,
+            DurableFormatReaderVersion::new(1).unwrap(),
+            FormatWriter::new(1),
+        );
+        fs::write(
+            durable_format_marker_path(&primary_db),
+            encode_durable_format_marker(epoch_1_marker),
+        )?;
+        Ok(Self {
+            bins,
+            certs,
+            primary,
+            primary_endpoint,
+            primary_cfg,
+            primary_db,
+            upgrade_cred,
+        })
+    }
+
+    fn online_upgrade(&self, work: &Path, predecessor_pid: Option<u32>) -> TestResult<Value> {
+        let pid_text = predecessor_pid.map(|pid| pid.to_string());
+        let mut args = vec![
+            "storage",
+            "upgrade",
+            "--online",
+            "--database-path",
+            path_str(&self.primary_db)?,
+            "--candidate-binary",
+            path_str(&self.bins.riffdbd)?,
+            "--server-config",
+            path_str(&self.primary_cfg)?,
+        ];
+        if let Some(pid) = pid_text.as_deref() {
+            args.extend_from_slice(&["--predecessor-pid", pid]);
+        }
+        run_admin_cli_json(
+            &self.bins.riffdb,
+            work,
+            &self.primary_endpoint,
+            &self.certs.ca_pem,
+            &self.upgrade_cred,
+            &args,
+        )
+    }
+
+    /// Inode of the configured database path: a swap replaces it, a refusal must not.
+    fn database_inode(&self) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(&self.primary_db)?.ino())
+    }
+
+    fn retained_predecessor_stores(&self) -> TestResult<Vec<PathBuf>> {
+        let data_dir = self
+            .primary_db
+            .parent()
+            .ok_or_else(|| err("database parent missing"))?;
+        let mut retained = Vec::new();
+        for entry in fs::read_dir(data_dir)? {
+            let candidate = entry?
+                .path()
+                .join("predecessor-retained")
+                .join("default.redb");
+            if candidate.exists() {
+                retained.push(candidate);
+            }
+        }
+        Ok(retained)
+    }
+}
+
+/// PID of a process that has already exited and been reaped.
+fn reaped_process_pid() -> io::Result<u32> {
+    let mut child = Command::new("true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    child.wait()?;
+    Ok(pid)
+}
+
+/// A live process that is not `riffdbd`. It blocks reading stdin, so SIGTERM kills it
+/// (default disposition) while closing stdin lets it exit with status zero.
+struct BystanderProcess {
+    child: Option<Child>,
+}
+
+impl BystanderProcess {
+    fn spawn() -> io::Result<Self> {
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Self { child: Some(child) })
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    /// Closes stdin and reports whether the process exited on its own with status zero,
+    /// which is only possible when no signal terminated it first.
+    fn finish_unsignalled(mut self) -> io::Result<bool> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(false);
+        };
+        drop(child.stdin.take());
+        Ok(child.wait()?.success())
+    }
+}
+
+impl Drop for BystanderProcess {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+// F-09/F-49: the fresh swap path must probe the database lock itself. A stale
+// `--predecessor-pid` (already dead) while the real predecessor still holds the
+// database lock must refuse the swap instead of renaming files under it.
+// req: REP-005, REC-001
+#[test]
+fn f09_f49_fresh_online_swap_refuses_dead_predecessor_pid_while_database_lock_is_held()
+-> TestResult<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-f09-fresh-swap-lock-probe-")
+        .tempdir()?;
+    let work = temp.path();
+    let mut fixture = OnlineUpgradeFixture::start(work)?;
+    let inode_before = fixture.database_inode()?;
+
+    let refused = fixture.online_upgrade(work, Some(reaped_process_pid()?))?;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "predecessor_still_running",
+        "{refused}"
+    );
+    assert_eq!(
+        fixture.database_inode()?,
+        inode_before,
+        "refused fresh swap must leave the live predecessor database in place"
+    );
+    assert!(
+        fixture.retained_predecessor_stores()?.is_empty(),
+        "refused fresh swap must not move predecessor files into a retained directory"
+    );
+
+    fixture.primary.stop()?;
+    Ok(())
+}
+
+// F-09/F-49: the promoted-stopped resume path must verify `--predecessor-pid`
+// names a riffdbd before signalling it, and must probe the database lock before
+// swapping even when the named pid is already dead.
+// req: REP-005, REC-001
+#[test]
+fn f09_f49_promoted_stopped_resume_verifies_pid_identity_and_probes_database_lock() -> TestResult<()>
+{
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-f09-resume-swap-lock-probe-")
+        .tempdir()?;
+    let work = temp.path();
+    let mut fixture = OnlineUpgradeFixture::start(work)?;
+
+    // No `--predecessor-pid`: the promoted successor stays in its stage directory.
+    let staged = fixture.online_upgrade(work, None)?;
+    assert_eq!(staged["ok"], true, "{staged}");
+    assert_eq!(staged["result"]["status"], "upgraded_online");
+    let inode_before = fixture.database_inode()?;
+
+    // A live process that is not riffdbd must be refused without being signalled.
+    let bystander = BystanderProcess::spawn()?;
+    let not_riffdbd = fixture.online_upgrade(work, Some(bystander.pid()))?;
+    assert_eq!(not_riffdbd["ok"], false, "{not_riffdbd}");
+    assert_eq!(
+        not_riffdbd["error"]["code"], "predecessor_identity_unverified",
+        "{not_riffdbd}"
+    );
+    assert!(
+        bystander.finish_unsignalled()?,
+        "a --predecessor-pid that is not riffdbd must never be signalled"
+    );
+    assert_eq!(fixture.database_inode()?, inode_before);
+
+    // A dead pid counts as stopped, but the live predecessor still holds the lock.
+    let refused = fixture.online_upgrade(work, Some(reaped_process_pid()?))?;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "predecessor_still_running",
+        "{refused}"
+    );
+    assert_eq!(
+        fixture.database_inode()?,
+        inode_before,
+        "refused resume must leave the live predecessor database in place"
+    );
+    assert!(
+        fixture.retained_predecessor_stores()?.is_empty(),
+        "refused resume must not move predecessor files into a retained directory"
+    );
+
+    // The real predecessor pid is verified, stopped, and the swap completes.
+    let predecessor_pid = fixture
+        .primary
+        .pid()
+        .ok_or_else(|| err("predecessor pid missing"))?;
+    let resumed = fixture.online_upgrade(work, Some(predecessor_pid))?;
+    assert_eq!(resumed["ok"], true, "{resumed}");
+    assert_eq!(resumed["result"]["status"], "upgraded_online");
+    assert_ne!(
+        fixture.database_inode()?,
+        inode_before,
+        "verified resume must install the promoted successor"
+    );
+    assert_eq!(fixture.retained_predecessor_stores()?.len(), 1);
+    fixture.primary.disarm();
+    Ok(())
+}
