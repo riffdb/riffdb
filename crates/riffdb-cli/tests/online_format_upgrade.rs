@@ -2632,106 +2632,521 @@ fn err(msg: impl Into<String>) -> Box<dyn Error + Send + Sync> {
     msg.into().into()
 }
 
-// req: AFC-014, REC-001
-#[test]
-fn f68_release_source_upgrade_rolls_back_on_candidate_failure_and_stop_timeout() -> TestResult<()> {
-    let dir = std::env::temp_dir().join(format!("riffdb-f68-rollback-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let cfg_dir = dir.join("cfg");
-    let bin_dir = cfg_dir.join("bin");
-    let candidate_dir = dir.join("candidate");
-    fs::create_dir_all(&bin_dir)?;
-    fs::create_dir_all(&candidate_dir)?;
+/// F-68: `scripts/release-source-upgrade --config-root` rollback behaviour, driven
+/// through the real script with test doubles for `riffdbd` and `riffdb`.
+///
+/// The doubles re-execute themselves with `argv[0] = riffdbd`, so the script's
+/// `/proc/<pid>/cmdline` identity check passes on its own terms and the stop,
+/// rollback, and restart code is really reached. They block on a private FIFO
+/// instead of sleeping, record every start and signal in `<state>/events`, and
+/// hold `<state>/lifeline` open so the fixture can wait for all of them to be gone.
+#[cfg(target_os = "linux")]
+mod release_source_upgrade_rollback {
+    use super::*;
 
-    let db_path = cfg_dir.join("default.redb");
-    fs::write(&db_path, b"stub-db")?;
-    let server_toml = cfg_dir.join("server.toml");
-    fs::write(
-        &server_toml,
-        format!("[server]\ndatabase = \"{}\"\n", path_str(&db_path)?),
-    )?;
+    const PREDECESSOR_MARKER: &str = "PREDECESSOR_MARKER";
+    const CANDIDATE_MARKER: &str = "CANDIDATE_MARKER";
 
-    let write_exec = |path: &Path, body: &str| -> io::Result<()> {
+    const DAEMON_DOUBLE_PREAMBLE: &str = r#"#!/usr/bin/env bash
+# @MARKER@
+if [[ "${F68_STUB_REEXEC:-}" != 1 ]]; then
+    export F68_STUB_REEXEC=1
+    exec -a riffdbd bash "$0" "$@"
+fi
+unset F68_STUB_REEXEC
+state="$F68_STATE"
+role=@ROLE@
+exec 9>"$state/lifeline"
+mkfifo "$state/block.$$"
+exec 3<>"$state/block.$$"
+log() { printf '%s %s %s\n' "$role" "$1" "$$" >>"$state/events"; }
+park() { while :; do read -r _ <&3 || :; done; }
+ready() { printf 'riffdbd-ready-v1\tok\n'; }
+log start
+"#;
+
+    /// Exits cleanly on SIGTERM.
+    const GRACEFUL: &str = "trap 'log term; exit 0' TERM\nready\npark\n";
+    /// Ignores SIGTERM and keeps serving.
+    const IGNORES_TERM: &str = "trap 'log term-ignored' TERM\nready\npark\n";
+    /// Starts shutting down on SIGTERM but only exits once the script has rolled the
+    /// binaries back, i.e. after the stop timeout has already expired.
+    const EXITS_AFTER_ROLLBACK: &str = r#"bin_dir="$(dirname "$0")"
+finish_after_rollback() {
+    log term
+    while compgen -G "$bin_dir/.riffdbd.prev.*" >/dev/null; do
+        read -r -t 0.02 _ <&3 || :
+    done
+    log exit
+    exit 0
+}
+trap finish_after_rollback TERM
+ready
+park
+"#;
+    /// The first instance turns into a process that is not riffdbd when the candidate
+    /// CLI asks, modelling a recycled pid. Later instances serve normally.
+    const BECOMES_BYSTANDER: &str = r#"trap 'log term; exit 0' TERM
+ready
+if [[ ! -e "$state/morphed" ]]; then
+    read -r _ <"$state/morph.req"
+    : >"$state/morphed"
+    exec -a bystander bash "$state/bystander.sh"
+fi
+park
+"#;
+    const BYSTANDER: &str = r#"printf 'bystander start %s\n' "$$" >>"$F68_STATE/events"
+trap 'printf "bystander term %s\n" "$$" >>"$F68_STATE/events"; exit 0' TERM
+echo ack >"$F68_STATE/morph.ack"
+while :; do read -r _ <&3 || :; done
+"#;
+    /// Never reports readiness and ignores SIGTERM.
+    const STUCK: &str = "trap 'log term-ignored' TERM\npark\n";
+
+    const CANDIDATE_CLI: &str = "#!/usr/bin/env bash\n# CANDIDATE_MARKER\nprintf '{\"result\":{\"strategy\":\"compatible_restart\"}}\\n'\n";
+    /// Makes the running predecessor change identity before answering, so the pid
+    /// passes the script's first identity check and fails the one before SIGTERM.
+    const CANDIDATE_CLI_TRIGGERS_BYSTANDER: &str = r#"#!/usr/bin/env bash
+# CANDIDATE_MARKER
+if [[ ! -e "$F68_STATE/morphed" ]]; then
+    echo go >"$F68_STATE/morph.req"
+    read -r _ <"$F68_STATE/morph.ack"
+fi
+printf '{"result":{"strategy":"compatible_restart"}}\n'
+"#;
+
+    fn daemon_double(marker: &str, role: &str, behaviour: &str) -> String {
+        let mut script = DAEMON_DOUBLE_PREAMBLE
+            .replace("@MARKER@", marker)
+            .replace("@ROLE@", role);
+        script.push_str(behaviour);
+        script
+    }
+
+    fn write_exec(path: &Path, body: &str) -> io::Result<()> {
         fs::write(path, body)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-    };
+    }
 
-    let pred_riffdbd = "#!/usr/bin/env bash\n# PREDECESSOR_MARKER\ntrap 'exit 0' TERM INT\nprintf 'riffdbd-ready-v1\\tok\\n'\nwhile true; do sleep 0.1; done\n";
-    let pred_stub = "#!/usr/bin/env bash\n# PREDECESSOR_MARKER\nexit 0\n";
-    write_exec(&bin_dir.join("riffdbd"), pred_riffdbd)?;
-    write_exec(&bin_dir.join("riffdb"), pred_stub)?;
-    write_exec(&bin_dir.join("riffdb-mcp"), pred_stub)?;
+    fn pid_is_live(pid: u32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+            !status
+                .lines()
+                .any(|line| line.starts_with("State:\tZ") || line.starts_with("State:\tX"))
+        })
+    }
 
-    let cand_riffdb = "#!/usr/bin/env bash\n# CANDIDATE_MARKER\nprintf '{\"result\":{\"strategy\":\"compatible_restart\"}}\\n'\n";
-    let cand_riffdbd_fail = "#!/usr/bin/env bash\n# CANDIDATE_MARKER\nexit 1\n";
-    let cand_mcp = "#!/usr/bin/env bash\n# CANDIDATE_MARKER\nexit 0\n";
-    write_exec(&candidate_dir.join("riffdb"), cand_riffdb)?;
-    write_exec(&candidate_dir.join("riffdbd"), cand_riffdbd_fail)?;
-    write_exec(&candidate_dir.join("riffdb-mcp"), cand_mcp)?;
+    fn argv0_name(pid: u32) -> Option<String> {
+        let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let first = raw.split(|byte| *byte == 0).next()?;
+        Path::new(std::str::from_utf8(first).ok()?)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+    }
 
-    let upgrade_script = workspace_root().join("scripts/release-source-upgrade");
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        cfg_dir: PathBuf,
+        bin_dir: PathBuf,
+        candidate_dir: PathBuf,
+        state_dir: PathBuf,
+        server_toml: PathBuf,
+        lifeline: Option<fs::File>,
+        predecessor: Option<Child>,
+    }
 
-    // Case 1: Stopped daemon + failing candidate MUST roll back binaries and remove stale pid file.
-    let out1 = Command::new(&upgrade_script)
-        .current_dir(workspace_root())
-        .args([
-            "upgrade",
-            "--config-root",
-            path_str(&cfg_dir)?,
-            "--from-binaries",
-            path_str(&candidate_dir)?,
-        ])
-        .output()?;
-    assert!(
-        !out1.status.success(),
-        "failing candidate must cause upgrade to fail"
-    );
-    assert!(
-        fs::read_to_string(bin_dir.join("riffdbd"))?.contains("PREDECESSOR_MARKER"),
-        "candidate failure must roll back riffdbd to predecessor"
-    );
-    assert!(
-        !cfg_dir.join("riffdbd.pid").exists(),
-        "candidate failure when previously stopped must remove stale riffdbd.pid"
-    );
+    impl Fixture {
+        fn new(
+            predecessor_behaviour: &str,
+            candidate_daemon: &str,
+            candidate_cli: &str,
+        ) -> TestResult<Self> {
+            let temp = tempfile::Builder::new()
+                .prefix("riffdb-f68-rollback-")
+                .tempdir()?;
+            let cfg_dir = temp.path().join("cfg");
+            let bin_dir = cfg_dir.join("bin");
+            let candidate_dir = temp.path().join("candidate");
+            let state_dir = temp.path().join("state");
+            for dir in [&bin_dir, &candidate_dir, &state_dir] {
+                fs::create_dir_all(dir)?;
+            }
+            let db_path = cfg_dir.join("default.redb");
+            fs::write(&db_path, b"stub-db")?;
+            let server_toml = cfg_dir.join("server.toml");
+            fs::write(
+                &server_toml,
+                format!("[server]\ndatabase = \"{}\"\n", path_str(&db_path)?),
+            )?;
 
-    // Case 2: Running predecessor + stop timeout (predecessor ignores SIGTERM) MUST roll back binaries.
-    let stubborn_pred = "#!/usr/bin/env bash\n# PREDECESSOR_MARKER\ntrap '' TERM\nprintf 'riffdbd-ready-v1\\tok\\n'\nwhile true; do sleep 0.1; done\n";
-    write_exec(&bin_dir.join("riffdbd"), stubborn_pred)?;
-    let mut stubborn_child = Command::new(bin_dir.join("riffdbd"))
-        .args(["--config", path_str(&server_toml)?])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    fs::write(
-        cfg_dir.join("riffdbd.pid"),
-        format!("{}\n", stubborn_child.id()),
-    )?;
+            let inert = format!("#!/usr/bin/env bash\n# {PREDECESSOR_MARKER}\nexit 0\n");
+            write_exec(
+                &bin_dir.join("riffdbd"),
+                &daemon_double(PREDECESSOR_MARKER, "predecessor", predecessor_behaviour),
+            )?;
+            write_exec(&bin_dir.join("riffdb"), &inert)?;
+            write_exec(&bin_dir.join("riffdb-mcp"), &inert)?;
+            write_exec(&candidate_dir.join("riffdbd"), candidate_daemon)?;
+            write_exec(&candidate_dir.join("riffdb"), candidate_cli)?;
+            write_exec(
+                &candidate_dir.join("riffdb-mcp"),
+                &format!("#!/usr/bin/env bash\n# {CANDIDATE_MARKER}\nexit 0\n"),
+            )?;
+            fs::write(state_dir.join("bystander.sh"), BYSTANDER)?;
+            fs::write(state_dir.join("events"), b"")?;
 
-    let out2 = Command::new(&upgrade_script)
-        .current_dir(workspace_root())
-        .env("RIFFDB_UPGRADE_STOP_TIMEOUT_SECS", "1")
-        .args([
-            "upgrade",
-            "--config-root",
-            path_str(&cfg_dir)?,
-            "--from-binaries",
-            path_str(&candidate_dir)?,
-        ])
-        .output()?;
-    let _ = stubborn_child.kill();
-    let _ = stubborn_child.wait();
-    assert!(
-        !out2.status.success(),
-        "stop timeout must cause upgrade to fail"
-    );
-    assert!(
-        fs::read_to_string(bin_dir.join("riffdbd"))?.contains("PREDECESSOR_MARKER"),
-        "stop timeout must roll back riffdbd to predecessor"
-    );
+            for fifo in ["lifeline", "morph.req", "morph.ack"] {
+                let made = Command::new("mkfifo").arg(state_dir.join(fifo)).status()?;
+                if !made.success() {
+                    return Err(err(format!("mkfifo {fifo} failed")));
+                }
+            }
+            // A read-write open of a FIFO never blocks; it lets the read-only handle
+            // open too, and is then dropped so only daemon doubles remain as writers.
+            let lifeline_path = state_dir.join("lifeline");
+            let opener = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lifeline_path)?;
+            let lifeline = fs::File::open(&lifeline_path)?;
+            drop(opener);
 
-    let _ = fs::remove_dir_all(&dir);
-    Ok(())
+            Ok(Self {
+                _temp: temp,
+                cfg_dir,
+                bin_dir,
+                candidate_dir,
+                state_dir,
+                server_toml,
+                lifeline: Some(lifeline),
+                predecessor: None,
+            })
+        }
+
+        /// Starts the installed predecessor, records its pid file, and returns its
+        /// pid once it has reported readiness.
+        fn start_predecessor(&mut self) -> TestResult<u32> {
+            let mut child = Command::new(self.bin_dir.join("riffdbd"))
+                .args(["--config", path_str(&self.server_toml)?])
+                .env("F68_STATE", &self.state_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let pid = child.id();
+            let stdout = child.stdout.take();
+            self.predecessor = Some(child);
+            let mut ready = String::new();
+            BufReader::new(stdout.ok_or_else(|| err("predecessor stdout missing"))?)
+                .read_line(&mut ready)?;
+            if !ready.starts_with(READY_PREFIX) {
+                return Err(err(format!("predecessor double not ready: {ready:?}")));
+            }
+            if argv0_name(pid).as_deref() != Some("riffdbd") {
+                return Err(err("predecessor double does not present as riffdbd"));
+            }
+            fs::write(self.cfg_dir.join("riffdbd.pid"), format!("{pid}\n"))?;
+            Ok(pid)
+        }
+
+        fn run_upgrade(&self, extra_env: &[(&str, &str)]) -> TestResult<Output> {
+            let mut command = Command::new(workspace_root().join("scripts/release-source-upgrade"));
+            command
+                .current_dir(workspace_root())
+                .env("F68_STATE", &self.state_dir)
+                .env("RIFFDB_UPGRADE_STOP_TIMEOUT_SECS", "1")
+                .args([
+                    "upgrade",
+                    "--config-root",
+                    path_str(&self.cfg_dir)?,
+                    "--from-binaries",
+                    path_str(&self.candidate_dir)?,
+                ])
+                .stdin(Stdio::null());
+            for (key, value) in extra_env {
+                command.env(key, value);
+            }
+            Ok(command.output()?)
+        }
+
+        /// `(role, event, pid)` for everything the doubles recorded, in order.
+        fn events(&self) -> TestResult<Vec<(String, String, u32)>> {
+            let text = fs::read_to_string(self.state_dir.join("events"))?;
+            text.lines()
+                .map(|line| {
+                    let mut parts = line.split(' ');
+                    match (parts.next(), parts.next(), parts.next()) {
+                        (Some(role), Some(event), Some(pid)) => {
+                            Ok((role.to_owned(), event.to_owned(), pid.parse()?))
+                        }
+                        _ => Err(err(format!("malformed event line: {line}"))),
+                    }
+                })
+                .collect()
+        }
+
+        fn pids_with(&self, role: &str, event: &str) -> TestResult<Vec<u32>> {
+            Ok(self
+                .events()?
+                .into_iter()
+                .filter(|(r, e, _)| r == role && e == event)
+                .map(|(_, _, pid)| pid)
+                .collect())
+        }
+
+        /// Predecessor instances that are alive and still present as riffdbd.
+        fn live_predecessors(&self) -> TestResult<Vec<u32>> {
+            Ok(self
+                .pids_with("predecessor", "start")?
+                .into_iter()
+                .filter(|pid| pid_is_live(*pid) && argv0_name(*pid).as_deref() == Some("riffdbd"))
+                .collect())
+        }
+
+        fn pid_file(&self) -> PathBuf {
+            self.cfg_dir.join("riffdbd.pid")
+        }
+
+        fn pid_file_pid(&self) -> TestResult<u32> {
+            Ok(fs::read_to_string(self.pid_file())?.trim().parse()?)
+        }
+
+        fn installed_daemon_is_predecessor(&self) -> TestResult<bool> {
+            Ok(fs::read_to_string(self.bin_dir.join("riffdbd"))?.contains(PREDECESSOR_MARKER))
+        }
+
+        fn no_staged_binaries_remain(&self) -> TestResult<bool> {
+            for entry in fs::read_dir(&self.bin_dir)? {
+                if entry?.file_name().to_string_lossy().starts_with('.') {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SIGKILL every double that ever started, then block until each one has
+            // released the lifeline, so no process outlives the test.
+            if let Ok(events) = self.events() {
+                for (_, event, pid) in events {
+                    if event == "start" && pid_is_live(pid) {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", &pid.to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+            if let Some(mut child) = self.predecessor.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(mut lifeline) = self.lifeline.take() {
+                let mut sink = Vec::new();
+                let _ = lifeline.read_to_end(&mut sink);
+            }
+        }
+    }
+
+    fn stderr_text(output: &Output) -> String {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    // req: AFC-014, REC-001
+    #[test]
+    fn f68_release_source_upgrade_rolls_back_on_candidate_failure_and_stop_timeout()
+    -> TestResult<()> {
+        // Stopped daemon + failing candidate: roll back and remove the stale pid file.
+        let failing_candidate = format!("#!/usr/bin/env bash\n# {CANDIDATE_MARKER}\nexit 1\n");
+        let stopped = Fixture::new(GRACEFUL, &failing_candidate, CANDIDATE_CLI)?;
+        let out = stopped.run_upgrade(&[])?;
+        assert!(
+            !out.status.success(),
+            "failing candidate must cause upgrade to fail"
+        );
+        assert!(
+            stopped.installed_daemon_is_predecessor()?,
+            "candidate failure must roll back riffdbd to predecessor"
+        );
+        assert!(
+            !stopped.pid_file().exists(),
+            "candidate failure when previously stopped must remove stale riffdbd.pid"
+        );
+        drop(stopped);
+
+        // Stop timeout, predecessor never exits: roll back, leave the one original
+        // predecessor running, never SIGKILL it, and do not start a second one.
+        let healthy_candidate = daemon_double(CANDIDATE_MARKER, "candidate", GRACEFUL);
+        let mut stubborn = Fixture::new(IGNORES_TERM, &healthy_candidate, CANDIDATE_CLI)?;
+        let original = stubborn.start_predecessor()?;
+        let out = stubborn.run_upgrade(&[])?;
+        let stderr = stderr_text(&out);
+        assert!(!out.status.success(), "stop timeout must fail: {stderr}");
+        assert_eq!(
+            stubborn.pids_with("predecessor", "term-ignored")?,
+            vec![original],
+            "the script must have reached SIGTERM of the verified predecessor: {stderr}"
+        );
+        assert!(stubborn.installed_daemon_is_predecessor()?, "{stderr}");
+        assert!(stubborn.no_staged_binaries_remain()?, "{stderr}");
+        assert_eq!(
+            stubborn.live_predecessors()?,
+            vec![original],
+            "the original predecessor must survive and stay the only one: {stderr}"
+        );
+        assert_eq!(stubborn.pid_file_pid()?, original);
+        assert!(
+            stubborn.pids_with("candidate", "start")?.is_empty(),
+            "no candidate may start while the predecessor still runs"
+        );
+        assert!(
+            stderr.contains("is still running"),
+            "stop timeout with a surviving predecessor needs its own message: {stderr}"
+        );
+        drop(stubborn);
+
+        // Stop timeout, predecessor finishes shutting down just after the rollback:
+        // the service must not be left down behind a stale pid file.
+        let mut slow = Fixture::new(EXITS_AFTER_ROLLBACK, &healthy_candidate, CANDIDATE_CLI)?;
+        let original = slow.start_predecessor()?;
+        let out = slow.run_upgrade(&[])?;
+        let stderr = stderr_text(&out);
+        assert!(!out.status.success(), "stop timeout must fail: {stderr}");
+        assert_eq!(
+            slow.pids_with("predecessor", "exit")?,
+            vec![original],
+            "the original predecessor must exit on its own, never by SIGKILL: {stderr}"
+        );
+        assert!(slow.installed_daemon_is_predecessor()?, "{stderr}");
+        assert!(slow.no_staged_binaries_remain()?, "{stderr}");
+        let running = slow.live_predecessors()?;
+        assert_eq!(
+            running.len(),
+            1,
+            "exactly one predecessor must run from the restored binaries: {stderr}"
+        );
+        assert_ne!(running[0], original);
+        assert_eq!(slow.pid_file_pid()?, running[0], "{stderr}");
+        assert!(
+            slow.pids_with("candidate", "start")?.is_empty(),
+            "the candidate must not be started after a failed stop"
+        );
+        assert!(
+            stderr.contains("restarted the predecessor"),
+            "a restarted predecessor needs its own message: {stderr}"
+        );
+        Ok(())
+    }
+
+    // req: AFC-014, REC-001
+    #[test]
+    fn f68_release_source_upgrade_rolls_back_when_pid_stops_being_riffdbd_after_install()
+    -> TestResult<()> {
+        let healthy_candidate = daemon_double(CANDIDATE_MARKER, "candidate", GRACEFUL);
+        let mut fixture = Fixture::new(
+            BECOMES_BYSTANDER,
+            &healthy_candidate,
+            CANDIDATE_CLI_TRIGGERS_BYSTANDER,
+        )?;
+        let recycled = fixture.start_predecessor()?;
+        let out = fixture.run_upgrade(&[])?;
+        let stderr = stderr_text(&out);
+        assert!(!out.status.success(), "pid mismatch must fail: {stderr}");
+        assert_eq!(
+            fixture.pids_with("bystander", "start")?,
+            vec![recycled],
+            "the pid must have changed identity after the first check: {stderr}"
+        );
+        assert!(
+            fixture.pids_with("bystander", "term")?.is_empty() && pid_is_live(recycled),
+            "a pid that is no longer riffdbd must not be signalled: {stderr}"
+        );
+        assert!(fixture.installed_daemon_is_predecessor()?, "{stderr}");
+        assert!(fixture.no_staged_binaries_remain()?, "{stderr}");
+        let running = fixture.live_predecessors()?;
+        assert_eq!(
+            running.len(),
+            1,
+            "the vanished predecessor must be restarted from the restored binaries: {stderr}"
+        );
+        assert_ne!(running[0], recycled);
+        assert_eq!(fixture.pid_file_pid()?, running[0], "{stderr}");
+        assert!(
+            fixture.pids_with("candidate", "start")?.is_empty(),
+            "the candidate must not be started after a failed stop"
+        );
+        Ok(())
+    }
+
+    // req: AFC-014, REC-001
+    #[test]
+    fn f68_release_source_upgrade_sigkills_only_the_stuck_candidate() -> TestResult<()> {
+        let stuck_candidate = daemon_double(CANDIDATE_MARKER, "candidate", STUCK);
+        let mut fixture = Fixture::new(GRACEFUL, &stuck_candidate, CANDIDATE_CLI)?;
+        let original = fixture.start_predecessor()?;
+        let out = fixture.run_upgrade(&[("RIFFDB_UPGRADE_READY_TIMEOUT_SECS", "1")])?;
+        let stderr = stderr_text(&out);
+        assert!(!out.status.success(), "stuck candidate must fail: {stderr}");
+        assert_eq!(
+            fixture.pids_with("predecessor", "term")?,
+            vec![original],
+            "the predecessor must be stopped with SIGTERM: {stderr}"
+        );
+        let candidates = fixture.pids_with("candidate", "start")?;
+        assert_eq!(candidates.len(), 1, "{stderr}");
+        assert_eq!(
+            fixture.pids_with("candidate", "term-ignored")?,
+            candidates,
+            "the stuck candidate must get SIGTERM before SIGKILL: {stderr}"
+        );
+        assert!(
+            !pid_is_live(candidates[0]),
+            "a candidate that ignores SIGTERM must be SIGKILLed before rollback: {stderr}"
+        );
+        assert!(fixture.installed_daemon_is_predecessor()?, "{stderr}");
+        assert!(fixture.no_staged_binaries_remain()?, "{stderr}");
+        let running = fixture.live_predecessors()?;
+        assert_eq!(
+            running.len(),
+            1,
+            "the predecessor must be restarted from the restored binaries: {stderr}"
+        );
+        assert_ne!(running[0], original);
+        assert_eq!(fixture.pid_file_pid()?, running[0], "{stderr}");
+        Ok(())
+    }
+
+    // req: AFC-014, REC-001
+    #[test]
+    fn f68_release_source_upgrade_reports_failed_predecessor_restart_and_removes_pid_file()
+    -> TestResult<()> {
+        // The predecessor stops cleanly, the candidate fails, and the restored
+        // predecessor binary then refuses to start: nothing is running, so the
+        // pid file must not keep naming a dead process.
+        let failing_candidate = format!("#!/usr/bin/env bash\n# {CANDIDATE_MARKER}\nexit 1\n");
+        let starts_once = "trap 'log term; exit 0' TERM\nif [[ -e \"$state/started\" ]]; then exit 1; fi\n: >\"$state/started\"\nready\npark\n";
+        let mut fixture = Fixture::new(starts_once, &failing_candidate, CANDIDATE_CLI)?;
+        let original = fixture.start_predecessor()?;
+        let out = fixture.run_upgrade(&[])?;
+        let stderr = stderr_text(&out);
+        assert!(!out.status.success(), "{stderr}");
+        assert_eq!(fixture.pids_with("predecessor", "term")?, vec![original]);
+        assert!(fixture.installed_daemon_is_predecessor()?, "{stderr}");
+        assert!(fixture.live_predecessors()?.is_empty(), "{stderr}");
+        assert!(
+            !fixture.pid_file().exists(),
+            "a failed predecessor restart must remove the stale pid file: {stderr}"
+        );
+        assert!(
+            stderr.contains("riffdbd is not running"),
+            "a failed predecessor restart needs its own message: {stderr}"
+        );
+        Ok(())
+    }
 }
 
 /// A live Epoch-1 primary prepared for `riffdb storage upgrade --online`, used by the

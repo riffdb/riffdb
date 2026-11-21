@@ -74,6 +74,18 @@ binaries before stopping the live daemon and waits up to `RIFFDB_UPGRADE_STOP_TI
 (default `60` seconds) for clean shutdown; if the predecessor does not stop in time or the
 restarted daemon fails readiness, the script rolls back the previous binaries automatically.
 
+After a rollback the script exits non-zero and leaves at most one `riffdbd` running, from the
+restored binaries. The predecessor is only ever sent `SIGTERM`. If it misses the stop timeout,
+the script waits one more stop timeout: a predecessor that exits in that window is restarted,
+and one that is still alive is reported as still running (it has received `SIGTERM`, so check
+it before retrying). If the PID in `riffdbd.pid` stops being `riffdbd` for this `server.toml`
+during the upgrade, that process is not signalled and the predecessor is restarted. An upgraded
+daemon that does not report readiness within `RIFFDB_UPGRADE_READY_TIMEOUT_SECS` (default `30`
+seconds) is stopped, with `SIGKILL` if it ignores `SIGTERM`, before the predecessor is
+restarted; a restarted predecessor that is slow to report readiness is left running. If the
+predecessor cannot be restarted, the script removes `riffdbd.pid` and reports that `riffdbd` is
+not running.
+
 ### Single-Node Online Epoch Upgrade (`riffdb storage upgrade --online`)
 
 When moving across a physical storage epoch on a single node without `cargo riffdb upgrade`,
