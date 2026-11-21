@@ -184,3 +184,31 @@ fn uninterrupted_follower_stage_cutover_promotes_the_stage_sidecar() {
     assert_eq!(derived_origin(&path).as_deref(), Some("stage"));
     assert_eq!(stage_leftovers(&path), Vec::<String>::new());
 }
+
+#[test]
+fn repeated_publish_after_a_post_rename_failure_keeps_the_recorded_intent() {
+    let scope = crate::test_path::ScopedDirectory::new("follower-cutover-republish");
+    let path = scope.join("db.redb");
+    fixture(&path);
+    let operation =
+        ContractMigrationOperationId::from_unix_milliseconds_and_random(43, [0x5c; 10]).unwrap();
+    drop(RedbFollowerStore::open(&path).unwrap());
+    stamp_derived(&path, "predecessor");
+    let stage = crate::snapshot_follower_for_online_migration(&path, operation).unwrap();
+    drop(RedbFollowerStore::open(&stage).unwrap());
+    stamp_derived(&stage, "stage");
+    assert!(publish_observed(&path, operation, &mut cut_after(Step::DerivedSettled)).is_err());
+    // The caller retries the publish: the base is already in place, so the
+    // retry must finish the cutover from the intent recorded the first time,
+    // not record a new one from the half-moved stage.
+    crate::publish_follower_online_migration_stage(&path, operation)
+        .expect("retried publish completes the committed cutover");
+    drop(RedbFollowerStore::open(&path).unwrap());
+    assert_eq!(derived_origin(&path).as_deref(), Some("stage"));
+    assert_eq!(stage_leftovers(&path), Vec::<String>::new());
+
+    // With nothing left of the stage there is nothing to publish.
+    assert!(crate::publish_follower_online_migration_stage(&path, operation).is_err());
+    assert_eq!(derived_origin(&path).as_deref(), Some("stage"));
+    assert_eq!(stage_leftovers(&path), Vec::<String>::new());
+}

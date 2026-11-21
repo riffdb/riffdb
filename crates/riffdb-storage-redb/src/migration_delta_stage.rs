@@ -1171,8 +1171,9 @@ const FOLLOWER_CUTOVER_INTENT_LOCATOR: u8 = 0b10;
 /// place, keep it". The sentinel is written and made durable before the base
 /// rename and removed only after the marker rename is durable. It is a
 /// separate versioned file so the format marker's encoding is unchanged; a
-/// cutover interrupted by a binary that predates it has no sentinel and keeps
-/// the conservative discard.
+/// cutover interrupted by a binary that predates it has no sentinel, and one
+/// whose sentinel cannot be decoded is treated the same: both keep the
+/// conservative discard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FollowerCutoverIntentV1 {
     derived: bool,
@@ -1233,7 +1234,11 @@ fn read_follower_cutover_intent(
     stage_path: &Path,
 ) -> Result<Option<FollowerCutoverIntentV1>, StorageError> {
     match std::fs::read(follower_cutover_intent_path(stage_path)) {
-        Ok(bytes) => FollowerCutoverIntentV1::decode(&bytes).map(Some),
+        // A sentinel this binary cannot decode (damaged, or a later version)
+        // is treated as absent. Both sidecars it describes are rebuildable,
+        // so the conservative discard is always correct, while refusing would
+        // leave the follower unable to open over a hint file.
+        Ok(bytes) => Ok(FollowerCutoverIntentV1::decode(&bytes).ok()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
     }
@@ -1294,6 +1299,20 @@ pub(crate) fn publish_follower_online_migration_stage_observed(
     let stage_path = follower_online_migration_stage_path(follower_db_path, operation_id);
     let spill_path = follower_online_migration_delta_spill_path(follower_db_path, operation_id);
     remove_file_if_present(&spill_path)?;
+    if !path_exists(&stage_path)? {
+        // A retry after a failure past the commit point: the base is already
+        // in place and the sentinel written then is the only true record of
+        // what the stage carried. Finish from it; never rewrite it from the
+        // half-moved stage.
+        if path_exists(&crate::durable_format_marker_path(&stage_path))? {
+            return finalize_published_follower_online_migration_sidecars(
+                follower_db_path,
+                &stage_path,
+                observe,
+            );
+        }
+        return Err(storage_error(StorageErrorKind::Unavailable));
+    }
     // Record which sidecars the stage carries before the commit point, so a
     // resumed cutover never has to infer it from what is left on disk.
     write_follower_cutover_intent(
@@ -1921,8 +1940,9 @@ mod sweep_tests {
             );
         }
 
-        // An unreadable sentinel beside an interrupted cutover refuses the
-        // open instead of guessing which sidecars to keep.
+        // An unreadable sentinel beside an interrupted cutover is treated as
+        // absent: both sidecars are rebuildable, so the resume falls back to
+        // the conservative discard instead of refusing the open.
         let dir = crate::test_path::ScopedDirectory::new("follower-cutover-intent-corrupt");
         let follower_db = dir.join("follower.redb");
         let op = ContractMigrationOperationId::from_unix_milliseconds_and_random(31, [0x71; 10])
@@ -1936,17 +1956,16 @@ mod sweep_tests {
             b"RFCUTIN\x09\x01",
         )
         .unwrap();
-        assert_eq!(
+        assert!(
             complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
-                .expect_err("unknown sentinel version")
-                .kind(),
-            StorageErrorKind::CorruptData
+                .expect("unknown sentinel version falls back to the conservative discard")
         );
+        assert!(!crate::store::derived_store_path(&follower_db).exists());
         assert_eq!(
-            std::fs::read(crate::store::derived_store_path(&follower_db)).unwrap(),
-            b"derived",
-            "a refused resume must not touch the target sidecar"
+            std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
+            b"v2-marker"
         );
+        assert!(!follower_cutover_intent_path(&stage_path).exists());
     }
 
     // req: REP-005, REC-001
