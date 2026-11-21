@@ -212,6 +212,14 @@ impl ColumnarActivationSpec {
         self,
         history_incarnation: u64,
     ) -> Result<(ColumnarEngine, Option<ProjectionGeneration>), ColumnarError> {
+        self.open_reusing(history_incarnation, None)
+    }
+
+    pub(crate) fn open_reusing(
+        self,
+        history_incarnation: u64,
+        reusable: Option<&riffdb_columnar::ColumnarSnapshot>,
+    ) -> Result<(ColumnarEngine, Option<ProjectionGeneration>), ColumnarError> {
         if let Some((frontier, artifact)) = self.v2_selection {
             let generation = self.generation.ok_or(ColumnarError::Integrity(
                 "selected V2 generation identity is absent",
@@ -235,7 +243,7 @@ impl ColumnarActivationSpec {
         if let Some(selected) = self.controlled_manifest {
             options = options.with_controlled_manifest(selected);
         }
-        let engine = ColumnarEngine::open(self.definition, options)?;
+        let engine = ColumnarEngine::open_reusing_snapshot(self.definition, options, reusable)?;
         if self
             .expected_durable_frontier
             .is_some_and(|expected| engine.durable_frontier().position() != expected)
@@ -376,6 +384,23 @@ impl ColumnarEngineSlot {
         let mut slot = Self::cold(definition, directory, Some(generation), cold_frontier);
         slot.activation.controlled_manifest = Some(manifest);
         slot
+    }
+
+    /// Returns the live published snapshot for `generation` when the slot is
+    /// currently active on that generation so V1 advances can reuse immutable
+    /// segment `Arc`s without re-reading them from disk (`P-09`).
+    pub(crate) fn published_v1_snapshot_for(
+        &self,
+        generation: ProjectionGeneration,
+    ) -> Option<Arc<riffdb_columnar::ColumnarSnapshot>> {
+        let guard = self.state.lock().ok()?;
+        let ColumnarSlotState::Active(active) = &*guard else {
+            return None;
+        };
+        if active.generation != Some(generation) {
+            return None;
+        }
+        Some(active.engine.published_snapshot())
     }
 
     /// Registered definition for this projection.
@@ -1259,6 +1284,15 @@ impl ColumnarRuntime {
         binding: &ColumnarControlBinding,
         generation: &riffdb_storage_api::StoredColumnarProjectionGenerationV1,
     ) -> Result<ColumnarEngine, ColumnarError> {
+        self.open_controlled_generation_reusing(binding, generation, None)
+    }
+
+    pub(crate) fn open_controlled_generation_reusing(
+        &self,
+        binding: &ColumnarControlBinding,
+        generation: &riffdb_storage_api::StoredColumnarProjectionGenerationV1,
+        reusable: Option<&riffdb_columnar::ColumnarSnapshot>,
+    ) -> Result<ColumnarEngine, ColumnarError> {
         let artifact = generation
             .artifact()
             .map(|artifact| (artifact.length(), artifact.checksum()));
@@ -1299,7 +1333,7 @@ impl ColumnarRuntime {
         if artifact.is_some() {
             spec = spec.with_expected_durable_frontier(generation.frontier());
         }
-        spec.open(self.history_incarnation)
+        spec.open_reusing(self.history_incarnation, reusable)
             .map(|(engine, _)| engine)
     }
 
@@ -1307,6 +1341,15 @@ impl ColumnarRuntime {
         &self,
         binding: &ColumnarControlBinding,
         generation: &riffdb_storage_api::StoredColumnarProjectionGenerationV1,
+    ) -> Result<(ColumnarEngine, PreparedColumnarGenerationV1), ColumnarError> {
+        self.open_prepared_generation_reusing(binding, generation, None)
+    }
+
+    pub(crate) fn open_prepared_generation_reusing(
+        &self,
+        binding: &ColumnarControlBinding,
+        generation: &riffdb_storage_api::StoredColumnarProjectionGenerationV1,
+        reusable: Option<&riffdb_columnar::ColumnarSnapshot>,
     ) -> Result<(ColumnarEngine, PreparedColumnarGenerationV1), ColumnarError> {
         if generation.layout() == ColumnarProjectionLayoutV1::V2 {
             let validated = ValidatedColumnarV2Generation::open_prepared_candidate(
@@ -1321,7 +1364,7 @@ impl ColumnarRuntime {
             let engine = ColumnarEngine::from_validated_v2(binding.definition.clone(), validated)?;
             return Ok((engine, prepared));
         }
-        let engine = self.open_controlled_generation(binding, generation)?;
+        let engine = self.open_controlled_generation_reusing(binding, generation, reusable)?;
         let prepared = engine
             .prepared_v1_generation(&binding.spec, generation.clone(), self.process_generation)
             .map_err(|_| ColumnarError::Integrity("prepared V1 witness does not match"))?;

@@ -416,11 +416,14 @@ impl CheckpointDir {
         Ok(Some(ManifestV1::decode(&bytes)?))
     }
 
-    /// Opens segments listed in the manifest and builds working state.
-    pub(crate) fn open_from_manifest(
+    /// Opens segments listed in the manifest, reusing already-verified immutable
+    /// `Arc<Segment>` instances from `reusable` when `(file_name, checksum, org)`
+    /// matches and the segment file is present on disk (`P-09`).
+    pub(crate) fn open_from_manifest_reusing(
         &self,
         manifest: &ManifestV1,
         expected_fingerprint: DefinitionFingerprint,
+        reusable: Option<&crate::store::ColumnarSnapshot>,
     ) -> Result<WorkingState, CheckpointError> {
         if manifest.fingerprint != expected_fingerprint {
             return Err(CheckpointError::FingerprintMismatch {
@@ -436,6 +439,17 @@ impl CheckpointDir {
         for entry in &manifest.segments {
             referenced.insert(entry.file_name.clone());
             let path = self.root.join(&entry.file_name);
+            if let Some(snapshot) = reusable
+                && let Some(existing) = snapshot.segments.iter().find(|segment| {
+                    segment.id.0 == entry.file_name
+                        && segment.checksum == entry.checksum
+                        && segment.org == entry.org
+                })
+                && path.is_file()
+            {
+                working.segments.push(std::sync::Arc::clone(existing));
+                continue;
+            }
             let bytes = fs::read(&path)
                 .map_err(|_| CheckpointError::SegmentIntegrity("segment file missing"))?;
             let checksum = checksum_bytes(&bytes);

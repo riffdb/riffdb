@@ -181,6 +181,16 @@ impl ColumnarEngine {
         definition: RegisteredDefinition,
         options: OpenOptions,
     ) -> Result<Self, ColumnarError> {
+        Self::open_reusing_snapshot(definition, options, None)
+    }
+
+    /// Opens a V1 projection directory while reusing verified immutable
+    /// segments from an in-memory snapshot of the same controlled directory (`P-09`).
+    pub fn open_reusing_snapshot(
+        definition: RegisteredDefinition,
+        options: OpenOptions,
+        reusable: Option<&ColumnarSnapshot>,
+    ) -> Result<Self, ColumnarError> {
         let controlled = options.controlled_manifest.is_some();
         let selected_artifact = options.controlled_manifest.flatten();
         let checkpoint = CheckpointDir::new(options.directory, controlled)?;
@@ -209,7 +219,11 @@ impl ColumnarEngine {
                         },
                     ));
                 }
-                let working = checkpoint.open_from_manifest(&manifest, definition.fingerprint())?;
+                let working = checkpoint.open_from_manifest_reusing(
+                    &manifest,
+                    definition.fingerprint(),
+                    reusable,
+                )?;
                 // Visible regresses to durable; replay will catch up.
                 apply.working = working;
                 apply.published = Arc::new(apply.working.to_snapshot(manifest.durable_frontier));

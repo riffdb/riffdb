@@ -288,6 +288,16 @@ impl ColumnarSnapshot {
     ) -> Option<BTreeMap<&'s PrimaryKeyBytes, MergedRowRef<'s>>> {
         self.merged_org_ref_bounded_with_segment_filter(org, maximum, |_| true)
     }
+
+    /// Bounded live primary-key extraction for one org without cloning row cells (`P-12`).
+    pub fn merged_org_keys_bounded(
+        &self,
+        org: &OrgKey,
+        maximum: usize,
+    ) -> Option<Vec<PrimaryKeyBytes>> {
+        let merged = self.merged_org_ref_bounded(org, maximum)?;
+        Some(merged.into_keys().cloned().collect())
+    }
 }
 
 /// One row after merge (live only).

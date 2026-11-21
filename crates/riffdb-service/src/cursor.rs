@@ -44,6 +44,10 @@ pub const CURSOR_TOKEN_BYTES: usize = 16;
 pub const MAX_LIVE_CURSORS: usize = 4_096;
 /// Maximum live cursors owned by one stable principal.
 pub const MAX_LIVE_CURSORS_PER_PRINCIPAL: usize = 64;
+/// Maximum total estimated retained snapshot bytes across live cursors (`P-12`).
+pub const MAX_LIVE_CURSOR_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum estimated retained snapshot bytes owned by one stable principal (`P-12`).
+pub const MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL: usize = 16 * 1024 * 1024;
 /// Maximum attempts to generate an insertable cursor token.
 pub const MAX_CURSOR_TOKEN_GENERATION_ATTEMPTS: usize = 3;
 /// Fixed process-local cursor lifetime.
@@ -284,6 +288,7 @@ impl Error for CursorAccessError {}
 struct CursorEntry<Principal, Lookup, State> {
     binding: CursorBinding<Principal, Lookup>,
     state: Arc<State>,
+    retained_bytes: usize,
     created_at: CursorTick,
     expires_at: CursorTick,
 }
@@ -363,7 +368,7 @@ where
         Principal: Clone,
         Lookup: Clone,
     {
-        self.register_inner(binding, state, false)
+        self.register_inner(binding, state, 0, false)
     }
 
     /// Registers checked state and records any prior live token for the same
@@ -380,19 +385,38 @@ where
         Principal: Clone,
         Lookup: Clone,
     {
-        self.register_inner(binding, state, true)
+        self.register_inner(binding, state, 0, true)
+    }
+
+    pub(crate) fn register_replacing_with_bytes(
+        &self,
+        binding: CursorBinding<Principal, Lookup>,
+        state: State,
+        retained_bytes: usize,
+    ) -> Result<CursorRegistration<Principal, Lookup, State>, CursorUnavailable>
+    where
+        Principal: Clone,
+        Lookup: Clone,
+    {
+        self.register_inner(binding, state, retained_bytes, true)
     }
 
     fn register_inner(
         &self,
         binding: CursorBinding<Principal, Lookup>,
         state: State,
+        retained_bytes: usize,
         replace: bool,
     ) -> Result<CursorRegistration<Principal, Lookup, State>, CursorUnavailable>
     where
         Principal: Clone,
         Lookup: Clone,
     {
+        if retained_bytes > MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
+            || retained_bytes > MAX_LIVE_CURSOR_BYTES
+        {
+            return Err(CursorUnavailable);
+        }
         for _ in 0..MAX_CURSOR_TOKEN_GENERATION_ATTEMPTS {
             let mut bytes = [0_u8; CURSOR_TOKEN_BYTES];
             self.generator
@@ -416,7 +440,8 @@ where
             } else {
                 None
             };
-            let evicted = self.make_room(&mut inner, &binding.principal, supersedes)?;
+            let evicted =
+                self.make_room(&mut inner, &binding.principal, supersedes, retained_bytes)?;
             let expires_at = now.checked_add(CURSOR_LIFETIME).ok_or(CursorUnavailable)?;
             let state = Arc::new(state);
             inner.entries.insert(
@@ -424,6 +449,7 @@ where
                 CursorEntry {
                     binding: binding.clone(),
                     state: Arc::clone(&state),
+                    retained_bytes,
                     created_at: now,
                     expires_at,
                 },
@@ -499,6 +525,10 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = self.clock.now().unwrap_or(CursorTick(0));
         let _ = inner.observe_and_purge(now);
+        let retained_bytes = inner
+            .entries
+            .get(&token)
+            .map_or(0, |entry| entry.retained_bytes);
         inner
             .entries
             .retain(|existing, entry| *existing == token || entry.binding != binding);
@@ -510,6 +540,7 @@ where
             CursorEntry {
                 binding,
                 state,
+                retained_bytes,
                 created_at: now,
                 expires_at,
             },
@@ -531,7 +562,8 @@ where
         Ok((inner, now))
     }
 
-    /// Evicts oldest entries so one new registration for `principal` fits.
+    /// Evicts oldest entries so one new registration for `principal` fits both
+    /// count limits and global/per-principal retained byte budgets (`P-12`).
     ///
     /// Entries listed in `retain` (the not-yet-superseded prior token for a
     /// replace-or-insert registration) are never chosen for eviction.
@@ -540,43 +572,68 @@ where
         inner: &mut CursorRegistryInner<Principal, Lookup, State>,
         principal: &Principal,
         retain: Option<CursorToken>,
+        incoming_bytes: usize,
     ) -> Result<bool, CursorUnavailable> {
         let mut evicted = false;
-        let (principal_count, principal_oldest) = inner
-            .entries
-            .iter()
-            .filter(|(token, entry)| {
-                Some(**token) != retain && &entry.binding.principal == principal
-            })
-            .fold((0usize, None), |(count, oldest), (token, entry)| {
-                let oldest = match oldest {
-                    Some((_, tick)) if tick <= entry.created_at => oldest,
-                    _ => Some((*token, entry.created_at)),
-                };
-                (count + 1, oldest)
-            });
-        if principal_count >= MAX_LIVE_CURSORS_PER_PRINCIPAL {
-            let oldest = principal_oldest.map(|(token, _)| token);
-            let Some(oldest) = oldest else {
+        loop {
+            let (principal_count, principal_bytes, principal_oldest) = inner
+                .entries
+                .iter()
+                .filter(|(token, entry)| {
+                    Some(**token) != retain && &entry.binding.principal == principal
+                })
+                .fold(
+                    (0usize, 0usize, None),
+                    |(count, bytes, oldest), (token, entry)| {
+                        let oldest = match oldest {
+                            Some((_, tick)) if tick <= entry.created_at => oldest,
+                            _ => Some((*token, entry.created_at)),
+                        };
+                        (
+                            count + 1,
+                            bytes.saturating_add(entry.retained_bytes),
+                            oldest,
+                        )
+                    },
+                );
+            let count_exceeded = principal_count >= MAX_LIVE_CURSORS_PER_PRINCIPAL;
+            let bytes_exceeded = principal_bytes.saturating_add(incoming_bytes)
+                > MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL;
+            if !count_exceeded && !bytes_exceeded {
+                break;
+            }
+            let Some((oldest, _)) = principal_oldest else {
                 return Err(CursorUnavailable);
             };
             inner.entries.remove(&oldest);
             evicted = true;
         }
-        let (live, global_oldest) = inner
-            .entries
-            .iter()
-            .filter(|(token, _)| Some(**token) != retain)
-            .fold((0usize, None), |(count, oldest), (token, entry)| {
-                let oldest = match oldest {
-                    Some((_, tick)) if tick <= entry.created_at => oldest,
-                    _ => Some((*token, entry.created_at)),
-                };
-                (count + 1, oldest)
-            });
-        if live >= MAX_LIVE_CURSORS {
-            let oldest = global_oldest.map(|(token, _)| token);
-            let Some(oldest) = oldest else {
+        loop {
+            let (live, global_bytes, global_oldest) = inner
+                .entries
+                .iter()
+                .filter(|(token, _)| Some(**token) != retain)
+                .fold(
+                    (0usize, 0usize, None),
+                    |(count, bytes, oldest), (token, entry)| {
+                        let oldest = match oldest {
+                            Some((_, tick)) if tick <= entry.created_at => oldest,
+                            _ => Some((*token, entry.created_at)),
+                        };
+                        (
+                            count + 1,
+                            bytes.saturating_add(entry.retained_bytes),
+                            oldest,
+                        )
+                    },
+                );
+            let count_exceeded = live >= MAX_LIVE_CURSORS;
+            let bytes_exceeded =
+                global_bytes.saturating_add(incoming_bytes) > MAX_LIVE_CURSOR_BYTES;
+            if !count_exceeded && !bytes_exceeded {
+                break;
+            }
+            let Some((oldest, _)) = global_oldest else {
                 return Err(CursorUnavailable);
             };
             inner.entries.remove(&oldest);
@@ -1723,6 +1780,33 @@ pub(crate) struct RetainedProjectedTableSnapshotV1 {
         Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
 }
 
+impl RetainedProjectedTableSnapshotV1 {
+    /// Conservative retained heap byte estimate for global/per-principal cursor
+    /// byte-budget enforcement (`P-12`).
+    #[must_use]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self.epoch_key.len().saturating_add(128);
+        for row in &self.candidate_rows {
+            total = total.saturating_add(64);
+            for (name, value) in row.fields() {
+                let val_bytes = riffdb_types::canonical_value_encoded_len(value).unwrap_or(64);
+                total = total
+                    .saturating_add(name.len())
+                    .saturating_add(val_bytes)
+                    .saturating_add(32);
+            }
+        }
+        if let Some((_, keys)) = &self.policy_candidates {
+            for key in keys {
+                total = total
+                    .saturating_add(key.as_bytes().len())
+                    .saturating_add(24);
+            }
+        }
+        total
+    }
+}
+
 /// Registry-only ranked tokenized continuation bound to one retained provider snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TokenizedTextCursorState {
@@ -2454,12 +2538,16 @@ impl ServiceCursorRegistries {
         lookup: QueryCursorLookup,
         state: TokenizedTextCursorState,
     ) -> Result<CursorPublicationGuard<'_>, CursorUnavailable> {
-        let registration = self.registry.register_replacing(
+        let retained_bytes = state
+            .projected_snapshot()
+            .map_or(0, |snapshot| snapshot.estimated_bytes());
+        let registration = self.registry.register_replacing_with_bytes(
             CursorBinding::new(
                 principal.clone(),
                 ServiceCursorLookup::TokenizedText(lookup),
             ),
             ServiceCursorState::TokenizedText(Arc::new(state)),
+            retained_bytes,
         )?;
         Ok(self.publication_guard_exclusive(registration))
     }
@@ -2891,6 +2979,7 @@ mod tests {
                 CursorEntry {
                     binding: binding(ordinal as u16, 0),
                     state: Arc::new(state(0)),
+                    retained_bytes: 0,
                     created_at: CursorTick(0),
                     expires_at: CursorTick(u64::MAX),
                 },
@@ -2898,7 +2987,7 @@ mod tests {
         }
         assert!(
             registry
-                .make_room(&mut inner, &u16::MAX, Some(token(0)))
+                .make_room(&mut inner, &u16::MAX, Some(token(0)), 0)
                 .unwrap()
         );
         assert!(inner.entries.contains_key(&token(0)));
@@ -4047,6 +4136,57 @@ mod tests {
                 limit,
             ),
             Err(CursorBindingError)
+        ));
+    }
+
+    #[test]
+    fn cursor_registry_evicts_oldest_entries_when_byte_budget_is_exceeded() {
+        let clock = Arc::new(FixedClock::at(0));
+        let registry: CursorRegistry<u32, u32, u32, _, _> =
+            CursorRegistry::new(SequentialGenerator::new(), Arc::clone(&clock));
+        let half_limit = MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL / 2;
+
+        let first = registry
+            .register_replacing_with_bytes(CursorBinding::new(1, 10), 1, half_limit)
+            .expect("first cursor fits");
+        assert!(!first.evicted());
+        clock.set_tick(CursorTick(1_000));
+
+        let second = registry
+            .register_replacing_with_bytes(CursorBinding::new(1, 20), 2, half_limit)
+            .expect("second cursor fits exactly");
+        assert!(!second.evicted());
+        clock.set_tick(CursorTick(2_000));
+
+        // Third cursor for same principal exceeds per-principal byte budget and evicts oldest.
+        let third = registry
+            .register_replacing_with_bytes(CursorBinding::new(1, 30), 3, 1_024)
+            .expect("third cursor evicts oldest to fit byte budget");
+        assert!(third.evicted());
+        assert!(matches!(
+            registry.resolve(first.token(), &CursorBinding::new(1, 10)),
+            Err(CursorAccessError::InvalidCursor)
+        ));
+        assert_eq!(
+            *registry
+                .resolve(second.token(), &CursorBinding::new(1, 20))
+                .expect("second stays live"),
+            2
+        );
+        assert_eq!(
+            *registry
+                .resolve(third.token(), &CursorBinding::new(1, 30))
+                .expect("third is live"),
+            3
+        );
+        // Oversized single cursor fails closed.
+        assert!(matches!(
+            registry.register_replacing_with_bytes(
+                CursorBinding::new(1, 40),
+                4,
+                MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL + 1,
+            ),
+            Err(CursorUnavailable)
         ));
     }
 }

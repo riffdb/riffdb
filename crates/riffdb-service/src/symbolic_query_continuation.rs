@@ -405,17 +405,225 @@ pub(crate) fn resolve_projected_table_cursor(
     Ok((cursor_lookup, prior, resolved_head))
 }
 
+pub(crate) struct FreshProjectedTableRows {
+    pub(crate) candidate_rows: Vec<QueryRow>,
+    pub(crate) application_head: u64,
+    pub(crate) epoch_key: String,
+    pub(crate) epoch: u64,
+    pub(crate) policy_candidates:
+        Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
+}
+
+/// Builds a columnar query request pushing down all supported comparison
+/// predicates, non-null projected `ORDER BY` terms, and safe tight limits (`P-12`).
+pub(crate) fn build_columnar_query_request(
+    program: &QueryAccessProgramV1,
+    step: &riffdb_query_ir::QueryAccessStep,
+    parameters: &QueryParameters,
+    contract_entity: &riffdb_contract_ir::EntitySchema,
+    definition: &riffdb_columnar::RegisteredDefinition,
+    access: &riffdb_query_ir::AuthorizationEntityAccess,
+    partition_value: &CanonicalValue,
+) -> riffdb_columnar::ColumnarQueryRequest {
+    use riffdb_columnar::{ColumnPredicate, OrderSpec, SortDirection};
+    use riffdb_query_ir::{AccessDirection, QueryAccessKind, QueryPredicateOperator};
+    use std::collections::BTreeSet;
+
+    let mut pushed_predicates = Vec::new();
+    let mut all_predicates_exact = true;
+    for predicate in step.predicates() {
+        let Some(field_id) = access.internal_field_id(predicate.field()) else {
+            all_predicates_exact = false;
+            continue;
+        };
+        if !definition.projected_fields().contains(&field_id) {
+            all_predicates_exact = false;
+            continue;
+        }
+        let expected_tag = contract_entity.record().field(field_id).map(|field| {
+            let value_type = field.value_type();
+            value_type.optional_inner().unwrap_or(value_type).tag()
+        });
+        let Some(value) = crate::symbolic_query::resolve_static_or_param_value(
+            predicate.value(),
+            parameters,
+            expected_tag,
+        ) else {
+            all_predicates_exact = false;
+            continue;
+        };
+        match predicate.operator() {
+            QueryPredicateOperator::Equal => {
+                pushed_predicates.push(ColumnPredicate::Eq {
+                    field: field_id,
+                    value,
+                });
+            }
+            QueryPredicateOperator::GreaterEqual => {
+                pushed_predicates.push(ColumnPredicate::Range {
+                    field: field_id,
+                    low: Some(value),
+                    high: None,
+                });
+            }
+            QueryPredicateOperator::Less => {
+                pushed_predicates.push(ColumnPredicate::Range {
+                    field: field_id,
+                    low: None,
+                    high: Some(value),
+                });
+            }
+            QueryPredicateOperator::Greater => {
+                // Inclusive lower bound is a conservative superset; executor still enforces strict >.
+                pushed_predicates.push(ColumnPredicate::Range {
+                    field: field_id,
+                    low: Some(value),
+                    high: None,
+                });
+                all_predicates_exact = false;
+            }
+            QueryPredicateOperator::LessEqual => match value {
+                CanonicalValue::I64(n) => {
+                    if let Some(next) = n.checked_add(1) {
+                        pushed_predicates.push(ColumnPredicate::Range {
+                            field: field_id,
+                            low: None,
+                            high: Some(CanonicalValue::I64(next)),
+                        });
+                    } else {
+                        all_predicates_exact = false;
+                    }
+                }
+                CanonicalValue::U64(n) => {
+                    if let Some(next) = n.checked_add(1) {
+                        pushed_predicates.push(ColumnPredicate::Range {
+                            field: field_id,
+                            low: None,
+                            high: Some(CanonicalValue::U64(next)),
+                        });
+                    } else {
+                        all_predicates_exact = false;
+                    }
+                }
+                _ => {
+                    all_predicates_exact = false;
+                }
+            },
+            _ => {
+                all_predicates_exact = false;
+            }
+        }
+    }
+
+    let mut pushed_order = Vec::new();
+    let mut all_order_pushed = true;
+    if program.surface().aggregates().is_empty() {
+        if let QueryAccessKind::Index {
+            fields, direction, ..
+        } = step.access()
+        {
+            let dir = match direction {
+                AccessDirection::Forward => SortDirection::Asc,
+                AccessDirection::Reverse => SortDirection::Desc,
+            };
+            for field_name in fields {
+                let Some(field_id) = access.internal_field_id(field_name) else {
+                    all_order_pushed = false;
+                    break;
+                };
+                let non_optional = contract_entity
+                    .record()
+                    .field(field_id)
+                    .is_some_and(|field| !field.value_type().is_optional());
+                if !definition.projected_fields().contains(&field_id) || !non_optional {
+                    all_order_pushed = false;
+                    break;
+                }
+                pushed_order.push(OrderSpec {
+                    field: field_id,
+                    direction: dir,
+                });
+            }
+            if !all_order_pushed {
+                pushed_order.clear();
+            }
+        }
+    } else {
+        all_order_pushed = false;
+    }
+
+    let max_candidates = usize::try_from(MAX_QUERY_SCANNED_ROWS).unwrap_or(1_024);
+    let request_limit =
+        if all_predicates_exact && all_order_pushed && program.surface().aggregates().is_empty() {
+            let ceiling = match step.row_limit() {
+                QueryRowLimit::Literal(value) => usize::try_from(*value).unwrap_or(max_candidates),
+                QueryRowLimit::Parameter { .. } => {
+                    usize::try_from(step.maximum_rows().min(MAX_QUERY_SCANNED_ROWS))
+                        .unwrap_or(max_candidates)
+                }
+                QueryRowLimit::BoundedParameter { maximum, .. } => {
+                    usize::try_from((*maximum).min(step.maximum_rows())).unwrap_or(max_candidates)
+                }
+                QueryRowLimit::CandidateComplete { maximum } => usize::from(*maximum),
+            };
+            ceiling.min(max_candidates).saturating_add(1)
+        } else {
+            max_candidates.saturating_add(1)
+        };
+
+    let selected_fields = if program.surface().aggregates().is_empty() {
+        let mut needed = BTreeSet::new();
+        for name in step.selected_fields() {
+            if let Some(fid) = access.internal_field_id(name) {
+                needed.insert(fid);
+            }
+        }
+        for predicate in step.predicates() {
+            if let Some(fid) = access.internal_field_id(predicate.field()) {
+                needed.insert(fid);
+            }
+        }
+        if let QueryAccessKind::Index { fields, .. } = step.access() {
+            for name in fields {
+                if let Some(fid) = access.internal_field_id(name) {
+                    needed.insert(fid);
+                }
+            }
+        }
+        let narrowed = definition
+            .projected_fields()
+            .iter()
+            .copied()
+            .filter(|fid| needed.contains(fid))
+            .collect::<Vec<_>>();
+        if narrowed.is_empty() {
+            definition.projected_fields().to_vec()
+        } else {
+            narrowed
+        }
+    } else {
+        definition.projected_fields().to_vec()
+    };
+
+    riffdb_columnar::ColumnarQueryRequest {
+        org_scope: partition_value.clone(),
+        select: selected_fields,
+        predicates: pushed_predicates,
+        order: pushed_order,
+        limit: Some(request_limit),
+        group_by: None,
+        aggregate: None,
+        budget: riffdb_columnar::QueryBudget::default(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_projected_table_page<'a>(
     service: &'a RiffDbServiceInner,
     context: &RequestContext,
     program: &QueryAccessProgramV1,
     parameters: &QueryParameters,
-    candidate_rows: Vec<QueryRow>,
-    application_head: u64,
-    epoch_key: String,
-    epoch: u64,
-    policy_candidates: Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
+    fresh: Option<FreshProjectedTableRows>,
     cursor_lookup: QueryCursorLookup,
     prior: Option<&TokenizedTextCursorState>,
     plan_hash: QueryPlanHash,
@@ -451,25 +659,15 @@ pub(crate) fn execute_projected_table_page<'a>(
     };
     enum ProjectedRowsSource {
         Retained(Arc<crate::cursor::RetainedProjectedTableSnapshotV1>),
-        Fresh {
-            candidate_rows: Vec<riffdb_query_executor::QueryRow>,
-            application_head: u64,
-            epoch_key: String,
-            epoch: u64,
-            policy_candidates: Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
-        },
+        Fresh(FreshProjectedTableRows),
     }
     let rows_source =
         if let Some(retained) = prior.and_then(TokenizedTextCursorState::projected_snapshot) {
             ProjectedRowsSource::Retained(Arc::clone(retained))
         } else {
-            ProjectedRowsSource::Fresh {
-                candidate_rows,
-                application_head,
-                epoch_key,
-                epoch,
-                policy_candidates,
-            }
+            ProjectedRowsSource::Fresh(fresh.ok_or_else(|| {
+                service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
+            })?)
         };
     let (candidate_rows_ref, application_head, epoch_key_ref, epoch) = match &rows_source {
         ProjectedRowsSource::Retained(retained) => (
@@ -478,17 +676,11 @@ pub(crate) fn execute_projected_table_page<'a>(
             retained.epoch_key.as_str(),
             retained.epoch,
         ),
-        ProjectedRowsSource::Fresh {
-            candidate_rows,
-            application_head,
-            epoch_key,
-            epoch,
-            ..
-        } => (
-            candidate_rows.as_slice(),
-            *application_head,
-            epoch_key.as_str(),
-            *epoch,
+        ProjectedRowsSource::Fresh(fresh) => (
+            fresh.candidate_rows.as_slice(),
+            fresh.application_head,
+            fresh.epoch_key.as_str(),
+            fresh.epoch,
         ),
     };
     let prior_offset = prior.map_or(0, TokenizedTextCursorState::next_offset);
@@ -569,19 +761,15 @@ pub(crate) fn execute_projected_table_page<'a>(
     let cursor_guard = if has_more {
         let retained_snapshot = match rows_source {
             ProjectedRowsSource::Retained(retained) => Some(retained),
-            ProjectedRowsSource::Fresh {
-                candidate_rows,
-                application_head,
-                epoch_key,
-                epoch,
-                policy_candidates,
-            } => Some(Arc::new(crate::cursor::RetainedProjectedTableSnapshotV1 {
-                candidate_rows,
-                application_head,
-                epoch_key,
-                epoch,
-                policy_candidates,
-            })),
+            ProjectedRowsSource::Fresh(fresh) => {
+                Some(Arc::new(crate::cursor::RetainedProjectedTableSnapshotV1 {
+                    candidate_rows: fresh.candidate_rows,
+                    application_head: fresh.application_head,
+                    epoch_key: fresh.epoch_key,
+                    epoch: fresh.epoch,
+                    policy_candidates: fresh.policy_candidates,
+                }))
+            }
         };
         match service.cursors.register_tokenized_text_unpublished(
             context.principal().principal_id(),
@@ -1359,11 +1547,13 @@ query ListCategoryDocs(
                         &context,
                         program,
                         &bad_params,
-                        live_candidates.clone(),
-                        live_epoch,
-                        "CategoryDocs".to_owned(),
-                        live_epoch,
-                        None,
+                        Some(super::FreshProjectedTableRows {
+                            candidate_rows: live_candidates.clone(),
+                            application_head: live_epoch,
+                            epoch_key: "CategoryDocs".to_owned(),
+                            epoch: live_epoch,
+                            policy_candidates: None,
+                        }),
                         lookup.clone(),
                         None,
                         plan_hash,
@@ -1381,11 +1571,17 @@ query ListCategoryDocs(
                 &context,
                 program,
                 &params,
-                live_candidates,
-                live_epoch,
-                "CategoryDocs".to_owned(),
-                live_epoch,
-                None,
+                if prior.is_some() {
+                    None
+                } else {
+                    Some(super::FreshProjectedTableRows {
+                        candidate_rows: live_candidates,
+                        application_head: live_epoch,
+                        epoch_key: "CategoryDocs".to_owned(),
+                        epoch: live_epoch,
+                        policy_candidates: None,
+                    })
+                },
                 lookup,
                 prior.as_deref(),
                 plan_hash,

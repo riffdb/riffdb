@@ -3,15 +3,20 @@ use crate::{
     PrimaryKeyBytes,
     hnsw::{MAX_PARTITIONED_HNSW_ROWS, PartitionedHnswIndex},
 };
-use riffdb_types::{CanonicalVector, DistanceMetric, EntityVersion, FieldId};
+use riffdb_types::{
+    CanonicalVector, ContentHasher, DistanceMetric, EntityVersion, FieldId, HashDomain,
+};
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const MAX_ROWS: usize = MAX_PARTITIONED_HNSW_ROWS;
 const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+const MAX_READY_GRAPHS: usize = 16;
+const MAX_PENDING_GRAPHS: usize = 4;
 static MEMORY_USED: AtomicUsize = AtomicUsize::new(0);
 
 struct Reservation(usize);
@@ -32,16 +37,21 @@ impl Drop for Reservation {
     }
 }
 
+type PopulationFingerprint = [u8; 32];
+
 pub(crate) struct Population {
+    fingerprint: PopulationFingerprint,
     context: Vec<u8>,
     org: Vec<u8>,
     field: FieldId,
     metric: DistanceMetric,
     rows: Vec<(PrimaryKeyBytes, EntityVersion)>,
     vectors: Vec<CanonicalVector>,
+    cancelled: AtomicBool,
     // The graph and all clones share this custody through in-flight searches.
     _reservation: Reservation,
 }
+#[derive(Clone, Copy)]
 pub(crate) struct PopulationView<'a> {
     pub context: &'a [u8],
     pub org: &'a [u8],
@@ -51,8 +61,65 @@ pub(crate) struct PopulationView<'a> {
     pub vectors: &'a [&'a CanonicalVector],
 }
 impl Population {
-    fn matches(&self, view: &PopulationView<'_>) -> bool {
-        self.context == view.context
+    fn fingerprint(view: &PopulationView<'_>) -> Option<PopulationFingerprint> {
+        let mut total_bytes: u64 = 8_u64
+            .checked_add(u64::try_from(view.context.len()).ok()?)?
+            .checked_add(8)?
+            .checked_add(u64::try_from(view.org.len()).ok()?)?
+            .checked_add(4 + 1 + 8)?;
+        for ((key, _), vector) in view.rows.iter().zip(view.vectors.iter()) {
+            let key_len = u64::try_from(key.as_bytes().len()).ok()?;
+            let comp_bytes = u64::try_from(vector.components().len())
+                .ok()?
+                .checked_mul(4)?;
+            total_bytes = total_bytes
+                .checked_add(8)?
+                .checked_add(key_len)?
+                .checked_add(8 + 4)?
+                .checked_add(comp_bytes)?;
+        }
+        let mut hasher = ContentHasher::new(HashDomain::CanonicalValue, total_bytes);
+        hasher
+            .update(&(view.context.len() as u64).to_be_bytes())
+            .ok()?;
+        hasher.update(view.context).ok()?;
+        hasher.update(&(view.org.len() as u64).to_be_bytes()).ok()?;
+        hasher.update(view.org).ok()?;
+        hasher.update(&view.field.get().to_be_bytes()).ok()?;
+        let metric_tag: u8 = match view.metric {
+            DistanceMetric::Cosine => 1,
+            DistanceMetric::Euclidean => 2,
+            DistanceMetric::DotProduct => 3,
+        };
+        hasher.update(&[metric_tag]).ok()?;
+        hasher
+            .update(&(view.rows.len() as u64).to_be_bytes())
+            .ok()?;
+        for ((key, version), vector) in view.rows.iter().zip(view.vectors.iter()) {
+            let key_bytes = key.as_bytes();
+            hasher
+                .update(&(key_bytes.len() as u64).to_be_bytes())
+                .ok()?;
+            hasher.update(key_bytes).ok()?;
+            hasher.update(&version.get().to_be_bytes()).ok()?;
+            let components = vector.components();
+            hasher
+                .update(&(components.len() as u32).to_be_bytes())
+                .ok()?;
+            for component in components {
+                hasher.update(&component.to_bits().to_be_bytes()).ok()?;
+            }
+        }
+        Some(*hasher.finish().ok()?.as_bytes())
+    }
+
+    fn same_scope(&self, view: &PopulationView<'_>) -> bool {
+        self.org == view.org && self.field == view.field && self.metric == view.metric
+    }
+
+    fn matches(&self, view: &PopulationView<'_>, fingerprint: PopulationFingerprint) -> bool {
+        self.fingerprint == fingerprint
+            && self.context == view.context
             && self.org == view.org
             && self.field == view.field
             && self.metric == view.metric
@@ -69,7 +136,8 @@ impl Population {
                 .zip(view.vectors.iter())
                 .all(|(lhs, rhs)| lhs == *rhs)
     }
-    fn retain(view: &PopulationView<'_>) -> Option<Arc<Self>> {
+
+    fn retain(view: &PopulationView<'_>, fingerprint: PopulationFingerprint) -> Option<Arc<Self>> {
         if view.vectors.is_empty()
             || view.vectors.len() > MAX_ROWS
             || view.rows.len() != view.vectors.len()
@@ -95,6 +163,7 @@ impl Population {
         }
         let reservation = Reservation::acquire(bytes)?;
         Some(Arc::new(Self {
+            fingerprint,
             context: view.context.to_vec(),
             org: view.org.to_vec(),
             field: view.field,
@@ -109,6 +178,7 @@ impl Population {
                 .iter()
                 .map(|vec_val| (*vec_val).clone())
                 .collect(),
+            cancelled: AtomicBool::new(false),
             _reservation: reservation,
         }))
     }
@@ -123,9 +193,8 @@ pub(crate) struct CachedGraph {
 #[derive(Default)]
 struct State {
     active: Option<Arc<Population>>,
-    pending: Option<Arc<Population>>,
-    ready: Option<Arc<CachedGraph>>,
-    selected: Option<Weak<Population>>,
+    pending: VecDeque<Arc<Population>>,
+    ready: VecDeque<Arc<CachedGraph>>,
 }
 struct Shared {
     state: Mutex<State>,
@@ -178,36 +247,87 @@ impl NearestGraphCache {
     }
 
     pub(crate) fn lookup_or_offer(&self, view: PopulationView<'_>) -> Option<Arc<CachedGraph>> {
-        // Busy or poisoned optimization state never delays the exact path.
-        let Ok(mut state) = self.shared.state.try_lock() else {
-            return None;
+        // Compute population fingerprint completely outside the cache mutex (P-13).
+        let fingerprint = Population::fingerprint(&view)?;
+        let ready_candidate = {
+            // Busy or poisoned optimization state never delays the exact path.
+            let Ok(mut state) = self.shared.state.try_lock() else {
+                return None;
+            };
+            if let Some(pos) = state
+                .ready
+                .iter()
+                .position(|graph| graph.population.fingerprint == fingerprint)
+            {
+                let graph = state.ready.remove(pos)?;
+                let cloned = Arc::clone(&graph);
+                state.ready.push_back(graph);
+                Some(cloned)
+            } else if state
+                .active
+                .as_ref()
+                .is_some_and(|p| p.fingerprint == fingerprint)
+                || state.pending.iter().any(|p| p.fingerprint == fingerprint)
+            {
+                return None;
+            } else {
+                None
+            }
         };
-        if let Some(graph) = &state.ready
-            && graph.population.matches(&view)
-        {
-            return Some(Arc::clone(graph));
+        if let Some(graph) = ready_candidate {
+            // Exact byte-for-byte population verification happens outside the mutex.
+            if graph.population.matches(&view, fingerprint) {
+                return Some(graph);
+            }
         }
-        if let Some(population) = state
-            .active
-            .as_ref()
-            .filter(|p| p.matches(&view))
-            .or_else(|| state.pending.as_ref().filter(|p| p.matches(&view)))
-        {
-            state.selected = Some(Arc::downgrade(population));
-            return None;
-        }
-        // Superseded queued and ready states relinquish budget immediately.
-        state.pending = None;
-        state.ready = None;
-        state.selected = None;
         #[cfg(test)]
         if self.shared.refuse.load(Ordering::Relaxed) {
             return None;
         }
-        let population = Population::retain(&view)?;
-        state.selected = Some(Arc::downgrade(&population));
+        // Retain (and clone vectors/keys) completely outside the cache mutex (P-13).
+        let population = Population::retain(&view, fingerprint)?;
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return None;
+        };
+        if let Some(pos) = state
+            .ready
+            .iter()
+            .position(|graph| graph.population.fingerprint == fingerprint)
+        {
+            let graph = state.ready.remove(pos)?;
+            let cloned = Arc::clone(&graph);
+            state.ready.push_back(graph);
+            drop(state);
+            drop(population);
+            if cloned.population.matches(&view, fingerprint) {
+                return Some(cloned);
+            }
+            return None;
+        }
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|p| p.fingerprint == fingerprint)
+            || state.pending.iter().any(|p| p.fingerprint == fingerprint)
+        {
+            return None;
+        }
+        // Supersede any stale ready/pending/active work for the SAME (org, field, metric)
+        // scope while keeping unrelated tenants warm in the bounded LRU (P-13).
+        state
+            .ready
+            .retain(|graph| !graph.population.same_scope(&view));
+        state.pending.retain(|queued| !queued.same_scope(&view));
+        if let Some(active) = state.active.as_ref()
+            && active.same_scope(&view)
+        {
+            active.cancelled.store(true, Ordering::Release);
+        }
         if state.active.is_some() {
-            state.pending = Some(population);
+            if state.pending.len() >= MAX_PENDING_GRAPHS {
+                state.pending.pop_front();
+            }
+            state.pending.push_back(population);
             return None;
         }
         state.active = Some(Arc::clone(&population));
@@ -218,7 +338,6 @@ impl NearestGraphCache {
             .spawn(move || build_loop(owner, population));
         if spawned.is_err() {
             state.active = None;
-            state.selected = None;
         }
         None
     }
@@ -230,12 +349,16 @@ impl NearestGraphCache {
     #[cfg(test)]
     pub(crate) fn retained_allocation_ledger(&self) -> usize {
         let state = self.shared.state.lock().unwrap();
-        state.ready.as_ref().map_or(0, |graph| {
-            // Graph/population Arcs, context/org/row/vector buffers, and each
-            // owned key/vector buffer. This excludes allocator metadata and
-            // transient query/build allocations; it is not an allocator hook.
-            6 + graph.population.rows.len() * 2 + graph.index.retained_buffer_allocations()
-        })
+        state
+            .ready
+            .iter()
+            .map(|graph| {
+                // Graph/population Arcs, context/org/row/vector buffers, and each
+                // owned key/vector buffer. This excludes allocator metadata and
+                // transient query/build allocations; it is not an allocator hook.
+                6 + graph.population.rows.len() * 2 + graph.index.retained_buffer_allocations()
+            })
+            .sum()
     }
 
     #[cfg(test)]
@@ -243,11 +366,12 @@ impl NearestGraphCache {
         let state = self.shared.state.lock().unwrap();
         (
             self.shared.builds.load(Ordering::Relaxed),
-            state.ready.as_ref().map_or(0, |g| g.build_distances),
+            state.ready.back().map_or(0, |g| g.build_distances),
             state
                 .ready
-                .as_ref()
-                .map_or(0, |g| g.population._reservation.0),
+                .iter()
+                .map(|g| g.population._reservation.0)
+                .sum(),
         )
     }
 
@@ -291,14 +415,7 @@ fn build_loop_inner(owner: Weak<Shared>, mut population: Arc<Population>) {
         }
         let refs = population.vectors.iter().collect::<Vec<_>>();
         let graph = PartitionedHnswIndex::build_while(&refs, population.metric, || {
-            owner.upgrade().is_some_and(|shared| {
-                shared.state.lock().is_ok_and(|state| {
-                    state
-                        .selected
-                        .as_ref()
-                        .is_some_and(|selected| selected.ptr_eq(&Arc::downgrade(&population)))
-                })
-            })
+            !population.cancelled.load(Ordering::Acquire) && owner.strong_count() > 0
         })
         .ok()
         .flatten();
@@ -308,22 +425,21 @@ fn build_loop_inner(owner: Weak<Shared>, mut population: Arc<Population>) {
         let Ok(mut state) = shared.state.lock() else {
             return;
         };
-        if state
-            .selected
-            .as_ref()
-            .is_some_and(|selected| selected.ptr_eq(&Arc::downgrade(&population)))
+        if !population.cancelled.load(Ordering::Acquire)
+            && let Some(index) = graph
         {
-            state.ready = graph.map(|index| {
-                Arc::new(CachedGraph {
-                    index,
-                    population: Arc::clone(&population),
-                    #[cfg(test)]
-                    build_distances: crate::nearest::DISTANCE_COUNT.get(),
-                })
-            });
+            if state.ready.len() >= MAX_READY_GRAPHS {
+                state.ready.pop_front();
+            }
+            state.ready.push_back(Arc::new(CachedGraph {
+                index,
+                population: Arc::clone(&population),
+                #[cfg(test)]
+                build_distances: crate::nearest::DISTANCE_COUNT.get(),
+            }));
         }
         state.active = None;
-        let Some(next) = state.pending.take() else {
+        let Some(next) = state.pending.pop_front() else {
             #[cfg(test)]
             shared.idle.notify_all();
             return;
@@ -372,9 +488,9 @@ mod tests {
         for _ in 0..100 {
             assert!(cache.lookup_or_offer(view(b"first")).is_none());
         }
-        assert!(cache.shared.state.lock().unwrap().pending.is_none());
+        assert!(cache.shared.state.lock().unwrap().pending.is_empty());
         assert!(cache.lookup_or_offer(view(b"second")).is_none());
-        let second = Arc::downgrade(cache.shared.state.lock().unwrap().pending.as_ref().unwrap());
+        let second = Arc::downgrade(cache.shared.state.lock().unwrap().pending.back().unwrap());
         assert!(cache.lookup_or_offer(view(b"third")).is_none());
         assert_eq!(
             second.strong_count(),
@@ -388,7 +504,7 @@ mod tests {
             0,
             "cancelled first build cannot install itself"
         );
-        assert!(cache.shared.state.lock().unwrap().ready.is_none());
+        assert!(cache.shared.state.lock().unwrap().ready.is_empty());
         resume_tx.send(()).unwrap();
         finish_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let graph = cache.lookup_or_offer(view(b"third")).unwrap();
@@ -442,5 +558,41 @@ mod tests {
             0,
             "cancelled builder releases all state"
         );
+    }
+
+    #[test]
+    fn multi_org_lru_keeps_distinct_orgs_warm_without_thrashing() {
+        let cache = NearestGraphCache::new();
+        let key = PrimaryKeyBytes::from_entity_key_bytes(vec![1]);
+        let vec_a = CanonicalVector::new(vec![1.0, 0.0]).unwrap();
+        let vec_b = CanonicalVector::new(vec![0.0, 1.0]).unwrap();
+        let rows = vec![(&key, EntityVersion::first())];
+        let vectors_a = vec![&vec_a];
+        let vectors_b = vec![&vec_b];
+        let view_a = PopulationView {
+            context: b"ctx",
+            org: b"org-a",
+            field: FieldId::new(1).unwrap(),
+            metric: DistanceMetric::Cosine,
+            rows: &rows,
+            vectors: &vectors_a,
+        };
+        let view_b = PopulationView {
+            context: b"ctx",
+            org: b"org-b",
+            field: FieldId::new(1).unwrap(),
+            metric: DistanceMetric::Cosine,
+            rows: &rows,
+            vectors: &vectors_b,
+        };
+        assert!(cache.lookup_or_offer(view_a).is_none());
+        cache.wait_for_idle();
+        assert!(cache.lookup_or_offer(view_b).is_none());
+        cache.wait_for_idle();
+
+        // Both orgs remain warm concurrently with zero rebuilds.
+        assert!(cache.lookup_or_offer(view_a).is_some());
+        assert!(cache.lookup_or_offer(view_b).is_some());
+        assert_eq!(cache.shared.builds.load(Ordering::Relaxed), 2);
     }
 }

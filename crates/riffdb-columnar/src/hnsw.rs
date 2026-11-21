@@ -16,9 +16,35 @@ use crate::nearest::{NearestError, ScoredCandidate, compute_distance};
 const MAX_LEVEL: usize = 8;
 const MAX_NEIGHBORS: usize = 12;
 const EF_CONSTRUCTION: usize = 64;
+const LARGE_SHARD_EF_CONSTRUCTION: usize = 16;
 const MAX_EF_SEARCH: usize = 512;
 const LARGE_SHARD_THRESHOLD: usize = 2_048;
-const LARGE_SHARD_CORE_NODES: usize = 64;
+
+struct VisitedMarks {
+    marks: Vec<u32>,
+    epoch: u32,
+}
+
+impl VisitedMarks {
+    fn new(capacity: usize) -> Self {
+        Self {
+            marks: vec![0; capacity],
+            epoch: 0,
+        }
+    }
+
+    fn next_epoch(&mut self, len: usize) -> u32 {
+        if self.marks.len() < len {
+            self.marks.resize(len, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.marks.fill(0);
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+}
 
 /// Maximum rows stored in a single HNSW shard (`ADR-0339`).
 pub const MAX_HNSW_SHARD_ROWS: usize = 65_536;
@@ -109,11 +135,17 @@ impl HnswIndex {
             maximum_level: 0,
             metric,
         };
+        let ef_construction = if vectors.len() > LARGE_SHARD_THRESHOLD {
+            LARGE_SHARD_EF_CONSTRUCTION
+        } else {
+            EF_CONSTRUCTION
+        };
+        let mut visited = VisitedMarks::new(vectors.len());
         for node_index in 0..vectors.len() {
             if !retain() {
                 return Ok(None);
             }
-            index.insert(node_index, vectors);
+            index.insert(node_index, vectors, ef_construction, &mut visited);
         }
         Ok(Some(index))
     }
@@ -135,18 +167,13 @@ impl HnswIndex {
                 .sum::<usize>()
     }
 
-    fn insert(&mut self, node_index: usize, vectors: &[&CanonicalVector]) {
-        if vectors.len() > LARGE_SHARD_THRESHOLD && node_index >= LARGE_SHARD_CORE_NODES {
-            let mut hub = self.entry;
-            for layer in (0..=self.maximum_level).rev() {
-                hub = self.greedy_closest(vectors[node_index], vectors, hub, layer);
-            }
-            self.nodes.push(Node {
-                neighbors: vec![vec![hub]],
-            });
-            self.nodes[hub].neighbors[0].push(node_index);
-            return;
-        }
+    fn insert(
+        &mut self,
+        node_index: usize,
+        vectors: &[&CanonicalVector],
+        ef_construction: usize,
+        visited: &mut VisitedMarks,
+    ) {
         let level = deterministic_level(node_index);
         self.nodes.push(Node {
             neighbors: (0..=level).map(|_| Vec::new()).collect(),
@@ -162,13 +189,14 @@ impl HnswIndex {
             entry = self.greedy_closest(vectors[node_index], vectors, entry, layer);
         }
         for layer in (0..=level.min(self.maximum_level)).rev() {
-            let candidates = self.search_layer(
+            let candidates = self.search_layer_with_marks(
                 vectors[node_index],
                 vectors,
                 entry,
                 layer,
-                EF_CONSTRUCTION,
+                ef_construction,
                 node_index,
+                visited,
             );
             let selected = candidates
                 .iter()
@@ -250,6 +278,72 @@ impl HnswIndex {
                 return current;
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_layer_with_marks(
+        &self,
+        query: &CanonicalVector,
+        vectors: &[&CanonicalVector],
+        entry: usize,
+        layer: usize,
+        ef: usize,
+        node_limit: usize,
+        visited: &mut VisitedMarks,
+    ) -> Vec<ScoredCandidate> {
+        if entry >= node_limit {
+            return Vec::new();
+        }
+        let capacity = ef.min(node_limit);
+        if capacity == 0 {
+            return Vec::new();
+        }
+        let epoch = visited.next_epoch(node_limit);
+        visited.marks[entry] = epoch;
+        let first = RankedCandidate(ScoredCandidate {
+            index: entry,
+            distance: compute_distance(
+                query.components(),
+                vectors[entry].components(),
+                self.metric,
+            ),
+        });
+        let mut pending = BinaryHeap::from([Reverse(first.clone())]);
+        let mut nearest = BinaryHeap::from([first]);
+        for _ in 0..capacity {
+            let Some(Reverse(candidate)) = pending.pop() else {
+                break;
+            };
+            if let Some(neighbors) = self.nodes[candidate.0.index].neighbors.get(layer) {
+                for neighbor in neighbors {
+                    if *neighbor >= node_limit || visited.marks[*neighbor] == epoch {
+                        continue;
+                    }
+                    visited.marks[*neighbor] = epoch;
+                    let scored = RankedCandidate(ScoredCandidate {
+                        index: *neighbor,
+                        distance: compute_distance(
+                            query.components(),
+                            vectors[*neighbor].components(),
+                            self.metric,
+                        ),
+                    });
+                    pending.push(Reverse(scored.clone()));
+                    if nearest.len() < capacity {
+                        nearest.push(scored);
+                    } else if let Some(mut worst) = nearest.peek_mut()
+                        && scored < *worst
+                    {
+                        *worst = scored;
+                    }
+                }
+            }
+        }
+        nearest
+            .into_sorted_vec()
+            .into_iter()
+            .map(|candidate| candidate.0)
+            .collect()
     }
 
     fn search_layer(
@@ -755,5 +849,29 @@ mod tests {
             !thresholds.is_satisfied(0, 2, 251),
             "wall-clock age lag breach must reject"
         );
+    }
+
+    #[test]
+    fn large_shard_hnsw_keeps_bounded_node_degree_without_star_hubs() {
+        let count = LARGE_SHARD_THRESHOLD + 64;
+        let vectors = (0..count)
+            .map(|i| {
+                let x = (i % 64) as f32 / 64.0;
+                let y = (i / 64) as f32 / 64.0;
+                CanonicalVector::new(vec![x, y, (x * y) + 0.1, 1.0]).expect("vector")
+            })
+            .collect::<Vec<_>>();
+        let refs = vectors.iter().collect::<Vec<_>>();
+        let index = HnswIndex::build(&refs, DistanceMetric::Euclidean).expect("large shard build");
+        for node in &index.nodes {
+            for layer in &node.neighbors {
+                assert!(
+                    layer.len() <= MAX_NEIGHBORS,
+                    "node degree {} exceeded MAX_NEIGHBORS ({})",
+                    layer.len(),
+                    MAX_NEIGHBORS
+                );
+            }
+        }
     }
 }

@@ -104,55 +104,19 @@ macro_rules! admitted_rebuild {
                 }
                 let profiles =
                     $profiles(&self.program).map_err(ExactPredicateAdmissionErrorV1::Provider)?;
-                let count = self
-                    .rows
-                    .len()
-                    .checked_add(mutations.len())
-                    .ok_or(BudgetUnavailable)?;
-                let rows = self
-                    .rows
-                    .iter()
-                    .chain(mutations.iter().filter_map(|mutation| match mutation {
-                        ExactPredicateIndexMutationV1::Upsert(row) => Some(row),
-                        ExactPredicateIndexMutationV1::Delete(_) => None,
-                    }));
-                let construction = construction_maximum(
+                let maximum = incremental_delta_maximum(
                     scratch.inspection_scope()?,
-                    &self.program,
+                    self,
                     self.program.orders().len(),
                     profiles.len(),
-                    count,
-                    rows,
+                    mutations,
                 )
-                .map_err(|_| BudgetUnavailable)?;
-                let report = OwnedCapacityInspectionV1::preview_with(
-                    scratch.inspection_scope()?,
-                    |inspection| {
-                        // apply temporarily keeps the private predecessor, cloned
-                        // row map, seen-key tree, and replacement indexes together.
-                        inspection.visit(self)?;
-                        inspection.visit(self)?;
-                        inspection
-                            .prospective_btree::<Vec<u8>, ExactPredicateProviderRowV1>(count)?;
-                        inspection.prospective_btree::<Vec<u8>, ()>(mutations.len())?;
-                        for row in &self.rows {
-                            inspection.visit(&row.key)?;
-                        }
-                        for mutation in mutations {
-                            inspection.visit(mutation.key())?;
-                            inspection.visit(mutation.key())?;
-                        }
-                        Ok(())
-                    },
+                .map_err(|_| BudgetUnavailable)?
+                .checked_add(
+                    ProviderAllocationOwner::<Self>::settlement_root_capacity_upper_bound()
+                        .map_err(|_| BudgetUnavailable)?,
                 )
-                .map_err(|_| BudgetUnavailable)?;
-                if !report.shared_allocations().is_empty() {
-                    return Err(BudgetUnavailable.into());
-                }
-                let maximum = construction
-                    .checked_add(report.unshared_bytes())
-                    .ok_or(BudgetUnavailable)?;
-                drop(report);
+                .ok_or(BudgetUnavailable)?;
                 drop(profiles);
                 drop(scratch);
                 let work = budget.reserve(maximum)?;
@@ -177,6 +141,93 @@ admitted_rebuild!(
     ExactPredicateProgramV2,
     referenced_profiles_v2
 );
+
+fn incremental_delta_maximum(
+    mut scope: riffdb_types::OwnedCapacityInspectionScopeV1<'_>,
+    previous: &impl InspectOwnedCapacityV1,
+    orders: usize,
+    fields: usize,
+    mutations: &[ExactPredicateIndexMutationV1],
+) -> Result<u64, OwnedCapacityInspectionErrorV1> {
+    // apply_admitted_v1 clones `previous` once (1x) and mutates rows/order
+    // postings in place via apply_mutations_incremental (P-18).
+    let report = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
+        inspection.visit(previous)?;
+        inspection.prospective_btree::<FieldId, ExactComparisonProfileV1>(fields)?;
+        inspection.prospective_btree::<Vec<u8>, ()>(mutations.len())?;
+        inspection.allocation(
+            mutations
+                .len()
+                .checked_mul(4 * size_of::<ExactPredicateProviderRowV1>())
+                .ok_or(OwnedCapacityInspectionErrorV1)?,
+            align_of::<ExactPredicateProviderRowV1>(),
+        )?;
+        for mutation in mutations {
+            inspection.visit(mutation.key())?;
+            if let ExactPredicateIndexMutationV1::Upsert(row) = mutation {
+                inspection.visit(row)?;
+                inspection.visit(row)?;
+            }
+        }
+        for _ in 0..orders {
+            inspection.allocation(
+                mutations
+                    .len()
+                    .checked_mul(4 * size_of::<usize>())
+                    .ok_or(OwnedCapacityInspectionErrorV1)?,
+                align_of::<usize>(),
+            )?;
+            for mutation in mutations {
+                let ExactPredicateIndexMutationV1::Upsert(row) = mutation else {
+                    continue;
+                };
+                for cell in row.fields.values() {
+                    inspection.allocation(12 * size_of::<usize>(), align_of::<usize>())?;
+                    if let ExactReferenceCellV1::Value(value) = cell {
+                        inspection.visit(value)?;
+                        inspection.prospective_btree::<ExactScalarV1, Vec<usize>>(1)?;
+                        inspection.allocation(4 * size_of::<usize>(), align_of::<usize>())?;
+                        if let ExactScalarV1::String(value) = value {
+                            let bytes = value.len();
+                            let suffix_bytes = bytes
+                                .checked_add(1)
+                                .and_then(|next| bytes.checked_mul(next))
+                                .map(|total| total / 2)
+                                .ok_or(OwnedCapacityInspectionErrorV1)?;
+                            for count in [1, 1, bytes] {
+                                inspection.prospective_btree::<Vec<u8>, Vec<usize>>(count)?;
+                                inspection.allocation(
+                                    count
+                                        .checked_mul(4 * size_of::<usize>())
+                                        .ok_or(OwnedCapacityInspectionErrorV1)?,
+                                    align_of::<usize>(),
+                                )?;
+                            }
+                            let keys = bytes
+                                .checked_mul(4)
+                                .and_then(|base| {
+                                    suffix_bytes
+                                        .checked_mul(2)
+                                        .and_then(|suffix| base.checked_add(suffix))
+                                })
+                                .ok_or(OwnedCapacityInspectionErrorV1)?;
+                            inspection.allocation(keys, 1)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if !report.shared_allocations().is_empty() {
+        return Err(OwnedCapacityInspectionErrorV1);
+    }
+    report
+        .unshared_bytes()
+        .checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+        .and_then(|bytes| bytes.checked_add(32768))
+        .ok_or(OwnedCapacityInspectionErrorV1)
+}
 
 fn construction_maximum<'a>(
     mut scope: riffdb_types::OwnedCapacityInspectionScopeV1<'_>,

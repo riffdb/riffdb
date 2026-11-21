@@ -1001,6 +1001,8 @@ pub struct ExactTextPartitionIndexV3 {
     filter_field: riffdb_types::FieldId,
     filters: BTreeMap<EntityKeyHash, CanonicalValue>,
     filtered: BTreeMap<Vec<u8>, ExactTextFilterPostingsV3>,
+    base_checkpoint_bytes: usize,
+    filter_checkpoint_bytes: usize,
 }
 
 /// Complete checked source change for a filtered binary-text provider.
@@ -1063,19 +1065,12 @@ impl ExactTextPartitionIndexV3 {
                 }
             }
         }
-        if self.filters.len() != self.base.keys.len()
-            || self
-                .filters
-                .keys()
-                .any(|row| !self.base.keys.contains_key(row))
-        {
+        if self.filters.len() != self.base.keys.len() {
             return Err(ExactTextProviderErrorV1::InvalidCheckpoint);
         }
-        for filter in self.filters.values() {
-            canonical_value_encoded_len(filter)
-                .map_err(|_| ExactTextProviderErrorV1::OutputInvalid)?;
-        }
         let mut old_row_states = Vec::with_capacity(mutations.len());
+        let mut removed_base_bytes = 0usize;
+        let mut removed_filter_bytes = 0usize;
         for base in &base_updates {
             let row = hash_entity_key(base.row().as_bytes());
             let old_state = if let Some(old_filter) = self.filters.get(&row) {
@@ -1086,14 +1081,76 @@ impl ExactTextPartitionIndexV3 {
                     .get(&row)
                     .cloned()
                     .ok_or(ExactTextProviderErrorV1::InvalidCheckpoint)?;
+                let old_key = self
+                    .base
+                    .keys
+                    .get(&row)
+                    .ok_or(ExactTextProviderErrorV1::InvalidCheckpoint)?;
+                let old_output = self
+                    .base
+                    .outputs
+                    .get(&row)
+                    .ok_or(ExactTextProviderErrorV1::InvalidCheckpoint)?;
+                let old_output_len = canonical_record_encoded_len(old_output)
+                    .map_err(|_| ExactTextProviderErrorV1::OutputInvalid)?;
                 let old_encoded = encode_canonical_value(old_filter)
                     .map_err(|_| ExactTextProviderErrorV1::OutputInvalid)?;
+                removed_base_bytes = removed_base_bytes
+                    .checked_add(
+                        2 + old_key.as_bytes().len() + 2 + old_text.len() + 4 + old_output_len,
+                    )
+                    .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
+                removed_filter_bytes = removed_filter_bytes
+                    .checked_add(36 + old_encoded.len())
+                    .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
                 Some((old_text, old_encoded))
             } else {
                 None
             };
             old_row_states.push((row, old_state));
         }
+        let mut added_base_bytes = 0usize;
+        let mut added_filter_bytes = 0usize;
+        for (mutation, filter_info) in mutations.iter().zip(&mutation_filters) {
+            if let (
+                ExactTextIndexMutationV3::Upsert {
+                    row: key,
+                    value,
+                    output,
+                    ..
+                },
+                Some((_, encoded_filter)),
+            ) = (mutation, filter_info)
+            {
+                let output_len = canonical_record_encoded_len(output)
+                    .map_err(|_| ExactTextProviderErrorV1::OutputInvalid)?;
+                if output_len > MAX_EXACT_TEXT_OUTPUT_ROW_BYTES_V1 {
+                    return Err(ExactTextProviderErrorV1::OutputTooLarge);
+                }
+                u16::try_from(key.as_bytes().len())
+                    .map_err(|_| ExactTextProviderErrorV1::CheckpointTooLarge)?;
+                u32::try_from(encoded_filter.len())
+                    .map_err(|_| ExactTextProviderErrorV1::CheckpointTooLarge)?;
+                added_base_bytes = added_base_bytes
+                    .checked_add(2 + key.as_bytes().len() + 2 + value.len() + 4 + output_len)
+                    .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
+                added_filter_bytes = added_filter_bytes
+                    .checked_add(36 + encoded_filter.len())
+                    .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
+            }
+        }
+        let next_base_bytes = self
+            .base_checkpoint_bytes
+            .checked_sub(removed_base_bytes)
+            .and_then(|bytes| bytes.checked_add(added_base_bytes))
+            .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
+        let next_filter_bytes = self
+            .filter_checkpoint_bytes
+            .checked_sub(removed_filter_bytes)
+            .and_then(|bytes| bytes.checked_add(added_filter_bytes))
+            .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
+        validate_incremental_checkpoint_bounds(next_base_bytes, next_filter_bytes)?;
+
         self.base.apply(epoch, &base_updates)?;
         for (row, old_state) in old_row_states {
             if let Some((old_text, old_filter_encoded)) = old_state {
@@ -1144,59 +1201,8 @@ impl ExactTextPartitionIndexV3 {
                 )?;
             }
         }
-        // Preserve the complete checkpoint/state ceiling before publication.
-        self.validate_checkpoint_bounds()?;
-        Ok(())
-    }
-
-    fn validate_checkpoint_bounds(&self) -> Result<(), ExactTextProviderErrorV1> {
-        let _frontier = self
-            .base
-            .index
-            .frontier
-            .ok_or(ExactTextProviderErrorV1::MissingFrontier)?;
-        let mut base_bytes = 60usize;
-        for (hash, key) in &self.base.keys {
-            let value = self
-                .base
-                .index
-                .rows
-                .get(hash)
-                .ok_or(ExactTextProviderErrorV1::InvalidCheckpoint)?;
-            let output = self
-                .base
-                .outputs
-                .get(hash)
-                .ok_or(ExactTextProviderErrorV1::InvalidCheckpoint)?;
-            let output_len = canonical_record_encoded_len(output)
-                .map_err(|_| ExactTextProviderErrorV1::OutputInvalid)?;
-            if output_len > MAX_EXACT_TEXT_OUTPUT_ROW_BYTES_V1 {
-                return Err(ExactTextProviderErrorV1::OutputTooLarge);
-            }
-            u16::try_from(key.as_bytes().len())
-                .map_err(|_| ExactTextProviderErrorV1::CheckpointTooLarge)?;
-            base_bytes = base_bytes
-                .checked_add(2 + key.as_bytes().len() + 2 + value.len() + 4 + output_len)
-                .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
-        }
-        if base_bytes > MAX_EXACT_TEXT_CHECKPOINT_BYTES_V2 {
-            return Err(ExactTextProviderErrorV1::CheckpointTooLarge);
-        }
-        u32::try_from(base_bytes).map_err(|_| ExactTextProviderErrorV1::CheckpointTooLarge)?;
-        let mut total_bytes = 18usize
-            .checked_add(base_bytes)
-            .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
-        for filter in self.filters.values() {
-            let encoded_len = canonical_value_encoded_len(filter)
-                .map_err(|_| ExactTextProviderErrorV1::OutputInvalid)?;
-            u32::try_from(encoded_len).map_err(|_| ExactTextProviderErrorV1::CheckpointTooLarge)?;
-            total_bytes = total_bytes
-                .checked_add(36 + encoded_len)
-                .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
-        }
-        if total_bytes > MAX_EXACT_TEXT_CHECKPOINT_BYTES_V3 {
-            return Err(ExactTextProviderErrorV1::CheckpointTooLarge);
-        }
+        self.base_checkpoint_bytes = next_base_bytes;
+        self.filter_checkpoint_bytes = next_filter_bytes;
         Ok(())
     }
 
@@ -1228,12 +1234,17 @@ impl ExactTextPartitionIndexV3 {
                 return Err(ExactTextProviderErrorV1::EntityKeyHashCollision);
             }
         }
+        let (base_checkpoint_bytes, filter_checkpoint_bytes) =
+            compute_v3_checkpoint_bytes(&base, &filters)?;
+        validate_incremental_checkpoint_bounds(base_checkpoint_bytes, filter_checkpoint_bytes)?;
         let filtered = build_filter_postings_v3(&base, &filters)?;
         Ok(Self {
             base,
             filter_field,
             filters,
             filtered,
+            base_checkpoint_bytes,
+            filter_checkpoint_bytes,
         })
     }
 
@@ -1383,18 +1394,78 @@ impl ExactTextPartitionIndexV3 {
         if cursor != bytes.len() {
             return Err(ExactTextProviderErrorV1::InvalidCheckpoint);
         }
+        let (base_checkpoint_bytes, filter_checkpoint_bytes) =
+            compute_v3_checkpoint_bytes(&base, &filters)?;
         let filtered = build_filter_postings_v3(&base, &filters)?;
         let recovered = Self {
             base,
             filter_field,
             filters,
             filtered,
+            base_checkpoint_bytes,
+            filter_checkpoint_bytes,
         };
         if recovered.to_checkpoint_bytes()? != bytes {
             return Err(ExactTextProviderErrorV1::InvalidCheckpoint);
         }
         Ok(recovered)
     }
+}
+
+fn validate_incremental_checkpoint_bounds(
+    base_bytes: usize,
+    filter_bytes: usize,
+) -> Result<(), ExactTextProviderErrorV1> {
+    if base_bytes > MAX_EXACT_TEXT_CHECKPOINT_BYTES_V2 {
+        return Err(ExactTextProviderErrorV1::CheckpointTooLarge);
+    }
+    u32::try_from(base_bytes).map_err(|_| ExactTextProviderErrorV1::CheckpointTooLarge)?;
+    let total_bytes = 18usize
+        .checked_add(base_bytes)
+        .and_then(|bytes| bytes.checked_add(filter_bytes))
+        .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
+    if total_bytes > MAX_EXACT_TEXT_CHECKPOINT_BYTES_V3 {
+        return Err(ExactTextProviderErrorV1::CheckpointTooLarge);
+    }
+    Ok(())
+}
+
+fn compute_v3_checkpoint_bytes(
+    base: &ExactTextPartitionIndexV2,
+    filters: &BTreeMap<EntityKeyHash, CanonicalValue>,
+) -> Result<(usize, usize), ExactTextProviderErrorV1> {
+    let mut base_bytes = 60usize;
+    for (hash, key) in &base.keys {
+        let value = base
+            .index
+            .rows
+            .get(hash)
+            .ok_or(ExactTextProviderErrorV1::InvalidCheckpoint)?;
+        let output = base
+            .outputs
+            .get(hash)
+            .ok_or(ExactTextProviderErrorV1::InvalidCheckpoint)?;
+        let output_len = canonical_record_encoded_len(output)
+            .map_err(|_| ExactTextProviderErrorV1::OutputInvalid)?;
+        if output_len > MAX_EXACT_TEXT_OUTPUT_ROW_BYTES_V1 {
+            return Err(ExactTextProviderErrorV1::OutputTooLarge);
+        }
+        u16::try_from(key.as_bytes().len())
+            .map_err(|_| ExactTextProviderErrorV1::CheckpointTooLarge)?;
+        base_bytes = base_bytes
+            .checked_add(2 + key.as_bytes().len() + 2 + value.len() + 4 + output_len)
+            .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
+    }
+    let mut filter_bytes = 0usize;
+    for filter in filters.values() {
+        let encoded_len = canonical_value_encoded_len(filter)
+            .map_err(|_| ExactTextProviderErrorV1::OutputInvalid)?;
+        u32::try_from(encoded_len).map_err(|_| ExactTextProviderErrorV1::CheckpointTooLarge)?;
+        filter_bytes = filter_bytes
+            .checked_add(36 + encoded_len)
+            .ok_or(ExactTextProviderErrorV1::CheckpointTooLarge)?;
+    }
+    Ok((base_bytes, filter_bytes))
 }
 
 fn build_filter_postings_v3(
@@ -1936,7 +2007,7 @@ riffdb_types::inspect_owned_capacity_struct_v1!(ExactTextPartitionIndexV1 {
 
 riffdb_types::inspect_owned_capacity_struct_v1!(ExactTextPartitionIndexV3 {
     owned: [base, filter_field, filters, filtered],
-    inline: []
+    inline: [base_checkpoint_bytes, filter_checkpoint_bytes]
 });
 
 riffdb_types::inspect_owned_capacity_struct_v1!(ExactTextFilterPostingsV3 {

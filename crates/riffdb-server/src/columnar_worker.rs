@@ -627,7 +627,13 @@ fn maintain_common_generations(
         } else if let Some(published) = control.servable_generation()
             && published.layout() == ColumnarProjectionLayoutV1::V1
         {
-            if !advance_published_v1(runtime, &binding, &control, stop_before_next_page)? {
+            if !advance_published_v1(
+                runtime,
+                &binding,
+                Some(&slot),
+                &control,
+                stop_before_next_page,
+            )? {
                 false
             } else {
                 let current = recover_control(runtime, &binding)?;
@@ -1389,14 +1395,23 @@ fn apply_v1_worker_pass(
 fn advance_published_v1(
     runtime: &ColumnarRuntime,
     binding: &ColumnarControlBinding,
+    slot: Option<&ColumnarEngineSlot>,
     control: &riffdb_storage_api::StoredColumnarProjectionControlV1,
     stop_before_next_page: &mut impl FnMut() -> bool,
 ) -> Result<bool, ColumnarWorkerError> {
     let published = control
         .servable_generation()
         .ok_or(ColumnarWorkerError::Integrity)?;
+    let head = runtime.read_application_head().map_err(map_port_error)?;
+    if head < published.frontier() {
+        return Err(ColumnarWorkerError::Integrity);
+    }
+    if head == published.frontier() {
+        return Ok(true);
+    }
+    let prior_snapshot = slot.and_then(|s| s.published_v1_snapshot_for(published.generation()));
     let mut successor = runtime
-        .open_controlled_generation(binding, published)
+        .open_controlled_generation_reusing(binding, published, prior_snapshot.as_deref())
         .map_err(ColumnarWorkerError::Apply)?;
     match apply_v1_worker_pass(runtime, &mut successor, &mut *stop_before_next_page) {
         Ok(WorkerApplyOutcome::Completed(_)) => {}
@@ -1439,7 +1454,9 @@ fn advance_published_v1(
         ColumnarProjectionGenerationRoleV1::Published,
     )
     .map_err(|_| ColumnarWorkerError::Integrity)?;
-    let (reopened, replacement) = reopen_prepared_v1(runtime, binding, &replacement)?;
+    let (reopened, replacement) = runtime
+        .open_prepared_generation_reusing(binding, &replacement, prior_snapshot.as_deref())
+        .map_err(ColumnarWorkerError::Apply)?;
     successor = reopened;
     advance_published_v1_under_capture_gate(runtime, binding, control, &replacement, successor)
 }
@@ -1938,7 +1955,7 @@ pub(crate) fn advance_v1_at_page_boundary_for_test(
 ) -> bool {
     let control = recover_control(runtime, binding).expect("test control");
     matches!(
-        advance_published_v1(runtime, binding, &control, &mut stop_before_next_page),
+        advance_published_v1(runtime, binding, None, &control, &mut stop_before_next_page),
         Ok(true)
     )
 }

@@ -78,23 +78,17 @@ fn successor_maximum<'a>(
     mutations: impl Clone
     + ExactSizeIterator<Item = (&'a EntityKey, Option<(&'a String, &'a CanonicalRecord)>)>,
 ) -> Result<u64, OwnedCapacityInspectionErrorV1> {
-    // Count the union without assuming deletions, replacement, deduplication or
-    // tree occupancy reduce the peak. apply holds its private outer clone and
-    // an atomic inner clone while it replaces postings and ordering arrays.
-    let rows = previous
-        .index
-        .rows
-        .len()
-        .checked_add(mutations.len())
-        .ok_or(OwnedCapacityInspectionErrorV1)?;
+    // apply_admitted_v1 clones `previous` once (1x) and mutates `next` in place
+    // incrementally without a second full-index copy or full-table posting scan (P-18).
+    let mutation_count = mutations.len();
     let report = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
         inspection.visit(previous)?;
-        inspection.prospective_btree::<EntityKeyHash, EntityKey>(rows)?;
-        inspection.prospective_btree::<EntityKeyHash, CanonicalRecord>(rows)?;
-        inspection.prospective_btree::<EntityKeyHash, &EntityKey>(mutations.len())?;
+        // Incremental growth for mutated entries and transient mutation scratch.
+        inspection.prospective_btree::<EntityKeyHash, EntityKey>(mutation_count)?;
+        inspection.prospective_btree::<EntityKeyHash, CanonicalRecord>(mutation_count)?;
+        inspection.prospective_btree::<EntityKeyHash, &EntityKey>(mutation_count)?;
         inspection.allocation(
-            mutations
-                .len()
+            mutation_count
                 .checked_mul(4 * size_of::<ExactTextIndexMutationV2>())
                 .ok_or(OwnedCapacityInspectionErrorV1)?,
             align_of::<ExactTextIndexMutationV2>(),
@@ -106,23 +100,21 @@ fn successor_maximum<'a>(
                 inspection.visit(output)?;
             }
         }
+        // Inspect only the mutated rows' postings (with 2x allowance for Vec
+        // geometric doubling on touched posting lists).
         inspect_postings(
             inspection,
-            previous
-                .index
-                .rows
-                .iter()
-                .map(|(hash, text)| {
-                    previous
-                        .keys
-                        .get(hash)
-                        .map(|key| (key.as_bytes().len(), text.as_str()))
-                        .ok_or(OwnedCapacityInspectionErrorV1)
-                })
-                .chain(mutations.clone().filter_map(|(row, payload)| {
-                    payload.map(|(value, _)| Ok((row.as_bytes().len(), value.as_str())))
-                })),
-            rows,
+            mutations.clone().filter_map(|(row, payload)| {
+                payload.map(|(value, _)| Ok((row.as_bytes().len(), value.as_str())))
+            }),
+            mutation_count,
+        )?;
+        inspect_postings(
+            inspection,
+            mutations.filter_map(|(row, payload)| {
+                payload.map(|(value, _)| Ok((row.as_bytes().len(), value.as_str())))
+            }),
+            mutation_count,
         )?;
         Ok(())
     })?;
@@ -131,8 +123,13 @@ fn successor_maximum<'a>(
     }
     report
         .unshared_bytes()
-        .checked_mul(4)
-        .and_then(|bytes| bytes.checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1))
+        .checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+        .and_then(|bytes| {
+            bytes.checked_add(
+                ProviderAllocationOwner::<ExactTextPartitionIndexV2>::settlement_root_capacity_upper_bound()
+                    .ok()?,
+            )
+        })
         .ok_or(OwnedCapacityInspectionErrorV1)
 }
 
@@ -197,27 +194,18 @@ fn filtered_successor_maximum(
             ExactTextIndexMutationV3::Delete(row) => (row, None),
         }),
     )?;
-    let rows = previous
-        .filters
-        .len()
-        .checked_add(mutations.len())
-        .ok_or(OwnedCapacityInspectionErrorV1)?;
+    let mutation_count = mutations.len();
     let filter_report = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
-        // Base already accounts for 4x previous.base; inspect only the filtered
-        // layers once and scale by 4 to bound outer/atomic clones cleanly.
+        // Inspect the cloned filtered layers once (1x) plus delta-only growth
+        // for mutated rows, avoiding full-table rescans and phantom checkpoint
+        // buffer multipliers (P-18).
         inspection.visit(&previous.filters)?;
         inspection.visit(&previous.filtered)?;
-        inspection.prospective_btree::<EntityKeyHash, riffdb_types::CanonicalValue>(rows)?;
-        inspection.prospective_btree::<Vec<u8>, ExactTextFilterPostingsV3>(rows)?;
-        inspection.prospective_btree::<EntityKeyHash, ()>(rows)?;
-        inspection.prospective_btree::<Vec<u8>, ()>(rows)?;
-        inspection.prospective_btree::<EntityKeyHash, String>(rows)?;
-        inspection.prospective_btree::<EntityKeyHash, EntityKey>(rows)?;
-        for filter in previous.filters.values() {
-            let encoded = riffdb_types::canonical_value_encoded_len(filter)
-                .map_err(|_| OwnedCapacityInspectionErrorV1)?;
-            inspection.allocation(encoded, align_of::<u8>())?;
-        }
+        inspection
+            .prospective_btree::<EntityKeyHash, riffdb_types::CanonicalValue>(mutation_count)?;
+        inspection.prospective_btree::<Vec<u8>, ExactTextFilterPostingsV3>(mutation_count)?;
+        inspection.prospective_btree::<EntityKeyHash, ()>(mutation_count)?;
+        inspection.prospective_btree::<Vec<u8>, ()>(mutation_count)?;
         for mutation in mutations {
             if let ExactTextIndexMutationV3::Upsert {
                 row,
@@ -230,93 +218,48 @@ fn filtered_successor_maximum(
                 inspection.visit(value)?;
                 inspection.visit(filter)?;
                 inspection.visit(output)?;
+                let encoded = riffdb_types::canonical_value_encoded_len(filter)
+                    .map_err(|_| OwnedCapacityInspectionErrorV1)?;
                 inspection.allocation(
-                    riffdb_types::canonical_value_encoded_len(filter)
-                        .map_err(|_| OwnedCapacityInspectionErrorV1)?,
+                    encoded
+                        .checked_mul(2)
+                        .ok_or(OwnedCapacityInspectionErrorV1)?,
                     align_of::<u8>(),
                 )?;
             }
         }
+        inspect_postings(
+            inspection,
+            mutations.iter().filter_map(|mutation| match mutation {
+                ExactTextIndexMutationV3::Upsert { row, value, .. } => {
+                    Some(Ok((row.as_bytes().len(), value.as_str())))
+                }
+                ExactTextIndexMutationV3::Delete(_) => None,
+            }),
+            mutation_count,
+        )?;
+        inspect_postings(
+            inspection,
+            mutations.iter().filter_map(|mutation| match mutation {
+                ExactTextIndexMutationV3::Upsert { row, value, .. } => {
+                    Some(Ok((row.as_bytes().len(), value.as_str())))
+                }
+                ExactTextIndexMutationV3::Delete(_) => None,
+            }),
+            mutation_count,
+        )?;
         Ok(())
     })?;
     if !filter_report.shared_allocations().is_empty() {
         return Err(OwnedCapacityInspectionErrorV1);
     }
-    let filter_bytes = filter_report
-        .unshared_bytes()
-        .checked_mul(4)
-        .ok_or(OwnedCapacityInspectionErrorV1)?;
-    drop(filter_report);
-    let report = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
-        // The canonical checkpoint includes the union of old and upserted rows,
-        // bounding both Vec's capacity hint and geometric encoding growth.
-        let mut encoded = rows
-            .checked_mul(128)
-            .and_then(|n| n.checked_add(128))
-            .ok_or(OwnedCapacityInspectionErrorV1)?;
-        for (hash, text) in &previous.base.index.rows {
-            let key = previous
-                .base
-                .keys
-                .get(hash)
-                .ok_or(OwnedCapacityInspectionErrorV1)?;
-            let output = previous
-                .base
-                .outputs
-                .get(hash)
-                .ok_or(OwnedCapacityInspectionErrorV1)?;
-            let filter = previous
-                .filters
-                .get(hash)
-                .ok_or(OwnedCapacityInspectionErrorV1)?;
-            for bytes in [
-                key.as_bytes().len(),
-                text.len(),
-                riffdb_types::canonical_record_encoded_len(output)
-                    .map_err(|_| OwnedCapacityInspectionErrorV1)?,
-                riffdb_types::canonical_value_encoded_len(filter)
-                    .map_err(|_| OwnedCapacityInspectionErrorV1)?,
-            ] {
-                encoded = encoded
-                    .checked_add(bytes)
-                    .ok_or(OwnedCapacityInspectionErrorV1)?;
-            }
-        }
-        for mutation in mutations {
-            if let ExactTextIndexMutationV3::Upsert {
-                row,
-                value,
-                filter,
-                output,
-            } = mutation
-            {
-                for bytes in [
-                    row.as_bytes().len(),
-                    value.len(),
-                    riffdb_types::canonical_record_encoded_len(output)
-                        .map_err(|_| OwnedCapacityInspectionErrorV1)?,
-                    riffdb_types::canonical_value_encoded_len(filter)
-                        .map_err(|_| OwnedCapacityInspectionErrorV1)?,
-                ] {
-                    encoded = encoded
-                        .checked_add(bytes)
-                        .ok_or(OwnedCapacityInspectionErrorV1)?;
-                }
-            }
-        }
-        inspection.allocation(
-            encoded
-                .checked_mul(4)
-                .ok_or(OwnedCapacityInspectionErrorV1)?,
-            align_of::<u8>(),
-        )?;
-        Ok(())
-    })?;
-    if !report.shared_allocations().is_empty() {
-        return Err(OwnedCapacityInspectionErrorV1);
-    }
-    base.checked_add(filter_bytes)
-        .and_then(|bytes| bytes.checked_add(report.unshared_bytes()))
+    base.checked_add(filter_report.unshared_bytes())
+        .and_then(|bytes| {
+            bytes.checked_add(
+                ProviderAllocationOwner::<ExactTextPartitionIndexV3>::settlement_root_capacity_upper_bound()
+                    .ok()?,
+            )
+        })
         .ok_or(OwnedCapacityInspectionErrorV1)
 }
 

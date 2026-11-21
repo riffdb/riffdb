@@ -1,9 +1,10 @@
 //! Fenced derived-state validation and new-generation recovery.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroU16;
+use std::ops::Bound;
 
 use riffdb_catalog::ResolvedProjectionPlan;
 use riffdb_storage_api::{
@@ -27,6 +28,7 @@ use crate::{
 };
 
 const REPLAY_SCAN_PAGE_ROWS: u16 = 500;
+const MAX_RUNNING_RECOVERY_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Closed recovery-orchestration failure.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -285,15 +287,15 @@ where
     let mut continuation = checkpoint
         .as_ref()
         .map(|(seq, _)| ProjectionRecoveryContinuationV1::Markers { after: *seq });
-    let replay = FencedReplay {
+    let mut replay = FencedReplay::new(
         repository,
         resolved,
-        schema: &schema,
+        &schema,
         generation,
         expected_authoritative_head,
         retained_frontier,
         checkpoint,
-    };
+    );
 
     loop {
         let expected_page = match continuation.as_ref() {
@@ -369,6 +371,12 @@ impl From<ProjectionEvaluationError> for ReplayError {
     }
 }
 
+type RunningGroupState = (
+    CanonicalRecord,
+    Vec<riffdb_storage_api::ProjectionMeanAccumulatorV1>,
+    CommitSequence,
+);
+
 struct FencedReplay<'a, R> {
     repository: &'a R,
     resolved: &'a ResolvedProjectionPlan,
@@ -380,14 +388,234 @@ struct FencedReplay<'a, R> {
         CommitSequence,
         BTreeMap<ProjectionGroupKey, StoredProjectionStateV1>,
     )>,
+    // Single-pass streaming accumulator (P-08) capped at MAX_RUNNING_RECOVERY_STATE_BYTES.
+    running_state: BTreeMap<ProjectionGroupKey, RunningGroupState>,
+    running_frontier: FrontierPosition,
+    running_bytes: usize,
+    running_capped: bool,
+    // Sequential forward commit scan cursor so each commit is read at most once.
+    scan_buffer: VecDeque<StoredCommitRecordV1>,
+    scan_next_request: Option<CommitScanRequest>,
+    scan_started: bool,
+    scan_exhausted: bool,
 }
 
-impl<R> FencedReplay<'_, R>
+fn estimate_running_entry_bytes(key: &ProjectionGroupKey, state: &RunningGroupState) -> usize {
+    let record_bytes = riffdb_types::canonical_record_encoded_len(&state.0).unwrap_or(256);
+    key.as_bytes()
+        .len()
+        .saturating_add(record_bytes)
+        .saturating_add(state.1.len().saturating_mul(32))
+        .saturating_add(96)
+}
+
+impl<'a, R> FencedReplay<'a, R>
 where
     R: AuthoritativeScanReader,
 {
+    #[allow(clippy::mutable_key_type)]
+    fn new(
+        repository: &'a R,
+        resolved: &'a ResolvedProjectionPlan,
+        schema: &'a CheckedProjectionSchema,
+        generation: ProjectionGeneration,
+        expected_authoritative_head: FrontierPosition,
+        retained_frontier: FrontierPosition,
+        checkpoint: Option<(
+            CommitSequence,
+            BTreeMap<ProjectionGroupKey, StoredProjectionStateV1>,
+        )>,
+    ) -> Self {
+        let mut running_state = BTreeMap::new();
+        let mut running_bytes = 0usize;
+        let mut running_capped = false;
+        let running_frontier = match &checkpoint {
+            Some((seq, rows)) => {
+                for (key, row) in rows {
+                    let entry = (
+                        row.measures().clone(),
+                        row.mean_accumulators().to_vec(),
+                        row.last_changed_sequence(),
+                    );
+                    running_bytes =
+                        running_bytes.saturating_add(estimate_running_entry_bytes(key, &entry));
+                    if running_bytes > MAX_RUNNING_RECOVERY_STATE_BYTES {
+                        running_capped = true;
+                        running_state.clear();
+                        break;
+                    }
+                    running_state.insert(key.clone(), entry);
+                }
+                FrontierPosition::AppliedThrough(*seq)
+            }
+            None => FrontierPosition::BeforeFirst,
+        };
+        Self {
+            repository,
+            resolved,
+            schema,
+            generation,
+            expected_authoritative_head,
+            retained_frontier,
+            checkpoint,
+            running_state,
+            running_frontier,
+            running_bytes,
+            running_capped,
+            scan_buffer: VecDeque::new(),
+            scan_next_request: None,
+            scan_started: false,
+            scan_exhausted: false,
+        }
+    }
+
+    fn record_running_update(&mut self, key: &ProjectionGroupKey, next: RunningGroupState) {
+        if self.running_capped {
+            return;
+        }
+        let added = estimate_running_entry_bytes(key, &next);
+        let removed = self
+            .running_state
+            .get(key)
+            .map_or(0, |old| estimate_running_entry_bytes(key, old));
+        let updated_bytes = self
+            .running_bytes
+            .saturating_sub(removed)
+            .saturating_add(added);
+        if updated_bytes > MAX_RUNNING_RECOVERY_STATE_BYTES {
+            self.running_capped = true;
+            self.running_state.clear();
+            self.running_bytes = 0;
+            return;
+        }
+        self.running_bytes = updated_bytes;
+        self.running_state.insert(key.clone(), next);
+    }
+
+    fn next_streamed_commit(
+        &mut self,
+        target: CommitSequence,
+    ) -> Result<StoredCommitRecordV1, ReplayError> {
+        if FrontierPosition::AppliedThrough(target) > self.expected_authoritative_head {
+            return Err(ReplayError::from(ProjectionRecoveryError::new(
+                ProjectionRecoveryErrorKind::Integrity,
+            )));
+        }
+        let limit = StorageScanLimit::new(REPLAY_SCAN_PAGE_ROWS)
+            .ok_or_else(|| ProjectionRecoveryError::new(ProjectionRecoveryErrorKind::Integrity))?;
+        loop {
+            while let Some(front) = self.scan_buffer.front() {
+                match front.commit_sequence().cmp(&target) {
+                    std::cmp::Ordering::Less => {
+                        self.scan_buffer.pop_front();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if let Some(commit) = self.scan_buffer.pop_front() {
+                            return Ok(commit);
+                        }
+                    }
+                    std::cmp::Ordering::Greater => {
+                        return Err(ReplayError::from(ProjectionEvaluationError::new(
+                            ProjectionEvaluationErrorKind::MissingCommit,
+                        )));
+                    }
+                }
+            }
+            if self.scan_exhausted {
+                return Err(ReplayError::from(ProjectionEvaluationError::new(
+                    ProjectionEvaluationErrorKind::MissingCommit,
+                )));
+            }
+            let request = if !self.scan_started {
+                self.scan_started = true;
+                match (&self.checkpoint, self.expected_authoritative_head) {
+                    (Some((ckpt_seq, _)), FrontierPosition::AppliedThrough(inclusive_upper)) => {
+                        CommitScanRequest::continuing(*ckpt_seq, inclusive_upper, limit)
+                            .map_err(map_storage_value_error)?
+                    }
+                    _ => CommitScanRequest::initial(limit),
+                }
+            } else {
+                let Some(next_req) = self.scan_next_request.take() else {
+                    self.scan_exhausted = true;
+                    return Err(ReplayError::from(ProjectionEvaluationError::new(
+                        ProjectionEvaluationErrorKind::MissingCommit,
+                    )));
+                };
+                next_req
+            };
+            let page = self
+                .repository
+                .scan_commits(request)
+                .map_err(map_storage_error)?;
+            if page.inclusive_upper() != self.expected_authoritative_head {
+                if request.inclusive_upper().is_none() {
+                    return Err(ReplayError::InitialFenceChanged);
+                }
+                return Err(ReplayError::from(ProjectionRecoveryError::new(
+                    ProjectionRecoveryErrorKind::Integrity,
+                )));
+            }
+            for charged in page.records() {
+                self.scan_buffer.push_back(charged.value().clone());
+            }
+            match page {
+                CommitScanPageV1::Page {
+                    next_after,
+                    inclusive_upper,
+                    ..
+                } => {
+                    let FrontierPosition::AppliedThrough(inclusive_upper) = inclusive_upper else {
+                        return Err(ReplayError::from(ProjectionRecoveryError::new(
+                            ProjectionRecoveryErrorKind::Integrity,
+                        )));
+                    };
+                    self.scan_next_request = Some(
+                        CommitScanRequest::continuing(next_after, inclusive_upper, limit)
+                            .map_err(map_storage_value_error)?,
+                    );
+                }
+                CommitScanPageV1::ExactEnd { .. } => {
+                    self.scan_exhausted = true;
+                }
+            }
+        }
+    }
+
+    fn advance_running_through(&mut self, target: FrontierPosition) -> Result<(), ReplayError> {
+        let FrontierPosition::AppliedThrough(target_seq) = target else {
+            return Ok(());
+        };
+        while !self.running_capped && self.running_frontier < target {
+            let next_seq = match self.running_frontier {
+                FrontierPosition::BeforeFirst => CommitSequence::first(),
+                FrontierPosition::AppliedThrough(prev) => prev.checked_next().ok_or_else(|| {
+                    ReplayError::from(ProjectionRecoveryError::new(
+                        ProjectionRecoveryErrorKind::Integrity,
+                    ))
+                })?,
+            };
+            if next_seq > target_seq {
+                break;
+            }
+            let commit = self.next_streamed_commit(next_seq)?;
+            let evaluated = self.evaluate(&commit)?;
+            for (key, delta) in evaluated.grouped_deltas() {
+                let (measures, mean_accumulators) = match self.running_state.get(key) {
+                    None => (delta.clone(), evaluated.group_mean_accumulators(key)?),
+                    Some((prior_measures, prior_means, _)) => {
+                        evaluated.combine_with_prior(key, prior_measures, prior_means)?
+                    }
+                };
+                self.record_running_update(key, (measures, mean_accumulators, next_seq));
+            }
+            self.running_frontier = FrontierPosition::AppliedThrough(next_seq);
+        }
+        Ok(())
+    }
+
     fn marker_page(
-        &self,
+        &mut self,
         continuation: Option<&ProjectionRecoveryContinuationV1>,
         limit: ProjectionRecoveryPageLimit,
     ) -> Result<Vec<StoredProjectionApplyV1>, ReplayError> {
@@ -420,9 +648,36 @@ where
     }
 
     fn next_state_row(
-        &self,
+        &mut self,
         after: Option<&ProjectionGroupKey>,
     ) -> Result<Option<StoredProjectionStateV1>, ReplayError> {
+        if !self.running_capped {
+            self.advance_running_through(self.retained_frontier)?;
+            if !self.running_capped {
+                let next_entry = match after {
+                    None => self.running_state.iter().next(),
+                    Some(after_key) => self
+                        .running_state
+                        .range((Bound::Excluded(after_key), Bound::Unbounded))
+                        .next(),
+                };
+                return match next_entry {
+                    None => Ok(None),
+                    Some((key, (measures, mean_accumulators, last_changed))) => {
+                        StoredProjectionStateV1::new_with_mean_accumulators(
+                            self.schema,
+                            key.clone(),
+                            measures.clone(),
+                            *last_changed,
+                            mean_accumulators.clone(),
+                        )
+                        .map(Some)
+                        .map_err(map_storage_value_error)
+                        .map_err(ReplayError::from)
+                    }
+                };
+            }
+        }
         let Some(next_key) = self.next_group_key(after)? else {
             return Ok(None);
         };
@@ -474,12 +729,62 @@ where
     }
 
     fn replay_apply_request(
-        &self,
+        &mut self,
         sequence: CommitSequence,
     ) -> Result<riffdb_storage_api::ProjectionApplyRequestV1, ReplayError> {
+        let expected_frontier = predecessor(sequence);
+        if !self.running_capped && self.running_frontier <= expected_frontier {
+            self.advance_running_through(expected_frontier)?;
+            if !self.running_capped && self.running_frontier == expected_frontier {
+                let commit = self.next_streamed_commit(sequence)?;
+                let evaluated = self.evaluate(&commit)?;
+                let mut updates = Vec::with_capacity(evaluated.changed_group_count());
+                for (key, delta) in evaluated.grouped_deltas() {
+                    let (prior, measures, mean_accumulators) = match self.running_state.get(key) {
+                        None => (
+                            ProjectionRowPrior::Absent,
+                            delta.clone(),
+                            evaluated.group_mean_accumulators(key)?,
+                        ),
+                        Some((prior_measures, prior_means, last_changed)) => {
+                            let (combined, combined_means) =
+                                evaluated.combine_with_prior(key, prior_measures, prior_means)?;
+                            (
+                                ProjectionRowPrior::Present(*last_changed),
+                                combined,
+                                combined_means,
+                            )
+                        }
+                    };
+                    self.record_running_update(
+                        key,
+                        (measures.clone(), mean_accumulators.clone(), sequence),
+                    );
+                    updates.push(
+                        ProjectionRowUpdateV1::new_with_mean_accumulators(
+                            self.schema,
+                            key.clone(),
+                            prior,
+                            measures,
+                            mean_accumulators,
+                        )
+                        .map_err(map_storage_value_error)?,
+                    );
+                }
+                self.running_frontier = FrontierPosition::AppliedThrough(sequence);
+                return riffdb_storage_api::ProjectionApplyRequestV1::new(
+                    self.schema.clone(),
+                    self.generation,
+                    sequence,
+                    expected_frontier,
+                    updates,
+                )
+                .map_err(map_storage_value_error)
+                .map_err(ReplayError::from);
+            }
+        }
         let commit = self.find_commit(sequence)?;
         let evaluated = self.evaluate(&commit)?;
-        let expected_frontier = predecessor(sequence);
         let mut updates = Vec::with_capacity(evaluated.changed_group_count());
         for (key, delta) in evaluated.grouped_deltas() {
             let prior = self.replay_key_through(key, expected_frontier)?;
