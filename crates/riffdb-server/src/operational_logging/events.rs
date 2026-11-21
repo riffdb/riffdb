@@ -76,6 +76,8 @@ pub(crate) enum OperationalEvent<'a> {
     TransportReloadRejected {
         material: bool,
     },
+    /// A runtime renewal of an auto-issued leaf certificate failed closed.
+    TransportRenewalFailed,
     RuntimeStopped(crate::runtime_support::RuntimeStopReason),
     ArchiveUnavailable(&'a riffdb_types::ArchiveNameV1),
     #[cfg(feature = "test-fixtures")]
@@ -169,6 +171,12 @@ impl OperationalEvent<'_> {
             Self::TransportReloadRejected { .. } => (
                 "RDB-LOG-0103",
                 "TLS reload rejected; previous configuration remains active",
+                Component::Transport,
+                Level::WARN,
+            ),
+            Self::TransportRenewalFailed => (
+                "RDB-LOG-0104",
+                "TLS certificate renewal failed; previous certificate remains active",
                 Component::Transport,
                 Level::WARN,
             ),
@@ -308,6 +316,9 @@ impl OperationalEvent<'_> {
             }
             Self::TransportReloadRejected { material } => {
                 json!({"cause": if *material { "tls_material" } else { "tls_configuration" }, "retained_previous": true, "fix": "correct_protected_tls_configuration"})
+            }
+            Self::TransportRenewalFailed => {
+                json!({"cause": "tls_auto_issue_renewal", "retained_previous": true, "retry": true, "fix": "restore_auto_issue_ca_or_reissue_leaf_and_ca_together"})
             }
             Self::RuntimeStopped(reason) => json!({"cause": format!("{reason:?}")}),
             Self::ArchiveUnavailable(name) => {

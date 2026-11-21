@@ -386,6 +386,8 @@ impl axum::serve::Listener for DirectTlsMcpListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         std::future::poll_fn(|context| {
+            // F-189: renew an auto-issued leaf while idle, like the gRPC listener.
+            let _ = self.tls_identity.poll_proactive_renewal(context);
             loop {
                 while self.handshakes.len() < self.maximum_handshakes {
                     if let Some(backoff) = self.accept_backoff.as_mut() {

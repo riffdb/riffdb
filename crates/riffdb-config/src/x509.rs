@@ -550,7 +550,14 @@ pub fn write_protected_pem_file(path: &Path, contents: &str, private: bool) -> s
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("tls.pem");
-    let staging = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    // Unique per write, not only per process: two writers of one path in the
+    // same process must never share (and unlink) each other's staging file.
+    static STAGING_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = parent.join(format!(
+        ".{file_name}.tmp.{}.{sequence}",
+        std::process::id()
+    ));
     let _ = fs::remove_file(&staging);
     #[cfg(unix)]
     let mode = if private { 0o600 } else { 0o644 };

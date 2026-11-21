@@ -224,7 +224,8 @@ fn direct_tls_real_process_acceptance() -> TestResult<()> {
     );
     fs::write(&auto_config, configured)?;
     let original_client_ca = fs::read(&trust_root)?;
-    let mut issued_process = ChildProcessController::spawn(&child_specification(auto_config)?)?;
+    let mut issued_process =
+        ChildProcessController::spawn(&child_specification(auto_config.clone())?)?;
     issued_process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
     assert!(issued_certificate.is_file());
     assert!(
@@ -233,6 +234,50 @@ fn direct_tls_real_process_acceptance() -> TestResult<()> {
     );
     assert!(
         issued_process
+            .shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?
+            .status
+            .success()
+    );
+
+    // F-189: an issued leaf whose CA has gone missing is not a first issuance.
+    // Start-up must fail closed instead of minting a replacement CA that no
+    // pinned client trusts.
+    eprintln!("remote-ingress phase=auto-issue-ca-missing");
+    let leaf_before = fs::read(&issued_certificate)?;
+    fs::remove_file(&issued_ca)?;
+    fs::remove_file(&issued_ca_key)?;
+    let mut orphaned = ChildProcessController::spawn(&child_specification(auto_config.clone())?)?;
+    let orphaned_exit = orphaned.wait_for_exit(START_TIMEOUT)?;
+    assert!(
+        !orphaned_exit.status.success(),
+        "start-up with a leaf but no CA must fail closed"
+    );
+    assert!(
+        !issued_ca.exists() && !issued_ca_key.exists(),
+        "start-up minted a replacement CA under an existing leaf"
+    );
+    assert!(
+        fs::read(&issued_certificate)? == leaf_before,
+        "the orphaned leaf must be left untouched"
+    );
+
+    // The documented operator procedure: remove the leaf and the CA together.
+    // That is a first issuance again, with a new CA for clients to re-pin.
+    fs::remove_file(&issued_certificate)?;
+    fs::remove_file(&issued_key)?;
+    let mut reissued = ChildProcessController::spawn(&child_specification(auto_config)?)?;
+    reissued.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
+    assert!(issued_ca.is_file() && issued_ca_key.is_file() && issued_certificate.is_file());
+    assert!(
+        fs::read(&issued_certificate)? != leaf_before,
+        "re-issuance must produce a new leaf under the new CA"
+    );
+    assert!(
+        fs::read(&trust_root)? == original_client_ca,
+        "re-issuance modified the operator's client CA"
+    );
+    assert!(
+        reissued
             .shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?
             .status
             .success()

@@ -6373,7 +6373,7 @@ impl ReloadingTlsIncoming {
         bounds: ListenerBounds,
     ) -> Self {
         let renewal_timer = identity.has_auto_issue_renewal().then(|| {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut interval = tokio::time::interval(AUTO_ISSUE_RENEWAL_POLL_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             Box::pin(interval)
         });
@@ -6467,6 +6467,33 @@ enum TlsAlpnProfile {
     Http1Tls13,
 }
 
+/// The one renewal owner of an auto-issued leaf certificate path (`F-189`).
+///
+/// gRPC, hosted MCP and HTTP ingress may be configured with the same
+/// certificate files. Every identity loaded for a path shares this owner, so at
+/// most one of them renews at a time, they share one retry schedule, and every
+/// write of the files is serialized.
+#[derive(Default)]
+struct AutoIssueRenewalOwner {
+    in_flight: std::sync::atomic::AtomicBool,
+    next_retry_at: std::sync::Mutex<Option<std::time::Instant>>,
+    failure_reported: std::sync::atomic::AtomicBool,
+    files: std::sync::Mutex<()>,
+}
+
+/// Returns the process-wide owner for `certificate_path`. One entry exists per
+/// configured auto-issue leaf path, which configuration bounds.
+fn auto_issue_renewal_owner(certificate_path: &Path) -> Arc<AutoIssueRenewalOwner> {
+    static OWNERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PathBuf, Arc<AutoIssueRenewalOwner>>>,
+    > = std::sync::OnceLock::new();
+    let mut owners = OWNERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(owners.entry(certificate_path.to_path_buf()).or_default())
+}
+
 struct AutoIssueRenewalState {
     listener_endpoint: riffdb_config::CanonicalHttpsEndpoint,
     ca_cert_path: PathBuf,
@@ -6474,8 +6501,7 @@ struct AutoIssueRenewalState {
     validity_days: u16,
     issue_client: bool,
     renew_at: std::time::SystemTime,
-    in_flight: Arc<std::sync::atomic::AtomicBool>,
-    next_retry_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    owner: Arc<AutoIssueRenewalOwner>,
 }
 
 struct ReloadableTlsIdentity {
@@ -6491,6 +6517,25 @@ struct ReloadableTlsIdentity {
     rejected_files: Option<TlsFilePairIdentity>,
     unavailable_reported: bool,
     auto_issue_renewal: Option<AutoIssueRenewalState>,
+}
+
+impl AutoIssueRenewalOwner {
+    /// Reports a runtime renewal that failed closed, once per failure streak:
+    /// the listener keeps serving the previous leaf and retries, so only the
+    /// transition is an event. Returns whether an event was emitted.
+    fn record_renewal_outcome(&self, renewed: bool) -> bool {
+        if renewed {
+            self.failure_reported.store(false, Ordering::Release);
+            return false;
+        }
+        if self.failure_reported.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        crate::operational_logging::emit(
+            crate::operational_logging::OperationalEvent::TransportRenewalFailed,
+        );
+        true
+    }
 }
 
 fn compute_leaf_renewal_time(cert_path: &Path) -> Option<std::time::SystemTime> {
@@ -6539,8 +6584,7 @@ impl ReloadableTlsIdentity {
                 validity_days: auto.validity_days().get(),
                 issue_client,
                 renew_at,
-                in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                next_retry_at: Arc::new(std::sync::Mutex::new(None)),
+                owner: auto_issue_renewal_owner(&certificate_path),
             })
         });
         Ok(Self {
@@ -6569,10 +6613,10 @@ impl ReloadableTlsIdentity {
     }
 
     fn maybe_renew_auto_issued_leaf(&mut self) {
-        struct InFlightResetGuard(Arc<std::sync::atomic::AtomicBool>);
+        struct InFlightResetGuard(Arc<AutoIssueRenewalOwner>);
         impl Drop for InFlightResetGuard {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                self.0.in_flight.store(false, Ordering::Release);
             }
         }
 
@@ -6584,6 +6628,7 @@ impl ReloadableTlsIdentity {
         }
         let now_mono = std::time::Instant::now();
         if renewal
+            .owner
             .next_retry_at
             .lock()
             .ok()
@@ -6592,7 +6637,7 @@ impl ReloadableTlsIdentity {
         {
             return;
         }
-        if renewal.in_flight.swap(true, Ordering::AcqRel) {
+        if renewal.owner.in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         // F-189: Run blocking key generation and fsynced certificate writes off
@@ -6606,11 +6651,10 @@ impl ReloadableTlsIdentity {
         let listener_endpoint = renewal.listener_endpoint.clone();
         let validity_days = renewal.validity_days;
         let issue_client = renewal.issue_client;
-        let in_flight = Arc::clone(&renewal.in_flight);
-        let next_retry_at = Arc::clone(&renewal.next_retry_at);
+        let owner = Arc::clone(&renewal.owner);
         tokio::task::spawn_blocking(move || {
             // F-189: RAII guard ensures `in_flight` resets even if renewal panics.
-            let _in_flight_guard = InFlightResetGuard(in_flight);
+            let _in_flight_guard = InFlightResetGuard(Arc::clone(&owner));
             let renewed = renew_auto_issued_tls_files_at(
                 &certificate_path,
                 &private_key_path,
@@ -6622,7 +6666,8 @@ impl ReloadableTlsIdentity {
                 issue_client,
                 true,
             );
-            if let Ok(mut retry_guard) = next_retry_at.lock() {
+            owner.record_renewal_outcome(renewed.is_ok());
+            if let Ok(mut retry_guard) = owner.next_retry_at.lock() {
                 *retry_guard = if renewed.is_ok() {
                     // Brief cooldown so concurrent handshakes reload the newly
                     // written leaf before re-triggering keygen.
@@ -6683,7 +6728,7 @@ impl ReloadableTlsIdentity {
                 // F-189: Back off auto-renewal when reload rejects the written
                 // files so subsequent handshakes do not spin keygen in a loop.
                 if let Some(renewal) = self.auto_issue_renewal.as_ref()
-                    && let Ok(mut retry_guard) = renewal.next_retry_at.lock()
+                    && let Ok(mut retry_guard) = renewal.owner.next_retry_at.lock()
                 {
                     *retry_guard = Some(std::time::Instant::now() + Duration::from_secs(30));
                 }
@@ -6708,17 +6753,48 @@ impl ReloadableTlsIdentity {
     }
 }
 
-pub(crate) struct ReloadableHttp1TlsIdentity(ReloadableTlsIdentity);
+/// Period of the idle renewal check shared by every direct-TLS listener.
+const AUTO_ISSUE_RENEWAL_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+pub(crate) struct ReloadableHttp1TlsIdentity {
+    identity: ReloadableTlsIdentity,
+    /// Created on first poll, inside the listener's runtime.
+    renewal_timer: Option<Pin<Box<tokio::time::Interval>>>,
+}
 
 impl ReloadableHttp1TlsIdentity {
     pub(crate) fn load(listener: &DirectTlsListenerConfig) -> Result<Self, HostedMcpStartError> {
         ReloadableTlsIdentity::load_with_profile(listener, TlsAlpnProfile::Http1Tls13)
-            .map(Self)
+            .map(|identity| Self {
+                identity,
+                renewal_timer: None,
+            })
             .map_err(|_| HostedMcpStartError::Tls)
     }
 
+    /// Drives the same proactive reload and renewal as the gRPC listener from
+    /// an accept loop, so an idle hosted MCP or HTTP listener never serves its
+    /// first handshake after idling with an expired auto-issued leaf (`F-189`).
+    /// Returns whether a renewal check ran on this poll.
+    pub(crate) fn poll_proactive_renewal(&mut self, context: &mut Context<'_>) -> bool {
+        if !self.identity.has_auto_issue_renewal() {
+            return false;
+        }
+        let timer = self.renewal_timer.get_or_insert_with(|| {
+            let mut interval = tokio::time::interval(AUTO_ISSUE_RENEWAL_POLL_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            Box::pin(interval)
+        });
+        let mut checked = false;
+        while timer.as_mut().poll_tick(context).is_ready() {
+            self.identity.poll_auto_issue_reload_and_renewal();
+            checked = true;
+        }
+        checked
+    }
+
     pub(crate) fn acceptor_for_new_handshake(&mut self) -> TlsAcceptor {
-        TlsAcceptor::from(self.0.snapshot_for_new_handshake().config)
+        TlsAcceptor::from(self.identity.snapshot_for_new_handshake().config)
     }
 }
 
@@ -6770,6 +6846,12 @@ fn renew_auto_issued_tls_files_at(
     issue_client: bool,
     force_leaf_renewal: bool,
 ) -> Result<(), DaemonError> {
+    // F-189: one writer at a time per leaf path, whichever listener asks.
+    let owner = auto_issue_renewal_owner(cert_path);
+    let _files = owner
+        .files
+        .lock()
+        .map_err(|_| DaemonError::TlsConfiguration)?;
     let expected_identity = endpoint.identity();
     if !force_leaf_renewal
         && cert_path.exists()
@@ -6838,6 +6920,11 @@ fn renew_auto_issued_tls_files_at(
     } else if force_leaf_renewal {
         // Runtime leaf renewal must never mint a brand-new CA if the CA files disappeared.
         return Err(DaemonError::TlsConfiguration);
+    } else if cert_path.exists() || key_path.exists() {
+        // F-189: a leaf without its CA is not a first issuance. Minting a CA
+        // here would silently replace the trust anchor every client pinned.
+        // First issuance is exactly: no leaf and no CA.
+        return Err(DaemonError::TlsAutoIssueCaMissing);
     } else {
         riffdb_config::issue_tls_bundle(endpoint, validity_days, issue_client)
             .map_err(|_| DaemonError::TlsConfiguration)?
@@ -7254,6 +7341,8 @@ pub(crate) enum DaemonError {
     GrpcConfiguration,
     Listener(io::Error),
     TlsConfiguration,
+    /// An auto-issued leaf exists but its CA certificate and key do not.
+    TlsAutoIssueCaMissing,
     TlsMaterial,
     TlsMaterialPermissions,
     LocalSocketConfiguration,
@@ -7320,6 +7409,7 @@ impl DaemonError {
             Self::GrpcConfiguration => "grpc_configuration",
             Self::Listener(_) => "listener",
             Self::TlsConfiguration => "tls_configuration",
+            Self::TlsAutoIssueCaMissing => "tls_auto_issue_ca_missing",
             Self::TlsMaterial => "tls_material",
             Self::TlsMaterialPermissions => "tls_material_permissions",
             Self::LocalSocketConfiguration => "local_socket_configuration",
@@ -7443,6 +7533,7 @@ impl Error for DaemonError {
             Self::DigestKeys
             | Self::GrpcConfiguration
             | Self::TlsConfiguration
+            | Self::TlsAutoIssueCaMissing
             | Self::TlsMaterial
             | Self::TlsMaterialPermissions
             | Self::LocalSocketConfiguration
@@ -9013,5 +9104,229 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn f189_protected_root(label: &str) -> (tempfile::TempDir, PathBuf) {
+        let scope = tempfile::TempDir::with_prefix(format!("riffdb-f189-{label}-"))
+            .expect("create f189 test dir");
+        let root = scope.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("protect root");
+        }
+        (scope, root)
+    }
+
+    // req: NET-001, NET-003
+    #[test]
+    fn f189_start_up_with_a_leaf_but_no_ca_fails_closed_and_joint_removal_reissues() {
+        let (_scope, root) = f189_protected_root("orphan-leaf");
+        let endpoint = riffdb_config::CanonicalHttpsEndpoint::parse("https://127.0.0.1:4443")
+            .expect("endpoint");
+        let (ca_cert, ca_key) = (root.join("ca.pem"), root.join("ca.key"));
+        let (leaf, leaf_key) = (root.join("server.pem"), root.join("server.key"));
+        let start_up = || {
+            renew_auto_issued_tls_files_at(
+                &leaf, &leaf_key, &ca_cert, &ca_key, None, &endpoint, 30, false, false,
+            )
+        };
+
+        // First issuance: no leaf and no CA.
+        start_up().expect("first issuance");
+        let first_ca = fs::read_to_string(&ca_cert).expect("first ca");
+        let first_leaf = fs::read_to_string(&leaf).expect("first leaf");
+
+        // Both CA files gone, leaf still present: not a first issuance.
+        fs::remove_file(&ca_cert).expect("remove ca");
+        fs::remove_file(&ca_key).expect("remove ca key");
+        let orphaned = start_up();
+        assert!(
+            matches!(orphaned, Err(DaemonError::TlsAutoIssueCaMissing)),
+            "a leaf without its CA must fail closed with a typed error, got {orphaned:?}"
+        );
+        assert_eq!(
+            orphaned.expect_err("typed error").kind(),
+            "tls_auto_issue_ca_missing"
+        );
+        assert!(!ca_cert.exists() && !ca_key.exists(), "no CA may be minted");
+        assert_eq!(fs::read_to_string(&leaf).expect("leaf kept"), first_leaf);
+
+        // A leaf key alone is still leaf material.
+        fs::remove_file(&leaf).expect("remove leaf");
+        assert!(matches!(
+            start_up(),
+            Err(DaemonError::TlsAutoIssueCaMissing)
+        ));
+        assert!(!ca_cert.exists() && !ca_key.exists() && !leaf.exists());
+
+        // The documented procedure: leaf and CA removed together re-issues
+        // both, under a new CA that clients must re-pin.
+        fs::remove_file(&leaf_key).expect("remove leaf key");
+        start_up().expect("re-issuance after joint removal");
+        assert_ne!(fs::read_to_string(&ca_cert).expect("new ca"), first_ca);
+        assert_ne!(fs::read_to_string(&leaf).expect("new leaf"), first_leaf);
+        start_up().expect("the re-issued files are valid at the next start-up");
+    }
+
+    // req: NET-001, NET-003
+    #[test]
+    fn f189_one_renewal_owner_per_certificate_path_and_failure_is_reported_once_per_streak() {
+        let (_scope, root) = f189_protected_root("owner");
+        let shared = root.join("server.pem");
+        let grpc = auto_issue_renewal_owner(&shared);
+        let hosted = auto_issue_renewal_owner(&shared);
+        assert!(
+            Arc::ptr_eq(&grpc, &hosted),
+            "listeners sharing a leaf path must share one renewal owner"
+        );
+        assert!(!Arc::ptr_eq(
+            &grpc,
+            &auto_issue_renewal_owner(&root.join("other.pem"))
+        ));
+
+        // One identity's in-flight renewal is every identity's.
+        assert!(!grpc.in_flight.swap(true, Ordering::AcqRel));
+        assert!(hosted.in_flight.load(Ordering::Acquire));
+        grpc.in_flight.store(false, Ordering::Release);
+
+        // A failure streak is reported once; success re-arms the report.
+        assert!(grpc.record_renewal_outcome(false));
+        assert!(!hosted.record_renewal_outcome(false));
+        assert!(!hosted.record_renewal_outcome(true));
+        assert!(grpc.record_renewal_outcome(false));
+    }
+
+    // req: NET-001, NET-003
+    #[test]
+    fn f189_concurrent_writers_of_one_tls_file_never_share_a_staging_file() {
+        let (_scope, root) = f189_protected_root("staging");
+        let target = root.join("server.pem");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let target = target.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (0..50)
+                        .map(|round| {
+                            riffdb_config::write_protected_pem_file(
+                                &target,
+                                &format!("writer {writer} round {round}\n").repeat(64),
+                                false,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for writer in writers {
+            for result in writer.join().expect("writer thread") {
+                result.expect("every concurrent write of one TLS file must succeed");
+            }
+        }
+        let written = fs::read_to_string(&target).expect("final contents");
+        let first_line = written.lines().next().expect("one complete write");
+        assert!(
+            written.lines().all(|line| line == first_line) && written.lines().count() == 64,
+            "the published file must be one writer's complete contents"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .expect("read root")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != "server.pem")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging files left behind: {leftovers:?}"
+        );
+    }
+
+    // req: NET-001, NET-003
+    #[tokio::test(start_paused = true)]
+    async fn f189_hosted_listeners_check_auto_issued_renewal_while_idle() {
+        use std::num::NonZeroU16;
+
+        use riffdb_config::{
+            AutoIssueTlsConfig, CanonicalHttpsEndpoint, DirectTlsListenerConfig, ProtectedFilePath,
+            ServerTlsFiles,
+        };
+
+        let (_scope, root) = f189_protected_root("idle-poll");
+        let listener_for = |auto_issue: bool| {
+            let dir = root.join(if auto_issue { "auto" } else { "static" });
+            let files = ServerTlsFiles::new(
+                ProtectedFilePath::new(dir.join("server.pem")).expect("server cert"),
+                ProtectedFilePath::new(dir.join("server.key")).expect("server key"),
+            )
+            .expect("server files");
+            let files = if auto_issue {
+                files
+                    .with_auto_issue(
+                        AutoIssueTlsConfig::new(
+                            ProtectedFilePath::new(dir.join("ca.pem")).expect("ca cert"),
+                            ProtectedFilePath::new(dir.join("ca.key")).expect("ca key"),
+                            NonZeroU16::new(30).expect("validity days"),
+                        )
+                        .expect("auto issue config"),
+                    )
+                    .expect("with auto issue")
+            } else {
+                files
+            };
+            DirectTlsListenerConfig::new(
+                "127.0.0.1:4443".parse().expect("bind address"),
+                CanonicalHttpsEndpoint::parse("https://127.0.0.1:4443").expect("endpoint"),
+                files,
+                ListenerBounds::alpha_default(),
+            )
+            .expect("direct TLS listener")
+        };
+
+        let mut identity =
+            ReloadableHttp1TlsIdentity::load(&listener_for(true)).expect("auto-issued identity");
+        let poll = |identity: &mut ReloadableHttp1TlsIdentity| {
+            let waker = std::task::Waker::noop();
+            identity.poll_proactive_renewal(&mut Context::from_waker(waker))
+        };
+        assert!(
+            poll(&mut identity),
+            "the first idle poll checks immediately"
+        );
+        assert!(
+            !poll(&mut identity),
+            "no check is due before the next period"
+        );
+        tokio::time::advance(AUTO_ISSUE_RENEWAL_POLL_INTERVAL - Duration::from_secs(1)).await;
+        assert!(!poll(&mut identity));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            poll(&mut identity),
+            "an idle hosted listener must check renewal every period without a handshake"
+        );
+
+        // A listener with operator-provided files has nothing to renew. Reuse
+        // the auto-issued files as its static material.
+        let auto_dir = root.join("auto");
+        let static_dir = root.join("static");
+        fs::create_dir_all(&static_dir).expect("static dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&static_dir, fs::Permissions::from_mode(0o700))
+                .expect("protect static dir");
+        }
+        for (name, private) in [("server.pem", false), ("server.key", true)] {
+            riffdb_config::write_protected_pem_file(
+                &static_dir.join(name),
+                &fs::read_to_string(auto_dir.join(name)).expect("issued file"),
+                private,
+            )
+            .expect("copy issued file");
+        }
+        let mut static_identity =
+            ReloadableHttp1TlsIdentity::load(&listener_for(false)).expect("static identity");
+        assert!(!poll(&mut static_identity));
     }
 }

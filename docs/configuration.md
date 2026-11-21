@@ -149,6 +149,39 @@ provide the client trust roots before startup. Server auto-issuance preserves
 that file. Using the same path enables auto-issuance of a client certificate
 from the generated CA.
 
+First issuance happens only when neither the leaf (`certificate_chain`,
+`private_key`) nor the CA (`ca_certificate`, `ca_private_key`) exists. If a
+leaf file exists but the CA certificate or key is missing, start-up fails
+closed with lifecycle failure kind `tls_auto_issue_ca_missing` and writes
+nothing: a replacement CA would silently invalidate the trust root every
+client has pinned. An unreadable, corrupt, not-yet-valid or expired CA also
+fails start-up closed (`tls_configuration`).
+
+RiffDB does not rotate the auto-issued CA. It is issued with the validity
+reported by its certificate, and a leaf is never issued past the CA's
+`notAfter`. When the CA expires, or its files are lost, an operator must:
+
+1. Stop `riffdbd`.
+2. Delete the leaf certificate, the leaf private key, the CA certificate and
+   the CA private key together (and the `client.pem`/`client.key` beside the CA
+   if client issuance was enabled; they are re-issued).
+3. Start `riffdbd`. It issues a new CA and leaf as a first issuance.
+4. Distribute the new CA certificate; every client must re-pin it (and use
+   the re-issued client certificate under mutual TLS) before it can connect.
+
+Deleting only some of these files does not re-issue: a leaf without its CA
+fails closed as above, and a CA without a leaf only issues a new leaf under
+that CA.
+
+At runtime every `direct_tls` listener (application, MCP and HTTP) checks
+its auto-issued leaf once a minute, also while idle, and renews it before
+expiry. Listeners configured with the same certificate files share one
+renewal, so the files are never written by two listeners at once. If a
+renewal cannot be completed (for example the CA is missing, unreadable or
+expired) the listener keeps serving the current leaf, retries every 30
+seconds, and logs `RDB-LOG-0104` once until a renewal succeeds. The event
+names no file path and no key material.
+
 ### Server operational logging
 
 `riffdbd` installs a process-owned, bounded logging pipeline before constructing
