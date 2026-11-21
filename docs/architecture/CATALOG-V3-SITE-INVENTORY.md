@@ -1,0 +1,224 @@
+# Authoritative catalog V3 site inventory
+
+Reference for ADR-0384. Every place where the authoritative storage catalog
+version or digest is chosen, assumed, hard-coded or matched, at revision
+`9fe0e0c05` (2026-11-21), with what must change before catalog V3 can be the
+only catalog a running server knows. Line numbers drift; the function names
+are the stable reference.
+
+Classes: **ok** already handles V3 or is catalog-generic; **change** hard-codes
+V2, refuses V3, or reaches V3 only through a test gate; **pre** predecessor-only
+code that stays V2 by design and moves behind the offline cut; **unknown** not
+established.
+
+Evidence: **P** a probe ran it (section 1); **R** read in the source.
+
+## 1. Probes
+
+All probes ran on a detached copy of `9fe0e0c05` in which
+`RedbStore::initialize_database` was switched to the Fresh V3 recipe
+(`native_source_fresh::stage_empty_v3`), then deleted.
+
+| Probe | Result |
+|---|---|
+| `riffdb-storage-redb` library tests on V3-created stores | 1,695 run, 1,563 pass, 132 fail |
+| `riffdb-service` library tests | 264 run, 264 pass |
+| `riffdb-server` library tests | 769 run, 662 pass, 107 fail |
+| `replication_follower` real-daemon target, with the capability-bootstrap premise and the follower configuration digest also switched to V3 | 32 run, 10 pass, 22 fail |
+| Existing native source driver, publication-step and step-evidence tests (ADR-0324 machinery) on those stores | all pass |
+
+Failure clusters in `riffdb-storage-redb` (count of failing tests):
+restore readiness and native transfer 22 + 9; promotion cutover and
+reconciliation 30; primary fence and replication administration 33;
+backup publication 10; archive prefix and PITR 7; composite views 5;
+tests that assert the V2 predecessor on purpose 6; consumer recovery,
+application export, source usage, retention rotation, staged transfer and
+others 10.
+
+Failure clusters in `riffdb-server`: bootstrap receiver and follower 34;
+archive driver 17; saga worker 14; projection recovery 12; promotion start-up
+7 + 5; maintenance driver 6; columnar adapter 3; replication source 3; scrub,
+HTTP ingress, follower daemon and transport 6.
+
+Named causes established by the probes:
+
+1. **Capability bootstrap is impossible on a Fresh V3 store.**
+   `bootstrap_capability` (`riffdb-storage-redb/src/administration.rs`)
+   requires an empty Audit table; a Fresh V3 store holds its catalog-origin
+   fact at administration sequence 1, so the first capability returns
+   `BootstrapConflict` and every later call is `Unauthenticated`. No search
+   for a catalog name finds this site.
+2. **Follower registration does not commit** on a V3 source
+   (`begin_replication_administration(..).commit` returns
+   `InvariantViolation`).
+3. **Bootstrap materialization of a V3 source is `CorruptData`**
+   (`bootstrap_materialize::install_roots` encodes catalogs V1 and V2 only).
+4. **A restore stamp is `CorruptData`**, and a restored or promoted V3 store
+   could not reopen anyway: the cold-origin validator accepts only
+   incarnation 1, the initial epoch and a `FreshV3` origin.
+5. **The primary fence returns `StorageUnavailable`** through the public
+   surface; the fence plan, state, proof and transaction all require V2.
+6. **A follower daemon refuses to start** against a V3 primary
+   (`replication_source`), and the promotion, demotion and columnar follower
+   tests fail behind it.
+7. **A failed retained-history scrub does not withdraw source authority** on
+   V3 (`scrub_worker` keys the withdrawal on the V2 predicate).
+
+## 2. Store creation and changelog activation (`riffdb-storage-redb/src`)
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `store/initialization.rs` `initialize_database` | always `SourceCreation::Current` | change | P |
+| `store/initialization.rs` `SourceCreation` | V3 and legacy variants behind `cfg(any(test, feature = "test-fixtures"))` | change | R |
+| `store/initialization.rs` `ProvenEmptyInitializationV1` | dead-code allowance outside tests | change | R |
+| `store/initialization.rs` `write_initial_metadata` | writes the transient pre-V3 registry of the V2 recipe | change | R |
+| `changelog_v3_activation.rs` `stage_new_source` | hard-codes the V2 digest | change | R |
+| `changelog_v3_activation.rs` `stage` | encodes V1 and V2 only, requires the pre-V3 registry, writes admission for V2 only | change | R |
+| `changelog_v3_activation.rs` `stage_validated`, `stage_validated_completed` | V1 only, legacy activation | pre | R |
+| `startup_v3_activation.rs` | legacy activation yields catalog V1 | pre | R |
+| `native_source_fresh.rs` `stage_empty_v3` | the only V3 creation recipe; dead-code allowance outside tests | change | P |
+| `native_source_fresh/cold.rs`, `cold/materialized.rs` | reopen accepts only incarnation 1, initial epoch, `FreshV3` origin at administration 1 | change | P |
+| `native_source_fresh/context.rs` | refuses any `predecessor_cut` | change | R |
+| `administration.rs` `bootstrap_capability` | requires an empty Audit table | change | P |
+
+## 3. Open, start-up validation and layout
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `catalog_dispatch.rs` | namespace, admission and table dispatch over V1, V2, V3 | ok | R |
+| `primary_admission_roots.rs` | decodes all three; presence policy generic | ok | R |
+| `store_v3_layout.rs` | layout by declared catalog | ok | R |
+| `changelog_v3_roots.rs` | table cap, attached branch and source allocator cover V3 | ok | R |
+| `store_changelog_lifecycle.rs` | bounded clean start for V1 only; V2 and V3 take full validation | ok | R |
+| `store.rs` `activate_operational_ports` | checks admission and fence only when the catalog is V2 | change | R |
+| `startup.rs` `v2_source`, `source_catalog_v2`, `startup/scan_core.rs` | scrub flag is true for V2 only | change | P |
+| `store/configured_source_open.rs` | pre-V3 registry checks only | ok | R |
+| `promotion_cutover.rs` `require_reconciled_source_open` | goes through `current_record`, which is `None` on V3 | change | R |
+
+## 4. Changelog write path, frame codec, attribution and counters
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `riffdb-storage-api/src/changelog_v3/frame.rs` | source counts 33, 34, 35 per catalog; namespace and receipt shape per catalog | ok | R |
+| `changelog_v3/receipt.rs`, `receipt_codec.rs` | 35 attributions, `new_for_catalog`, superset decode then per-catalog check | ok | R |
+| `changelog_v3/history.rs` `ChangelogLineageV3::new` | silently selects catalog V1 | change | R |
+| `changelog_v3/history.rs` `new_with_catalog`, `proto_codec/changelog.rs` `decode_lineage` | accept all three | ok | R |
+| `changelog_v3/mutation.rs`, `state_cursor.rs`, `command_prefix.rs` | V3 namespace type; command prefixes exclude source namespaces by design | ok | R |
+| `riffdb-storage-redb/src/changelog_v3.rs`, `changelog_v3_capture.rs`, `changelog_v3_write.rs`, `changelog_v3_journal.rs` | receipt bound, capture and table inventory dispatch on all three | ok | P |
+| `store_journal_checkpoint.rs`, `changelog_v3_cursor.rs`, `journal.rs` | `*_for_catalog(lineage digest)` | ok | P |
+| `command_prefix.rs`, `source_continuation.rs` | V1 lookups for the closed journal table set | ok | R |
+
+## 5. Stream handshake and replication
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `changelog_v3/stream.rs` default replication catalog version 2 | a V3 lineage negotiates down to 2 | change | R |
+| `changelog_v3/stream.rs` receipt revalidation | a V3 lineage at effective version 2 is checked against catalog V2 and refuses V3 namespaces | change | R |
+| `changelog_v3/stream.rs` digest equals lineage | generic | ok | R |
+| `riffdb-server/src/replication_source.rs`, `replication_source_bootstrap.rs`, `replication_bootstrap_source.rs`, `archive_worker.rs` | digest and negotiation passed through | ok | R |
+| `riffdb-service/src/replication.rs`, `replication_request.rs`, `riffdb-api-grpc/src/replication*.rs` | pass-through and equality | ok | R |
+| `riffdb-server/src/config_follower.rs` `FollowerSourceDocument::resolve` | hard-codes the V2 digest; the document has no catalog field | change | P |
+| `riffdb-server/src/replication_role_state.rs` `resolve_attached_follower_config` | hard-codes the V2 digest; the persisted role has no catalog field | change | R |
+| `riffdb-server/src/replication_peer.rs` | fence request built with the V2 digest; refuses a non-V2 source | change | R |
+| `riffdb-server/src/replication_follower_receiver.rs`, `daemon_follower.rs`, `replication_receiver_connection.rs`, `follower_online_migration.rs` | digest from the configured lineage or the frame | ok | P |
+| `riffdb-storage-redb/src/store_follower.rs`, `changelog_v3_state.rs`, `changelog_v3_retained_validation.rs` | follower apply and retained validation generic | ok | R |
+| replication administration commit on a V3 source | returns `InvariantViolation` | change | P |
+
+## 6. Bootstrap transfer and namespace enumeration
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `riffdb-storage-api/src/changelog_v3/bootstrap.rs`, `bootstrap_codec.rs` | V3 superset filtered by the lineage catalog | ok | R |
+| `maintenance/bootstrap_materialize.rs` `install_roots` | encodes V1 and V2 only | change | P |
+| bootstrap receiver on a V3 source (`riffdb-server` bootstrap tests) | 34 failing tests | change | P |
+
+## 7. Backup, restore, archive and point-in-time recovery
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `backup_v3.rs` restore anchor lineage | keeps the predecessor catalog | ok | R |
+| `backup_v3.rs` `at_frontier` | admission written for V2 only; a V3 anchor is left without its required admission | change | P |
+| restore stamp on a V3 store | `CorruptData`; no inheritance fact is written (ADR-0326 decision 14) | change | P |
+| `maintenance/archive_receipt_codec.rs` `decode_selection` | accepts V1 and V2 only | change | P |
+| `maintenance/archive_restore.rs`, `archive_prefix_validation.rs`, `archive_pitr.rs`, `archive_prefix.rs` | generic in the source; 7 failing tests behind the codec | unknown | P |
+| `riffdb-server` archive, restore and hibernation hosts | no catalog reference | ok | R |
+
+## 8. Promotion, fence, demotion and admission records
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `riffdb-storage-api` admission, fence and promotion revision 2 (`new_catalog_bound`, `active_catalog_bound`, `catalog_fencing_v2/*`) | V3 forms exist, registered as families 76, 77, 78 revision 2 | ok | R |
+| `catalog_fencing_v2/dispatch.rs` | picks the revision from the digest | ok | R |
+| revision 1 constructors and codecs | pinned to V2 by ADR-0325 decision 1 | pre | R |
+| `replication_promotion_retirement.rs`, `proto_codec/changelog/promotion_retirement.rs` | the retirement record of ADR-0379 refuses V3 | change | R |
+| `primary_fence_write.rs`, `primary_fence_state.rs`, `primary_fence_proof.rs`, `primary_fence_transaction.rs` | plan, read, observe and transaction require V2 and write revision 1 | change | P |
+| `promotion_cutover.rs` `current_record` | `None` unless V2 | change | R |
+| `maintenance/promotion_cutover_store.rs` `apply_promotion_cutover` | requires V2; writes revision 1 admission; three administration items, no inheritance fact | change | P |
+| `maintenance/demotion_cutover_store.rs` (two functions) | require V2 on both lineages | change | R |
+| `maintenance/promotion_receipt_codec.rs`, `promotion_restore_reconciliation.rs` | generic | ok | R |
+| `riffdb-server/src/daemon_promotion*.rs`, `daemon_demotion.rs` | pass-through, V2 through role state | ok | R |
+
+## 9. Catalog transition and inheritance records
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `native_catalog_transition.rs`, family 85 | `FreshV3` and `V2ToV3` both encode | ok | R |
+| `NativeCatalogTransitionOriginV1::V2ToV3` | never constructed outside codec tests | change | R |
+| `source_inheritance.rs`, family 86 | codec complete; no writer in restore or promotion | change | R |
+
+## 10. Offline cut as built
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `startup/offline_predecessor.rs`, `artifacts.rs` | complete predecessor validation, but only for a store whose marker is epoch 1, writer 4, and only against a byte-exact immutable backup; the current marker is epoch 2, writer 2 | change | R |
+| `startup/offline_predecessor/legacy_controls.rs` | ADR-0326 decision 7 commitment | pre | R |
+| `startup/offline_predecessor/source_policies.rs` | refuses any hold that is not a retired registration | pre | R |
+| `cut_predecessor_entry.rs` `CatalogCutPredecessorV1` | test-only re-export; no caller | change | R |
+| `format_upgrade.rs` | refuses a writer 4 to 5 edge that no longer exists | change | R |
+| cut transaction, cut receipt, reclamation | absent | change | R |
+
+## 11. Retention, scrub, export, online migration, format
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `store/source_original_retention.rs`, `source_logical_read.rs`, `journal/source_reclamation.rs` | dispatch on all three | ok | R |
+| `retention.rs` | no catalog reference | ok | R |
+| `riffdb-server/src/scrub_worker.rs` | authority withdrawal keyed on the V2 flag | change | P |
+| `maintenance/physical_scrub.rs`, `scrub_receipt_codec.rs` | no catalog reference | ok | R |
+| `riffdb-server/src/application_export_adapter.rs` | contract lineage only | ok | R |
+| `application_export` snapshot test on V3 | one count assertion fails on the origin fact | change | P |
+| `online_migration.rs`, `maintenance/online_migration_store.rs`, `migration_stage_history.rs`, `riffdb-server/src/online_migration_driver.rs` | lineage compared, not selected | ok | R |
+| online migration stage clone | goes through `backup_v3.rs` `at_frontier` and the cold-origin validator | change | R |
+| composite view apply, consumer recovery after restore | `CorruptData` on V3 | change | P |
+| attribution construction (`StorageFormatMigration`, `V3Activation`, `RestoreAnchor`, `Promotion`) | `new_for_catalog` | ok | R |
+| `durable_format.rs` | writer and reader are a separate axis from the catalog | ok | R |
+
+## 12. Projection source machinery (ADR-0324)
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `source_checkpoint_adapter/*`, `source_usage_census_read.rs` | V3 only, behind the `projection-source-driver` feature that no crate enables | change | R |
+| `riffdb-projection/src/source_driver/*`, `riffdb-commit/src/source_checkpoint.rs` | no catalog reference; no caller outside tests | ok | P |
+| 13 files with `cfg_attr(not(test), allow(dead_code))`, 2 more with the fixture variant | scaffolding with no production caller | change | R |
+
+## 13. Fixtures, generators, tests, simulator, documents
+
+| Site | What it does | Class | Ev. |
+|---|---|---|---|
+| `riffdb-proto` registries and generated messages | catalog revision 3 and every V3 record registered and writable | ok | R |
+| `riffdb-storage-api/examples/generate_authoritative_catalog.rs`, `generate_durable_format_manifest.rs` | V1 and V2 only; no V3 catalog vector exists | change | R |
+| `generate_replication_bootstrap_fixtures.rs` | V1 vector only | change | R |
+| `scripts/generate-proto` catalog fixture list | V1 and V2 only | unknown | R |
+| `riffdb-testkit/src/model/namespaces.rs` | oracle inventory from the lineage digest | ok | R |
+| `riffdb-sim` recovery oracle and seeded campaign | stores from `initialize_database` | change | R |
+| about 15 in-process harnesses, the real-daemon harnesses | stores from `initialize_database` or first daemon start | change | P |
+| tests that pin V2 (`startup_v2_primary_tests.rs`, `primary_fence_write_tests.rs`, `promotion_receipt_tests.rs`, `changelog_v3_catalog_binding_tests.rs`, `zero_downtime_evolution`, `promotion_operations_tests.rs`, `config_follower.rs`) | assert the V2 digest | change | P |
+| `docs/compatibility.md`, `docs/performance/alpha-endurance.md` | state that fresh sources use catalog V2 | change | R |
+
+## 14. Totals
+
+91 rows: 36 ok, 48 change, 5 predecessor-only, 2 unknown. Of the 48 that
+change, 19 were reached by a probe and 29 were read. A row may stand for
+several lines in one function; the probes of section 1 show that the rows
+found by search are not the whole set, since the capability-bootstrap site
+names no catalog at all.

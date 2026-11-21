@@ -37270,3 +37270,231 @@ work_packages:
   human_review_triggers:
   - A source id is rewritten or rebound at promotion.
   - A columnar or vector projection is found to share the removed cache copy.
+
+- id: WP-965
+  name: Catalog V3 single-node store paths
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0384 decisions 2 and 3 for one node, behind the fixture recipe while production still creates catalog V2. A Fresh V3 store bootstraps its first capability, commits, serves composite views and consumers, exports, scrubs with authority withdrawal, backs up, reopens and clones a migration stage.
+  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
+  required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0384-catalog-v3-production-foundation-and-offline-catalog-cut.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Capability bootstrap premise that admits exactly the catalog-origin fact.
+  - Admission check, scrub withdrawal and stage clone selected through the catalog dispatch owner.
+  - The single-node storage, service and server suites run against Fresh V3 stores with no failure.
+  - Frozen vectors for catalog revision 3 and its generator entries.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-965
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: Every single-node test that fails on a Fresh V3 store at the inventory revision passes, and production creation is unchanged.
+  standing_design_tests:
+    interface_safety: No surface selects a catalog; the fixture recipe stays unreachable from production.
+    scale: No per-catalog state is added to the running paths.
+  human_review_triggers:
+  - A running path compares against a catalog V2 constant instead of the dispatch owner.
+  - The capability bootstrap premise admits any audit row other than the exact origin fact.
+  - Production store creation changes in this package.
+
+- id: WP-966
+  name: Catalog V3 replication, fence and demotion
+  tier: guarantee
+  depends_on: [WP-965]
+  objective: Implement ADR-0384 decisions 3 and 4 behind the fixture recipe. Registration, bootstrap transfer, stream, follower restart, primary fence and demotion work between catalog V3 nodes with revision-2 records; the catalog-version negotiation is not yet removed.
+  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
+  required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0384-catalog-v3-production-foundation-and-offline-catalog-cut.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Registration, bootstrap materialization and follower apply on V3, with the four source namespaces transferred.
+  - Fence plan, state, proof and transaction and both demotion cutovers on revision-2 records.
+  - Real-daemon follower tests parameterised over the V3 fixture recipe.
+  - A frozen V3 bootstrap vector.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-966
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A catalog V3 primary and follower replicate, fence, demote and re-attach with real daemons.
+  standing_design_tests:
+    interface_safety: No configuration or handshake field lets a peer choose a catalog.
+    scale: Bootstrap and stream bounds are unchanged.
+  human_review_triggers:
+  - A revision-1 admission, fence or promotion record is written on a V3 store.
+  - A fenced V3 source is admitted without its fence check.
+  - A follower is attached across differing catalog digests.
+
+- id: WP-967
+  name: Catalog V3 restore, inheritance fact, archive and cross-incarnation reopen
+  tier: guarantee
+  depends_on: [WP-965]
+  objective: Implement ADR-0384 decision 5 for restore, behind the fixture recipe. The restore anchor writes the inheritance fact and Active admission revision 2; cold-origin validation follows origin and inheritance facts across incarnations; archive and point-in-time recovery accept V3.
+  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
+  required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0384-catalog-v3-production-foundation-and-offline-catalog-cut.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Restore anchor with the inheritance fact of ADR-0326 decision 14 and an empty witness list.
+  - Cold-origin validation across incarnations and epochs.
+  - Archive selection codec and point-in-time recovery on V3.
+  - Process-crash tests at each restore edge.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-967
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A restored catalog V3 store reopens, archives and recovers to a point in time.
+  standing_design_tests:
+    interface_safety: Restore selects no catalog and rewrites no source identity.
+    scale: The inheritance fact stays within its fixed bound; validation stays streaming.
+  human_review_triggers:
+  - A restore anchor is written without its inheritance fact.
+  - Cold-origin validation accepts a store whose origin chain it did not follow.
+  - A cache or derived row is consulted by restore validation.
+
+- id: WP-968
+  name: Catalog V3 promotion with inheritance and retirement
+  tier: guarantee
+  depends_on: [WP-966, WP-967, WP-952]
+  objective: Implement ADR-0384 decision 5 for promotion, behind the fixture recipe. Promotion writes revision-2 records, the four-item sequence of ADR-0326 decision 15 and the ADR-0379 retirement on a V3 lineage, and the promoted node is a full primary.
+  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
+  required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0384-catalog-v3-production-foundation-and-offline-catalog-cut.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Promotion cutover, current-record discovery and reconciliation on V3.
+  - The retirement record accepted for a V3 lineage, with frozen vectors unchanged.
+  - Real-daemon promotion, promoted-restart and online-migration tests over the V3 fixture recipe.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-968
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A catalog V3 follower is promoted, retired, restarted and completes an online contract migration.
+  standing_design_tests:
+    interface_safety: No surface requests, skips or forges a promotion step.
+    scale: One fixed-size inheritance fact per promotion.
+  human_review_triggers:
+  - A V3 promotion is discovered or reconciled by a path that returns nothing for V3.
+  - The frozen three-item promotion vectors change.
+  - A promotion is reported complete before its retirement on V3.
+
+- id: WP-969
+  name: Offline catalog cut in the conversion host
+  tier: guarantee
+  depends_on: [WP-956, WP-965]
+  objective: "Implement ADR-0384 decisions 6 to 12. Register the catalog cut as the last conversion of the stopped-node host: in-place predecessor validation, typed eligibility refusals, the one cut commit, reclamation of predecessor history and the single marker advance. Its first step probes the two unverified premises of decisions 9 and 12 and stops if either is false."
+  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
+  required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0384-catalog-v3-production-foundation-and-offline-catalog-cut.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Predecessor validation re-based on the store under exclusive custody, without a backup.
+  - The cut transaction with the V2ToV3 fact, and the retire-followers flag.
+  - Reclamation of every predecessor history row before the marker advance.
+  - Process-crash tests at every edge and each typed refusal, on fixtures written by the previous release, pruned and unpruned.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-969
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A catalog V2 store written by the previous release is cut with all data kept, and a crash at any point leaves it uncut or cut.
+  standing_design_tests:
+    interface_safety: The host cannot cut a running, fenced or attached store, and the flag can remove replication registrations only.
+    scale: One fixed-size commit after a streaming validation; reclamation bounded per step.
+  human_review_triggers:
+  - The cut drops or rewrites an authoritative row, audit fact, consumer checkpoint or outbox row.
+  - A registration or hold is removed without the explicit flag.
+  - The marker advances before reclamation is complete.
+  - A post-cut reader is found to need a pre-cut history row.
+
+- id: WP-970
+  name: Switch production to catalog V3 and refuse uncut stores
+  tier: guarantee
+  depends_on: [WP-966, WP-967, WP-968, WP-969]
+  objective: Implement ADR-0384 decisions 1, 2, 4 and 13. Production creates Fresh V3 stores; the daemon refuses writer-2 stores with the typed refusals; the V2 running paths, the in-place writer advance and the catalog-version negotiation are removed; fixtures, simulator, handbook, SPEC AFC-013 and release notes follow.
+  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
+  required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0384-catalog-v3-production-foundation-and-offline-catalog-cut.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Fresh V3 as the only creation recipe; the V2 recipe fixture-only.
+  - Typed refusals for an uncut source and an uncut follower, and the cluster upgrade procedure in the handbook and release notes.
+  - Removal of every running-path catalog V2 branch and of the negotiation.
+  - Simulator, testkit and every harness on V3; the SPEC AFC-013 sentence.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-970
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: "Only catalog V3 runs: a store of the previous release is refused typed, serves after conversion or re-bootstrap, and a previous binary refuses the result."
+  standing_design_tests:
+    interface_safety: No surface selects a catalog or runs an uncut store.
+    scale: No per-catalog branch remains in a running path.
+  human_review_triggers:
+  - A running server opens or replicates a catalog V2 store.
+  - A typed refusal changes a byte of the refused store.
+  - The SPEC amendment says more than the one stated step.
