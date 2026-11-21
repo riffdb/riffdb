@@ -2460,6 +2460,18 @@ async fn run_multi_database_server(
                                             !recovery.is_armed() && !ordinary.has_test_controller(),
                                         );
                                 }
+                                // The previous primary's unfinished migration
+                                // was replicated here as a `Prepare` nothing
+                                // will finish. A failure leaves it for the
+                                // next startup, which reconciles it again.
+                                if let (Some(graph), Some(maintenance)) = (
+                                    graphs[database_index].graph.as_ref(),
+                                    graphs[database_index].maintenance.as_ref(),
+                                ) {
+                                    let _ = maintenance.abort_unowned_online_migration_prepares(
+                                        &graph.shared_read_ports(),
+                                    );
+                                }
                                 let promoted_alias = graphs[database_index].alias.clone();
                                 if let Some(db_mut) = config.databases_mut().iter_mut().find(|db| db.alias() == &promoted_alias) {
                                     db_mut.set_follower_override(None);

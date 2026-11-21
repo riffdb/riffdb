@@ -266,7 +266,11 @@ application-sequence RPO does not count the cutover, the promotion discards the
 follower's partial migration stage, and `riffdbd` logs `RDB-LOG-0306`
 (`replication`, warning) with the number of abandoned operations and whether
 their stages were discarded. The migration is not carried over and has to be
-applied again on the new primary.
+applied again on the new primary. The new primary replaces the abandoned
+migration's replicated prepare record with an abort, at promotion and again at
+every primary start-up, so the abandoned migration no longer holds back history
+retention, followers of the new primary discard any stage they kept for it, and
+the same operation ID can be applied again.
 
 An online contract migration requested on a database that was promoted from
 follower does not complete: it ends `FailedClosed`, releasing its retention hold

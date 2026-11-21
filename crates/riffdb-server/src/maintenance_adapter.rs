@@ -662,6 +662,28 @@ impl MaintenanceController {
         )
     }
 
+    /// Aborts the replicated online-migration `Prepare` rows that a promotion
+    /// left without a local owner (`MIG-023`).
+    ///
+    /// Primary startup does this inside its reconciliation; a live promotion
+    /// calls it once the promoted store serves as a primary.
+    pub(crate) fn abort_unowned_online_migration_prepares(
+        &self,
+        shared_ports: &riffdb_storage_redb::RedbSharedPorts,
+    ) -> Result<usize, StorageError> {
+        let unavailable = || StorageError::new(StorageErrorKind::Unavailable, None);
+        let _receipt_guard = self
+            .storage
+            .lock_online_receipt()
+            .map_err(|_| unavailable())?;
+        let slot = self.storage.read().map_err(|_| unavailable())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| unavailable())?;
+        riffdb_storage_redb::RedbOnlineMigrationController::abort_unowned_prepares(
+            maintenance,
+            shared_ports,
+        )
+    }
+
     /// Clones the external maintenance-storage authority for the daemon driver.
     pub(crate) fn storage(&self) -> SharedMaintenanceStorage {
         self.storage.clone()

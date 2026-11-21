@@ -794,6 +794,17 @@ impl MidBackfillCluster {
             1
         }
     }
+
+    fn retained_sync_event(
+        &self,
+        role: &str,
+    ) -> Option<riffdb_storage_api::OnlineMigrationReplicationEventV1> {
+        riffdb_storage_redb::read_online_migration_sync_event_fixture(
+            &self.fixture.database(role),
+            self.operation,
+        )
+        .expect("read the retained migration sync event")
+    }
 }
 
 // An online migration on a promoted primary never stalls: its receipt reaches
@@ -853,5 +864,61 @@ async fn an_online_migration_on_a_promoted_primary_ends_terminal_and_survives_re
     exec_save_row(&mut restarted, &cluster.app, Some(version), 7_004, 41).await;
     drop(restarted);
     cluster.fixture.stop(&mut cluster.follower);
+    cluster.fixture.stop(&mut cluster.primary);
+}
+
+// The previous primary's unfinished migration reaches a follower as a
+// replicated `Prepare`. Promotion abandons that migration, and nothing would
+// ever finish the row: it would pin retention at its anchor for good. The
+// promoted primary replaces it with an `Abort`, and the same operation can be
+// requested again without resuming from the abandoned anchor.
+// req: MIG-023, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promotion_aborts_the_abandoned_migrations_prepare_and_the_operation_can_be_requested_again()
+ {
+    use riffdb_storage_api::OnlineMigrationReplicationEventV1 as Event;
+    let mut cluster = MidBackfillCluster::start("promotion-aborts-prepare").await;
+    let fence_operation = cluster.fence_primary().await;
+    cluster
+        .promote_follower(&fence_operation, false)
+        .await
+        .expect("an operator may promote and accept the loss");
+    let mut promoted = cluster.fixture.client("follower").await;
+    exec_save_row(&mut promoted, &cluster.app, Some(1), 7_005, 51).await;
+    drop(promoted);
+    cluster.fixture.stop(&mut cluster.follower);
+    assert!(
+        matches!(
+            cluster.retained_sync_event("follower"),
+            Some(Event::Abort(_))
+        ),
+        "the abandoned migration's Prepare must not outlive the promotion"
+    );
+
+    cluster.follower = cluster
+        .fixture
+        .start_backfill_held_follower(&cluster.hold_dir);
+    let mut restarted = cluster.fixture.client("follower").await;
+    let accepted = restarted
+        .apply_contract_migration(
+            apply_request(&cluster.artifacts, cluster.operation),
+            &cluster.app,
+        )
+        .await
+        .expect("the abandoned operation is accepted again");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    drop(restarted);
+    let online_phase = cluster.terminal_online_phase_on("follower").await;
+    cluster.fixture.stop(&mut cluster.follower);
+    // A completed migration leaves its cutover; any other end leaves an abort.
+    let retained = cluster.retained_sync_event("follower");
+    if online_phase == v1::OnlineContractMigrationPhase::Complete as i32 {
+        assert!(matches!(retained, Some(Event::Cutover(_))));
+    } else {
+        assert!(matches!(retained, Some(Event::Abort(_))));
+    }
     cluster.fixture.stop(&mut cluster.primary);
 }
