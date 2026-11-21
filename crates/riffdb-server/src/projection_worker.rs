@@ -1513,6 +1513,9 @@ mod tests {
             checkpoint_reads_total: Arc<std::sync::atomic::AtomicUsize>,
             /// Control transitions that left a failure recorded.
             recorded_failures: Arc<std::sync::atomic::AtomicUsize>,
+            /// Apply batches still to be answered `StateChanged` without
+            /// applying, as a concurrent control transition would.
+            contended_applies: Arc<std::sync::atomic::AtomicUsize>,
         }
 
         impl CatalogRepository for PrunedWorkerRepo {
@@ -1743,7 +1746,16 @@ mod tests {
                 request: &riffdb_storage_api::ProjectionApplyBatchV1,
             ) -> Result<ProjectionApplyBatchResult, StorageError> {
                 let mut current = self.control.lock().unwrap();
-                if request.expected() != &*current {
+                if request.expected() != &*current
+                    || self
+                        .contended_applies
+                        .try_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |left| left.checked_sub(1),
+                        )
+                        .is_ok()
+                {
                     return Ok(ProjectionApplyBatchResult::StateChanged);
                 }
                 let Some(last) = request.members().last() else {
@@ -1847,6 +1859,7 @@ mod tests {
             published_checkpoint_reads: Arc::default(),
             recorded_failures: Arc::default(),
             checkpoint_reads_total: Arc::default(),
+            contended_applies: Arc::default(),
         };
         let mut state_a = ProjectionWorkerState::default();
         drive_projection(
@@ -1880,6 +1893,7 @@ mod tests {
             published_checkpoint_reads: Arc::default(),
             recorded_failures: Arc::default(),
             checkpoint_reads_total: Arc::default(),
+            contended_applies: Arc::default(),
         };
         let mut state_b = ProjectionWorkerState::default();
         drive_projection(
@@ -1924,6 +1938,7 @@ mod tests {
                 published_checkpoint_reads: Arc::clone(reads),
                 recorded_failures: Arc::default(),
                 checkpoint_reads_total: Arc::default(),
+                contended_applies: Arc::default(),
             }
         };
 
@@ -2039,6 +2054,46 @@ mod tests {
             final_f.published().map(|p| (p.generation(), p.frontier())),
             Some((gen2, FrontierPosition::AppliedThrough(seq4)))
         );
+
+        // Case G: as case D, but the first two apply batches lose a race and
+        // send the pass around its control loop again. The deferred validation
+        // MUST be attempted once for the whole pass (its two checkpoint
+        // reads), not once per control transition.
+        let control_g = Arc::new(Mutex::new(ready_through(seq3)));
+        let repo_g = ready_repo(&control_g, None, &Arc::default());
+        repo_g
+            .contended_applies
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        let reads_g = Arc::clone(&repo_g.checkpoint_reads_total);
+        let contended_g = Arc::clone(&repo_g.contended_applies);
+        let repo_g_again = repo_g.clone();
+        let mut state_g = ProjectionWorkerState::default();
+        drive_projection(
+            repo_g,
+            ProjectionNotifier::from_registry(&registry),
+            &resolved,
+            schema.clone(),
+            &mut state_g,
+        )
+        .expect("a contended deferred pass still applies forward");
+        assert_eq!(contended_g.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(*control_g.lock().unwrap(), ready_through(seq4));
+        assert_eq!(
+            reads_g.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a deferred validation is attempted at most once per pass"
+        );
+        // The next pass makes its own single attempt.
+        drive_projection(
+            repo_g_again,
+            ProjectionNotifier::from_registry(&registry),
+            &resolved,
+            schema.clone(),
+            &mut state_g,
+        )
+        .expect("the next pass retries the deferred validation");
+        assert_eq!(reads_g.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(state_g.deferred.contains(&identity));
 
         // Case E: Ready at seq1 while commit 2 is pruned. Neither validation
         // nor forward application is possible, so the worker MUST reach
