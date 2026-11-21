@@ -45,7 +45,7 @@ history retention pruned `COMMITS`, `EVENTS`, `OUTBOX`, and `OUTBOX_STATUS`:
    - `startup::inspect_event_route_row` rejects any remaining `EVENT_ROUTES` row
      at or below the retention watermark as `StructuralFindingCode::CrossLinkMismatch`.
 
-## Interface-Safety Design Test
+## Standing Design Tests
 
 Applications cannot observe or delete arbitrary route rows. Retention still
 fences behind `consumer_low_water`, `undelivered_outbox_low_water`,

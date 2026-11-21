@@ -339,3 +339,7 @@ authority.
 
 Hosted MCP permits up to eight initialized sessions per authenticated capability
 and 128 sessions per listener. Initialization returns HTTP 429 at either limit.
+Repeated unauthenticated or invalid-credential requests also exhaust a bounded
+per-IP failure bucket that returns HTTP 429 before invoking capability storage;
+established callers carrying a live `Mcp-Session-Id` behind a shared NAT still
+reach authentication so a misbehaving neighbor cannot lock out active sessions.

@@ -133,11 +133,21 @@ voters = [
 ```
 
 The voter list contains distinct follower hold IDs. Automatic failover
-requires a nonempty list. With `N` configured voters, an election needs a
+requires a nonempty list. Each switchover-eligible voter entry binds its hold ID
+to an HTTPS endpoint (`<hold>@https://<host>:<port>`, which verifies the
+endpoint authority as its TLS server identity, or
+`<hold>@https://<host>:<port>#<server_name>` for an explicit TLS server name);
+bare `<hold>` entries fail closed during switchover attachment. With `N`
+configured voters, an election needs a
 strict majority and the source lease needs at least `ceil(N / 2)` live
 voters. A configured quorum acknowledgement must be between `ceil(N / 2)`
 and `N`. The lease and acknowledgement thresholds each intersect a strict
 majority. Invalid voter entries and duplicate holds are configuration errors.
+When `commit_acknowledgement = "quorum"`, `retire_follower` enforces primary
+lease and quorum acknowledgement whenever remaining live (non-degraded)
+followers exceed `quorum_ack_followers`, bypassing only when retirement drops
+live followers to or below quorum so dead followers can be retired without
+deadlock.
 
 - **Quorum Commit Durability (`commit_acknowledgement = "quorum"`):** The primary commits locally to the authoritative journal and holds external command outcome release until `quorum_ack_followers` distinct registered followers durably acknowledge the committed sequence. If the quorum barrier times out (`quorum_ack_timeout_ms`), `riffdbd` returns `OutcomeUnknown` so idempotent retry resolves the outcome safely.
 - **Unreachable-Primary Quorum Epoch Fencing (`QuorumFenceCertificateV1`):** When the former primary is unreachable during promotion, a voter follower requests `RequestReplicationEpochVote` across configured `voters`. Each voter durably persists `promised_leadership_epoch` in `.maintenance/promised-epoch.v1` before granting a vote—immediately fencing out any frames from older epochs—and only grants its vote if the candidate's durable frontier is at least as up to date as the voter's own.

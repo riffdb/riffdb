@@ -69,7 +69,10 @@ cargo riffdb upgrade --system --from-binaries "$verified_bin_dir"
 ```
 
 Close any client-spawned `riffdb-mcp` stdio bridges so newly spawned bridges pick up the
-upgraded binary.
+upgraded binary. In `--config-root` mode, `scripts/release-source-upgrade` stages candidate
+binaries before stopping the live daemon and waits up to `RIFFDB_UPGRADE_STOP_TIMEOUT_SECS`
+(default `60` seconds) for clean shutdown; if the predecessor does not stop in time or the
+restarted daemon fails readiness, the script rolls back the previous binaries automatically.
 
 ### Single-Node Online Epoch Upgrade (`riffdb storage upgrade --online`)
 
@@ -91,7 +94,11 @@ drains the final delta sequence (`RPO = 0`), promotes the successor store, stops
 predecessor cleanly when `--predecessor-pid` is provided, retains predecessor artifacts in
 `predecessor-retained/`, and swaps the promoted store into `--database-path`.
 The swap uses storage's checked file inventory for both stores, including
-sealed journal generations and spare or interrupted journal workspaces.
+sealed journal generations and spare or interrupted journal workspaces. If a
+rerun follows a crash mid-swap or after promotion, `storage upgrade --online`
+verifies the predecessor is stopped (failing closed if the database ownership
+lock is still contended), resumes the persisted swap journal or `promoted_stopped`
+stage, and restores the original file UID/GID on Unix.
 
 ### Multi-Node HA Rolling Binary Upgrade (`riffdb follower switchover`)
 

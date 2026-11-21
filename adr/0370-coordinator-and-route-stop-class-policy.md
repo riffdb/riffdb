@@ -73,7 +73,7 @@ for `CommitStatusUnknown`:
      `DeploymentRequired` on `GrpcDeploymentCompletion::Abandoned` (stopping
      only on `OutcomeUnknown` or invalid stage transitions).
 
-## Interface-Safety Design Test
+## Standing Design Tests
 
 No public surface weakens fail-closed durability, authorization, or fencing:
 `CommitStatusUnknown` still fences authoritative writes, `OutcomeUnknown` still

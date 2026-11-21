@@ -69,7 +69,7 @@ plan derivation, plus operational scale ceilings to document:
 6. **Scale ceilings (F-88, F-128, F-133, F-138):** Document current v0.2.x
    follower bootstrap and complete-walk ceilings in the operations handbook.
 
-## Interface-Safety Design Test
+## Standing Design Tests
 
 All five fixes tighten semantic exactness without weakening fail-closed
 guarantees: vector evidence refuses mixed snapshots across pages, regex stays

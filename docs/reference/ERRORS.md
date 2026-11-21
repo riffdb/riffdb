@@ -17,7 +17,11 @@ an exact idempotent replay.
 Public errors use a bounded typed taxonomy for conditions such as invalid
 input, unauthenticated or unauthorized access, conflict, incompatible contract,
 resource limit, unavailable service, deadline, and unresolved outcome. Details
-contain only schema-safe, redacted fields.
+contain only schema-safe, redacted fields. Reusing an already-committed audit
+`request_id` for a distinct request fails only that offending command as a
+non-retryable `InvalidValue` validation error (`RequestConflict` internally)
+without failing innocent peers batched in the same commit group or stopping the
+commit coordinator.
 
 `RDB-REP-0101` is the registered follower-mode refusal (`follower_mode` on the
 legacy envelope), with `FAILED_PRECONDITION` transport status and

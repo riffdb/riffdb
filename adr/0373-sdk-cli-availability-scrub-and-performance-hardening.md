@@ -120,7 +120,7 @@ reconciliation, and algorithmic performance:
     invariant computations and traverse reachable DAG nodes directly in contract
     IR and compiler analysis.
 
-## Interface Safety Design Test
+## Standing Design Tests
 
 - All request-side collection bounds (`4,096`), frame ceilings (`8 MiB`),
   fail-closed verification, authorization checks, and redaction boundaries are
@@ -140,3 +140,11 @@ reconciliation, and algorithmic performance:
 - Background supervision, maintenance polling, projection waits, TLS rotation,
   exact-text queries, complete scrub, and contract compilation operate without
   avoidable stalls or quadratic overhead.
+
+## Checks
+
+- `crates/riffdb-server/src/daemon_idle_tests.rs`
+- `crates/riffdb-server/src/maintenance_adapter.rs`
+- `crates/riffdb-storage-redb/tests/storage_recovery_matrix.rs`
+- `crates/riffdb-projection/src/exact_text_successor_admission.rs`
+- `crates/riffdb-cli/tests/online_format_upgrade.rs`

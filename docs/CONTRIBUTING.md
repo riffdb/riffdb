@@ -320,7 +320,11 @@ coverage check compares Cargo metadata with all four filtersets before those
 jobs run. `./scripts/ci-all` runs the same battery unpartitioned under the
 nextest `ci` profile, one process per test with its per-test limits and RAM
 scratch, followed by `cargo test --workspace --all-features --doc` for the
-doctests nextest does not run (ADR-0298). `cargo test --workspace --all-features`
+doctests nextest does not run (ADR-0298). A separate scheduled workflow
+(`.github/workflows/nightly-disk.yml`, with its own non-cancelling concurrency
+group) runs the storage recovery, maintenance, and online-migration stage
+recovery suites on real ext4 disk scratch without triggering or cancelling
+main/PR CI jobs. `cargo test --workspace --all-features`
 remains a valid local command.
 
 ## Legacy records and packages

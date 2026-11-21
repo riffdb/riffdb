@@ -132,8 +132,11 @@ Any `direct_tls` listener (`[server.application_listener]`,
 TLS by setting `client_ca_certificate = "/etc/riffdb/client-ca.pem"` and/or
 automatic X.509 v3 certificate provisioning by setting `auto_issue = true` (with
 optional `ca_certificate`, `ca_private_key`, and `validity_days`; startup verifies
-existing auto-issued certificates against the current wall clock and reissues
-expired certificates automatically). Operators can
+existing auto-issued certificates against the current wall clock, reissues
+expired certificates automatically, and renews approaching-expiry leaf
+certificates asynchronously on a blocking worker before expiry, clamping each
+reissued leaf's `notAfter` to the issuing CA's `notAfter` and failing closed if
+the CA itself is near expiry). Operators can
 also generate complete CA, SAN-bound server, and client mTLS bundles offline
 with `riffdb tls issue --out-dir <DIR> --endpoint https://<host>:<port> --issue-client`.
 When `client_ca_certificate` names a separate file from `ca_certificate`,
@@ -621,8 +624,10 @@ happens before bind. Certificate/key replacements are adopted atomically for
 new handshakes only after the complete pair validates. Unauthenticated
 connections on direct-TLS and cleartext gRPC, HTTP/JSON, and hosted MCP
 listeners share a bounded pre-authentication slot pool (at most half of
-`max_connections`, capped at 256 globally and at most one quarter of that pool,
-capped at 16, per peer IP, minimum 1) and must complete cryptographic
+`max_connections`, capped at 256 globally; remote non-loopback peers default to
+at most one quarter of that pool, capped at 16 per peer IP, minimum 1, and can
+be tuned per listener via `max_pre_auth_connections_per_peer`, while loopback
+peers remain bounded by the global pool) and must complete cryptographic
 authentication within 15 seconds (clamped to `idle_timeout_seconds`); transport
 keepalive traffic does not extend that pre-authentication deadline.
 
