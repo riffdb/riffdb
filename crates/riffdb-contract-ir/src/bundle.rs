@@ -279,7 +279,7 @@ pub const EXECUTABLE_IR_VERSION_V24: u32 = 24;
 pub const EXECUTABLE_IR_VERSION_V25: u32 = 25;
 /// Executable IR carrying a proved indexed selector.
 pub const EXECUTABLE_IR_VERSION_V26: u32 = 26;
-/// Executable IR pairing with post-cutoff V27 bundles (F-54 / F-100).
+/// Executable IR pairing with post-cutoff V27 bundles (F-54).
 pub const EXECUTABLE_IR_VERSION_V27: u32 = 27;
 
 const RELATIONSHIP_SCHEMA_EXTENSION: u32 = 0xffff_fffe;
@@ -1215,6 +1215,10 @@ impl ContractBundle {
         mcp_command_names: McpCommandNameRegistryV2,
         compatibility: CompatibilityReport,
     ) -> Result<Self, IrValidationError> {
+        // Least-sufficient selection. V27 changes no layout: it is selected for
+        // a successor whose compatibility report names a removed, changed, or
+        // added role or row policy, and marks the edge for acknowledgement
+        // re-validation on catalog load.
         let version = if parent.is_some()
             && compatibility.entries().iter().any(|entry| {
                 entry.affected_path().starts_with("role:")
@@ -1570,7 +1574,7 @@ impl ContractBundle {
             })
             .into());
         }
-        validate_commands_against_workflows(&commands, &workflows, ir_version)?;
+        validate_commands_against_workflows(&commands, &workflows)?;
         validate_saga_plans_against_commands(&schema, &commands)?;
         validate_operational_index_layouts(&schema)?;
         if commands.iter().any(|command| {
@@ -2077,7 +2081,6 @@ fn validate_workflow_initial_field_value(
 fn validate_commands_against_workflows(
     commands: &[CommandPlan],
     workflows: &WorkflowCatalog,
-    ir_version: u32,
 ) -> Result<(), IrValidationError> {
     if workflows.workflows().is_empty() {
         return Ok(());
@@ -2120,26 +2123,16 @@ fn validate_commands_against_workflows(
             )?;
         }
         // F-100/F-171: every mutating binding on a lease-protected workflow entity
-        // must be guarded by a WorkflowLease instruction on every active effect
-        // path. For legacy pre-V27 bundles (`ir_version <= V26`), match the
-        // historical compiler `command_effect_paths` scope so already-stored
-        // bundles remain decodable; enforce strict top-level and common-binding
-        // arm-write guarding on V27+ bundles.
-        let strict_lease_v27 = ir_version >= EXECUTABLE_IR_VERSION_V27;
+        // must be guarded by a WorkflowLease instruction on every effect path
+        // that can write it. The rule is the same at every bundle version. A
+        // decision command has no top-level effects and an arm writes only the
+        // bindings it owns or its decision consumes; `CommandPlan` construction
+        // enforces both on compile and on decode, so those are the only paths.
         let top_leased: BTreeSet<crate::BindingId> = command
             .instructions()
             .iter()
             .filter_map(|inst| match inst {
                 crate::Instruction::WorkflowLease { binding, .. } => Some(*binding),
-                _ => None,
-            })
-            .collect();
-        let top_mutated: BTreeSet<crate::BindingId> = command
-            .instructions()
-            .iter()
-            .filter_map(|inst| match inst {
-                crate::Instruction::SetField { binding, .. }
-                | crate::Instruction::WorkflowTransition { binding, .. } => Some(*binding),
                 _ => None,
             })
             .collect();
@@ -2155,9 +2148,7 @@ fn validate_commands_against_workflows(
             if !needs_lease || top_leased.contains(&binding.id()) {
                 continue;
             }
-            if command.decisions().is_empty()
-                || (strict_lease_v27 && top_mutated.contains(&binding.id()))
-            {
+            if command.decisions().is_empty() {
                 return Err(IrValidationError::InvalidInstructionStream {
                     reason: "mutating binding on lease-protected workflow entity lacks WorkflowLease",
                 });
@@ -2171,16 +2162,8 @@ fn validate_commands_against_workflows(
                     else {
                         return true;
                     };
-                    let active = arm_bindings.contains(&binding.id())
-                        || decision_binding == binding.id()
-                        || (strict_lease_v27
-                            && instructions.iter().any(|inst| match inst {
-                                crate::Instruction::SetField { binding: b, .. }
-                                | crate::Instruction::WorkflowTransition { binding: b, .. } => {
-                                    *b == binding.id()
-                                }
-                                _ => false,
-                            }));
+                    let active =
+                        arm_bindings.contains(&binding.id()) || decision_binding == binding.id();
                     !active
                     || instructions.iter().any(|inst| {
                         matches!(inst, crate::Instruction::WorkflowLease { binding: b, .. } if *b == binding.id())

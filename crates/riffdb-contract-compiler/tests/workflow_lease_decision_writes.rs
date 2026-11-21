@@ -133,6 +133,36 @@ fn successor_top_level_write_to_lease_protected_binding_beside_decisions_is_refu
     assert_top_level_write_refused(&source, &error);
 }
 
+/// The rule holds when the successor is a V27 bundle too: adding a role
+/// changes the bundle version, not what an arm may write.
+#[test]
+fn role_adding_successor_is_held_to_the_same_rules() {
+    const ROLE: &str = "  role Worker {\n    commands (Annotate)\n  }\n  command Annotate {";
+    let parent = fenced_parent();
+    let with_role = |source: &str| {
+        let changed = successor_source(source).replacen("  command Annotate {", ROLE, 1);
+        assert!(changed.contains("role Worker"));
+        changed
+    };
+    let fenced = compile_contract_successor(&with_role(FENCED), &parent)
+        .expect("fenced role-adding successor compiles");
+    assert_eq!(
+        fenced.format_version(),
+        riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27
+    );
+    assert_eq!(
+        ContractBundle::decode(fenced.canonical_bytes()).expect("V27 successor decodes"),
+        fenced
+    );
+
+    let arm = with_role(ARM_WRITES_FOREIGN_BINDING);
+    let error = compile_contract_successor(&arm, &parent).expect_err("arm write refused");
+    assert_arm_write_refused(&arm, &error);
+    let top = with_role(TOP_LEVEL_WRITE);
+    let error = compile_contract_successor(&top, &parent).expect_err("top-level write refused");
+    assert_top_level_write_refused(&top, &error);
+}
+
 /// A fence in the offending arm does not make the write legal: the executable
 /// IR refuses any arm that finalizes a binding it does not own, so the
 /// compiler names the write rather than surfacing an unlocated IR refusal.
