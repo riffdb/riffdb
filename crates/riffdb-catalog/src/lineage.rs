@@ -274,6 +274,12 @@ impl LineageMaterializationProof {
                 return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
             }
             validate_forward_edge(parent, candidate, true)?;
+            crate::deployment::validate_stored_migration_acknowledgements(
+                repository,
+                parent,
+                candidate,
+                edge.retirement().artifacts().migration(),
+            )?;
             migrated_transitions[idx + 1] = true;
         }
         Self::materialize_forward_bundles(reverse, &migrated_transitions)
@@ -517,6 +523,8 @@ fn validate_forward_edge(
         || parent_reference.bundle_hash() != parent.bundle_hash()
         || if migrated {
             !crate::migration::is_migration_authorized_edge(parent.bundle(), candidate.bundle())
+                || crate::deployment::validate_stored_migrated_compatibility(candidate, parent)
+                    .is_err()
         } else {
             candidate.bundle().compatibility().overall() == CompatibilityClass::RequiresMigration
                 || crate::deployment::validate_stored_successor_compatibility(candidate, parent)
