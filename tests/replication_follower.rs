@@ -30,6 +30,8 @@ mod promotion_load;
 mod promotion_retry;
 #[path = "replication_follower/proxy.rs"]
 mod proxy;
+#[path = "replication_follower/retire_gate.rs"]
+mod retire_gate;
 #[path = "replication_follower/support.rs"]
 mod support;
 #[path = "replication_follower/vector_prefix.rs"]
