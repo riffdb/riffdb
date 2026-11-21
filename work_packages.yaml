@@ -36691,11 +36691,15 @@ work_packages:
   - tests/**
   - docs/**
   - fixtures/**
+  - proto/**
+  - clients/**
   - release/**
   deliverables:
   - ReplicationPrimaryAdmissionV3 schema, codec, registry role, bounds, and frozen wire vectors.
   - Retirement receipt transaction with the per-database reader floor and marker re-pinning.
   - Ordinary source open, retired ledger join, and lazy retirement at online migration acceptance.
+  - Retirement record family 87 and attribution, follower reader negotiation, and the fail-closed retire gate.
+  - Lost-receipt health component, RDB-LOG-0307, and the audited acknowledgement command and record.
   - Real-daemon and process-crash tests for every ADR-0379 obligation, and compatibility fixtures.
   - SPEC 13.5 amendment, handbook pages for promotion, upgrade, and downgrade limits, release notes.
   acceptance_commands:
@@ -36711,7 +36715,7 @@ work_packages:
     and an online contract migration completes on a promoted node live and after restart.
   standing_design_tests:
     interface_safety: No public surface can request, skip, forge, or revert a
-      retirement, and an unretired promoted store is never ready.
+      retirement, and acknowledging a lost receipt never lifts a fence.
     scale: Two point reads per source open and one row replace per promotion,
       with no scan and no growth with history.
   human_review_triggers:
@@ -36720,6 +36724,7 @@ work_packages:
   - An existing admission, fence, or promotion revision or frozen vector changes.
   - Any builder-must-verify item in ADR-0379 Consequences proves false.
   - A reconciled-open mode or other stop-gap for unretired promoted stores is added.
+  - A primary retires before every registered follower declared the retirement reader.
 
 - id: WP-953
   name: Contract cutover activation at follower quorum
