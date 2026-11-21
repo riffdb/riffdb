@@ -9,7 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use riffdb_api_grpc::CutoverPermitAttempt;
-use riffdb_server::test_fixtures::{OnlineCutoverTestPoint as Point, install_online_cutover_probe};
+use riffdb_server::test_fixtures::{
+    FollowerBackfillTestPoint, OnlineCutoverTestPoint as Point, install_follower_backfill_probe,
+    install_online_cutover_probe,
+};
 
 fn write_marker(dir: &Path, name: &str) {
     let pending = dir.join(format!("{name}.pending"));
@@ -92,6 +95,30 @@ fn main() -> std::process::ExitCode {
                         );
                     }
                 }
+            }
+        }));
+    }
+
+    // A follower whose migration backfill makes no progress until released, so
+    // a cutover frame stays pending behind it for as long as a test needs.
+    if let Some(dir) = std::env::var_os("RIFFDB_FOLLOWER_BACKFILL_HOLD_DIR").map(PathBuf::from) {
+        let held_once = AtomicBool::new(false);
+        let pending_once = AtomicBool::new(false);
+        assert!(install_follower_backfill_probe(move |point| match point {
+            FollowerBackfillTestPoint::BackfillSlice => {
+                if dir.join("release.FollowerBackfill").exists() {
+                    return false;
+                }
+                if !held_once.swap(true, Ordering::AcqRel) {
+                    write_marker(&dir, "reached.FollowerBackfillHeld");
+                }
+                true
+            }
+            FollowerBackfillTestPoint::CutoverPendingBackfill => {
+                if !pending_once.swap(true, Ordering::AcqRel) {
+                    write_marker(&dir, "reached.FollowerCutoverPending");
+                }
+                false
             }
         }));
     }

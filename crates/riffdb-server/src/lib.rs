@@ -111,6 +111,9 @@ pub mod test_fixtures {
 
     pub use crate::archive_worker::install_archive_progress_probe;
     pub use crate::exact_text_probe::{ExactProviderTestPoint, install_exact_provider_probe};
+    pub use crate::follower_online_migration::{
+        FollowerBackfillTestPoint, install_follower_backfill_probe,
+    };
     pub use crate::maintenance_recovery_controller::MaintenanceRecoveryTestPoint;
     pub use crate::online_cutover_probe::{OnlineCutoverTestPoint, install_online_cutover_probe};
 

@@ -45,6 +45,39 @@ const MAX_FOLLOWER_PENDING_DELTA_BYTES: usize = 64 * 1024 * 1024;
 /// Hard ceiling for the bounded `<stage>.delta-spill` sidecar file (256 MiB).
 const MAX_FOLLOWER_SPILLED_DELTA_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Closed schedule points of the follower's parallel migration stage, observed
+/// by fixture daemons only (`F-48`).
+#[cfg(feature = "test-fixtures")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FollowerBackfillTestPoint {
+    /// Before one bounded backfill slice. A `true` answer holds the backfill:
+    /// the slice does no work and reports that more remains.
+    BackfillSlice,
+    /// A cutover frame is held behind the unfinished local backfill.
+    CutoverPendingBackfill,
+}
+
+#[cfg(feature = "test-fixtures")]
+type FollowerBackfillProbe = dyn Fn(FollowerBackfillTestPoint) -> bool + Send + Sync;
+#[cfg(feature = "test-fixtures")]
+static FOLLOWER_BACKFILL_PROBE: std::sync::OnceLock<Box<FollowerBackfillProbe>> =
+    std::sync::OnceLock::new();
+
+/// Installs one process fixture observer before starting the daemon.
+#[cfg(feature = "test-fixtures")]
+pub fn install_follower_backfill_probe(
+    probe: impl Fn(FollowerBackfillTestPoint) -> bool + Send + Sync + 'static,
+) -> bool {
+    FOLLOWER_BACKFILL_PROBE.set(Box::new(probe)).is_ok()
+}
+
+#[cfg(feature = "test-fixtures")]
+fn observe_follower_backfill(point: FollowerBackfillTestPoint) -> bool {
+    FOLLOWER_BACKFILL_PROBE
+        .get()
+        .is_some_and(|probe| probe(point))
+}
+
 pub(crate) enum FollowerMigrationApplyOutcome {
     Applied {
         applier: RedbFollowerApplier,
@@ -541,6 +574,8 @@ impl FollowerOnlineMigrationTracker {
                 BackfillAdvanceOutcome::ReadyForCatchUp => {}
                 BackfillAdvanceOutcome::InProgress => {
                     self.active = Some(active_stage);
+                    #[cfg(feature = "test-fixtures")]
+                    observe_follower_backfill(FollowerBackfillTestPoint::CutoverPendingBackfill);
                     return Ok(FollowerMigrationApplyOutcome::CutoverPendingBackfill {
                         applier,
                         prefix_applied: applied_prefix_point,
@@ -593,6 +628,10 @@ impl FollowerOnlineMigrationTracker {
                 )? {
                     BackfillAdvanceOutcome::ReadyForCatchUp => {}
                     BackfillAdvanceOutcome::InProgress => {
+                        #[cfg(feature = "test-fixtures")]
+                        observe_follower_backfill(
+                            FollowerBackfillTestPoint::CutoverPendingBackfill,
+                        );
                         return Ok(FollowerMigrationApplyOutcome::CutoverPendingBackfill {
                             applier,
                             prefix_applied: applied_prefix_point,
@@ -784,6 +823,10 @@ fn advance_follower_backfill(
 ) -> Result<BackfillAdvanceOutcome, StorageError> {
     if active.backfill_complete {
         return Ok(BackfillAdvanceOutcome::ReadyForCatchUp);
+    }
+    #[cfg(feature = "test-fixtures")]
+    if observe_follower_backfill(FollowerBackfillTestPoint::BackfillSlice) {
+        return Ok(BackfillAdvanceOutcome::InProgress);
     }
     let projection_ports = active.stage.projection_ports();
     let mut projections = MigrationProjectionBuilder::new(&active.plan, projection_ports);
