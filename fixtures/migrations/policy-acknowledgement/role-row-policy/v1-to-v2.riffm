@@ -1,0 +1,9 @@
+migration PolicyAcknowledgement from 1 to 2 {
+  transform Ticket {
+    set priority = 0
+  }
+  acknowledge role AuditorRole
+  acknowledge role OperatorRole
+  acknowledge row_policy TicketAccess
+  acknowledge row_policy TicketAudit
+}

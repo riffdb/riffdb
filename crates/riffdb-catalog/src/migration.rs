@@ -495,6 +495,7 @@ impl ValidatedMigrationPlan {
         .and_then(|candidate| compare_successor(parent.bundle(), candidate))
         .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
         if direct.entries().is_empty()
+            || !crate::deployment::policy_findings_are_exact(&candidate, &parent)
             || !supported_gate_c_schema_diff(parent.bundle(), candidate.bundle())
             || direct.entries().iter().any(|entry| {
                 !migration_compatible_finding(entry, parent.bundle(), candidate.bundle())
@@ -2468,30 +2469,23 @@ fn expected_gate_a_steps(
             expected.insert(GateAStepKey::Projection(projection.projection_id()));
         }
     }
-    let next_roles = candidate
-        .bundle()
-        .schema()
-        .role_specs()
-        .iter()
-        .map(|role| (role.name(), role))
-        .collect::<BTreeMap<_, _>>();
-    for old_role in parent.bundle().schema().role_specs() {
-        if !matches!(next_roles.get(old_role.name()), Some(next) if *next == old_role) {
-            expected.insert(GateAStepKey::Role(old_role.name().to_owned()));
-        }
-    }
-    let next_policies = candidate
-        .bundle()
-        .row_policies()
-        .policies()
-        .iter()
-        .map(|policy| (policy.name(), policy))
-        .collect::<BTreeMap<_, _>>();
-    for old_policy in parent.bundle().row_policies().policies() {
-        if !matches!(next_policies.get(old_policy.name()), Some(next) if *next == old_policy) {
-            expected.insert(GateAStepKey::RowPolicy(old_policy.name().to_owned()));
-        }
-    }
+    expected.extend(
+        riffdb_contract_ir::changed_role_names(
+            parent.bundle().schema(),
+            candidate.bundle().schema(),
+        )
+        .into_iter()
+        .map(GateAStepKey::Role),
+    );
+    expected.extend(
+        riffdb_contract_ir::changed_row_policy_names(
+            parent.bundle().schema(),
+            parent.bundle().row_policies().policies(),
+            candidate.bundle().row_policies().policies(),
+        )
+        .into_iter()
+        .map(GateAStepKey::RowPolicy),
+    );
     if expected
         .iter()
         .any(|key| matches!(key, GateAStepKey::AggregateInvariant(..)))

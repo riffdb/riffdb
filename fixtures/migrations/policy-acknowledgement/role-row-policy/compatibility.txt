@@ -1,0 +1,8 @@
+format=riffdb-compatibility-report-fixture-v1
+overall=incompatible
+entry_count=5
+entry code=RDB-K030 class=requires-migration path=entity:1/field:4
+entry code=RDB-K110 class=incompatible path=role:AuditorRole
+entry code=RDB-K110 class=incompatible path=role:OperatorRole
+entry code=RDB-K110 class=incompatible path=row_policy:TicketAccess
+entry code=RDB-K110 class=incompatible path=row_policy:TicketAudit

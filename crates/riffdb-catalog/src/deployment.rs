@@ -5,7 +5,9 @@ use std::fmt;
 use riffdb_contract_ir::{
     CompatibilityClass, ContractBundle, ContractCandidateV1, compare_successor,
 };
-use riffdb_storage_api::{ActiveCatalogPointerV1, AuditPrincipalV1, CatalogActivationIntentV1};
+use riffdb_storage_api::{
+    ActiveCatalogPointerV1, AuditPrincipalV1, CatalogActivationIntentV1, CatalogRepository,
+};
 use riffdb_types::{ApprovalId, ContractVersion, RequestId, Timestamp};
 
 use crate::lineage::LineageMaterializationProof;
@@ -229,11 +231,139 @@ pub(crate) fn validate_stored_successor_compatibility(
     validate_successor_compatibility_with_mode(candidate, parent, allow_legacy)
 }
 
-fn validate_successor_compatibility_with_mode(
+/// Whether a successor's stored compatibility report names exactly the role
+/// and row-policy changes recomputed from its parent and itself, and is
+/// written at `BUNDLE_FORMAT_VERSION_V27` or later when there are any.
+///
+/// Bundle version selection is least-sufficient: V27 is written only for a
+/// successor whose report carries a `role:` or `row_policy:` finding. A
+/// candidate that changes a role or row policy but hides the finding is
+/// therefore below V27, and one that reports a finding the bundles do not
+/// support is inconsistent; both are refused. Only these name-keyed findings
+/// are compared, because a migration-aware report may legitimately differ
+/// from the direct recomputation in its other entries.
+pub(crate) fn policy_findings_are_exact(
     candidate: &ValidatedContractBundle,
     parent: &ValidatedContractBundle,
-    allow_legacy_role_or_row_policy_omission: bool,
+) -> bool {
+    let bundle = candidate.bundle();
+    let expected =
+        riffdb_contract_ir::changed_role_names(parent.bundle().schema(), bundle.schema())
+            .into_iter()
+            .map(|name| format!("role:{name}"))
+            .chain(
+                riffdb_contract_ir::changed_row_policy_names(
+                    parent.bundle().schema(),
+                    parent.bundle().row_policies().policies(),
+                    bundle.row_policies().policies(),
+                )
+                .into_iter()
+                .map(|name| format!("row_policy:{name}")),
+            )
+            .collect::<std::collections::BTreeSet<_>>();
+    let stored = bundle
+        .compatibility()
+        .entries()
+        .iter()
+        .map(riffdb_contract_ir::CompatibilityEntry::affected_path)
+        .filter(|path| path.starts_with("role:") || path.starts_with("row_policy:"))
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    stored == expected
+        && (expected.is_empty()
+            || bundle.format_version() >= riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27)
+}
+
+/// Re-validates a stored migration-authorized edge during `load_active`.
+///
+/// For a candidate at V27 or later the stored `role:` and `row_policy:`
+/// findings must be exactly the recomputed ones. Earlier candidates predate
+/// those findings and are authorized by their stored report alone, as they
+/// always were; deployment refuses to store a new one that hides a change.
+pub(crate) fn validate_stored_migrated_compatibility(
+    candidate: &ValidatedContractBundle,
+    parent: &ValidatedContractBundle,
 ) -> Result<(), CatalogError> {
+    if candidate.bundle().format_version() < riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27
+        || policy_findings_are_exact(candidate, parent)
+    {
+        Ok(())
+    } else {
+        Err(CatalogError::new(CatalogErrorKind::IncompatibleContract))
+    }
+}
+
+/// Requires a post-cutoff migrated edge's retained migration to acknowledge
+/// every role and row-policy change between its parent and candidate.
+///
+/// The difference is recomputed from the two bundles, never read from a
+/// report. An edge that changes neither needs no evidence. One that does must
+/// name each change in the exact migration bundle its permanent record
+/// identifies; a migration that was not retained, does not decode, or is not
+/// the one the record names acknowledges nothing, so the edge fails closed.
+pub(crate) fn validate_stored_migration_acknowledgements<R: CatalogRepository>(
+    repository: &R,
+    parent: &ValidatedContractBundle,
+    candidate: &ValidatedContractBundle,
+    migration: riffdb_types::MigrationBundleHash,
+) -> Result<(), CatalogError> {
+    if candidate.bundle().format_version() < riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27 {
+        return Ok(());
+    }
+    let roles = riffdb_contract_ir::changed_role_names(
+        parent.bundle().schema(),
+        candidate.bundle().schema(),
+    );
+    let policies = riffdb_contract_ir::changed_row_policy_names(
+        parent.bundle().schema(),
+        parent.bundle().row_policies().policies(),
+        candidate.bundle().row_policies().policies(),
+    );
+    if roles.is_empty() && policies.is_empty() {
+        return Ok(());
+    }
+    let unacknowledged = || CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch);
+    let bytes = repository
+        .read_contract_migration_bundle(migration)?
+        .ok_or_else(unacknowledged)?;
+    let retained =
+        riffdb_contract_ir::MigrationBundleV1::decode(&bytes).map_err(|_| unacknowledged())?;
+    if retained.bundle_hash() != migration
+        || retained.parent_bundle_hash() != parent.bundle_hash()
+        || retained.candidate_bundle_hash() != candidate.bundle_hash()
+    {
+        return Err(unacknowledged());
+    }
+    let mut acknowledged_roles = std::collections::BTreeSet::new();
+    let mut acknowledged_policies = std::collections::BTreeSet::new();
+    for step in retained.steps() {
+        match step.kind() {
+            riffdb_contract_ir::MigrationStepKindV1::AcknowledgeRole { name } => {
+                acknowledged_roles.insert(name.as_str());
+            }
+            riffdb_contract_ir::MigrationStepKindV1::AcknowledgeRowPolicy { name } => {
+                acknowledged_policies.insert(name.as_str());
+            }
+            _ => {}
+        }
+    }
+    if roles
+        .iter()
+        .all(|role| acknowledged_roles.contains(role.as_str()))
+        && policies
+            .iter()
+            .all(|policy| acknowledged_policies.contains(policy.as_str()))
+    {
+        Ok(())
+    } else {
+        Err(unacknowledged())
+    }
+}
+
+fn recompute_successor_compatibility(
+    candidate: &ValidatedContractBundle,
+    parent: &ValidatedContractBundle,
+) -> Result<riffdb_contract_ir::CompatibilityReport, CatalogError> {
     let bundle = candidate.bundle();
     let checked_candidate = ContractCandidateV1::new(
         bundle.schema(),
@@ -247,8 +377,17 @@ fn validate_successor_compatibility_with_mode(
             .with_row_policies(bundle.row_policies().policies())
     })
     .map_err(|error| CatalogError::from_ir(&error))?;
-    let recomputed = compare_successor(parent.bundle(), checked_candidate)
-        .map_err(|error| CatalogError::from_ir(&error))?;
+    compare_successor(parent.bundle(), checked_candidate)
+        .map_err(|error| CatalogError::from_ir(&error))
+}
+
+fn validate_successor_compatibility_with_mode(
+    candidate: &ValidatedContractBundle,
+    parent: &ValidatedContractBundle,
+    allow_legacy_role_or_row_policy_omission: bool,
+) -> Result<(), CatalogError> {
+    let bundle = candidate.bundle();
+    let recomputed = recompute_successor_compatibility(candidate, parent)?;
     if &recomputed == bundle.compatibility()
         && recomputed.overall() != CompatibilityClass::Incompatible
     {

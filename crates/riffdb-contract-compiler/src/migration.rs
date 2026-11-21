@@ -954,42 +954,18 @@ fn required_role_acknowledgements(
     parent: &ContractBundle,
     candidate: &ContractBundle,
 ) -> BTreeSet<String> {
-    let next_roles = candidate
-        .schema()
-        .role_specs()
-        .iter()
-        .map(|role| (role.name(), role))
-        .collect::<BTreeMap<_, _>>();
-    parent
-        .schema()
-        .role_specs()
-        .iter()
-        .filter(
-            |old_role| !matches!(next_roles.get(old_role.name()), Some(next) if *next == *old_role),
-        )
-        .map(|old_role| old_role.name().to_owned())
-        .collect()
+    riffdb_contract_ir::changed_role_names(parent.schema(), candidate.schema())
 }
 
 fn required_row_policy_acknowledgements(
     parent: &ContractBundle,
     candidate: &ContractBundle,
 ) -> BTreeSet<String> {
-    let next_policies = candidate
-        .row_policies()
-        .policies()
-        .iter()
-        .map(|policy| (policy.name(), policy))
-        .collect::<BTreeMap<_, _>>();
-    parent
-        .row_policies()
-        .policies()
-        .iter()
-        .filter(|old_policy| {
-            !matches!(next_policies.get(old_policy.name()), Some(next) if *next == *old_policy)
-        })
-        .map(|old_policy| old_policy.name().to_owned())
-        .collect()
+    riffdb_contract_ir::changed_row_policy_names(
+        parent.schema(),
+        parent.row_policies().policies(),
+        candidate.row_policies().policies(),
+    )
 }
 
 fn required_aggregate_acknowledgements(

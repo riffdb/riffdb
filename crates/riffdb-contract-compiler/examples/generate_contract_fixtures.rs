@@ -798,6 +798,174 @@ fn generate_migration_fixtures(output_root: &std::path::Path) -> Result<(), Box<
     generate_gate_a_application_fixture(&root)?;
     generate_gate_b_application_fixture(&root)?;
     generate_gate_c_application_fixture(&root)?;
+    generate_policy_acknowledgement_fixture(&root)?;
+    Ok(())
+}
+
+/// An edge to a V27 successor whose migration acknowledges a changed and an
+/// added role and a changed and an added row policy by name (migration step
+/// tags `0x10` and `0x11`), beside a required field that makes it a data
+/// migration as well.
+fn generate_policy_acknowledgement_fixture(root: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    const PARENT: &str = r#"contract PolicyAcknowledgement version 1 {
+  entity Ticket {
+    key (org_id: uuid, ticket_id: uuid)
+    field status: i64
+  }
+  aggregate Tickets {
+    root Ticket
+    partition_by org_id
+    conflict_key (org_id, ticket_id)
+  }
+  row policy TicketAccess on Ticket {
+    allow read when true
+  }
+  command OpenTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    create Ticket(org_id, ticket_id) as ticket else Exists {}
+    set ticket.status = 1
+    return Opened {}
+  }
+  command CloseTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    mutate Ticket(org_id, ticket_id) as ticket else Missing {}
+    overwrite ticket.status = 2
+    return Closed {}
+  }
+  role OperatorRole {
+    commands (OpenTicket)
+  }
+}
+"#;
+    const CANDIDATE: &str = r#"contract PolicyAcknowledgement version 2 {
+  entity Ticket {
+    key (org_id: uuid, ticket_id: uuid)
+    field status: i64
+    field priority: i64
+  }
+  aggregate Tickets {
+    root Ticket
+    partition_by org_id
+    conflict_key (org_id, ticket_id)
+  }
+  row policy TicketAccess on Ticket {
+    allow read when status == 1
+  }
+  row policy TicketAudit on Ticket {
+    allow read when status == 2
+  }
+  command OpenTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    create Ticket(org_id, ticket_id) as ticket else Exists {}
+    set ticket.status = 1
+    set ticket.priority = 0
+    return Opened {}
+  }
+  command CloseTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    mutate Ticket(org_id, ticket_id) as ticket else Missing {}
+    overwrite ticket.status = 2
+    return Closed {}
+  }
+  role AuditorRole {
+    commands (CloseTicket)
+  }
+  role OperatorRole {
+    commands (OpenTicket, CloseTicket)
+  }
+}
+"#;
+    const MIGRATION: &str = r#"migration PolicyAcknowledgement from 1 to 2 {
+  transform Ticket {
+    set priority = 0
+  }
+  acknowledge role AuditorRole
+  acknowledge role OperatorRole
+  acknowledge row_policy TicketAccess
+  acknowledge row_policy TicketAudit
+}
+"#;
+
+    let parent = compile_contract_source(PARENT)?;
+    let (candidate, migration) =
+        compile_contract_migration_successor(CANDIDATE, MIGRATION, &parent)?;
+    let fixture = root.join("policy-acknowledgement/role-row-policy");
+    fs::create_dir_all(&fixture)?;
+    fs::write(fixture.join("parent.riff"), PARENT)?;
+    fs::write(fixture.join("successor.riff"), CANDIDATE)?;
+    fs::write(fixture.join("v1-to-v2.riffm"), MIGRATION)?;
+    fs::write(
+        fixture.join("parent.contract.bundle"),
+        parent.canonical_bytes(),
+    )?;
+    fs::write(
+        fixture.join("successor.contract.bundle"),
+        candidate.canonical_bytes(),
+    )?;
+    fs::write(
+        fixture.join("v1-to-v2.migration.bundle"),
+        migration.canonical_bytes(),
+    )?;
+    let mut acknowledgements = String::new();
+    for step in migration.steps() {
+        match step.kind() {
+            riffdb_contract_ir::MigrationStepKindV1::AcknowledgeRole { name } => {
+                writeln!(acknowledgements, "step.{}=role:{name}", step.id().get())?;
+            }
+            riffdb_contract_ir::MigrationStepKindV1::AcknowledgeRowPolicy { name } => {
+                writeln!(
+                    acknowledgements,
+                    "step.{}=row_policy:{name}",
+                    step.id().get()
+                )?;
+            }
+            _ => {}
+        }
+    }
+    fs::write(
+        fixture.join("exact-artifacts.txt"),
+        format!(
+            concat!(
+                "schema=riffdb.policy-acknowledgement-exact-artifacts/v1\n",
+                "lineage={}\n",
+                "parent_version={}\n",
+                "parent_bundle_format={}\n",
+                "parent_bundle_hash={}\n",
+                "successor_version={}\n",
+                "successor_bundle_format={}\n",
+                "successor_bundle_hash={}\n",
+                "migration_bundle_hash={}\n",
+                "step_count={}\n",
+                "{}"
+            ),
+            migration.lineage().as_str(),
+            migration.parent_version().get(),
+            parent.format_version(),
+            hex(migration.parent_bundle_hash().as_bytes()),
+            migration.candidate_version().get(),
+            candidate.format_version(),
+            hex(migration.candidate_bundle_hash().as_bytes()),
+            hex(migration.bundle_hash().as_bytes()),
+            migration.steps().len(),
+            acknowledgements,
+        ),
+    )?;
+    fs::write(
+        fixture.join("compatibility.txt"),
+        render_compatibility(&candidate)?,
+    )?;
     Ok(())
 }
 
@@ -3394,6 +3562,29 @@ fn diagnostic_snapshots() -> Result<String, Box<dyn Error>> {
         ),
     ] {
         let error = validate_contract_source(&source).expect_err("cross-binding spelling refuses");
+        require_semantic_code(name, code, &error)?;
+        writeln!(output, "\n[{name}]")?;
+        render_compilation_error(&mut output, &error)?;
+    }
+
+    // F-100: a decision command writes a lease-protected binding only inside
+    // the arm that owns it.
+    for (name, source) in [
+        (
+            "decision-arm-foreign-lease-write",
+            include_str!(
+                "../../../fixtures/workflows/compiler/invalid/decision_arm_foreign_lease_write.riff"
+            ),
+        ),
+        (
+            "decision-top-level-lease-write",
+            include_str!(
+                "../../../fixtures/workflows/compiler/invalid/decision_top_level_lease_write.riff"
+            ),
+        ),
+    ] {
+        let code = CompilerDiagnosticCode::InvalidMutation;
+        let error = validate_contract_source(source).expect_err("invalid decision write fixture");
         require_semantic_code(name, code, &error)?;
         writeln!(output, "\n[{name}]")?;
         render_compilation_error(&mut output, &error)?;

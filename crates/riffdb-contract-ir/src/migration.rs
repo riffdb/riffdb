@@ -358,12 +358,13 @@ pub enum MigrationStepKindV1 {
         /// Affected aggregate.
         aggregate: AggregateTypeId,
     },
-    /// Acknowledges an explicit role specification change or removal (F-54).
+    /// Acknowledges a role the successor removes, changes, or adds (F-54).
     AcknowledgeRole {
         /// Affected role name.
         name: String,
     },
-    /// Acknowledges an explicit row-policy specification change or removal (F-54).
+    /// Acknowledges a row policy the successor removes, changes, or adds over
+    /// an entity its parent already defines (F-54).
     AcknowledgeRowPolicy {
         /// Affected row-policy name.
         name: String,

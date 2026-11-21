@@ -697,3 +697,109 @@ migration PolicyEvolution from 1 to 2 {
         "expected UnnecessaryMigrationProof spanning UnknownRole, got {unnecessary_diags:?}"
     );
 }
+
+/// The checked-in acknowledgement fixture is exactly what the compiler writes
+/// for its sources: the successor is V27, its parent is not, and the migration
+/// acknowledges a changed and an added role and a changed and an added row
+/// policy.
+#[test]
+fn checked_in_policy_acknowledgement_fixture_is_the_canonical_v27_compiler_output() {
+    let parent_source = include_str!(
+        "../../../fixtures/migrations/policy-acknowledgement/role-row-policy/parent.riff"
+    );
+    let successor_source = include_str!(
+        "../../../fixtures/migrations/policy-acknowledgement/role-row-policy/successor.riff"
+    );
+    let migration_source = include_str!(
+        "../../../fixtures/migrations/policy-acknowledgement/role-row-policy/v1-to-v2.riffm"
+    );
+    let parent = compile_contract_source(parent_source).expect("parent compiles");
+    let (successor, migration) =
+        compile_contract_migration_successor(successor_source, migration_source, &parent)
+            .expect("acknowledged successor compiles");
+
+    assert!(
+        parent.format_version() < riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27,
+        "a genesis bundle is never V27"
+    );
+    assert_eq!(
+        successor.format_version(),
+        riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27
+    );
+    let expected_parent: &[u8] = include_bytes!(
+        "../../../fixtures/migrations/policy-acknowledgement/role-row-policy/parent.contract.bundle"
+    );
+    let expected_successor: &[u8] = include_bytes!(
+        "../../../fixtures/migrations/policy-acknowledgement/role-row-policy/successor.contract.bundle"
+    );
+    let expected_migration: &[u8] = include_bytes!(
+        "../../../fixtures/migrations/policy-acknowledgement/role-row-policy/v1-to-v2.migration.bundle"
+    );
+    assert_eq!(parent.canonical_bytes(), expected_parent);
+    assert_eq!(successor.canonical_bytes(), expected_successor);
+    assert_eq!(migration.canonical_bytes(), expected_migration);
+
+    let decoded = MigrationBundleV1::decode(expected_migration).expect("fixture decodes");
+    assert_eq!(decoded, migration);
+    let acknowledged = decoded
+        .steps()
+        .iter()
+        .filter_map(|step| match step.kind() {
+            MigrationStepKindV1::AcknowledgeRole { name } => Some(format!("role:{name}")),
+            MigrationStepKindV1::AcknowledgeRowPolicy { name } => {
+                Some(format!("row_policy:{name}"))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        acknowledged,
+        [
+            "role:AuditorRole",
+            "role:OperatorRole",
+            "row_policy:TicketAccess",
+            "row_policy:TicketAudit",
+        ]
+    );
+    let reported = successor
+        .compatibility()
+        .entries()
+        .iter()
+        .map(|entry| entry.affected_path().to_owned())
+        .filter(|path| path.starts_with("role:") || path.starts_with("row_policy:"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reported, acknowledged,
+        "the acknowledgements are exactly what the compatibility report names"
+    );
+}
+
+/// An added role, or an added row policy over an entity the parent already
+/// defines, owes an acknowledgement like a changed one; leaving it out is
+/// refused at the migration.
+#[test]
+fn an_added_role_or_row_policy_on_an_existing_entity_requires_acknowledgement() {
+    let parent_source = include_str!(
+        "../../../fixtures/migrations/policy-acknowledgement/role-row-policy/parent.riff"
+    );
+    let successor_source = include_str!(
+        "../../../fixtures/migrations/policy-acknowledgement/role-row-policy/successor.riff"
+    );
+    let complete = include_str!(
+        "../../../fixtures/migrations/policy-acknowledgement/role-row-policy/v1-to-v2.riffm"
+    );
+    let parent = compile_contract_source(parent_source).expect("parent compiles");
+    for omitted in [
+        "  acknowledge role AuditorRole\n",
+        "  acknowledge row_policy TicketAudit\n",
+    ] {
+        let incomplete = complete.replacen(omitted, "", 1);
+        assert_ne!(incomplete, complete);
+        let error = compile_contract_migration_successor(successor_source, &incomplete, &parent)
+            .expect_err("an unacknowledged addition must be refused");
+        assert!(
+            has_code(&error, CompilerDiagnosticCode::MissingMigrationProof),
+            "{omitted:?} omitted: {error:?}"
+        );
+    }
+}

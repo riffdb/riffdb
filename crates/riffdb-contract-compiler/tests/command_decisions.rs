@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 
 use riffdb_contract_compiler::{CompilerDiagnosticCode, compile_contract_source};
 use riffdb_contract_ir::{
-    BUNDLE_FORMAT_VERSION_V25, BindingMode, CommandDecisionActionV1, ContractBundle,
-    EXECUTABLE_IR_VERSION_V25, GRAMMAR_VERSION_V25,
+    BUNDLE_FORMAT_VERSION_V25, BUNDLE_FORMAT_VERSION_V27, BindingMode, CommandDecisionActionV1,
+    ContractBundle, EXECUTABLE_IR_VERSION_V25, EXECUTABLE_IR_VERSION_V27, GRAMMAR_VERSION_V25,
+    GRAMMAR_VERSION_V27,
 };
 
 const SOURCE: &str = r#"
@@ -332,13 +333,32 @@ contract LeaseDecisionCompat version 1 {
         ContractBundle::decode(v1.canonical_bytes()).expect("V25 workflow decision decodes");
     assert_eq!(decoded_v1.bundle_hash(), v1.bundle_hash());
 
-    // V27 successor with the same fenced workflow decision compiles and decodes cleanly.
+    // A successor that changes no role or row policy keeps the least-sufficient
+    // version and decodes under the same lease rule.
     let v2_source = V1_SOURCE.replace("version 1", "version 2");
     let v2 = riffdb_contract_compiler::compile_contract_successor(&v2_source, &v1)
-        .expect("V27 fenced workflow decision compiles");
-    let decoded_v2 =
-        ContractBundle::decode(v2.canonical_bytes()).expect("V27 workflow decision decodes");
+        .expect("unchanged fenced workflow decision successor compiles");
+    assert_eq!(v2.format_version(), BUNDLE_FORMAT_VERSION_V25);
+    let decoded_v2 = ContractBundle::decode(v2.canonical_bytes()).expect("V25 successor decodes");
     assert_eq!(decoded_v2.bundle_hash(), v2.bundle_hash());
+
+    // A successor that adds a role is a V27 bundle. The same fenced decision
+    // compiles into it and decodes: the lease rule does not depend on version.
+    let v27_source = v2_source.replacen(
+        "  command UpdateThroughDecision {",
+        "  role Worker {\n    commands (UpdateThroughDecision)\n  }\n  command UpdateThroughDecision {",
+        1,
+    );
+    assert_ne!(v27_source, v2_source);
+    let v27 = riffdb_contract_compiler::compile_contract_successor(&v27_source, &v1)
+        .expect("role-adding fenced workflow decision successor compiles");
+    assert_eq!(v27.format_version(), BUNDLE_FORMAT_VERSION_V27);
+    assert_eq!(v27.grammar_version(), GRAMMAR_VERSION_V27);
+    assert_eq!(v27.ir_version(), EXECUTABLE_IR_VERSION_V27);
+    let decoded_v27 =
+        ContractBundle::decode(v27.canonical_bytes()).expect("V27 workflow decision decodes");
+    assert_eq!(decoded_v27, v27);
+    assert_eq!(decoded_v27.ir_version(), EXECUTABLE_IR_VERSION_V27);
 
     // Removing the WorkflowLease fence from the apply arm MUST be rejected.
     let unfenced = V1_SOURCE.replace(

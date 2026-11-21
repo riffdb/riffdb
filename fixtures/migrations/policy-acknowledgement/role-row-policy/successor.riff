@@ -1,0 +1,43 @@
+contract PolicyAcknowledgement version 2 {
+  entity Ticket {
+    key (org_id: uuid, ticket_id: uuid)
+    field status: i64
+    field priority: i64
+  }
+  aggregate Tickets {
+    root Ticket
+    partition_by org_id
+    conflict_key (org_id, ticket_id)
+  }
+  row policy TicketAccess on Ticket {
+    allow read when status == 1
+  }
+  row policy TicketAudit on Ticket {
+    allow read when status == 2
+  }
+  command OpenTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    create Ticket(org_id, ticket_id) as ticket else Exists {}
+    set ticket.status = 1
+    set ticket.priority = 0
+    return Opened {}
+  }
+  command CloseTicket {
+    input req_id: string<128>
+    input org_id: uuid
+    input ticket_id: uuid
+    idempotency_key req_id
+    mutate Ticket(org_id, ticket_id) as ticket else Missing {}
+    overwrite ticket.status = 2
+    return Closed {}
+  }
+  role AuditorRole {
+    commands (CloseTicket)
+  }
+  role OperatorRole {
+    commands (OpenTicket, CloseTicket)
+  }
+}

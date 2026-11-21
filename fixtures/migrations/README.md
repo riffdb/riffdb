@@ -53,6 +53,15 @@ target change, unique validation, and complete index rematerialization without
 changing an existing V1 tag or fixture meaning. WP-413 freezes the installed
 upgrade matrix.
 
+`policy-acknowledgement/role-row-policy/` is an edge to a
+`BUNDLE_FORMAT_VERSION_V27` successor whose migration carries
+`acknowledge role` and `acknowledge row_policy` steps (step tags `0x10` and
+`0x11`) for a changed and an added role and a changed and an added row policy,
+beside a required-field transform. Its `exact-artifacts.txt` records both
+bundle formats and each acknowledgement. V27 is selected only for a successor
+that changes a role or row policy; every other fixture here keeps its
+least-sufficient version.
+
 ## Change-Class Gates
 
 | Gate | Enabled classes |

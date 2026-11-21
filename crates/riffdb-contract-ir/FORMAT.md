@@ -4,6 +4,26 @@ Status: **Accepted**
 
 This generated review artifact is derived from the production tag and ordered-layout registries. It does not accept or freeze the durable format.
 
+## Bundle Version Selection
+
+A bundle carries one version three times: `bundle_format_version`, `grammar_version`, and `executable_ir_version` are equal, and the readable values are 1 through 27.
+
+- **Writing.** The writer selects the least version able to represent the contract. Each section below that is marked `IR vN+` is present exactly when the version is at least `N`. A contract that uses none of a version's features keeps its earlier bytes and identity.
+- **Reading.** A decoder reads the version a bundle was stored with and keeps it. A stored bundle is never re-encoded or re-versioned, so its canonical bytes and `ContractBundleHash` do not change.
+
+Version 27 changes no field layout. It is selected for a successor bundle whose compatibility report carries at least one `role:<name>` or `row_policy:<name>` finding, and for nothing else. Such a finding is reported when a successor removes, changes, or adds a role, or removes or changes a row policy, or adds one over an entity its parent already defines. These two affected-path forms are name-keyed and stand outside the stable-ID path grammar below. A genesis bundle is never version 27.
+
+Version 27 marks the edge from the parent as one that changes authority or row visibility. Readers hold such an edge to rules they do not apply to an earlier bundle:
+
+1. **Deployment.** A successor whose recomputed difference from its parent changes a role or row policy must be version 27 and must report exactly those findings. It cannot be activated directly; it is admitted only with a migration bundle that acknowledges each one.
+2. **Catalog load.** A stored version 27 edge must report exactly the recomputed `role:` and `row_policy:` findings, and a migrated edge must have retained a migration bundle that acknowledges each one. An edge stored below version 27 predates these findings and loads without them.
+
+Workflow-lease validation, like every other instruction rule, is the same at every version.
+
+### Migration Acknowledgement Steps
+
+`MigrationBundleV1` step tags `0x10` (`acknowledge role`) and `0x11` (`acknowledge row policy`) each carry one payload after the tag: the acknowledged declaration name as a `u32`-length-prefixed ASCII source identifier of at most 256 bytes. They transform no rows. A migration between two contract bundles must carry exactly one such step for each role and row policy the compatibility report names, and no other. The migration bundle format version stays 1; a reader that predates these tags rejects a bundle that contains one.
+
 ## Scalar Framing
 
 - Unsigned integers are big-endian `u8`, `u32`, or `u64`; signed integers are two's-complement big-endian.
@@ -542,9 +562,9 @@ Fields below are listed in exact byte order. A collection field includes its cou
 | # | Field | Encoding |
 |---:|---|---|
 | 1 | `magic` | ASCII `RIFFDB-BUNDLE\0` |
-| 2 | `bundle_format_version` | u32 = 1, 2, 3, 4, 5, or 6 |
-| 3 | `grammar_version` | u32 = 1, 2, 3, 4, 5, or 6; must equal the bundle version |
-| 4 | `executable_ir_version` | u32 = 1, 2, 3, 4, 5, or 6; must equal the bundle version |
+| 2 | `bundle_format_version` | u32 in 1..=27 |
+| 3 | `grammar_version` | u32 in 1..=27; must equal the bundle version |
+| 4 | `executable_ir_version` | u32 in 1..=27; must equal the bundle version |
 | 5 | `compiler_version` | nonempty ASCII compiler semantic-version identity string, <=64 bytes |
 | 6 | `contract_lineage` | string |
 | 7 | `contract_version` | u64 |

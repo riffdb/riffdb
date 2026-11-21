@@ -508,6 +508,7 @@ fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
 }
 
+// req: MIG-015, SEC-001
 #[test]
 fn f54_role_and_row_policy_deploy_migration_and_cutoff_load_validation() {
     let v1_source = r#"
@@ -638,16 +639,10 @@ migration PolicyCutoff from 1 to 2 {
         "catalog migration admission must accept explicit role and row_policy acknowledgements",
     );
 
-    assert_eq!(
-        v2_compiled.format_version(),
-        riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27,
-        "post-cutoff successor modifying role/row_policy must select BUNDLE_FORMAT_VERSION_V27"
-    );
-
-    // 3. Construct a stored successor bundle whose persisted compatibility report omits the
-    //    `role:` / `row_policy:` entries (`NoSemanticChange`), once at V27 (post-cutoff) and once
-    //    re-framed to V26 (pre-cutoff).
-    let post_cutoff_omitted_ir =
+    // 3. A successor stored before the cutoff recorded no `role:` / `row_policy:` findings, so
+    //    the public constructor writes it below V27, exactly as a pre-cutoff compiler did. The
+    //    catalog still loads that edge.
+    let rebuild_with_entries = |keep: &dyn Fn(&str) -> bool| {
         riffdb_contract_ir::ContractBundle::new_with_workflows_and_row_policies(
             v2_compiled.compiler_version(),
             v2_compiled.lineage().clone(),
@@ -662,56 +657,65 @@ migration PolicyCutoff from 1 to 2 {
             v2_compiled.projections().to_vec(),
             v2_compiled.schema_artifacts().to_vec(),
             v2_compiled.mcp_command_names().clone(),
-            riffdb_contract_ir::CompatibilityReport::successor(vec![])
-                .expect("no-semantic-change compatibility report"),
+            riffdb_contract_ir::CompatibilityReport::successor(
+                v2_compiled
+                    .compatibility()
+                    .entries()
+                    .iter()
+                    .filter(|entry| keep(entry.affected_path()))
+                    .cloned()
+                    .collect(),
+            )
+            .expect("compatibility report"),
         )
-        .expect("omitted role/row_policy bundle builds")
-        .reencode_with_version_for_test(riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27)
-        .expect("post-cutoff V27 bundle encodes cleanly");
+        .expect("successor bundle with a filtered report builds")
+    };
+    let load = |successor: riffdb_contract_ir::ContractBundle| {
+        let stored = ValidatedContractBundle::from_compiler_bundle(successor)
+            .expect("successor validated")
+            .to_stored()
+            .expect("successor stored");
+        ActiveCatalogSnapshot::read(&ReadRepository {
+            active: Some(ActiveCatalogPointerV1::from_bundle(&stored)),
+            bundles: vec![v1_checked.to_stored().expect("v1 stored"), stored],
+        })
+        .map(|snapshot| snapshot.expect("active catalog present"))
+        .map(|_| ())
+        .map_err(|error| error.kind())
+    };
+
+    let pre_cutoff = rebuild_with_entries(&|path| {
+        !path.starts_with("role:") && !path.starts_with("row_policy:")
+    });
+    assert!(
+        pre_cutoff.format_version() < riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27,
+        "a report without role/row_policy findings selects a pre-cutoff version"
+    );
+    load(pre_cutoff.clone())
+        .expect("pre-cutoff stored edge with omitted role/row_policy entries must still load");
+
+    //    Deployment is what keeps a new edge of that shape out of the catalog.
     assert_eq!(
-        post_cutoff_omitted_ir.format_version(),
+        prepare_catalog_activation(
+            pre_cutoff,
+            Some(v1_compiled.contract_version()),
+            Some(&v1_active),
+        )
+        .expect_err("a successor hiding its role/row_policy change must not deploy")
+        .kind(),
+        CatalogErrorKind::IncompatibleContract
+    );
+
+    // 4. A V27 edge whose stored report omits the row-policy finding MUST FAIL LOAD. Keeping the
+    //    role finding makes the public constructor select V27; nothing re-versions the bundle.
+    let post_cutoff_omitted = rebuild_with_entries(&|path| !path.starts_with("row_policy:"));
+    assert_eq!(
+        post_cutoff_omitted.format_version(),
         riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27
     );
-
-    let pre_cutoff_ir = post_cutoff_omitted_ir
-        .reencode_with_version_for_test(riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V26)
-        .expect("pre-cutoff V26 bundle encodes cleanly");
     assert_eq!(
-        pre_cutoff_ir.format_version(),
-        riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V26
-    );
-
-    let pre_cutoff_checked =
-        ValidatedContractBundle::from_compiler_bundle(pre_cutoff_ir).expect("pre-cutoff validated");
-    let pre_cutoff_stored = pre_cutoff_checked.to_stored().expect("pre-cutoff stored");
-    let pre_cutoff_repo = ReadRepository {
-        active: Some(ActiveCatalogPointerV1::from_bundle(&pre_cutoff_stored)),
-        bundles: vec![
-            v1_checked.to_stored().expect("v1 stored"),
-            pre_cutoff_stored,
-        ],
-    };
-    ActiveCatalogSnapshot::read(&pre_cutoff_repo)
-        .expect(
-            "pre-cutoff V26 stored catalog with omitted role/row_policy entries must still load",
-        )
-        .expect("active catalog present");
-
-    // 4. The identical omitted edge stored at post-cutoff V27 MUST FAIL LOAD (`ActiveCatalogMismatch`).
-    let post_cutoff_checked = ValidatedContractBundle::from_compiler_bundle(post_cutoff_omitted_ir)
-        .expect("post-cutoff validated");
-    let post_cutoff_stored = post_cutoff_checked.to_stored().expect("post-cutoff stored");
-    let post_cutoff_repo = ReadRepository {
-        active: Some(ActiveCatalogPointerV1::from_bundle(&post_cutoff_stored)),
-        bundles: vec![
-            v1_checked.to_stored().expect("v1 stored"),
-            post_cutoff_stored,
-        ],
-    };
-    assert_eq!(
-        ActiveCatalogSnapshot::read(&post_cutoff_repo)
-            .expect_err("post-cutoff V27 edge with omitted role/row_policy change must fail load")
-            .kind(),
+        load(post_cutoff_omitted)
+            .expect_err("post-cutoff V27 edge with an omitted row_policy change must fail load"),
         CatalogErrorKind::InvalidHistoricalEvidence
     );
 }

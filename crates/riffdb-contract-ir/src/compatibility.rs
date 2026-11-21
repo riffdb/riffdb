@@ -658,6 +658,7 @@ pub fn compare_successor(
     );
     if let Some(next_row_policies) = next.row_policies {
         compare_row_policies(
+            parent.schema(),
             parent.row_policies().policies(),
             next_row_policies,
             &mut findings,
@@ -999,43 +1000,105 @@ fn compare_schema(
             ),
         }
     }
-    let next_roles = next
-        .role_specs()
-        .iter()
-        .map(|role| (role.name(), role))
-        .collect::<BTreeMap<_, _>>();
-    for old_role in parent.role_specs() {
-        match next_roles.get(old_role.name()) {
-            Some(next_role) if *next_role == old_role => {}
-            _ => add(
-                findings,
-                CompatibilityCode::ExistingPlanChange,
-                format!("role:{}", old_role.name()),
-            ),
-        }
+    for role in changed_role_names(parent, next) {
+        add(
+            findings,
+            CompatibilityCode::ExistingPlanChange,
+            format!("role:{role}"),
+        );
     }
     compatible
 }
 
 fn compare_row_policies(
+    parent_schema: &SchemaIr,
     parent: &[crate::RowPolicyPlanV1],
     next: &[crate::RowPolicyPlanV1],
     findings: &mut BTreeSet<(CompatibilityCode, String)>,
 ) {
+    for policy in changed_row_policy_names(parent_schema, parent, next) {
+        add(
+            findings,
+            CompatibilityCode::ExistingPlanChange,
+            format!("row_policy:{policy}"),
+        );
+    }
+}
+
+/// Names of the contract roles a successor must acknowledge.
+///
+/// A role is named when the successor removes it, changes its command set, or
+/// declares it where the parent had none. A declaration is included because a
+/// role is bound by name: a delegation issued against an earlier role of the
+/// same name is matched to whatever the name means in the active contract, so
+/// a name that reappears can carry authority the operator never reviewed.
+///
+/// Compilation, migration admission, and catalog load all derive the
+/// acknowledgement a successor owes from this one function.
+#[must_use]
+pub fn changed_role_names(parent: &SchemaIr, next: &SchemaIr) -> BTreeSet<String> {
+    let parent_roles = parent
+        .role_specs()
+        .iter()
+        .map(|role| (role.name(), role))
+        .collect::<BTreeMap<_, _>>();
+    let next_roles = next
+        .role_specs()
+        .iter()
+        .map(|role| (role.name(), role))
+        .collect::<BTreeMap<_, _>>();
+    parent_roles
+        .iter()
+        .filter(|(name, role)| next_roles.get(*name) != Some(*role))
+        .map(|(name, _)| *name)
+        .chain(
+            next_roles
+                .keys()
+                .filter(|name| !parent_roles.contains_key(*name))
+                .copied(),
+        )
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Names of the row policies a successor must acknowledge.
+///
+/// A policy is named when the successor removes it, changes it, or declares
+/// it over an entity the parent already defines. A new policy over an
+/// existing entity changes who may reach rows that already exist: the first
+/// policy on an entity turns it from unprotected to protected, and a grant
+/// binding names its policy, so a name that reappears is matched to the new
+/// rules. A policy over an entity the successor introduces protects no
+/// existing row and is not named.
+#[must_use]
+pub fn changed_row_policy_names(
+    parent_schema: &SchemaIr,
+    parent: &[crate::RowPolicyPlanV1],
+    next: &[crate::RowPolicyPlanV1],
+) -> BTreeSet<String> {
+    let parent_policies = parent
+        .iter()
+        .map(|policy| (policy.name(), policy))
+        .collect::<BTreeMap<_, _>>();
     let next_policies = next
         .iter()
         .map(|policy| (policy.name(), policy))
         .collect::<BTreeMap<_, _>>();
-    for old_policy in parent {
-        match next_policies.get(old_policy.name()) {
-            Some(next_policy) if *next_policy == old_policy => {}
-            _ => add(
-                findings,
-                CompatibilityCode::ExistingPlanChange,
-                format!("row_policy:{}", old_policy.name()),
-            ),
-        }
-    }
+    parent_policies
+        .iter()
+        .filter(|(name, policy)| next_policies.get(*name) != Some(*policy))
+        .map(|(name, _)| *name)
+        .chain(
+            next_policies
+                .iter()
+                .filter(|(name, policy)| {
+                    !parent_policies.contains_key(*name)
+                        && parent_schema.entity(policy.entity()).is_some()
+                })
+                .map(|(name, _)| *name),
+        )
+        .map(str::to_owned)
+        .collect()
 }
 
 fn compare_invariants(

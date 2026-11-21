@@ -150,6 +150,15 @@ impl LineageMaterializationProof {
         Self::materialize_forward_bundles(bundles, &migrated_transitions)
     }
 
+    /// Validates a lineage from bundles and the exact set of migrated edges.
+    ///
+    /// A V27 migrated edge is held to the same report check as in
+    /// `load_active`: its stored role and row-policy findings must be the
+    /// recomputed ones. The acknowledgement check is not repeated here. This
+    /// constructor receives edge identities only, not the retained migration
+    /// bundles, and its callers validate history or a parent lineage whose
+    /// edges were each admitted with their acknowledgements and are re-read
+    /// with them when the active catalog loads.
     pub(crate) fn from_historical_bundles(
         bundles: Vec<ValidatedContractBundle>,
         migration_edges: &BTreeSet<(ContractBundleHash, ContractBundleHash)>,
@@ -274,6 +283,12 @@ impl LineageMaterializationProof {
                 return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
             }
             validate_forward_edge(parent, candidate, true)?;
+            crate::deployment::validate_stored_migration_acknowledgements(
+                repository,
+                parent,
+                candidate,
+                edge.retirement().artifacts().migration(),
+            )?;
             migrated_transitions[idx + 1] = true;
         }
         Self::materialize_forward_bundles(reverse, &migrated_transitions)
@@ -517,6 +532,8 @@ fn validate_forward_edge(
         || parent_reference.bundle_hash() != parent.bundle_hash()
         || if migrated {
             !crate::migration::is_migration_authorized_edge(parent.bundle(), candidate.bundle())
+                || crate::deployment::validate_stored_migrated_compatibility(candidate, parent)
+                    .is_err()
         } else {
             candidate.bundle().compatibility().overall() == CompatibilityClass::RequiresMigration
                 || crate::deployment::validate_stored_successor_compatibility(candidate, parent)
