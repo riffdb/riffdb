@@ -36730,11 +36730,14 @@ work_packages:
   name: Cutover compose and commit, prepared marker, and proposal encodings
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0380 decisions 6, 8 (the ranked position type), and 17 in
+  objective: Implement ADR-0380 decisions 7, 9 (the ranked position type), and 18 in
     storage and types. Split cutover finalization into a compose that aborts and
     a single-transaction commit on source and follower stages, and add receipt
-    format 2 with its sidecar, the prepared marker, the withdrawn sync event, and
-    the ranked vote, certificate, and fence evidence revisions with frozen vectors.
+    format 2 with its sidecar, the prepared marker, sync event format 2, and the
+    ranked vote, certificate, and fence evidence revisions with frozen vectors.
+    This package adds codecs and storage paths only and changes no behaviour; its
+    follower-stage proof needs a storage-level follower stage harness, which does
+    not exist yet and which this package creates.
   requirements: [MIG-022, MIG-023, REP-005]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
   allowed_paths:
@@ -36751,7 +36754,8 @@ work_packages:
   deliverables:
   - Compose and commit of the cutover on a source stage and a follower stage.
   - Receipt format 2, proposal sidecar with audit intents, prepared marker, stage-format sidecar.
-  - Withdrawn sync event, ranked vote position, vote response, certificate, and fence evidence V2 with frozen vectors.
+  - Sync event format 2, ranked vote position, vote response, certificate, and fence evidence V2 with frozen vectors.
+  - A storage-level follower stage harness for the commit proof.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-953
   - ./scripts/check-adr-obligations
@@ -36822,7 +36826,7 @@ work_packages:
   name: Offline contract apply activates at follower quorum
   tier: guarantee
   depends_on: [WP-958]
-  objective: Implement ADR-0380 decision 18. After an offline apply publishes the
+  objective: Implement ADR-0380 decision 20. After an offline apply publishes the
     successor, admit no application request until the required voters hold the
     cutover, and specify how a follower receives an offline cutover.
   requirements: [MIG-022, MIG-023, REP-006]
@@ -36956,11 +36960,13 @@ work_packages:
   name: Service-layer write park gate and the primary cutover proposal
   tier: guarantee
   depends_on: [WP-953]
-  objective: Implement ADR-0380 decisions 2 through 5, 9 through 11, 15 (primary), 16,
-    and the SPEC wording of 21. Park write-class requests at the service layer
-    with rebind, add the fail-closed backstops and the write-ahead audit, drive
+  objective: Implement ADR-0380 decisions 2 through 6, 10 through 12, 16 (primary),
+    17, and the SPEC wording of 22. Add the proposal mode and paced release to the
+    existing CutoverHoldGate, hold and resume the saga, outbox, retention, and
+    columnar workers, add the backstops and the write-ahead stream audit, drive
     propose, activate, and stage-preserving withdrawal with retry on single and
     multi-database paths, and fix the measured readiness and swap budgets.
+    Verify first, ADR-0380 Consequences, WP-958 list.
   requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
   allowed_paths:
@@ -36977,7 +36983,8 @@ work_packages:
   - fixtures/**
   - release/**
   deliverables:
-  - Service-layer park gate with rebind for commands, administrative and saga mutations, consumer acknowledgements, and outbox transitions.
+  - CutoverHoldGate proposal mode with per-operation class, rebind, and paced release.
+  - Hold and resume for the saga worker, outbox worker, retention lane, and columnar control.
   - Coordinator and store backstops with request-scoped refusals.
   - Write-ahead audit intents in the proposal sidecar and their exactly-once drain.
   - Primary proposal driver, activation, withdrawal with the replicated withdrawn record, retry, and restart rules.
@@ -36997,7 +37004,7 @@ work_packages:
     scale: At most 4,096 parked requests and 4,096 audit intents per proposal, released within coordinator capacity.
   human_review_triggers:
   - A node answers under the successor before the activation threshold has durably prepared the cutover.
-  - A write is parked inside the commit coordinator, or a backstop is reached on a path expected to park.
+  - A write is parked inside the commit coordinator, a worker meets the store flag instead of being held, or a read site honours the flag.
   - A service audit admitted during the freeze is lost, duplicated, or committed before the freeze ends.
   - A withdrawal discards a stage, fails a parked request, or is acknowledged before the quorum holds its record.
   - Any verify-first item in ADR-0380 Consequences proves false.
@@ -37006,11 +37013,12 @@ work_packages:
   name: Follower prepare, ranked election, and promotion from a prepared marker
   tier: guarantee
   depends_on: [WP-958]
-  objective: Implement ADR-0380 decisions 7, 8 (all four comparison sites), 12
-    through 14, and 15 (follower). Follower readiness, trial apply, marker,
+  objective: Implement ADR-0380 decisions 8, 9 (all four comparison sites), 13
+    through 15, and 16 (follower). Follower readiness, trial apply, marker,
     typed prepare refusal, held notice and swap; the ranked vote and certificate;
-    promotion from a prepared marker with the hold in the new epoch; fence
-    evidence V2 and the named accepted-loss flag.
+    the silent node at an unheld cutover and promotion from a prepared marker;
+    fence evidence V2 and the named accepted-loss flag. Verify first, ADR-0380
+    Consequences, WP-959 list.
   requirements: [MIG-023, REP-003, REP-004, REP-005, REP-006]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
   allowed_paths:
@@ -37043,7 +37051,7 @@ work_packages:
     scale: One readiness report and one prepared flag per registered hold, one marker per stage.
   human_review_triggers:
   - A prepared marker ranks at or above a real transaction at the cutover sequence, or an older attempt at or above a newer one.
-  - A promoted primary answers under the successor before its own epoch holds the cutover.
+  - A node whose store is at the cutover answers any application request before the cutover is known held.
   - A marker for a withdrawn, paused, or aborted proposal survives a quorum-held withdrawal and wins an election.
   - Any verify-first item in ADR-0380 Consequences proves false.
 
@@ -37051,10 +37059,11 @@ work_packages:
   name: Replication protocol revision refusal and upgrade enforcement
   tier: guarantee
   depends_on: [WP-959]
-  objective: Implement ADR-0380 decision 18. Refuse the other side of the protocol
-    revision at the stream handshake, refuse to start on an in-flight format 1
-    receipt or an old follower stage, complete a published format 1 cutover, and
-    document and test the stop-all upgrade with no data rewrite.
+  objective: Implement ADR-0380 decision 19. Refuse the other side of the protocol
+    revision at the stream handshake, refuse an in-flight format 1 receipt before
+    any format mutation with the offline abort as remedy, complete a published
+    format 1 cutover, and document and test the in-place upgrade. Verify first
+    that the refusal precedes the writer advance.
   requirements: [REP-003, REP-010, MIG-024]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
   allowed_paths:
@@ -37071,8 +37080,8 @@ work_packages:
   - release/**
   deliverables:
   - Handshake protocol revision with typed refusal on both roles and a follower health finding.
-  - Start-up refusal for in-flight format 1 receipts and old follower stages, naming the operation.
-  - Old-binary fixtures, the stop-all upgrade test, REP-010 wording, upgrade handbook page, release notes.
+  - Refusal before format mutation for in-flight format 1 receipts, naming the operation, and the offline abort.
+  - Old-binary fixtures, the in-place upgrade test, REP-010 wording, upgrade handbook page, release notes.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-960
   - ./scripts/check-adr-obligations
@@ -37080,13 +37089,13 @@ work_packages:
   - ./scripts/check-generated
   - ./scripts/ci-all
   exit_gate: An old peer is refused with a typed outcome and no stall on both roles,
-    and a stop-all upgrade of a quiescent cluster preserves data and contract.
+    and an in-place upgrade of a quiescent cluster preserves data and contract.
   standing_design_tests:
     interface_safety: No flag or configuration starts a new binary over an in-flight old-format migration.
     scale: One receipt read and one sidecar check per stage at start-up.
   human_review_triggers:
   - A mixed-version pair replicates, or a refusal stalls or retries without a typed finding.
-  - An upgrade rewrites data, or strands a published format 1 cutover.
+  - A format mutation precedes the in-flight refusal, or a published format 1 cutover is stranded.
 
 - id: WP-961
   name: Projection recovery base on the primary and the bound sidecar
