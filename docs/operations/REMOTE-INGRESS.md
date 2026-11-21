@@ -351,3 +351,19 @@ Repeated unauthenticated or invalid-credential requests also exhaust a bounded
 per-IP failure bucket that returns HTTP 429 before invoking capability storage;
 established callers carrying a live `Mcp-Session-Id` behind a shared NAT still
 reach authentication so a misbehaving neighbor cannot lock out active sessions.
+
+Each live session also counts rejected credentials presented with its
+`Mcp-Session-Id`. Five consecutive rejections terminate that session; its owner
+then receives HTTP 404 (HTTP 429 while the per-IP bucket is exhausted) and must
+initialize a new one. The count covers wrong, malformed, expired, and revoked
+credentials, whether or not the per-IP bucket is exhausted. It is cleared by the
+next request that authenticates and matches the session's capability, so only an
+unbroken run of five terminates. Requests that fail because the authenticator
+could not decide (for example, capability storage is unavailable) are not
+counted. The threshold is fixed and not configurable.
+
+Session IDs are therefore sensitive. A party that learns a live
+`Mcp-Session-Id` cannot use the session without its credential, but it can end
+that session by sending five wrong credentials with the ID. Carry session IDs
+only over TLS, keep them out of logs and URLs, and treat an unexpected HTTP 404
+on an established session as a reason to re-initialize and review access logs.

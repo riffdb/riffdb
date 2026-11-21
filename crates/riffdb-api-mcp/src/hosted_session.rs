@@ -152,8 +152,9 @@ impl fmt::Display for HostedSessionError {
 
 impl Error for HostedSessionError {}
 
-/// Maximum failed authentications carrying one live hosted session ID before
-/// that session is terminated to stop targeted pre-auth or brute-force probes.
+/// Maximum consecutive credential failures carrying one live hosted session ID
+/// before that session is terminated to stop targeted pre-auth or brute-force
+/// probes. Successful authenticated activity on the session resets the count.
 pub(crate) const MAX_HOSTED_SESSION_AUTH_FAILURES: u32 = 5;
 
 /// Process-ephemeral keyed digest binding a hosted session to the bearer token
@@ -186,6 +187,9 @@ impl fmt::Debug for SessionBindingDigest {
 pub(crate) enum SessionBindingCheck {
     Matched,
     Mismatch,
+    /// The live session carries no binding digest (the registration had no
+    /// binding key). It can never grant the bypass and is never charged.
+    Unbound,
     NoSession,
 }
 
@@ -234,8 +238,10 @@ impl HostedSessionManager {
     /// session whose bound keyed digest matches `presented` in constant time.
     ///
     /// Never touches storage or refreshes `last_activity_at`. On mismatch
-    /// against an active session, charges the per-session failure counter and
-    /// terminates the session once `MAX_HOSTED_SESSION_AUTH_FAILURES` is reached.
+    /// against an active bound session, charges the per-session failure counter
+    /// and terminates the session once `MAX_HOSTED_SESSION_AUTH_FAILURES` is
+    /// reached. A session without a binding digest fails closed as `Unbound`:
+    /// no digest can be compared, so nothing proves the credential was wrong.
     pub(crate) async fn check_active_session_binding(
         &self,
         id: &SessionId,
@@ -263,7 +269,10 @@ impl HostedSessionManager {
                     Ok(false)
                 ) =>
                 {
-                    if binding_digest.is_some_and(|expected| expected.ct_eq(&presented)) {
+                    let Some(expected) = binding_digest else {
+                        return SessionBindingCheck::Unbound;
+                    };
+                    if expected.ct_eq(&presented) {
                         (SessionBindingCheck::Matched, None)
                     } else {
                         *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
@@ -282,9 +291,12 @@ impl HostedSessionManager {
         outcome
     }
 
-    /// Charges a failed authentication carrying a live hosted session ID
+    /// Charges a rejected credential carrying a live hosted session ID
     /// against that session's failure counter without refreshing activity,
     /// terminating the session at `MAX_HOSTED_SESSION_AUTH_FAILURES`.
+    ///
+    /// Callers charge only credential failures. An authenticator that could
+    /// not determine a result says nothing about the presented credential.
     pub(crate) async fn record_session_auth_failure(&self, id: &SessionId) {
         let close = {
             let Ok(mut registry) = self.lock_registry() else {
@@ -317,7 +329,8 @@ impl HostedSessionManager {
         close_handle(close).await;
     }
 
-    /// Revalidates binding and expiry, then refreshes authenticated activity.
+    /// Revalidates binding and expiry, then refreshes authenticated activity
+    /// and clears the session's credential-failure count.
     ///
     /// A capability mismatch is existence-blind and does not destroy the
     /// session belonging to the other capability.
@@ -357,12 +370,15 @@ impl HostedSessionManager {
                         ),
                         Ok(false) => {
                             let Some(SessionEntry::Active {
-                                last_activity_at, ..
+                                last_activity_at,
+                                failed_auth_attempts,
+                                ..
                             }) = registry.sessions.get_mut(id)
                             else {
                                 return Err(HostedSessionError::SessionUnavailable);
                             };
                             *last_activity_at = now;
+                            *failed_auth_attempts = 0;
                             (Ok(()), None)
                         }
                         Err(error) => (
@@ -1375,6 +1391,58 @@ mod tests {
                 .contains_key(&id)
         );
         drop(transport);
+    }
+
+    #[tokio::test]
+    async fn session_without_binding_digest_is_never_charged_or_bypassed() {
+        let manager = manager("unbound-session-1");
+        let (id, _transport) = manager.create_session().await.expect("reservation");
+        activate(
+            &manager,
+            &id,
+            capability_id(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        let presented = SessionBindingDigest::from_bytes([0x5a; 32]);
+        for _ in 0..MAX_HOSTED_SESSION_AUTH_FAILURES * 2 {
+            assert_eq!(
+                manager.check_active_session_binding(&id, presented).await,
+                SessionBindingCheck::Unbound
+            );
+        }
+        assert!(manager.is_active(&id));
+        manager
+            .authorize_and_touch(&id, capability_id(1))
+            .await
+            .expect("unbound session stays usable by its capability");
+    }
+
+    #[tokio::test]
+    async fn authenticated_activity_clears_recorded_credential_failures() {
+        let manager = manager("failure-reset-1");
+        let (id, _transport) = manager.create_session().await.expect("reservation");
+        activate(
+            &manager,
+            &id,
+            capability_id(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        for _ in 0..2 {
+            for _ in 0..MAX_HOSTED_SESSION_AUTH_FAILURES - 1 {
+                manager.record_session_auth_failure(&id).await;
+            }
+            manager
+                .authorize_and_touch(&id, capability_id(1))
+                .await
+                .expect("authenticated activity");
+        }
+        assert!(manager.is_active(&id));
+        for _ in 0..MAX_HOSTED_SESSION_AUTH_FAILURES {
+            manager.record_session_auth_failure(&id).await;
+        }
+        assert!(!manager.is_active(&id));
     }
 
     #[tokio::test]

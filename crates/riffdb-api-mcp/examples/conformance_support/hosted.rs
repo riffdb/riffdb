@@ -62,9 +62,28 @@ pub(crate) fn hosted_registration_with_clock(
 ) -> (HostedConformanceRegistration, Arc<ConformanceAuthenticator>) {
     let protected_resource = format!("http://{address}/mcp");
     let authenticator = Arc::new(ConformanceAuthenticator::new(protected_resource));
+    let registration = hosted_registration_with_authentication_boundary(
+        address,
+        backend,
+        monotonic_clock,
+        authenticator.clone(),
+        authenticator.context(),
+    );
+    (registration, authenticator)
+}
+
+/// Registers the conformance server behind an arbitrary authentication
+/// boundary, so a test can wrap the conformance authenticator.
+pub(crate) fn hosted_registration_with_authentication_boundary(
+    address: SocketAddr,
+    backend: ConformanceBackend,
+    monotonic_clock: Arc<dyn McpMonotonicClock>,
+    authentication_boundary: Arc<dyn CredentialAuthenticator>,
+    authentication_context: riffdb_auth::AuthenticationContext,
+) -> HostedConformanceRegistration {
     let configuration = HostedMcpHttpConfiguration::new(
         address,
-        authenticator.context(),
+        authentication_context,
         ["http://127.0.0.1:3000".to_owned()],
     )
     .expect("conformance hosted HTTP configuration");
@@ -89,14 +108,12 @@ pub(crate) fn hosted_registration_with_clock(
             session,
         ))
     };
-    let authentication_boundary: Arc<dyn CredentialAuthenticator> = authenticator.clone();
-    let registration = register_hosted_mcp_http(
+    register_hosted_mcp_http(
         configuration,
         authentication_boundary,
         monotonic_clock,
         rate_limiter,
         Arc::new(HostedConformanceObserver),
         factory,
-    );
-    (registration, authenticator)
+    )
 }

@@ -26,7 +26,10 @@ use backend::{
     INTERNAL_CANARY, PROJECTION_STATUS_URI, STABLE_TOOL, STALE_TOOL, UNKNOWN_TOOL,
 };
 use bytes::Bytes;
-use hosted::{HostedConformanceConnection, hosted_registration, hosted_registration_with_clock};
+use hosted::{
+    HostedConformanceConnection, hosted_registration,
+    hosted_registration_with_authentication_boundary, hosted_registration_with_clock,
+};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response, StatusCode,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN},
@@ -1246,4 +1249,152 @@ async fn hosted_http_binds_pre_auth_limiter_bypass_to_session_credential_and_ter
     );
 
     registration_c.shutdown();
+}
+
+/// Hosted session credential-failure threshold documented in
+/// `docs/operations/REMOTE-INGRESS.md`.
+const SESSION_CREDENTIAL_FAILURE_THRESHOLD: usize = 5;
+
+async fn post_tools_list(client: &mut HostedClient, credential: &str, id: usize) -> HostedResponse {
+    client
+        .post(
+            Some(credential),
+            json!({"id": id, "jsonrpc": "2.0", "method": "tools/list"}),
+            true,
+            None,
+        )
+        .await
+}
+
+// The per-IP bucket is NOT exhausted in this test, so every wrong credential
+// reaches `authenticate()` and is charged through `record_session_auth_failure`.
+#[tokio::test(flavor = "current_thread")]
+async fn hosted_http_session_failure_count_resets_on_authenticated_activity() {
+    let (registration, authenticator) = hosted_registration(
+        TEST_AUTHORITY.parse().expect("test address"),
+        ConformanceBackend::default(),
+    );
+    let mut owner = HostedClient::new(
+        registration
+            .service_for_peer("127.0.0.1:40401".parse().expect("loopback peer"))
+            .expect("owner connection"),
+    );
+    assert_eq!(
+        owner.initialize(MCP_PROTOCOL_VERSION).await.status,
+        StatusCode::OK
+    );
+    let mut prober = HostedClient::new(
+        registration
+            .service_for_peer("127.0.0.1:40402".parse().expect("loopback peer"))
+            .expect("prober connection"),
+    );
+    prober.session_id = owner.session_id.clone();
+
+    // Two rounds of threshold-minus-one failures separated by the owner's own
+    // successful request: a lifetime total above the threshold must not
+    // terminate the session.
+    let mut request_id = 500;
+    for round in 0..2 {
+        for _ in 0..SESSION_CREDENTIAL_FAILURE_THRESHOLD - 1 {
+            let calls_before = authenticator.calls();
+            request_id += 1;
+            let rejected = post_tools_list(&mut prober, WRONG_CAPABILITY_TOKEN, request_id).await;
+            assert_eq!(rejected.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                authenticator.calls(),
+                calls_before + 1,
+                "the non-exhausted path must reach authenticate()"
+            );
+        }
+        request_id += 1;
+        let listed = post_tools_list(&mut owner, CAPABILITY_TOKEN, request_id).await;
+        assert_eq!(
+            listed.status,
+            StatusCode::OK,
+            "round {round}: authenticated activity must reset the session failure count"
+        );
+    }
+
+    // Without intervening success the same path terminates at the threshold.
+    for _ in 0..SESSION_CREDENTIAL_FAILURE_THRESHOLD {
+        request_id += 1;
+        let rejected = post_tools_list(&mut prober, WRONG_CAPABILITY_TOKEN, request_id).await;
+        assert_eq!(rejected.status, StatusCode::UNAUTHORIZED);
+    }
+    let terminated = post_tools_list(&mut owner, CAPABILITY_TOKEN, request_id + 1).await;
+    assert_eq!(
+        terminated.status,
+        StatusCode::NOT_FOUND,
+        "consecutive credential failures at the threshold terminate the session"
+    );
+    registration.shutdown();
+}
+
+/// Conformance authenticator whose dependency can be made unavailable.
+struct OutageAuthenticator {
+    inner: std::sync::Arc<auth::ConformanceAuthenticator>,
+    unavailable: std::sync::atomic::AtomicBool,
+}
+
+impl riffdb_auth::CredentialAuthenticator for OutageAuthenticator {
+    fn authenticate(
+        &self,
+        credential: riffdb_auth::OpaqueCredential<'_>,
+        context: &riffdb_auth::AuthenticationContext,
+    ) -> Result<riffdb_auth::AuthenticatedPrincipal, riffdb_auth::AuthenticationFailure> {
+        if self.unavailable.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(riffdb_auth::AuthenticationFailure::Internal);
+        }
+        self.inner.authenticate(credential, context)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hosted_http_internal_authenticator_error_does_not_terminate_session() {
+    let address: std::net::SocketAddr = TEST_AUTHORITY.parse().expect("test address");
+    let inner = std::sync::Arc::new(auth::ConformanceAuthenticator::new(format!(
+        "http://{address}/mcp"
+    )));
+    let outage = std::sync::Arc::new(OutageAuthenticator {
+        inner: std::sync::Arc::clone(&inner),
+        unavailable: std::sync::atomic::AtomicBool::new(false),
+    });
+    let registration = hosted_registration_with_authentication_boundary(
+        address,
+        ConformanceBackend::default(),
+        std::sync::Arc::new(riffdb_api_mcp::SystemMcpMonotonicClock::new()),
+        outage.clone(),
+        inner.context(),
+    );
+    let mut owner = HostedClient::new(
+        registration
+            .service_for_peer("127.0.0.1:40411".parse().expect("loopback peer"))
+            .expect("owner connection"),
+    );
+    assert_eq!(
+        owner.initialize(MCP_PROTOCOL_VERSION).await.status,
+        StatusCode::OK
+    );
+
+    // The authenticator cannot decide for longer than the session threshold.
+    // The owner's own, valid credential is refused, but nothing was proven
+    // wrong about it, so the session must survive the outage.
+    outage
+        .unavailable
+        .store(true, std::sync::atomic::Ordering::Release);
+    for attempt in 0..SESSION_CREDENTIAL_FAILURE_THRESHOLD + 2 {
+        let refused = post_tools_list(&mut owner, CAPABILITY_TOKEN, 600 + attempt).await;
+        assert_ne!(refused.status, StatusCode::OK);
+    }
+    outage
+        .unavailable
+        .store(false, std::sync::atomic::Ordering::Release);
+
+    let listed = post_tools_list(&mut owner, CAPABILITY_TOKEN, 700).await;
+    assert_eq!(
+        listed.status,
+        StatusCode::OK,
+        "an authenticator outage must not be charged to the live session"
+    );
+    registration.shutdown();
 }

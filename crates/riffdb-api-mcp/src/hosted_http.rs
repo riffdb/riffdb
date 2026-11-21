@@ -545,7 +545,9 @@ where
         // initialization (checked in constant time without refreshing session
         // activity). Mismatches against a live session charge its per-session
         // failure counter and terminate the session at the threshold before
-        // calling `authenticator.authenticate` (Pass-5 Decision 2).
+        // calling `authenticator.authenticate` (Pass-5 Decision 2). Without a
+        // binding key (entropy failure at registration) no digest exists: the
+        // bypass is never granted and no session is charged.
         let ip_exhausted = !matches!(
             self.shared
                 .pre_authentication_admission
@@ -584,7 +586,13 @@ where
                     // bucket or buffering the body (F-81, #15b).
                     return suspended_storage_unavailable_response(Value::Null, allowed_origin);
                 }
-                if let Some(session_id) = pre_auth_session_id.as_ref() {
+                // Only a rejected credential is evidence against the session
+                // it names. An authenticator that could not decide (storage or
+                // clock unavailable) must not let a dependency outage terminate
+                // live sessions.
+                if credential_was_rejected(error)
+                    && let Some(session_id) = pre_auth_session_id.as_ref()
+                {
                     self.shared
                         .manager
                         .record_session_auth_failure(session_id)
@@ -1600,6 +1608,15 @@ fn valid_effective_authority<B>(request: &Request<B>, expected: &str) -> bool {
                     .is_some_and(|authority| authority.as_str() == expected)
         }
         _ => false,
+    }
+}
+
+/// Whether an authentication failure establishes that the presented
+/// credential itself was wrong, invalid, or revoked.
+const fn credential_was_rejected(failure: AuthenticationFailure) -> bool {
+    match failure {
+        AuthenticationFailure::Unauthenticated | AuthenticationFailure::CapabilityRevoked => true,
+        AuthenticationFailure::Internal => false,
     }
 }
 
