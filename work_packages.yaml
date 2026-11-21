@@ -36779,13 +36779,13 @@ work_packages:
   - A Prepare, Cutover, or Abort sync row or a Changelog V3 frame changes bytes.
   - Any verify-first item in ADR-0380 Consequences proves false.
 - id: WP-954
-  name: Saga compensation under the recorded saga delegation
+  name: Saga compensation under the capability pinned per step, and operator abandon
   tier: guarantee
-  depends_on: [WP-951]
-  objective: Implement ADR-0381. Record the saga delegation at admission in the V2
-    saga row (decisions 1, 2, 9) with the offline conversion (10), authorise compensating steps against it
-    (3, 4, 7, 8), and remove the cancel rebinding (6). Forward-step authority is
-    unchanged (5).
+  depends_on: [WP-951, WP-952]
+  objective: Implement ADR-0381. Pin the authorising capability on each ledger
+    entry in the V2 saga row (decisions 1, 2, 11), authorise compensation against
+    it (3 to 6, 10), define stuck states, cancel, resume, and abandon (7 to 9),
+    and convert existing sagas offline (12, 13).
   requirements: [SEC-001, WF-005, WF-013, REC-001, TXN-042]
   required_adrs: [ADR-0381, ADR-0378]
   allowed_paths:
@@ -36793,18 +36793,20 @@ work_packages:
   - work_packages.yaml
   - adr/README.md
   - adr/0381-saga-compensation-runs-under-the-recorded-saga-delegation.md
+  - proto/**
   - crates/**
+  - clients/**
   - tests/**
   - docs/**
   - fixtures/**
   - release/**
   deliverables:
-  - StoredSagaInstanceV2 with the recorded delegation, its golden fixture, and the format writer advance.
-  - SagaCompensationAuthority and authorize_saga_compensation with policy and architecture tests.
-  - Saga admission that derives and checks the recorded grant, and cancel without rebinding.
-  - Offline saga conversion in riffdb storage upgrade with its report, the typed refusal of an unconverted store, and the release-note entry.
-  - SPEC.md requirement WF-015 as worded in ADR-0381 decision 12, in the same change as the code.
-  - Public-boundary tests for revoked, expired, and narrowed capabilities and crash coverage.
+  - StoredSagaInstanceV2 with per-step pins, stuck reason, and abandon record, with its golden fixture.
+  - SagaCompensationAuthority, authorize_saga_compensation, and the post-evaluation twin.
+  - Cancel without rebinding, resume during compensation, and the no-handler park with its RED test.
+  - AbandonSaga on the administration gRPC surface and CLI, audited.
+  - Offline saga conversion covering rows, the saga log, and journal saga frames, on the shared conversion host.
+  - Capability immutability test, SPEC.md requirement WF-015, handbook and release-note entries.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-954
   - ./scripts/check-adr-form
@@ -36813,20 +36815,20 @@ work_packages:
   - ./scripts/check-requirement-coverage
   - ./scripts/check-version-topology
   - ./scripts/ci-all
-  exit_gate: ADR-0381 is accepted by the maintainer, every obligation resolves to a
-    passing public-boundary test, and a saga whose starting capability was revoked
-    compensates after cancel and unblocks retire-before in the end-to-end suite.
+  exit_gate: ADR-0381 is accepted by the maintainer after ADR-0377 and ADR-0378,
+    every obligation resolves to a passing public-boundary test, and a saga whose
+    capability was revoked compensates after cancel and unblocks retire-before.
   standing_design_tests:
-    interface_safety: No public surface can supply, widen, transfer, or reuse a
-      recorded delegation, or use one for anything but a declared compensation.
-    scale: One bounded grant per saga row, and compensation authorization reads the
-      saga row and pinned plan only, with no capability lookup and no scan.
+    interface_safety: No public surface can supply or change a pin, compensate
+      under any authority but the pinned one, or abandon a saga that can still compensate.
+    scale: One fixed-size pin per ledger entry, one saga row and one capability
+      record read per compensation authorization, and no scan.
   human_review_triggers:
-  - The recorded delegation authorises a forward step or an undeclared command.
-  - The recorded delegation changes after admission or is wider than the starting grant.
-  - The running server decodes a V1 saga row, or the offline conversion drops a saga or invents a delegation.
-  - Any could-not-verify item in ADR-0381 Consequences contradicts a decision.
-
+  - Any operation edits or deletes a capability record.
+  - A pinned capability authorises a forward step or an undeclared command.
+  - Abandon is reachable by a scoped principal or for a saga that can still compensate.
+  - The running server decodes an old-format saga row or treats one as absent.
+  - The offline conversion host is missing and no package owns it.
 - id: WP-955
   name: Offline contract apply activates at follower quorum
   tier: guarantee
