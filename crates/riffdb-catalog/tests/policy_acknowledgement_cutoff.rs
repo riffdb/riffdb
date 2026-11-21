@@ -10,6 +10,7 @@
 //! and refuses an edge whose report misstates it or whose migration does not
 //! acknowledge it. Edges stored below V27 keep loading under the rules they
 //! were written with.
+// req: MIG-015, SEC-001
 
 use std::collections::BTreeMap;
 

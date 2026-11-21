@@ -150,6 +150,15 @@ impl LineageMaterializationProof {
         Self::materialize_forward_bundles(bundles, &migrated_transitions)
     }
 
+    /// Validates a lineage from bundles and the exact set of migrated edges.
+    ///
+    /// A V27 migrated edge is held to the same report check as in
+    /// `load_active`: its stored role and row-policy findings must be the
+    /// recomputed ones. The acknowledgement check is not repeated here. This
+    /// constructor receives edge identities only, not the retained migration
+    /// bundles, and its callers validate history or a parent lineage whose
+    /// edges were each admitted with their acknowledgements and are re-read
+    /// with them when the active catalog loads.
     pub(crate) fn from_historical_bundles(
         bundles: Vec<ValidatedContractBundle>,
         migration_edges: &BTreeSet<(ContractBundleHash, ContractBundleHash)>,

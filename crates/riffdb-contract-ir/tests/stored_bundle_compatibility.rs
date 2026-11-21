@@ -7,6 +7,7 @@
 //! and `acknowledge row_policy` steps. Decoding any of them must reproduce its
 //! exact canonical bytes and hash under the version it was written with;
 //! nothing re-versions a stored bundle.
+// req: MIG-015
 
 use std::collections::BTreeSet;
 use std::fs;
