@@ -24,6 +24,8 @@ struct MidBackfillCluster {
     operation: ContractMigrationOperationId,
     /// Taken before the migration was requested, so before its cutover frame.
     migration_requested_at: std::time::Instant,
+    /// Candidate bundle, migration bundle and migration hash.
+    artifacts: [Vec<u8>; 3],
 }
 
 impl ClusterFixture {
@@ -129,18 +131,45 @@ async fn create_fence_capability(client: &mut RiffDbClient, admin: &CallMetadata
     CallMetadata::authenticated(BearerCredential::new(&created.token).expect("bearer"))
 }
 
+fn quorum_section() -> String {
+    format!(
+        "\n[server.replication]\ncommit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = {QUORUM_ACK_TIMEOUT_MS}\n"
+    )
+}
+
+fn apply_request(
+    artifacts: &[Vec<u8>; 3],
+    operation: ContractMigrationOperationId,
+) -> v1::ApplyContractMigrationRequest {
+    v1::ApplyContractMigrationRequest {
+        request_id: next_request_id(),
+        operation_id: operation.as_bytes().to_vec(),
+        candidate_bundle: artifacts[0].clone(),
+        migration_bundle: artifacts[1].clone(),
+        confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration as i32,
+        confirmed_migration_hash: artifacts[2].clone(),
+        offline: false,
+    }
+}
+
 impl MidBackfillCluster {
     /// A quorum-acknowledging primary (one follower required) that has cut
     /// over to contract v2, and its one registered follower still on v1 with
     /// that cutover frame pending behind a held backfill.
     async fn start(label: &str) -> Self {
-        Self::start_with(label, true, "").await
+        Self::start_with(label, Some(&quorum_section()), "", true).await
     }
 
-    /// `quorum` restarts the primary under quorum acknowledgement once the
-    /// follower is attached; `follower_replication` is appended to the
+    /// `primary_replication` restarts the primary with that replication section
+    /// once the follower is attached; `follower_replication` is appended to the
     /// follower's configuration before it first starts.
-    async fn start_with(label: &str, quorum: bool, follower_replication: &str) -> Self {
+    /// Without `migrate` the cluster is left on contract v1 with no migration.
+    async fn start_with(
+        label: &str,
+        primary_replication: Option<&str>,
+        follower_replication: &str,
+        migrate: bool,
+    ) -> Self {
         let fixture = ClusterFixture::new(label);
         let mut initial = fixture.start("primary", None);
         fixture.stop(&mut initial);
@@ -210,19 +239,14 @@ impl MidBackfillCluster {
         wait_until_entity_present(&mut follower_client, &app, 1, 85, &[2]).await;
         drop(follower_client);
 
-        let mut control = if quorum {
+        let mut control = if let Some(section) = primary_replication {
             // From here every acknowledged primary write needs the follower.
             drop(control);
             fixture.stop(&mut primary);
-            fixture.append_config(
-                "primary",
-                &format!(
-                    "\n[server.replication]\ncommit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = {QUORUM_ACK_TIMEOUT_MS}\n"
-                ),
-            );
+            fixture.append_config("primary", section);
             primary = fixture.start("primary", None);
             let mut control = fixture.client("primary").await;
-            // A quorum-acknowledged write proves the follower is attached again.
+            // An acknowledged write proves the follower is attached again.
             let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
             let mut probe_id = 500_u64;
             loop {
@@ -246,10 +270,16 @@ impl MidBackfillCluster {
                     .await;
                 match attempt {
                     Ok(_) => break,
-                    Err(error) => assert_eq!(
-                        error.public_error().map(|public| public.kind()),
-                        Some(PublicErrorKind::OutcomeUnknown),
-                        "an unattached follower can only leave the outcome unknown"
+                    // No quorum yet, or no lease yet.
+                    Err(error) => assert!(
+                        matches!(
+                            error.public_error().map(|public| public.kind()),
+                            Some(
+                                PublicErrorKind::OutcomeUnknown
+                                    | PublicErrorKind::StorageUnavailable
+                            )
+                        ),
+                        "unexpected failure before the follower attached: {error:?}"
                     ),
                 }
                 assert!(
@@ -264,33 +294,25 @@ impl MidBackfillCluster {
         };
 
         let operation = operation_id(0x71);
-        let candidate_bytes = candidate.canonical_bytes().to_vec();
-        let migration_bytes = plan.canonical_migration_bundle().to_vec();
-        let migration_hash = plan.migration_bundle_hash().as_bytes().to_vec();
+        let artifacts = [
+            candidate.canonical_bytes().to_vec(),
+            plan.canonical_migration_bundle().to_vec(),
+            plan.migration_bundle_hash().as_bytes().to_vec(),
+        ];
         let migration_requested_at = std::time::Instant::now();
-        let accepted = control
-            .apply_contract_migration(
-                v1::ApplyContractMigrationRequest {
-                    request_id: next_request_id(),
-                    operation_id: operation.as_bytes().to_vec(),
-                    candidate_bundle: candidate_bytes,
-                    migration_bundle: migration_bytes,
-                    confirmation:
-                        v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration as i32,
-                    confirmed_migration_hash: migration_hash,
-                    offline: false,
-                },
-                &app,
-            )
-            .await
-            .expect("online migration accepted under quorum");
-        assert_eq!(
-            accepted.disposition,
-            v1::ContractMigrationStartDisposition::Accepted as i32
-        );
-        // The primary cut over on its own and the follower received that frame
-        // while its backfill is still held.
-        wait_for_barrier_file(&hold_dir, "reached.FollowerCutoverPending").await;
+        if migrate {
+            let accepted = control
+                .apply_contract_migration(apply_request(&artifacts, operation), &app)
+                .await
+                .expect("online migration accepted");
+            assert_eq!(
+                accepted.disposition,
+                v1::ContractMigrationStartDisposition::Accepted as i32
+            );
+            // The primary cut over on its own and the follower received that
+            // frame while its backfill is still held.
+            wait_for_barrier_file(&hold_dir, "reached.FollowerCutoverPending").await;
+        }
         drop(control);
         Self {
             fixture,
@@ -304,6 +326,7 @@ impl MidBackfillCluster {
             registration_generation: registered.registration_generation,
             operation,
             migration_requested_at,
+            artifacts,
         }
     }
 
@@ -532,11 +555,12 @@ async fn a_follower_behind_a_pending_cutover_elects_only_after_the_bounded_suppr
     const ELECTION_TIMEOUT: Duration = Duration::from_millis(2_000);
     let mut cluster = MidBackfillCluster::start_with(
         "pending-cutover-election-bound",
-        false,
+        None,
         &format!(
             "\n[server.replication]\nauto_failover = true\nlease_duration_ms = 1000\nelection_timeout_ms = {}\nvoters = [\"01010101010101010101010101010101\"]\n",
             ELECTION_TIMEOUT.as_millis()
         ),
+        true,
     )
     .await;
     // The primary dies with its cutover frame pending on the only voter.
@@ -594,4 +618,118 @@ async fn a_follower_behind_a_pending_cutover_elects_only_after_the_bounded_suppr
     drop(follower);
     cluster.fixture.stop(&mut cluster.follower);
     assert_eq!(cluster.abandoned_migration_events().len(), 1);
+}
+
+// A database that started as a follower has online maintenance enabled when it
+// is promoted, as primary startup enables it. Otherwise an online contract
+// migration is admitted and then run as an offline one, which takes the new
+// primary out of service. The migration itself does not complete yet: the
+// private stage of a promoted store is refused by the ordinary source open
+// (`require_reconciled_source_open`), which is recorded for a storage decision.
+// req: MIG-022, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_primary_runs_an_online_migration_online_and_keeps_serving() {
+    let mut cluster =
+        MidBackfillCluster::start_with("promoted-primary-migrates", None, "", false).await;
+    let fence_operation = cluster.fence_primary().await;
+    cluster
+        .promote_follower(&fence_operation, false)
+        .await
+        .expect("promote the caught-up follower");
+    let mut promoted = cluster.fixture.client("follower").await;
+    assert_eq!(
+        active_contract_version(&mut promoted, &cluster.app).await,
+        1
+    );
+
+    let accepted = promoted
+        .apply_contract_migration(
+            apply_request(&cluster.artifacts, cluster.operation),
+            &cluster.app,
+        )
+        .await
+        .expect("online migration accepted on the promoted primary");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    // The operation stays observable and progresses as an online migration
+    // while ordinary requests keep being served.
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        let operation = cluster
+            .operation_on("follower")
+            .await
+            .expect("the promoted primary must keep serving during an online migration")
+            .expect("the accepted operation is retained");
+        assert_ne!(
+            operation.online_phase,
+            v1::OnlineContractMigrationPhase::Unspecified as i32,
+            "the migration must run online, not as an offline apply"
+        );
+        if operation.online_phase != v1::OnlineContractMigrationPhase::Snapshotting as i32 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the online migration never left its snapshot phase"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        active_contract_version(&mut promoted, &cluster.app).await,
+        1
+    );
+    exec_save_row(&mut promoted, &cluster.app, Some(1), 7_002, 21).await;
+    drop(promoted);
+    cluster.fixture.stop(&mut cluster.follower);
+    cluster.fixture.stop(&mut cluster.primary);
+}
+
+// A follower finishing its backfill behind a pending cutover reads no frames,
+// but it must keep renewing its acknowledgement of the position it already
+// holds: otherwise a leased primary loses its lease to a healthy voter that is
+// only busy, fences itself, and the cutover it just committed is lost.
+// req: REP-005, MIG-023
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leased_primary_keeps_its_lease_while_its_voter_backfills_behind_a_pending_cutover() {
+    const LEASE: Duration = Duration::from_millis(1_000);
+    // Long enough that the follower's bounded election cannot start here.
+    let replication = format!(
+        "\n[server.replication]\nauto_failover = true\nlease_duration_ms = {}\nelection_timeout_ms = 20000\nvoters = [\"01010101010101010101010101010101\"]\n",
+        LEASE.as_millis()
+    );
+    let mut cluster = MidBackfillCluster::start_with(
+        "lease-during-pending-cutover",
+        Some(&replication),
+        &replication,
+        true,
+    )
+    .await;
+    let mut primary = cluster.fixture.client("primary").await;
+    // Several lease periods pass with the cutover still pending on the only
+    // voter. Every read below is admitted only under a valid lease.
+    let observed_until = std::time::Instant::now() + LEASE * 4;
+    while std::time::Instant::now() < observed_until {
+        assert_eq!(active_contract_version(&mut primary, &cluster.app).await, 2);
+        tokio::task::yield_now().await;
+    }
+
+    // The follower then finishes, applies the cutover it held, and the pair
+    // serves the new contract with the primary never having fenced.
+    release_barrier_file(&cluster.hold_dir, "release.FollowerBackfill");
+    let mut follower = cluster.fixture.client("follower").await;
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while active_contract_version(&mut follower, &cluster.app).await != 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the follower never applied the pending cutover"
+        );
+        tokio::task::yield_now().await;
+    }
+    exec_save_row(&mut primary, &cluster.app, Some(2), 7_003, 31).await;
+    drop(primary);
+    drop(follower);
+    cluster.fixture.stop(&mut cluster.follower);
+    cluster.fixture.stop(&mut cluster.primary);
 }

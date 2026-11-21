@@ -223,6 +223,20 @@ configuration remains in use, and `fix` names the supported repair. A
 restart to apply the change. Repeated unchanged rejected files are deduplicated;
 a successful reconciliation emits `RDB-LOG-0102`.
 
+## A promoted primary serves the previous contract
+
+`RDB-LOG-0306` (`replication`, warning, `"promotion abandoned an unfinished
+contract migration"`) is logged when a follower is promoted, by an accepted-loss
+promotion or an automatic failover, while it was still staging an online
+contract migration: it had not applied the former primary's cutover, so the new
+primary serves the previous contract. `operations` is the number of abandoned
+migration operations and `follower_stages_discarded` reports whether their
+partial stages beside the database were removed (a failed removal is retried at
+the next start). The migration is not carried over; `fix` names the repair,
+which is to apply the contract migration again on this primary. See
+[follower administration](FOLLOWER-ADMINISTRATION.md) for when a cutover counts
+as acknowledged under quorum commit durability.
+
 When the `outbox` health component reports `degraded`, check `RDB-LOG-0305`
 (`outbox`, `"durable local outbox archive unavailable"`) in `riffdbd` logs. If
 `directory` does not exist yet on startup, `riffdbd` creates it automatically
