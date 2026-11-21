@@ -2237,10 +2237,32 @@ impl ContractMigrationApplication for ProductionApplicationService {
         if !self.ensure_primary_lease_valid() {
             return unavailable();
         }
-        let Some(ref migration) = self.migration else {
+        let Some(migration) = self.migration.clone() else {
             return unavailable();
         };
-        migration.get_contract_migration_operation(context, request)
+        Box::pin(async move {
+            let result = migration
+                .get_contract_migration_operation(context, request)
+                .await?;
+            // A terminal phase is the outcome of a write the background driver
+            // committed on its own (the cutover or the abort), after the
+            // quorum wait of the request that started it. Reporting it
+            // releases that outcome, so it waits for the same acknowledgement
+            // quorum as every other acknowledged write: a cutover no follower
+            // holds can be lost by a failover and must not be reported as
+            // succeeded. Progress phases are not outcomes and are not held.
+            if let GetContractMigrationOperationResult::Found(observation) = &result
+                && matches!(
+                    observation.phase(),
+                    riffdb_service::ContractMigrationObservationPhase::Succeeded
+                        | riffdb_service::ContractMigrationObservationPhase::FailedClosed
+                        | riffdb_service::ContractMigrationObservationPhase::FailedRolledBack
+                )
+            {
+                self.wait_for_current_changelog_quorum().await?;
+            }
+            Ok(result)
+        })
     }
 
     fn pause_contract_migration(
