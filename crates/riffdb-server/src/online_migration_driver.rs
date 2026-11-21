@@ -1006,7 +1006,9 @@ impl OnlineWorkerSyncHandle {
             OnlineWorkerStopReason::Pause => 1,
             OnlineWorkerStopReason::Abort => 2,
         };
-        self.stop_reason.store(code, Ordering::Release);
+        // Abort outranks Pause: a later Pause never downgrades a pending
+        // Abort, and nothing withdraws a request once made.
+        self.stop_reason.fetch_max(code, Ordering::AcqRel);
         let deadline = Instant::now() + timeout;
         let Ok(mut done) = self.finished.0.lock() else {
             return false;
@@ -1022,6 +1024,12 @@ impl OnlineWorkerSyncHandle {
             done = guard;
         }
         true
+    }
+
+    /// Whether a stop request has been made that the worker has not yet
+    /// honoured by stopping.
+    pub(crate) fn has_unhonoured_stop_request(&self) -> bool {
+        self.stop_reason().is_some() && !self.finished.0.lock().is_ok_and(|done| *done)
     }
 
     pub(crate) fn mark_finished(&self) {

@@ -497,6 +497,17 @@ impl MaintenanceController {
         }
     }
 
+    fn has_unhonoured_online_stop_request(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> bool {
+        self.active_online_worker.lock().is_ok_and(|slot| {
+            slot.as_ref().is_some_and(|handle| {
+                handle.operation_id() == operation_id && handle.has_unhonoured_stop_request()
+            })
+        })
+    }
+
     fn stop_online_worker_if_matching(
         &self,
         operation_id: ContractMigrationOperationId,
@@ -1625,8 +1636,17 @@ fn control_contract_migration(
         }
         (
             ContractMigrationControlAction::Resume,
-            O::Snapshotting | O::Backfilling | O::CatchingUp | O::CuttingOver | O::Complete,
-        ) => {}
+            O::Snapshotting | O::Backfilling | O::CatchingUp,
+        ) => {
+            // A Pause or Abort that gave up waiting is still pending and the
+            // worker will honour it. Reporting this Resume as a successful
+            // no-op would be contradicted moments later, and a Resume never
+            // withdraws an Abort: refuse retryably until the worker stops.
+            if controller.has_unhonoured_online_stop_request(operation_id) {
+                return Err(ContractMigrationControlPortError::Unavailable);
+            }
+        }
+        (ContractMigrationControlAction::Resume, O::CuttingOver | O::Complete) => {}
         (ContractMigrationControlAction::Resume, O::FailedClosed | O::Aborted) => {
             return Err(ContractMigrationControlPortError::InvalidState);
         }
@@ -3360,8 +3380,24 @@ mod tests {
             Some(OnlineWorkerStopReason::Pause)
         );
 
+        assert!(controller.has_unhonoured_online_stop_request(op_id));
+        // An Abort outranks the pending Pause; a later Pause does not
+        // downgrade it.
+        for reason in [OnlineWorkerStopReason::Abort, OnlineWorkerStopReason::Pause] {
+            let _ = controller.stop_online_worker_if_matching_with_timeout(
+                op_id,
+                reason,
+                Duration::from_millis(1),
+            );
+            assert_eq!(
+                worker_handle.stop_reason(),
+                Some(OnlineWorkerStopReason::Abort)
+            );
+        }
+
         // Once the worker signals completion, stop succeeds immediately.
         worker_handle.mark_finished();
+        assert!(!controller.has_unhonoured_online_stop_request(op_id));
         controller
             .stop_online_worker_if_matching_with_timeout(
                 op_id,

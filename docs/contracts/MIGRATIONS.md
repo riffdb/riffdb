@@ -468,7 +468,10 @@ uninterrupted).
 long, the call returns `STORAGE_UNAVAILABLE` and the receipt is unchanged; the
 request is not withdrawn. The worker records it when it next checks, so the
 operation becomes `Paused` (and can be resumed) or `Aborted` without another
-call, and repeating the call is safe. The process-wide migration claim is
+call, and repeating the call is safe. While such a request is pending, `resume`
+also returns `STORAGE_UNAVAILABLE`; retry it once the operation is `Paused`. A
+pending `abort` is never withdrawn or downgraded by a later `pause` or
+`resume`. The process-wide migration claim is
 released only once the receipt is terminal, so a new migration is refused
 until an abort has actually been recorded.
 

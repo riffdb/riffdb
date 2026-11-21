@@ -1620,6 +1620,24 @@ async fn pause_that_outlives_the_worker_stop_wait_still_pauses_and_resume_comple
         "an unconfirmed Pause must not rewrite the receipt under the live worker"
     );
 
+    // The Pause is still pending. A Resume now must not report success and
+    // then be overridden by the stale request: it is refused, retryably.
+    let early_resume = parked
+        .client
+        .resume_contract_migration(
+            v1::ResumeContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: parked.operation_id.as_bytes().to_vec(),
+            },
+            &parked.app_meta,
+        )
+        .await
+        .expect_err("Resume while a Pause is pending and unhonoured must not succeed");
+    assert_eq!(
+        early_resume.public_error().map(|error| error.kind()),
+        Some(PublicErrorKind::StorageUnavailable)
+    );
+
     // Once the worker runs again it observes the request and records it: the
     // receipt says Paused exactly when no worker is left.
     parked.release_worker();
@@ -1715,8 +1733,41 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
         "a second migration must not be accepted while the first receipt is non-terminal: {refused:?}"
     );
 
-    // The worker observes the request, records the abort, and only then is
-    // the claim released.
+    // A later Pause must not downgrade the pending Abort, and a Resume must
+    // not silently withdraw it: both are refused while it is unhonoured.
+    let late_pause = parked
+        .client
+        .pause_contract_migration(
+            v1::PauseContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: parked.operation_id.as_bytes().to_vec(),
+            },
+            &parked.app_meta,
+        )
+        .await
+        .expect_err("Pause cannot be confirmed while the worker is still running");
+    assert_eq!(
+        late_pause.public_error().map(|error| error.kind()),
+        Some(PublicErrorKind::StorageUnavailable)
+    );
+    let late_resume = parked
+        .client
+        .resume_contract_migration(
+            v1::ResumeContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: parked.operation_id.as_bytes().to_vec(),
+            },
+            &parked.app_meta,
+        )
+        .await
+        .expect_err("Resume must not withdraw a pending Abort");
+    assert_eq!(
+        late_resume.public_error().map(|error| error.kind()),
+        Some(PublicErrorKind::StorageUnavailable)
+    );
+
+    // The worker observes the request, records the abort (not the later
+    // Pause), and only then is the claim released.
     parked.release_worker();
     parked
         .wait_for_online_phase(v1::OnlineContractMigrationPhase::Aborted)
