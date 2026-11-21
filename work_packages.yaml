@@ -37098,15 +37098,15 @@ work_packages:
   - A format mutation precedes the in-flight refusal, or a published format 1 cutover is stranded.
 
 - id: WP-961
-  name: Projection recovery base on the primary and the bound sidecar
+  name: Production source worker, seeded generations, and the source prune fence
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0383 decisions 1 to 6 and the primary half of 14. The
-    authoritative file holds a digest-proven recovery base per active
-    projection, the watermark never passes one, and a sidecar that does not
-    match its store is discarded and reseeded from the base.
-  requirements: [REP-002, REP-005, REP-006, REC-003, PRJ-004, AFC-013]
-  required_adrs: [ADR-0383, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0085, ADR-0017, ADR-0353, ADR-0360]
+  objective: Implement ADR-0383 decisions 1 to 4. Wire the ADR-0324 source driver
+    to a production owner, seed and validate generations from published
+    sources, fence retention on source closure, and delete the cache-copy
+    checkpoint with the deferred-validation paths that depended on it.
+  requirements: [REC-003, PRJ-003, PRJ-004, REP-002, REP-005, REP-006, AFC-013]
+  required_adrs: [ADR-0383, ADR-0324, ADR-0326, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0353]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37120,35 +37120,37 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - Base tables, record and row encodings with fixtures, and the format advance that moves existing checkpoint rows into them.
-  - Retention steps that write every needed base in the watermark transaction or are held with the new binding.
-  - Sidecar store binding, discard and reseed on open, and removal of the deferred-validation path.
-  - Boundary and process-kill tests for every WP-961 obligation; SPEC, handbook, and release notes.
+  - A source worker in riffdb-server under the maintenance and pacing owner, calling drive_source_checkpoint.
+  - Seeder, Source factory and MetadataReader; seeded generations accepted and validated from base plus tail.
+  - Retention fencing on the minimum source frontier and the generation and source pins, with its hold binding.
+  - Removal of derived/checkpoint.rs, read_projection_recovery_checkpoint, and the Deferred and re-read paths.
+  - Boundary and process-kill tests for every WP-961 obligation under both commit profiles; SPEC and handbook.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-961
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: ADR-0383 is accepted by the maintainer and every WP-961 obligation
-    resolves to a passing public-boundary test.
+  exit_gate: ADR-0383 is accepted by the maintainer, retention is held without
+    source closure, and a projection is rebuilt from its source after commit 1
+    is pruned.
   standing_design_tests:
-    interface_safety: No configuration or request advances the watermark without a base or keeps a mismatched sidecar.
-    scale: Open-time validation replays at most the base refresh interval per projection.
+    interface_safety: No public operation reaches a source, and no configuration prunes without source closure.
+    scale: Every ADR-0324 row, byte, worker and tail bound is enforced with a typed refusal.
   human_review_triggers:
-  - The watermark commits without a covering proven base, or a base is refreshed from an unvalidated generation.
-  - A deferred-validation state survives for a covered projection.
-  - The format advance needs more than a row move and a record write.
+  - Any ADR-0324 review trigger.
+  - A cached row, frontier or marker hash seeds, validates or certifies anything.
+  - A validation window remains in which a pinned tail can be pruned.
 
 - id: WP-962
-  name: Follower recovery base, fenced prune apply, and bounded start-up validation
+  name: Sidecar store binding and first open of a primary that already pruned
   tier: guarantee
   depends_on: [WP-961]
-  objective: Implement ADR-0383 decisions 7, 8, 12 and the follower half of 14. A
-    follower keeps a proven base, refuses a watermark that would pass it,
-    validates its live generation against it at start-up, and reports pruned
-    catch-up as a typed re-bootstrap error.
-  requirements: [REP-002, REP-005, REP-006, REC-003, PRJ-004, AFC-013]
-  required_adrs: [ADR-0383, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0085, ADR-0017, ADR-0353, ADR-0360]
+  objective: Implement ADR-0383 decisions 5, 14 and the primary half of 16. Bind
+    the sidecar to its store, discard and rebuild one that does not match,
+    and open a previous-format pruned primary with its data intact and each
+    projection either rebuilt exactly or reported SourceUnavailable.
+  requirements: [REC-003, PRJ-003, PRJ-004, REP-002, REP-005, REP-006, AFC-013]
+  required_adrs: [ADR-0383, ADR-0324, ADR-0326, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0353]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37162,37 +37164,36 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - Follower base refresh and the prune-apply check and copy in the applying transaction.
-  - Start-up validation that accepts the catalog-derived control, requires Clean, and rebuilds from the base on a finding.
-  - RebootstrapRequired and base integrity errors with kinds preserved through replication bootstrap.
-  - In-place open of a previous-format follower that already holds a replicated prune.
-  - Boundary and process-kill tests for every WP-962 obligation under both commit profiles.
+  - Sidecar binding record with fixture, discard and rebuild on open, and the handbook change to the hand-move steps.
+  - First-open handling of a pruned primary, including the tombstone-attested event-free range rule if the maintainer accepts that amendment.
+  - The SourceUnavailable status, query result and health finding, and the operator acceptance if its record form is settled.
+  - Boundary and process-kill tests for every WP-962 obligation with previous-format fixtures.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-962
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: A follower restarts after one and several replicated prunes under both
-    profiles with a Clean validation, and a kill at the prune-apply boundary
-    never separates watermark and base.
+  exit_gate: A hand-copied stale sidecar is rebuilt, and a previous-format pruned
+    primary opens and reports each projection truthfully.
   standing_design_tests:
-    interface_safety: No flag skips follower validation or applies a prune past an uncovered projection.
-    scale: Start-up validation replays at most the base refresh interval per projection.
+    interface_safety: No flag keeps a mismatched sidecar or trusts a cached row at upgrade.
+    scale: Discard and rebuild are bounded by the source and tail bounds of ADR-0324.
   human_review_triggers:
-  - A validation verdict is discarded or an error is collapsed into corruption.
-  - The active projection set cannot be bound to the durable catalog digest.
-  - A stale identity blocks a prune.
+  - A cached row is consulted during first open.
+  - The operator acceptance needs a new attribution tag or catalog version.
+  - A proposed ADR-0324 amendment is built before the maintainer accepts it.
 
 - id: WP-963
-  name: Recovery base in the bootstrap transfer and the archive snapshot
+  name: Follower generations in a sidecar, rollover before prune apply, and real start-up validation
   tier: guarantee
-  depends_on: [WP-961]
-  objective: Implement ADR-0383 decision 10. Bootstrap manifest V2 and the archive
-    base snapshot carry the recovery base, the receiver verifies it before
-    validation, and a fresh follower or a restore can always be built from a
-    pruned source.
-  requirements: [REP-002, REP-005, REP-006, REC-003, PRJ-004, AFC-013]
-  required_adrs: [ADR-0383, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0085, ADR-0017, ADR-0353, ADR-0360]
+  depends_on: [WP-962]
+  objective: Implement ADR-0383 decisions 6 to 10, 13, 15 and the follower half of
+    16. A follower keeps local generations seeded from replicated sources,
+    rolls over before a closure-breaking prune, validates at start-up, is
+    bootstrapped and restored from sources, and never acknowledges ahead of
+    replay.
+  requirements: [REC-003, PRJ-003, PRJ-004, REP-002, REP-005, REP-006, AFC-013]
+  required_adrs: [ADR-0383, ADR-0324, ADR-0326, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0353]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37206,34 +37207,38 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - Manifest V2 with the base section and page kind, transcript coverage, fixtures, and the typed V1 refusal.
-  - Source-side refresh before capture and receiver-side verify, install, and suffix replay.
-  - Archive snapshot base section and restore from it.
-  - Boundary and process-kill tests for every WP-963 obligation; replication handbook page.
+  - Follower sidecar generations and local controls, with durable-before-acknowledge ordering.
+  - Receiver rollover before a closure-breaking prune frame, and suspend-and-rebuild when closure is missing.
+  - Start-up validation against the source base and tail with a required Clean verdict; typed errors through replication bootstrap.
+  - Bootstrap, archive and point-in-time replay seeded from the source; generation-swap replay before acknowledgement.
+  - RebootstrapRequired for a previous-format follower past a prune, with the handbook procedure.
+  - Real-daemon and process-kill tests for every WP-963 obligation under both commit profiles.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-963
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: A fresh follower bootstraps from a pruned primary and an archive restore
-    across a pruned prefix rebuilds its projections.
+  exit_gate: A follower restarts after one and several replicated prunes with a
+    Clean validation, a fresh follower bootstraps from a pruned primary, and
+    no prune frame is refused for projection reasons.
   standing_design_tests:
-    interface_safety: No transfer installs a base whose digest was not verified, and nothing else derived is shipped.
-    scale: Base pages are bounded like every other transfer page.
+    interface_safety: No flag skips follower validation, refuses a prune for cache state, or acknowledges ahead of replay.
+    scale: Follower pause before a prune is bounded by one source seed and one bounded tail.
   human_review_triggers:
-  - A derived row or control other than the base enters a transfer.
-  - A V1 manifest is read, or a dual reader is added.
+  - A prune frame is refused or replication stalls because of local projection state.
+  - A validation verdict is discarded or an error is collapsed into corruption.
+  - The bootstrap cursor does not already carry the source namespaces.
 
 - id: WP-964
-  name: Promotion, generation swap, and activation over a recovery base
+  name: Promotion over inherited sources, activation refusal, and columnar and vector coverage
   tier: guarantee
-  depends_on: [WP-962, WP-963]
-  objective: Implement ADR-0383 decisions 9, 11 and 13. Promotion rebinds the base and
-    seeds the new sidecar from it, no path acknowledges ahead of projection
-    replay, and a projection that cannot be built over pruned history is
-    refused at activation.
-  requirements: [REP-002, REP-005, REP-006, REC-003, PRJ-004, AFC-013]
-  required_adrs: [ADR-0383, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0085, ADR-0017, ADR-0353, ADR-0360]
+  depends_on: [WP-963]
+  objective: Implement ADR-0383 decisions 11 and 12 and its columnar and vector
+    check. A promoted follower runs the source worker over inherited sources,
+    a projection identity without closure is refused before the catalog
+    changes, and columnar and vector followers are shown to survive a prune.
+  requirements: [REC-003, PRJ-003, PRJ-004, REP-002, REP-005, REP-006, AFC-013]
+  required_adrs: [ADR-0383, ADR-0324, ADR-0326, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0353]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37247,20 +37252,21 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - Promotion cutover that rebinds base records and removes the follower live generation.
-  - Generation-swap replay before acknowledgement.
-  - Typed activation refusal for an uncomputable projection, pending the maintainer answer on contract migration.
-  - Real-daemon tests for every WP-964 obligation, including a follower of a promoted follower.
+  - Promotion and promoted-restart tests after a replicated prune, including a follower of the promoted store.
+  - The ADR-0324 decision 22 refusal wired at catalog activation and contract migration.
+  - Columnar and vector follower restart after a replicated prune, with any defect reported rather than assumed away.
+  - Replication and upgrade handbook pages and release notes.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-964
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
   exit_gate: A follower promoted after a prune, live and after a restart, serves
-    correct projection rows, prunes, and seeds a new follower.
+    correct projection rows, prunes under its own sources, and seeds a new
+    follower.
   standing_design_tests:
-    interface_safety: No promotion or activation request leaves a projection without a base or a way to build one.
-    scale: Cutover work is one record write per projection plus one bounded delete pass.
+    interface_safety: No promotion rewrites a source id, and no activation leaves a projection without a way to be built.
+    scale: Promotion adds one allocator install and no per-row work.
   human_review_triggers:
-  - A follower acknowledges a position its projections have not replayed.
-  - An activation refusal would block a contract migration the maintainer wants allowed.
+  - A source id is rewritten or rebound at promotion.
+  - A columnar or vector projection is found to share the removed cache copy.
