@@ -804,6 +804,22 @@ pub fn generate_discoverable_mcp_tools(module: &QueryModule) -> (Vec<GeneratedMc
     (entries.into_iter().map(|(tool, _)| tool).collect(), skipped)
 }
 
+/// Whether a module violates the MCP tool-name lint that fresh compilation
+/// enforces (`F-166`): an invalid or reserved derived tool name, or two
+/// queries deriving the same `snake_case` tool name.
+///
+/// Only a stored module that predates the lint can return `true`; one compiled
+/// by the current compiler never does.
+#[must_use]
+pub fn has_legacy_mcp_tool_names(module: &QueryModule) -> bool {
+    let module_snake = snake(module.name().as_str());
+    let mut names = BTreeSet::new();
+    module.queries().iter().any(|query| {
+        let name = format!("{}_{}", module_snake, snake(query.name()));
+        validate_generated_mcp_tool_name(&name).is_err() || !names.insert(name)
+    })
+}
+
 /// Generates every buildable read-only MCP query tool, grouped by canonical
 /// `snake_case` tool name (`F-166`).
 ///

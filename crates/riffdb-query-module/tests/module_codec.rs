@@ -946,6 +946,7 @@ query {name}($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
 fn f166_stored_colliding_legacy_queries_keep_discovery_cardinality_and_authorized_loser() {
     let bundle = compile_contract_source(CONTRACT).expect("contract");
     let (legacy, _stored) = stored_legacy_colliding_module(&bundle);
+    assert!(riffdb_query_module::has_legacy_mcp_tool_names(&legacy));
 
     // Strict generation still refuses the module; discovery must not use it.
     assert!(generate_mcp_tools(&legacy).is_err());
@@ -1003,5 +1004,29 @@ fn f166_stored_colliding_legacy_queries_keep_discovery_cardinality_and_authorize
     assert_ne!(
         only_loser[0].0.operation_name,
         only_winner[0].0.operation_name
+    );
+}
+
+// req: MCP-001, SEC-001
+#[test]
+fn f166_non_colliding_module_keeps_cardinality_and_marks_unauthorized_tools_invisible() {
+    let bundle = compile_contract_source(CONTRACT).expect("contract");
+    let module = QueryModule::compile(candidate(false), &bundle).expect("valid module");
+    assert!(!riffdb_query_module::has_legacy_mcp_tool_names(&module));
+    let (only_page, skipped) =
+        riffdb_query_module::generate_discoverable_mcp_tools_prioritizing_visible(&module, |op| {
+            op == "TicketPage"
+        });
+    assert_eq!(skipped, 0);
+    assert_eq!(only_page.len(), 2, "catalog cardinality stays invariant");
+    assert!(
+        only_page
+            .iter()
+            .any(|(t, v)| t.operation_name == "TicketPage" && *v)
+    );
+    assert!(
+        only_page
+            .iter()
+            .any(|(t, v)| t.operation_name == "ListTickets" && !*v)
     );
 }

@@ -2998,3 +2998,240 @@ fn service_harness_explicit_sync_durability_reports_synchronous_completion() {
         harness.stop_coordinator();
     });
 }
+
+/// Builds a stored legacy query module of `GetBudget`-shaped queries.
+///
+/// Fresh compilation enforces the MCP tool-name lint, so each query is compiled
+/// alone under `compiled_module_name` and the canonical query records are
+/// joined under one header, optionally renamed to `stored_module_name` (same
+/// length). `ValidatedQueryModule::from_stored` then accepts the bytes the way
+/// a server loads a module deployed before the lint existed.
+fn stored_legacy_budget_module(
+    validated: &riffdb_catalog::ValidatedContractBundle,
+    compiled_module_name: &str,
+    stored_module_name: &str,
+    query_names: &[&str],
+) -> riffdb_catalog::ValidatedQueryModule {
+    use riffdb_query_module::{
+        NamedQuerySource, QueryModule, QueryModuleCandidate, QueryModuleName, QueryModuleVersion,
+    };
+
+    assert_eq!(compiled_module_name.len(), stored_module_name.len());
+    let single = |name: &str| {
+        let source = format!(
+            r#"
+query {name}($organization_id: Budget.organization_id, $fiscal_year: Budget.fiscal_year) {{
+    one budget from Budget
+        where organization_id == $organization_id && fiscal_year == $fiscal_year
+        else NotFound
+    return Found {{ budget: budget {{ organization_id fiscal_year }} }}
+    outcomes Found | NotFound
+}}
+"#
+        );
+        let candidate = QueryModuleCandidate::new(
+            QueryModuleName::new(compiled_module_name).expect("module name"),
+            QueryModuleVersion::new(1).expect("module version"),
+            vec![NamedQuerySource::new(name, source).expect("query source")],
+        )
+        .expect("module candidate");
+        let bytes = QueryModule::compile(candidate, validated.bundle())
+            .expect("single-query module")
+            .canonical_bytes()
+            .to_vec();
+        // `<count: u32 BE = 1><name length: u32 BE><name>` opens the query list.
+        let mut marker = vec![
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            u8::try_from(name.len()).expect("short"),
+        ];
+        marker.extend_from_slice(name.as_bytes());
+        let header_len = bytes
+            .windows(marker.len())
+            .position(|window| window == marker.as_slice())
+            .expect("query list marker");
+        (bytes, header_len)
+    };
+    let records = query_names
+        .iter()
+        .map(|name| single(name))
+        .collect::<Vec<_>>();
+    let (first, header_len) = &records[0];
+    let mut stored = first[..*header_len].to_vec();
+    let name_at = stored
+        .windows(compiled_module_name.len())
+        .position(|window| window == compiled_module_name.as_bytes())
+        .expect("module name in header");
+    stored[name_at..name_at + stored_module_name.len()]
+        .copy_from_slice(stored_module_name.as_bytes());
+    stored.extend_from_slice(&u32::try_from(records.len()).expect("count").to_be_bytes());
+    for (bytes, header_len) in &records {
+        stored.extend_from_slice(&bytes[header_len + 4..]);
+    }
+    let module = QueryModule::decode_and_validate(&stored, validated.bundle())
+        .expect("stored legacy module still loads");
+    assert!(riffdb_query_module::has_legacy_mcp_tool_names(&module));
+    let record = riffdb_storage_api::StoredQueryModuleV1::new(
+        module.name().clone(),
+        module.version(),
+        module.identity(),
+        module.contract_lineage().clone(),
+        module.contract_version(),
+        module.contract_hash(),
+        stored,
+    )
+    .expect("stored module record");
+    riffdb_catalog::ValidatedQueryModule::from_stored(&record, validated)
+        .expect("catalog accepts the stored legacy module")
+}
+
+// req: MCP-001, SEC-001
+#[test]
+fn f166_discovery_skips_undescribable_legacy_tools_and_resolves_collisions_per_principal() {
+    use std::sync::Arc;
+
+    use riffdb_observability::NoopServiceTelemetry;
+    use riffdb_service::{
+        CommandToolDiscoveryItem, NamedSymbolicQueryRequest, QueryModuleReadPort, ServiceTelemetry,
+        SymbolicContractSelector, SymbolicQueryApplication, SymbolicQueryParameters,
+    };
+    use riffdb_types::{CapabilityPermissionV1, QueryOperationName};
+    use support::{EmptyQueryExecutor, FixedQueryModulePort};
+
+    run_async(async move {
+        let seed = ServiceHarness::operations();
+        let validated = seed.active_validated_bundle();
+        let harness_for = |module: riffdb_catalog::ValidatedQueryModule, authorized: &[&str]| {
+            let permissions = authorized
+                .iter()
+                .map(|name| {
+                    CapabilityPermissionV1::ExecuteNamedQuery(
+                        validated.lineage().clone(),
+                        module.identity(),
+                        QueryOperationName::new(*name).expect("query name"),
+                    )
+                })
+                .collect();
+            ServiceHarness::operations_with_read_stage_telemetry(
+                Arc::new(NoopServiceTelemetry) as Arc<dyn ServiceTelemetry>,
+                Arc::new(EmptyQueryExecutor),
+                Arc::new(FixedQueryModulePort::new(module)) as Arc<dyn QueryModuleReadPort>,
+                permissions,
+            )
+        };
+        // Discovery as `tools/list` and as the per-call `tools/call` resolution
+        // both perform it: one full page under the caller's own context.
+        async fn discover(harness: &ServiceHarness, seed: u8) -> (bool, Vec<(String, String)>) {
+            let (context, _cancellation) = harness.context(seed);
+            let tools = harness
+                .service
+                .discover_command_tools(context, DiscoverCommandToolsRequest::default())
+                .await
+                .expect("discovery must not fail because of one legacy query tool");
+            let DiscoverCommandToolsResultRef::Page { page, .. } = tools.result() else {
+                panic!("default command discovery must return a full page");
+            };
+            let has_commands = page
+                .items()
+                .iter()
+                .any(|item| matches!(item, CommandToolDiscoveryItem::Command(_)));
+            let queries = page
+                .items()
+                .iter()
+                .filter_map(|item| match item {
+                    CommandToolDiscoveryItem::NamedQuery(query) => Some((
+                        query.name().to_owned(),
+                        query.source_query().as_str().to_owned(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            (has_commands, queries)
+        }
+
+        // A stored module whose every derived tool name is reserved cannot be
+        // described at all. Commands are still discovered for the principal.
+        let reserved =
+            stored_legacy_budget_module(&validated, "xiffdb_reads", "riffdb_reads", &["GetBudget"]);
+        let harness = harness_for(reserved, &["GetBudget"]);
+        let (has_commands, queries) = discover(&harness, 0xA1).await;
+        assert!(
+            has_commands,
+            "command tools must survive a legacy query module"
+        );
+        assert_eq!(queries, Vec::<(String, String)>::new());
+
+        // Two stored queries collide on `legacy_get_budget`.
+        let colliding = || {
+            stored_legacy_budget_module(
+                &validated,
+                "legacy",
+                "legacy",
+                &["getBudget", "get_budget"],
+            )
+        };
+        for (authorized, denied) in [("get_budget", "getBudget"), ("getBudget", "get_budget")] {
+            let module = colliding();
+            let module_hash = module.identity();
+            let harness = harness_for(module, &[authorized]);
+            let listed = discover(&harness, 0xA2).await;
+            assert!(listed.0);
+            assert_eq!(
+                listed.1,
+                [("legacy_get_budget".to_owned(), authorized.to_owned())],
+                "a principal authorised only for `{authorized}` discovers that operation"
+            );
+            // `tools/call` resolves the name through the same discovery.
+            assert_eq!(discover(&harness, 0xA3).await, listed);
+
+            let request = |operation: &str| {
+                NamedSymbolicQueryRequest::new(
+                    SymbolicContractSelector::active(),
+                    operation.to_owned(),
+                    Some(module_hash),
+                    SymbolicQueryParameters::new(std::collections::BTreeMap::from([
+                        (
+                            "organization_id".to_owned(),
+                            riffdb_service::SubmittedValue::Uuid([0x31; 16]),
+                        ),
+                        (
+                            "fiscal_year".to_owned(),
+                            riffdb_service::SubmittedValue::I64(2026),
+                        ),
+                    ]))
+                    .expect("parameters"),
+                )
+                .expect("named request")
+            };
+            let (context, _cancellation) = harness.context(0xA4);
+            let executed = harness
+                .service
+                .execute_named_symbolic_query(context, request(&listed.1[0].1))
+                .await
+                .expect("the operation discovery showed this principal executes");
+            assert_eq!(executed.outcome(), "NotFound");
+            let (context, _cancellation) = harness.context(0xA5);
+            let refused = harness
+                .service
+                .execute_named_symbolic_query(context, request(denied))
+                .await
+                .expect_err("the other colliding operation stays unauthorised");
+            assert_eq!(
+                refused.public_error().map(riffdb_errors::PublicError::kind),
+                Some(PublicErrorKind::AuthorizationDenied)
+            );
+        }
+
+        // Unauthorised for both: the name is not discoverable at all.
+        let harness = harness_for(colliding(), &[]);
+        assert_eq!(
+            discover(&harness, 0xA6).await.1,
+            Vec::<(String, String)>::new()
+        );
+    });
+}

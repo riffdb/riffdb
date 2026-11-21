@@ -513,6 +513,9 @@ pub(crate) struct RiffDbServiceInner {
     pub(crate) cursors: ServiceCursorRegistries,
     pub(crate) pre_bootstrap_health: Arc<PreBootstrapHealthAdmission>,
     pub(crate) audit_failures: crate::orchestration::AuditFailureTracker,
+    /// Query-module identities already reported for skipped legacy MCP tools,
+    /// bounded and owned by this service instance.
+    pub(crate) reported_legacy_query_modules: std::sync::Mutex<Vec<riffdb_types::QueryModuleHash>>,
     active_commit_subscribers: Arc<AtomicU16>,
 }
 
@@ -650,6 +653,7 @@ impl RiffDbService {
                 cursors,
                 pre_bootstrap_health,
                 audit_failures: crate::orchestration::AuditFailureTracker::new(),
+                reported_legacy_query_modules: std::sync::Mutex::new(Vec::new()),
                 active_commit_subscribers: Arc::new(AtomicU16::new(0)),
             }),
         }

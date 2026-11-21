@@ -26,7 +26,9 @@ use riffdb_policy::{
     ResourceDiscoveryVisibility, resolve_authorized_vector_inspection_row_policy_context,
 };
 use riffdb_query_executor::{VectorInspectionSnapshotV1, VectorInspectionTargetV1};
-use riffdb_query_module::{GeneratedMcpTool, generate_discoverable_mcp_tool_groups};
+use riffdb_query_module::{
+    GeneratedMcpTool, generate_discoverable_mcp_tool_groups, has_legacy_mcp_tool_names,
+};
 use riffdb_types::{
     CanonicalRecord, CanonicalValue, ContractLineage, EntityKey, FieldId, FrontierPosition,
     HashDomain, MAX_CAPABILITY_FIELD_VISIBILITY, PartitionKey, PartitionScopeV1,
@@ -1965,8 +1967,9 @@ async fn discover_command_tools(
             .iter()
             .filter(|query| query.plan().secret_outputs().is_empty())
         {
-            // One stored legacy query that cannot be named is skipped; it must
-            // not fail discovery of every other tool for every principal.
+            // One query of a stored legacy module that cannot be named is
+            // skipped; it must not fail discovery of every other tool for every
+            // principal. Whether skipping is permitted is decided below.
             let Ok(query_name) = QueryOperationName::new(query.name()) else {
                 skipped_legacy_query_tools += 1;
                 continue;
@@ -2021,6 +2024,14 @@ async fn discover_command_tools(
         query_entries = selected;
         skipped_legacy_query_tools += unbuildable + skipped;
         if skipped_legacy_query_tools > 0 {
+            // Only a stored module that predates the MCP tool-name lint may
+            // carry tools discovery cannot expose. A module that passes the
+            // lint and still cannot be described is an integrity failure and
+            // fails closed, exactly as before.
+            if !has_legacy_mcp_tool_names(module.module()) {
+                let failure = lower_integrity_failure(&service, OPERATION);
+                return Err(finish_failure(&service, &context, &begun, failure).await);
+            }
             report_skipped_legacy_query_tools(&service, module.identity());
         }
     }
@@ -4432,7 +4443,7 @@ const MAX_REPORTED_LEGACY_QUERY_MODULES: usize = 8;
 
 /// Reports that the active query module carries legacy tools discovery cannot
 /// expose, at most once per module identity while that identity stays among
-/// the last `MAX_REPORTED_LEGACY_QUERY_MODULES` reported in this process.
+/// the last `MAX_REPORTED_LEGACY_QUERY_MODULES` reported by this service instance.
 ///
 /// Skipping a stored legacy tool is tolerated behavior, repeated identically
 /// on every `tools/list`; counting each listing would bury real integrity
@@ -4441,10 +4452,9 @@ fn report_skipped_legacy_query_tools(
     service: &RiffDbServiceInner,
     module: riffdb_types::QueryModuleHash,
 ) {
-    static REPORTED: std::sync::Mutex<Vec<riffdb_types::QueryModuleHash>> =
-        std::sync::Mutex::new(Vec::new());
     let first_report = {
-        let mut reported = REPORTED
+        let mut reported = service
+            .reported_legacy_query_modules
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if reported.contains(&module) {
