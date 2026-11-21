@@ -32,7 +32,7 @@ impl ClusterFixture {
     /// The follower as the cutover fixture daemon whose migration backfill
     /// makes no progress until `release.FollowerBackfill` is published.
     fn start_backfill_held_follower(&self, hold_dir: &Path) -> ChildProcessController {
-        let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-online-cutover-fixture"))
+        let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-online-cutover-fixture"))
             .expect("cutover fixture bin")
             .clear_environment()
             .arg("--config")
@@ -55,6 +55,14 @@ impl ClusterFixture {
             .expect("failure evidence env")
             .env("RIFFDB_FOLLOWER_BACKFILL_HOLD_DIR", hold_dir)
             .expect("hold dir env");
+        // Every held slice occupies nearly all of its time budget, as real
+        // batches do; just short of it, so that consecutive slices drift
+        // against the renewal schedule instead of staying aligned with it.
+        if hold_dir.join("busy-slices").exists() {
+            spec = spec
+                .env("RIFFDB_FOLLOWER_BACKFILL_SLICE_BUSY", "99")
+                .expect("busy slice env");
+        }
         let process = ChildProcessController::spawn(&spec).expect("spawn held follower");
         let ready = process
             .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
@@ -234,6 +242,10 @@ impl MidBackfillCluster {
 
         let hold_dir = fixture.root.path().join("follower-backfill-hold");
         fs::create_dir_all(&hold_dir).expect("create hold dir");
+        if !follower_replication.is_empty() {
+            // A leased follower's held slices take time, as real ones do.
+            fs::write(hold_dir.join("busy-slices"), b"1").expect("busy slices marker");
+        }
         let follower = fixture.start_backfill_held_follower(&hold_dir);
         let mut follower_client = fixture.client("follower").await;
         wait_until_entity_present(&mut follower_client, &app, 1, 85, &[2]).await;
@@ -545,36 +557,31 @@ async fn promoting_a_follower_mid_backfill_discards_its_stage_and_reports_the_ab
     cluster.fixture.stop(&mut cluster.primary);
 }
 
-// While a cutover waits on local backfill the follower reads no frames; its
-// evidence of the primary is the renewals the primary answers. When the
-// primary dies the renewals go unanswered and the normal election timeout
-// applies from the last answered one or the last frame (`F-48`): the backfill
-// neither hastens nor suspends the election, and as the only voter here the
-// follower wins, on the contract it had applied.
-// req: REP-005, MIG-023
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_follower_behind_a_pending_cutover_elects_only_after_the_bounded_suppression() {
-    const ELECTION_TIMEOUT: Duration = Duration::from_millis(2_000);
-    let mut cluster = MidBackfillCluster::start_with(
-        "pending-cutover-election-bound",
+const SILENCED_ELECTION_TIMEOUT: Duration = Duration::from_millis(4_000);
+const SILENCED_LEASE: Duration = Duration::from_millis(1_000);
+
+/// A follower that is the only voter, holding a cutover behind its backfill
+/// and renewing against a live primary without automatic failover of its own.
+async fn sole_voter_behind_a_pending_cutover(label: &str) -> MidBackfillCluster {
+    MidBackfillCluster::start_with(
+        label,
         None,
         &format!(
-            "\n[server.replication]\nauto_failover = true\nlease_duration_ms = 1000\nelection_timeout_ms = {}\nvoters = [\"01010101010101010101010101010101\"]\n",
-            ELECTION_TIMEOUT.as_millis()
+            "\n[server.replication]\nauto_failover = true\nlease_duration_ms = {}\nelection_timeout_ms = {}\nvoters = [\"01010101010101010101010101010101\"]\n",
+            SILENCED_LEASE.as_millis(),
+            SILENCED_ELECTION_TIMEOUT.as_millis()
         ),
         true,
     )
-    .await;
-    // The primary dies with its cutover frame pending on the only voter.
-    assert!(
-        !cluster
-            .primary
-            .kill(RPC_TIMEOUT)
-            .expect("kill the primary")
-            .status
-            .success()
-    );
+    .await
+}
 
+/// Waits for the follower to have promoted itself after its primary fell
+/// silent at `silenced`, and checks when it did.
+async fn expect_self_election_after_silence(
+    cluster: &MidBackfillCluster,
+    silenced: std::time::Instant,
+) {
     let mut follower = cluster.fixture.client("follower").await;
     let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
     loop {
@@ -605,10 +612,20 @@ async fn a_follower_behind_a_pending_cutover_elects_only_after_the_bounded_suppr
     // The last frame arrived after the migration was requested and every
     // answered renewal is later still; this voter has rank zero, so no election
     // can start within one plain election timeout of that instant.
-    let waited = cluster.migration_requested_at.elapsed();
+    let since_last_frame = cluster.migration_requested_at.elapsed();
     assert!(
-        waited >= ELECTION_TIMEOUT,
-        "the election started {waited:?} after the last frame, inside the election timeout"
+        since_last_frame >= SILENCED_ELECTION_TIMEOUT,
+        "the election started {since_last_frame:?} after the last frame, inside the election timeout"
+    );
+    // Nor is it late. The election is due one timeout after the last answered
+    // renewal, which precedes the silence, and the last unanswered renewal is
+    // sent before that; the vote waits only for that renewal's exclusion of
+    // 1.05 lease periods. It is not spent on a refusal and repeated a whole
+    // election timeout later, which is what two timeouts would mean.
+    let since_silence = silenced.elapsed();
+    assert!(
+        since_silence < SILENCED_ELECTION_TIMEOUT * 2,
+        "the follower promoted {since_silence:?} after its primary fell silent"
     );
 
     // As a primary whose only configured voter is itself it holds no lease and
@@ -618,17 +635,85 @@ async fn a_follower_behind_a_pending_cutover_elects_only_after_the_bounded_suppr
         cluster.fixture.follower_stage_files("follower"),
         Vec::<String>::new()
     );
-    drop(follower);
+}
+
+// While a cutover waits on local backfill the follower reads no frames; its
+// evidence of the primary is the renewals the primary answers. When the
+// primary dies the renewals are refused and the normal election timeout
+// applies from the last answered one or the last frame (`F-48`): the backfill
+// neither hastens nor suspends the election, and as the only voter here the
+// follower wins, on the contract it had applied.
+// req: REP-005, MIG-023
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_behind_a_pending_cutover_elects_on_time_when_its_primary_dies() {
+    let mut cluster = sole_voter_behind_a_pending_cutover("pending-cutover-election-bound").await;
+    // The primary dies with its cutover frame pending on the only voter.
+    assert!(
+        !cluster
+            .primary
+            .kill(RPC_TIMEOUT)
+            .expect("kill the primary")
+            .status
+            .success()
+    );
+    let silenced = std::time::Instant::now();
+    expect_self_election_after_silence(&cluster, silenced).await;
     cluster.fixture.stop(&mut cluster.follower);
     assert_eq!(cluster.abandoned_migration_events().len(), 1);
+}
+
+// The same when the primary does not die but stops answering: its listener
+// still accepts connections, so every renewal blocks for its open timeout
+// instead of being refused. The election is neither earlier nor later.
+// req: REP-005, MIG-023
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_behind_a_pending_cutover_elects_on_time_when_its_primary_stops_answering() {
+    let mut cluster = sole_voter_behind_a_pending_cutover("pending-cutover-blackholed").await;
+    // Stop, not kill: the kernel keeps accepting on the primary's socket.
+    let config = cluster.fixture.config("primary");
+    let primary_pid = fs::read_dir("/proc")
+        .expect("read the process table")
+        .filter_map(|entry| {
+            entry
+                .ok()?
+                .file_name()
+                .into_string()
+                .ok()?
+                .parse::<u32>()
+                .ok()
+        })
+        .find(|pid| {
+            fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+                cmdline
+                    .split(|byte| *byte == 0)
+                    .any(|argument| argument == config.as_os_str().as_encoded_bytes())
+            })
+        })
+        .expect("the primary daemon process");
+    let stopped = std::process::Command::new("kill")
+        .args(["-STOP", &primary_pid.to_string()])
+        .status()
+        .expect("signal the primary");
+    assert!(stopped.success());
+    let silenced = std::time::Instant::now();
+    expect_self_election_after_silence(&cluster, silenced).await;
+    cluster.fixture.stop(&mut cluster.follower);
+    assert!(
+        !cluster
+            .primary
+            .kill(RPC_TIMEOUT)
+            .expect("kill the stopped primary")
+            .status
+            .success()
+    );
 }
 
 // A database that started as a follower has online maintenance enabled when it
 // is promoted, as primary startup enables it. Otherwise an online contract
 // migration is admitted and then run as an offline one, which takes the new
-// primary out of service. The migration itself does not complete yet: the
-// private stage of a promoted store is refused by the ordinary source open
-// (`require_reconciled_source_open`), which is recorded for a storage decision.
+// primary out of service. This test stops at the migration having left its
+// snapshot in a phase that is neither failed nor aborted.
 // req: MIG-022, REP-005
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_promoted_primary_runs_an_online_migration_online_and_keeps_serving() {
@@ -671,6 +756,22 @@ async fn a_promoted_primary_runs_an_online_migration_online_and_keeps_serving() 
             "the migration must run online, not as an offline apply"
         );
         if operation.online_phase != v1::OnlineContractMigrationPhase::Snapshotting as i32 {
+            // Past the snapshot the migration is in progress or has
+            // succeeded; a migration that failed or was aborted is not one
+            // the promoted primary ran.
+            assert!(
+                [
+                    v1::OnlineContractMigrationPhase::Backfilling,
+                    v1::OnlineContractMigrationPhase::CatchingUp,
+                    v1::OnlineContractMigrationPhase::CuttingOver,
+                    v1::OnlineContractMigrationPhase::Complete,
+                ]
+                .iter()
+                .any(|phase| *phase as i32 == operation.online_phase),
+                "the online migration left its snapshot in phase {} (failure {})",
+                operation.online_phase,
+                operation.failure
+            );
             break;
         }
         assert!(

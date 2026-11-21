@@ -20,6 +20,56 @@ pub(crate) const ELECTION_RANK_STEP: Duration = Duration::from_millis(50);
 /// acknowledgements and twice the smallest admissible election timeout.
 pub(crate) const DEAD_VOTER_LEASE_MULTIPLE: u32 = 3;
 
+/// Acknowledgement renewal schedule of a follower behind a pending cutover
+/// backfill (`F-48`), in fractions of the lease period `L`.
+///
+/// The primary counts a voter while `now - last_ack < L`, from the instant it
+/// receives the acknowledgement. Renewal `k` is sent at `s_k` and received at
+/// `r_k` in `[s_k, s_k + O]`, where `O` bounds the stream open. The next
+/// renewal is due at `s_k + I`, and the follower looks at that deadline only
+/// between backfill slices of at most `S` and after reading the answer for at
+/// most `R`. So `s_{k+1} < s_k + max(I, O + R) + S`, and
+///
+/// `r_{k+1} - r_k < max(I, O + R) + S + O = L/3 + L/6 + L/4 = 3L/4`,
+///
+/// which leaves `L/4` for the local durable acknowledgement before the open,
+/// scheduling, and the one backfill batch a slice may overrun its budget by.
+pub(crate) const BACKFILL_RENEWAL_INTERVAL_DIVISOR: u32 = 3;
+/// `S`: longest backfill slice between two looks at the renewal deadline.
+pub(crate) const BACKFILL_SLICE_DIVISOR: u32 = 6;
+/// `O`: longest renewal stream open.
+pub(crate) const BACKFILL_RENEWAL_OPEN_DIVISOR: u32 = 4;
+/// `R`: longest wait for the primary's answer on the renewal stream.
+pub(crate) const BACKFILL_RENEWAL_ANSWER_DIVISOR: u32 = 12;
+/// A slice shorter than this makes no progress worth its storage step.
+const BACKFILL_SLICE_FLOOR: Duration = Duration::from_millis(25);
+
+pub(crate) fn backfill_renewal_interval(lease: Duration) -> Duration {
+    lease / BACKFILL_RENEWAL_INTERVAL_DIVISOR
+}
+
+pub(crate) fn backfill_slice_budget(lease: Duration) -> Duration {
+    (lease / BACKFILL_SLICE_DIVISOR).max(BACKFILL_SLICE_FLOOR)
+}
+
+pub(crate) fn backfill_renewal_open_timeout(lease: Duration) -> Duration {
+    lease / BACKFILL_RENEWAL_OPEN_DIVISOR
+}
+
+pub(crate) fn backfill_renewal_answer_timeout(lease: Duration) -> Duration {
+    lease / BACKFILL_RENEWAL_ANSWER_DIVISOR
+}
+
+/// Upper bound on the time between two consecutive renewals reaching the
+/// primary, as derived above.
+#[cfg(test)]
+fn backfill_renewal_worst_case_gap(lease: Duration) -> Duration {
+    let open = backfill_renewal_open_timeout(lease);
+    backfill_renewal_interval(lease).max(open + backfill_renewal_answer_timeout(lease))
+        + backfill_slice_budget(lease)
+        + open
+}
+
 /// Monotonic primary quorum lease phase (`ADR-0358`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrimaryLeasePhase {
@@ -424,6 +474,17 @@ impl VoterExclusionFence {
         true
     }
 
+    /// Whether a vote for `proposed_epoch` would be refused at `now` because an
+    /// acknowledgement this voter sent may still be counted by the primary of
+    /// a lower epoch. Read-only: `try_admit_vote` remains the only admission.
+    pub(crate) fn blocks_vote(&self, proposed_epoch: u64, now: Instant) -> bool {
+        self.state.lock().map_or(true, |state| {
+            state
+                .excluded_until
+                .is_some_and(|until| now < until && proposed_epoch > state.excluded_epoch)
+        })
+    }
+
     /// Atomically checks exclusion, persists the higher-epoch vote promise via
     /// `persist`, and records `promised_epoch` under a single mutex hold so no
     /// concurrent lower-epoch lease renewal can race between exclusion check
@@ -616,6 +677,42 @@ mod f126_tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn pending_cutover_backfill_renewals_reach_the_primary_within_the_lease() {
+        // Every lease period the configuration admits, in milliseconds.
+        for lease_ms in (100..=30_000_u64).step_by(7).chain([30_000]) {
+            let lease = Duration::from_millis(lease_ms);
+            let gap = backfill_renewal_worst_case_gap(lease);
+            assert!(gap < lease, "lease {lease:?}: worst renewal gap {gap:?}");
+            // Above the slice floor the gap is three quarters of the lease,
+            // leaving a quarter for the local acknowledgement and scheduling.
+            if lease >= BACKFILL_SLICE_FLOOR * BACKFILL_SLICE_DIVISOR {
+                assert!(gap <= (lease * 3) / 4 + Duration::from_millis(1));
+            }
+        }
+        // The answer is awaited inside the interval, so it never delays the
+        // next renewal on its own.
+        let lease = Duration::from_millis(3_000);
+        assert!(
+            backfill_renewal_open_timeout(lease) + backfill_renewal_answer_timeout(lease)
+                <= backfill_renewal_interval(lease)
+        );
+    }
+
+    #[test]
+    fn voter_exclusion_reports_a_blocked_vote_without_admitting_one() {
+        let t0 = Instant::now();
+        let lease = Duration::from_millis(2_000);
+        let fence = VoterExclusionFence::new(lease, 1, 1, t0, false);
+        assert!(!fence.blocks_vote(2, t0));
+        assert!(fence.record_acknowledgement_exclusion(1, t0));
+        let exclusion = VoterExclusionFence::effective_exclusion_duration(lease);
+        assert!(exclusion > lease, "the skew margin is kept");
+        assert!(fence.blocks_vote(2, t0));
+        assert!(fence.blocks_vote(2, t0 + exclusion - Duration::from_nanos(1)));
+        assert!(!fence.blocks_vote(2, t0 + exclusion));
     }
 
     #[test]

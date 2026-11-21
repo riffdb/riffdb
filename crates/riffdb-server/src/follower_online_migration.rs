@@ -50,9 +50,14 @@ const MAX_FOLLOWER_SPILLED_DELTA_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(feature = "test-fixtures")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FollowerBackfillTestPoint {
-    /// Before one bounded backfill slice. A `true` answer holds the backfill:
-    /// the slice does no work and reports that more remains.
-    BackfillSlice,
+    /// Before one bounded backfill slice of at most `budget`. A `true` answer
+    /// holds the backfill: the slice applies nothing and reports that more
+    /// remains. The observer may occupy the slice for its budget first, as
+    /// real batches would.
+    BackfillSlice {
+        /// Time budget of the slice about to run.
+        budget: Duration,
+    },
     /// A cutover frame is held behind the unfinished local backfill.
     CutoverPendingBackfill,
 }
@@ -226,18 +231,17 @@ pub(crate) struct FollowerOnlineMigrationTracker {
 impl FollowerOnlineMigrationTracker {
     /// Returns `true` when a prepared follower online migration stage still has
     /// remaining backfill batches to execute incrementally between frames (F-48).
-    /// Bounds every backfill slice to a third of the lease period.
+    /// Bounds every backfill slice run while applying a frame by the leased
+    /// renewal schedule (`replication_source::lease`), so the follower looks
+    /// at its renewal deadline often enough to keep the primary's lease.
     pub(crate) fn set_lease_duration(&mut self, lease: Option<Duration>) {
-        self.slice_time_cap = lease.map(|lease| lease / 3);
+        self.slice_time_cap = lease.map(crate::replication_source::lease::backfill_slice_budget);
     }
 
     fn slice_time_budget(&self) -> Duration {
         self.slice_time_cap
             .map_or(FOLLOWER_BACKFILL_STEP_TIME_BUDGET, |cap| {
-                cap.clamp(
-                    Duration::from_millis(25),
-                    FOLLOWER_BACKFILL_STEP_TIME_BUDGET,
-                )
+                cap.min(FOLLOWER_BACKFILL_STEP_TIME_BUDGET)
             })
     }
 
@@ -832,7 +836,9 @@ fn advance_follower_backfill(
         return Ok(BackfillAdvanceOutcome::ReadyForCatchUp);
     }
     #[cfg(feature = "test-fixtures")]
-    if observe_follower_backfill(FollowerBackfillTestPoint::BackfillSlice) {
+    if observe_follower_backfill(FollowerBackfillTestPoint::BackfillSlice {
+        budget: step_budget.map_or(FOLLOWER_BACKFILL_STEP_TIME_BUDGET, |(_, budget)| budget),
+    }) {
         return Ok(BackfillAdvanceOutcome::InProgress);
     }
     let projection_ports = active.stage.projection_ports();

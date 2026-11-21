@@ -154,6 +154,8 @@ pub struct FollowerReceiver {
 }
 struct TailStream {
     source: Box<dyn ReplicationItemSource>,
+    /// Taken before the open was sent: no later than its acknowledgement.
+    opened_at: Instant,
     deadline: Instant,
     claim_pending: bool,
     frames: u8,
@@ -309,6 +311,20 @@ impl FollowerReceiver {
     /// backfill loop cannot flood the election.
     pub(crate) fn should_start_auto_failover_election(&mut self, now: Instant) -> bool {
         let pending_cutover = self.pending_cutover.is_some();
+        // A renewal this voter sent may still be counted by the primary for
+        // one lease period (plus the skew margin) after it was sent, and the
+        // vote would be refused until then. The election is submitted as soon
+        // as that exclusion has lapsed instead of being spent on a refusal and
+        // paced a whole election timeout later.
+        if pending_cutover
+            && let (Some(exclusion), Some(next)) = (
+                self.voter_exclusion.as_ref(),
+                self.lineage.leadership_epoch().checked_next(),
+            )
+            && exclusion.blocks_vote(next.get(), now.into())
+        {
+            return false;
+        }
         self.auto_failover.as_mut().is_some_and(|coord| {
             if pending_cutover {
                 coord.should_start_election_during_cutover_backfill(now.into())
@@ -491,17 +507,23 @@ impl FollowerReceiver {
             self.online_migration = Some(online_migration);
             if let Some(pending) = still_pending {
                 self.pending_cutover = Some(pending);
-                let live = stream.filter(|stream| Instant::now() < stream.deadline);
+                let Some(lease) = self.renewal_lease() else {
+                    // No lease to keep: the unread stream is simply retained.
+                    self.stream = stream.filter(|stream| Instant::now() < stream.deadline);
+                    self.owner = Some(owner);
+                    publication_attempt.complete();
+                    return Ok(None);
+                };
                 // Once the election is due the primary is presumed gone: no
-                // further renewal is sent, so the voter exclusion each one
-                // starts lapses and this voter can vote, for itself or others.
-                let renew = live.is_none()
-                    && self.renewal_due.is_none_or(|due| Instant::now() >= due)
+                // further renewal is sent, so the voter exclusion of the last
+                // one lapses and this voter can vote, for itself or another.
+                let sent = Instant::now();
+                let renew = self.renewal_due.is_none_or(|due| sent >= due)
                     && self
                         .auto_failover
                         .as_ref()
-                        .is_none_or(|coord| !coord.should_start_election(Instant::now().into()));
-                if let (true, Some(lease)) = (renew, self.renewal_lease()) {
+                        .is_none_or(|coord| !coord.should_start_election(sent.into()));
+                if renew {
                     // The backfill reads no frames, but a leased primary
                     // still needs this voter's acknowledgement renewed. A
                     // fresh stream opened from the durable position renews
@@ -514,12 +536,23 @@ impl FollowerReceiver {
                     // baseline. The item is discarded and the stream dropped:
                     // nothing is applied, and no lease, vote or promised
                     // epoch is touched (`F-48`). The backfill goes on either
-                    // way.
-                    let (returned, opened) = self.open_stream(owner, peer, stop).await?;
+                    // way. The schedule is measured from the send instant and
+                    // derived in `replication_source::lease`.
+                    use crate::replication_source::lease;
+                    self.renewal_due = Some(sent + lease::backfill_renewal_interval(lease));
+                    let (returned, opened) = self
+                        .open_stream(
+                            owner,
+                            peer,
+                            stop,
+                            Some(lease::backfill_renewal_open_timeout(lease)),
+                        )
+                        .await?;
                     owner = returned;
                     let mut answered = false;
                     if let Opened::Stream(mut renewal) = opened {
-                        let read_deadline = renewal.deadline.min(Instant::now() + lease / 3);
+                        let read_deadline =
+                            Instant::now() + lease::backfill_renewal_answer_timeout(lease);
                         answered = matches!(
                             stop.network(async {
                                 tokio::time::timeout_at(read_deadline, renewal.source.next_item())
@@ -529,15 +562,9 @@ impl FollowerReceiver {
                             Some(Ok(Ok(Some(ReplicationItem::Frame(_)) | None)))
                         );
                     }
-                    let now = Instant::now();
                     if answered && let Some(coord) = self.auto_failover.as_mut() {
-                        coord.record_answered_renewal(now.into());
+                        coord.record_answered_renewal(Instant::now().into());
                     }
-                    // An unanswered renewal is retried sooner, never per slice.
-                    self.renewal_due =
-                        Some(now + if answered { (lease * 2) / 3 } else { lease / 3 });
-                } else {
-                    self.stream = live;
                 }
                 self.owner = Some(owner);
                 publication_attempt.complete();
@@ -575,7 +602,7 @@ impl FollowerReceiver {
         let mut stream = match stream {
             Some(stream) => stream,
             None => {
-                let (returned, opened) = self.open_stream(owner, peer, stop).await?;
+                let (returned, opened) = self.open_stream(owner, peer, stop, None).await?;
                 owner = returned;
                 match opened {
                     Opened::Stream(stream) => stream,
@@ -846,8 +873,18 @@ impl FollowerReceiver {
                 self.reads.publish(view, &[]).map_err(storage)?;
             }
             self.pending_cutover = Some((pending_bytes, source_head));
-            if Instant::now() < stream.deadline {
-                self.stream = Some(stream);
+            match self.renewal_lease() {
+                // The acknowledgement this stream's open carried is the last
+                // one the primary has; renewals are scheduled from it and the
+                // stream, which is not read again, is dropped.
+                Some(lease) => {
+                    self.renewal_due = Some(
+                        stream.opened_at
+                            + crate::replication_source::lease::backfill_renewal_interval(lease),
+                    );
+                }
+                None if Instant::now() < stream.deadline => self.stream = Some(stream),
+                None => {}
             }
             self.owner = Some(owner);
             publication_attempt.complete();
@@ -884,7 +921,9 @@ impl FollowerReceiver {
         owner: Custody<RedbFollowerApplier>,
         peer: &dyn ReplicationSourcePort,
         stop: &mut worker::StopSignal,
+        open_timeout: Option<Duration>,
     ) -> Result<(Custody<RedbFollowerApplier>, Opened), Failure> {
+        let opened_at = Instant::now();
         let lineage = self.lineage;
         let attachment = self.attachment;
         let returned = run_step(owner, move |mut applier, flag| {
@@ -950,11 +989,14 @@ impl FollowerReceiver {
             ));
         }
         let deadline = owner.deadline;
-        let open_deadline = match self.renewal_lease() {
-            Some(lease) => {
-                deadline.min(Instant::now() + ((lease * 2) / 3).max(Duration::from_millis(50)))
-            }
-            None => deadline.min(Instant::now() + Duration::from_secs(30)),
+        let open_deadline = match open_timeout.map(|timeout| opened_at + timeout) {
+            Some(capped) => deadline.min(capped),
+            None => match self.renewal_lease() {
+                Some(lease) => {
+                    deadline.min(Instant::now() + ((lease * 2) / 3).max(Duration::from_millis(50)))
+                }
+                None => deadline.min(Instant::now() + Duration::from_secs(30)),
+            },
         };
         let opened = match stop
             .network(async { tokio::time::timeout_at(open_deadline, peer.open(request)).await })
@@ -962,6 +1004,7 @@ impl FollowerReceiver {
         {
             Some(Ok(Ok(source))) => Opened::Stream(TailStream {
                 source,
+                opened_at,
                 deadline: open_deadline,
                 claim_pending: self.report_pending,
                 frames: 0,

@@ -100,17 +100,26 @@ fn main() -> std::process::ExitCode {
     }
 
     // A follower whose migration backfill makes no progress until released, so
-    // a cutover frame stays pending behind it for as long as a test needs.
+    // a cutover frame stays pending behind it for as long as a test needs. With
+    // `RIFFDB_FOLLOWER_BACKFILL_SLICE_BUSY=<percent>` every held slice also
+    // occupies that share of its time budget, as a slice applying real batches
+    // does.
     if let Some(dir) = std::env::var_os("RIFFDB_FOLLOWER_BACKFILL_HOLD_DIR").map(PathBuf::from) {
+        let busy_percent: Option<u32> = std::env::var("RIFFDB_FOLLOWER_BACKFILL_SLICE_BUSY")
+            .ok()
+            .map(|percent| percent.parse().expect("busy slice percentage"));
         let held_once = AtomicBool::new(false);
         let pending_once = AtomicBool::new(false);
         assert!(install_follower_backfill_probe(move |point| match point {
-            FollowerBackfillTestPoint::BackfillSlice => {
+            FollowerBackfillTestPoint::BackfillSlice { budget } => {
                 if dir.join("release.FollowerBackfill").exists() {
                     return false;
                 }
                 if !held_once.swap(true, Ordering::AcqRel) {
                     write_marker(&dir, "reached.FollowerBackfillHeld");
+                }
+                if let Some(percent) = busy_percent {
+                    thread::sleep(budget * percent / 100);
                 }
                 true
             }
