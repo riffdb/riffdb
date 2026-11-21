@@ -84,7 +84,8 @@ daemon that does not report readiness within `RIFFDB_UPGRADE_READY_TIMEOUT_SECS`
 seconds) is stopped, with `SIGKILL` if it ignores `SIGTERM`, before the predecessor is
 restarted; a restarted predecessor that is slow to report readiness is left running. If the
 predecessor cannot be restarted, the script removes `riffdbd.pid` and reports that `riffdbd` is
-not running.
+not running. Both timeout variables must be whole seconds from `1` to `99999` without leading
+zeros; any other set value, including an empty one, is rejected before anything is changed.
 
 ### Single-Node Online Epoch Upgrade (`riffdb storage upgrade --online`)
 

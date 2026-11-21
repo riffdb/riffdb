@@ -159,6 +159,29 @@ if [[ -f "$client_toml" ]]; then
     client_args+=(--config "$client_toml")
 fi
 
+# Seconds from an environment override, else the default when the variable is
+# unset. A set value must be a base-10 integer from 1 to 99999 with no leading
+# zero; anything else (empty, zero, non-numeric) is an error, never a silent
+# fallback to the default.
+timeout_seconds() {
+    local name="$1"
+    local default="$2"
+    if [[ -z "${!name+set}" ]]; then
+        printf '%s\n' "$default"
+        return 0
+    fi
+    local value="${!name}"
+    if [[ ! "$value" =~ ^[1-9][0-9]{0,4}$ ]]; then
+        printf 'riffdb source upgrade: %s must be a whole number of seconds from 1 to 99999 without leading zeros (got "%s"); nothing was changed\n' \
+            "$name" "$value" >&2
+        return 1
+    fi
+    printf '%s\n' "$((10#$value))"
+}
+
+stop_timeout_secs="$(timeout_seconds RIFFDB_UPGRADE_STOP_TIMEOUT_SECS 60)" || exit 2
+ready_timeout_secs="$(timeout_seconds RIFFDB_UPGRADE_READY_TIMEOUT_SECS 30)" || exit 2
+
 pid_is_live() {
     local pid="$1"
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
@@ -424,25 +447,11 @@ install_binaries_into() {
     }
 }
 
-# Seconds from a positive-integer environment override, else the default.
-bounded_seconds() {
-    local value="$1"
-    local default="$2"
-    if [[ "$value" =~ ^[0-9]+$ ]] && ((value >= 1)); then
-        printf '%s\n' "$value"
-    else
-        printf '%s\n' "$default"
-    fi
-}
-
-stop_timeout_secs="$(bounded_seconds "${RIFFDB_UPGRADE_STOP_TIMEOUT_SECS:-}" 60)"
-ready_timeout_secs="$(bounded_seconds "${RIFFDB_UPGRADE_READY_TIMEOUT_SECS:-}" 30)"
-
 # Waits up to the stop timeout for PID to exit. Never signals.
 wait_for_pid_exit() {
     local pid="$1"
     local i
-    for ((i = 0; i < stop_timeout_secs * 20; i++)); do
+    for ((i = 0; i < 10#$stop_timeout_secs * 20; i++)); do
         if ! pid_is_live "$pid"; then
             return 0
         fi
@@ -495,7 +504,7 @@ start_config_root_daemon() {
     fsync_path "$cfg_dir" 0
     started_pid="$new_pid"
     local i
-    for ((i = 0; i < ready_timeout_secs * 20; i++)); do
+    for ((i = 0; i < 10#$ready_timeout_secs * 20; i++)); do
         if [[ -f "$stdout_log" ]] && tail -c "+$((start_offset + 1))" "$stdout_log" 2>/dev/null | grep -q '^riffdbd-ready-v1	'; then
             return 0
         fi
@@ -571,7 +580,7 @@ if [[ "$scope" == "config_root" ]]; then
                 # never sent SIGKILL.
                 if ! wait_for_pid_exit "$running_pid" \
                     && pid_matches_riffdbd "$running_pid" "$server_toml"; then
-                    fail "predecessor riffdbd ($running_pid) did not stop within $((stop_timeout_secs * 2))s of SIGTERM; rolled back binaries; the predecessor is still running and was not killed, but it has received SIGTERM and may still exit: check it before retrying"
+                    fail "predecessor riffdbd ($running_pid) did not stop within $((10#$stop_timeout_secs * 2))s of SIGTERM; rolled back binaries; the predecessor is still running and was not killed, but it has received SIGTERM and may still exit: check it before retrying"
                 fi
                 restart_predecessor_after_rollback "predecessor riffdbd ($running_pid) exited only after the ${stop_timeout_secs}s stop timeout"
             fi

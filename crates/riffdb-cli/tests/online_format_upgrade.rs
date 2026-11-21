@@ -2704,20 +2704,33 @@ log start
     const GRACEFUL: &str = "trap 'log term; exit 0' TERM\nready\npark\n";
     /// Ignores SIGTERM and keeps serving.
     const IGNORES_TERM: &str = "trap 'log term-ignored' TERM\nready\npark\n";
-    /// Starts shutting down on SIGTERM but only exits once the script has rolled the
-    /// binaries back, i.e. after the stop timeout has already expired.
-    const EXITS_AFTER_ROLLBACK: &str = r#"bin_dir="$(dirname "$0")"
-finish_after_rollback() {
+    /// Starts shutting down on SIGTERM but only exits when `SLEEP_RELEASES_AFTER_ROLLBACK`
+    /// releases it, i.e. after the stop timeout has expired and the binaries are restored.
+    const EXITS_AFTER_ROLLBACK: &str = r#"exec 7<>"$state/slow.alive"
+finish_when_released() {
     log term
-    while compgen -G "$bin_dir/.riffdbd.prev.*" >/dev/null; do
-        read -r -t 0.02 _ <&3 || :
-    done
+    : >"$state/term-seen"
+    read -r _ <"$state/slow.release"
     log exit
     exit 0
 }
-trap finish_after_rollback TERM
+trap finish_when_released TERM
 ready
 park
+"#;
+    /// Stands in for `sleep` on the script's `PATH`. The script's stop windows count
+    /// `sleep` calls, so this makes the slow shutdown independent of wall-clock time:
+    /// the first `sleep` after the rollback releases the predecessor and returns only
+    /// once that process has exited (end-of-file on a FIFO it alone holds open).
+    const SLEEP_RELEASES_AFTER_ROLLBACK: &str = r#"#!/usr/bin/env bash
+state="$F68_STATE"
+if [[ -e "$state/term-seen" && ! -e "$state/released" ]] \
+    && ! compgen -G "$F68_BIN_DIR/.riffdbd.prev.*" >/dev/null; then
+    : >"$state/released"
+    echo go >"$state/slow.release"
+    read -r _ <"$state/slow.alive" || :
+fi
+exec "$F68_REAL_SLEEP" "$@"
 "#;
     /// The first instance turns into a process that is not riffdbd when the candidate
     /// CLI asks, modelling a recycled pid. Later instances serve normally.
@@ -2831,7 +2844,14 @@ printf '{"result":{"strategy":"compatible_restart"}}\n'
             fs::write(state_dir.join("bystander.sh"), BYSTANDER)?;
             fs::write(state_dir.join("events"), b"")?;
 
-            for fifo in ["lifeline", "morph.req", "morph.ack"] {
+            fs::create_dir_all(state_dir.join("tools"))?;
+            for fifo in [
+                "lifeline",
+                "morph.req",
+                "morph.ack",
+                "slow.release",
+                "slow.alive",
+            ] {
                 let made = Command::new("mkfifo").arg(state_dir.join(fifo)).status()?;
                 if !made.success() {
                     return Err(err(format!("mkfifo {fifo} failed")));
@@ -2887,9 +2907,19 @@ printf '{"result":{"strategy":"compatible_restart"}}\n'
 
         fn run_upgrade(&self, extra_env: &[(&str, &str)]) -> TestResult<Output> {
             let mut command = Command::new(workspace_root().join("scripts/release-source-upgrade"));
+            let search_path = std::env::var_os("PATH").ok_or_else(|| err("PATH is not set"))?;
+            let real_sleep = std::env::split_paths(&search_path)
+                .map(|dir| dir.join("sleep"))
+                .find(|candidate| candidate.is_file())
+                .ok_or_else(|| err("sleep not found on PATH"))?;
+            let mut tool_path = vec![self.state_dir.join("tools")];
+            tool_path.extend(std::env::split_paths(&search_path));
             command
                 .current_dir(workspace_root())
+                .env("PATH", std::env::join_paths(tool_path)?)
                 .env("F68_STATE", &self.state_dir)
+                .env("F68_BIN_DIR", &self.bin_dir)
+                .env("F68_REAL_SLEEP", real_sleep)
                 .env("RIFFDB_UPGRADE_STOP_TIMEOUT_SECS", "1")
                 .args([
                     "upgrade",
@@ -3047,8 +3077,16 @@ printf '{"result":{"strategy":"compatible_restart"}}\n'
         // Stop timeout, predecessor finishes shutting down just after the rollback:
         // the service must not be left down behind a stale pid file.
         let mut slow = Fixture::new(EXITS_AFTER_ROLLBACK, &healthy_candidate, CANDIDATE_CLI)?;
+        write_exec(
+            &slow.state_dir.join("tools/sleep"),
+            SLEEP_RELEASES_AFTER_ROLLBACK,
+        )?;
         let original = slow.start_predecessor()?;
         let out = slow.run_upgrade(&[])?;
+        assert!(
+            slow.state_dir.join("released").is_file(),
+            "the predecessor must have been released only after the rollback"
+        );
         let stderr = stderr_text(&out);
         assert!(!out.status.success(), "stop timeout must fail: {stderr}");
         assert_eq!(
@@ -3152,6 +3190,37 @@ printf '{"result":{"strategy":"compatible_restart"}}\n'
         );
         assert_ne!(running[0], original);
         assert_eq!(fixture.pid_file_pid()?, running[0], "{stderr}");
+        Ok(())
+    }
+
+    // req: AFC-014, REC-001
+    #[test]
+    fn f68_release_source_upgrade_rejects_malformed_timeout_overrides() -> TestResult<()> {
+        let healthy_candidate = daemon_double(CANDIDATE_MARKER, "candidate", GRACEFUL);
+        for variable in [
+            "RIFFDB_UPGRADE_STOP_TIMEOUT_SECS",
+            "RIFFDB_UPGRADE_READY_TIMEOUT_SECS",
+        ] {
+            for value in ["", "0", "abc", "010", "1.5", "-1", " 5"] {
+                let fixture = Fixture::new(GRACEFUL, &healthy_candidate, CANDIDATE_CLI)?;
+                let out = fixture.run_upgrade(&[(variable, value)])?;
+                let stderr = stderr_text(&out);
+                assert!(
+                    !out.status.success(),
+                    "{variable}={value:?} must be rejected: {stderr}"
+                );
+                assert!(
+                    stderr.contains(variable),
+                    "the error must name {variable} for value {value:?}: {stderr}"
+                );
+                assert!(
+                    fixture.installed_daemon_is_predecessor()?
+                        && fixture.no_staged_binaries_remain()?
+                        && fixture.events()?.is_empty(),
+                    "{variable}={value:?} must be rejected before anything is installed or started: {stderr}"
+                );
+            }
+        }
         Ok(())
     }
 
