@@ -1200,6 +1200,23 @@ pub trait StructuralEvidenceSession: Sized {
         bundle_hash: ContractBundleHash,
     ) -> Result<Option<HistoricalBundleEvidence>, StorageError>;
 
+    /// Reads the canonical bytes of one retained contract migration bundle
+    /// inside the immutable startup view.
+    ///
+    /// Catalog validation uses this to re-check that a migrated edge's
+    /// retained migration acknowledges the role and row-policy changes the
+    /// edge makes. The read is cursor-neutral and grants no authority. `None`
+    /// means the migration was not retained; a session that holds no
+    /// migration bundles keeps this default, and an edge that needs one then
+    /// fails closed.
+    fn read_historical_migration_bundle(
+        &mut self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let _ = migration;
+        Ok(None)
+    }
+
     /// Reads one exact authoritative entity inside the immutable startup view.
     ///
     /// Catalog validation uses this only to prove reciprocal declared unique

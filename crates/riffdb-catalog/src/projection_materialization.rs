@@ -385,7 +385,6 @@ fn validate_complete_payload(
 #[cfg(test)]
 mod bootstrap_replay_tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     // req: REP-002, REP-003
     #[test]
@@ -402,7 +401,8 @@ mod bootstrap_replay_tests {
         .unwrap();
         let proof = LineageMaterializationProof::from_historical_bundles(
             vec![first.clone(), second.clone()],
-            &BTreeSet::new(),
+            &std::collections::BTreeMap::new(),
+            &mut &std::collections::BTreeMap::new(),
         )
         .unwrap();
         for bundle in [&first, &second] {

@@ -11,7 +11,7 @@ use riffdb_contract_ir::{
 use riffdb_storage_api::{ActiveCatalogPointerV1, CatalogRepository, DurableKeySchemaBindingV1};
 use riffdb_types::{
     ContractBundleHash, ContractLineage, ContractVersion, EntityTypeId, EventTypeId, FieldId,
-    MAX_CONTRACT_LINEAGE_BYTES,
+    MAX_CONTRACT_LINEAGE_BYTES, MigrationBundleHash,
 };
 
 use crate::{CatalogError, CatalogErrorKind, ValidatedContractBundle};
@@ -63,6 +63,30 @@ impl RecordOwnerV1 {
             Self::Entity(id) => id.get(),
             Self::Event(id) => id.get(),
         }
+    }
+}
+
+/// The migrated edges a stored history records, as `(parent, candidate)`, each
+/// with the migration bundle its permanent record names.
+pub(crate) type HistoricalMigrationEdges =
+    BTreeMap<(ContractBundleHash, ContractBundleHash), MigrationBundleHash>;
+
+/// The retained migration bundles of the store whose history is validated.
+pub(crate) trait RetainedMigrationSource {
+    /// Canonical bytes of one retained migration bundle, or `None` when the
+    /// store does not retain it.
+    fn read_retained_migration(
+        &mut self,
+        migration: MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, CatalogError>;
+}
+
+impl RetainedMigrationSource for &BTreeMap<MigrationBundleHash, Vec<u8>> {
+    fn read_retained_migration(
+        &mut self,
+        migration: MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, CatalogError> {
+        Ok(self.get(&migration).cloned())
     }
 }
 
@@ -150,18 +174,20 @@ impl LineageMaterializationProof {
         Self::materialize_forward_bundles(bundles, &migrated_transitions)
     }
 
-    /// Validates a lineage from bundles and the exact set of migrated edges.
+    /// Validates a lineage from bundles and the exact set of migrated edges,
+    /// each with the migration bundle its permanent record names.
     ///
-    /// A V27 migrated edge is held to the same report check as in
-    /// `load_active`: its stored role and row-policy findings must be the
-    /// recomputed ones. The acknowledgement check is not repeated here. This
-    /// constructor receives edge identities only, not the retained migration
-    /// bundles, and its callers validate history or a parent lineage whose
-    /// edges were each admitted with their acknowledgements and are re-read
-    /// with them when the active catalog loads.
+    /// A V27 migrated edge is held to the same checks as in `load_active`:
+    /// its stored role and row-policy findings must be the recomputed ones,
+    /// and the retained migration must acknowledge each of those changes.
+    /// `retained` supplies a retained migration bundle's canonical bytes; it
+    /// is read only for an edge that changes a role or row policy, and an
+    /// edge whose migration it cannot supply fails closed.
+    /// Edges stored below V27 need no acknowledgement evidence.
     pub(crate) fn from_historical_bundles(
         bundles: Vec<ValidatedContractBundle>,
-        migration_edges: &BTreeSet<(ContractBundleHash, ContractBundleHash)>,
+        migration_edges: &HistoricalMigrationEdges,
+        retained: &mut impl RetainedMigrationSource,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, CatalogError> {
         let mut used_edges = BTreeSet::new();
         let mut migrated_transitions = vec![false; bundles.len()];
@@ -169,15 +195,23 @@ impl LineageMaterializationProof {
             let parent = &pair[0];
             let candidate = &pair[1];
             let edge = (parent.bundle_hash(), candidate.bundle_hash());
-            if migration_edges.contains(&edge) {
+            if let Some(migration) = migration_edges.get(&edge) {
                 validate_forward_edge(parent, candidate, true)?;
+                crate::deployment::validate_retained_migration_acknowledgements(
+                    parent,
+                    candidate,
+                    *migration,
+                    |migration| retained.read_retained_migration(migration),
+                )?;
                 used_edges.insert(edge);
                 migrated_transitions[idx + 1] = true;
                 continue;
             }
             validate_forward_edge(parent, candidate, false)?;
         }
-        if used_edges != *migration_edges {
+        // Every used edge is a recorded one, so equal counts mean the two
+        // sets are equal: no recorded edge may be left unused.
+        if used_edges.len() != migration_edges.len() {
             return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));
         }
         Self::materialize_forward_bundles(bundles, &migrated_transitions)
@@ -1041,25 +1075,38 @@ contract LineageProof version {version} {{
             CatalogErrorKind::ActiveCatalogMismatch
         );
         assert_eq!(
-            LineageMaterializationProof::from_historical_bundles(lineage.clone(), &BTreeSet::new())
-                .expect_err("breaking history needs permanent migration authority")
-                .kind(),
+            LineageMaterializationProof::from_historical_bundles(
+                lineage.clone(),
+                &BTreeMap::new(),
+                &mut &BTreeMap::new(),
+            )
+            .expect_err("breaking history needs permanent migration authority")
+            .kind(),
             CatalogErrorKind::ActiveCatalogMismatch
         );
 
-        let exact = BTreeSet::from([(parent.bundle_hash(), candidate.bundle_hash())]);
-        let proof = LineageMaterializationProof::from_historical_bundles(lineage, &exact)
-            .expect("exact migrated edge");
+        let migration = MigrationBundleHash::from_bytes([0x4d; 32]);
+        let exact = BTreeMap::from([((parent.bundle_hash(), candidate.bundle_hash()), migration)]);
+        let proof = LineageMaterializationProof::from_historical_bundles(
+            lineage,
+            &exact,
+            &mut &BTreeMap::new(),
+        )
+        .expect("exact migrated edge");
         assert_eq!(proof.bundle_count(), 2);
 
-        let unrelated = BTreeSet::from([(
-            parent.bundle_hash(),
-            ContractBundleHash::from_bytes([0x55; 32]),
+        let unrelated = BTreeMap::from([(
+            (
+                parent.bundle_hash(),
+                ContractBundleHash::from_bytes([0x55; 32]),
+            ),
+            migration,
         )]);
         assert_eq!(
             LineageMaterializationProof::from_historical_bundles(
                 vec![parent, candidate],
                 &unrelated,
+                &mut &BTreeMap::new(),
             )
             .expect_err("another candidate hash cannot authorize the edge")
             .kind(),

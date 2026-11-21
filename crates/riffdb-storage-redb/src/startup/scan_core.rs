@@ -420,6 +420,29 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         Ok(page)
     }
 
+    /// One retained migration bundle from the same immutable view the
+    /// historical evidence is read from.
+    pub(super) fn read_historical_migration_bundle(
+        &mut self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.ensure_historical_read()?;
+        let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
+        let migrations = transaction
+            .open_table(CONTRACT_MIGRATIONS)
+            .map_err(table_error)?;
+        let key = keys::encode_contract_migration_bundle_key(migration);
+        let Some(value) = migrations
+            .get(key.as_slice())
+            .map_err(precommit_storage_error)?
+        else {
+            return Ok(None);
+        };
+        keys::decode_contract_migration_bundle_value(migration, value.value())
+            .map(Some)
+            .map_err(|_| corrupt())
+    }
+
     pub(super) fn read_historical_bundle(
         &mut self,
         lineage: &ContractLineage,

@@ -437,17 +437,29 @@ impl ValidatedMigrationPlan {
 
     /// Revalidates an exact parent lineage with recorded prior migration edges
     /// and canonical migration bundle bytes.
+    ///
+    /// `migration_edges` maps each prior migrated `(parent, candidate)` edge
+    /// to the migration bundle its permanent record names, and
+    /// `retained_migrations` holds the canonical bytes of the migration
+    /// bundles the store retains. A prior edge at bundle format V27 or later
+    /// that changes a role or row policy must find its migration there and
+    /// that migration must acknowledge each change; otherwise the lineage is
+    /// refused.
     pub fn from_lineage_artifact_bytes_with_migrations(
         parent_lineage: Vec<ValidatedContractBundle>,
-        migration_edges: &BTreeSet<(ContractBundleHash, ContractBundleHash)>,
+        migration_edges: &BTreeMap<(ContractBundleHash, ContractBundleHash), MigrationBundleHash>,
+        retained_migrations: &BTreeMap<MigrationBundleHash, Vec<u8>>,
         candidate: ValidatedContractBundle,
         migration_bytes: &[u8],
     ) -> Result<Self, MigrationFinding> {
         let migration = MigrationBundleV1::decode(migration_bytes)
             .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
-        let proof =
-            LineageMaterializationProof::from_historical_bundles(parent_lineage, migration_edges)
-                .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
+        let proof = LineageMaterializationProof::from_historical_bundles(
+            parent_lineage,
+            migration_edges,
+            &mut &*retained_migrations,
+        )
+        .map_err(|_| MigrationFinding::new(migration_finding_code::ARTIFACT_MISMATCH))?;
         let parent = proof.terminal().clone();
         Self::from_artifacts_with_lineage(parent, Some(proof), candidate, migration)
     }

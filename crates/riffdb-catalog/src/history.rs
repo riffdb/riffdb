@@ -8,7 +8,7 @@ pub use read_only::{
     ValidatedReadOnlyCatalogHistoryV1, validate_catalog_history_read_only_v1,
 };
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::marker::PhantomData;
@@ -949,7 +949,7 @@ struct HistoricalValidationState {
     active: Option<ValidatedContractBundle>,
     terminal_bundle: Option<ValidatedContractBundle>,
     lineage_bundles: Vec<ValidatedContractBundle>,
-    migration_edges: BTreeSet<(ContractBundleHash, ContractBundleHash)>,
+    migration_edges: crate::lineage::HistoricalMigrationEdges,
     lineage_budget: LineageBudget,
     lineage_proof: Option<riffdb_types::OwnedCapacitySharedV1<LineageMaterializationProof>>,
     loaded_bundles: BTreeMap<HistoricalBindingRef, ValidatedContractBundle>,
@@ -1113,7 +1113,12 @@ fn validate_historical_item<S: ReadOnlyCatalogHistoryEvidenceV1>(
             }
             let artifacts = edge.retirement().artifacts();
             let pair = (artifacts.parent(), artifacts.candidate());
-            if edge.migration().artifacts() != artifacts || !state.migration_edges.insert(pair) {
+            if edge.migration().artifacts() != artifacts
+                || state
+                    .migration_edges
+                    .insert(pair, artifacts.migration())
+                    .is_some()
+            {
                 return Err(CatalogError::new(
                     CatalogErrorKind::InvalidHistoricalEvidence,
                 ));
@@ -1121,6 +1126,7 @@ fn validate_historical_item<S: ReadOnlyCatalogHistoryEvidenceV1>(
         }
         HistoricalSemanticEvidence::PlanReference(reference) => {
             let proof = ensure_lineage_proof(
+                session,
                 &state.lineage_bundles,
                 &state.migration_edges,
                 &mut state.lineage_proof,
@@ -1151,6 +1157,7 @@ fn validate_historical_item<S: ReadOnlyCatalogHistoryEvidenceV1>(
                     )?
                     .clone();
                     let proof = ensure_lineage_proof(
+                        session,
                         &state.lineage_bundles,
                         &state.migration_edges,
                         &mut state.lineage_proof,
@@ -1170,6 +1177,7 @@ fn validate_historical_item<S: ReadOnlyCatalogHistoryEvidenceV1>(
         }
         HistoricalSemanticEvidence::PersistedKey(evidence) => {
             let proof = ensure_lineage_proof(
+                session,
                 &state.lineage_bundles,
                 &state.migration_edges,
                 &mut state.lineage_proof,
@@ -1178,6 +1186,7 @@ fn validate_historical_item<S: ReadOnlyCatalogHistoryEvidenceV1>(
         }
         HistoricalSemanticEvidence::IndexMigrationRow(evidence) => {
             let proof = ensure_lineage_proof(
+                session,
                 &state.lineage_bundles,
                 &state.migration_edges,
                 &mut state.lineage_proof,
@@ -1704,20 +1713,45 @@ fn push_unique_prefix_component(
         .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))
 }
 
-fn ensure_lineage_proof<'a>(
+fn ensure_lineage_proof<'a, S: ReadOnlyCatalogHistoryEvidenceV1>(
+    session: &mut S,
     bundles: &[ValidatedContractBundle],
-    migration_edges: &BTreeSet<(ContractBundleHash, ContractBundleHash)>,
+    migration_edges: &crate::lineage::HistoricalMigrationEdges,
     proof: &'a mut Option<riffdb_types::OwnedCapacitySharedV1<LineageMaterializationProof>>,
 ) -> Result<&'a riffdb_types::OwnedCapacitySharedV1<LineageMaterializationProof>, CatalogError> {
     if proof.is_none() {
-        let checked =
-            LineageMaterializationProof::from_historical_bundles(bundles.to_vec(), migration_edges)
-                .map_err(map_history_lineage_error)?;
+        // A migrated edge's acknowledgements are re-checked against the
+        // migration this same immutable view retains. A storage failure
+        // reading it stays a storage failure; any other refusal is invalid
+        // historical evidence.
+        let checked = LineageMaterializationProof::from_historical_bundles(
+            bundles.to_vec(),
+            migration_edges,
+            &mut RetainedHistoryMigrations(session),
+        )
+        .map_err(|error| match error.kind() {
+            CatalogErrorKind::Storage => error,
+            _ => map_history_lineage_error(error),
+        })?;
         *proof = Some(checked);
     }
     proof
         .as_ref()
         .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))
+}
+
+/// The migration bundles retained in the immutable view under validation.
+struct RetainedHistoryMigrations<'a, S>(&'a mut S);
+
+impl<S: ReadOnlyCatalogHistoryEvidenceV1> crate::lineage::RetainedMigrationSource
+    for RetainedHistoryMigrations<'_, S>
+{
+    fn read_retained_migration(
+        &mut self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, CatalogError> {
+        Ok(self.0.read_historical_migration_bundle(migration)?)
+    }
 }
 
 fn map_history_lineage_error(_error: CatalogError) -> CatalogError {

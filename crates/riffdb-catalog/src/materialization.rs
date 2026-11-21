@@ -1903,12 +1903,20 @@ contract SnapshotMaterialization version {version} {{
         .unwrap();
         // The history driver validates durable migration evidence before this
         // bounded proof constructor; supply its exact edge in this unit fixture.
-        let edges = [(parent.bundle_hash(), indexed.bundle_hash())]
-            .into_iter()
-            .collect();
+        let edges = [(
+            (parent.bundle_hash(), indexed.bundle_hash()),
+            riffdb_types::MigrationBundleHash::from_bytes([0x4d; 32]),
+        )]
+        .into_iter()
+        .collect();
         let raw = record(&bundles[0], entity_type(&bundles[0]), 1, 1, false, 7, None);
         bundles.push(indexed.clone());
-        let proof = LineageMaterializationProof::from_historical_bundles(bundles, &edges).unwrap();
+        let proof = LineageMaterializationProof::from_historical_bundles(
+            bundles,
+            &edges,
+            &mut &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
         let command = &indexed.bundle().commands()[0];
         let reference = ExecutablePlanRef::new(
             indexed.lineage().clone(),

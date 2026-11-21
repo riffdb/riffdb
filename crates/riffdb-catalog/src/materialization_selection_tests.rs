@@ -22,12 +22,16 @@ fn selection_reconstructs_migrated_logical_null_without_changing_raw_dependency_
         compile_contract_successor(&third_source, second.bundle()).unwrap(),
     )
     .unwrap();
-    let edges = [(second.bundle_hash(), third.bundle_hash())]
-        .into_iter()
-        .collect();
+    let edges = [(
+        (second.bundle_hash(), third.bundle_hash()),
+        riffdb_types::MigrationBundleHash::from_bytes([0x4d; 32]),
+    )]
+    .into_iter()
+    .collect();
     let proof = LineageMaterializationProof::from_historical_bundles(
         vec![first.clone(), second, third.clone()],
         &edges,
+        &mut &std::collections::BTreeMap::new(),
     )
     .unwrap();
     let plan = &third.bundle().commands()[0];

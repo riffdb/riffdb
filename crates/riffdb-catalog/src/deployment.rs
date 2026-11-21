@@ -307,6 +307,23 @@ pub(crate) fn validate_stored_migration_acknowledgements<R: CatalogRepository>(
     candidate: &ValidatedContractBundle,
     migration: riffdb_types::MigrationBundleHash,
 ) -> Result<(), CatalogError> {
+    validate_retained_migration_acknowledgements(parent, candidate, migration, |migration| {
+        Ok(repository.read_contract_migration_bundle(migration)?)
+    })
+}
+
+/// The acknowledgement check of
+/// [`validate_stored_migration_acknowledgements`] over any source of retained
+/// migration bundles. `read_retained` is called at most once, and only for an
+/// edge that needs evidence.
+pub(crate) fn validate_retained_migration_acknowledgements(
+    parent: &ValidatedContractBundle,
+    candidate: &ValidatedContractBundle,
+    migration: riffdb_types::MigrationBundleHash,
+    read_retained: impl FnOnce(
+        riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, CatalogError>,
+) -> Result<(), CatalogError> {
     if candidate.bundle().format_version() < riffdb_contract_ir::BUNDLE_FORMAT_VERSION_V27 {
         return Ok(());
     }
@@ -323,9 +340,7 @@ pub(crate) fn validate_stored_migration_acknowledgements<R: CatalogRepository>(
         return Ok(());
     }
     let unacknowledged = || CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch);
-    let bytes = repository
-        .read_contract_migration_bundle(migration)?
-        .ok_or_else(unacknowledged)?;
+    let bytes = read_retained(migration)?.ok_or_else(unacknowledged)?;
     let retained =
         riffdb_contract_ir::MigrationBundleV1::decode(&bytes).map_err(|_| unacknowledged())?;
     if retained.bundle_hash() != migration

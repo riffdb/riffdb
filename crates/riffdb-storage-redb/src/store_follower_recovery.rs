@@ -156,6 +156,13 @@ impl StructuralEvidenceSession for RedbFollowerRecoveryCatalogSession {
         self.check_cancel()?;
         self.session.read_historical_bundle(lineage, version, hash)
     }
+    fn read_historical_migration_bundle(
+        &mut self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.check_cancel()?;
+        self.session.read_historical_migration_bundle(migration)
+    }
     fn read_integrity_entity(
         &mut self,
         target: &EntityTarget,

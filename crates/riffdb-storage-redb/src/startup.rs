@@ -519,6 +519,13 @@ impl<F: FnMut() -> bool> StructuralEvidenceSession for ScrubCatalogView<'_, F> {
             .read_historical_bundle(lineage, contract_version, bundle_hash)
     }
 
+    fn read_historical_migration_bundle(
+        &mut self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.session.read_historical_migration_bundle(migration)
+    }
+
     fn read_integrity_entity(
         &mut self,
         target: &riffdb_storage_api::EntityTarget,
@@ -1643,6 +1650,13 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
         hash: ContractBundleHash,
     ) -> Result<Option<HistoricalBundleEvidence>, StorageError> {
         self.scan.read_historical_bundle(lineage, version, hash)
+    }
+
+    fn read_historical_migration_bundle(
+        &mut self,
+        migration: riffdb_types::MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.scan.read_historical_migration_bundle(migration)
     }
 
     fn read_integrity_entity(
@@ -7531,12 +7545,15 @@ fn load_entity_migration_evidence(
                                 && prior_parent.contract_version() < parent.contract_version()
                         })
                 })
-                .map(|prior| (prior.parent, prior.candidate))
-                .collect::<std::collections::BTreeSet<_>>();
+                .map(|prior| ((prior.parent, prior.candidate), prior.migration))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            // A prior V27 edge is re-checked against its retained migration;
+            // one whose migration this store no longer holds is refused.
             if let Ok(plan) =
                 riffdb_catalog::ValidatedMigrationPlan::from_lineage_artifact_bytes_with_migrations(
                     parent_lineage,
                     &prior_migration_edges,
+                    &migration_bundles,
                     candidate.clone(),
                     migration_bytes,
                 )

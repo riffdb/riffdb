@@ -15,8 +15,9 @@
 use std::collections::BTreeMap;
 
 use riffdb_catalog::{
-    ActiveCatalogSnapshot, CatalogErrorKind, ValidatedContractBundle, ValidatedMigrationPlan,
-    prepare_catalog_activation,
+    ActiveCatalogSnapshot, CatalogErrorKind, ReadOnlyCatalogHistoryEvidenceV1,
+    ReadOnlyCatalogHistoryOutcomeV1, ValidatedContractBundle, ValidatedMigrationPlan,
+    prepare_catalog_activation, validate_catalog_history_read_only_v1,
 };
 use riffdb_contract_compiler::{
     compile_contract_migration_successor, compile_contract_source, compile_contract_successor,
@@ -29,9 +30,11 @@ use riffdb_contract_ir::{
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, AuditPrincipalV1, BackupIntegrityChecksumV1, CatalogRepository,
     ContractMigrationArtifactFileV1, ContractMigrationArtifactsV1,
-    ContractMigrationOperationArtifactsV1, StorageError, StoredContractBundleV1,
-    StoredContractMigrationEdgeV1, StoredContractMigrationRecordV1,
-    StoredContractWriteRetirementV1,
+    ContractMigrationOperationArtifactsV1, EvidencePageLimit, HistoricalActiveCatalogEvidence,
+    HistoricalBundleBytes, HistoricalBundleEvidence, HistoricalEvidenceCursor,
+    HistoricalEvidenceEnd, HistoricalEvidencePage, HistoricalSemanticEvidence, OpenSessionId,
+    StorageError, StorageErrorKind, StoredContractBundleV1, StoredContractMigrationEdgeV1,
+    StoredContractMigrationRecordV1, StoredContractWriteRetirementV1,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, BackupNameV1, CapabilityId, ContractBundleHash,
@@ -691,4 +694,287 @@ fn a_migrated_edge_stored_below_v27_loads_without_acknowledgement_evidence() {
         .with_edge(&parent, &stored_before_cutoff, migration.bundle_hash())
         .load()
         .expect("a pre-cutoff migrated edge keeps loading");
+}
+
+/// The stored history of a two-bundle lineage with one recorded migrated
+/// edge, as startup history validation reads it: bundles, the edge, then the
+/// active catalog, with the migration bundles the store retains.
+struct History {
+    database_id: DatabaseId,
+    open_session_id: OpenSessionId,
+    page: Option<Vec<HistoricalSemanticEvidence>>,
+    bundles: Vec<HistoricalBundleEvidence>,
+    migrations: BTreeMap<MigrationBundleHash, Vec<u8>>,
+    migration_reads: usize,
+}
+
+struct HistoryEnd(HistoricalEvidenceCursor);
+
+impl HistoricalEvidenceEnd for HistoryEnd {
+    fn cursor(&self) -> HistoricalEvidenceCursor {
+        self.0
+    }
+}
+
+impl History {
+    fn chain(
+        parent: &ContractBundle,
+        successor: &ContractBundle,
+        migration: MigrationBundleHash,
+    ) -> Self {
+        let bundle = |bundle: &ContractBundle| {
+            let checked = checked(bundle);
+            HistoricalBundleEvidence::new(
+                checked.lineage().clone(),
+                checked.contract_version(),
+                checked.bundle_hash(),
+                HistoricalBundleBytes::new(bundle.canonical_bytes().to_vec()).expect("bytes"),
+            )
+        };
+        let bundles = vec![bundle(parent), bundle(successor)];
+        let active = checked(successor);
+        Self {
+            database_id: DatabaseId::from_unix_milliseconds_and_random(1, [1; 10])
+                .expect("database id"),
+            open_session_id: OpenSessionId::new(7).expect("session"),
+            page: Some(vec![
+                HistoricalSemanticEvidence::Bundle(bundles[0].clone()),
+                HistoricalSemanticEvidence::Bundle(bundles[1].clone()),
+                HistoricalSemanticEvidence::ContractMigrationEdge(Box::new(migration_edge(
+                    parent.bundle_hash(),
+                    successor.bundle_hash(),
+                    migration,
+                ))),
+                HistoricalSemanticEvidence::ActiveCatalog(Some(
+                    HistoricalActiveCatalogEvidence::new(
+                        active.lineage().clone(),
+                        active.contract_version(),
+                        active.bundle_hash(),
+                    ),
+                )),
+            ]),
+            bundles,
+            migrations: BTreeMap::new(),
+            migration_reads: 0,
+        }
+    }
+
+    fn retaining(mut self, migration: &MigrationBundleV1) -> Self {
+        self.migrations.insert(
+            migration.bundle_hash(),
+            migration.canonical_bytes().to_vec(),
+        );
+        self
+    }
+
+    /// Validates the history; `Ok` carries how often a migration was read.
+    fn validate(mut self) -> Result<usize, CatalogErrorKind> {
+        let validation =
+            validate_catalog_history_read_only_v1(&mut self).map_err(|error| error.kind())?;
+        let (outcome, _) = validation.into_parts();
+        assert!(matches!(outcome, ReadOnlyCatalogHistoryOutcomeV1::Ready(_)));
+        Ok(self.migration_reads)
+    }
+}
+
+impl ReadOnlyCatalogHistoryEvidenceV1 for History {
+    type HistoricalEnd = HistoryEnd;
+
+    fn database_id(&self) -> DatabaseId {
+        self.database_id
+    }
+    fn open_session_id(&self) -> OpenSessionId {
+        self.open_session_id
+    }
+    fn read_historical_evidence(
+        &mut self,
+        cursor: HistoricalEvidenceCursor,
+        _limit: EvidencePageLimit,
+    ) -> Result<HistoricalEvidencePage<Self::HistoricalEnd>, StorageError> {
+        let invariant = |_| StorageError::new(StorageErrorKind::InvariantViolation, None);
+        let Some(evidence) = self.page.take() else {
+            return Ok(HistoricalEvidencePage::ExactEnd(HistoryEnd(cursor)));
+        };
+        let next = cursor
+            .advanced(u64::try_from(evidence.len()).expect("evidence count"))
+            .map_err(invariant)?;
+        HistoricalEvidencePage::page(cursor, evidence, next).map_err(invariant)
+    }
+    fn read_historical_bundle(
+        &mut self,
+        lineage: &ContractLineage,
+        version: ContractVersion,
+        hash: ContractBundleHash,
+    ) -> Result<Option<HistoricalBundleEvidence>, StorageError> {
+        Ok(self.bundles.iter().find_map(|bundle| {
+            (bundle.lineage() == lineage
+                && bundle.version() == version
+                && bundle.bundle_hash() == hash)
+                .then(|| bundle.clone())
+        }))
+    }
+    fn read_historical_migration_bundle(
+        &mut self,
+        migration: MigrationBundleHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.migration_reads += 1;
+        Ok(self.migrations.get(&migration).cloned())
+    }
+    fn read_integrity_entity(
+        &mut self,
+        _target: &riffdb_storage_api::EntityTarget,
+    ) -> Result<Option<riffdb_storage_api::StoredEntityRecordV1>, StorageError> {
+        Ok(None)
+    }
+    fn read_integrity_unique_occupancy(
+        &mut self,
+        _target: &riffdb_storage_api::UniqueIndexTarget,
+    ) -> Result<riffdb_storage_api::UniqueOccupancyKind, StorageError> {
+        Ok(riffdb_storage_api::UniqueOccupancyKind::Vacant)
+    }
+    fn read_integrity_secondary_index_entry(
+        &mut self,
+        _key: &riffdb_types::IndexEntryKey,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn history_accepts_a_v27_migrated_edge_whose_retained_migration_acknowledges_the_change() {
+    let (parent, successor, migration) = migrated_pair();
+    assert_eq!(
+        History::chain(&parent, &successor, migration.bundle_hash())
+            .retaining(&migration)
+            .validate(),
+        Ok(1),
+        "the edge's migration is read once"
+    );
+}
+
+#[test]
+fn history_refuses_a_v27_migrated_edge_whose_migration_does_not_acknowledge_the_change() {
+    let (parent, successor, migration) = migrated_pair();
+    for (name, unacknowledged) in [
+        (
+            "role",
+            migration_without(&migration, |kind| {
+                matches!(kind, MigrationStepKindV1::AcknowledgeRole { .. })
+            }),
+        ),
+        (
+            "row policy",
+            migration_without(&migration, |kind| {
+                matches!(kind, MigrationStepKindV1::AcknowledgeRowPolicy { .. })
+            }),
+        ),
+    ] {
+        assert_eq!(
+            History::chain(&parent, &successor, unacknowledged.bundle_hash())
+                .retaining(&unacknowledged)
+                .validate(),
+            Err(CatalogErrorKind::InvalidHistoricalEvidence),
+            "{name} acknowledgement missing"
+        );
+    }
+}
+
+#[test]
+fn history_refuses_a_v27_migrated_edge_whose_migration_was_not_retained() {
+    let (parent, successor, migration) = migrated_pair();
+    assert_eq!(
+        History::chain(&parent, &successor, migration.bundle_hash()).validate(),
+        Err(CatalogErrorKind::InvalidHistoricalEvidence),
+        "an acknowledgement that cannot be read is not an acknowledgement"
+    );
+    // The retained bundle must be the one the permanent record names.
+    let other = migration_without(&migration, |kind| {
+        matches!(kind, MigrationStepKindV1::AcknowledgeRole { .. })
+    });
+    let mut history = History::chain(&parent, &successor, migration.bundle_hash());
+    history
+        .migrations
+        .insert(migration.bundle_hash(), other.canonical_bytes().to_vec());
+    assert_eq!(
+        history.validate(),
+        Err(CatalogErrorKind::InvalidHistoricalEvidence)
+    );
+}
+
+#[test]
+fn history_accepts_a_migrated_edge_stored_below_v27_without_reading_a_migration() {
+    let (parent, successor, migration) = migrated_pair();
+    let stored_before_cutoff = with_report_entries(&successor, |path| !is_policy_finding(path));
+    assert!(stored_before_cutoff.format_version() < BUNDLE_FORMAT_VERSION_V27);
+    assert_eq!(
+        History::chain(&parent, &stored_before_cutoff, migration.bundle_hash()).validate(),
+        Ok(0),
+        "a pre-cutoff migrated edge needs no acknowledgement evidence"
+    );
+}
+
+/// A third bundle reached by a second migration over the migrated pair.
+fn second_migration(successor: &ContractBundle) -> (ContractBundle, MigrationBundleV1) {
+    let source = migrated_successor_source()
+        .replacen("version 2", "version 3", 1)
+        .replacen(
+            "    field priority: i64\n",
+            "    field priority: i64\n    field severity: i64\n",
+            1,
+        )
+        .replacen(
+            "    set ticket.priority = 0\n",
+            "    set ticket.priority = 0\n    set ticket.severity = 0\n",
+            1,
+        );
+    compile_contract_migration_successor(
+        &source,
+        "migration PolicyCutoff from 2 to 3 {\n  transform Ticket {\n    set severity = 0\n  }\n}\n",
+        successor,
+    )
+    .expect("second migrated successor compiles")
+}
+
+#[test]
+fn a_later_migration_plan_rechecks_the_prior_edges_acknowledgements() {
+    let (parent, successor, migration) = migrated_pair();
+    let (third, second) = second_migration(&successor);
+    let lineage = || vec![checked(&parent), checked(&successor)];
+    let edges = BTreeMap::from([(
+        (parent.bundle_hash(), successor.bundle_hash()),
+        migration.bundle_hash(),
+    )]);
+    let plan = |retained: &BTreeMap<MigrationBundleHash, Vec<u8>>| {
+        ValidatedMigrationPlan::from_lineage_artifact_bytes_with_migrations(
+            lineage(),
+            &edges,
+            retained,
+            checked(&third),
+            second.canonical_bytes(),
+        )
+        .map(|_| ())
+        .map_err(|finding| finding.code().to_owned())
+    };
+
+    let retained = BTreeMap::from([(
+        migration.bundle_hash(),
+        migration.canonical_bytes().to_vec(),
+    )]);
+    plan(&retained).expect("the acknowledged prior edge admits the later plan");
+
+    assert!(
+        plan(&BTreeMap::new()).is_err(),
+        "a prior V27 edge whose migration was not retained is refused"
+    );
+    let unacknowledged = migration_without(&migration, |kind| {
+        matches!(kind, MigrationStepKindV1::AcknowledgeRowPolicy { .. })
+    });
+    let wrong = BTreeMap::from([(
+        migration.bundle_hash(),
+        unacknowledged.canonical_bytes().to_vec(),
+    )]);
+    assert!(
+        plan(&wrong).is_err(),
+        "a retained bundle that is not the recorded migration acknowledges nothing"
+    );
 }

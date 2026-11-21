@@ -210,11 +210,35 @@ struct CompiledMigrationFixtures {
 
 fn fixtures() -> &'static CompiledMigrationFixtures {
     static FIXTURES: OnceLock<CompiledMigrationFixtures> = OnceLock::new();
+    FIXTURES.get_or_init(|| compile_fixtures(CANDIDATE_CONTRACT, MIGRATION_SOURCE))
+}
+
+/// The same migration with a changed row policy, which the migration must
+/// acknowledge by name and which makes the successor a V27 bundle.
+fn policy_fixtures() -> &'static CompiledMigrationFixtures {
+    static FIXTURES: OnceLock<CompiledMigrationFixtures> = OnceLock::new();
     FIXTURES.get_or_init(|| {
+        let candidate = CANDIDATE_CONTRACT.replacen(
+            "    allow read when true\n",
+            "    allow read when value == 1\n",
+            1,
+        );
+        assert_ne!(candidate, CANDIDATE_CONTRACT);
+        let migration = MIGRATION_SOURCE.replacen(
+            "  transform Row {",
+            "  acknowledge row_policy RowAccess\n  transform Row {",
+            1,
+        );
+        assert_ne!(migration, MIGRATION_SOURCE);
+        compile_fixtures(&candidate, &migration)
+    })
+}
+
+fn compile_fixtures(candidate: &str, migration: &str) -> CompiledMigrationFixtures {
+    {
         let parent_raw = compile_contract_source(PARENT_CONTRACT).expect("compile parent v1");
-        let candidate_raw =
-            compile_contract_successor(CANDIDATE_CONTRACT, &parent_raw).expect("compile v2");
-        let migration_raw = compile_migration_source(MIGRATION_SOURCE, &parent_raw, &candidate_raw)
+        let candidate_raw = compile_contract_successor(candidate, &parent_raw).expect("compile v2");
+        let migration_raw = compile_migration_source(migration, &parent_raw, &candidate_raw)
             .expect("compile migration");
         let candidate_bytes = candidate_raw.canonical_bytes().to_vec();
         let parent =
@@ -230,7 +254,7 @@ fn fixtures() -> &'static CompiledMigrationFixtures {
             migration_bytes,
             plan,
         }
-    })
+    }
 }
 
 fn primary_database_id() -> DatabaseId {
@@ -751,7 +775,14 @@ fn build_online_receipt(
     db_id: DatabaseId,
     op_id: ContractMigrationOperationId,
 ) -> OnlineContractMigrationReceiptV1 {
-    let f = fixtures();
+    build_online_receipt_for(db_id, op_id, fixtures())
+}
+
+fn build_online_receipt_for(
+    db_id: DatabaseId,
+    op_id: ContractMigrationOperationId,
+    f: &CompiledMigrationFixtures,
+) -> OnlineContractMigrationReceiptV1 {
     let file = |bytes: &[u8]| {
         ContractMigrationArtifactFileV1::new(
             u64::try_from(bytes.len()).expect("len"),
@@ -1931,5 +1962,193 @@ fn interrupted_post_rename_online_cutover_finishes_sidecars_and_cleans_predecess
             .bundle_hash(),
         f.plan.candidate_bundle_hash(),
         "v2 catalog is active after post-rename crash recovery"
+    );
+}
+
+/// Opens a stopped store through the complete structural walk, requiring no
+/// structural finding, and returns the catalog history validation's verdict.
+fn startup_catalog_history(path: &Path) -> Result<(), riffdb_catalog::CatalogErrorKind> {
+    let store = RedbStore::open(path).expect("open store");
+    let digest_key = DigestKeyId::new(1).expect("digest key");
+    let inputs = StartupValidationInputs::new(
+        Timestamp::new(1_700_000_000, 0).expect("startup timestamp"),
+        ReadableCapabilityDigestInventory::new(vec![ReadableDigestKey::v1(digest_key)])
+            .expect("capability inventory"),
+        ReadableIdempotencyDigestInventory::new(vec![ReadableDigestKey::v1(digest_key)])
+            .expect("idempotency inventory"),
+    );
+    let mut session = store
+        .begin_structural_evidence(inputs)
+        .expect("begin structural evidence");
+    let limit = EvidencePageLimit::new(64).expect("page limit");
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    while let StructuralEvidencePage::Page { findings, next, .. } = session
+        .read_structural_evidence(cursor, limit)
+        .expect("read structural page")
+    {
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+        cursor = next;
+    }
+    validate_catalog_history(&mut session)
+        .map(|validation| {
+            assert!(matches!(
+                validation.outcome(),
+                CatalogHistoryOutcome::Ready(_)
+            ));
+        })
+        .map_err(|error| error.kind())
+}
+
+/// Start-up re-checks a migrated edge's acknowledgements against the
+/// migration the store retains: a V27 edge that changed a row policy opens
+/// with its retained migration and is refused once that migration is gone.
+// req: MIG-015, SEC-001
+#[test]
+fn startup_rechecks_a_v27_migrated_edges_acknowledgement_against_its_retained_migration() {
+    let root = TestRoot::new("retained-acknowledgement");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize_and_activate_v1(&database, primary_database_id());
+
+    let op_id = operation_id(0x45);
+    let f = policy_fixtures();
+    // The changed row policy makes the successor a post-cutoff (V27) bundle.
+    assert!(
+        f.plan.candidate().bundle().format_version()
+            > fixtures().plan.candidate().bundle().format_version()
+    );
+    {
+        let ports = open_operational_standard(&database, primary_database_id());
+        commit_v1_row(
+            &ports,
+            primary_database_id(),
+            RowWriteSpec {
+                commit_ordinal: 1,
+                row_id: 1,
+                value: 10,
+                prior: None,
+            },
+        );
+        let shared = ports.shared_ports();
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+        let init = build_online_receipt_for(primary_database_id(), op_id, f);
+        let _ = RedbOnlineMigrationController::accept_and_snapshot(
+            &maintenance,
+            &shared,
+            &init,
+            &f.candidate_bytes,
+            &f.migration_bytes,
+            &build_metadata(),
+        )
+        .expect("snapshot");
+        let mut stage = RedbOnlineMigrationController::open_stage(
+            &maintenance,
+            op_id,
+            RedbCommitProfile::Standard,
+        )
+        .expect("open stage");
+        let digest = loop {
+            let (done, digest) =
+                drive_one_backfill_step(&f.plan, &mut stage).expect("drive backfill");
+            if done {
+                break digest;
+            }
+        };
+        for phase in [
+            OnlineMigrationPhaseV1::CatchingUp,
+            OnlineMigrationPhaseV1::CuttingOver,
+        ] {
+            let _ = RedbOnlineMigrationController::transition_phase(&maintenance, op_id, phase)
+                .expect("phase transition");
+        }
+        let cutover = MigrationCutover::new(
+            f.plan.parent_bundle_hash(),
+            f.plan.candidate().to_stored().expect("candidate stored"),
+            f.plan.migration_bundle_hash(),
+            vec![],
+            f.plan.parent_lineage_hashes().to_vec(),
+            digest,
+        )
+        .with_serving_floor_preservation(
+            f.plan.preserves_serving_floor(),
+            f.migration_bytes.clone(),
+        );
+        stage.finalize_migration(cutover).expect("finalize stage");
+        let stage_ports = stage.into_ports();
+        let _ = stage_ports.complete_graceful_close();
+        drop(stage_ports);
+        let stage_path = maintenance
+            .online_contract_migration_stage_path(op_id)
+            .expect("stage path");
+        let _ = ports.complete_graceful_close();
+        drop(ports);
+        // Publish as the interrupted-cutover test does; reopening maintenance
+        // finishes the sidecars.
+        std::fs::rename(&stage_path, &database).expect("publish stage");
+    }
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("reopen maintenance");
+    {
+        let ports = open_operational_standard(&database, primary_database_id());
+        let shared = ports.shared_ports();
+        let completed = RedbOnlineMigrationController::reconcile_after_reopen(
+            &maintenance,
+            &shared,
+            &build_metadata(),
+        )
+        .expect("reconcile")
+        .expect("completed receipt");
+        assert_eq!(completed.current_phase(), OnlineMigrationPhaseV1::Complete);
+        assert_eq!(
+            shared
+                .read_active_catalog()
+                .expect("active catalog")
+                .expect("pointer")
+                .bundle_hash(),
+            f.plan.candidate_bundle_hash()
+        );
+        let _ = ports.complete_graceful_close();
+    }
+    drop(maintenance);
+
+    // The migrated store starts: its session supplies the retained migration.
+    assert_eq!(startup_catalog_history(&database), Ok(()));
+
+    // Without the retained migration nothing acknowledges the changed row
+    // policy, so the same store's history is refused at start-up.
+    {
+        let raw = redb::Database::create(&database).expect("open raw database");
+        let write = raw.begin_write().expect("begin raw write");
+        {
+            let mut migrations = write
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                    "contract_migrations",
+                ))
+                .expect("contract migrations table");
+            let retained = redb::ReadableTable::iter(&migrations)
+                .expect("scan migrations")
+                .map(|entry| {
+                    let (key, value) = entry.expect("migration row");
+                    (key.value().to_vec(), value.value().to_vec())
+                })
+                .filter(|(_, value)| {
+                    value
+                        .windows(f.migration_bytes.len())
+                        .any(|window| window == f.migration_bytes.as_slice())
+                })
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>();
+            assert_eq!(retained.len(), 1, "one retained migration bundle row");
+            migrations
+                .remove(retained[0].as_slice())
+                .expect("remove retained migration");
+        }
+        write.commit().expect("commit raw write");
+    }
+    assert_eq!(
+        startup_catalog_history(&database),
+        Err(riffdb_catalog::CatalogErrorKind::InvalidHistoricalEvidence)
     );
 }
