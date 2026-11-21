@@ -334,12 +334,32 @@ command commit, cancel checks whether the step has a durable outcome:
 Cancel never drops a compensating step, and never drops the pending step of a
 saga that is not `BlockedAuthority`.
 
-Compensation runs under the saga's retained capability, like every step. If
-that capability can no longer be authorised, for example because it was
-revoked, the saga parks `BlockedAuthority` again on the compensating step, and
-`resume_saga` under a permitted capability lets it finish. A saga blocked
-before any step had an effect needs no compensation and ends with the cancel
-call.
+**Whose authority compensation runs under.** Every cancel that is accepted
+also decides the capability the saga runs under afterwards, by the rule
+`resume_saga` uses:
+
+- If the caller's capability is the one the saga retains, or a different one
+  whose grant is no wider in every dimension and that has the same actor kind
+  and audience, it becomes the saga's retained capability. Compensation then
+  runs under the canceller's capability, so a saga whose own capability was
+  revoked or has expired terminates through that one cancel call.
+- If the caller's capability is wider, which is the usual case for an unscoped
+  orchestrator cancelling another principal's saga, the cancel is still
+  recorded and the blocked step is still dropped, but the retained capability
+  is left as it was. Authority never widens. If the retained capability can no
+  longer be authorised, the saga parks `BlockedAuthority` on the compensating
+  step until a no-wider capability resumes or cancels it.
+
+Each compensating command still passes ordinary command authorization under
+the saga's capability. A canceller whose capability is no wider but cannot
+execute a compensating command, for example because it does not cover that
+step's partition, leaves the saga parked `BlockedAuthority` with
+`diagnostic_reason` naming the denial. Because authority only narrows, a
+capability that could execute the command is then wider than the saga's and
+cannot take it over: cancel with a capability that covers every step the saga
+has committed. A saga blocked before any step had an effect needs no
+compensation and ends with the cancel call whoever cancels it. A revoked or
+expired capability never authorises another step.
 
 While a saga is not terminal, `riffdb contract retire-before` refuses the
 versions it is pinned to. Cancelling a blocked saga is how an operator

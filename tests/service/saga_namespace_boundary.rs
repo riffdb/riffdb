@@ -308,7 +308,7 @@ async fn stored_saga_namespace_capability_never_authenticates() -> TestResult<()
     ws.spawn_server(&server_options())?.shutdown()?;
     let token = seed_stored_saga_namespace_capability(&ws)?;
     let credential_path = ws.root().join("stored-saga.credential");
-    fs::write(&credential_path, format!("{token}\n"))?;
+    fs::write(&credential_path, &token)?;
     fs::set_permissions(&credential_path, fs::Permissions::from_mode(0o600))?;
 
     // No start-up failure and no migration: the daemon serves as usual.
@@ -335,6 +335,57 @@ async fn stored_saga_namespace_capability_never_authenticates() -> TestResult<()
         }
     }
     drop(client);
+
+    // The CLI presents the same stored credential and is refused the same way.
+    let cli_config = ws.root().join("stored-saga-client.toml");
+    ws.write_client_config(&cli_config, Some(&credential_path))?;
+    let cli_request = ws.root().join("stored-saga-create.json");
+    fs::write(
+        &cli_request,
+        serde_json::to_vec(&serde_json::json!({
+            "principal_id": "ordinary-principal",
+            "actor_kind": "agent",
+            "requested_lifetime_seconds": 3600,
+            "audiences": [GRPC_AUDIENCE],
+            "grant": {
+                "tenant_scope": {"type": "global"},
+                "partition_scope": {"type": "all"},
+                "permissions": [{"type": "read_health"}],
+                "field_visibility": [],
+                "max_scan_rows": 100,
+                "approval_required": []
+            }
+        }))?,
+    )?;
+    fs::set_permissions(&cli_request, fs::Permissions::from_mode(0o600))?;
+    let cli = run_cli(
+        [
+            "--config".into(),
+            cli_config.into_os_string(),
+            "capability".into(),
+            "create".into(),
+            "--request".into(),
+            cli_request.into_os_string(),
+            "--credential-output".into(),
+            ws.root()
+                .join("stored-saga-created.credential")
+                .into_os_string(),
+        ],
+        None,
+    )?;
+    let cli_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&cli.stdout),
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    if cli.status.success() || !cli_text.contains("\"authentication_failed\"") {
+        return Err(format!(
+            "a stored saga-namespace capability must be unauthenticated through the CLI ({}): \
+             {cli_text}",
+            cli.status
+        )
+        .into());
+    }
 
     match McpSession::connect(ws.mcp_address(), &credential_path) {
         Err(error) if error.to_string().contains("status 401") => {}

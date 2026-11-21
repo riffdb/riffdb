@@ -107,7 +107,13 @@ logging](configuration.md#server-operational-logging).
   `reserved_principal_namespace` authentication rejection is counted once for
   each such capability in a process. `riffdb capability list` shows each
   capability's principal; revoke the affected one and issue a replacement
-  under another name.
+  under another name. If every capability able to administer capabilities is
+  named in the reserved namespace, none of them authenticates and no
+  replacement can be issued through the service: before upgrading, issue an
+  administrator capability under another name. After upgrading there is no
+  in-service recovery, because bootstrap runs once per database; the
+  reservation itself changes no stored format, so the release that issued the
+  capability still authenticates it and can issue the replacement.
 - A TCP or HTTP/2 proxy may forward verified TLS, but forwarded identity,
   tenant, database, principal, and authorization assertions are ignored. The
   normal RiffDB bearer credential and database selector remain mandatory.
