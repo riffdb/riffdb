@@ -61,3 +61,15 @@ beside a required-field transform. Its `exact-artifacts.txt` records both
 bundle formats and each acknowledgement. V27 is selected only for a successor
 that changes a role or row policy; every other fixture here keeps its
 least-sufficient version.
+
+## Change-Class Gates
+
+| Gate | Enabled classes |
+|---|---|
+| A / WP-410 | Required-field backfill; index, relationship, unique rule, entity invariant, and new projection on existing schema |
+| B / WP-411 | Semantic rename; logical retirement; fresh-ID field/type replacement; exhaustive enum mapping; replacement projection |
+| C / WP-412 | Primary-key replacement; rekey; repartition; aggregate membership; relationship target; conflict domain |
+
+Unimplemented but decoded V1 step tags fail closed. Committed events, outcomes,
+provenance, idempotency rows, commit records, historical bundles, and application
+sequences never have rewrite fixtures because rewriting them is prohibited.

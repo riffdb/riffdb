@@ -179,6 +179,11 @@ are not part of the `v0.2.5` artifacts.
   compatibility report that does not name exactly those changes. Loading a
   stored V27 edge recomputes the changes and requires the retained migration
   bundle to acknowledge each one. Edges stored below V27 load as before.
+- **Rolling upgrade.** Deploy a successor that adds, removes, or changes a
+  role or row policy only after every node runs the new binary. An older
+  leader admits such a successor at V26 or earlier, and a follower on the new
+  binary refuses it. A migration of that kind that is already in flight must
+  finish before any node is upgraded.
 - **Decision-arm writes are located.** A `decide` arm that writes through a
   binding owned by another arm or consumed by another decision is refused as
   `RDB-C013` at the write, with the binding's declaration as the related
