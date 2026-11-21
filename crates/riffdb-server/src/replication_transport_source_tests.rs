@@ -27,7 +27,7 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
         &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
     )
     .unwrap();
-    let (database_id, _, _, _, _, ports) = startup.into_parts();
+    let (database_id, _, _, _, _, mut ports) = startup.into_parts();
     let authority = Authority::for_database(database_id);
     let root = path.parent().unwrap().join("source-artifacts");
     let jobs = BootstrapSourceJobs::from_repository(ports.bootstrap_repository(&root).unwrap());
@@ -242,6 +242,39 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     );
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     drop(stream);
+    // Acknowledging the pure ReplicationSourceHold tail with unchanged frontier
+    // must not mint another hold receipt; commit one frontier-advancing
+    // administrative write, apply through the new source tail on the follower,
+    // and then acknowledge it.
+    crate::replication_bootstrap::tests::bootstrap(&mut ports, database_id);
+    let target_pin = ports.published_changelog_snapshot_v3().unwrap();
+    let target_tail = target_pin
+        .authoritative_state_v3()
+        .unwrap()
+        .history()
+        .tail();
+    publisher.observe_published_snapshot_v3(target_pin);
+    let mut advance_attach = request.clone();
+    advance_attach.phase = ReplicationPhase::Follower {
+        hold_id: *manifest.fence().hold_id().as_bytes(),
+    };
+    advance_attach.after_sequence = applied.sequence().get();
+    advance_attach.after_hash = applied.history_hash();
+    advance_attach.after_frontier = applied.frontier();
+    applier.resume_stream().unwrap();
+    let mut advance_stream = peer.open(advance_attach).await.unwrap();
+    let mut applied = applied;
+    while applied.sequence() < target_tail.sequence() {
+        let Some(ReplicationItem::Frame(advance_bytes)) =
+            bounded(advance_stream.next_item()).await.unwrap()
+        else {
+            panic!("frontier-advancing successor frame")
+        };
+        applied = applier.apply_frame(&advance_bytes).unwrap();
+    }
+    assert_eq!(applier.acknowledge_durable_position().unwrap(), applied);
+    drop(advance_stream);
+
     // Report only a locally durable point through the real TLS wire adapter.
     publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
     let mut claim = request;
@@ -261,6 +294,7 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     for attempt in 0..2 {
         applier.resume_stream().unwrap();
         let mut tail = peer.open(claim.clone()).await.unwrap();
+        publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
         let Some(ReplicationItem::Frame(bytes)) = bounded(tail.next_item()).await.unwrap() else {
             panic!("acknowledgement tail")
         };
@@ -297,6 +331,30 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     }
     let locally_durable = applier.durable_position().unwrap();
     applier.close().unwrap();
+    // Commit one real post-reopen source transaction so the reopened follower
+    // advances past `locally_durable` without relying on idle hold-receipt churn.
+    {
+        use riffdb_storage_api::{ServiceAuditAppendIntentV1, ServiceAuditAppendRepository};
+        let intent = ServiceAuditAppendIntentV1::new(
+            riffdb_types::RequestId::from_unix_milliseconds_and_random(2, [0x44; 10]).unwrap(),
+            timestamp(1_001),
+            riffdb_types::ServiceOperationV1::GetHealth,
+            riffdb_types::ServiceAuditPhaseV1::Denied,
+            riffdb_storage_api::AuditPrincipalV1::new(
+                riffdb_types::ActorId::new("reopen-successor").unwrap(),
+                riffdb_types::ActorKind::Human,
+                riffdb_types::CapabilityId::from_unix_milliseconds_and_random(2, [0x45; 10])
+                    .unwrap(),
+                std::num::NonZeroU64::MIN,
+            ),
+            riffdb_types::ServiceIngressKindV1::Grpc,
+            riffdb_types::ServiceAuditTargetsV1::empty(),
+            None,
+            riffdb_types::ServiceAuditLinkV1::None,
+        )
+        .unwrap();
+        ports.append_service_audit(&intent).unwrap();
+    }
     publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
     let mut following = receiver
         .reopen_follower(

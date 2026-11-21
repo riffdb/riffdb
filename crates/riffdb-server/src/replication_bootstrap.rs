@@ -547,7 +547,7 @@ impl<R: ProjectionRecoveryRepository> ProjectionRecoveryRepository for Cancellab
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use riffdb_catalog::ValidatedContractBundle;
     use riffdb_storage_api::*;
@@ -564,7 +564,7 @@ mod tests {
         )
     }
 
-    pub(super) fn bootstrap(
+    pub(crate) fn bootstrap(
         ports: &mut riffdb_storage_redb::RedbOperationalPorts,
         database: DatabaseId,
     ) {

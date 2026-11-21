@@ -26,7 +26,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
     )
     .unwrap();
-    let (_, _, _, _, _, ports) = startup.into_parts();
+    let (database_id, _, _, _, _, mut ports) = startup.into_parts();
     let root = path.parent().unwrap().join("source-artifacts");
     let jobs = BootstrapSourceJobs::from_repository(ports.bootstrap_repository(&root).unwrap());
     let (publisher, publications) = ReplicationPublication::channel();
@@ -188,6 +188,35 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         );
         publisher.observe_published_snapshot_v3(Arc::clone(&source_pin));
     }
+    // Pure ReplicationSourceHold advancement with unchanged frontier must not
+    // mint a self-feeding hold receipt when acknowledged.
+    let hold_only = ports
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .authoritative_state_v3()
+        .unwrap()
+        .history();
+    publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
+    let mut idle_ack = attachment.clone();
+    idle_ack.phase = ReplicationPhase::Follower { hold_id: id };
+    idle_ack.after_sequence = hold_only.tail().sequence().get();
+    idle_ack.after_hash = hold_only.tail().history_hash();
+    idle_ack.after_frontier = hold_only.tail().frontier();
+    drop(source.open(idle_ack).await.unwrap());
+    assert_eq!(
+        ports
+            .published_changelog_snapshot_v3()
+            .unwrap()
+            .authoritative_state_v3()
+            .unwrap()
+            .history(),
+        hold_only,
+        "acknowledging a pure hold-receipt tail with unchanged frontier must not churn receipts"
+    );
+
+    // Commit one frontier-advancing administrative write so follower
+    // acknowledgement records a real durable fence advance.
+    crate::replication_bootstrap::tests::bootstrap(&mut ports, database_id);
     let current_history = || {
         ports
             .published_changelog_snapshot_v3()

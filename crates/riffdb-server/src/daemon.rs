@@ -7869,7 +7869,7 @@ mod tests {
             supervisor
                 .matches("quarantine_multi_database_generation(")
                 .count(),
-            7,
+            8,
             "runtime, maintenance-channel, promotion, demotion, online-migration, and replacement failures remain database-local"
         );
         assert!(
