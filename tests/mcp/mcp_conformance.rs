@@ -1398,3 +1398,145 @@ async fn hosted_http_internal_authenticator_error_does_not_terminate_session() {
     );
     registration.shutdown();
 }
+
+/// Routes each credential to one of two single-credential authenticators that
+/// are bound to different capabilities. `OpaqueCredential` is single-use, so
+/// the test selects the authenticator for the client it is about to drive.
+struct TwoCapabilityAuthenticator {
+    owner: std::sync::Arc<auth::ConformanceAuthenticator>,
+    other: auth::ConformanceAuthenticator,
+    route_to_other: std::sync::atomic::AtomicBool,
+}
+
+impl riffdb_auth::CredentialAuthenticator for TwoCapabilityAuthenticator {
+    fn authenticate(
+        &self,
+        credential: riffdb_auth::OpaqueCredential<'_>,
+        context: &riffdb_auth::AuthenticationContext,
+    ) -> Result<riffdb_auth::AuthenticatedPrincipal, riffdb_auth::AuthenticationFailure> {
+        if self
+            .route_to_other
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.other.authenticate(credential, context)
+        } else {
+            self.owner.authenticate(credential, context)
+        }
+    }
+}
+
+/// Canonical token that no conformance authenticator accepts.
+const UNKNOWN_CAPABILITY_TOKEN: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+#[tokio::test(flavor = "current_thread")]
+async fn hosted_http_other_valid_credential_neither_resets_nor_charges_a_session() {
+    let address: std::net::SocketAddr = TEST_AUTHORITY.parse().expect("test address");
+    let resource = format!("http://{address}/mcp");
+    let owner_authenticator =
+        std::sync::Arc::new(auth::ConformanceAuthenticator::new(resource.clone()));
+    let authenticator = std::sync::Arc::new(TwoCapabilityAuthenticator {
+        owner: std::sync::Arc::clone(&owner_authenticator),
+        other: auth::ConformanceAuthenticator::for_credential(
+            resource,
+            WRONG_CAPABILITY_TOKEN,
+            0x22,
+        ),
+        route_to_other: std::sync::atomic::AtomicBool::new(false),
+    });
+    let route_to_other = |other: bool| {
+        authenticator
+            .route_to_other
+            .store(other, std::sync::atomic::Ordering::Release);
+    };
+    let registration = || {
+        hosted_registration_with_authentication_boundary(
+            address,
+            ConformanceBackend::default(),
+            std::sync::Arc::new(riffdb_api_mcp::SystemMcpMonotonicClock::new()),
+            authenticator.clone(),
+            owner_authenticator.context(),
+        )
+    };
+
+    // Not charged: far more than the threshold of another capability's valid
+    // credential, presented with the victim's session id, leaves it usable.
+    let registration_a = registration();
+    let mut owner = HostedClient::new(
+        registration_a
+            .service_for_peer("127.0.0.1:40421".parse().expect("loopback peer"))
+            .expect("owner connection"),
+    );
+    assert_eq!(
+        owner.initialize(MCP_PROTOCOL_VERSION).await.status,
+        StatusCode::OK
+    );
+    let mut other = HostedClient::new(
+        registration_a
+            .service_for_peer("127.0.0.1:40422".parse().expect("loopback peer"))
+            .expect("other connection"),
+    );
+    other.session_id = owner.session_id.clone();
+    route_to_other(true);
+    for attempt in 0..SESSION_CREDENTIAL_FAILURE_THRESHOLD * 2 {
+        let refused = post_tools_list(&mut other, WRONG_CAPABILITY_TOKEN, 800 + attempt).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "another capability's valid credential is existence-blind on the session"
+        );
+    }
+    route_to_other(false);
+    assert_eq!(
+        post_tools_list(&mut owner, CAPABILITY_TOKEN, 820)
+            .await
+            .status,
+        StatusCode::OK,
+        "another capability's valid credential must not be charged to the session"
+    );
+    registration_a.shutdown();
+
+    // Not reset: threshold-minus-one rejected credentials, then the other
+    // capability's valid credential, then one more rejection terminates.
+    let registration_b = registration();
+    let mut owner = HostedClient::new(
+        registration_b
+            .service_for_peer("127.0.0.1:40423".parse().expect("loopback peer"))
+            .expect("owner connection"),
+    );
+    assert_eq!(
+        owner.initialize(MCP_PROTOCOL_VERSION).await.status,
+        StatusCode::OK
+    );
+    let mut other = HostedClient::new(
+        registration_b
+            .service_for_peer("127.0.0.1:40424".parse().expect("loopback peer"))
+            .expect("other connection"),
+    );
+    other.session_id = owner.session_id.clone();
+    route_to_other(true);
+    for attempt in 0..SESSION_CREDENTIAL_FAILURE_THRESHOLD - 1 {
+        let rejected = post_tools_list(&mut other, UNKNOWN_CAPABILITY_TOKEN, 830 + attempt).await;
+        assert_eq!(rejected.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        post_tools_list(&mut other, WRONG_CAPABILITY_TOKEN, 840)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post_tools_list(&mut other, UNKNOWN_CAPABILITY_TOKEN, 841)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    route_to_other(false);
+    assert_eq!(
+        post_tools_list(&mut owner, CAPABILITY_TOKEN, 842)
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "another capability's valid credential must not reset the session's failure count"
+    );
+    registration_b.shutdown();
+}

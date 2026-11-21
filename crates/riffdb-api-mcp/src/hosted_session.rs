@@ -306,7 +306,10 @@ impl HostedSessionManager {
                 return;
             };
             match registry.sessions.get_mut(id) {
+                // A session without a binding digest is never charged: nothing
+                // ties the rejected credential to the one that created it.
                 Some(SessionEntry::Active {
+                    binding_digest: Some(_),
                     failed_auth_attempts,
                     created_at,
                     last_activity_at,
@@ -1189,6 +1192,15 @@ mod tests {
         );
     }
 
+    fn bind(manager: &HostedSessionManager, id: &SessionId) {
+        let mut registry = manager.lock_registry().expect("registry");
+        let Some(SessionEntry::Active { binding_digest, .. }) = registry.sessions.get_mut(id)
+        else {
+            panic!("active session");
+        };
+        *binding_digest = Some(SessionBindingDigest::from_bytes([0x11; 32]));
+    }
+
     #[tokio::test]
     async fn one_candidate_is_reserved_before_worker_creation_and_pending_is_hidden() {
         let manager = manager("candidate");
@@ -1411,6 +1423,11 @@ mod tests {
                 SessionBindingCheck::Unbound
             );
         }
+        // A rejected credential that reached the authenticator is not charged
+        // to an unbound session either.
+        for _ in 0..MAX_HOSTED_SESSION_AUTH_FAILURES * 2 {
+            manager.record_session_auth_failure(&id).await;
+        }
         assert!(manager.is_active(&id));
         manager
             .authorize_and_touch(&id, capability_id(1))
@@ -1429,6 +1446,7 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_secs(1),
         );
+        bind(&manager, &id);
         for _ in 0..2 {
             for _ in 0..MAX_HOSTED_SESSION_AUTH_FAILURES - 1 {
                 manager.record_session_auth_failure(&id).await;

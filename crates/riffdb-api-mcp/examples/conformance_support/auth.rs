@@ -31,6 +31,16 @@ pub(crate) struct ConformanceAuthenticator {
 
 impl ConformanceAuthenticator {
     pub(crate) fn new(protected_resource: String) -> Self {
+        Self::for_credential(protected_resource, CAPABILITY_TOKEN, 0x21)
+    }
+
+    /// An authenticator whose single valid credential is `token`, bound to the
+    /// capability identity derived from `capability_fill`.
+    pub(crate) fn for_credential(
+        protected_resource: String,
+        token: &str,
+        capability_fill: u8,
+    ) -> Self {
         let context = AuthenticationContext::new(
             database_id(),
             Environment::new("conformance").expect("static environment"),
@@ -40,9 +50,9 @@ impl ConformanceAuthenticator {
             format!("riffdb-capability-digest-keys-v1\n1:{DIGEST_KEY}\n").as_bytes(),
         )
         .expect("static conformance digest key");
-        let raw = RawCapabilityToken::parse_canonical(CAPABILITY_TOKEN.as_bytes())
+        let raw = RawCapabilityToken::parse_canonical(token.as_bytes())
             .expect("static canonical capability token");
-        let record = active_record(keys.current_digest(&raw), &context);
+        let record = active_record(keys.current_digest(&raw), &context, capability_fill);
         Self {
             context,
             keys,
@@ -101,6 +111,7 @@ impl AuthenticationClock for ConformanceAuthenticator {
 fn active_record(
     token_digest: CapabilityTokenDigest,
     context: &AuthenticationContext,
+    capability_fill: u8,
 ) -> StoredCapabilityRecordV1 {
     let permissions = CapabilityPermissionsV1::new(Vec::<CapabilityPermissionV1>::new())
         .expect("empty conformance permission set");
@@ -124,7 +135,7 @@ fn active_record(
     )
     .expect("conformance capability request");
     StoredCapabilityRecordV1::active(
-        capability_id(),
+        CapabilityId::from_bytes(uuid_bytes(capability_fill)).expect("UUIDv7 capability ID"),
         token_digest,
         requested,
         timestamp(100),
@@ -140,10 +151,6 @@ fn uuid_bytes(fill: u8) -> [u8; 16] {
     bytes[6] = 0x70 | (fill & 0x0f);
     bytes[8] = 0x80 | (fill & 0x3f);
     bytes
-}
-
-fn capability_id() -> CapabilityId {
-    CapabilityId::from_bytes(uuid_bytes(0x21)).expect("UUIDv7 capability ID")
 }
 
 fn request_id() -> RequestId {
