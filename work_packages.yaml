@@ -36915,3 +36915,56 @@ work_packages:
   - The format writer advances before every registered conversion succeeded.
   - A conversion is not idempotent across a process crash.
   - The running server gains a reader for the previous format.
+- id: WP-957
+  name: Compiler-sealed idempotency binding and one shared client outcome recovery
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0382. The generated operations catalog V7 declares
+    each command's idempotency input, the driver host and the generated Python
+    module hand that binding to one recovery routine in the Rust client, and
+    the symbolic and generated Rust APIs and the Go, TypeScript, and Python
+    bindings return a stored outcome after an uncertain submission.
+  requirements: [DRV-001, DRV-003, DRV-012, PYD-002, PYD-012]
+  required_adrs: [ADR-0382, ADR-0198]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0382-compiler-sealed-idempotency-binding-for-client-outcome-recovery.md
+  - crates/**
+  - clients/**
+  - templates/**
+  - tests/**
+  - benchmarks/**
+  - examples/**
+  - fixtures/**
+  - docs/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Catalog V7 with the declared idempotency input, the typed V6 refusal, and every regenerated catalog, lock, and Python module.
+  - One recovery routine in riffdb-client-rust used by the symbolic and generated command forms, with the required binding on ApplicationCommand.
+  - Driver host and in-process Python request that take the binding from the compiler, never from the local caller.
+  - Boundary tests for both Rust surfaces, the catalog, and the in-process path; handbook, SPEC DRV-001 and DRV-003, and release notes.
+  - A conformance-runner surface that injects an uncertain submission for Go, TypeScript, and Python.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-957
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/check-version-topology
+  - ./scripts/check-sdk-runtimes
+  - ./scripts/ci-all
+  exit_gate: After an injected uncertain submission every surface returns the
+    stored outcome when one exists and OutcomeUnknown when none does, with one
+    served lookup and no resubmission, and a V6 catalog is refused with the
+    regeneration error.
+  standing_design_tests:
+    interface_safety: A caller cannot build a command without stating how its
+      uncertainty resolves, cannot supply the host a binding the compiler did
+      not emit, and cannot cause a resubmission through recovery.
+    scale: At most one served lookup and three dispatches per uncertain command.
+  human_review_triggers:
+  - A command entry omits its idempotency input or a reader infers it.
+  - The driver host accepts an idempotency input named by its local caller.
+  - Recovery resubmits a command or repeats a lookup that was sent.
+  - A V6 catalog is read or a predecessor reader is added.
