@@ -2240,3 +2240,316 @@ async fn unscoped_non_owner_cannot_hijack_partition_scoped_owners_blocked_author
         SagaLifecycleStatusV1::RunningForward
     );
 }
+
+fn order_partition_scope(server: &SagaTestServer, partition: u64) -> PartitionScopeV1 {
+    let order_agg = server.bundle.bundle().schema().aggregates()[0].id();
+    let mut builder = riffdb_types::PartitionKeyBuilder::new(order_agg);
+    builder.push_u64(partition).expect("partition value");
+    PartitionScopeV1::Explicit(vec![riffdb_types::ScopedPartitionV1::new(
+        server.lineage.clone(),
+        builder.finish().expect("partition key"),
+    )])
+}
+
+async fn seed_inventory_and_wallet(server: &SagaTestServer, principal: &AuthenticatedPrincipal) {
+    server
+        .exec_command(
+            principal,
+            1,
+            "SeedInventory",
+            vec![
+                (
+                    "idempotency_key",
+                    SubmittedValue::string("seed-inv-101").unwrap(),
+                ),
+                ("sku", SubmittedValue::U64(101)),
+                ("available", SubmittedValue::U64(10)),
+            ],
+        )
+        .await;
+    server
+        .exec_command(
+            principal,
+            2,
+            "SeedWallet",
+            vec![
+                (
+                    "idempotency_key",
+                    SubmittedValue::string("seed-wal-202").unwrap(),
+                ),
+                ("user_id", SubmittedValue::U64(202)),
+                ("balance", SubmittedValue::U64(500)),
+            ],
+        )
+        .await;
+}
+
+fn checkout_input(idempotency_key: &str, order_id: u64, quantity: u64) -> SubmittedRecord {
+    submitted_record(vec![
+        (
+            "idempotency_key",
+            SubmittedValue::string(idempotency_key).unwrap(),
+        ),
+        ("order_id", SubmittedValue::U64(order_id)),
+        ("sku", SubmittedValue::U64(101)),
+        ("user_id", SubmittedValue::U64(202)),
+        ("quantity", SubmittedValue::U64(quantity)),
+        ("amount", SubmittedValue::U64(100)),
+        ("reject_order", SubmittedValue::Bool(false)),
+    ])
+}
+
+async fn admit_checkout_without_await(
+    server: &SagaTestServer,
+    principal: &AuthenticatedPrincipal,
+    saga_id: SagaId,
+    idempotency_key: &str,
+    order_id: u64,
+    quantity: u64,
+) {
+    let started = server
+        .service
+        .start_saga(
+            server.request_context(principal, 1_000 + order_id),
+            StartSagaRequest::new(
+                saga_id,
+                server.lineage.clone(),
+                SourceName::new("CheckoutOrder").unwrap(),
+                checkout_input(idempotency_key, order_id, quantity),
+            ),
+        )
+        .await
+        .expect("admit saga");
+    assert_eq!(
+        started.instance().lifecycle_status(),
+        SagaLifecycleStatusV1::RunningForward
+    );
+}
+
+fn stored_saga(server: &SagaTestServer, saga_id: SagaId) -> StoredSagaInstanceV1 {
+    server
+        .real
+        .storage
+        .read_saga(saga_id)
+        .expect("read saga")
+        .expect("saga exists")
+}
+
+fn found_view(result: GetSagaResult) -> riffdb_service::SagaInstanceView {
+    let GetSagaResult::Found(view) = result else {
+        panic!("expected Found saga");
+    };
+    *view
+}
+
+fn public_kind(failure: &riffdb_service::ServiceFailure) -> Option<riffdb_errors::PublicErrorKind> {
+    failure.public_error().map(riffdb_errors::PublicError::kind)
+}
+
+// req: WF-005, WF-013
+#[tokio::test]
+async fn different_capability_cannot_take_over_a_running_saga_and_owner_can_still_resume() {
+    let server = SagaTestServer::new("f76-running-takeover");
+    let owner = server.issue_principal("takeover-owner", 3600, 1);
+    seed_inventory_and_wallet(&server, &owner).await;
+
+    // A narrower capability minted for the SAME principal id is not ownership.
+    let narrower_same_principal = server.issue_principal_with_scope(
+        "takeover-owner",
+        3600,
+        2,
+        order_partition_scope(&server, 1),
+        true,
+    );
+    let saga_id = SagaId::from_unix_milliseconds_and_random(710, [0x95; 10]).expect("saga id");
+    admit_checkout_without_await(&server, &owner, saga_id, "checkout-f76-running", 710, 2).await;
+
+    let resumed = found_view(
+        server
+            .service
+            .resume_saga(
+                server.request_context(&narrower_same_principal, 4),
+                ResumeSagaRequest::new(saga_id),
+            )
+            .await
+            .expect("no-wider same-principal resume of a running saga stays authorised"),
+    );
+    assert_eq!(
+        resumed.lifecycle_status(),
+        SagaLifecycleStatusV1::RunningForward
+    );
+    assert_eq!(
+        stored_saga(&server, saga_id)
+            .retained_authority()
+            .capability_id(),
+        owner.capability_id(),
+        "a running saga's retained authority must not be replaced by a different capability"
+    );
+
+    // The original owner is not locked out by the narrower capability's resume.
+    server
+        .service
+        .resume_saga(
+            server.request_context(&owner, 5),
+            ResumeSagaRequest::new(saga_id),
+        )
+        .await
+        .expect("original owner can still resume its running saga");
+    let completed = found_view(
+        server
+            .service
+            .await_saga(
+                server.request_context(&owner, 6),
+                AwaitSagaRequest::new(saga_id, Duration::from_secs(5)).unwrap(),
+            )
+            .await
+            .expect("await_saga succeeds"),
+    );
+    assert_eq!(
+        completed.lifecycle_status(),
+        SagaLifecycleStatusV1::Completed,
+        "the saga must keep executing under the owner's unscoped authority"
+    );
+    assert_eq!(
+        server.read_entity_u64_field("Inventory", 101, "available"),
+        Some(8)
+    );
+
+    // A WIDER capability is denied on a running saga too, not only when blocked.
+    let scoped_owner = server.issue_principal_with_scope(
+        "scoped-running-owner",
+        3600,
+        3,
+        order_partition_scope(&server, 1),
+        true,
+    );
+    let wider_same_principal = server.issue_principal_with_scope(
+        "scoped-running-owner",
+        3600,
+        4,
+        PartitionScopeV1::All,
+        true,
+    );
+    let scoped_saga_id =
+        SagaId::from_unix_milliseconds_and_random(711, [0x96; 10]).expect("saga id");
+    admit_checkout_without_await(
+        &server,
+        &scoped_owner,
+        scoped_saga_id,
+        "checkout-f76-running-scoped",
+        711,
+        1,
+    )
+    .await;
+    let widen_err = server
+        .service
+        .resume_saga(
+            server.request_context(&wider_same_principal, 7),
+            ResumeSagaRequest::new(scoped_saga_id),
+        )
+        .await
+        .expect_err("wider capability must be denied resuming a running saga");
+    assert_eq!(
+        public_kind(&widen_err),
+        Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+        "expected AuthorizationDenied, got {widen_err:?}"
+    );
+    let scoped_after = stored_saga(&server, scoped_saga_id);
+    assert_eq!(
+        scoped_after.retained_authority().capability_id(),
+        scoped_owner.capability_id()
+    );
+    assert_eq!(
+        scoped_after.lifecycle_status(),
+        SagaLifecycleStatusV1::RunningForward
+    );
+}
+
+// req: WF-005, WF-013
+#[tokio::test]
+async fn no_wider_capability_replaces_retained_authority_only_when_blocked_authority() {
+    let server = SagaTestServer::new("f76-blocked-narrower");
+    let seeder = server.issue_principal("blocked-seeder", 3600, 1);
+    seed_inventory_and_wallet(&server, &seeder).await;
+    let short_lived_owner = server.issue_principal("blocked-owner", 60, 2);
+    let saga_id = SagaId::from_unix_milliseconds_and_random(712, [0x97; 10]).expect("saga id");
+    admit_checkout_without_await(
+        &server,
+        &short_lived_owner,
+        saga_id,
+        "checkout-f76-blocked-narrower",
+        1,
+        2,
+    )
+    .await;
+
+    // The owner's capability expires, so the first step blocks on authority.
+    server
+        .clock_seconds
+        .store(ISSUED_SECONDS + 120, Ordering::Release);
+    let blocked = found_view(
+        server
+            .service
+            .await_saga(
+                server.request_context(&seeder, 4),
+                AwaitSagaRequest::new(saga_id, Duration::from_secs(5)).unwrap(),
+            )
+            .await
+            .expect("await_saga returns BlockedAuthority"),
+    );
+    assert_eq!(
+        blocked.lifecycle_status(),
+        SagaLifecycleStatusV1::BlockedAuthority
+    );
+
+    let renewed_narrower = server.issue_principal_with_scope(
+        "blocked-owner",
+        3600,
+        5,
+        order_partition_scope(&server, 1),
+        true,
+    );
+    let resumed = found_view(
+        server
+            .service
+            .resume_saga(
+                server.request_context(&renewed_narrower, 6),
+                ResumeSagaRequest::new(saga_id),
+            )
+            .await
+            .expect("no-wider capability may resume a BlockedAuthority saga"),
+    );
+    assert_eq!(
+        resumed.lifecycle_status(),
+        SagaLifecycleStatusV1::RunningForward
+    );
+    let replaced = stored_saga(&server, saga_id);
+    assert_eq!(
+        replaced.retained_authority().capability_id(),
+        renewed_narrower.capability_id(),
+        "a blocked saga's retained authority is replaced by the no-wider capability"
+    );
+
+    // The now-narrowed, running saga cannot be widened back by the same
+    // principal's unscoped capability.
+    let widen_back =
+        server.issue_principal_with_scope("blocked-owner", 3600, 7, PartitionScopeV1::All, true);
+    let widen_err = server
+        .service
+        .resume_saga(
+            server.request_context(&widen_back, 8),
+            ResumeSagaRequest::new(saga_id),
+        )
+        .await
+        .expect_err("wider capability must be denied");
+    assert_eq!(
+        public_kind(&widen_err),
+        Some(riffdb_errors::PublicErrorKind::AuthorizationDenied)
+    );
+    assert_eq!(
+        stored_saga(&server, saga_id)
+            .retained_authority()
+            .capability_id(),
+        renewed_narrower.capability_id()
+    );
+}

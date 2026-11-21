@@ -793,80 +793,8 @@ async fn resume_saga_impl(
         }
     };
 
-    let caller_is_unscoped_role = authorize_existing_saga(&service, context, &current).await?;
+    authorize_existing_saga(&service, context, &current).await?;
     let now = sample_logical_now(context.principal());
-    let same_capability =
-        context.principal().capability_id() == current.retained_authority().capability_id();
-    let same_principal =
-        context.principal().principal_id() == current.retained_authority().principal_id();
-    let caller_no_wider_than_retained = if same_capability {
-        true
-    } else {
-        // F-76 (Pass-5 Decision 1): matching `principal_id` alone is never
-        // ownership and must never widen a saga's retained authority. Whenever
-        // a different capability resumes a saga, load both live grants and
-        // require the caller's tenant scope, partition scope, and row policy
-        // to be no wider than the saga's retained capability before replacing
-        // `retained_authority`.
-        let retained_snapshot = wait_with_control(
-            context.control(),
-            service.providers.deadline_scheduler.as_ref(),
-            service
-                .providers
-                .authoritative
-                .read_capability_revoke_target(
-                    context.control(),
-                    current.retained_authority().capability_id(),
-                ),
-        )
-        .await
-        .map_err(map_wait_error)?
-        .map_err(|_| PublicError::storage_unavailable())?;
-        let caller_snapshot = wait_with_control(
-            context.control(),
-            service.providers.deadline_scheduler.as_ref(),
-            service
-                .providers
-                .authoritative
-                .read_capability_revoke_target(
-                    context.control(),
-                    context.principal().capability_id(),
-                ),
-        )
-        .await
-        .map_err(map_wait_error)?
-        .map_err(|_| PublicError::storage_unavailable())?;
-        match (retained_snapshot, caller_snapshot) {
-            (
-                crate::CapabilityRevokeTargetSnapshot::Present(retained),
-                crate::CapabilityRevokeTargetSnapshot::Present(caller),
-            ) => capability_grant_no_wider_than(caller.grant(), retained.grant()),
-            _ => false,
-        }
-    };
-    let can_replace_authority = same_capability
-        || (caller_no_wider_than_retained
-            && (same_principal
-                || (caller_is_unscoped_role
-                    && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority)));
-    if !can_replace_authority
-        && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority
-    {
-        return Err(PublicError::authorization_denied().into());
-    }
-    let next_authority = if can_replace_authority {
-        SagaRetainedAuthorityV1::new(
-            context.principal().capability_id(),
-            context.principal().capability_revision(),
-            context.principal().principal_id().clone(),
-            context.principal().actor_kind(),
-            context.principal().audience().clone(),
-            context.principal().tenant_scope().clone(),
-            context.principal().authenticated_at(),
-        )
-    } else {
-        current.retained_authority().clone()
-    };
 
     for _ in 0..8 {
         // A known failed compensation cannot be retried under a new command
@@ -876,6 +804,9 @@ async fn resume_saga_impl(
         {
             break;
         }
+        // Decided against the exact revision this compare-and-swap replaces, so
+        // a concurrent status or authority change is re-evaluated, never reused.
+        let next_authority = resumed_retained_authority(&service, context, &current).await?;
         let next_revision = current
             .revision()
             .checked_next()
@@ -1002,6 +933,84 @@ async fn authorize_existing_saga(
     Ok(caller_is_unscoped)
 }
 
+/// Retained authority a `resume_saga` call leaves on the instance (`F-76`).
+///
+/// Retained authority is replaced only by the same capability, or by a
+/// different capability whose live grant is no wider than the retained one
+/// while the saga is `BlockedAuthority`. Matching `principal_id` alone is
+/// never ownership. A different capability that is wider is denied in every
+/// state; one that is no wider leaves a non-blocked saga's authority unchanged.
+async fn resumed_retained_authority(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    current: &StoredSagaInstanceV1,
+) -> ServiceResult<SagaRetainedAuthorityV1> {
+    let principal = context.principal();
+    let retained = current.retained_authority();
+    if principal.capability_id() == retained.capability_id() {
+        return Ok(SagaRetainedAuthorityV1::new(
+            principal.capability_id(),
+            principal.capability_revision(),
+            principal.principal_id().clone(),
+            principal.actor_kind(),
+            principal.audience().clone(),
+            principal.tenant_scope().clone(),
+            principal.authenticated_at(),
+        ));
+    }
+    let retained_snapshot = read_capability_snapshot(service, context, retained.capability_id());
+    let caller_snapshot = read_capability_snapshot(service, context, principal.capability_id());
+    let (
+        crate::CapabilityRevokeTargetSnapshot::Present(retained_capability),
+        crate::CapabilityRevokeTargetSnapshot::Present(caller_capability),
+    ) = (retained_snapshot.await?, caller_snapshot.await?)
+    else {
+        return Err(PublicError::authorization_denied().into());
+    };
+    // The saga keeps the actor kind and audience it was admitted under; a
+    // different capability must already carry both rather than supply its own.
+    if !capability_grant_no_wider_than(caller_capability.grant(), retained_capability.grant())
+        || caller_capability.actor_kind() != retained.actor_kind()
+        || !caller_capability.audiences().contains(retained.audience())
+    {
+        return Err(PublicError::authorization_denied().into());
+    }
+    if current.lifecycle_status() != SagaLifecycleStatusV1::BlockedAuthority {
+        return Ok(retained.clone());
+    }
+    Ok(SagaRetainedAuthorityV1::new(
+        principal.capability_id(),
+        principal.capability_revision(),
+        principal.principal_id().clone(),
+        retained.actor_kind(),
+        retained.audience().clone(),
+        principal.tenant_scope().clone(),
+        principal.authenticated_at(),
+    ))
+}
+
+async fn read_capability_snapshot(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    capability_id: riffdb_types::CapabilityId,
+) -> ServiceResult<crate::CapabilityRevokeTargetSnapshot> {
+    wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .authoritative
+            .read_capability_revoke_target(context.control(), capability_id),
+    )
+    .await
+    .map_err(map_wait_error)?
+    .map_err(|_| PublicError::storage_unavailable().into())
+}
+
+/// True only when `caller` grants nothing `retained` does not: scopes, row
+/// policy, permissions, field and secret visibility, scan bound, inherited
+/// approval requirements, and the export, re-import, and vector-inspection
+/// grants are each equal or narrower.
 fn capability_grant_no_wider_than(
     caller: &riffdb_types::CapabilityGrantV1,
     retained: &riffdb_types::CapabilityGrantV1,
@@ -1030,7 +1039,60 @@ fn capability_grant_no_wider_than(
             caller_policy.is_narrowing_of(retained_policy)
         }
     };
-    tenant_ok && partition_ok && row_policy_ok
+    let permissions_ok = caller
+        .permissions()
+        .as_slice()
+        .iter()
+        .all(|permission| retained.permissions().contains_exact(permission));
+    let field_visibility_ok = caller.field_visibility().iter().all(|entry| {
+        retained
+            .field_visibility()
+            .iter()
+            .find(|candidate| {
+                candidate.lineage() == entry.lineage()
+                    && candidate.entity_type() == entry.entity_type()
+            })
+            .is_some_and(|candidate| {
+                entry
+                    .fields()
+                    .iter()
+                    .all(|field| candidate.fields().binary_search(field).is_ok())
+                    && entry
+                        .secret_fields()
+                        .iter()
+                        .all(|field| candidate.secret_fields().binary_search(field).is_ok())
+            })
+    });
+    let approvals_ok = retained.approval_required().iter().all(|required| {
+        !caller.permissions().contains_kind(*required)
+            || caller.approval_required().contains(required)
+    });
+    let caller_has_row_policy = caller.internal_row_policy().is_some();
+    let vector_inspection_ok = caller.internal_vector_inspection().is_none_or(|grant| {
+        retained
+            .internal_vector_inspection()
+            .is_some_and(|parent| grant.is_narrowing_of(parent))
+    });
+    let export_ok = caller.internal_export().is_none_or(|grant| {
+        retained
+            .internal_export()
+            .is_some_and(|parent| grant.is_narrowing_of(parent, caller_has_row_policy))
+    });
+    let reimport_ok = caller.internal_reimport().is_none_or(|grant| {
+        retained
+            .internal_reimport()
+            .is_some_and(|parent| grant.is_narrowing_of(parent, caller_has_row_policy))
+    });
+    tenant_ok
+        && partition_ok
+        && row_policy_ok
+        && permissions_ok
+        && field_visibility_ok
+        && caller.max_scan_rows() <= retained.max_scan_rows()
+        && approvals_ok
+        && vector_inspection_ok
+        && export_ok
+        && reimport_ok
 }
 
 async fn load_saga_bundle(
@@ -3894,4 +3956,117 @@ fn build_saga_command_result(
     let result = ExecuteCommandResult::ReadOnlyExecuted(read_only);
     ensure_response_budget(&result)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use riffdb_types::{
+        CapabilityGrantV1, CapabilityPermissionKindV1, CapabilityPermissionV1,
+        CapabilityPermissionsV1, ContractLineage, EntityFieldVisibilityV1, EntityTypeId, FieldId,
+        PartitionScopeV1, TenantScope,
+    };
+
+    use super::capability_grant_no_wider_than;
+
+    fn grant(
+        permissions: Vec<CapabilityPermissionV1>,
+        fields: Vec<EntityFieldVisibilityV1>,
+        rows: u16,
+        approvals: Vec<CapabilityPermissionKindV1>,
+    ) -> CapabilityGrantV1 {
+        CapabilityGrantV1::new(
+            TenantScope::Global,
+            PartitionScopeV1::All,
+            CapabilityPermissionsV1::new(permissions).expect("permissions"),
+            fields,
+            NonZeroU16::new(rows).expect("rows"),
+            approvals,
+        )
+        .expect("grant")
+    }
+
+    // req: WF-005
+    #[test]
+    fn no_wider_comparison_covers_permissions_fields_rows_and_approvals() {
+        let lineage = ContractLineage::new("example.contract").expect("lineage");
+        let read = CapabilityPermissionV1::ReadEntity(lineage.clone(), EntityTypeId::first());
+        let administer = CapabilityPermissionV1::unparameterized(
+            CapabilityPermissionKindV1::AdministerCapabilities,
+        )
+        .expect("administer");
+        let visible = |fields: Vec<FieldId>, secrets: Vec<FieldId>| {
+            EntityFieldVisibilityV1::with_secret_fields(
+                lineage.clone(),
+                EntityTypeId::first(),
+                fields,
+                secrets,
+            )
+            .expect("visibility")
+        };
+        let second = FieldId::new(2).expect("field");
+        let retained = grant(
+            vec![read.clone()],
+            vec![visible(vec![FieldId::first(), second], vec![second])],
+            100,
+            vec![CapabilityPermissionKindV1::ReadEntity],
+        );
+
+        let equal = retained.clone();
+        let narrower = grant(
+            vec![read.clone()],
+            vec![visible(vec![FieldId::first()], Vec::new())],
+            50,
+            vec![CapabilityPermissionKindV1::ReadEntity],
+        );
+        let no_permissions = grant(Vec::new(), Vec::new(), 1, Vec::new());
+        for caller in [&equal, &narrower, &no_permissions] {
+            assert!(capability_grant_no_wider_than(caller, &retained));
+        }
+
+        let extra_permission = grant(
+            vec![read.clone(), administer],
+            Vec::new(),
+            100,
+            vec![CapabilityPermissionKindV1::ReadEntity],
+        );
+        let extra_field = grant(
+            vec![read.clone()],
+            vec![visible(
+                vec![FieldId::first(), FieldId::new(3).expect("field")],
+                Vec::new(),
+            )],
+            100,
+            vec![CapabilityPermissionKindV1::ReadEntity],
+        );
+        let extra_secret = grant(
+            vec![read.clone()],
+            vec![visible(vec![FieldId::first()], vec![FieldId::first()])],
+            100,
+            vec![CapabilityPermissionKindV1::ReadEntity],
+        );
+        let more_rows = grant(
+            vec![read.clone()],
+            Vec::new(),
+            101,
+            vec![CapabilityPermissionKindV1::ReadEntity],
+        );
+        let dropped_approval = grant(vec![read], Vec::new(), 100, Vec::new());
+        for (name, caller) in [
+            ("extra permission", &extra_permission),
+            ("extra visible field", &extra_field),
+            ("extra secret field", &extra_secret),
+            ("larger scan bound", &more_rows),
+            ("dropped inherited approval", &dropped_approval),
+        ] {
+            assert!(
+                !capability_grant_no_wider_than(caller, &retained),
+                "{name} must be wider"
+            );
+        }
+        // Field visibility is additive: a caller that names fields is wider
+        // than a retained grant that names none.
+        assert!(!capability_grant_no_wider_than(&narrower, &no_permissions));
+    }
 }
