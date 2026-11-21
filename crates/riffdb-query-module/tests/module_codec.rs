@@ -943,7 +943,7 @@ query {name}($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
 
 // req: MCP-001, SEC-001
 #[test]
-fn f166_stored_colliding_legacy_queries_keep_discovery_cardinality_and_authorized_loser() {
+fn f166_prioritizing_visible_selects_authorized_colliding_query_before_snake_case_dedup() {
     let bundle = compile_contract_source(CONTRACT).expect("contract");
     let (legacy, _stored) = stored_legacy_colliding_module(&bundle);
     assert!(riffdb_query_module::has_legacy_mcp_tool_names(&legacy));
