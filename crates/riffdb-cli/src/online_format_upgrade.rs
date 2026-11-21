@@ -36,6 +36,10 @@ const STAGE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const STAGE_CATCHUP_TIMEOUT: Duration = Duration::from_secs(60);
 const STAGE_FENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const STAGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a stage daemon that just refused a connection is given to become
+/// reapable. A killed process closes its listener slightly before its parent
+/// can reap it, so a single immediate reap attempt reports it as running.
+const STAGE_EXIT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(1);
 const PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(20);
 const STAGE_DIR_PREFIX: &str = ".riffdb-online-upgrade-";
 const STAGE_LOCK_PREFIX: &str = ".riffdb-upgrade-lock-";
@@ -1265,7 +1269,10 @@ pub(crate) async fn online_storage_upgrade(
     let mut follower_client = match connect_client(&follower_effective).await {
         Ok(client) => client,
         Err(error) => {
-            if stage_daemon.has_exited() {
+            if stage_daemon
+                .exited_within(STAGE_EXIT_OBSERVATION_TIMEOUT)
+                .await
+            {
                 abort_pre_fence_stage(
                     Some(&mut stage_daemon),
                     &mut primary_client,
@@ -2086,6 +2093,28 @@ impl StageDaemon {
             return true;
         };
         !matches!(child.try_wait(), Ok(None))
+    }
+
+    /// Whether the daemon has exited, waiting at most `bound` for a dying
+    /// process to become reapable. The wait is driven by `SIGCHLD`, which the
+    /// kernel raises exactly when a child becomes reapable; the subscription
+    /// precedes the first reap attempt so an exit between the two is not lost.
+    async fn exited_within(&mut self, bound: Duration) -> bool {
+        let Ok(mut child_exits) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+        else {
+            return self.has_exited();
+        };
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            if self.has_exited() {
+                return true;
+            }
+            match tokio::time::timeout_at(deadline, child_exits.recv()).await {
+                Ok(Some(())) => {}
+                Ok(None) | Err(_) => return self.has_exited(),
+            }
+        }
     }
 
     fn kill_and_reap(&mut self) {
