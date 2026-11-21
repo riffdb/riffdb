@@ -34,29 +34,27 @@ drill. No long run included a follower, a failover, an online contract
 migration, a format upgrade, a saga, or hosted MCP traffic, and the defects
 found by real-daemon tests in the week of 2026-11-16 were all in those
 combinations. The maintainer decided in session on 2026-11-21 to plan another
-24-hour campaign, multi-node, as a gate for release 0.3.0, at controlled
-machine cost. That authorizes this draft, not its acceptance.
+24-hour campaign, multi-node, as a gate for release 0.3.0, then chose the
+lean topology of decision 5. That authorizes this draft, not its acceptance.
 
 The behaviour the campaign must prove is still being built under proposed
 ADR-0377 to ADR-0384, which this record cannot require. It therefore fixes the
 campaign's shape, oracle, and evidence rules, and names per scenario what must
 land first. `docs/performance/multi-node-endurance.md` holds the scenario
-matrix, oracle, and cost options. Existing END requirements are unchanged.
+matrix, oracle, and machine plan. Existing END requirements are unchanged.
 
 ## Decision
 
 1. **Gate.** Release 0.3.0 is not tagged without one uninterrupted, valid,
    24-hour multi-node endurance receipt, classified `qualifying`, bound to the
-   exact release artifact. WP-971 to WP-975 are registered as
-   `multi-node-endurance`. No existing gate changes and no `PERF-*`
-   requirement is claimed.
-2. **Profile A (main, 24 hours).** A primary and three voter followers, one
-   per machine, and a rotating slot (fresh bootstrap, restore target,
-   non-voter read follower) on the load machine with its own disk.
-   `commit_acknowledgement = "quorum"` with two required followers,
-   `auto_failover = true`, default lease and election timeouts, commit profile
-   `standard`. Three voters, because with two an election needs both and no
-   follower fault could overlap a primary fault.
+   exact release artifact; WP-971 to WP-975 build it. No existing gate
+   changes and no `PERF-*` requirement is claimed.
+2. **Profile A (main, 24 hours).** A primary, three voter followers, and a
+   rotating slot (fresh bootstrap, restore target, non-voter read follower)
+   on the load machine's second disk. `commit_acknowledgement = "quorum"`
+   with two required followers, `auto_failover = true`, default lease and
+   election timeouts, commit profile `standard`. Three voters: with two, an
+   election needs both and no follower fault could overlap a primary fault.
 3. **Profile B (secondary, 6 hours).** After profile A, on two of the same
    machines: primary and one follower, local acknowledgement, no voters,
    commit profile `hardened`, one lap. It exists for direct-fence promotion,
@@ -68,22 +66,25 @@ matrix, oracle, and cost options. Existing END requirements are unchanged.
    65,536-group source bound. Every listener and link uses `direct_tls` with
    auto-issued leaves at the one-day minimum, so each node renews once near
    hour 16 with no compressed clock.
-5. **Machines and cost.** Four replica machines of 4 vCPU, 16 GiB, and 250
-   GiB durable SSD, and one load machine of 8 vCPU, 32 GiB, and a second
-   independent disk; same zone, private network; about 150 machine-hours per
-   attempt. Every replica has its own machine and disk; no two voters share
-   either. Machines are created per attempt and deleted after it. Preemptible
-   capacity is never used for a qualifying run, since a preemption cannot be
-   told from a product fault; it is allowed for shake-downs. The ADR-0146
-   host-validity rule applies per machine. Evidence describes machines by
-   specification only. Orchestration takes the topology as data, so a
-   workstation shake-down and the qualifying run execute the same code.
+5. **Machines and cost.** The only topology: four replica machines (4 vCPU,
+   16 GiB, 250 GiB durable SSD) and one load machine (8 vCPU, 32 GiB, a
+   second independent disk), same zone, private network, one replica per
+   machine and disk. An attempt is 148 machine-hours (720 vCPU-hours): five
+   machines for 26 hours (profile A's 24 plus setup, host validity, and
+   copy-out), then two replicas and the load machine for profile B's 6.
+   Machines are created from a prepared image per attempt and deleted with
+   their disks as soon as their profile ends; nothing runs between attempts.
+   Preemptible capacity never serves a qualifying run: a preemption cannot be
+   told from a product fault. ADR-0146 host validity applies per machine;
+   evidence names machines by specification only. The topology is data, so a
+   workstation shake-down runs the same orchestration.
 6. **Rates.** The purpose is correctness under combined faults, not
    throughput. Profile A offers 100 commands/s and 400 reads/s, half the
    reads on followers, with a ten-minute 300 commands/s burst each hour and
    at most 32 in flight; profile B offers a quarter of each. The manifest may
    be frozen only if the steady rate is at most 25 percent and the burst at
-   most 75 percent of the capacity calibration measures on these machines.
+   most 75 percent of the capacity that a one-time calibration of about 5
+   machine-hours measures on these machines.
 7. **Workload.** Rust drives the sustained rate; Go, TypeScript, and Python
    each hold a fixed share through the driver host with standby and replica
    endpoints, and each records a full history. The workload includes
@@ -146,9 +147,9 @@ matrix, oracle, and cost options. Existing END requirements are unchanged.
     outside it fails the window, and there is no overflow bucket. Fault
     windows are reported, not dropped. Latency and throughput are recorded,
     not claimed: fault-free windows must sustain the offered rates with p99
-    under 1 s, a liveness guard only. A logical operation has
-    at most three retries, each inside a scheduled fault window plus 60 s;
-    attempts reconcile exactly. Resource growth stays inside the declared
+    under 1 s, a liveness guard only. A logical operation has at most three
+    retries, each inside a scheduled fault window plus 60 s; attempts
+    reconcile exactly. Resource growth stays inside the declared
     fixed-plus-retained model on every node. Every error is typed and
     expected by a closed table; any other error fails the run.
 16. **Receipt.** A versioned receipt binds the clean source revision, lock
@@ -182,11 +183,11 @@ matrix, oracle, and cost options. Existing END requirements are unchanged.
 
 1. **Extend the alpha harness:** rejected as the vehicle; its validator and
    fault script assume one daemon. Its conventions are kept.
-2. **Eight 8-vCPU machines, both profiles for 24 hours:** rejected on cost.
-3. **Profile B as extra processes beside profile A:** rejected; shared CPU
-   and machine-wide faults would blur both verdicts for a small saving.
-4. **Three 2-vCPU machines with two voters:** rejected; the overlap scenarios
-   become unavailability and CPU starvation causes spurious elections.
+2. **Eight 8-vCPU machines for both profiles** (208 machine-hours): rejected.
+3. **Profile B as extra processes beside profile A** (130): rejected; shared
+   CPU and machine-wide faults would blur both verdicts.
+4. **Three 2-vCPU replicas with two voters** (122): rejected; the overlap
+   scenarios become unavailability and CPU starvation causes false elections.
 5. **Simulator only, or a failpoint build:** rejected; the simulator has no
    network, and evidence binds what ships.
 
@@ -194,8 +195,8 @@ matrix, oracle, and cost options. Existing END requirements are unchanged.
 
 - Replication, failover, migration, upgrade, sagas, and MCP are qualified
   together for the first time, by a client-side history.
-- Cost: about 150 machine-hours (720 vCPU-hours) per attempt against 208
-  (1,872) for the first draft; about 20,000 to 28,000 lines of harness.
+- Cost: 148 machine-hours (720 vCPU-hours) per attempt and nothing between
+  attempts; about 20,000 to 28,000 lines of harness.
 - Given up for cost: latency and RTO as service-level claims, 24 hours of
   profile B, and an isolated machine for the rotating slot.
 - Buildable now: WP-971, WP-972, most of WP-973, and 25 of 56 scenarios.
@@ -206,8 +207,7 @@ matrix, oracle, and cost options. Existing END requirements are unchanged.
   eight retention cycles are enough. (b) Whether a run invalidated by host
   interference may be repeated without a product change, and how often. (c)
   Whether the failover ceiling should include promotion validation on a
-  large store. (d) Whether a vector index is in scope. (e) Whether six hours
-  of profile B is enough.
+  large store. (d) Whether a vector index is in scope.
 - Out of scope: throughput qualification and any change to product behaviour.
 
 ## Standing design tests

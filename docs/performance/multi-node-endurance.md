@@ -44,8 +44,9 @@ packages WP-971 to WP-975.
 
 ## Topology
 
-The topology is chosen for controlled cost. What the invariants need is that
-no two replicas share a machine or a disk, so that a partition is a real
+This is the only topology. The maintainer chose it on 2026-11-21 (the "lean
+separated" option) because machine cost is controlled as a standing rule.
+What the invariants need is that no two replicas share a machine or a disk, so that a partition is a real
 network event and a storage stall or loss is independent per replica. They do
 not need large machines: the purpose is correctness under combined faults, not
 throughput.
@@ -79,7 +80,8 @@ Profile A serves three named databases, each replicated:
 Commit profile: `standard` (group commit), the production default.
 
 **Profile B, secondary (6 hours, after profile A, same machines).** Profile A
-is torn down and two of the replica machines are reused with fresh stores:
+is torn down, the other two replica machines are deleted, and two of the
+replica machines are reused with fresh stores beside the load machine:
 primary and one follower, `commit_acknowledgement = "local"`, no voters, no
 automatic failover, commit profile `hardened`, one lap. It is needed because
 three code paths are unreachable in profile A: direct-fence promotion without
@@ -117,32 +119,53 @@ zone name, or home path. Host validity is the existing whole-window rule
 applied per machine: more than 1.00 percent CPU steal, a reboot, hardware or
 counter drift, or an interfering process invalidates the run.
 
-### Cost options
+### Machine-hours per attempt and teardown
 
-Machine-hours per qualifying attempt are count times hours, with vCPU-hours
-beside them because shapes differ. Each includes two hours of setup,
-calibration, and teardown. No prices are recorded here.
+Machine-hours are machine count times wall-clock hours, with vCPU-hours beside
+them because the shapes differ. No prices are recorded here.
 
-| Option | Machines | Machine-hours | vCPU-hours | Gives up |
-|---|---|---:|---:|---|
-| First draft | 7 replicas of 8 vCPU and one 16-vCPU load machine, both profiles for 24 hours | 208 | 1,872 | nothing; rejected on cost |
-| 1. Lean separated (recommended) | 4 replicas of 4 vCPU and one 8-vCPU load machine for 26 hours; then two of the replicas and the load machine for 6 more | 148 | 720 | latency and RTO as service-level claims; 18 of profile B's 24 hours; an isolated machine for the rotating slot |
-| 2. Co-located B | the same five machines for 26 hours, profile B as extra processes on two replica machines with their own disks and ports | 130 | 624 | everything in option 1 except B's duration, plus independence: A and B share CPU and kernel on two machines, and a clock step or machine fault hits both, so a red verdict is harder to attribute |
-| 3. Minimum | 3 replicas of 2 vCPU (primary and two voters) and one 4-vCPU load machine for 26 hours, B afterwards for 6 | 122 | 308 | the overlap scenarios (a follower fault during a primary fault becomes unavailability), about a third of the matrix's value; rates halved again; CPU starvation makes elections and every timing bound unreliable |
+| Phase | Machines | Hours | Machine-hours | vCPU-hours |
+|---|---|---:|---:|---:|
+| Profile A | 4 replicas (4 vCPU) and the load machine (8 vCPU) | 26 | 130 | 624 |
+| Profile B | 2 replicas (4 vCPU) and the load machine (8 vCPU) | 6 | 18 | 96 |
+| **Attempt** | | | **148** | **720** |
 
-Recommendation: option 1. It keeps every correctness invariant and every
-scenario, with real network separation and an independent disk for every
-replica, at well under half the first draft. Option 2 saves 18 machine-hours
-and pays for it in attribution. Option 3 is cheaper again but no longer tests
-the combinations that motivated the campaign.
+Profile A's 26 hours are the 24-hour run plus two hours for creation from the
+prepared image, preflight and postflight host validity, and copying digests
+and bounded summaries out. Profile B's one lap runs only the families that
+apply to it, so its setup fits inside its six hours. Calibration is not part
+of an attempt: it runs once before the freeze on the same five shapes, about
+one hour (5 machine-hours), and is repeated only if the shapes change or the
+rates fail its rule. A failed attempt ends at the first violated invariant, so
+148 is a ceiling per attempt, not an average.
 
-What smaller machines change in the claims:
+Teardown is part of the procedure, not a courtesy:
+
+- The two replica machines profile B does not use are deleted, with their
+  disks, as soon as profile A's evidence is copied out.
+- The remaining three are deleted, with their disks, when profile B ends or
+  fails.
+- Nothing runs, and no disk or image beyond the prepared base image is kept,
+  between attempts. Every attempt starts on freshly created machines, so no
+  state, warmed cache, or leftover process can carry from one attempt into
+  the next, and host validity starts from a known boot.
+- A repeat attempt is a new attempt at the full ceiling; there is no partial
+  resume of a failed run.
+
+Rejected alternatives, recorded with their machine-hours for the decision
+record: eight 8-vCPU machines running both profiles for 24 hours (208), profile
+B as extra processes on two of profile A's machines (130; A and B would share
+CPU, kernel, and machine-wide faults, so a red verdict could not be
+attributed), and three 2-vCPU replicas with two voters and a 4-vCPU load
+machine (122; a follower fault during a primary fault becomes unavailability,
+and CPU starvation makes elections and every timing bound unreliable).
+
+What these machine sizes change in the claims:
 
 - Correctness invariants (oracle items 1 to 10, 13, and 15) are unchanged at
   any size.
 - RTO is still measured and gated for every event, but the gates are ceilings
-  for this machine shape, doubled from the first draft, and are not product
-  service levels.
+  for this machine shape and are not product service levels.
 - Latency and throughput become records, not claims. The only latency gate is
   a liveness guard in fault-free windows.
 - The workstation shake-down claims no timing at all, and its storage-stall
@@ -512,8 +535,9 @@ a node its own wall clock; otherwise it is skipped and listed. Its receipt is
 always `shake_down`. It is what a developer runs before asking for machines,
 and a seeded ten-minute subset is small enough for the full battery.
 
-A cloud shake-down on the option 1 machines (about one hour, preemptible
-capacity allowed) doubles as calibration for the rate and bound freeze.
+The one-hour calibration on the campaign shapes (see Machine-hours per
+attempt) also serves as a cloud shake-down. Preemptible capacity is allowed
+for it, because its receipt never qualifies.
 
 ## What exists and what must be built
 
