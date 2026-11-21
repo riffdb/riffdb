@@ -36675,10 +36675,11 @@ work_packages:
   name: Promotion anchor retirement in the source-only admission
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0379. Add admission revision 3 and its registry role
-    (decisions 2, 3, 8), retire inside committed-promotion reconciliation behind
-    the reader floor (4, 5, 7, 11), admit a retired source through the ordinary
-    open (6, 9, 10), and amend SPEC 13.5 with the accepted wording (14).
+  objective: Implement ADR-0379. Add admission revision 3, its single dispatch and
+    registry role (decisions 2, 3, 9), retire in an audited receipt transaction
+    behind the reader floor, eagerly for new promotions and lazily for earlier
+    ones (4, 5, 6, 8, 11), admit a retired source through the ordinary open and
+    the retired ledger join (7, 10), and amend SPEC 13.5 as accepted (14).
   requirements: [REP-005, REC-001, REC-004, STO-012, MIG-021, MIG-022]
   required_adrs: [ADR-0379, ADR-0325]
   allowed_paths:
@@ -36693,8 +36694,8 @@ work_packages:
   - release/**
   deliverables:
   - ReplicationPrimaryAdmissionV3 schema, codec, registry role, bounds, and frozen wire vectors.
-  - Retirement transition in reconcile_committed_promotion with the per-database reader floor.
-  - Ordinary source open, discovery, and readiness checks that honor an exact retirement.
+  - Retirement receipt transaction with the per-database reader floor and marker re-pinning.
+  - Ordinary source open, retired ledger join, and lazy retirement at online migration acceptance.
   - Real-daemon and process-crash tests for every ADR-0379 obligation, and compatibility fixtures.
   - SPEC 13.5 amendment, handbook pages for promotion, upgrade, and downgrade limits, release notes.
   acceptance_commands:
