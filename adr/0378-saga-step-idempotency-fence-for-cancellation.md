@@ -9,140 +9,108 @@ acceptance: null
 requires: [ADR-0377]
 amends: []
 supersedes: []
-requirements: [OUT-001, OUT-002, TXN-042, TXN-044, REC-001, SEC-001, REP-010, WF-013]
+requirements: [TXN-042, TXN-044, REC-001, SEC-001, WF-013]
 packages: [WP-951]
 obligations:
-  - id: void-first-late-step-applies-nothing
-    description: After cancel voids a blocked forward step identity, a step command submitted or queued under that identity resolves as voided, applies no mutation, event, outcome, or provenance, and the saga leaves BlockedAuthority.
+  - id: superseded-step-rejected-without-outcome
+    description: A saga step whose carried fencing token differs from the saga row at commit is rejected inside the storage transaction and leaves no outcome, admission, audit, event, or sequence.
     package: WP-951
-    proof: cancel_voids_a_blocked_forward_step_and_a_late_submission_applies_nothing
+    proof: superseded_saga_step_is_rejected_at_commit_and_leaves_no_outcome
+  - id: redrive-after-rejection
+    description: After a rejection the next claimant re-drives the step under the same idempotency identity and it commits normally.
+    package: WP-951
+    proof: new_claimant_redrives_a_rejected_saga_step_under_the_same_identity
+  - id: drop-first-late-step-cannot-commit
+    description: After cancel drops a blocked forward step, a step command queued or submitted under that identity cannot commit, and the saga leaves BlockedAuthority.
+    package: WP-951
+    proof: cancel_drops_a_blocked_forward_step_and_a_late_submission_cannot_commit
   - id: commit-first-cancel-compensates
-    description: When the step commit is ordered before the void, the void writes nothing, returns the stored outcome, and cancel compensates the committed step.
+    description: When the step commit is ordered before the drop, the drop writes nothing and cancel compensates the committed step.
     package: WP-951
-    proof: cancel_compensates_when_the_blocked_forward_step_commits_before_the_void
-  - id: one-terminal-record-per-identity
-    description: A step commit staged in an open commit group and a void of the same identity resolve to exactly one terminal record, whichever the storage gate orders first.
+    proof: cancel_compensates_when_the_blocked_forward_step_commits_before_the_drop
+  - id: drop-sees-unacknowledged-group
+    description: The drop precondition observes a step staged in a commit group that is applied but not yet acknowledged durable.
     package: WP-951
-    proof: void_and_step_commit_in_one_open_group_resolve_to_exactly_one_terminal_record
-  - id: voided-never-replays-as-outcome
-    description: A voided identity returns the RequestVoided public error kind on the gRPC, MCP, CLI, and SDK command and outcome-lookup surfaces, and is never reported as a business outcome or with replayed=true.
+    proof: cancel_drop_sees_a_step_staged_in_an_unacknowledged_commit_group
+  - id: resume-racing-cancel
+    description: A resume that moves the saga between cancel's read and its drop makes the drop lose its compare-and-swap; no resubmitted step is dropped.
     package: WP-951
-    proof: voided_step_identity_never_replays_as_a_business_outcome
-  - id: void-authorization-closed
-    description: A void is produced only by a cancel from the saga's owning principal or an unscoped full-role orchestrator in the same tenant, for a BlockedAuthority saga with a durable cancel request and a pending forward invocation; every other caller, tenant, state, and direction is refused and writes nothing.
+    proof: resume_racing_cancel_never_drops_a_resubmitted_step
+  - id: saga-namespace-reserved
+    description: A principal id in the saga namespace is refused at capability creation and at authentication, for new and existing capabilities.
     package: WP-951
-    proof: void_is_refused_outside_an_authorized_blocked_forward_cancel
-  - id: saga-identity-unreachable-by-applications
-    description: No application, agent, or operator capability can submit a command under a saga delegated actor identity.
+    proof: saga_namespace_principal_is_refused_at_capability_creation_and_authentication
+  - id: unfenced-saga-identity-refused
+    description: A commit whose idempotency identity names a saga delegated actor and carries no fence is refused inside the storage transaction.
     package: WP-951
-    proof: application_principal_cannot_reach_a_saga_delegated_idempotency_identity
-  - id: crash-between-void-and-saga-transition
-    description: A process crash at each point between the cancel request, the void, and the saga transition converges on retry without a second void, a dropped committed step, or a new commit.
+    proof: unfenced_commit_under_a_saga_identity_is_refused
+  - id: crash-around-drop
+    description: A process crash before, during, and after the drop transition converges on restart without a dropped committed step or a new commit.
     package: WP-951
-    proof: crash_between_void_and_saga_cancel_transition_converges_on_retry
-  - id: predecessor-refuses-voided-store
-    description: The first void raises the reader floor to 3 before its record is durable, a binary below reader 3 then refuses the store, and stores that never voided keep floor and bytes.
-    package: WP-951
-    proof: predecessor_reader_refuses_a_store_with_a_voided_admission
-  - id: follower-applies-void
-    description: A follower applies a void receipt atomically with its audit row and, once promoted, still resolves the identity as voided.
-    package: WP-951
-    proof: follower_applies_a_void_receipt_and_resolves_voided_after_promotion
-  - id: void-withheld-in-mixed-version-cluster
-    description: While any registered follower negotiates a catalog below the void record, cancel keeps the ADR-0377 behaviour and emits no void.
-    package: WP-951
-    proof: void_is_withheld_while_a_registered_follower_cannot_read_it
-  - id: voided-record-fixture
-    description: StoredAdmissionVoidedV1 has a frozen registry entry and golden envelope, and every earlier durable schema keeps its hash.
-    package: WP-951
-    proof: stored_admission_voided_v1_golden_envelope_round_trips
+    proof: crash_around_cancel_drop_converges_without_a_dropped_committed_step
   - id: blocked-saga-terminates
     description: An authority-blocked saga whose capability is gone reaches a terminal status through cancel and no longer blocks retire-before.
     package: WP-951
     proof: a_blocked_authority_saga_terminates_after_cancel_and_unblocks_retire_before
-  - id: worker-completes-voided-cancel
-    description: After a restart the saga worker finishes a cancel-requested BlockedAuthority saga whose forward identity is already voided, without a second cancel call and without issuing a void itself.
-    package: WP-951
-    proof: saga_worker_completes_a_cancel_requested_saga_whose_step_identity_is_voided
-  - id: legacy-pending-void-is-lease-fenced
-    description: A legacy durable Pending admission is voided only under the exclusive conflict lease of its command and an exact in-transaction match; while a live attempt holds that lease the void writes nothing and cancel stays retryable.
-    package: WP-951
-    proof: legacy_pending_admission_is_voided_only_when_no_live_attempt_holds_its_conflict_lease
-  - id: void-records-outlive-their-pending-invocation
-    description: History retention never removes a void record while its saga row still holds the voided invocation.
-    package: WP-951
-    proof: retention_keeps_a_void_record_while_its_saga_holds_the_invocation
 review_triggers:
-  - A voided identity is ever replaced, pruned ahead of its saga, or resolved as anything but voided.
-  - A void is written for a compensating step, for a saga outside BlockedAuthority, or from an identity supplied by a caller.
-  - A void is exposed as its own public operation, or any principal other than the saga owner or an unscoped full-role orchestrator in the same tenant can cause one.
-  - A legacy Pending admission is voided without the exclusive conflict lease of its command, or the saga worker issues a void.
-  - The reader floor is raised by anything other than the first void, or a void is emitted while a registered follower negotiates below it.
-  - A void assigns an application commit sequence, or its record, audit row, and V3 receipt are not one transaction.
-  - A step commit path stops rechecking its admission expectation inside the storage transaction.
+  - A saga step is committed on any path that does not check its fence inside the storage transaction that stages it.
+  - The fence is checked outside the mutation-gate lease that stages the step, or against a published rather than transaction-current saga row.
+  - Cancel drops a pending step by any transition other than the atomic drop with its admission precondition.
+  - A principal id in the saga namespace is admitted at capability creation or authentication.
+  - The fence, or anything added by this record, becomes durable bytes, a wire field, or a changelog attribution.
   - An acceptance stamp is written by anyone other than the maintainer.
 ---
 # ADR-0378: Saga Step Idempotency Fence For Cancellation
 
 ## Context
 
-ADR-0377 decision 6 leaves a `BlockedAuthority` saga in place when cancel finds no outcome under its pending forward invocation, because absence is not final. A saga step is an ordinary fresh command (`CommandExecutionPreparation::new` in `saga_operations.rs`) carrying no saga identity; its admission is fused into its commit (`CommandAdmissionExpectationV1::Vacant`), so a command queued by a superseded executor has no durable trace until it commits. The request deadline is a process-local instant checked only at safe points before the storage transaction, and `PendingStepInvocationV1` persists none. Consequence today: a blocked saga whose capability is gone never terminates and blocks `retire-before`.
+ADR-0377 decision 6 leaves a `BlockedAuthority` saga in place when cancel finds no outcome under its pending forward invocation, because absence is not final: a saga step is an ordinary fresh command (`CommandExecutionPreparation::new`, `saga_operations.rs:2347`) carrying no saga identity, its admission is fused into its commit, and a command queued by a superseded executor has no durable trace. The saga therefore never terminates and blocks `retire-before`. An earlier draft of this record proposed a durable "void" record under the step identity (option A below). Independent review challenged that choice; this revision re-derives it from code and recommends the saga-fenced commit (option B) instead. Directive D-001 does not restrict this record: WP-757, WP-760, and WP-772 are complete, and the record repairs the defect ADR-0377 deferred as first priority.
 
-Code facts this record relies on, read at `04e26dd34`: every commit candidate rechecks its admission expectation inside the storage transaction (`CommandCandidateAdmission::recheck_admission`); a terminal non-commit record already exists (`StoredExecutionFailedV1`, V3 attribution `CommandExecutionFailure = 33`); a forward step that ends without a commit already moves the saga to `Compensating` or `AbortedClean` with no ledger entry; saga rows are written by a separate writer (`submit_saga_write`) through the same storage gate. Nothing here was executed; the builder must confirm each by test before depending on it. Directive D-001 does not restrict this record: its condition (WP-757, WP-760, WP-772 open) no longer holds, all three being complete, and the record repairs the defect ADR-0377 deferred as first priority, which the directive's exception covers in any case.
+Code facts read at `04e26dd34`, none executed. (1) Every command commit passes one choke point: `finish_bound_command_candidate` calls `recheck_admission` (`riffdb-commit/src/command_validation.rs:166`; `riffdb-storage-redb/src/application.rs:1550`), which holds the `CommitIntent` and reads through `BatchCore.access`, a `RedbWriteAccess`. (2) The saga writer uses the same access type on the same database and reads its row with `access.read_command_value(SAGA_TABLE, id)` (`saga.rs:825`); the command batch can issue the identical read. (3) Every write access acquires the one `mutation_gate` (`store.rs:6257`, `6447`, `6520`), so saga writes and command batches are totally ordered, and a new access chains from the private applied-but-unpublished composite frontier (`store.rs:7946`). (4) Claim (`saga.rs:878`), resume of a parked saga (`saga_operations.rs:868`), and every cancel attempt (`saga_operations.rs:665`) advance the saga fencing token; prepare and advance keep it. (5) `CommitIntent` and its `CommandAdmissionExpectationV1` are in-memory values (`riffdb-storage-api/src/command.rs:1255`). (6) `ActorId` validates only length (`ids.rs:1213`), `CreateCapabilityRequest.principal_id` is a free string (`admin.proto:383`), no `saga:` reservation exists, and the step key is a public function of the saga id (`saga.rs:1425`).
 
 ## Decision
 
-1. **Void admission (option A).** The commit coordinator gains one operation, `void_admission`, that durably consumes an exact idempotency identity without evaluating a command. In one storage transaction it reads the transaction-current admission state for the identity's lookup candidates and returns `Created` (it wrote the void over a vacant identity, or over a legacy `Pending` row under decision 14), `AlreadyVoided`, `StoredOutcome`, `ExecutionFailed`, `PendingInFlight` (nothing written), or `InputMismatch` (integrity failure, nothing written).
-2. **Durable record.** A new closed record `riffdb.storage.v1.StoredAdmissionVoidedV1`, in a new file `proto/riffdb/storage/v1/admission_void_v1.proto`, is stored in the terminal idempotency table under the existing key of the identity. Fields: identity, canonical input hash, executable plan reference, partition key, `AdmissionVoidReasonV1` (`SAGA_CANCELLATION = 1`, closed), saga id, step index, direction (forward only), the saga revision that carried the cancel request, the cancel request id, and the logical time of the void. It wraps no fabricated pending admission and no actor context. No existing message or enum changes; `StoredExecutionFailedV1..V3` and `ExecutionFailureCodeV1` keep their schema hashes.
-3. **Closed state.** `StoredAdmissionStateV1`, `AdmissionResultV1`, `CandidateAdmissionResult`, `IdempotencyRecordV1`, `CommandAttemptResolution`, `CoordinatorCommandResult`, and `AuthoritativeOutcomeSnapshot` each gain a `Voided` variant with no wildcard arm, so every reader is forced to decide. A void matches an attempt when the identity is a lookup candidate and plan, input hash, and partition key are equal; any other record under the identity is `InputMismatch` as today.
-4. **Late command.** An attempt whose inspection, acquired lookup, or in-transaction `Vacant` recheck finds a void resolves as `Voided`: it is never evaluated or re-evaluated, stages nothing, and assigns no sequence. This is the whole fence; no step commit path gains a new check.
-5. **Versioning.** Register durable format writer 3 and binary reader 3. The first void raises the reader floor to 3 automatically, with no operator step, inside the same `void_admission` call: under the exclusive writer order the `.riffdb-format-v2` marker is replaced and synced, then the void transaction commits. The marker is a sidecar file, so the two cannot be one redb transaction; the order guarantees no void is durable below floor 3, and a crash may leave floor 3 with no void. A predecessor binary refuses the store at preflight; if it meets the record anyway its closed dispatcher returns the typed `UnexpectedRecordType` codec error. A store that never voids keeps its floor and every byte (least-sufficient writer).
-6. **Changelog V3 and durability.** A void is one Immediate transaction containing the void record, one service-audit row, and one V3 receipt with new attribution `CommandAdmissionVoid = 36` (application delta 0, administration delta at most 1, non-empty). Under Standard it drains the acknowledged journal suffix first, so it is ordered after every journaled command and saga frame; no journal frame kind is added. A predecessor follower rejects tag 36 through the closed `from_tag`. A follower applies record and audit row atomically and validates the envelope. The primary emits no void while any registered follower negotiates a catalog below it (ADR-0353 decision 3).
-7. **Sequences and atomicity.** The coordinator's writer lane owns the void. It assigns no application commit sequence, emits no event, outbox intent, outcome, or provenance record, and takes no conflict lease: the storage gate plus the in-transaction recheck arbitrate. The void reads transaction-current state including commits staged in an open group, and is acknowledged only after its own durability, which follows theirs.
-8. **Authorization.** There is no public void operation; only `cancel_saga` produces one. The caller must be in the saga's tenant and be either the saga's owning principal (the retained authority's principal id) or an unscoped full-role orchestrator. The saga must be `BlockedAuthority` with `cancel_requested` durable at the revision read and a pending `Forward` invocation. This is the rule `authorize_existing_saga` enforces today, including its requirement that the caller's live capability holds the saga's execution role; nothing is added or relaxed. The identity is derived by the server from the persisted invocation, never from the request. The blocked retained authority is not consulted: a void grants no effect. Compensating steps and every other state are never voided.
-9. **Audit.** The audit row names the cancelling principal, request id, ingress, and the step command target; the void record carries the same request id and the saga coordinates. No raw key, input, or capability token is stored outside the existing redacted forms.
-10. **Cancel protocol.** (a) Compare-and-swap `cancel_requested` when it is not yet recorded, keeping the invocation (today's behaviour). (b) Call `void_admission`. (c) On `Created` or `AlreadyVoided`: fenced compare-and-swap that drops the invocation and moves to `Compensating` when an earlier effectful step exists, otherwise `AbortedClean`, with a diagnostic naming the void. On `StoredOutcome` or `ExecutionFailed`: keep the invocation and move to `Compensating` so the executor records the stored result (ADR-0377 path). On `PendingInFlight`, a withheld void (decision 6), or any unreadable result: change nothing beyond (a) and return the retryable error. A lost compare-and-swap re-reads and restarts at (a).
-11. **Executor.** A lookup or coordinator result of `Voided` for a forward invocation on a saga with `cancel_requested` takes transition (c). `Voided` on a saga without `cancel_requested`, or for a compensating invocation, is an internal integrity failure and changes nothing. `Voided` is never `Committed`, never a ledger entry, never `replayed=true`.
-12. **Public error kind.** `proto/riffdb/v1/error.proto` gains `PUBLIC_ERROR_KIND_REQUEST_VOIDED = 15`, stable code string `request_voided`, recovery `RECOVERY_ACTION_CORRECT_REQUEST`, no details payload and no new message. A command or outcome-lookup request that resolves a void returns it on gRPC, MCP, and CLI; it is terminal, not retryable under the same key, and never carries an outcome or `replayed`. `cancel_saga` returns the saga view as today. Regeneration scope: `riffdb-proto` generated code and public schema fixtures, `riffdb-errors` (`PublicErrorKind`, `ApplicationErrorCode`), the gRPC and MCP error mappings, the service DTOs, and the Rust, Go, TypeScript, and Python clients with their error-kind conformance tables. A client built before this change sees an unknown enum value; the handbook compatibility page must say so.
-13. **Recovery.** Each crash point is idempotent: after (a) the saga is unchanged apart from the request; after (b) a retried cancel or a resumed executor finds the void and performs (c); the void transaction is all-or-nothing in redb; restart creates no void and no commit. Backup and restore carry the record and the reader floor.
-
-14. **Legacy `Pending` admissions.** A durable `Pending` row under the identity is voidable only when no live attempt can be evaluating it, established as follows. The coordinator derives the command's logical conflict keys from the persisted invocation input and pinned plan and acquires their exclusive lease, bounded by the cancel deadline. `TXN-001` requires every attempt to hold that lease from before evaluation, so holding it proves no attempt in this process is evaluating; a prior process has no attempts after restart, and a fenced former primary cannot commit to this history. Under the lease, one transaction requires the row to equal the invocation's identity, plan, input hash, and partition key and replaces it with the void; an attempt still queued then finds the void at its own lookup. If the lease is not granted in time the result is `PendingInFlight`. A plan whose conflict keys depend on a snapshot read (indexed selection) is not provable this way and stays `PendingInFlight`. "Executor is gone" is never inferred from time, lease expiry on the saga row, or absence of a worker.
-15. **Worker completion.** The saga worker, at start-up and in its ordinary bounded pass, selects `BlockedAuthority` sagas with `cancel_requested` and a pending forward invocation through the existing non-terminal index, looks up the identity, and performs transition (c) when it is voided. It never calls `void_admission` and changes nothing for any other lookup result. The pass is bounded per partition like other claims (`WF-013`).
-16. **Specification.** The implementing change adds this requirement to `SPEC.md` beside `OUT-001`, in the same change as the code: "`OUT-005` An idempotency identity that was durably voided before any outcome or deterministic execution failure was persisted under it MUST return the typed `RequestVoided` public error on every later request with the same identity and canonical input hash, MUST NOT execute the command, and MUST NOT be reported as an outcome or with `replayed=true`. A void MUST be terminal, MUST NOT replace a persisted outcome or execution failure, and MUST be written only by an operation an accepted decision record names. `OUT-001` applies to identities with a persisted outcome; `OUT-002` is unchanged." This record cites `OUT-001` and `OUT-002` until `OUT-005` is registered.
+1. **Fence carried by the step (option B).** The saga step authorization carries `SagaStepFence { saga_id, fencing_token, step_index, direction }`, taken from the saga row the executor read. `CommandExecutionPreparation` derives the fence from that authorization, so a saga step cannot be prepared without it, and copies it into the in-memory `CommitIntent` beside the admission expectation. It is never encoded.
+2. **Check at the choke point.** `recheck_admission` reads the transaction-current saga row before the admission recheck when the intent carries a fence. The candidate proceeds only if the row exists, its fencing token equals the carried token, and its pending invocation has the carried step index and direction. Otherwise it returns a new closed arm `CandidateAdmissionResult::SagaFenceSuperseded`, which abandons the candidate with nothing staged. Both expectation classes (`Vacant` and `ExistingPending`) take the check.
+3. **Rejection is non-terminal.** A superseded attempt writes no outcome, no pending admission, no audit row, and assigns no sequence. The coordinator reports a new non-terminal `CommandExecutionErrorKind::SagaStepSuperseded`. The executor that receives it stops driving the saga and changes nothing; its own advance would lose the fenced compare-and-swap anyway. Whoever holds the current token re-drives the invocation under the same idempotency identity, which is still vacant.
+4. **Mandatory for saga identities.** A commit intent whose idempotency identity principal is in the saga namespace and carries no fence is refused at the same point as an integrity failure. No caller outside the saga executor can construct a fence.
+5. **Atomic drop.** The saga writer gains one request, `DropPendingIfNoTerminal`, executed in its ordinary batch under the mutation gate: compare the expected revision; read the transaction-current admission state for the pending identity's lookup candidates with the existing `read_admission`; if a `StoredOutcome` or `ExecutionFailed` exists, write nothing and return it; otherwise write the next row with the fencing token advanced, the invocation dropped, and status `Compensating` when an earlier effectful step exists, else `AbortedClean`. A legacy `Pending` row does not block the drop, because its attempt must pass decision 2.
+6. **Cancel.** For a `BlockedAuthority` saga with a pending `Forward` invocation, cancel issues `DropPendingIfNoTerminal` in place of today's lookup-then-swap. Dropped: the saga proceeds to compensation or `AbortedClean`. Terminal returned: keep the invocation and move to `Compensating` so the executor records the stored result (the ADR-0377 path). Revision conflict: re-read, re-authorize, retry. Storage error: retryable, nothing changed. Compensating invocations and other states keep ADR-0377 behaviour.
+7. **Ordering argument.** The gate totally orders the step's batch and the drop. Step first: its outcome is staged in the frontier the drop's access chains from, so the drop returns the terminal and writes nothing. Drop first: the step's later recheck reads a row with a different token and no matching invocation, and is rejected. A step cannot pass the check before the drop and stage after it, because check and stage happen under one gate lease held by the batch. A resume between cancel's read and its drop changes the revision, so the drop conflicts.
+8. **Namespace reservation.** The `saga:` prefix is reserved for delegated saga actors. `CreateCapability` (normal and bootstrap) rejects a `principal_id` with that prefix as a validation error. Authentication denies any stored capability whose principal has the prefix and reports it once per capability per process; such a capability must be revoked and re-issued under another name. Without this, a holder of capability-administration authority can name a principal after a saga actor in the tenant and, with a grant on the step command, pre-commit a step out of order (the saga adopts it as its own) or poison it with different input (the saga step then fails with key reuse and the saga cannot advance).
+9. **Authorization.** Cancel keeps the ADR-0377 rule unchanged: same tenant, the saga's execution role under the caller's live capability, and owning principal or unscoped full-role orchestrator. No new authority exists; the drop grants no effect.
+10. **Nothing durable changes.** No record, proto message or enum, journal frame, changelog attribution, format writer, reader floor, public error kind, or SDK changes. Followers, backup, restore, and export are untouched. A rolling upgrade has no ordering constraint: an in-memory attempt does not survive the restart that installs the new binary.
 
 ## Options considered
 
-1. **(A) Void admission:** chosen. The idempotency table is already the single arbiter every commit rechecks inside its transaction, so the fence needs no new check on the commit path and exhaustive matches force every reader to handle it. Cost: one record type, one attribution tag, a reader-floor activation, and one coordinator operation.
-2. **(A') A new `ExecutionFailureCode` value on `StoredExecutionFailedV1`:** rejected. It changes the schema hash of three frozen durable messages and a public enum in four SDKs, asserts that an evaluation failed when none ran, and requires fabricating a pending admission with actor and logical time.
-3. **(B) Saga-fenced step commit:** rejected. Carrying saga id and fencing token and validating the saga row inside the step commit needs the saga table readable on every commit path variant (serial micro-batch, deferred epoch, detached group) with nothing forcing coverage; it needs cancel to bump the token and then read at a snapshot provably after that bump; it makes a lease takeover reject an in-flight step that commits today; and it crosses the saga and command authority owners that ADR-0354 option 2 kept apart. Unifying the two writers is a larger change than A and touches the hot path for every saga step. It has no durable or wire change, which is its only advantage.
-4. **(C1) Coordinator-ordered barrier:** unsound. A superseded executor may not have submitted yet, and attempts wait on conflict leases and retry out of queue order, so no barrier provably follows it.
-5. **(C2) Durable admission before queueing:** unsound alone. Absence still precedes a late admission unless the admission is itself fenced, which reduces to B, and it adds a durable write to every step.
-6. **(C3) Persisted deadline:** rejected in ADR-0377; a commit can land after its last deadline check.
-7. **(C4) Post-evaluation authorizer reads the saga row:** unsound. It runs before the storage transaction and is not atomic with the commit.
-8. **(C5) Process-local tombstone with drain of in-flight attempts:** rejected. The guarantee would rest on unpersisted state, on every submission path registering, and on primary fencing after an uncoordinated failover.
+1. **(B) Saga-fenced step commit with atomic drop:** chosen. The saga row is readable at the single commit choke point through the access the batch already holds, ordering with the saga writer is total, and the token already advances on claim, resume, and cancel. It adds one point read per saga step and no durable or public surface.
+2. **(A) Void admission:** documented alternative, not chosen. A terminal `StoredAdmissionVoidedV1` under the identity is also sound (the same choke point rechecks `Vacant`), but costs a durable record, a V3 attribution, a reader-floor activation that cannot share the void's transaction (the marker is a sidecar file), follower withholding that cannot be enforced (the negotiated version exists only per live stream), a guard on saga state that is check-then-act unless the void transaction also validates the saga revision, about ten more reader sites, and a public error kind no legitimate caller can reach once decision 8 holds. Choose A only if a fence must outlive the saga row.
+3. **(B') Token bump, then published read, then drop:** rejected; it depends on the published read being ordered after the bump. Decision 5 removes that dependency.
+4. **(C) Ordered barrier, durable pre-admission, persisted deadline, post-evaluation saga check, process-local tombstone:** each unsound or resting on unpersisted state, as argued in ADR-0377 option 2 and in review.
 
 ## Consequences
 
-- An authority-blocked saga with a pending forward step terminates through cancel and stops blocking `retire-before`.
-- A void is irrevocable: the voided forward step can never run, and a saga that has one can only compensate or abort. This is why the cancel request is made durable first.
-- After the first void a store cannot be opened by a predecessor binary, and a mixed-version cluster keeps the ADR-0377 behaviour until every registered follower can read the record.
-- A crash after the void and before the saga transition is finished by the worker (decision 15), by a retried cancel, or by resume.
-- A legacy `Pending` row whose plan uses indexed selection, or whose lease is held, still blocks cancel with a retryable error.
-- Clients built before this change see an unknown public error kind for a voided replay.
-- **Out of scope:** a public or operator void operation; voiding application-submitted keys; voiding compensating steps; cancel of `BlockedRetryable` or running sagas beyond today's rules; persisting request deadlines; voiding `Pending` rows without the conflict lease; any change to saga row encoding or journal frames; any public Protobuf change beyond the one enum value.
-- **Builder must verify (each is unproven and blocks the dependent decision if false):** (1) History retention prunes idempotency rows (`retention.rs`); confirm a void record, which has no commit sequence, is never removed while its saga row holds the invocation, and add that rule if absent. (2) `ActorId` is a free-form string; confirm no capability principal can be named in the `saga:` namespace, and if one can, stop and report, because reserving the prefix changes capability creation. (3) Confirm an Immediate transaction under Standard is ordered after every staged and unpublished command group, not only the acknowledged journal suffix. (4) Confirm every evaluating attempt holds its conflict lease until its terminal write is staged, on the serial, deferred-epoch, and detached-group paths (decision 14 depends on it). (5) Confirm whether the export audit stream needs a redaction rule for the void's audit row.
+- An authority-blocked saga with a pending forward step terminates through one cancel call and stops blocking `retire-before`.
+- A step in flight when its saga's token advances is now rejected and re-driven instead of committing and being adopted later. This includes a cancel of a running saga, which advances the token today: the step is re-driven by the next claimant and then compensated.
+- `CreateCapability` gains one validation rule and authentication one denial; both are user-visible and need handbook text. Existing capabilities named in the namespace stop authenticating.
+- Deterministic-failure terminalisation is not fenced: a superseded attempt may still record `ExecutionFailed`, which has no effect and is what the re-drive would compute.
+- **Maintainer answers given for design A that are now moot:** the new public error kind and proposed `OUT-005` (no voided replay exists); the automatic reader floor (no format change); voiding orphaned `Pending` admissions (a `Pending` row no longer blocks the drop); worker completion of a voided cancel (the drop is one transition with no intermediate state). The authorization answer stands as decision 9.
+- **Out of scope:** any durable or wire change; fencing ordinary commands; dropping compensating invocations; changing when cancel, claim, or resume advance the token; removing the legacy `Pending` admission path.
+- **Builder must verify (stop and report if false):** (1) on the serial micro-batch, deferred-epoch, and detached-group paths the gate lease is held from `recheck_admission` until the candidate is staged or abandoned; (2) a write access begun after a sealed, unacknowledged epoch reads that epoch's rows, in both commit profiles; (3) the public execute and outcome-lookup paths bind the idempotency identity to the caller's own principal id, so decision 8 closes every external route; (4) the fused start audit of a rejected fresh attempt is never written.
+- **Open question 1:** Is denying existing `saga:`-named capabilities at authentication acceptable, or is a start-up refusal or a migration wanted?
+- **Open question 2:** Is rejecting and re-driving the in-flight step of a running saga on cancel acceptable, or should cancel stop advancing the token for a saga that is not parked (a change to ADR-0377 behaviour)?
+- **Open question 3:** Decision 4 keys on the `saga:` prefix inside storage. Is a string-prefix rule acceptable there, or should the identity carry a typed actor class (a larger change)?
 
 ## Standing design tests
 
-- **Interface safety:** no public surface can void an identity, name the identity to void, void a compensating step, or observe a void as success or as a replayed outcome; the one new public value is an error kind.
-- **Scale:** one void is one bounded point transaction with at most eight candidate reads and one audit row; at most one void exists per saga forward step, and the record is bounded by the existing 128 KiB envelope ceiling.
+- **Interface safety:** no public surface can supply, omit, or forge a fence, name a saga actor as a principal, or drop a step whose outcome exists.
+- **Scale:** one extra point read per saga step commit and at most eight candidate reads per drop; no scan, no retained state, no new durable row.
 
 ## Checks
 
-- `tests/service/service_end_to_end.rs`: both race orders with explicit hooks at submission, group staging, and the void (no sleeps); authorization negatives; public-surface replay.
-- `tests/storage_recovery/`: process-level crash at each point of decision 10; V3 receipt for tag 36; predecessor-reader refusal.
-- Replication tests for follower apply, promotion, and mixed-version withholding.
-- Public error conformance for `REQUEST_VOIDED` across gRPC, MCP, CLI, and the four clients.
-- `crates/riffdb-proto/fixtures/` registry, readable registry, schema inventory, and wire vectors; golden envelope for the new record.
-- A deterministic schedule test for `void_admission` against a concurrent commit group in `riffdb-commit`.
-- `./scripts/check-version-topology`, `./scripts/check-adr-obligations`, `./scripts/check-requirement-coverage`.
+- `tests/service/service_end_to_end.rs`: both race orders, the unacknowledged-group case, resume racing cancel, and re-drive, using explicit hooks at submission, staging, and the drop (no sleeps), under production-default durability.
+- `tests/storage_recovery/`: process-level crash before, during, and after the drop.
+- Capability creation and authentication negatives for the reserved namespace on gRPC, MCP, and CLI.
+- A deterministic schedule test in `riffdb-commit` for the fence against a concurrent saga write.
+- `./scripts/check-generated` shows no durable fixture or generated client changed.
+- `./scripts/check-adr-obligations`, `./scripts/check-requirement-coverage`.

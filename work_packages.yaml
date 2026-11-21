@@ -36628,56 +36628,46 @@ work_packages:
   - Saga cancel drops a pending forward step without a durable idempotency fence.
   - Follower retirement proceeds without a valid primary lease.
 - id: WP-951
-  name: Saga step idempotency fence for cancellation
+  name: Saga-fenced step commit and atomic cancel drop
   tier: guarantee
   depends_on: [WP-950]
-  objective: Implement ADR-0378. Add the coordinator void-admission operation and
-    the StoredAdmissionVoidedV1 record with its V3 attribution and reader-floor
-    activation (decisions 1 to 7), then make saga cancel and the saga executor use
-    it under the stated authorization rule (decisions 8 to 15), with the
-    REQUEST_VOIDED public error kind and the OUT-005 requirement text (12, 16).
-  requirements: [OUT-001, OUT-002, TXN-042, TXN-044, REC-001, SEC-001, REP-010, WF-013]
+  objective: Implement ADR-0378. Carry the saga fence in the step preparation and
+    check it at the commit choke point (decisions 1 to 4), add the atomic drop
+    transition and use it in cancel (5 to 7), and reserve the saga principal
+    namespace (8). No durable or wire format changes.
+  requirements: [TXN-042, TXN-044, REC-001, SEC-001, WF-013]
   required_adrs: [ADR-0378, ADR-0377]
   allowed_paths:
-  - SPEC.md
   - work_packages.yaml
   - adr/README.md
   - adr/0378-saga-step-idempotency-fence-for-cancellation.md
-  - proto/**
   - crates/**
-  - clients/**
   - tests/**
   - docs/**
-  - fixtures/**
   deliverables:
-  - Coordinator void-admission operation with a deterministic schedule test against a concurrent commit group.
-  - StoredAdmissionVoidedV1 schema, registry entry, golden envelope, and regenerated durable fixtures.
-  - V3 attribution 36 with follower apply, mixed-version withholding, and predecessor refusal.
-  - Saga cancel and executor transitions with public-boundary tests for both race orders and each crash point.
-  - PUBLIC_ERROR_KIND_REQUEST_VOIDED with regenerated Rust, Go, TypeScript, and Python clients and conformance tables.
-  - SPEC.md requirement OUT-005 as worded in ADR-0378 decision 16, in the same change as the code.
-  - Lease-fenced void of legacy Pending admissions and saga-worker completion of voided cancels.
-  - Handbook pages for saga cancellation, upgrade constraints, and the void replay rule.
+  - Saga fence on the step authorization, preparation, and commit intent, checked in recheck_admission.
+  - DropPendingIfNoTerminal saga write and the cancel path that uses it.
+  - Saga principal namespace refused at capability creation and authentication.
+  - Public-boundary tests for both race orders, re-drive, resume racing cancel, and each crash point.
+  - Handbook pages for saga cancellation and the reserved principal namespace.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-951
   - ./scripts/check-adr-form
   - ./scripts/adr-index --check
   - ./scripts/check-adr-obligations
   - ./scripts/check-requirement-coverage
-  - ./scripts/check-version-topology
+  - ./scripts/check-generated
   - ./scripts/ci-all
   exit_gate: ADR-0378 is accepted by the maintainer, every obligation resolves to a
-    passing public-boundary test, and an authority-blocked saga terminates through
-    cancel in the end-to-end suite with full workspace verification passing.
+    passing public-boundary test, an authority-blocked saga terminates through
+    cancel in the end-to-end suite, and no durable fixture or generated client changed.
   standing_design_tests:
-    interface_safety: No public surface can void an identity, name the identity to
-      void, void a compensating step, or observe a void as success or a replayed outcome.
-    scale: One void is one bounded point transaction with at most eight candidate
-      reads and one audit row, and at most one void exists per saga forward step.
+    interface_safety: No public surface can supply, omit, or forge a fence, name a
+      saga actor as a principal, or drop a step whose outcome exists.
+    scale: One extra point read per saga step commit and at most eight candidate
+      reads per drop, with no scan and no new durable row.
   human_review_triggers:
-  - A void is written for a compensating step, outside BlockedAuthority, or from a caller-supplied identity.
-  - A void assigns an application commit sequence or is not atomic with its audit row and V3 receipt.
-  - A voided identity is reported as a business outcome or with replayed=true.
-  - The reader floor is raised by anything other than the first void.
-  - A legacy Pending admission is voided without the exclusive conflict lease of its command.
+  - A saga step commits on a path that does not check its fence inside the staging transaction.
+  - Cancel drops a pending step by any transition other than the atomic drop.
+  - Anything added by ADR-0378 becomes durable bytes, a wire field, or a changelog attribution.
   - Any builder-must-verify item in ADR-0378 Consequences proves false.
