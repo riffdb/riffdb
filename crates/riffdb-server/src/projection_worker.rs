@@ -5,7 +5,7 @@
 
 //! Bounded owner for projection recovery and contiguous live catch-up.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -270,6 +270,12 @@ fn finish_projection_pass(
 #[derive(Default)]
 struct ProjectionWorkerState {
     validated: BTreeSet<ProjectionIdentity>,
+    /// Identities whose validation is currently deferred; membership changes
+    /// are the only moments the deferral is logged.
+    deferred: BTreeSet<ProjectionIdentity>,
+    /// Generations that validated clean while another generation of the same
+    /// identity was deferred, so they are not replayed again every pass.
+    clean_generations: BTreeMap<ProjectionIdentity, BTreeSet<ProjectionGeneration>>,
     active: Option<ActiveCatalogSnapshot>,
 }
 
@@ -362,6 +368,7 @@ where
 {
     let identity = schema.identity().clone();
     let mut controller = ProjectionController::new(storage, notifier);
+    let mut deferred_this_pass = false;
     for _ in 0..MAX_CONTROL_TRANSITIONS_PER_PASS {
         let status = controller
             .repository()
@@ -378,13 +385,31 @@ where
             }
         }
 
-        if !state.validated.contains(&identity) {
-            match validate_retained_generations(&mut controller, resolved, &schema, &status)? {
+        if !state.validated.contains(&identity) && !deferred_this_pass {
+            let clean = state.clean_generations.entry(identity.clone()).or_default();
+            match validate_retained_generations(&mut controller, resolved, &schema, &status, clean)?
+            {
                 ValidationProgress::Clean => {
+                    state.clean_generations.remove(&identity);
                     state.validated.insert(identity.clone());
+                    if state.deferred.remove(&identity) {
+                        tracing::info!(
+                            projection_id = %identity.projection_id(),
+                            "projection validation completed after being deferred"
+                        );
+                    }
                 }
-                // Not remembered: validation is attempted again next pass.
-                ValidationProgress::Deferred => {}
+                // Not remembered as validated: one attempt is made per pass,
+                // and the deferral is logged only when it begins.
+                ValidationProgress::Deferred => {
+                    deferred_this_pass = true;
+                    if state.deferred.insert(identity.clone()) {
+                        tracing::warn!(
+                            projection_id = %identity.projection_id(),
+                            "projection validation deferred: replay history is pruned and no recovery checkpoint covers it; the projection keeps applying forward unvalidated"
+                        );
+                    }
+                }
                 ValidationProgress::StateChanged => continue,
             }
         }
@@ -487,6 +512,7 @@ fn validate_retained_generations<R>(
     resolved: &ResolvedProjectionPlan,
     schema: &CheckedProjectionSchema,
     status: &riffdb_storage_api::ProjectionStatus,
+    clean_generations: &mut BTreeSet<ProjectionGeneration>,
 ) -> Result<ValidationProgress, ProjectionWorkerError>
 where
     R: AuthoritativeScanReader
@@ -536,6 +562,9 @@ where
     .flatten()
     {
         let generation = position.generation();
+        if clean_generations.contains(&generation) {
+            continue;
+        }
         // The published generation of a Ready or Rebuilding projection that
         // is still applying. A candidate is never served and is not fenced by
         // retention, so it keeps the strict rule.
@@ -556,7 +585,10 @@ where
                 generation,
                 limit,
             ) {
-                Ok(ProjectionRecoveryOutcome::Clean(_)) => break,
+                Ok(ProjectionRecoveryOutcome::Clean(_)) => {
+                    clean_generations.insert(generation);
+                    break;
+                }
                 Ok(
                     ProjectionRecoveryOutcome::FenceChanged
                     | ProjectionRecoveryOutcome::RebuildAllocated { .. },
@@ -1477,6 +1509,8 @@ mod tests {
             /// this many recovery-checkpoint reads onward (`None`: never).
             published_checkpoint_from_read: Option<usize>,
             published_checkpoint_reads: Arc<std::sync::atomic::AtomicUsize>,
+            /// Every recovery-checkpoint read, for any generation.
+            checkpoint_reads_total: Arc<std::sync::atomic::AtomicUsize>,
             /// Control transitions that left a failure recorded.
             recorded_failures: Arc<std::sync::atomic::AtomicUsize>,
         }
@@ -1591,6 +1625,8 @@ mod tests {
                 generation: ProjectionGeneration,
             ) -> Result<Option<(CommitSequence, Vec<StoredProjectionStateV1>)>, StorageError>
             {
+                self.checkpoint_reads_total
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let control = self.control.lock().unwrap();
                 if self.candidate_has_checkpoint
                     && control
@@ -1810,6 +1846,7 @@ mod tests {
             published_checkpoint_from_read: None,
             published_checkpoint_reads: Arc::default(),
             recorded_failures: Arc::default(),
+            checkpoint_reads_total: Arc::default(),
         };
         let mut state_a = ProjectionWorkerState::default();
         drive_projection(
@@ -1842,6 +1879,7 @@ mod tests {
             published_checkpoint_from_read: None,
             published_checkpoint_reads: Arc::default(),
             recorded_failures: Arc::default(),
+            checkpoint_reads_total: Arc::default(),
         };
         let mut state_b = ProjectionWorkerState::default();
         drive_projection(
@@ -1885,6 +1923,7 @@ mod tests {
                 published_checkpoint_from_read,
                 published_checkpoint_reads: Arc::clone(reads),
                 recorded_failures: Arc::default(),
+                checkpoint_reads_total: Arc::default(),
             }
         };
 
@@ -1923,6 +1962,10 @@ mod tests {
         .expect("an unvalidatable Ready projection must keep applying forward");
         assert_eq!(*control_d.lock().unwrap(), ready_through(seq4));
         assert!(!state_d.validated.contains(&identity));
+        assert!(
+            state_d.deferred.contains(&identity),
+            "the deferral is tracked so it is reported once, not every pass"
+        );
         // A later pass, once a retention step has written a covering
         // checkpoint, validates and remembers it.
         drive_projection(
@@ -1935,6 +1978,7 @@ mod tests {
         .expect("validation completes once a covering checkpoint exists");
         assert!(state_d.validated.contains(&identity));
         assert_eq!(*control_d.lock().unwrap(), ready_through(seq4));
+        assert!(!state_d.deferred.contains(&identity));
 
         // Case F: Rebuilding with a healthy published generation at seq3 that
         // has no covering checkpoint, and a checkpointed candidate at seq2.
@@ -1960,15 +2004,35 @@ mod tests {
         let mut repo_f = ready_repo(&control_f, None, &Arc::default());
         repo_f.candidate_has_checkpoint = true;
         let failures_f = Arc::clone(&repo_f.recorded_failures);
+        let reads_f = Arc::clone(&repo_f.checkpoint_reads_total);
+        let repo_f_again = repo_f.clone();
+        let mut state_f = ProjectionWorkerState::default();
         drive_projection(
             repo_f,
             ProjectionNotifier::from_registry(&registry),
             &resolved,
             schema.clone(),
-            &mut ProjectionWorkerState::default(),
+            &mut state_f,
         )
         .expect("rebuild completes beside an unvalidatable healthy published generation");
         assert_eq!(failures_f.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // One deferred attempt for the published generation (two checkpoint
+        // reads) and one validation of the candidate, however many control
+        // transitions the pass makes.
+        assert_eq!(reads_f.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // The candidate validated on its own and is now the published
+        // generation: the next pass does not replay it again.
+        drive_projection(
+            repo_f_again,
+            ProjectionNotifier::from_registry(&registry),
+            &resolved,
+            schema.clone(),
+            &mut state_f,
+        )
+        .expect("second pass");
+        assert_eq!(reads_f.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(state_f.validated.contains(&identity));
+        assert!(!state_f.deferred.contains(&identity));
         let final_f = control_f.lock().unwrap().clone();
         assert_eq!(final_f.lifecycle(), ProjectionLifecycleV1::Ready);
         assert_eq!(
