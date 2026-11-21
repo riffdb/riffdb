@@ -350,6 +350,7 @@ pub struct ListenerBounds {
     idle_timeout: Duration,
     keepalive_interval: Duration,
     drain_timeout: Duration,
+    max_pre_auth_connections_per_peer: Option<NonZeroU32>,
 }
 
 impl ListenerBounds {
@@ -378,7 +379,25 @@ impl ListenerBounds {
             idle_timeout,
             keepalive_interval,
             drain_timeout,
+            max_pre_auth_connections_per_peer: None,
         })
+    }
+
+    /// Configures an explicit per-peer-IP pre-authentication connection ceiling.
+    ///
+    /// When omitted, the server derives a conservative default from
+    /// `max_connections`. The override must not exceed `max_connections`.
+    pub fn with_max_pre_auth_connections_per_peer(
+        mut self,
+        limit: Option<NonZeroU32>,
+    ) -> Result<Self, RemoteConfigError> {
+        if let Some(value) = limit
+            && value.get() > self.max_connections.get()
+        {
+            return Err(RemoteConfigError::InvalidBound);
+        }
+        self.max_pre_auth_connections_per_peer = limit;
+        Ok(self)
     }
 
     /// Safe alpha defaults used when no explicit remote bounds are present.
@@ -429,6 +448,12 @@ impl ListenerBounds {
     #[must_use]
     pub const fn drain_timeout(self) -> Duration {
         self.drain_timeout
+    }
+
+    /// Returns the optional per-peer-IP pre-authentication connection ceiling.
+    #[must_use]
+    pub const fn max_pre_auth_connections_per_peer(self) -> Option<NonZeroU32> {
+        self.max_pre_auth_connections_per_peer
     }
 }
 

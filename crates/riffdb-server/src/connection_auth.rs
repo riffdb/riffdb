@@ -93,9 +93,21 @@ pub(crate) struct PreAuthAdmissionPool {
 
 impl PreAuthAdmissionPool {
     pub(crate) fn new(maximum_connections: usize) -> Self {
+        Self::with_per_peer_override(maximum_connections, None)
+    }
+
+    pub(crate) fn with_per_peer_override(
+        maximum_connections: usize,
+        per_peer_override: Option<std::num::NonZeroU32>,
+    ) -> Self {
+        let global_limit = pre_auth_slot_limit(maximum_connections);
+        let per_peer_limit = per_peer_override.map_or_else(
+            || pre_auth_per_peer_slot_limit(maximum_connections),
+            |configured| (configured.get() as usize).clamp(1, global_limit),
+        );
         Self {
-            global: Arc::new(Semaphore::new(pre_auth_slot_limit(maximum_connections))),
-            per_peer_limit: pre_auth_per_peer_slot_limit(maximum_connections),
+            global: Arc::new(Semaphore::new(global_limit)),
+            per_peer_limit,
             per_peer_counts: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -111,7 +123,10 @@ impl PreAuthAdmissionPool {
 
     pub(crate) fn try_acquire(&self, peer_ip: Option<IpAddr>) -> Option<PreAuthPermit> {
         let global_permit = Arc::clone(&self.global).try_acquire_owned().ok()?;
-        if let Some(ip) = peer_ip {
+        // Loopback traffic originates from local host processes (and shares one
+        // IP across all local clients/pools); bound it by the global pre-auth
+        // pool rather than the remote per-peer cap.
+        if let Some(ip) = peer_ip.filter(|ip| !ip.is_loopback()) {
             let mut counts = self.per_peer_counts.lock().ok()?;
             let entry = counts.entry(ip).or_insert(0);
             if *entry >= self.per_peer_limit {

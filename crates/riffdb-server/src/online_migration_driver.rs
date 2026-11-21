@@ -92,7 +92,7 @@ pub(crate) fn drive_online_migration_to_convergence(
     deferred_attempts: u8,
 ) -> Result<OnlineMigrationBackgroundOutcome, ()> {
     let (mut receipt, candidate_bytes, migration_bytes) = {
-        let slot = maintenance_storage.lock().map_err(|_| ())?;
+        let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
         let Some(receipt) = maintenance
             .read_online_contract_migration_receipt(operation_id)
@@ -145,7 +145,7 @@ pub(crate) fn drive_online_migration_to_convergence(
             });
         }
         let snapshot_res = {
-            let slot = maintenance_storage.lock().map_err(|_| ())?;
+            let slot = maintenance_storage.read().map_err(|_| ())?;
             let maintenance = slot.ordinary_ref().map_err(|_| ())?;
             RedbOnlineMigrationController::finish_snapshotting_with_pacing(
                 maintenance,
@@ -207,7 +207,7 @@ pub(crate) fn drive_online_migration_to_convergence(
 
     if receipt.current_phase() == OnlineMigrationPhaseV1::Backfilling {
         let mut stage = {
-            let slot = maintenance_storage.lock().map_err(|_| ())?;
+            let slot = maintenance_storage.read().map_err(|_| ())?;
             let maintenance = slot.ordinary_ref().map_err(|_| ())?;
             RedbOnlineMigrationController::open_stage(maintenance, operation_id, commit_profile)
                 .map_err(|_| ())?
@@ -267,7 +267,7 @@ pub(crate) fn drive_online_migration_to_convergence(
                         checked_rows,
                         changed_rows,
                     )?;
-                    let slot = maintenance_storage.lock().map_err(|_| ())?;
+                    let slot = maintenance_storage.read().map_err(|_| ())?;
                     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
                     if let Some(cur) = maintenance
                         .read_online_contract_migration_receipt(operation_id)
@@ -304,7 +304,7 @@ pub(crate) fn drive_online_migration_to_convergence(
 
     if receipt.current_phase() == OnlineMigrationPhaseV1::CatchingUp {
         let mut stage = {
-            let slot = maintenance_storage.lock().map_err(|_| ())?;
+            let slot = maintenance_storage.read().map_err(|_| ())?;
             let maintenance = slot.ordinary_ref().map_err(|_| ())?;
             RedbOnlineMigrationController::open_stage(maintenance, operation_id, commit_profile)
                 .map_err(|_| ())?
@@ -467,7 +467,7 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
     }
 
     let mut stage = {
-        let slot = maintenance_storage.lock().map_err(|_| ())?;
+        let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
         match maintenance
             .read_online_contract_migration_receipt(operation_id)
@@ -610,7 +610,7 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
     drop(ports);
 
     {
-        let slot = maintenance_storage.lock().map_err(|_| ())?;
+        let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
         match maintenance
             .read_online_contract_migration_receipt(operation_id)
@@ -644,7 +644,7 @@ pub(crate) fn publish_and_complete_online_cutover(
     operation_id: ContractMigrationOperationId,
     administration_sequence: AdministrationSequence,
 ) -> Result<(), ()> {
-    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let slot = maintenance_storage.read().map_err(|_| ())?;
     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
     let receipt = maintenance
         .read_online_contract_migration_receipt(operation_id)
@@ -686,7 +686,7 @@ fn inspect_phase_locked(
     maintenance_storage: &SharedMaintenanceStorage,
     operation_id: ContractMigrationOperationId,
 ) -> Result<OnlineMigrationPhaseV1, ()> {
-    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let slot = maintenance_storage.read().map_err(|_| ())?;
     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
     let receipt = maintenance
         .read_online_contract_migration_receipt(operation_id)
@@ -701,7 +701,7 @@ fn update_backfill_progress_locked(
     checked_rows: u64,
     changed_rows: u64,
 ) -> Result<(), ()> {
-    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let slot = maintenance_storage.read().map_err(|_| ())?;
     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
     let Some(current) = maintenance
         .read_online_contract_migration_receipt(operation_id)
@@ -729,7 +729,7 @@ fn update_catch_up_progress_locked(
     lag_commits: u64,
     catch_up_lagging: bool,
 ) -> Result<(), ()> {
-    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let slot = maintenance_storage.read().map_err(|_| ())?;
     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
     let Some(current) = maintenance
         .read_online_contract_migration_receipt(operation_id)
@@ -756,7 +756,7 @@ fn fail_closed_locked(
     failure: ContractMigrationReceiptFailureV1,
     finding_code: Option<&str>,
 ) -> Result<(), ()> {
-    let slot = maintenance_storage.lock().map_err(|_| ())?;
+    let slot = maintenance_storage.read().map_err(|_| ())?;
     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
     RedbOnlineMigrationController::fail_closed(
         maintenance,

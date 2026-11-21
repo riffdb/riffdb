@@ -1130,9 +1130,14 @@ impl ProductionApplicationService {
         let initial_progress = shared
             .observe_replication_source_progress_for_voters_v3(quorum_voters.as_deref())
             .map_err(|_| PublicError::outcome_unknown())?;
-        let target_sequence = initial_progress.history().tail().sequence();
-        if initial_progress
-            .has_quorum_acknowledged_changelog_sequence(target_sequence, required_followers)
+        let target_point = initial_progress.history().tail();
+        if shared
+            .has_quorum_acknowledged_changelog_point_v3(
+                &initial_progress,
+                target_point,
+                required_followers,
+            )
+            .map_err(|_| PublicError::outcome_unknown())?
         {
             return Ok(());
         }
@@ -1150,8 +1155,13 @@ impl ProductionApplicationService {
                 let progress = shared
                     .observe_replication_source_progress_for_voters_v3(quorum_voters.as_deref())
                     .map_err(|_| PublicError::outcome_unknown())?;
-                if progress
-                    .has_quorum_acknowledged_changelog_sequence(target_sequence, required_followers)
+                if shared
+                    .has_quorum_acknowledged_changelog_point_v3(
+                        &progress,
+                        target_point,
+                        required_followers,
+                    )
+                    .map_err(|_| PublicError::outcome_unknown())?
                 {
                     return Ok(());
                 }

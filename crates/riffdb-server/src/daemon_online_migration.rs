@@ -22,7 +22,7 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
     let shared_ports = graph.shared_read_ports();
     let storage = maintenance.storage();
     let reconciled = {
-        let slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+        let slot = storage.read().map_err(|_| DaemonError::MaintenanceDriver)?;
         let maint = slot
             .ordinary_ref()
             .map_err(|_| DaemonError::MaintenanceDriver)?;

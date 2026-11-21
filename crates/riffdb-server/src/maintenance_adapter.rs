@@ -75,7 +75,11 @@ use crate::storage::SharedRedbOperationalPorts;
 pub(crate) const MAINTENANCE_TRIGGER_BUFFER: usize = 1;
 
 /// Process-wide ownership of the external receipt and artifact adapter.
-pub(crate) type SharedMaintenanceStorage = Arc<Mutex<SourceOfflineStorageSlotV1>>;
+///
+/// Shared read locks permit concurrent online migration observation and worker
+/// progress while exclusive write locks serialize offline maintenance, loans,
+/// and online backup/scrub custody without pinning `BlockingPortDriver` workers.
+pub(crate) type SharedMaintenanceStorage = Arc<RwLock<SourceOfflineStorageSlotV1>>;
 
 /// Read-only exact migration-receipt capability for installation reconciliation.
 #[derive(Clone)]
@@ -88,7 +92,7 @@ impl InstallationMigrationReceiptReader {
         &self,
         operation_id: ContractMigrationOperationId,
     ) -> Result<Option<ContractMigrationReceiptV1>, StorageError> {
-        let slot = match self.storage.try_lock() {
+        let slot = match self.storage.try_read() {
             Ok(slot) => slot,
             Err(std::sync::TryLockError::WouldBlock) => {
                 return Err(StorageError::new(StorageErrorKind::Unavailable, None));
@@ -205,7 +209,7 @@ pub(crate) fn maintenance_trigger_channel() -> (
 pub(crate) fn shared_maintenance_storage(
     storage: RedbMaintenanceStorage,
 ) -> SharedMaintenanceStorage {
-    Arc::new(Mutex::new(SourceOfflineStorageSlotV1::new(storage)))
+    Arc::new(RwLock::new(SourceOfflineStorageSlotV1::new(storage)))
 }
 
 /// Move-only work owned by the daemon after durable receipt admission.
@@ -456,7 +460,7 @@ impl MaintenanceController {
                 .map(|g| *g)
                 .map_err(|_| ContractMigrationControlPortError::Integrity)?;
             {
-                let maintenance_slot = match self.storage.try_lock() {
+                let maintenance_slot = match self.storage.try_read() {
                     Ok(slot) => slot,
                     Err(std::sync::TryLockError::WouldBlock) => {
                         return Err(ContractMigrationControlPortError::Unavailable);
@@ -560,7 +564,7 @@ impl MaintenanceController {
     ) -> Result<SourceOwnedOperationV1, StorageError> {
         let mut slot = self
             .storage
-            .lock()
+            .write()
             .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
         self.lifecycle
             .require_source_offline(operation_id)
@@ -582,7 +586,7 @@ impl MaintenanceController {
         &self,
         operation_id: ContractMigrationOperationId,
     ) -> Result<(), ()> {
-        let maintenance_slot = self.storage.lock().map_err(|_| ())?;
+        let maintenance_slot = self.storage.read().map_err(|_| ())?;
         let maintenance = maintenance_slot.ordinary_ref().map_err(|_| ())?;
         let receipt = read_any_contract_migration_receipt(maintenance, operation_id)
             .map_err(|_| ())?
@@ -929,7 +933,7 @@ fn admit_contract_migration_start(
         return Err(ContractMigrationStartPortError::Integrity);
     }
 
-    let maintenance_slot = match controller.storage.try_lock() {
+    let maintenance_slot = match controller.storage.try_read() {
         Ok(slot) => slot,
         Err(std::sync::TryLockError::WouldBlock) => {
             return Err(ContractMigrationStartPortError::Unavailable);
@@ -1279,7 +1283,7 @@ fn resolve_contract_migration_lineage(
     )>,
     ContractMigrationObservationPortError,
 > {
-    let maintenance_slot = match controller.storage.try_lock() {
+    let maintenance_slot = match controller.storage.try_read() {
         Ok(slot) => slot,
         Err(std::sync::TryLockError::WouldBlock) => {
             return Err(ContractMigrationObservationPortError::Unavailable);
@@ -1327,7 +1331,7 @@ fn observe_contract_migration(
     observation: AuthorizedContractMigrationObservation,
 ) -> Result<Option<ContractMigrationOperationObservation>, ContractMigrationObservationPortError> {
     let (operation_id, authorization) = observation.into_parts();
-    let maintenance_slot = match controller.storage.try_lock() {
+    let maintenance_slot = match controller.storage.try_read() {
         Ok(slot) => slot,
         Err(std::sync::TryLockError::WouldBlock) => {
             return Err(ContractMigrationObservationPortError::Unavailable);
@@ -1379,7 +1383,7 @@ fn control_contract_migration(
 
     // First inspect lineage and current online phase under maintenance lock.
     let mut current_phase = {
-        let maintenance_slot = match controller.storage.try_lock() {
+        let maintenance_slot = match controller.storage.try_read() {
             Ok(slot) => slot,
             Err(std::sync::TryLockError::WouldBlock) => {
                 return Err(ContractMigrationControlPortError::Unavailable);
@@ -1427,7 +1431,7 @@ fn control_contract_migration(
         ) => {
             controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause);
             let saw_cutting_over = {
-                let maintenance_slot = match controller.storage.try_lock() {
+                let maintenance_slot = match controller.storage.try_read() {
                     Ok(slot) => slot,
                     Err(std::sync::TryLockError::WouldBlock) => {
                         return Err(ContractMigrationControlPortError::Unavailable);
@@ -1468,7 +1472,7 @@ fn control_contract_migration(
         ) => {}
         (ContractMigrationControlAction::Resume, O::Paused) => {
             controller.stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause);
-            let maintenance_slot = match controller.storage.try_lock() {
+            let maintenance_slot = match controller.storage.try_read() {
                 Ok(slot) => slot,
                 Err(std::sync::TryLockError::WouldBlock) => {
                     return Err(ContractMigrationControlPortError::Unavailable);
@@ -1516,7 +1520,7 @@ fn control_contract_migration(
             let mut aborted_now = false;
             let mut saw_cutting_over = false;
             {
-                let maintenance_slot = match controller.storage.try_lock() {
+                let maintenance_slot = match controller.storage.try_read() {
                     Ok(slot) => slot,
                     Err(std::sync::TryLockError::WouldBlock) => {
                         return Err(ContractMigrationControlPortError::Unavailable);
@@ -1560,7 +1564,7 @@ fn control_contract_migration(
         ) => {}
     }
 
-    let maintenance_slot = match controller.storage.try_lock() {
+    let maintenance_slot = match controller.storage.try_read() {
         Ok(slot) => slot,
         Err(std::sync::TryLockError::WouldBlock) => {
             return Err(ContractMigrationControlPortError::Unavailable);
@@ -2456,7 +2460,7 @@ fn observe_receipt(
         return Err(OfflineMaintenanceObservationPortError::Integrity);
     }
 
-    let mut storage_slot = match controller.storage.try_lock() {
+    let mut storage_slot = match controller.storage.try_write() {
         Ok(storage) => storage,
         Err(TryLockError::WouldBlock) => {
             if !controller.lifecycle.ordinary_admission_available() {
@@ -2621,9 +2625,11 @@ const fn map_failure(
 fn lock_start_storage(
     controller: &MaintenanceController,
     operation_id: OfflineMaintenanceOperationId,
-) -> Result<std::sync::MutexGuard<'_, SourceOfflineStorageSlotV1>, OfflineMaintenanceStartPortError>
-{
-    match controller.storage.try_lock() {
+) -> Result<
+    std::sync::RwLockWriteGuard<'_, SourceOfflineStorageSlotV1>,
+    OfflineMaintenanceStartPortError,
+> {
+    match controller.storage.try_write() {
         Ok(storage) => Ok(storage),
         Err(std::sync::TryLockError::WouldBlock) => {
             Err(OfflineMaintenanceStartPortError::Unavailable)
@@ -2887,7 +2893,7 @@ mod tests {
         let existing = prepared.receipt.clone();
         let operation_id = existing.operation_id();
         let storage = controller.storage();
-        let mut storage_slot = storage.lock().expect("storage lock");
+        let mut storage_slot = storage.write().expect("storage lock");
         let mut storage = storage_slot.ordinary_mut().expect("installed storage");
         assert_eq!(
             storage
@@ -2935,7 +2941,7 @@ mod tests {
         let result = resolve_existing(
             &controller,
             &mut storage
-                .lock()
+                .write()
                 .expect("storage lock")
                 .ordinary_mut()
                 .expect("installed storage"),
@@ -3101,8 +3107,8 @@ mod tests {
         {
             let slot = controller
                 .storage
-                .try_lock()
-                .expect("Ready refusal releases mutex");
+                .try_read()
+                .expect("Ready refusal releases lock");
             assert_eq!(
                 slot.ordinary_ref()
                     .expect("original owner installed")
@@ -3129,8 +3135,8 @@ mod tests {
             {
                 let slot = controller
                     .storage
-                    .try_lock()
-                    .expect("wrong owner refusal releases mutex");
+                    .try_read()
+                    .expect("wrong owner refusal releases lock");
                 assert_eq!(
                     slot.ordinary_ref()
                         .expect("same installed owner")
@@ -3154,8 +3160,8 @@ mod tests {
                 // ordinary root mutex. The owner itself lives only in the intent.
                 let mut slot = controller
                     .storage
-                    .try_lock()
-                    .expect("mutex released before intent return");
+                    .try_write()
+                    .expect("lock released before intent return");
                 assert_eq!(
                     slot.ordinary_ref()
                         .err()

@@ -809,7 +809,7 @@ pub(super) async fn run_multi(
     let receipt_bytes = handoff_promotion_receipt;
     let anchor_res = tokio::task::spawn_blocking(move || {
         let mut slot = owner
-            .lock()
+            .write()
             .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, false))?;
         let mut maint = slot
             .ordinary_mut()
@@ -1139,7 +1139,7 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
     let new_lineage = source_cfg.lineage;
     let anchor_res = tokio::task::spawn_blocking(move || {
         let mut slot = owner
-            .lock()
+            .write()
             .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, false))?;
         let mut maint = slot
             .ordinary_mut()

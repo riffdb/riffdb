@@ -467,7 +467,10 @@ where
             entries,
             durability_mode,
         } = self;
-        if entries.len() < 2
+        // P-01 isolation and `BatchFull` carry-over can reduce a staged group
+        // to a single surviving command before commit; allow any non-empty
+        // staged batch (matching `apply_group_deferred`).
+        if entries.is_empty()
             || audits
                 .as_ref()
                 .is_some_and(|audits| entries.len() != audits.len())

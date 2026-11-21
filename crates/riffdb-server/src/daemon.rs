@@ -976,8 +976,9 @@ async fn run_server(
                     None,
                 )?;
                 let storage = maintenance.storage();
-                let mut storage_slot =
-                    storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                let mut storage_slot = storage
+                    .write()
+                    .map_err(|_| DaemonError::MaintenanceDriver)?;
                 let mut storage = storage_slot
                     .ordinary_mut()
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -1013,8 +1014,9 @@ async fn run_server(
                     None,
                 )?;
                 let storage = maintenance.storage();
-                let mut storage_slot =
-                    storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                let mut storage_slot = storage
+                    .write()
+                    .map_err(|_| DaemonError::MaintenanceDriver)?;
                 let mut storage = storage_slot
                     .ordinary_mut()
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -1792,8 +1794,9 @@ async fn run_multi_database_server(
                         None,
                     )?;
                     let storage = maintenance.storage();
-                    let mut storage_slot =
-                        storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                    let mut storage_slot = storage
+                        .write()
+                        .map_err(|_| DaemonError::MaintenanceDriver)?;
                     let mut storage = storage_slot
                         .ordinary_mut()
                         .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -1834,8 +1837,9 @@ async fn run_multi_database_server(
                         None,
                     )?;
                     let storage = maintenance.storage();
-                    let mut storage_slot =
-                        storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                    let mut storage_slot = storage
+                        .write()
+                        .map_err(|_| DaemonError::MaintenanceDriver)?;
                     let mut storage = storage_slot
                         .ordinary_mut()
                         .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -2217,7 +2221,7 @@ async fn run_multi_database_server(
             let shared_ports = graph.shared_read_ports();
             let storage = maintenance.storage();
             let reconciled = {
-                let slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                let slot = storage.read().map_err(|_| DaemonError::MaintenanceDriver)?;
                 let maint = slot
                     .ordinary_ref()
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -2352,7 +2356,7 @@ async fn run_multi_database_server(
                         .await;
                     for graph in &graphs {
                         if let Some(maintenance) = graph.maintenance.as_ref()
-                            && let Ok(slot) = maintenance.storage().try_lock()
+                            && let Ok(slot) = maintenance.storage().try_read()
                             && let Ok(ordinary) = slot.ordinary_ref()
                         {
                             graph.maintenance_lifecycle.set_online_execution_enabled(
@@ -2678,7 +2682,7 @@ async fn run_multi_database_server(
                                             let op_id = request.operation_id();
                                             let res = tokio::task::spawn_blocking(move || {
                                                 let mut slot = storage
-                                                    .lock()
+                                                    .write()
                                                     .map_err(|_| DaemonError::MaintenanceDriver)?;
                                                 let mut maint = slot
                                                     .ordinary_mut()
@@ -2700,7 +2704,7 @@ async fn run_multi_database_server(
                                                 let prepared =
                                                     GenerationInputs::load(&config_clone)?;
                                                 let mut slot = storage
-                                                    .lock()
+                                                    .write()
                                                     .map_err(|_| DaemonError::MaintenanceDriver)?;
                                                 let mut maint = slot
                                                     .ordinary_mut()
@@ -3060,7 +3064,9 @@ async fn await_multi_restore_retry(
     let request = normal_driver_request(trigger)?;
     let success = {
         let storage = maintenance.storage();
-        let mut storage_slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+        let mut storage_slot = storage
+            .write()
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
         let mut storage = storage_slot
             .ordinary_mut()
             .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -3160,7 +3166,7 @@ async fn await_multi_recovery(
         let (_request_id, request, credential) = restore.into_parts();
         let attempt = {
             let storage = maintenance.storage();
-            match storage.lock() {
+            match storage.write() {
                 Err(poisoned) => {
                     drop(poisoned.into_inner());
                     maintenance_lifecycle.fail_closed(operation_id);
@@ -3319,7 +3325,9 @@ async fn replace_multi_database_generation(
             .storage();
         let maintenance_lifecycle = Arc::clone(&generation.maintenance_lifecycle);
         tokio::task::spawn_blocking(move || {
-            let mut storage_slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+            let mut storage_slot = storage
+                .write()
+                .map_err(|_| DaemonError::MaintenanceDriver)?;
             let mut storage = storage_slot
                 .ordinary_mut()
                 .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -3353,7 +3361,9 @@ async fn replace_multi_database_generation(
             .storage();
         let maintenance_lifecycle = Arc::clone(&generation.maintenance_lifecycle);
         let scrub_clean = tokio::task::spawn_blocking(move || {
-            let mut storage_slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+            let mut storage_slot = storage
+                .write()
+                .map_err(|_| DaemonError::MaintenanceDriver)?;
             let mut storage = storage_slot
                 .ordinary_mut()
                 .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -3420,7 +3430,9 @@ async fn replace_multi_database_generation(
             .map(RunningProductionGraph::metrics);
         let stage_outcome = tokio::task::spawn_blocking(move || {
             let recovery = MaintenanceRecoveryController::disabled();
-            let mut storage_slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+            let mut storage_slot = storage
+                .write()
+                .map_err(|_| DaemonError::MaintenanceDriver)?;
             let mut storage = storage_slot
                 .ordinary_mut()
                 .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -3511,7 +3523,9 @@ async fn replace_multi_database_generation(
         .clone();
     let startup = {
         let storage = maintenance.storage();
-        let mut storage_slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+        let mut storage_slot = storage
+            .write()
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
         let mut storage = storage_slot
             .ordinary_mut()
             .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -3833,8 +3847,9 @@ async fn run_ready_generations(
                 let prepared = GenerationInputs::load(config)?;
                 let startup = {
                     let storage = maintenance.storage();
-                    let mut storage_slot =
-                        storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                    let mut storage_slot = storage
+                        .write()
+                        .map_err(|_| DaemonError::MaintenanceDriver)?;
                     let mut storage = storage_slot
                         .ordinary_mut()
                         .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -4188,7 +4203,9 @@ async fn run_restore_retry_until_ready(
     let request = normal_driver_request(trigger)?;
     let driver_result = {
         let storage = maintenance.storage();
-        let mut storage_slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+        let mut storage_slot = storage
+            .write()
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
         let mut storage = storage_slot
             .ordinary_mut()
             .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -4340,7 +4357,7 @@ async fn run_recovery_until_ready(
         let (_request_id, request, credential) = restore.into_parts();
         let attempt = {
             let storage = maintenance.storage();
-            match storage.lock() {
+            match storage.write() {
                 Err(poisoned) => {
                     drop(poisoned.into_inner());
                     maintenance_lifecycle.fail_closed(operation_id);
@@ -5055,7 +5072,7 @@ async fn supervise_ready_process(
                         let lifecycle = Arc::clone(maintenance_lifecycle);
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let mut storage_slot =
-                                storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                                storage.write().map_err(|_| DaemonError::MaintenanceDriver)?;
                             let mut storage = storage_slot
                                 .ordinary_mut()
                                 .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -5087,7 +5104,7 @@ async fn supervise_ready_process(
                         let lifecycle = Arc::clone(maintenance_lifecycle);
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let mut storage_slot =
-                                storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                                storage.write().map_err(|_| DaemonError::MaintenanceDriver)?;
                             let mut storage = storage_slot
                                 .ordinary_mut()
                                 .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -5134,7 +5151,7 @@ async fn supervise_ready_process(
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let recovery = MaintenanceRecoveryController::disabled();
                             let mut storage_slot =
-                                storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                                storage.write().map_err(|_| DaemonError::MaintenanceDriver)?;
                             let mut storage = storage_slot
                                 .ordinary_mut()
                                 .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -5788,8 +5805,12 @@ impl HostedGrpc {
                     .with_nodelay(Some(true));
                 let local_address = incoming.local_addr().map_err(DaemonError::Listener)?;
                 let bounds = ListenerBounds::alpha_default();
-                let incoming =
-                    BoundedIncoming::new(incoming, bounds.max_connections(), bounds.idle_timeout());
+                let incoming = BoundedIncoming::new(
+                    incoming,
+                    bounds.max_connections(),
+                    bounds.idle_timeout(),
+                    bounds.max_pre_auth_connections_per_peer(),
+                );
                 let rebind_config = ApplicationListenerConfig::LoopbackCleartext(
                     LoopbackCleartextListener::new(local_address)
                         .map_err(|_| DaemonError::GrpcConfiguration)?,
@@ -5816,7 +5837,12 @@ impl HostedGrpc {
                 let local_address = incoming.local_addr().map_err(DaemonError::Listener)?;
                 let bounds = listener.bounds();
                 let incoming = ReloadingTlsIncoming::new(
-                    BoundedIncoming::new(incoming, bounds.max_connections(), bounds.idle_timeout()),
+                    BoundedIncoming::new(
+                        incoming,
+                        bounds.max_connections(),
+                        bounds.idle_timeout(),
+                        bounds.max_pre_auth_connections_per_peer(),
+                    ),
                     identity,
                     bounds,
                 );
@@ -5855,6 +5881,7 @@ impl HostedGrpc {
                             incoming,
                             bounds.max_connections(),
                             bounds.idle_timeout(),
+                            bounds.max_pre_auth_connections_per_peer(),
                         ),
                         shutdown_signal(stopped),
                     ));
@@ -5953,12 +5980,20 @@ struct BoundedIncoming<S> {
 }
 
 impl<S> BoundedIncoming<S> {
-    fn new(incoming: S, maximum_connections: NonZeroU32, idle_timeout: Duration) -> Self {
+    fn new(
+        incoming: S,
+        maximum_connections: NonZeroU32,
+        idle_timeout: Duration,
+        max_pre_auth_connections_per_peer: Option<NonZeroU32>,
+    ) -> Self {
         let max_connections = maximum_connections.get() as usize;
         Self {
             incoming: Box::pin(incoming),
             permits: Arc::new(Semaphore::new(max_connections)),
-            pre_auth_pool: crate::connection_auth::PreAuthAdmissionPool::new(max_connections),
+            pre_auth_pool: crate::connection_auth::PreAuthAdmissionPool::with_per_peer_override(
+                max_connections,
+                max_pre_auth_connections_per_peer,
+            ),
             idle_timeout,
             pre_auth_timeout: crate::connection_auth::pre_auth_timeout(idle_timeout),
         }

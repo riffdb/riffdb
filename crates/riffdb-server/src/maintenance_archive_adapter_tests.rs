@@ -71,7 +71,7 @@ async fn archive_admission_restart_reacquires_exact_receipt_once() {
         let (request, mut receipt) = candidate(8, "daily");
         controller
             .storage
-            .lock()
+            .write()
             .unwrap()
             .ordinary_mut()
             .unwrap()
@@ -89,7 +89,7 @@ async fn archive_admission_restart_reacquires_exact_receipt_once() {
                 .unwrap();
             controller
                 .storage
-                .lock()
+                .write()
                 .unwrap()
                 .ordinary_mut()
                 .unwrap()
@@ -120,7 +120,7 @@ async fn archive_admission_restart_reacquires_exact_receipt_once() {
         ));
         let persisted = controller
             .storage
-            .lock()
+            .write()
             .unwrap()
             .ordinary_mut()
             .unwrap()
@@ -172,7 +172,7 @@ async fn archive_admission_persists_before_trigger_and_exact_retry_has_one_drive
     trigger.wait_for_start_ready().await.unwrap();
     let stored = controller
         .storage
-        .lock()
+        .write()
         .unwrap()
         .ordinary_mut()
         .unwrap()
@@ -200,7 +200,7 @@ async fn archive_admission_persists_before_trigger_and_exact_retry_has_one_drive
     assert_eq!(
         controller
             .storage
-            .lock()
+            .write()
             .unwrap()
             .ordinary_mut()
             .unwrap()
@@ -228,7 +228,7 @@ fn archive_admission_closed_queue_persists_terminal_failure_and_retry_does_not_r
     );
     let stored = controller
         .storage
-        .lock()
+        .write()
         .unwrap()
         .ordinary_mut()
         .unwrap()
@@ -262,7 +262,7 @@ fn archive_admission_refuses_receipt_version_collisions_without_mutating_old_byt
     .unwrap();
     controller
         .storage
-        .lock()
+        .write()
         .unwrap()
         .ordinary_mut()
         .unwrap()
@@ -275,7 +275,7 @@ fn archive_admission_refuses_receipt_version_collisions_without_mutating_old_byt
     assert_eq!(
         controller
             .storage
-            .lock()
+            .write()
             .unwrap()
             .ordinary_mut()
             .unwrap()
@@ -289,7 +289,7 @@ fn archive_admission_refuses_receipt_version_collisions_without_mutating_old_byt
     let (request, candidate) = self::candidate(4, "archive");
     controller
         .storage
-        .lock()
+        .write()
         .unwrap()
         .ordinary_mut()
         .unwrap()
@@ -298,7 +298,7 @@ fn archive_admission_refuses_receipt_version_collisions_without_mutating_old_byt
     assert!(matches!(
         refuse_archive_collision(
             &controller,
-            &mut controller.storage.lock().unwrap().ordinary_mut().unwrap(),
+            &mut controller.storage.write().unwrap().ordinary_mut().unwrap(),
             request.operation_id()
         ),
         Err(OfflineMaintenanceStartPortError::InputMismatch)
@@ -370,7 +370,7 @@ fn archive_recovery_request_match_refuses_ordinary_and_archive_domain_collisions
             request.confirmation(),
         )
         .unwrap();
-        let mut storage_slot = controller.storage.lock().unwrap();
+        let mut storage_slot = controller.storage.write().unwrap();
         let mut storage = storage_slot.ordinary_mut().unwrap();
         if archive_owned {
             storage

@@ -14,9 +14,7 @@ use riffdb_types::{
     MAX_CONTRACT_LINEAGE_BYTES,
 };
 
-use crate::{
-    CatalogError, CatalogErrorKind, ValidatedContractBundle, validate_successor_compatibility,
-};
+use crate::{CatalogError, CatalogErrorKind, ValidatedContractBundle};
 
 pub(crate) const MAX_ACTIVE_LINEAGE_BUNDLES_V1: usize = 4_096;
 pub(crate) const MAX_ACTIVE_LINEAGE_CANONICAL_BYTES_V1: usize = 64 * 1024 * 1024;
@@ -521,7 +519,8 @@ fn validate_forward_edge(
             !crate::migration::is_migration_authorized_edge(parent.bundle(), candidate.bundle())
         } else {
             candidate.bundle().compatibility().overall() == CompatibilityClass::RequiresMigration
-                || validate_successor_compatibility(candidate, parent).is_err()
+                || crate::deployment::validate_stored_successor_compatibility(candidate, parent)
+                    .is_err()
         }
     {
         return Err(CatalogError::new(CatalogErrorKind::ActiveCatalogMismatch));

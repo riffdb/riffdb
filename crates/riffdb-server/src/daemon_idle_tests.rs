@@ -20,6 +20,7 @@ async fn duplex_idle_timeout_wakes_both_read_and_write_pollers() {
         tokio_stream::iter([Ok::<_, io::Error>(io)]),
         NonZeroU32::new(1).unwrap(),
         Duration::from_secs(1),
+        None,
     );
     let mut connection = incoming.next().await.unwrap().unwrap();
     let read_wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
@@ -67,6 +68,7 @@ async fn server_keepalive_activity_does_not_extend_an_unauthenticated_connection
         tokio_stream::iter([Ok::<_, io::Error>(io)]),
         NonZeroU32::new(4).unwrap(),
         Duration::from_secs(300),
+        None,
     );
     let mut connection = incoming.next().await.unwrap().unwrap();
     // Simulate periodic server HTTP/2 keepalive PING writes and client PING ACK
@@ -105,6 +107,7 @@ async fn authenticated_connection_releases_pre_auth_slot_and_survives_past_pre_a
         ]),
         NonZeroU32::new(4).unwrap(),
         Duration::from_secs(300),
+        None,
     );
     let mut conn1 = incoming.next().await.unwrap().unwrap();
     let _conn2 = incoming.next().await.unwrap().unwrap();
@@ -160,4 +163,35 @@ fn pre_auth_pool_enforces_per_peer_fairness_without_starving_other_peers() {
         .try_acquire(Some(peer_a))
         .expect("peer A regains slot once authenticated");
     drop((replacement, permit_b, held_a));
+
+    // Loopback clients share one host IP and are bounded by the global pre-auth
+    // pool rather than the remote per-peer cap.
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut held_loopback = Vec::new();
+    for _ in 0..(per_peer + 4) {
+        held_loopback.push(
+            pool.try_acquire(Some(loopback))
+                .expect("loopback admitted past remote per-peer cap within global budget"),
+        );
+    }
+    drop(held_loopback);
+
+    // Explicit per-peer override allows raising the cap for NAT/proxy peers.
+    let nat_pool = crate::connection_auth::PreAuthAdmissionPool::with_per_peer_override(
+        128,
+        NonZeroU32::new(32),
+    );
+    let mut held_nat = Vec::new();
+    for _ in 0..32 {
+        held_nat.push(
+            nat_pool
+                .try_acquire(Some(peer_a))
+                .expect("configured per-peer cap admitted"),
+        );
+    }
+    assert!(
+        nat_pool.try_acquire(Some(peer_a)).is_none(),
+        "configured per-peer cap enforced"
+    );
+    drop(held_nat);
 }

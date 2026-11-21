@@ -714,7 +714,9 @@ fn migration_compatible_finding(
                 | CompatibilityCode::InvariantChange
         )
         || (entry.code() == CompatibilityCode::ExistingPlanChange
-            && migration_coupled_command(entry.affected_path(), parent, candidate))
+            && (migration_coupled_command(entry.affected_path(), parent, candidate)
+                || entry.affected_path().starts_with("role:")
+                || entry.affected_path().starts_with("row_policy:")))
 }
 
 fn migration_coupled_command(

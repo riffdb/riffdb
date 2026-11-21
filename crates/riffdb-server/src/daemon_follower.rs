@@ -188,7 +188,7 @@ async fn start_inner(
     };
     let mut initial_promised = source.lineage.leadership_epoch().get();
     if let Some((promised, _)) = maintenance_storage
-        .lock()
+        .read()
         .map_err(|_| DaemonError::MaintenanceDriver)?
         .ordinary_ref()
         .map_err(|_| DaemonError::MaintenanceDriver)?
@@ -450,7 +450,7 @@ async fn try_repoint_follower_across_switchover(
 ) -> Result<bool, ReplicationFailure> {
     let maint_read = maintenance_storage.clone();
     let local_opt = tokio::task::spawn_blocking(move || {
-        let slot = maint_read.lock().ok()?;
+        let slot = maint_read.read().ok()?;
         let owner = slot.ordinary_ref().ok()?;
         owner.read_attached_follower_history_state().ok().flatten()
     })
@@ -507,7 +507,7 @@ async fn try_repoint_follower_across_switchover(
     let maint_write = maintenance_storage.clone();
     let new_lineage = source.lineage;
     let advanced = tokio::task::spawn_blocking(move || {
-        let mut slot = maint_write.lock().ok()?;
+        let mut slot = maint_write.write().ok()?;
         let mut owner = slot.ordinary_mut().ok()?;
         owner
             .advance_attached_follower_to_switchover_anchor(new_lineage, &encoded_anchor)

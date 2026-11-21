@@ -1367,6 +1367,7 @@ struct ListenerBoundsDocument {
     idle_timeout_seconds: Option<u64>,
     keepalive_interval_seconds: Option<u64>,
     drain_timeout_seconds: Option<u64>,
+    max_pre_auth_connections_per_peer: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1853,6 +1854,12 @@ fn parse_listener_bounds(
         return Ok(ListenerBounds::alpha_default());
     };
     let defaults = ListenerBounds::alpha_default();
+    let per_peer = match document.max_pre_auth_connections_per_peer {
+        Some(value) => Some(NonZeroU32::new(value).ok_or(
+            ServerConfigError::ApplicationListener(RemoteConfigError::InvalidBound),
+        )?),
+        None => None,
+    };
     ListenerBounds::new(
         parse_nonzero_bound(document.max_connections, defaults.max_connections())?,
         parse_nonzero_bound(
@@ -1880,6 +1887,7 @@ fn parse_listener_bounds(
                 .unwrap_or(defaults.drain_timeout().as_secs()),
         ),
     )
+    .and_then(|bounds| bounds.with_max_pre_auth_connections_per_peer(per_peer))
     .map_err(ServerConfigError::ApplicationListener)
 }
 

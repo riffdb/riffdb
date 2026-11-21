@@ -946,7 +946,7 @@ fn create_org_scoped_saga_credential(
     let mut audiences = vec![GRPC_AUDIENCE.to_owned(), ws.mcp_audience()];
     audiences.sort_unstable();
     let req_json = serde_json::json!({
-        "principal_id": "saga-org-a-only",
+        "principal_id": "coex-app-service",
         "actor_kind": "agent",
         "requested_lifetime_seconds": 3600,
         "audiences": audiences,

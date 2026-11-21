@@ -197,8 +197,13 @@ fn columnar_activation_is_private_single_worker_and_absent_from_public_surfaces(
         .split_once("/// Shared notifier for register-before-read waits.")
         .expect("columnar cold registration end")
         .0;
-    assert!(!cold_registration.contains("ColumnarEngine::open("));
-    assert_eq!(COLUMNAR_ADAPTER.matches("ColumnarEngine::open(").count(), 1);
+    assert!(!cold_registration.contains("ColumnarEngine::open"));
+    assert_eq!(
+        COLUMNAR_ADAPTER
+            .matches("ColumnarEngine::open_reusing_snapshot(")
+            .count(),
+        1
+    );
     let production_adapter = COLUMNAR_ADAPTER
         .split_once("#[cfg(test)]")
         .expect("columnar adapter test boundary")

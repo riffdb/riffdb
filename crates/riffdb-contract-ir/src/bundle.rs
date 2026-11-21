@@ -2078,12 +2078,22 @@ fn validate_commands_against_workflows(
             )?;
         }
         // F-100: every mutating binding on a lease-protected workflow entity
-        // must be guarded by a WorkflowLease instruction on every active path.
+        // must be guarded by a WorkflowLease instruction on every active effect
+        // path (matching `riffdb-contract-compiler::command_analysis`).
         let top_leased: BTreeSet<crate::BindingId> = command
             .instructions()
             .iter()
             .filter_map(|inst| match inst {
                 crate::Instruction::WorkflowLease { binding, .. } => Some(*binding),
+                _ => None,
+            })
+            .collect();
+        let top_mutated: BTreeSet<crate::BindingId> = command
+            .instructions()
+            .iter()
+            .filter_map(|inst| match inst {
+                crate::Instruction::SetField { binding, .. }
+                | crate::Instruction::WorkflowTransition { binding, .. } => Some(*binding),
                 _ => None,
             })
             .collect();
@@ -2099,31 +2109,40 @@ fn validate_commands_against_workflows(
             if !needs_lease || top_leased.contains(&binding.id()) {
                 continue;
             }
-            if command.decisions().is_empty() {
+            if command.decisions().is_empty() || top_mutated.contains(&binding.id()) {
                 return Err(IrValidationError::InvalidInstructionStream {
                     reason: "mutating binding on lease-protected workflow entity lacks WorkflowLease",
                 });
             }
-            let action_guards = |action: &crate::CommandDecisionActionV1| {
-                let touches = action.bindings().contains(&binding.id())
-                    || action.instructions().iter().any(|inst| match inst {
-                        crate::Instruction::SetField { binding: b, .. }
-                        | crate::Instruction::WorkflowTransition { binding: b, .. } => {
-                            *b == binding.id()
-                        }
-                        _ => false,
-                    });
-                !touches
-                    || action.instructions().iter().any(|inst| {
+            let action_guards =
+                |decision_binding: crate::BindingId, action: &crate::CommandDecisionActionV1| {
+                    let crate::CommandDecisionActionV1::Apply {
+                        bindings: arm_bindings,
+                        instructions,
+                    } = action
+                    else {
+                        return true;
+                    };
+                    let active = arm_bindings.contains(&binding.id())
+                        || decision_binding == binding.id()
+                        || instructions.iter().any(|inst| match inst {
+                            crate::Instruction::SetField { binding: b, .. }
+                            | crate::Instruction::WorkflowTransition { binding: b, .. } => {
+                                *b == binding.id()
+                            }
+                            _ => false,
+                        });
+                    !active
+                    || instructions.iter().any(|inst| {
                         matches!(inst, crate::Instruction::WorkflowLease { binding: b, .. } if *b == binding.id())
                     })
-            };
+                };
             for decision in command.decisions() {
                 let all_guarded = decision
                     .when_arms()
                     .iter()
-                    .all(|arm| action_guards(arm.action()))
-                    && action_guards(decision.else_action());
+                    .all(|arm| action_guards(decision.binding(), arm.action()))
+                    && action_guards(decision.binding(), decision.else_action());
                 if !all_guarded {
                     return Err(IrValidationError::InvalidInstructionStream {
                         reason: "mutating binding on lease-protected workflow entity lacks WorkflowLease",

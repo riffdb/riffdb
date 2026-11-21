@@ -127,7 +127,10 @@ impl RedbSharedPorts {
         handoff_point: riffdb_storage_api::ChangelogHistoryPointV3,
         local_tail: riffdb_storage_api::ChangelogHistoryPointV3,
     ) -> Result<bool, StorageError> {
-        use riffdb_storage_api::ChangelogAttributionV3;
+        use riffdb_storage_api::{
+            AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3, ChangelogAttributionV3,
+            ReplicationAuthorityClassV1, ReplicationTransferV1,
+        };
         if local_tail.sequence() == handoff_point.sequence() {
             return Ok(local_tail == handoff_point);
         }
@@ -142,18 +145,59 @@ impl RedbSharedPorts {
             Err(riffdb_storage_api::ChangelogCursorErrorV3::Storage(err)) => return Err(err),
             Err(_) => return Ok(false),
         };
+        let is_control_only_mutation = |mutation: &riffdb_storage_api::AuthoritativeMutationV3| {
+            let ns = mutation.namespace();
+            ns == AuthoritativeNamespaceV3::from(N::NextChangelogTransaction)
+                || ns == AuthoritativeNamespaceV3::from(N::ChangelogHistoryState)
+                || ns.class()
+                    == ReplicationAuthorityClassV1::ReplicationControl(
+                        ReplicationTransferV1::SourceOnly,
+                    )
+                || ns.table()
+                    == redb::TableHandle::name(&crate::layout::VALIDATED_PREFIX_ENTITY_HEADS)
+                || matches!(
+                    ns.metadata_key(),
+                    Some(
+                        crate::layout::META_CLEAN_CLOSE_LIFECYCLE
+                            | crate::layout::META_VALIDATED_PREFIX_CHECKPOINT
+                    )
+                )
+        };
+        let is_audit_only_mutation = |mutation: &riffdb_storage_api::AuthoritativeMutationV3| {
+            let ns = mutation.namespace();
+            if ns == AuthoritativeNamespaceV3::from(N::Audit)
+                || ns == AuthoritativeNamespaceV3::from(N::AuditByRequest)
+                || ns == AuthoritativeNamespaceV3::from(N::AuditByRequestLocators)
+            {
+                return mutation.expected_hash().is_none();
+            }
+            ns == AuthoritativeNamespaceV3::from(N::NextAdministrationSequence)
+                || is_control_only_mutation(mutation)
+        };
         let mut saw_tail = false;
         while let Some(receipt) = match cursor.next_receipt() {
             Ok(receipt) => receipt,
             Err(riffdb_storage_api::ChangelogCursorErrorV3::Storage(err)) => return Err(err),
             Err(_) => return Ok(false),
         } {
-            let allowed = matches!(
-                receipt.attribution(),
+            if receipt.binding().covered_frontier.application()
+                != receipt.binding().predecessor_frontier.application()
+            {
+                return Ok(false);
+            }
+            let allowed = match receipt.attribution() {
                 ChangelogAttributionV3::ReplicationSourceHold
-                    | ChangelogAttributionV3::PrimaryFence
-                    | ChangelogAttributionV3::JournaledServiceAudit
-            );
+                | ChangelogAttributionV3::PrimaryFence
+                | ChangelogAttributionV3::CleanClose
+                | ChangelogAttributionV3::DirtyActivation => {
+                    receipt.mutations().iter().all(is_control_only_mutation)
+                }
+                ChangelogAttributionV3::JournaledServiceAudit
+                | ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup => {
+                    receipt.mutations().iter().all(is_audit_only_mutation)
+                }
+                _ => false,
+            };
             if !allowed {
                 return Ok(false);
             }
@@ -163,6 +207,55 @@ impl RedbSharedPorts {
             }
         }
         Ok(saw_tail)
+    }
+
+    /// Returns whether at least `required_followers` quorum voters in `progress`
+    /// have durably acknowledged `target` (treating trailing pure
+    /// `ReplicationSourceHold` receipts with unchanged frontier as already
+    /// acknowledged, matching ack-churn suppression in `store_changelog_source_control`).
+    #[doc(hidden)]
+    pub fn has_quorum_acknowledged_changelog_point_v3(
+        &self,
+        progress: &riffdb_storage_api::ReplicationSourceProgressV3,
+        target: riffdb_storage_api::ChangelogHistoryPointV3,
+        required_followers: std::num::NonZeroU32,
+    ) -> Result<bool, StorageError> {
+        let Some(kth) = progress.kth_follower_acknowledged(required_followers) else {
+            return Ok(false);
+        };
+        if kth.sequence() >= target.sequence() {
+            return Ok(true);
+        }
+        if kth.frontier() != target.frontier() {
+            return Ok(false);
+        }
+        let delta = target.sequence().get().saturating_sub(kth.sequence().get());
+        if delta > 256 {
+            return Ok(false);
+        }
+        let pin = self.operational().published_changelog_snapshot_v3()?;
+        let mut cursor = match pin.changelog_receipts_v3(progress.history().lineage(), kth) {
+            Ok(cursor) => cursor,
+            Err(riffdb_storage_api::ChangelogCursorErrorV3::Storage(err)) => return Err(err),
+            Err(_) => return Ok(false),
+        };
+        let mut saw_target = false;
+        while let Some(receipt) = match cursor.next_receipt() {
+            Ok(receipt) => receipt,
+            Err(riffdb_storage_api::ChangelogCursorErrorV3::Storage(err)) => return Err(err),
+            Err(_) => return Ok(false),
+        } {
+            if receipt.attribution()
+                != riffdb_storage_api::ChangelogAttributionV3::ReplicationSourceHold
+            {
+                return Ok(false);
+            }
+            if receipt.binding().sequence == target.sequence() {
+                saw_target = true;
+                break;
+            }
+        }
+        Ok(saw_target)
     }
 }
 
@@ -1401,6 +1494,95 @@ mod post_handoff_tests {
                 )
                 .unwrap(),
             "frontier-neutral non-hold post-handoff mutation must be refused"
+        );
+    }
+
+    #[test]
+    fn post_handoff_verification_admits_direct_audit_only_and_quorum_point_skips_trailing_holds() {
+        use std::num::NonZeroU32;
+        let (_scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+        let shared = ports.shared_ports();
+        let before = shared.read_current_history_state_v3().unwrap();
+        let handoff = before.tail();
+
+        // Register a follower hold at `handoff`, advancing the raw tail by +1
+        // with a pure `ReplicationSourceHold` receipt at unchanged frontier.
+        let hold = ReplicationSourceHoldV1::new(
+            ReplicationSourceHoldIdV1::new([0xB8; 16]).unwrap(),
+            ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+            before.lineage(),
+            handoff,
+        );
+        shared.register_replication_source_hold_v3(hold).unwrap();
+        let progress = shared.observe_replication_source_progress_v3().unwrap();
+        let tail_after_hold = progress.history().tail();
+        assert!(tail_after_hold.sequence() > handoff.sequence());
+        assert_eq!(tail_after_hold.frontier(), handoff.frontier());
+        // High #4: follower hold is at `handoff` (< tail_after_hold), yet every
+        // receipt in `(handoff, tail_after_hold]` is a pure ReplicationSourceHold,
+        // so quorum acknowledgement for `tail_after_hold` MUST already be satisfied.
+        assert!(
+            shared
+                .has_quorum_acknowledged_changelog_point_v3(
+                    &progress,
+                    tail_after_hold,
+                    NonZeroU32::new(1).unwrap(),
+                )
+                .unwrap(),
+            "trailing pure ReplicationSourceHold receipt must not stall quorum wait"
+        );
+
+        // Append a real `DirectApplicationOrServiceAuditGroup` receipt via
+        // `ServiceAuditAppendRepository::append_service_audit` (matching fenced
+        // primary denial audits during switchover).
+        {
+            use riffdb_storage_api::{
+                AuditPrincipalV1, ServiceAuditAppendIntentV1, ServiceAuditAppendRepository,
+            };
+            let intent = ServiceAuditAppendIntentV1::new(
+                riffdb_types::RequestId::from_unix_milliseconds_and_random(7, [0x44; 10]).unwrap(),
+                riffdb_types::Timestamp::new(1_700_000_000, 0).unwrap(),
+                riffdb_types::ServiceOperationV1::GetHealth,
+                riffdb_types::ServiceAuditPhaseV1::Denied,
+                AuditPrincipalV1::new(
+                    riffdb_types::ActorId::new("fenced-switchover-caller").unwrap(),
+                    riffdb_types::ActorKind::Human,
+                    riffdb_types::CapabilityId::from_unix_milliseconds_and_random(7, [0x45; 10])
+                        .unwrap(),
+                    std::num::NonZeroU64::MIN,
+                ),
+                riffdb_types::ServiceIngressKindV1::Grpc,
+                riffdb_types::ServiceAuditTargetsV1::empty(),
+                None,
+                riffdb_types::ServiceAuditLinkV1::None,
+            )
+            .unwrap();
+            let mut mutable_ports = ports;
+            mutable_ports.append_service_audit(&intent).unwrap();
+        }
+
+        let after_audit = shared.read_current_history_state_v3().unwrap();
+        assert!(
+            shared
+                .verify_post_handoff_receipts_hold_or_fence_only_v3(
+                    after_audit.lineage(),
+                    handoff,
+                    after_audit.tail(),
+                )
+                .unwrap(),
+            "direct audit-only post-handoff receipt must be admitted for switchover demotion"
+        );
+        // That non-hold receipt MUST NOT be skipped by quorum wait.
+        let progress_after_audit = shared.observe_replication_source_progress_v3().unwrap();
+        assert!(
+            !shared
+                .has_quorum_acknowledged_changelog_point_v3(
+                    &progress_after_audit,
+                    after_audit.tail(),
+                    NonZeroU32::new(1).unwrap(),
+                )
+                .unwrap(),
+            "non-hold receipt after follower hold must still require follower acknowledgement"
         );
     }
 }

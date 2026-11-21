@@ -186,7 +186,7 @@ impl ReplicationEpochVoteHandler for FollowerEpochVoteService {
                 let voter_applied =
                     ReplicationEpochVotePositionV1::new(seq, tail.history_hash(), tail.frontier());
                 let mut slot = storage
-                    .lock()
+                    .write()
                     .map_err(|_| PublicError::storage_unavailable())?;
                 let owner = slot
                     .ordinary_mut()

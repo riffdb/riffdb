@@ -209,6 +209,27 @@ pub(crate) fn validate_successor_compatibility(
     candidate: &ValidatedContractBundle,
     parent: &ValidatedContractBundle,
 ) -> Result<(), CatalogError> {
+    validate_successor_compatibility_with_mode(candidate, parent, false)
+}
+
+/// Re-validates a stored forward edge during `load_active`.
+///
+/// Pre-F-54 stored bundles did not include `role:` or `row_policy:` entries in
+/// their embedded compatibility report. Tolerating only those omitted
+/// pre-existing findings on already-stored edges preserves startup loadability
+/// while `validate_successor_compatibility` keeps new deployments fail-closed.
+pub(crate) fn validate_stored_successor_compatibility(
+    candidate: &ValidatedContractBundle,
+    parent: &ValidatedContractBundle,
+) -> Result<(), CatalogError> {
+    validate_successor_compatibility_with_mode(candidate, parent, true)
+}
+
+fn validate_successor_compatibility_with_mode(
+    candidate: &ValidatedContractBundle,
+    parent: &ValidatedContractBundle,
+    allow_legacy_role_or_row_policy_omission: bool,
+) -> Result<(), CatalogError> {
     let bundle = candidate.bundle();
     let checked_candidate = ContractCandidateV1::new(
         bundle.schema(),
@@ -224,10 +245,35 @@ pub(crate) fn validate_successor_compatibility(
     .map_err(|error| CatalogError::from_ir(&error))?;
     let recomputed = compare_successor(parent.bundle(), checked_candidate)
         .map_err(|error| CatalogError::from_ir(&error))?;
-    if &recomputed != bundle.compatibility()
-        || recomputed.overall() == CompatibilityClass::Incompatible
+    if &recomputed == bundle.compatibility()
+        && recomputed.overall() != CompatibilityClass::Incompatible
     {
-        return Err(CatalogError::new(CatalogErrorKind::IncompatibleContract));
+        return Ok(());
     }
-    Ok(())
+    if allow_legacy_role_or_row_policy_omission
+        && bundle.compatibility().overall() != CompatibilityClass::Incompatible
+    {
+        let filtered: Vec<_> = recomputed
+            .entries()
+            .iter()
+            .filter(|entry| {
+                !(entry.code() == riffdb_contract_ir::CompatibilityCode::ExistingPlanChange
+                    && (entry.affected_path().starts_with("role:")
+                        || entry.affected_path().starts_with("row_policy:")))
+            })
+            .cloned()
+            .collect();
+        let stored_entries = bundle.compatibility().entries();
+        let matches_filtered = if filtered.is_empty() {
+            stored_entries.len() == 1
+                && stored_entries[0].code()
+                    == riffdb_contract_ir::CompatibilityCode::NoSemanticChange
+        } else {
+            stored_entries == filtered.as_slice()
+        };
+        if matches_filtered {
+            return Ok(());
+        }
+    }
+    Err(CatalogError::new(CatalogErrorKind::IncompatibleContract))
 }

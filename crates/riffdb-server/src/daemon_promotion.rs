@@ -57,7 +57,7 @@ pub(super) async fn run(
             let audited = trigger
                 .audit(
                     &mut storage
-                        .lock()
+                        .write()
                         .map_err(|_| DaemonError::MaintenanceDriver)?
                         .ordinary_mut()
                         .map_err(|_| DaemonError::MaintenanceDriver)?,
@@ -121,7 +121,7 @@ pub(super) async fn run(
             );
             let attempt = Receipt::attempted(request, request_id, principal, None, now);
             storage
-                .lock()
+                .write()
                 .map_err(|_| DaemonError::MaintenanceDriver)?
                 .ordinary_mut()
                 .map_err(|_| DaemonError::MaintenanceDriver)?
@@ -156,7 +156,9 @@ pub(super) async fn run(
         }
         Err(failure) => {
             let persisted = (|| {
-                let mut owner_slot = storage.lock().map_err(|_| DaemonError::MaintenanceDriver)?;
+                let mut owner_slot = storage
+                    .write()
+                    .map_err(|_| DaemonError::MaintenanceDriver)?;
                 let mut owner = owner_slot
                     .ordinary_mut()
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -251,7 +253,7 @@ async fn execute(
         .clone();
     let owner = maintenance.storage();
     let frozen = owner
-        .lock()
+        .read()
         .map_err(|_| Failure::StorageUnavailable)?
         .ordinary_ref()
         .map_err(|_| Failure::StorageUnavailable)?
@@ -511,7 +513,7 @@ async fn execute(
         .record_selection(selection)
         .map_err(|_| Failure::FenceInvalid)?;
     owner
-        .lock()
+        .write()
         .map_err(|_| Failure::StorageUnavailable)?
         .ordinary_mut()
         .map_err(|_| Failure::StorageUnavailable)?
@@ -536,7 +538,7 @@ async fn execute(
     let inputs = prepared.startup_inputs.clone();
     let profile = config.redb_commit_profile();
     let startup = tokio::task::spawn_blocking(move || {
-        let mut owner_slot = owner.lock().map_err(|_| Failure::StorageUnavailable)?;
+        let mut owner_slot = owner.write().map_err(|_| Failure::StorageUnavailable)?;
         let mut owner = owner_slot
             .ordinary_mut()
             .map_err(|_| Failure::StorageUnavailable)?;
@@ -642,7 +644,7 @@ fn phase(
         .advance(Step::Phase(next))
         .map_err(|_| Failure::StorageUnavailable)?;
     owner
-        .lock()
+        .write()
         .map_err(|_| Failure::StorageUnavailable)?
         .ordinary_mut()
         .map_err(|_| Failure::StorageUnavailable)?
@@ -726,7 +728,7 @@ pub(crate) async fn collect_quorum_fence_evidence(
         applied.frontier(),
     );
     let self_vote = {
-        let mut slot = owner.lock().map_err(|_| Failure::StorageUnavailable)?;
+        let mut slot = owner.write().map_err(|_| Failure::StorageUnavailable)?;
         let storage = slot
             .ordinary_mut()
             .map_err(|_| Failure::StorageUnavailable)?;

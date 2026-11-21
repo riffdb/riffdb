@@ -2520,6 +2520,7 @@ where
         + ExecutionFailureTransitionPort,
 {
     let mut pending = std::collections::VecDeque::from(pending);
+    let shared_conflict_lease = shared_conflict_lease && pending.len() >= 2;
     let mut acquired = Vec::with_capacity(pending.len());
     let mut indices = Vec::with_capacity(pending.len());
     if shared_conflict_lease {
@@ -4644,6 +4645,11 @@ where
         return completed.into();
     }
     let pending = live_pending;
+    // P-01: Pre-filtering cancelled or expired peers can reduce a shared
+    // commutative group to a single survivor; fall back to normal single-item
+    // lease acquisition rather than calling `acquire_commutative_command_group`
+    // with `states.len() < 2` (which returns `Integrity` and stops readiness).
+    let shared_conflict_lease = shared_conflict_lease && pending.len() >= 2;
     let evaluation_pool = evaluation_pool.filter(|_| {
         !pending
             .iter()
