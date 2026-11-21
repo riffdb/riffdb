@@ -6468,7 +6468,8 @@ struct AutoIssueRenewalState {
     validity_days: u16,
     issue_client: bool,
     renew_at: std::time::SystemTime,
-    next_retry_at: Option<std::time::Instant>,
+    in_flight: Arc<std::sync::atomic::AtomicBool>,
+    next_retry_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 struct ReloadableTlsIdentity {
@@ -6532,7 +6533,8 @@ impl ReloadableTlsIdentity {
                 validity_days: auto.validity_days().get(),
                 issue_client,
                 renew_at,
-                next_retry_at: None,
+                in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                next_retry_at: Arc::new(std::sync::Mutex::new(None)),
             })
         });
         Ok(Self {
@@ -6552,52 +6554,59 @@ impl ReloadableTlsIdentity {
     }
 
     fn maybe_renew_auto_issued_leaf(&mut self) {
-        let Some(renewal) = self.auto_issue_renewal.as_mut() else {
+        let Some(renewal) = self.auto_issue_renewal.as_ref() else {
             return;
         };
         if std::time::SystemTime::now() < renewal.renew_at {
             return;
         }
         let now_mono = std::time::Instant::now();
-        if renewal.next_retry_at.is_some_and(|retry| now_mono < retry) {
+        if renewal
+            .next_retry_at
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .is_some_and(|retry| now_mono < retry)
+        {
             return;
         }
-        let renewed = renew_auto_issued_tls_files_at(
-            &self.certificate_path,
-            &self.private_key_path,
-            &renewal.ca_cert_path,
-            &renewal.ca_key_path,
-            self.client_ca_path.as_deref(),
-            &renewal.listener_endpoint,
-            renewal.validity_days,
-            renewal.issue_client,
-            true,
-        );
-        match renewed {
-            Ok(()) => {
-                if let Ok((snapshot, files)) = load_tls_snapshot(
-                    &self.certificate_path,
-                    &self.private_key_path,
-                    self.client_ca_path.as_deref(),
-                    &self.expected_identity,
-                    self.alpn_profile,
-                ) {
-                    self.current = snapshot;
-                    self.current_files = files;
-                    self.rejected_files = None;
-                    if let Some(next_renew) = compute_leaf_renewal_time(&self.certificate_path) {
-                        renewal.renew_at = next_renew;
-                    }
-                    renewal.next_retry_at = None;
-                    self.signal.publish_successor();
-                } else {
-                    renewal.next_retry_at = Some(now_mono + Duration::from_secs(30));
-                }
-            }
-            Err(_) => {
-                renewal.next_retry_at = Some(now_mono + Duration::from_secs(30));
-            }
+        if renewal.in_flight.swap(true, Ordering::AcqRel) {
+            return;
         }
+        // F-189: Run blocking key generation and fsynced certificate writes off
+        // the `Stream::poll_next` reactor thread; once written atomically, the
+        // existing `tls_file_pair_identity` reload path picks up the new leaf.
+        let certificate_path = self.certificate_path.clone();
+        let private_key_path = self.private_key_path.clone();
+        let ca_cert_path = renewal.ca_cert_path.clone();
+        let ca_key_path = renewal.ca_key_path.clone();
+        let client_ca_path = self.client_ca_path.clone();
+        let listener_endpoint = renewal.listener_endpoint.clone();
+        let validity_days = renewal.validity_days;
+        let issue_client = renewal.issue_client;
+        let in_flight = Arc::clone(&renewal.in_flight);
+        let next_retry_at = Arc::clone(&renewal.next_retry_at);
+        tokio::task::spawn_blocking(move || {
+            let renewed = renew_auto_issued_tls_files_at(
+                &certificate_path,
+                &private_key_path,
+                &ca_cert_path,
+                &ca_key_path,
+                client_ca_path.as_deref(),
+                &listener_endpoint,
+                validity_days,
+                issue_client,
+                true,
+            );
+            if let Ok(mut retry_guard) = next_retry_at.lock() {
+                *retry_guard = if renewed.is_ok() {
+                    None
+                } else {
+                    Some(std::time::Instant::now() + Duration::from_secs(30))
+                };
+            }
+            in_flight.store(false, Ordering::Release);
+        });
     }
 
     fn snapshot_for_new_handshake(&mut self) -> TlsHandshakeSnapshot {
@@ -6633,6 +6642,11 @@ impl ReloadableTlsIdentity {
                 self.current = snapshot;
                 self.current_files = files;
                 self.rejected_files = None;
+                if let Some(renewal) = self.auto_issue_renewal.as_mut()
+                    && let Some(next_renew) = compute_leaf_renewal_time(&self.certificate_path)
+                {
+                    renewal.renew_at = next_renew;
+                }
                 self.signal.publish_successor();
             }
             Err(_) => {

@@ -239,6 +239,7 @@ pub fn reissue_leaf_bundle_from_ca_pem(
     if validity_days == 0 || validity_days > 3_650 {
         return Err(RemoteConfigError::InvalidBound);
     }
+    let (_ca_not_before, ca_not_after) = certificate_validity_window_unix(ca_cert_pem)?;
     let ca_key_der = decode_first_pem_block(ca_key_pem, "PRIVATE KEY")?;
     let ca_scalar = parse_pkcs8_p256_scalar(&ca_key_der)?;
     let ca_pub = p256_PublicKey::from_scalar(&ca_scalar);
@@ -247,9 +248,16 @@ pub fn reissue_leaf_bundle_from_ca_pem(
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::from_secs(1_767_225_600))
         .as_secs();
+    if ca_not_after <= now.saturating_add(60) {
+        return Err(RemoteConfigError::InvalidBound);
+    }
     let seed = read_os_entropy_seed(now)?;
     let not_before = now.saturating_sub(300);
-    let not_after = now.saturating_add(u64::from(validity_days) * 86_400);
+    let requested_not_after = now.saturating_add(u64::from(validity_days) * 86_400);
+    let not_after = requested_not_after.min(ca_not_after);
+    if not_after <= not_before {
+        return Err(RemoteConfigError::InvalidBound);
+    }
     let identities = std::slice::from_ref(endpoint.identity());
 
     let server_scalar = derive_nonzero_scalar(&seed, b"riffdb.x509.server.key.v1");
@@ -421,41 +429,50 @@ fn parse_der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), Remot
 fn parse_der_time_unix(input: &[u8]) -> Result<(u64, &[u8]), RemoteConfigError> {
     let &tag = input.first().ok_or(RemoteConfigError::InvalidBound)?;
     let (bytes, rest) = parse_der_tlv(input, tag)?;
-    let text = std::str::from_utf8(bytes).map_err(|_| RemoteConfigError::InvalidBound)?;
-    let parse_two = |s: &str| -> Result<u64, RemoteConfigError> {
-        if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+    let parse_ascii_digits = |slice: &[u8]| -> Result<u64, RemoteConfigError> {
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
             return Err(RemoteConfigError::InvalidBound);
         }
-        s.parse::<u64>()
-            .map_err(|_| RemoteConfigError::InvalidBound)
+        let mut value = 0_u64;
+        for &byte in slice {
+            value = value
+                .checked_mul(10)
+                .and_then(|acc| acc.checked_add(u64::from(byte - b'0')))
+                .ok_or(RemoteConfigError::InvalidBound)?;
+        }
+        Ok(value)
     };
     let (year, tail) = match tag {
         0x17 => {
-            // UTCTime: YYMMDDHHMMSSZ
-            if text.len() != 13 || !text.ends_with('Z') {
+            // UTCTime: YYMMDDHHMMSSZ (13 ASCII bytes)
+            if bytes.len() != 13 || bytes.last() != Some(&b'Z') {
                 return Err(RemoteConfigError::InvalidBound);
             }
-            let yy = parse_two(&text[0..2])?;
+            let yy = parse_ascii_digits(bytes.get(0..2).ok_or(RemoteConfigError::InvalidBound)?)?;
             let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-            (year, &text[2..12])
+            (
+                year,
+                bytes.get(2..12).ok_or(RemoteConfigError::InvalidBound)?,
+            )
         }
         0x18 => {
-            // GeneralizedTime: YYYYMMDDHHMMSSZ
-            if text.len() != 15 || !text.ends_with('Z') {
+            // GeneralizedTime: YYYYMMDDHHMMSSZ (15 ASCII bytes)
+            if bytes.len() != 15 || bytes.last() != Some(&b'Z') {
                 return Err(RemoteConfigError::InvalidBound);
             }
-            let year = text[0..4]
-                .parse::<u64>()
-                .map_err(|_| RemoteConfigError::InvalidBound)?;
-            (year, &text[4..14])
+            let year = parse_ascii_digits(bytes.get(0..4).ok_or(RemoteConfigError::InvalidBound)?)?;
+            (
+                year,
+                bytes.get(4..14).ok_or(RemoteConfigError::InvalidBound)?,
+            )
         }
         _ => return Err(RemoteConfigError::InvalidBound),
     };
-    let month = parse_two(&tail[0..2])?;
-    let day = parse_two(&tail[2..4])?;
-    let hour = parse_two(&tail[4..6])?;
-    let minute = parse_two(&tail[6..8])?;
-    let second = parse_two(&tail[8..10])?;
+    let month = parse_ascii_digits(tail.get(0..2).ok_or(RemoteConfigError::InvalidBound)?)?;
+    let day = parse_ascii_digits(tail.get(2..4).ok_or(RemoteConfigError::InvalidBound)?)?;
+    let hour = parse_ascii_digits(tail.get(4..6).ok_or(RemoteConfigError::InvalidBound)?)?;
+    let minute = parse_ascii_digits(tail.get(6..8).ok_or(RemoteConfigError::InvalidBound)?)?;
+    let second = parse_ascii_digits(tail.get(8..10).ok_or(RemoteConfigError::InvalidBound)?)?;
     if !(1970..=9999).contains(&year)
         || !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
@@ -1441,5 +1458,66 @@ mod tests {
                 .starts_with("-----BEGIN CERTIFICATE-----\n")
         );
         assert!(bundle.client().is_some());
+    }
+
+    // req: NET-001, NET-003
+    #[test]
+    fn reissue_leaf_clamps_not_after_to_ca_expiry_and_der_time_parser_never_panics() {
+        let endpoint = CanonicalHttpsEndpoint::parse("https://127.0.0.1:7443").expect("endpoint");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        // Issue a bundle with a short-lived CA (validity_days = 1 -> CA gets 10 days = 10x,
+        // wait: CA validity is max(validity_days * 10, 3650); craft a short CA via validity_days = 3650
+        // and verify leaf validity_days = 3650 is clamped <= CA not_after).
+        let base =
+            issue_tls_bundle_from_seed([0x77; 32], &endpoint, now, 10, false).expect("base bundle");
+        let (_, ca_not_after) =
+            certificate_validity_window_unix(base.ca().certificate_pem()).expect("ca window");
+        // Request a leaf whose validity (3650 days) would exceed CA's not_after (since now > issued_at
+        // or equal to CA ceiling): renewed leaf not_after MUST NOT exceed ca_not_after.
+        let renewed = reissue_leaf_bundle_from_ca_pem(
+            base.ca().certificate_pem(),
+            base.ca().private_key_pem(),
+            &endpoint,
+            3_650,
+            false,
+        )
+        .expect("renewed leaf");
+        let (_, leaf_not_after) =
+            certificate_validity_window_unix(renewed.server().certificate_pem())
+                .expect("leaf window");
+        assert!(
+            leaf_not_after <= ca_not_after,
+            "renewed leaf notAfter ({leaf_not_after}) must not exceed CA notAfter ({ca_not_after})"
+        );
+
+        // An already-expired CA must fail closed on leaf reissue.
+        let expired_ca = issue_tls_bundle_from_seed([0x55; 32], &endpoint, 1_000_000_000, 1, false)
+            .expect("historical bundle");
+        assert!(
+            reissue_leaf_bundle_from_ca_pem(
+                expired_ca.ca().certificate_pem(),
+                expired_ca.ca().private_key_pem(),
+                &endpoint,
+                30,
+                false,
+            )
+            .is_err(),
+            "expired CA must fail closed on leaf reissue"
+        );
+
+        // Non-ASCII multi-byte UTF-8 inside a 13-byte UTCTime or 15-byte GeneralizedTime
+        // must return InvalidBound rather than panicking on UTF-8 char-boundary slicing.
+        let mut bad_utc = vec![0x17, 13];
+        bad_utc.extend_from_slice("é0101000000Z".as_bytes()); // 13 bytes, non-ASCII at byte 0..2
+        assert_eq!(bad_utc.len(), 15);
+        assert!(parse_der_time_unix(&bad_utc).is_err());
+
+        let mut bad_gen = vec![0x18, 15];
+        bad_gen.extend_from_slice("20é0101000000Z".as_bytes()); // 15 bytes, multi-byte char across offset 2..4
+        assert_eq!(bad_gen.len(), 17);
+        assert!(parse_der_time_unix(&bad_gen).is_err());
     }
 }

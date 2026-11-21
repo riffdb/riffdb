@@ -78,11 +78,24 @@ fn successor_maximum<'a>(
     mutations: impl Clone
     + ExactSizeIterator<Item = (&'a EntityKey, Option<(&'a String, &'a CanonicalRecord)>)>,
 ) -> Result<u64, OwnedCapacityInspectionErrorV1> {
-    // apply_admitted_v1 clones `previous` once (1x) and mutates `next` in place
-    // incrementally without a second full-index copy or full-table posting scan (P-18).
+    // Measure `previous` in a single pass and reserve 2x its capacity so
+    // `self.clone()` plus geometric Vec doubling on first insert into tightly
+    // cloned posting lists cannot transiently exceed the budget (P-18).
+    let previous_with_doubling = {
+        let previous_report =
+            OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
+                inspection.visit(previous)
+            })?;
+        if !previous_report.shared_allocations().is_empty() {
+            return Err(OwnedCapacityInspectionErrorV1);
+        }
+        previous_report
+            .unshared_bytes()
+            .checked_mul(2)
+            .ok_or(OwnedCapacityInspectionErrorV1)?
+    };
     let mutation_count = mutations.len();
     let report = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
-        inspection.visit(previous)?;
         // Incremental growth for mutated entries and transient mutation scratch.
         inspection.prospective_btree::<EntityKeyHash, EntityKey>(mutation_count)?;
         inspection.prospective_btree::<EntityKeyHash, CanonicalRecord>(mutation_count)?;
@@ -121,9 +134,9 @@ fn successor_maximum<'a>(
     if !report.shared_allocations().is_empty() {
         return Err(OwnedCapacityInspectionErrorV1);
     }
-    report
-        .unshared_bytes()
-        .checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+    previous_with_doubling
+        .checked_add(report.unshared_bytes())
+        .and_then(|bytes| bytes.checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1))
         .and_then(|bytes| {
             bytes.checked_add(
                 ProviderAllocationOwner::<ExactTextPartitionIndexV2>::settlement_root_capacity_upper_bound()
@@ -195,12 +208,23 @@ fn filtered_successor_maximum(
         }),
     )?;
     let mutation_count = mutations.len();
+    // Measure cloned filtered layers in one pass and reserve 2x for geometric
+    // Vec doubling on first insert into tightly cloned posting lists (P-18).
+    let previous_filter_with_doubling = {
+        let previous_filter_report =
+            OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
+                inspection.visit(&previous.filters)?;
+                inspection.visit(&previous.filtered)
+            })?;
+        if !previous_filter_report.shared_allocations().is_empty() {
+            return Err(OwnedCapacityInspectionErrorV1);
+        }
+        previous_filter_report
+            .unshared_bytes()
+            .checked_mul(2)
+            .ok_or(OwnedCapacityInspectionErrorV1)?
+    };
     let filter_report = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
-        // Inspect the cloned filtered layers once (1x) plus delta-only growth
-        // for mutated rows, avoiding full-table rescans and phantom checkpoint
-        // buffer multipliers (P-18).
-        inspection.visit(&previous.filters)?;
-        inspection.visit(&previous.filtered)?;
         inspection
             .prospective_btree::<EntityKeyHash, riffdb_types::CanonicalValue>(mutation_count)?;
         inspection.prospective_btree::<Vec<u8>, ExactTextFilterPostingsV3>(mutation_count)?;
@@ -253,7 +277,8 @@ fn filtered_successor_maximum(
     if !filter_report.shared_allocations().is_empty() {
         return Err(OwnedCapacityInspectionErrorV1);
     }
-    base.checked_add(filter_report.unshared_bytes())
+    base.checked_add(previous_filter_with_doubling)
+        .and_then(|bytes| bytes.checked_add(filter_report.unshared_bytes()))
         .and_then(|bytes| {
             bytes.checked_add(
                 ProviderAllocationOwner::<ExactTextPartitionIndexV3>::settlement_root_capacity_upper_bound()

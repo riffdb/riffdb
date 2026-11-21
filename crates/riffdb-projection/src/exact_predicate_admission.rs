@@ -149,10 +149,23 @@ fn incremental_delta_maximum(
     fields: usize,
     mutations: &[ExactPredicateIndexMutationV1],
 ) -> Result<u64, OwnedCapacityInspectionErrorV1> {
-    // apply_admitted_v1 clones `previous` once (1x) and mutates rows/order
-    // postings in place via apply_mutations_incremental (P-18).
+    // Measure `previous` in a single pass and reserve 2x its capacity so
+    // `self.clone()` plus geometric Vec doubling on first insert into tightly
+    // cloned posting lists cannot transiently exceed the budget (P-18).
+    let previous_with_doubling = {
+        let previous_report =
+            OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
+                inspection.visit(previous)
+            })?;
+        if !previous_report.shared_allocations().is_empty() {
+            return Err(OwnedCapacityInspectionErrorV1);
+        }
+        previous_report
+            .unshared_bytes()
+            .checked_mul(2)
+            .ok_or(OwnedCapacityInspectionErrorV1)?
+    };
     let report = OwnedCapacityInspectionV1::preview_with(scope.reborrow(), |inspection| {
-        inspection.visit(previous)?;
         inspection.prospective_btree::<FieldId, ExactComparisonProfileV1>(fields)?;
         inspection.prospective_btree::<Vec<u8>, ()>(mutations.len())?;
         inspection.allocation(
@@ -222,9 +235,9 @@ fn incremental_delta_maximum(
     if !report.shared_allocations().is_empty() {
         return Err(OwnedCapacityInspectionErrorV1);
     }
-    report
-        .unshared_bytes()
-        .checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1)
+    previous_with_doubling
+        .checked_add(report.unshared_bytes())
+        .and_then(|bytes| bytes.checked_add(OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1))
         .and_then(|bytes| bytes.checked_add(32768))
         .ok_or(OwnedCapacityInspectionErrorV1)
 }

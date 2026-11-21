@@ -771,6 +771,17 @@ pub(crate) fn execute_projected_table_page<'a>(
                 }))
             }
         };
+        let snapshot_exceeds_budget = retained_snapshot.as_ref().is_some_and(|snapshot| {
+            let bytes = snapshot.estimated_bytes();
+            bytes > crate::cursor::MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
+                || bytes > crate::cursor::MAX_LIVE_CURSOR_BYTES
+        });
+        if snapshot_exceeds_budget {
+            return Err(PublicError::command_execution_failed(
+                riffdb_types::ExecutionFailureCode::ResourceLimit,
+            )
+            .into());
+        }
         match service.cursors.register_tokenized_text_unpublished(
             context.principal().principal_id(),
             cursor_lookup,

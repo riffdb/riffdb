@@ -1,11 +1,10 @@
-// req: DRV-019
-#![cfg(feature = "streamable-http")]
-#![forbid(unsafe_code)]
-
 //! Public-boundary test proving `HostedMcpHttpRegistration::set_suspended` returns
 //! HTTP `503 Service Unavailable` with JSON-RPC `storage_unavailable` during transient
 //! generation cutover while preserving `401` on missing credentials and keeping active
 //! `Mcp-Session-Id` sessions intact once resumed.
+// req: DRV-019
+#![cfg(feature = "streamable-http")]
+#![forbid(unsafe_code)]
 
 #[allow(dead_code)]
 #[path = "../examples/conformance_support/auth.rs"]

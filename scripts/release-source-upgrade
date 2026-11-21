@@ -444,7 +444,8 @@ stop_pid_gracefully() {
             fi
             sleep 0.05
         done
-        fail "timed out waiting for predecessor riffdbd ($pid) to exit cleanly"
+        echo "timed out waiting for predecessor riffdbd ($pid) to exit cleanly" >&2
+        return 1
     fi
 }
 

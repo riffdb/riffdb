@@ -1145,7 +1145,7 @@ impl DriverHost {
                                 return application_error(
                                     request_id,
                                     spec,
-                                    ApplicationClientError::InvalidInput,
+                                    ApplicationClientError::InvalidResponse,
                                     true,
                                 );
                             }
@@ -1652,7 +1652,7 @@ impl DriverHost {
                         };
                         if let Some(outcome) = result.outcome {
                             if fields.contains_key("outcome") {
-                                return Err(ApplicationClientError::InvalidInput);
+                                return Err(ApplicationClientError::InvalidResponse);
                             }
                             fields.insert("outcome".to_owned(), DriverValue::Enum(outcome));
                         }

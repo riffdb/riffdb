@@ -439,8 +439,12 @@ fn drive_projection(
                 if status
                     .failure()
                     .is_some_and(|failure| failure.code() == ProjectionFailureCodeV1::MissingCommit)
-                    && commit_one_is_pruned(controller.repository())?
+                    && rebuild_blocked_by_pruned_history(controller.repository(), &status)?
                 {
+                    tracing::warn!(
+                        projection_id = %identity.projection_id(),
+                        "marking degraded projection invalid because pruned commit history blocks fresh rebuild"
+                    );
                     let _ = controller
                         .mark_invalid(&identity)
                         .map_err(ProjectionWorkerError::Projection)?;
@@ -471,8 +475,12 @@ fn validate_retained_generations(
         if status
             .failure()
             .is_some_and(|failure| failure.code() == ProjectionFailureCodeV1::MissingCommit)
-            && commit_one_is_pruned(controller.repository())?
+            && rebuild_blocked_by_pruned_history(controller.repository(), status)?
         {
+            tracing::warn!(
+                projection_id = %status.identity().projection_id(),
+                "marking degraded projection invalid during validation because pruned commit history blocks fresh rebuild"
+            );
             let _ = controller
                 .mark_invalid(status.identity())
                 .map_err(ProjectionWorkerError::Projection)?;
@@ -902,8 +910,9 @@ fn apply_generation(
     }
 }
 
-fn commit_one_is_pruned(
+fn rebuild_blocked_by_pruned_history(
     repository: &ProjectionWorkerRepository<SharedRedbOperationalPorts>,
+    status: &riffdb_storage_api::ProjectionStatus,
 ) -> Result<bool, ProjectionWorkerError> {
     let one = StorageScanLimit::new(1).ok_or(ProjectionWorkerError::Integrity)?;
     let page = repository
@@ -912,11 +921,45 @@ fn commit_one_is_pruned(
     if page.inclusive_upper() == FrontierPosition::BeforeFirst {
         return Ok(false);
     }
-    Ok(page
+    let earliest_retained = page
         .records()
         .first()
-        .map(|record| record.value().commit_sequence())
-        != Some(CommitSequence::first()))
+        .map(|record| record.value().commit_sequence());
+    Ok(rebuild_blocked_for_earliest_retained(
+        status,
+        earliest_retained,
+    ))
+}
+
+/// Returns `true` only when `recover_degraded` cannot advance from retained
+/// commits: commit 1 has been pruned AND there is no existing candidate
+/// generation already at or past `earliest_retained - 1` that
+/// `recover_degraded` would reuse when the failure is on `published`.
+fn rebuild_blocked_for_earliest_retained(
+    status: &riffdb_storage_api::ProjectionStatus,
+    earliest_retained: Option<CommitSequence>,
+) -> bool {
+    let Some(earliest) = earliest_retained else {
+        // Authoritative head is non-empty yet zero commit records remain.
+        return true;
+    };
+    if earliest == CommitSequence::first() {
+        return false;
+    }
+    let failure_is_published = status
+        .failure()
+        .zip(status.published())
+        .is_some_and(|(failure, published)| failure.generation() == published.generation());
+    if failure_is_published
+        && let Some(candidate) = status.candidate()
+        && let FrontierPosition::AppliedThrough(applied) = candidate.frontier()
+        && applied
+            .checked_next()
+            .is_some_and(|next_needed| next_needed >= earliest)
+    {
+        return false;
+    }
+    true
 }
 
 fn flush_projection_batch<R: ProjectionMutationRepository + ProjectionQueryReader>(
@@ -1154,5 +1197,88 @@ mod tests {
             ))
             .is_transient_writer_backpressure()
         );
+    }
+
+    #[test]
+    fn pruned_history_blocks_fresh_rebuild_unless_recoverable_candidate_exists() {
+        use riffdb_storage_api::{ProjectionFailureV1, ProjectionStatus, PublishedApplyModeV1};
+        let identity = ProjectionIdentity::new(
+            riffdb_types::ContractLineage::new("p-worker-test").expect("lineage"),
+            riffdb_types::ProjectionId::new(1).expect("nonzero projection id"),
+            riffdb_types::ProjectionPlanHash::from_bytes([2u8; 32]),
+        );
+        let gen1 = ProjectionGeneration::first();
+        let gen2 = gen1.checked_next().expect("gen2");
+        let seq1 = CommitSequence::first();
+        let seq5 = CommitSequence::new(5).expect("seq5");
+        let seq6 = CommitSequence::new(6).expect("seq6");
+        let seq10 = CommitSequence::new(10).expect("seq10");
+
+        // Degraded published with no candidate: blocked when commit 1 is pruned, not blocked when commit 1 remains.
+        let degraded_no_candidate = StoredProjectionControlV1::new(
+            identity.clone(),
+            gen1,
+            Some(ProjectionGenerationPosition::new(
+                gen1,
+                FrontierPosition::AppliedThrough(seq5),
+            )),
+            None,
+            Some(PublishedApplyModeV1::Suspended),
+            ProjectionLifecycleV1::Degraded,
+            Some(ProjectionFailureV1::new(
+                gen1,
+                ProjectionFailureCodeV1::MissingCommit,
+                Some(seq6),
+            )),
+        )
+        .expect("valid degraded control");
+        let status_no_candidate = ProjectionStatus::from_control(
+            &degraded_no_candidate,
+            FrontierPosition::AppliedThrough(seq10),
+        );
+        assert!(!rebuild_blocked_for_earliest_retained(
+            &status_no_candidate,
+            Some(seq1),
+        ));
+        assert!(rebuild_blocked_for_earliest_retained(
+            &status_no_candidate,
+            Some(seq6),
+        ));
+
+        // Degraded published with a candidate already at seq5 when earliest retained is seq6:
+        // recover_degraded reuses the candidate without needing commit 1, so NOT blocked!
+        let degraded_with_candidate = StoredProjectionControlV1::new(
+            identity,
+            gen2,
+            Some(ProjectionGenerationPosition::new(
+                gen1,
+                FrontierPosition::AppliedThrough(seq1),
+            )),
+            Some(ProjectionGenerationPosition::new(
+                gen2,
+                FrontierPosition::AppliedThrough(seq5),
+            )),
+            Some(PublishedApplyModeV1::Suspended),
+            ProjectionLifecycleV1::Degraded,
+            Some(ProjectionFailureV1::new(
+                gen1,
+                ProjectionFailureCodeV1::MissingCommit,
+                Some(CommitSequence::new(2).expect("seq2")),
+            )),
+        )
+        .expect("valid degraded control with candidate");
+        let status_with_candidate = ProjectionStatus::from_control(
+            &degraded_with_candidate,
+            FrontierPosition::AppliedThrough(seq10),
+        );
+        assert!(!rebuild_blocked_for_earliest_retained(
+            &status_with_candidate,
+            Some(seq6),
+        ));
+        // If earliest retained advanced past seq6 (e.g., seq10), candidate at seq5 IS blocked.
+        assert!(rebuild_blocked_for_earliest_retained(
+            &status_with_candidate,
+            Some(seq10),
+        ));
     }
 }

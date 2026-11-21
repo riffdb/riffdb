@@ -529,12 +529,23 @@ where
                 return unauthenticated(allowed_origin);
             }
         };
-        if !matches!(
-            self.shared
-                .pre_authentication_admission
-                .is_unauthenticated_exhausted(self.peer_ip),
-            Ok(false)
-        ) {
+        // Allow established clients presenting a live hosted session ID to
+        // proceed to authentication even when a misbehaving neighbor behind
+        // the same NAT IP has exhausted the unauthenticated failure bucket.
+        // Requests without an active session remain rate-limited before
+        // calling `authenticator.authenticate` to block credential guessing.
+        let has_live_session = matches!(
+            parse_session_header(&parts.headers),
+            Ok(Some(ref session_id)) if self.shared.manager.has_active_session(session_id)
+        );
+        if !has_live_session
+            && !matches!(
+                self.shared
+                    .pre_authentication_admission
+                    .is_unauthenticated_exhausted(self.peer_ip),
+                Ok(false)
+            )
+        {
             return rejection(StatusCode::TOO_MANY_REQUESTS, allowed_origin, None);
         }
         let suspended = self

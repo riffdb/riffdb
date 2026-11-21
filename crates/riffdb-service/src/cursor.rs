@@ -609,21 +609,30 @@ where
             evicted = true;
         }
         loop {
-            let (live, global_bytes, global_oldest) = inner
+            let (live, global_bytes, caller_oldest, global_oldest) = inner
                 .entries
                 .iter()
                 .filter(|(token, _)| Some(**token) != retain)
                 .fold(
-                    (0usize, 0usize, None),
-                    |(count, bytes, oldest), (token, entry)| {
-                        let oldest = match oldest {
-                            Some((_, tick)) if tick <= entry.created_at => oldest,
+                    (0usize, 0usize, None, None),
+                    |(count, bytes, caller_oldest, global_oldest), (token, entry)| {
+                        let caller_oldest = if &entry.binding.principal == principal {
+                            match caller_oldest {
+                                Some((_, tick)) if tick <= entry.created_at => caller_oldest,
+                                _ => Some((*token, entry.created_at)),
+                            }
+                        } else {
+                            caller_oldest
+                        };
+                        let global_oldest = match global_oldest {
+                            Some((_, tick)) if tick <= entry.created_at => global_oldest,
                             _ => Some((*token, entry.created_at)),
                         };
                         (
                             count + 1,
                             bytes.saturating_add(entry.retained_bytes),
-                            oldest,
+                            caller_oldest,
+                            global_oldest,
                         )
                     },
                 );
@@ -633,7 +642,9 @@ where
             if !count_exceeded && !bytes_exceeded {
                 break;
             }
-            let Some((oldest, _)) = global_oldest else {
+            // Prefer evicting the calling principal's own oldest cursor before
+            // evicting another principal's cursor under global pressure (P-12).
+            let Some((oldest, _)) = caller_oldest.or(global_oldest) else {
                 return Err(CursorUnavailable);
             };
             inner.entries.remove(&oldest);
@@ -4187,6 +4198,58 @@ mod tests {
                 MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL + 1,
             ),
             Err(CursorUnavailable)
+        ));
+    }
+
+    #[test]
+    fn cursor_registry_prefers_evicting_callers_own_cursors_under_global_byte_pressure() {
+        let clock = Arc::new(FixedClock::at(0));
+        let registry: CursorRegistry<u32, u32, u32, _, _> =
+            CursorRegistry::new(SequentialGenerator::new(), Arc::clone(&clock));
+        let per_principal = MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL;
+        // Fill global byte budget (64 MiB): p1=16M, p2=16M, p3=16M, p5=12M, p4=2M+2M.
+        let victim_other = registry
+            .register_replacing_with_bytes(CursorBinding::new(1, 1), 101, per_principal)
+            .expect("p1 fits");
+        clock.set_tick(CursorTick(1_000));
+        let _p2 = registry
+            .register_replacing_with_bytes(CursorBinding::new(2, 1), 201, per_principal)
+            .expect("p2 fits");
+        clock.set_tick(CursorTick(2_000));
+        let _p3 = registry
+            .register_replacing_with_bytes(CursorBinding::new(3, 1), 301, per_principal)
+            .expect("p3 fits");
+        clock.set_tick(CursorTick(3_000));
+        let _p5 = registry
+            .register_replacing_with_bytes(CursorBinding::new(5, 1), 501, 12 * 1024 * 1024)
+            .expect("p5 fits");
+        clock.set_tick(CursorTick(4_000));
+        let p4_old = registry
+            .register_replacing_with_bytes(CursorBinding::new(4, 1), 401, 2 * 1024 * 1024)
+            .expect("p4 first fits");
+        clock.set_tick(CursorTick(5_000));
+        let _p4_mid = registry
+            .register_replacing_with_bytes(CursorBinding::new(4, 2), 402, 2 * 1024 * 1024)
+            .expect("p4 second fits");
+        clock.set_tick(CursorTick(6_000));
+
+        // Principal 4 registers another 4096-byte cursor: well under its 16 MiB
+        // per-principal cap, but exceeds the 64 MiB global cap. Even though
+        // principal 1's cursor is older globally, principal 4 must evict its own
+        // oldest cursor first rather than principal 1's cursor.
+        let p4_new = registry
+            .register_replacing_with_bytes(CursorBinding::new(4, 3), 403, 4096)
+            .expect("p4 third succeeds by evicting p4's own cursor");
+        assert!(p4_new.evicted());
+        assert_eq!(
+            *registry
+                .resolve(victim_other.token(), &CursorBinding::new(1, 1))
+                .expect("principal 1's older cursor must not be evicted before principal 4's own"),
+            101
+        );
+        assert!(matches!(
+            registry.resolve(p4_old.token(), &CursorBinding::new(4, 1)),
+            Err(CursorAccessError::InvalidCursor)
         ));
     }
 }

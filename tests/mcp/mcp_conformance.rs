@@ -948,3 +948,79 @@ async fn hosted_http_rate_limits_credential_guessing_before_authenticator_lookup
     );
     registration.shutdown();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn hosted_http_preserves_live_session_behind_nat_when_neighbor_exhausts_auth_bucket() {
+    let backend = ConformanceBackend::default();
+    let (registration, authenticator) =
+        hosted_registration(TEST_AUTHORITY.parse().expect("test address"), backend);
+    // Legitimate client establishes a hosted session from a shared NAT IP.
+    let valid_conn = registration
+        .service_for_peer("127.0.0.1:40201".parse().expect("loopback peer"))
+        .expect("valid connection");
+    let mut valid_client = HostedClient::new(valid_conn);
+    let init = valid_client.initialize(MCP_PROTOCOL_VERSION).await;
+    assert_eq!(init.status, StatusCode::OK);
+
+    // A misbehaving neighbor behind the exact same IP exhausts the unauthenticated bucket.
+    let attacker_conn = registration
+        .service_for_peer("127.0.0.1:40202".parse().expect("loopback peer"))
+        .expect("attacker connection");
+    let mut attacker = HostedClient::new(attacker_conn);
+    let mut hit_limit = false;
+    for attempt in 0..256 {
+        let response = attacker
+            .post(
+                Some(WRONG_CAPABILITY_TOKEN),
+                json!({"id": attempt, "jsonrpc": "2.0", "method": "initialize", "params": {
+                    "capabilities": {},
+                    "clientInfo": {"name": "guess", "version": "1"},
+                    "protocolVersion": MCP_PROTOCOL_VERSION
+                }}),
+                false,
+                None,
+            )
+            .await;
+        if response.status == StatusCode::TOO_MANY_REQUESTS {
+            hit_limit = true;
+            break;
+        }
+    }
+    assert!(
+        hit_limit,
+        "attacker must exhaust per-IP auth failure bucket"
+    );
+
+    // The established client with a live Mcp-Session-Id still succeeds on the same IP.
+    let listed = valid_client
+        .post(
+            Some(CAPABILITY_TOKEN),
+            json!({"id": 77, "jsonrpc": "2.0", "method": "tools/list"}),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(
+        listed.status,
+        StatusCode::OK,
+        "live hosted session must not be locked out by a bad neighbor on the same IP"
+    );
+
+    // Unauthenticated / bad-token callers without a live session are still blocked before authenticate().
+    let calls_before = authenticator.calls();
+    let blocked = attacker
+        .post(
+            Some(WRONG_CAPABILITY_TOKEN),
+            json!({"id": 78, "jsonrpc": "2.0", "method": "initialize", "params": {
+                "capabilities": {},
+                "clientInfo": {"name": "guess", "version": "1"},
+                "protocolVersion": MCP_PROTOCOL_VERSION
+            }}),
+            false,
+            None,
+        )
+        .await;
+    assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(authenticator.calls(), calls_before);
+    registration.shutdown();
+}

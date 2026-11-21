@@ -54,13 +54,26 @@ done
     echo 'RiffDB checksum inventory signature is absent or unsafe' >&2
     exit 1
 }
-# F-188: Verify detached SSH signature over checksums.sha256 before reading it.
+# F-188: Snapshot checksums.sha256 into a private temp file once, verify the
+# detached SSH signature over that exact snapshot, and read all checksum lookups
+# from the verified copy to prevent TOCTOU tampering between verify and parse.
+verified_checksums="$(mktemp)"
+chmod 0600 "$verified_checksums"
+editor_pending=""
+cleanup_install_temps() {
+    rm -f -- "$verified_checksums"
+    if [[ -n "$editor_pending" ]]; then
+        rm -rf -- "$editor_pending"
+    fi
+}
+trap cleanup_install_temps EXIT INT TERM
+cp -- "$distribution/checksums.sha256" "$verified_checksums"
 ssh-keygen -Y verify \
     -f "$allowed_signers" \
     -I "$identity" \
     -n riffdb-driver-distribution-v1 \
     -s "$distribution/checksums.sha256.sig" \
-    <"$distribution/checksums.sha256" >/dev/null 2>&1 || {
+    <"$verified_checksums" >/dev/null 2>&1 || {
     echo 'RiffDB checksum inventory signature verification failed' >&2
     exit 1
 }
@@ -75,7 +88,7 @@ source_path="$distribution/$binary"
     echo 'RiffDB CLI artifact is absent or unsafe' >&2
     exit 1
 }
-expected="$(awk -v path="$binary" '$2 == path { print $1 }' "$distribution/checksums.sha256")"
+expected="$(awk -v path="$binary" '$2 == path { print $1 }' "$verified_checksums")"
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || {
     echo 'RiffDB CLI artifact is absent from the signed checksum inventory' >&2
     exit 1
@@ -107,7 +120,7 @@ for relative in "${editor_files[@]}"; do
         echo 'RiffDB editor grammar asset is absent or unsafe' >&2
         exit 1
     }
-    expected_asset="$(awk -v path="$checksum_path" '$2 == path { print $1 }' "$distribution/checksums.sha256")"
+    expected_asset="$(awk -v path="$checksum_path" '$2 == path { print $1 }' "$verified_checksums")"
     [[ "$expected_asset" =~ ^[0-9a-f]{64}$ ]] || {
         echo 'RiffDB editor grammar asset is absent from the signed checksum inventory' >&2
         exit 1
@@ -152,14 +165,13 @@ else
         fi
     done
     editor_pending="$prefix/share/riffdb/.editor.$$.pending"
-    trap 'rm -rf "$editor_pending"' EXIT INT TERM
     mkdir "$editor_pending"
     for relative in "${editor_files[@]}"; do
         mkdir -p "$editor_pending/$(dirname "$relative")"
         install -m 0644 "$editor_source/$relative" "$editor_pending/$relative"
     done
     mv "$editor_pending" "$editor_destination"
-    trap - EXIT INT TERM
+    editor_pending=""
 fi
 
 # Install the exact native Python application runtime beside the native CLI so
@@ -185,7 +197,7 @@ python_runtime_source="${python_runtime_wheels[0]}"
 python_runtime_name="$(basename "$python_runtime_source")"
 python_runtime_path="pypi/$python_runtime_name"
 expected_python_runtime="$(awk -v path="$python_runtime_path" \
-    '$2 == path { print $1 }' "$distribution/checksums.sha256")"
+    '$2 == path { print $1 }' "$verified_checksums")"
 [[ "$expected_python_runtime" =~ ^[0-9a-f]{64}$ ]] || {
     echo 'RiffDB Python application runtime wheel is absent from the signed checksum inventory' >&2
     exit 1

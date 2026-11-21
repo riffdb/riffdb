@@ -1812,14 +1812,16 @@ impl AdministrationApplication for ProductionApplicationService {
                 crate::config::CommitAcknowledgementMode::Quorum {
                     required_followers, ..
                 } => {
-                    let registered_followers = self
+                    let Ok(progress) = self
                         .storage
                         .shared_read_ports()
                         .observe_replication_source_progress_for_voters_v3(
                             self.quorum_voters.as_deref(),
                         )
-                        .map(|progress| progress.follower_count())
-                        .unwrap_or(0);
+                    else {
+                        return unavailable();
+                    };
+                    let registered_followers = progress.follower_count();
                     match self.primary_lease.as_ref() {
                         Some(lease) if lease.is_awaiting_initial_lease() => (false, true),
                         Some(_) => (true, registered_followers >= required_followers.get()),
@@ -1888,19 +1890,28 @@ impl AdministrationApplication for ProductionApplicationService {
             return unavailable();
         }
         // Only bypass lease/quorum gating when retiring the target follower would
-        // leave fewer than `required_followers` active followers (e.g., retiring
-        // a dead sole follower in a 2-node cluster so recovery does not deadlock).
-        // When enough other followers remain to satisfy quorum, enforce both
-        // lease validity and quorum acknowledgement.
+        // leave fewer than `required_followers` live (non-degraded) followers
+        // (e.g., retiring dead followers in a 2- or 3-node cluster so recovery
+        // does not deadlock). Fail closed if replication progress cannot be read.
         let await_quorum = match self.commit_acknowledgement {
             crate::config::CommitAcknowledgementMode::Local => false,
             crate::config::CommitAcknowledgementMode::Quorum {
                 required_followers, ..
-            } => self
-                .storage
-                .shared_read_ports()
-                .observe_replication_source_progress_for_voters_v3(self.quorum_voters.as_deref())
-                .is_ok_and(|progress| progress.follower_count() > required_followers.get()),
+            } => {
+                let Ok(progress) = self
+                    .storage
+                    .shared_read_ports()
+                    .observe_replication_source_progress_for_voters_v3(
+                        self.quorum_voters.as_deref(),
+                    )
+                else {
+                    return unavailable();
+                };
+                let live_followers = progress
+                    .follower_count()
+                    .saturating_sub(progress.degraded_followers());
+                live_followers > required_followers.get()
+            }
         };
         if await_quorum && !self.ensure_primary_lease_valid() {
             return unavailable();

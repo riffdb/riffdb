@@ -354,6 +354,7 @@ where
     }
 }
 
+#[derive(Debug)]
 enum ReplayError {
     InitialFenceChanged,
     Recovery(ProjectionRecoveryError),
@@ -388,10 +389,11 @@ struct FencedReplay<'a, R> {
         CommitSequence,
         BTreeMap<ProjectionGroupKey, StoredProjectionStateV1>,
     )>,
-    // Single-pass streaming accumulator (P-08) capped at MAX_RUNNING_RECOVERY_STATE_BYTES.
+    // Single-pass streaming accumulator (P-08) capped at `running_byte_limit`.
     running_state: BTreeMap<ProjectionGroupKey, RunningGroupState>,
     running_frontier: FrontierPosition,
     running_bytes: usize,
+    running_byte_limit: usize,
     running_capped: bool,
     // Sequential forward commit scan cursor so each commit is read at most once.
     scan_buffer: VecDeque<StoredCommitRecordV1>,
@@ -461,6 +463,7 @@ where
             running_state,
             running_frontier,
             running_bytes,
+            running_byte_limit: MAX_RUNNING_RECOVERY_STATE_BYTES,
             running_capped,
             scan_buffer: VecDeque::new(),
             scan_next_request: None,
@@ -482,7 +485,7 @@ where
             .running_bytes
             .saturating_sub(removed)
             .saturating_add(added);
-        if updated_bytes > MAX_RUNNING_RECOVERY_STATE_BYTES {
+        if updated_bytes > self.running_byte_limit {
             self.running_capped = true;
             self.running_state.clear();
             self.running_bytes = 0;
@@ -760,6 +763,12 @@ where
                         key,
                         (measures.clone(), mean_accumulators.clone(), sequence),
                     );
+                    if self.running_capped {
+                        // P-08: crossing the byte cap mid-commit cleared
+                        // `running_state`; fall through to the stateless path
+                        // so every key in this commit gets exact prior state.
+                        break;
+                    }
                     updates.push(
                         ProjectionRowUpdateV1::new_with_mean_accumulators(
                             self.schema,
@@ -771,16 +780,18 @@ where
                         .map_err(map_storage_value_error)?,
                     );
                 }
-                self.running_frontier = FrontierPosition::AppliedThrough(sequence);
-                return riffdb_storage_api::ProjectionApplyRequestV1::new(
-                    self.schema.clone(),
-                    self.generation,
-                    sequence,
-                    expected_frontier,
-                    updates,
-                )
-                .map_err(map_storage_value_error)
-                .map_err(ReplayError::from);
+                if !self.running_capped {
+                    self.running_frontier = FrontierPosition::AppliedThrough(sequence);
+                    return riffdb_storage_api::ProjectionApplyRequestV1::new(
+                        self.schema.clone(),
+                        self.generation,
+                        sequence,
+                        expected_frontier,
+                        updates,
+                    )
+                    .map_err(map_storage_value_error)
+                    .map_err(ReplayError::from);
+                }
             }
         }
         let commit = self.find_commit(sequence)?;
@@ -1059,5 +1070,292 @@ fn continuation_progresses(
                 }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod p08_tests {
+    use super::*;
+    use riffdb_catalog::{ActiveCatalogSnapshot, ValidatedContractBundle};
+    use riffdb_contract_compiler::compile_contract_source;
+    use riffdb_storage_api::{
+        ActiveCatalogPointerV1, AuthoritativeIndexScanPage, AuthoritativeIndexScanRequest,
+        CatalogRepository, DeclaredOutcome, DurabilityMode, EncodedContentCharge, EncodedPageItem,
+        ExecutablePlanRef, ReadDependencies, StorageError, StoredContractBundleV1,
+        StoredDurableEventV1, StoredReadDependenciesV1, derive_event_hash_v1,
+    };
+    use riffdb_types::{
+        ActorId, ActorKind, AdmittedActorContext, AggregateTypeId, CanonicalInputHash,
+        CanonicalValue, ContractLineage, EventId, LogicalTime, OutcomeId, PartitionKeyBuilder,
+        ProjectionIdentity, ProvenanceId, RequestId, TenantScope, Timestamp, hash_partition_key,
+    };
+
+    struct SimpleCatalogRepo {
+        active: ActiveCatalogPointerV1,
+        bundle: StoredContractBundleV1,
+    }
+
+    impl CatalogRepository for SimpleCatalogRepo {
+        fn read_active_catalog(&self) -> Result<Option<ActiveCatalogPointerV1>, StorageError> {
+            Ok(Some(self.active.clone()))
+        }
+        fn read_contract_bundle(
+            &self,
+            lineage: &ContractLineage,
+            version: riffdb_types::ContractVersion,
+        ) -> Result<Option<StoredContractBundleV1>, StorageError> {
+            if self.bundle.lineage() == lineage && self.bundle.contract_version() == version {
+                Ok(Some(self.bundle.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    struct MemCommitScan {
+        commits: Vec<StoredCommitRecordV1>,
+    }
+
+    impl AuthoritativeScanReader for MemCommitScan {
+        fn scan_commits(
+            &self,
+            request: CommitScanRequest,
+        ) -> Result<CommitScanPageV1, StorageError> {
+            let head = self
+                .commits
+                .last()
+                .map_or(FrontierPosition::BeforeFirst, |c| {
+                    FrontierPosition::AppliedThrough(c.commit_sequence())
+                });
+            let matching: Vec<EncodedPageItem<StoredCommitRecordV1>> = self
+                .commits
+                .iter()
+                .filter(|c| {
+                    request
+                        .after()
+                        .is_none_or(|after| c.commit_sequence() > after)
+                })
+                .cloned()
+                .map(|c| {
+                    EncodedPageItem::new(c, EncodedContentCharge::new(64).expect("nonzero charge"))
+                })
+                .collect();
+            CommitScanPageV1::exact_end(request, head, matching).map_err(|_| {
+                StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                    None,
+                )
+            })
+        }
+
+        fn scan_index(
+            &self,
+            _request: AuthoritativeIndexScanRequest,
+        ) -> Result<AuthoritativeIndexScanPage, StorageError> {
+            unreachable!("not used by recovery replay")
+        }
+    }
+
+    fn test_uuid(seed: u8) -> [u8; 16] {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        bytes
+    }
+
+    #[test]
+    fn mid_commit_running_state_cap_crossing_falls_back_cleanly_for_all_keys() {
+        let contract = r#"
+contract P08RecoveryTest version 1 {
+  entity Row {
+    key (id: i64)
+    field seen: u64
+  }
+  event Added {
+    group: i64
+    amount: i64
+  }
+  aggregate Rows {
+    root Row
+    partition_by id
+    conflict_key (id)
+  }
+  command Add {
+    input request_key: string<128>
+    input id: i64
+    input group: i64
+    input amount: i64
+    idempotency_key request_key
+    create Row(id) as row else Exists { id: id }
+    set row.seen = 1
+    emit Added { group: group, amount: amount }
+    return AddedOutcome { row: row }
+  }
+  projection Totals {
+    source event Added
+    key (group)
+    measure item_count = count()
+    measure total = sum(amount)
+    frontier transactionally_ordered
+  }
+}
+"#;
+        let ir = compile_contract_source(contract).expect("compile contract");
+        let validated =
+            ValidatedContractBundle::from_compiler_bundle(ir).expect("validated bundle");
+        let stored = validated.to_stored().expect("stored bundle");
+        let catalog_repo = SimpleCatalogRepo {
+            active: ActiveCatalogPointerV1::from_bundle(&stored),
+            bundle: stored,
+        };
+        let active = ActiveCatalogSnapshot::read(&catalog_repo)
+            .expect("load active")
+            .expect("active catalog");
+        let proj = validated
+            .bundle()
+            .projections()
+            .first()
+            .expect("projection");
+        let identity = ProjectionIdentity::new(
+            validated.lineage().clone(),
+            proj.projection_id(),
+            proj.plan_hash(),
+        );
+        let resolved = active.resolve_projection(&identity).expect("resolved");
+        let schema = CheckedProjectionSchema::new(
+            validated
+                .bundle()
+                .bound_projection_group_schema(proj.projection_id())
+                .expect("bound schema"),
+        );
+        let event_schema = validated
+            .bundle()
+            .schema()
+            .event(proj.source_event())
+            .expect("event schema");
+        let field_id = |name: &str| {
+            event_schema
+                .payload()
+                .fields()
+                .iter()
+                .find(|f| f.name() == name)
+                .expect("field")
+                .id()
+        };
+        let group_f = field_id("group");
+        let amount_f = field_id("amount");
+        let cmd = validated.bundle().commands().first().expect("command");
+        let make_commit = |seq: u64, pairs: &[(i64, i64)]| {
+            let sequence = CommitSequence::new(seq).expect("nonzero seq");
+            let plan = ExecutablePlanRef::new(
+                validated.lineage().clone(),
+                validated.contract_version(),
+                validated.bundle_hash(),
+                cmd.command_id(),
+                cmd.plan_hash(),
+            );
+            let events: Vec<StoredDurableEventV1> = pairs
+                .iter()
+                .enumerate()
+                .map(|(idx, (g, a))| {
+                    let event_id = EventId::new(sequence, idx as u32);
+                    let payload = CanonicalRecord::new(vec![
+                        (group_f, CanonicalValue::I64(*g)),
+                        (amount_f, CanonicalValue::I64(*a)),
+                    ])
+                    .expect("payload");
+                    let et = proj.source_event();
+                    let hash = derive_event_hash_v1(event_id, et, &payload).expect("hash");
+                    StoredDurableEventV1::new(event_id, et, payload, hash).expect("event")
+                })
+                .collect();
+            let event_ids = events.iter().map(StoredDurableEventV1::event_id).collect();
+            let actor = AdmittedActorContext::new(
+                ActorId::new("p08-test").expect("actor"),
+                ActorKind::Service,
+                TenantScope::Global,
+                None,
+            );
+            let mut pk = PartitionKeyBuilder::new(AggregateTypeId::first());
+            pk.push_i64(1).expect("pk");
+            let partition_hash = hash_partition_key(pk.finish().expect("finish").as_bytes());
+            let deps = StoredReadDependenciesV1::from_live(
+                &ReadDependencies::new(Vec::new()).expect("deps"),
+            )
+            .expect("stored deps");
+            StoredCommitRecordV1::new(
+                sequence,
+                RequestId::from_bytes(test_uuid(seq as u8)).expect("req"),
+                plan,
+                CanonicalInputHash::from_bytes([0x22; 32]),
+                actor,
+                LogicalTime::new(Timestamp::new(10_000, 0).expect("ts")),
+                partition_hash,
+                Vec::new(),
+                deps,
+                Vec::new(),
+                events,
+                DeclaredOutcome::new(
+                    OutcomeId::first(),
+                    CanonicalRecord::new(Vec::new()).expect("empty"),
+                )
+                .expect("outcome"),
+                ProvenanceId::from_bytes(test_uuid((seq as u8).wrapping_add(0x40))).expect("prov"),
+                event_ids,
+                DurabilityMode::Memory,
+            )
+            .expect("commit")
+        };
+
+        // Commit 1 seeds groups 1 and 2. Commit 2 updates groups 1, 2, and adds group 3.
+        let c1 = make_commit(1, &[(1, 10), (2, 20)]);
+        let c2 = make_commit(2, &[(1, 5), (2, 7), (3, 100)]);
+        let repo = MemCommitScan {
+            commits: vec![c1, c2],
+        };
+        let seq1 = CommitSequence::new(1).expect("seq1");
+        let seq2 = CommitSequence::new(2).expect("seq2");
+        let head = FrontierPosition::AppliedThrough(seq2);
+
+        // Run once uncapped (ground truth) and once with a cap that fits the
+        // 2 entries from commit 1 but overflows mid-commit during commit 2!
+        let mut uncapped = FencedReplay::new(
+            &repo,
+            &resolved,
+            &schema,
+            ProjectionGeneration::first(),
+            head,
+            head,
+            None,
+        );
+        let expected_c2 = uncapped.replay_apply_request(seq2).expect("uncapped c2");
+
+        let mut capped = FencedReplay::new(
+            &repo,
+            &resolved,
+            &schema,
+            ProjectionGeneration::first(),
+            head,
+            head,
+            None,
+        );
+        // Set limit so commit 1 (2 keys) fits, then commit 2 (3rd key) crosses the cap mid-commit!
+        let _ = capped.replay_apply_request(seq1).expect("capped c1");
+        assert!(!capped.running_capped);
+        capped.running_byte_limit = capped.running_bytes; // Adding key 3 in commit 2 will overflow!
+        let actual_c2 = capped.replay_apply_request(seq2).expect("capped c2");
+        assert!(capped.running_capped, "commit 2 must trigger cap crossing");
+        assert_eq!(
+            actual_c2.apply_hash(),
+            expected_c2.apply_hash(),
+            "mid-commit cap crossing must produce the exact same apply request and priors"
+        );
+        // Verify groups 1 and 2 both kept Present(seq1) rather than being emitted as Absent.
+        let present_count = actual_c2
+            .row_updates()
+            .iter()
+            .filter(|u| u.prior() == ProjectionRowPrior::Present(seq1))
+            .count();
+        assert_eq!(present_count, 2);
     }
 }

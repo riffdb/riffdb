@@ -14,9 +14,9 @@ use std::collections::BinaryHeap;
 use crate::nearest::{NearestError, ScoredCandidate, compute_distance};
 
 const MAX_LEVEL: usize = 8;
-const MAX_NEIGHBORS: usize = 12;
+const MAX_NEIGHBORS: usize = 16;
 const EF_CONSTRUCTION: usize = 64;
-const LARGE_SHARD_EF_CONSTRUCTION: usize = 16;
+const LARGE_SHARD_EF_CONSTRUCTION: usize = 48;
 const MAX_EF_SEARCH: usize = 512;
 const LARGE_SHARD_THRESHOLD: usize = 2_048;
 
@@ -873,5 +873,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn large_shard_hnsw_achieves_recall_target_above_threshold() {
+        let count = LARGE_SHARD_THRESHOLD + 452; // 2,500 vectors (> LARGE_SHARD_THRESHOLD)
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_f32 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let bits = ((seed >> 40) as u32) as f32 / ((1u32 << 24) as f32);
+            bits * 2.0 - 1.0
+        };
+        let vectors = (0..count)
+            .map(|_| {
+                let coords = (0..8).map(|_| next_f32()).collect::<Vec<_>>();
+                CanonicalVector::new(coords).expect("finite vector")
+            })
+            .collect::<Vec<_>>();
+        let refs = vectors.iter().collect::<Vec<_>>();
+        let index = HnswIndex::build(&refs, DistanceMetric::Euclidean).expect("large shard build");
+
+        let k = 10usize;
+        let query_count = 20usize;
+        let mut total_hits = 0usize;
+        for _ in 0..query_count {
+            let query =
+                CanonicalVector::new((0..8).map(|_| next_f32()).collect()).expect("query vector");
+            let mut exact = refs
+                .iter()
+                .enumerate()
+                .map(|(idx, vec)| {
+                    let dist = compute_distance(
+                        query.components(),
+                        vec.components(),
+                        DistanceMetric::Euclidean,
+                    );
+                    (idx, dist)
+                })
+                .collect::<Vec<_>>();
+            exact.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let truth: std::collections::BTreeSet<usize> =
+                exact.into_iter().take(k).map(|(idx, _)| idx).collect();
+
+            let approx = index
+                .search(&query, &refs, k as u32, 9_500)
+                .expect("large shard search");
+            let hits = approx.iter().filter(|c| truth.contains(&c.index)).count();
+            total_hits += hits;
+        }
+        let recall = total_hits as f64 / (query_count * k) as f64;
+        assert!(
+            recall >= 0.90,
+            "large-shard (> {LARGE_SHARD_THRESHOLD} rows) HNSW top-{k} recall {recall:.3} fell below 0.90"
+        );
     }
 }

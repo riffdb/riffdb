@@ -2615,7 +2615,12 @@ fn execute_resumable_swap_step(
             Ok(())
         }
         (false, true) => {
-            // Already moved before a prior crash; ensure directory metadata is synced.
+            // Already moved before a prior crash; restore original ownership if
+            // the crash occurred between rename and chown, and sync directory.
+            #[cfg(unix)]
+            if let Some((uid, gid)) = original_owner {
+                let _ = std::os::unix::fs::chown(dst, Some(uid), Some(gid));
+            }
             if let Some(parent) = dst.parent() {
                 sync_directory(parent)?;
             }
@@ -2818,6 +2823,25 @@ fn swap_promoted_store_into_place_journaled(
     Ok(())
 }
 
+fn predecessor_database_lock_is_contended(
+    database_path: &Path,
+    primary_backup_root: &Path,
+) -> bool {
+    let maintenance_owner_lock = primary_backup_root.join(".maintenance").join("owner.lock");
+    for candidate in [&maintenance_owner_lock, database_path] {
+        if !candidate.is_file() {
+            continue;
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(candidate) else {
+            continue;
+        };
+        if matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn read_stage_meta(path: &Path) -> Option<OnlineUpgradeStageMetaV1> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > MAX_STAGE_META_BYTES {
@@ -2856,9 +2880,46 @@ async fn try_resume_interrupted_online_upgrade_swap(
             let Ok(journal) = read_swap_journal(&journal_path) else {
                 continue;
             };
-            if journal.target_db != database_path || journal.phase == SwapJournalPhaseV1::Completed
-            {
+            let target_matches = journal.target_db == database_path
+                || (fs::canonicalize(&journal.target_db)
+                    .ok()
+                    .zip(fs::canonicalize(database_path).ok())
+                    .is_some_and(|(a, b)| a == b))
+                || (journal.target_db.file_name() == database_path.file_name()
+                    && journal
+                        .target_db
+                        .parent()
+                        .and_then(|p| fs::canonicalize(p).ok())
+                        == database_path
+                            .parent()
+                            .and_then(|p| fs::canonicalize(p).ok()));
+            if !target_matches || journal.phase == SwapJournalPhaseV1::Completed {
                 continue;
+            }
+            // F-09/F-49: never rename database files while a live predecessor
+            // daemon could still hold them open.
+            if let Some(pid) = predecessor_pid {
+                if stop_predecessor_process(pid).await.is_err() {
+                    return Some(local_error(
+                        identity,
+                        "predecessor_stop_failed",
+                        "failed to stop --predecessor-pid cleanly before resuming interrupted swap journal",
+                    ));
+                }
+            } else if let Some(scope) = predecessor_systemd {
+                if stop_predecessor_systemd_unit(scope).await.is_err() {
+                    return Some(local_error(
+                        identity,
+                        "predecessor_stop_failed",
+                        "failed to stop systemd riffdbd.service cleanly before resuming interrupted swap journal",
+                    ));
+                }
+            } else if predecessor_database_lock_is_contended(database_path, primary_backup_root) {
+                return Some(local_error(
+                    identity,
+                    "predecessor_still_running",
+                    "database lock is held by a live process; stop riffdbd or pass --predecessor-pid/--predecessor-systemd before resuming swap",
+                ));
             }
             if resume_online_upgrade_swap_journal(
                 &journal_path,
@@ -2905,11 +2966,11 @@ async fn try_resume_interrupted_online_upgrade_swap(
             {
                 continue;
             }
-            let stage_db_path = stage_root.join(db_file_name_str);
+            let stage_db_path = stage_root.join("data").join(db_file_name_str);
             if !stage_db_path.is_file() {
                 continue;
             }
-            let retained_predecessor_dir = stage_root.join("predecessor");
+            let retained_predecessor_dir = stage_root.join("predecessor-retained");
             let stage_backups_dir = stage_root.join("backups");
             let swap_requested = if let Some(pid) = predecessor_pid {
                 if stop_predecessor_process(pid).await.is_err() {

@@ -191,6 +191,26 @@ impl HostedSessionManager {
         }
     }
 
+    /// Returns `true` when `id` names a currently active, non-expired hosted
+    /// session in memory (O(1) read-only check; never touches storage or
+    /// refreshes activity).
+    pub(crate) fn has_active_session(&self, id: &SessionId) -> bool {
+        let Ok(mut registry) = self.lock_registry() else {
+            return false;
+        };
+        let Ok(now) = self.sample_time(&mut registry) else {
+            return false;
+        };
+        matches!(
+            registry.sessions.get(id),
+            Some(SessionEntry::Active {
+                created_at,
+                last_activity_at,
+                ..
+            }) if matches!(session_expired(now, *created_at, *last_activity_at), Ok(false))
+        )
+    }
+
     /// Revalidates binding and expiry, then refreshes authenticated activity.
     ///
     /// A capability mismatch is existence-blind and does not destroy the

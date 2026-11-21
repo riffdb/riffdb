@@ -457,9 +457,6 @@ impl FollowerReceiver {
                 returned.separate();
             self.projection = Some(projection);
             self.online_migration = Some(online_migration);
-            if let Some(coord) = self.auto_failover.as_mut() {
-                coord.record_primary_activity(Instant::now().into());
-            }
             if let Some(pending) = still_pending {
                 self.pending_cutover = Some(pending);
                 if let Some(stream) = stream

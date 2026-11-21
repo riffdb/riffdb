@@ -181,12 +181,13 @@ fn voter_matches_successor_attachment(
             return false;
         };
         voter_hold_id == target_hold_id
-            && voter_endpoint
-                .as_ref()
-                .is_some_and(|endpoint| endpoint == &requested_endpoint)
-            && voter_server_name
-                .as_ref()
-                .is_some_and(|server_name| server_name == &requested_server_name)
+            && voter_endpoint.as_ref().is_some_and(|endpoint| {
+                endpoint == &requested_endpoint
+                    && voter_server_name
+                        .as_ref()
+                        .unwrap_or_else(|| endpoint.identity())
+                        == &requested_server_name
+            })
     }))
 }
 
@@ -1444,6 +1445,47 @@ mod voter_matching_tests {
                 other_hold,
                 "https://198.51.100.1:7443",
                 "standby-a.example.com",
+            ),
+            Ok(false)
+        );
+
+        // Entries formatted as `<hold>@https://host:port` without `#server_name`
+        // match the endpoint authority's implicit TLS server identity, while
+        // bare `<hold>` entries still fail closed.
+        let implicit_hold_bytes = [0x33_u8; 16];
+        let implicit_hold = riffdb_storage_api::ReplicationSourceHoldIdV1::new(implicit_hold_bytes)
+            .expect("nonzero hold");
+        let implicit_hold_hex = format_hex(&implicit_hold_bytes);
+        let implicit_voters = vec![
+            format!("{implicit_hold_hex}@https://standby-c.example.com:7443"),
+            other_hold_hex,
+        ];
+        assert_eq!(
+            voter_matches_successor_attachment(
+                &implicit_voters,
+                implicit_hold,
+                "https://standby-c.example.com:7443",
+                "standby-c.example.com",
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            voter_matches_successor_attachment(
+                &implicit_voters,
+                implicit_hold,
+                "https://standby-c.example.com:7443",
+                "wrong.example.com",
+            ),
+            Ok(false)
+        );
+        let bare_hold =
+            riffdb_storage_api::ReplicationSourceHoldIdV1::new([0x22_u8; 16]).expect("bare hold");
+        assert_eq!(
+            voter_matches_successor_attachment(
+                &implicit_voters,
+                bare_hold,
+                "https://standby-c.example.com:7443",
+                "standby-c.example.com",
             ),
             Ok(false)
         );
