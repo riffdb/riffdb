@@ -38270,7 +38270,7 @@ work_packages:
     refuse it in every durable encoder, and render it in the CLI and handbook. The
     acceptance commit applies decision 8's SPEC text. It claims pending OAB-001
     to OAB-005 once ADR-0388's acceptance commit adds them to SPEC.
-  requirements: [MIG-024]
+  requirements: [MIG-024, OAB-001, OAB-002, OAB-003, OAB-004, OAB-005]
   required_adrs: [ADR-0388, ADR-0352]
   allowed_paths:
   - SPEC.md

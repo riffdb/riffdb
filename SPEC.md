@@ -1124,7 +1124,10 @@ replication the cutover is held at once.
 with live progress observation, provide `migrate status | pause | resume | abort`
 and explicit `--offline`, and unify `push --migrate` and `application deploy` so
 one invocation completes online contract cutover and deploys updated
-`QueryModule`s, `ReactiveModule`s, and role bindings.
+`QueryModule`s, `ReactiveModule`s, and role bindings. An operator `abort` MUST
+end the operation `FailedClosed` with failure class `OperatorAborted`, which no
+other outcome reports, and its receipt MUST name the retained
+`pre-migration-<operation-id>` backup when the operation published one.
 
 ### Contract cutover at follower quorum (ADR-0380)
 
@@ -1216,6 +1219,24 @@ one invocation completes online contract cutover and deploys updated
 - `CQA-017`: An offline apply under quorum acknowledgement MUST admit no
   application request under the successor until the required followers hold the
   cutover.
+
+### Operator-aborted migration failure class (ADR-0388)
+
+- `OAB-001`: After an operator abort over a real daemon,
+  `GetContractMigrationOperation` MUST report phase `FAILED_CLOSED`, online
+  phase `ABORTED`, failure `OPERATOR_ABORTED`, and the
+  `pre-migration-<operation-id>` backup name and manifest hash, and that backup
+  MUST still exist.
+- `OAB-002`: An operator abort before the pre-migration backup is published MUST
+  report `OPERATOR_ABORTED` and no backup.
+- `OAB-003`: `riffdb migration status` of an aborted operation MUST print
+  failure `operator_aborted` and the retained backup name.
+- `OAB-004`: A golden aborted online receipt in the `RDBOMRV1` format written
+  before `OperatorAborted` existed MUST decode byte-exactly and be reported as
+  `OPERATOR_ABORTED` with its backup.
+- `OAB-005`: The online receipt, the replicated abort payload, and the stored
+  migration receipt encoders MUST refuse `OperatorAborted`, so no durable byte
+  changes.
 
 ## 4.9 Reactive applications and event-based queries
 
@@ -11589,6 +11610,7 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `OWN-*` | Repository ownership, open-source notices, and release attribution |
 | `MIG-*` | Deterministic online and offline contract-data migration, cutover, recovery, and administration |
 | `CQA-*` | Contract cutover activation at follower quorum |
+| `OAB-*` | Operator-aborted contract migration failure class and retained backup |
 | `EVT-*` | Partitioned typed domain-event catalog, routing, replay, and presentation |
 | `CON-*` | Durable bounded event-consumer delivery and recovery |
 | `LIVE-*` | Race-free live named RiffQL snapshots, updates, and resumption |

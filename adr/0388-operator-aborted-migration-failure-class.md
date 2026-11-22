@@ -1,15 +1,15 @@
 ---
 adr: "0388"
 title: Operator Aborted Migration Failure Class
-status: proposed
+status: accepted
 tier: surface
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0352]
 amends: []
 supersedes: []
-requirements: [MIG-024]
+requirements: [MIG-024, OAB-001, OAB-002, OAB-003, OAB-004, OAB-005]
 packages: [WP-986]
 # No deferred obligation: no proof exists before building. Each planned proof
 # is a pending requirement OAB-001..OAB-005 owned by WP-986, worded in
