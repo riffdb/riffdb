@@ -1,19 +1,20 @@
 # Multi-node endurance campaign (design)
 
-This page is the scenario matrix and oracle definition for the 24-hour
+This page holds the scenario catalog, oracle detail, and budget for the 24-hour
 multi-node endurance campaign that proposed ADR-0385 makes a gate for release
-0.3.0. It is a design: no harness, workload, or receipt described here exists
-yet, and nothing on this page is available behavior. The single-node
-[alpha endurance harness](alpha-endurance.md) and the TicketDesk lifecycle
-rehearsal (ADR-0265) remain what they are; this campaign reuses their
+0.3.0. Proposed ADR-0386 fixes the machines, budget, fault mechanisms, and
+operating rules. It is a design: no harness, workload, or receipt described
+here exists yet, and nothing on this page is available behavior. The
+single-node [alpha endurance harness](alpha-endurance.md) and the TicketDesk
+lifecycle rehearsal (ADR-0265) remain what they are; this campaign reuses their
 conventions and replaces neither.
 
 Why it exists: the 72-hour alpha run drove one daemon with no follower at four
 operations per second, and the 24-hour TicketDesk rehearsal drove one primary
 and records itself as not qualifying. The only replication evidence is a short
 drill. No long run has included a follower, a failover, an online contract
-migration, a format upgrade, a saga, or hosted MCP traffic, and the defects
-found by real-daemon tests in November 2026 were all in those combinations.
+migration, an upgrade, a saga, or hosted MCP traffic, and the defects found by
+real-daemon tests in November 2026 were all in those combinations.
 
 This page is maintainer evidence, not handbook content. `docs/performance/**`
 is listed in `docs/handbook-exclusions.txt`, so it is deliberately outside
@@ -38,18 +39,32 @@ packages WP-971 to WP-975.
 - The controller writes an untrusted raw receipt; an outer harness adds
   preflight and postflight host validity, binds manifests and release identity
   by digest, and validates before publishing.
-- Workload, schedule, thresholds, resource model, and hardware inventory are
-  frozen before qualification. Failed runs are preserved and never relabelled.
+- Workload, catalog, schedule, thresholds, resource model, and hardware
+  inventory are frozen before qualification. Failed runs are preserved and
+  never relabelled.
 - `transport_attempts == logical_operations + declared_retries`, exactly.
+
+## Phases of an attempt
+
+1. **Upgrade pre-phase.** A 0.2.5 cluster accumulates real history and is
+   converted offline to the candidate (see Upgrade pre-phase).
+2. **Profile A**, 24 measured hours on the converted store with the
+   candidate's clients.
+3. **Profile B**, 3 measured hours on two of the replica machines.
+
+The upgrade is a distinct phase so that the conversion runs on a store with a
+real history (a prune, a journal recycle, a promotion, a retired follower)
+rather than on an almost empty one, and so that the 24-hour workload, its
+contracts, and its four-language recorders need only the candidate.
 
 ## Topology
 
-This is the only topology. The maintainer chose it on 2026-11-21 (the "lean
-separated" option) because machine cost is controlled as a standing rule.
-What the invariants need is that no two replicas share a machine or a disk, so that a partition is a real
-network event and a storage stall or loss is independent per replica. They do
-not need large machines: the purpose is correctness under combined faults, not
-throughput.
+This is the only topology (ADR-0386). The maintainer chose it on 2026-11-21
+(the "lean separated" option) because machine cost is controlled as a
+standing rule. What the invariants need is that no two replicas share a
+machine or a disk, so that a partition is a real network event and a storage
+stall or loss is independent per replica. They do not need large machines:
+the purpose is correctness under combined faults, not throughput.
 
 **Profile A, main (24 hours).**
 
@@ -65,29 +80,32 @@ failover, and the combinations this campaign exists for could not occur. With
 `N = 3`, `K = 2` satisfies ADR-0366 (`ceil(N/2) <= K <= N`), an election needs
 two votes, and one follower may be down while the primary is killed or a
 cutover is proposed. Roles move during the run. The rotating slot never votes
-and never counts toward the quorum, so sharing the load machine costs it
+and is never counted toward the quorum, so sharing the load machine costs it
 latency fidelity only.
 
 Profile A serves three named databases, each replicated:
 
-- `desk`: the TicketDesk campaign application (commands, events, outbox,
-  consumers, projections, columnar view, hosted MCP);
-- `orders`: the saga application (see Workload);
-- `wide`: one projection above the 65,536-group source bound, used to prove
-  the typed outcome for a projection that cannot be closed over a prune. It is
-  the only database whose expected retention result is a typed hold.
+- `desk`: the converted TicketDesk store, migrated online after conversion to
+  the campaign contract (commands, events, outbox, consumers, projections,
+  columnar view, vectors, hosted MCP);
+- `orders`: the saga application (see Workload), created after conversion;
+- `wide`: one projection above whatever per-source bound replaces today's
+  65,536-row bound under ADR-0384 decision 19(a), sized at the freeze, used to
+  prove the typed outcome for a projection that cannot be closed over a
+  prune. It is the only database whose expected retention result is a typed
+  hold.
 
 Commit profile: `standard` (group commit), the production default.
 
-**Profile B, secondary (6 hours, after profile A, same machines).** Profile A
-is torn down, the other two replica machines are deleted, and two of the
-replica machines are reused with fresh stores beside the load machine:
-primary and one follower, `commit_acknowledgement = "local"`, no voters, no
-automatic failover, commit profile `hardened`, one lap. It is needed because
-three code paths are unreachable in profile A: direct-fence promotion without
-voters (ADR-0380 decision 13), accepted-loss promotion with a non-zero
-recorded RPO, and follower retirement without a lease tracker (ADR-0377
-decision 9). It also carries the `hardened` profile on real disks.
+**Profile B, secondary (3 measured hours, after profile A).** Two replica
+machines are deleted when profile A ends; the other two are reused with fresh
+stores beside the load machine: primary and one follower,
+`commit_acknowledgement = "local"`, no voters, no automatic failover, commit
+profile `hardened`. It is needed because three code paths are unreachable in
+profile A: direct-fence promotion without voters (ADR-0380 decision 13),
+accepted-loss promotion with a non-zero recorded RPO, and follower retirement
+without a lease tracker (ADR-0377 decision 9). It also carries the `hardened`
+profile on real disks.
 
 **Hardened under quorum.** Covered by the shake-down, which runs the profile A
 schedule under both commit profiles. There is no 24-hour quorum run under
@@ -95,11 +113,13 @@ schedule under both commit profiles. There is no 24-hour quorum run under
 
 **TLS.** Every listener and every replication link uses `direct_tls` with
 `auto_issue = true` and `validity_days = 1`, the product minimum. Renewal is
-due at two thirds of the lifetime, about hour 16, so every node renews once
-inside the run with no time compression. Clients pin the CA. One natural
-renewal per node and about eight retention cycles per run are accepted as
-sufficient (maintainer, 2026-11-21); no setting is time-compressed to get
-more.
+due at two thirds of a leaf's lifetime, fixed by its issuance time. Every
+node whose leaf was issued at least 16 hours before the end of profile A
+renews inside the run; that always includes a1 to a4, which are bootstrapped
+in the pre-phase. a5 is recreated several times and is covered only when one
+of its incarnations lives long enough. Clients pin the CA. One natural
+renewal per covered node and about eight retention cycles per run are
+accepted as sufficient (maintainer, 2026-11-21); nothing is time-compressed.
 
 **Machines, by specification only.**
 
@@ -110,96 +130,95 @@ more.
 
 Same zone, private network. The load machine's monotonic clock timestamps
 every recorded client operation, and the clock scenario never targets it.
-Machines are created for an attempt from a prepared image and deleted, with
-their disks, once digests and summaries are copied out; nothing is left
-running between attempts. Preemptible capacity is not used for a qualifying
-run on any role: a preempted replica is a machine loss the schedule did not
-inject and the oracle cannot explain, and a preempted load machine ends the
-run. It is acceptable for cloud shake-downs and calibration, whose receipts
-never qualify. Evidence records CPU model, vCPU count, memory, storage class,
-and operating-system version, and never a hostname, address, account, project,
-zone name, or home path.
+Preemptible capacity is not used for a qualifying attempt on any role: a
+preempted replica is a machine loss the schedule did not inject and the oracle
+cannot explain, and a preempted load machine ends the run. It is acceptable
+for calibration, whose receipt never qualifies. Evidence records CPU model,
+vCPU count, memory, storage class, and operating-system version, and never a
+hostname, address, account, project, zone name, cloud resource name, or home
+path. Host validity is the existing whole-window rule applied per machine:
+more than 1.00 percent CPU steal, a reboot, hardware or counter drift, or an
+interfering process invalidates the run.
 
-Cloud resources get discreet, generic names: instances `test1` to `test5`,
-their extra disks `test1-data` and so on, and the prepared image a similarly
-generic name. No instance, disk, image, network, or other resource name
-contains `riffdb` or any product or project name. The topology file maps slot
-names (a1 to a5) to these resource names; only slot names appear in evidence.
+**Names and the topology file.** Cloud instances and disks get discreet,
+generic names made of a short neutral word and a sequence number, with disks
+named after their instance. No instance, disk, image, network, or other
+resource name contains `riffdb` or any product or project name. Resource
+names are never committed, because on most platforms an instance name is
+also its hostname: evidence uses slot names (a1 to a5) only. The cloud
+topology file, which maps slots to resources and carries the zone and
+addresses, is operator-local and is never committed. The local container
+topology is the only topology description committed as a fixture.
 
-Host validity is the existing whole-window rule
-applied per machine: more than 1.00 percent CPU steal, a reboot, hardware or
-counter drift, or an interfering process invalidates the run.
+### Budget and teardown
 
-### Machine-hours per attempt and teardown
+The ceiling is 148 machine-hours per attempt (ADR-0386). Machine-hours are
+machine count times wall-clock hours; no prices are recorded here.
 
-Machine-hours are machine count times wall-clock hours, with vCPU-hours beside
-them because the shapes differ. No prices are recorded here.
+| Phase | Machines | Hours | Machine-hours |
+|---|---|---:|---:|
+| Create from the prepared image, preflight host validity, install 0.2.5 | 5 | 0.5 | 2.5 |
+| 0.2.5 history: seed, prune, journal recycle, promotion, retirement | 5 | 1.5 | 7.5 |
+| Conversion, base backup, follower bootstraps, conversion oracle, capacity probe, contract deployment | 5 | 1.0 | 5.0 |
+| Profile A, measured | 5 | 24.0 | 120.0 |
+| Replicas a3 and a4: postflight, copy-out, delete | 2 | 0.25 | 0.5 |
+| Profile A close-out and profile B setup on a1, a2, load | 3 | 0.5 | 1.5 |
+| Profile B, measured | 3 | 3.0 | 9.0 |
+| Profile B close-out, delete | 3 | 0.25 | 0.75 |
+| **Attempt** | | | **146.75** |
 
-| Phase | Machines | Hours | Machine-hours | vCPU-hours |
-|---|---|---:|---:|---:|
-| Profile A | 4 replicas (4 vCPU) and the load machine (8 vCPU) | 26 | 130 | 624 |
-| Profile B | 2 replicas (4 vCPU) and the load machine (8 vCPU) | 6 | 18 | 96 |
-| **Attempt** | | | **148** | **720** |
+The 1.25 machine-hours left are reserve for deletion latency. The complete
+history check of about 46 million operations runs off the machines after
+copy-out; only the continuous checker runs on the load machine.
 
-Profile A's 26 hours are the 24-hour run plus two hours for creation from the
-prepared image, preflight and postflight host validity, and copying digests
-and bounded summaries out. Profile B's one lap runs only the families that
-apply to it, so its setup fits inside its six hours. Calibration is not part
-of an attempt: it runs once before the freeze on the same five shapes, about
-one hour (5 machine-hours), and is repeated only if the shapes change or the
-rates fail its rule. A failed attempt ends at the first violated invariant, so
-148 is a ceiling per attempt, not an average.
+Enforcement:
 
-Calibration is also the harness's first run on separate machines. WP-971 is
-built and gated without any cloud time; the separate-machines half of its exit
-gate (a five-node quorum cluster and a two-node pair from one topology
-description each, surviving a relayed partition and a kill) is proven by the
-calibration run, which therefore precedes the freeze.
+- Each phase has a deadline. A phase that misses it ends the attempt as
+  `over_budget`; teardown starts no later than the point where projected
+  machine-hours plus deletion time reach the ceiling, so the ceiling is never
+  crossed by a slow phase.
+- Machines are deleted with their disks as their last phase ends. Nothing
+  exists between attempts except the prepared base image; every attempt starts
+  on newly created machines, so no state, warmed cache, or leftover process
+  carries over, and host validity starts from a known boot.
+- Creation, deletion, shape, and provisioning model come from the provider's
+  own operation records, exported after teardown and bound by digest. The raw
+  export stays operator-local; the committed summary is keyed by slot.
+- The validator rejects as non-qualifying an attempt whose recorded
+  machine-hours exceed 148 or in which any created machine lacks a deletion
+  record.
+- Every attempt is registered in the evidence ledger, with its number for the
+  release candidate, before its machines are created.
 
-Two validator rules make the cost bound enforceable rather than advisory. The
-receipt records each machine's creation and deletion times and the
-machine-hours of each phase, and the validator rejects as non-qualifying:
+**Calibration.** Once before the freeze: at most 5 machine-hours on the five
+campaign shapes (about one hour), plus at most 1 machine-hour to prepare the
+base image. Calibration is the harness's first run on separate machines and
+is where WP-971's separate-machines gate is proven (a five-node quorum
+cluster and a two-node pair, each from one topology description, surviving a
+relayed partition and a kill); no other cloud time is spent while the harness
+is built. It is bound to its binary digest, may use preemptible capacity,
+and blocks the freeze until it passes; a failed calibration is repeated at
+most once without maintainer approval. Because calibration runs before the
+release candidate exists, the rate rule is checked again on the candidate by
+a ten-minute closed-loop capacity probe inside every attempt, after
+conversion and before profile A starts; a failing probe ends the attempt as
+`interrupted` and the rates are revised before the next freeze.
 
-- an attempt whose recorded machine-hours exceed 148;
-- an attempt in which any created machine lacks a deletion record.
-
-Repeats. A run invalidated by host interference (steal, a reboot, hardware
-drift, an interfering process), not by a product failure, may be repeated
-without a product change at most twice per release candidate. A third repeat
-needs explicit maintainer approval, recorded with the attempt. A run that
-fails on a product invariant is repeated only after a product change. Every
-receipt records its attempt number for the release candidate and the
-classification of each earlier attempt.
-
-Teardown is part of the procedure, not a courtesy:
-
-- The two replica machines profile B does not use are deleted, with their
-  disks, as soon as profile A's evidence is copied out.
-- The remaining three are deleted, with their disks, when profile B ends or
-  fails.
-- Nothing runs, and no disk or image beyond the prepared base image is kept,
-  between attempts. Every attempt starts on freshly created machines, so no
-  state, warmed cache, or leftover process can carry from one attempt into
-  the next, and host validity starts from a known boot.
-- A repeat attempt is a new attempt at the full ceiling, on newly created
-  machines; there is no partial resume of a failed run.
-
-Rejected alternatives, recorded with their machine-hours for the decision
-record: eight 8-vCPU machines running both profiles for 24 hours (208), profile
-B as extra processes on two of profile A's machines (130; A and B would share
-CPU, kernel, and machine-wide faults, so a red verdict could not be
-attributed), and three 2-vCPU replicas with two voters and a 4-vCPU load
-machine (122; a follower fault during a primary fault becomes unavailability,
-and CPU starvation makes elections and every timing bound unreliable).
+Rejected alternatives, with their machine-hours: eight 8-vCPU machines running
+both profiles for 24 hours (208); profile B as extra processes on two of
+profile A's machines (130; A and B would share CPU, kernel, and machine-wide
+faults, so a red verdict could not be attributed); three 2-vCPU replicas with
+two voters and a 4-vCPU load machine (122; a follower fault during a primary
+fault becomes unavailability, and CPU starvation makes elections and every
+timing bound unreliable).
 
 What these machine sizes change in the claims:
 
-- Correctness invariants (oracle items 1 to 10, 13, and 15) are unchanged at
-  any size.
+- Correctness invariants are unchanged at any size.
 - RTO is still measured and gated for every event, but the gates are ceilings
   for this machine shape and are not product service levels.
-- Latency and throughput become records, not claims. The only latency gate is
-  a liveness guard in fault-free windows.
+- Latency and throughput are records, not claims. The only latency gate is a
+  liveness guard in fault-free windows.
 - The workstation shake-down claims no timing at all, and its storage-stall
   scenarios are weak because containers share one device.
 
@@ -217,378 +236,420 @@ quietly lower rate.
 Reasons. Four operations per second never queued anything behind the single
 writer, and replication, quorum waits, and follower apply were therefore never
 under pressure. Profile A matches the rates ADR-0265 already holds on one
-node, which is about 11 million commands in 24 hours: enough to recycle
-journal generations continuously, to cross every retention threshold several
-times, and to give each follower a real apply backlog after a restart. The
-first draft offered twice this; the rates were halved to fit 4-vCPU replicas,
-because a fault, not saturation, must explain every slow window. Follower lag
-is produced by the delay, stall, and restart scenarios rather than by raw
-rate. A calibration rule keeps that honest: calibration measures closed-loop
-quorum-acknowledged capacity on the campaign machines, and the manifest may
-be frozen only if the steady rate is at most 25 percent and the burst at most
-75 percent of it. If not, the rates are revised before the freeze, never
-after. This campaign makes no `PERF-*` claim.
+node, which is about 11 million commands in 24 hours: enough to recycle journal
+generations continuously, to cross every retention threshold several times,
+and to give each follower a real apply backlog after a restart. A fault, not
+saturation, must explain every slow window, so follower lag is produced by
+the delay, stall, and restart scenarios rather than by raw rate. The steady
+rate must be at most 25 percent and the burst at most 75 percent of the
+closed-loop quorum-acknowledged capacity measured on the candidate by the
+in-attempt probe. This campaign makes no `PERF-*` claim.
 
 Composition of profile A commands: `desk` 65/s, `orders` 8 saga starts/s
 (about 24 step commits/s), hosted MCP tool calls 3/s, consumer and reaction
 acknowledgements 8/s. Half of the reads go to followers.
 
-- **Four languages.** Rust drives the sustained rate. Go, TypeScript, and
-  Python each hold a fixed 5 commands/s and 10 reads/s through the driver
-  host with `standby_endpoints` and `read_replica_endpoints` configured, and
-  each records a full history. A stalled language frontier fails the run.
-- **History model.** `desk` gains an append-only per-key log entity: each
-  command appends one globally unique element to one of 16 hot or 4,096 cold
-  keys under a caller-chosen idempotency key. Unique elements make the history
-  check linear in its size.
-- **Sagas.** TicketDesk has none and no example application declares one; the
-  only DSL saga is a test fixture. The campaign adds a second example
-  application, `orderdesk`, grown from that fixture: reserve stock, write the
-  order, capture payment, with declared compensations, one step that can end
-  `no_effect`, and one saga with an uncompensated terminal arm. Stock and
-  ledger totals obey a conservation law the oracle checks.
+- **Four languages.** Profile A clients use the candidate's generated
+  bindings. Rust drives the sustained rate. Go, TypeScript, and Python each
+  hold a fixed 5 commands/s and 10 reads/s through the driver host with
+  `standby_endpoints` and `read_replica_endpoints` configured, and each
+  records a full history. A stalled language frontier fails the run.
+- **History model.** The campaign contract gives `desk` an append-only
+  per-key log: each command appends one globally unique element to one of 16
+  hot or 4,096 cold keys under a caller-chosen idempotency key. A per-key read
+  returns the log's length and a bounded tail window (at most 256 elements) at
+  one snapshot sequence, so it stays a bounded read however long the log
+  grows; whole logs are compared from exports at quiescent checkpoints.
+  Unique elements make the history check linear in its size.
+- **Sagas.** TicketDesk has none and no example application declares one. The
+  campaign adds a second example application, `orderdesk`, on the candidate:
+  reserve stock, write the order, capture payment, with declared
+  compensations, one step that can end `no_effect`, and one saga with an
+  uncompensated terminal arm. Stock and ledger totals obey a conservation law
+  the oracle checks.
 - **Events, outbox, consumers.** The TicketDesk reactive module, two durable
   consumers (one contextual), and the `durable_local` outbox destination, on
-  whichever node is primary.
+  whichever node is primary. Each consumer applies its effect idempotently,
+  keyed by event, so the oracle can count effects.
 - **Projections.** A grouped count and sum keyed by organization, day, and
-  assignee, sized to about 50,000 groups, below the source bound; the over-bound
-  projection in `wide`; one columnar view served on followers.
+  assignee, sized to about 50,000 groups, below the source bound; the
+  over-bound projection in `wide`; one columnar view served on followers.
 - **Vectors.** Vector index writes and ANN (`nearest`) queries are in scope
   and owned by WP-973: a projected vector field with a declared
   `ann_threshold` and `recall_target_bps`, populated above the threshold in
-  some organizations so both the exact and the graph tier serve, written at
-  a fixed share of `desk` commands and queried on the primary and on
-  followers. Correctness: at each quiescent checkpoint, sampled ANN results
-  are recomputed exactly from exported vectors; results never leave the
-  caller's organization or policy, and recall over the sample meets the
-  declared target. The ANN graph cache has a fixed memory limit, but the
-  release binary exposes no gauge for its occupancy (the per-graph
-  accounting is compiled only into `test-fixtures` builds), and the campaign
-  adds no hook. The cache budget is therefore observed indirectly: its limit
-  is a declared term of each node's fixed-plus-retained memory model, and
-  oracle item 14 checks process memory against that model on every node,
-  including after restarts, when graphs reopen cold. If a public cache gauge
-  is later added under its own package, the campaign reads it instead.
-  Vector follower state across a prune rides on R1 to R3 and is gated with
-  them on the projection successor.
+  some organizations so both the exact and the graph tier serve, written at a
+  fixed share of `desk` commands and queried on the primary and on followers.
+  At each quiescent checkpoint, sampled ANN results are recomputed exactly
+  from exported vectors; results never leave the caller's organization or
+  policy, and recall over the sample meets the declared target. The ANN graph
+  cache has a fixed memory limit, but the release binary exposes no gauge for
+  its occupancy (the per-graph accounting is compiled only into
+  `test-fixtures` builds), and the campaign adds no hook. The cache budget is
+  therefore observed indirectly: its limit is a declared term of each node's
+  fixed-plus-retained memory model, and the resource check compares process
+  memory against that model on every node, including after restarts, when
+  graphs reopen cold. If a public cache gauge is added under its own package,
+  the campaign reads it instead. Vector follower state across a prune rides
+  on R1 to R3 and is gated with them.
 - **Hosted MCP.** Eight concurrent hosted sessions per capability across three
   capabilities, reconnecting at the 900-second session lifetime.
 - **Follower reads.** `Causal` reads with tokens from the writing client,
   `Bounded`, and `Available`, on voters and on the non-voter.
 
+## Upgrade pre-phase
+
+The upgrade follows the procedure of the accepted record governing 0.2.5 to
+0.3.0, today proposed ADR-0384 decision 18, and the scenarios are rewritten if
+the accepted text differs. No other upgrade path is exercised: the
+release-pairs fixture's `online_epoch_upgrade` edge is removed by WP-978
+before the freeze, and the campaign does not run "every declared edge".
+
+1. **Source artifact.** The published 0.2.5 artifact, never built from the
+   tag. The frozen manifest pins the artifact's SHA-256 and each binary's
+   SHA-256; setup checks them and the checksums published with 0.2.5, and
+   refuses on any mismatch. The 0.2.5 installer verifies no signature
+   (signature verification arrived later), so a detached signature is
+   verified only if one is published for 0.2.5; the receipt records which.
+2. **0.2.5 history.** a1 to a4 run 0.2.5 under local acknowledgement and
+   manual promotion, driven by a Rust client and the TicketDesk contract
+   built from the v0.2.5 tag (a client, not the server artifact). Before
+   conversion the store must hold at least one online retention prune, one
+   journal recycle, one 0.2.5 promotion (fence, then promote), and one
+   retired follower; the receipt records each as pre-phase evidence.
+3. **Conversion.** Retire every follower registration on the running
+   primary, stop every node, install the candidate everywhere, run the
+   conversion's dry run and then the conversion on the primary, start the
+   primary, take a new base backup, empty every follower's and every fenced
+   node's data directory, and bootstrap them. The flag
+   `--accept-missing-promotion-receipt` is forbidden; its use fails the
+   attempt.
+4. **Outage.** From the first refused 0.2.5 write to the first
+   quorum-acknowledged candidate write, measured against a bound frozen from
+   calibration; it includes the follower bootstraps.
+5. **Conversion oracle.** Exports taken before the stop and after the
+   conversion are compared: authoritative export digest, consumer
+   checkpoints, outbox rows, outcomes and idempotency records, and audit rows
+   are equal (ADR-0384 decision 14's kept set).
+6. **Hand-over.** The capacity probe runs, the `desk` contract migrates online
+   to the campaign contract, `orders` and `wide` are created, and profile A
+   starts with the candidate's clients.
+
+| Id | Scenario | Witness | Requires |
+|---|---|---|---|
+| U1 | The pre-phase procedure on the historied store, within its outage bound | the cut completion reported by the conversion and the first quorum-acknowledged write | WP-956, WP-965 to WP-970, WP-976 to WP-979 |
+| U2 | A 0.2.5 node pointed at the converted primary is refused typed; no corruption on either side and no service to the 0.2.5 node | the typed refusal recorded on the candidate | WP-970 |
+| U3 | The converted store includes the 0.2.5 promotion and retired follower and passes the conversion oracle without the override flag | equal before-and-after digests | WP-956, WP-965 to WP-970, WP-976 to WP-979 |
+
 ## Schedule
 
-Profile A's 24 hours are four six-hour laps; profile B runs one lap of the
-families that apply to it. Each lap runs every family below; the
-variant rotates per lap so that every scenario runs at least twice, except the
-upgrade (once, lap 1) and certificate renewal (once per node, lap 3). Three
-things run across everything else and are what produce combinations: the
-saga, client, and MCP track never pauses; a seeded random process kill lands
-on some node on average every 30 minutes; and each family's variants are
-defined as sequences, not single actions. The last 90 minutes of lap 4 are
-fault-free. A quiescent checkpoint closes each lap.
+Profile A's 24 hours are four six-hour laps; profile B runs one shortened lap
+of the families that apply to it. Each lap runs every family below; the
+variant rotates per lap so that every scenario runs at least twice, except
+those the catalog marks once-only (U1 to U3 in the pre-phase, P2 and the
+profile B variants, T1 to T3). Three things run across everything else and
+produce combinations: the saga, client, and MCP scenarios at the slots in
+their tables; a seeded random process kill on some node about every 30
+minutes; and family variants defined as sequences, not single actions. The
+last 90 minutes of lap 4 are fault-free. A quiescent checkpoint closes each
+lap.
 
 | Minute of lap | Family |
 |---|---|
-| 0 to 60 | Retention (lap 1: upgrade first, then retention) |
+| 0 to 60 | Retention |
 | 60 to 150 | Contract migration |
 | 150 to 195 | Promotion, switchover, retirement |
 | 195 to 240 | Backup and restore |
 | 240 to 300 | Network, disk, clock |
 | 300 to 330 | Certificates (lap 3), otherwise repeat of the lap's failed-over state checks |
 | 330 to 360 | Quiescent checkpoint and digests |
-| whole lap | Sagas, clients, MCP, random kills |
+
+## Scenario catalog
+
+The catalog is frozen as a fixture with each scenario's ID, family, slot,
+prerequisite packages, and witness. A witness is a recorded observation
+proving the fault reached its path; it comes from public status, typed
+responses, client histories, or action results. A catalog ID absent from the
+run, run without its witness, or skipped because a prerequisite package is not
+closed in `work_packages.yaml` at the receipt's source revision makes the
+receipt `partial`.
 
 "Requires" names what must have landed before a scenario can pass. "now" means
-it can be built and pass on the current tree. ADR-0383 is being rewritten on
-the catalog foundation of proposed ADR-0384 (WP-965 to WP-970); "projection
-successor" means that foundation plus whichever accepted record and packages
-replace ADR-0383 (today WP-961 to WP-964).
+it can be built and pass on the current tree. "Projection successor" means the
+ADR-0384 decision 19(a) projection packages, once registered, which replace
+WP-961 to WP-964.
 
 ### Retention
 
-| Id | Scenario | Requires |
-|---|---|---|
-| R1 | Online prune replicates, then the primary is killed and a voter is elected; the promoted node serves, prunes again, and restarts | projection successor, WP-952 |
-| R2 | Online prune replicates, then a voter is restarted and must validate and rejoin | projection successor |
-| R3 | Online prune, then a5 bootstraps empty from the pruned primary and serves follower reads | projection successor |
-| R4 | A follower is held behind its hold budget during a burst; prune never passes its acknowledged frontier and health degrades typed first | now |
-| R5 | `wide`: prune is held with a typed reason naming the projection; nothing is pruned | projection successor |
+| Id | Scenario | Witness | Requires |
+|---|---|---|---|
+| R1 | Online prune replicates, then the primary is killed and a voter is elected; the promoted node serves, prunes again, and restarts | retention watermark advanced on every node before the kill; new incarnation | projection successor, WP-952 |
+| R2 | Online prune replicates, then a voter is restarted and must validate and rejoin | the voter's applied frontier resumes past the watermark | projection successor |
+| R3 | Online prune, then a5 bootstraps empty from the pruned primary and serves follower reads | a5 bootstrap completion; a follower read served | projection successor |
+| R4 | A follower is held behind its hold budget during a burst; prune never passes its acknowledged frontier and health degrades typed first | typed hold health on the primary | now |
+| R5 | `wide`: prune is held with a typed reason naming the projection; nothing is pruned | the typed hold naming the projection | projection successor |
 
 ### Contract migration
 
-| Id | Scenario | Requires |
-|---|---|---|
-| M1 | Two-phase cutover of `desk` and `orders` started together; activation only after `K + 1` members are prepared | WP-953, WP-958, WP-959 |
-| M2 | Primary killed while `Proposed`, and in another lap after `Activating` is durable | WP-953, WP-958, WP-959 |
-| M3 | A voter killed at each prepare edge: before the marker is synced, after the marker and before its acknowledgement, after the held notice and before its swap | WP-959 |
-| M4 | Two voters partitioned during the proposal; the proposal is withdrawn at its deadline, writes resume on the predecessor, the retry succeeds | WP-958 |
-| M5 | Migration on a node that was promoted earlier in the run, live and again after its restart | WP-952 |
-| M6 | A successor changing a role and a row policy with `acknowledge`; the same successor without acknowledgement is refused | WP-950 |
-| M7 | Automatic failover onto a voter holding a prepared cutover; a target that has not prepared it is refused without the explicit loss acceptance | WP-959 |
-| M8 | Pause, resume, and abort of a running migration under load, each racing a restart | WP-950 |
-| M9 | Offline contract apply: no request is admitted until `K` members hold the cutover | WP-955 |
+| Id | Scenario | Witness | Requires |
+|---|---|---|---|
+| M1 | Two-phase cutover of `desk` and `orders` started together; activation only after `K + 1` members are prepared | migration status showing prepared members before activation | WP-953, WP-958, WP-959 |
+| M2 | Primary killed while `Proposed`, and in another lap after `Activating` is durable | migration status phase observed before the kill | WP-953, WP-958, WP-959 |
+| M3 | A voter killed during the prepare phases; recovery invariants only, with the phase observed at each kill recorded as an edge-hit count (exact prepare edges stay in ADR-0380's process-cut tests) | the recorded phase per kill | WP-959 |
+| M4 | Two voters partitioned during the proposal; the proposal is withdrawn at its deadline, writes resume on the predecessor, the retry succeeds | the withdrawal status and the successful retry | WP-958 |
+| M5 | Migration on a node that was promoted earlier in the run, live and again after its restart | the node's promotion incarnation at the migration's start | WP-952 |
+| M6 | A successor changing a role and a row policy with `acknowledge`; the same successor without acknowledgement is refused | the typed refusal | WP-950 |
+| M7 | Automatic failover onto a voter holding a prepared cutover; a target that has not prepared it is refused without the explicit loss acceptance | the prepared marker reported before the failover; the typed refusal | WP-959 |
+| M8 | Pause, resume, and abort of a running migration under load, each racing a restart | migration status after each restart | WP-950 |
+| M9 | Offline contract apply: no request is admitted until `K` members hold the cutover | refused requests until the status shows `K` members | WP-955 |
 
 ### Promotion, switchover, retirement
 
-| Id | Scenario | Requires |
-|---|---|---|
-| P1 | Lossless switchover under load; the former primary reattaches by delta | now |
-| P2 | Profile B: fence, then accepted-loss promotion with writes in flight; the receipt's RPO equals the oracle's count of lost unacknowledged-by-follower sequences | now |
-| P3 | Retire a live voter under write load, then register a replacement | WP-950 |
-| P4 | Kill a voter, wait three lease periods, retire it | WP-950 |
-| P5 | Failover of a node that was itself promoted earlier, then restart; no promotion validation walk on the second start | WP-952 |
-| P6 | The fenced former primary is re-bootstrapped and rejoins as a voter | now |
+| Id | Scenario | Witness | Requires |
+|---|---|---|---|
+| P1 | Lossless switchover under load; the former primary reattaches by delta | switchover receipt; reattached frontier | now |
+| P2 | Profile B: lag induced on the link, then fence and accepted-loss promotion with writes in flight; the oracle derives the lost range from the follower frontier observed before the fence, it is non-zero, and the receipt's RPO equals it | the pre-fence follower frontier and the promotion receipt | now |
+| P3 | Retire a live voter under write load, then register a replacement | the retirement receipt | WP-950 |
+| P4 | Kill a voter, wait three lease periods, retire it | the retirement receipt | WP-950 |
+| P5 | Failover of a node that was itself promoted earlier, then restart; no promotion validation walk on the second start | startup reports no validation walk | WP-952 |
+| P6 | The fenced former primary is re-bootstrapped and rejoins as a voter | its bootstrap completion | now |
 
 ### Sagas
 
-| Id | Scenario | Requires |
-|---|---|---|
-| S1 | Cancel a saga parked on a revoked capability; the pending forward step is dropped or its stored outcome is compensated | WP-951 |
-| S2 | Resume with a narrowed capability succeeds; with a wider one is denied | WP-950 |
-| S3 | Compensation runs after the starting capability expired | WP-954 |
-| S4 | A compensation that cannot proceed parks; operator abandon records the uncompensated steps | WP-954 |
-| S5 | The executor is superseded mid-step by a failover; the step commits once | WP-951 |
-| S6 | A capability named in the reserved saga namespace is refused | WP-951 |
+Each saga scenario has a fixed slot inside another family, so it overlaps a
+fault rather than running alone.
+
+| Id | Scenario | Slot | Witness | Requires |
+|---|---|---|---|---|
+| S1 | Cancel a saga parked on a revoked capability; the pending forward step is dropped or its stored outcome is compensated | migration family, minute 70 | the parked state before cancel | WP-951 |
+| S2 | Resume with a narrowed capability succeeds; with a wider one is denied | migration family, minute 100 | the typed denial | WP-950 |
+| S3 | Compensation runs after the starting capability expired | network family, during N6 | the capability's expiry observed | WP-954 |
+| S4 | A compensation that cannot proceed parks; operator abandon records the uncompensated steps | backup family, minute 200 | the abandon record | WP-954 |
+| S5 | The executor is superseded mid-step by a failover; the step commits once | promotion family, during the automatic failover | the step's single commit across incarnations | WP-951 |
+| S6 | A capability named in the reserved saga namespace is refused | retention family, minute 10 | the typed refusal | WP-951 |
 
 ### Clients and consumers
 
-| Id | Scenario | Requires |
-|---|---|---|
-| C1 | The TLS relay severs a connection after the commit; all four languages recover the stored outcome | WP-957 and the `RecoverOutcome` call |
-| C2 | Same idempotency key with different input is refused typed; no second effect | now |
-| C3 | Sever, then kill the primary before the lookup; recovery completes on the promoted node or reports `OutcomeUnknown`, and the oracle resolves it | WP-957 and the `RecoverOutcome` call |
-| C4 | A causal token or cursor from a previous incarnation is refused after a failover and still honoured after a switchover | now |
-| C5 | A consumer is killed after its command and before its acknowledgement while the primary fails over; redelivery replays the stored outcome | now |
+| Id | Scenario | Slot | Witness | Requires |
+|---|---|---|---|---|
+| C1 | The TLS-severing relay cuts a dedicated client connection after the request has passed and the response is drained; each of the four languages recovers the stored outcome by the same-key lookup | migration family, minute 120 | at least one recovered stored outcome per language | WP-957 (ADR-0382 shared same-key lookup) |
+| C2 | Same idempotency key with different input is refused typed; no second effect | retention family, minute 30 | the typed refusal | now |
+| C3 | Sever as in C1, then kill the primary before the lookup; recovery completes on the promoted node or reports `OutcomeUnknown`, and the oracle resolves it | promotion family, with the automatic failover | the lookup result on the promoted node | WP-957 (ADR-0382 shared same-key lookup) |
+| C4 | A causal token or cursor from a previous incarnation is refused after a failover and still honoured after a switchover | promotion family, after P1 and the failover | the typed refusal and the honoured read | now |
+| C5 | A consumer is killed after its command and before its acknowledgement while the primary fails over; redelivery replays the stored outcome | promotion family, with the automatic failover | the redelivery and its replayed outcome | now |
 
 ### Hosted MCP
 
-| Id | Scenario | Requires |
-|---|---|---|
-| H1 | A session exceeds its rate bucket and receives the typed limit; others are unaffected | now |
-| H2 | Five wrong credentials terminate one session; authenticated activity resets the count | WP-950 |
-| H3 | Idle expiry, lifetime expiry, and explicit delete each end a session | now |
-| H4 | Sessions on a killed primary fail typed and are re-established on the promoted node | now |
+| Id | Scenario | Slot | Witness | Requires |
+|---|---|---|---|---|
+| H1 | A session exceeds its rate bucket and receives the typed limit; others are unaffected | network family, minute 250 | the typed limit | now |
+| H2 | Five wrong credentials terminate one session; authenticated activity resets the count | backup family, minute 210 | the termination | WP-950 |
+| H3 | Idle expiry, lifetime expiry, and explicit delete each end a session | whole lap, lifetime-driven | each end observed | now |
+| H4 | Sessions on a killed primary fail typed and are re-established on the promoted node | promotion family, with the automatic failover | re-established sessions | now |
 
 ### Backup and restore
 
-| Id | Scenario | Requires |
-|---|---|---|
-| B1 | Online backup of the primary, restore into empty a5, reconcile against the backup frontier | now |
-| B2 | The same after an online prune | projection successor |
-| B3 | A fresh follower bootstraps from the restored node | projection successor |
-| B4 | Corrupt, incomplete, and foreign backups are refused before target replacement | now |
-| B5 | Backup retirement holds the retained-artifact bound through the receipted operation | now |
-
-### Upgrade and format
-
-| Id | Scenario | Requires |
-|---|---|---|
-| U1 | The cluster starts on the published 0.2.5 release under load and is taken to the candidate by the documented 0.2.5 to 0.3.0 procedure, whatever it finally is; the write outage is measured against a frozen bound | WP-956, WP-965 to WP-970 |
-| U2 | A node that has taken the procedure and one that has not refuse each other typed | WP-960 |
-| U3 | The stores carried through the procedure include saga rows in flight and one store promoted under 0.2.5 | WP-954, WP-956, WP-965 to WP-970 |
-
-The procedure is still moving. As of this revision it involves an offline
-conversion run as a daemon mode, `riffdbd --convert-storage <ALIAS>` with the
-node's normal start arguments, and proposed ADR-0384 would add an offline
-catalog cut for every existing store and a re-bootstrap of followers. The
-scenario is written against the handbook's upgrade page as shipped with the
-candidate, not against any one of those drafts.
-
-The source is the published 0.2.5 artifact and nothing else; it is never built
-from the tag. Setup obtains it once, before the run, with the shipped signed
-installer, which verifies the publisher's signature and checksum. The frozen
-manifest pins the artifact's SHA-256 and each binary's SHA-256; setup refuses
-on any mismatch, and the receipt records the same digests. Client applications
-start on the bindings generated by 0.2.5 and are regenerated as the procedure
-requires. The release-pairs fixture is the authority for which upgrade edges
-exist; every edge it declares into the candidate runs once.
+| Id | Scenario | Witness | Requires |
+|---|---|---|---|
+| B1 | Online backup of the primary, restore into empty a5, reconcile against the backup frontier | the restore frontier equal to the backup's | now |
+| B2 | The same after an online prune | the watermark inside the restored store | projection successor |
+| B3 | A fresh follower bootstraps from the restored node | its bootstrap completion | projection successor |
+| B4 | Corrupt, incomplete, and foreign backups are refused before target replacement | the typed refusals | now |
+| B5 | Backup retirement holds the retained-artifact bound through the receipted operation | the retirement receipt | now |
 
 ### Certificates
 
-| Id | Scenario | Requires |
-|---|---|---|
-| T1 | Every node renews its auto-issued leaf without a restart; clients see a new leaf under the same CA | now |
-| T2 | A node is restarted after renewal and serves the renewed leaf | now |
-| T3 | On a5, a leaf with its CA file missing fails closed at start | WP-950 |
+| Id | Scenario | Witness | Requires |
+|---|---|---|---|
+| T1 | Every node whose leaf reaches two thirds of its lifetime inside the run (a1 to a4 always) renews without a restart; clients see a new leaf under the same CA | a new leaf serial observed by a client | now |
+| T2 | A node is restarted after renewal and serves the renewed leaf | the renewed serial after restart | now |
+| T3 | On a5, a leaf with its CA file missing fails closed at start | the typed start failure | WP-950 |
 
 ### Network, disk, clock
 
-| Id | Scenario | Requires |
-|---|---|---|
-| N1 | Primary isolated from every voter: it self-fences at lease expiry, a voter is elected, the partition heals | now |
-| N2 | One voter isolated and healed; it resumes from its acknowledged sequence | now |
-| N3 | Asymmetric: the primary's frames arrive and acknowledgements do not; writes end `OutcomeUnknown` and resolve after healing | now |
-| N4 | Storage writes on the primary stalled for 20 seconds | now |
-| N5 | Storage writes on one voter stalled for 20 seconds | now |
-| N6 | The wall clock of one node is stepped forward and back by ten minutes; leases, which are monotonic, are unaffected, and capability expiry and certificate validity answer typed | now |
-| N7 | 200 ms of added delay on one replication link during a burst | now |
+| Id | Scenario | Witness | Requires |
+|---|---|---|---|
+| N1 | Primary isolated from every voter: it self-fences at lease expiry, a voter is elected, the partition heals | the old primary's fenced status; a new incarnation | now |
+| N2 | One voter isolated and healed; it resumes from its acknowledged sequence | its frontier stall and resume | now |
+| N3 | Non-transitive partition: the primary loses one voter while that voter still reaches the other voters; writes continue on the remaining quorum, the cut voter's election attempts are refused, and no incarnation changes | no new incarnation; the voter's lag and resume | now |
+| N4 | The primary's data device is suspended for 20 seconds | a client-observed write stall of at least 15 seconds on the primary | now |
+| N5 | One voter's data device is suspended for 20 seconds | that voter's applied frontier stalls at least 15 seconds | now |
+| N6 | Time synchronisation is disabled on one node, its wall clock is stepped forward and back by ten minutes, then synchronisation is restored; leases, which are monotonic, are unaffected, and a capability built to expire inside the step answers typed expiry | no election during the step; the typed expiry | now |
+| N7 | 200 ms of added delay on one replication link during a burst | the link's lag rising and draining | now |
+
+A one-direction drop on a single TLS connection is not used: replication
+acknowledgements and flow control share the connection with the frames, so an
+L4 relay dropping one direction stalls both, and with `K = 2` of three voters
+one follower's missing acknowledgements would not produce `OutcomeUnknown`
+anyway. Certificate behavior under the clock step is recorded, not claimed.
 
 ### Process kills
 
-| Id | Scenario | Requires |
-|---|---|---|
-| K1 | Seeded random `SIGKILL` of any node, about every 30 minutes | now |
-| K2 | `SIGKILL` at edges observed through public status: checkpoint, journal recycle, bootstrap stage, migration phase | now |
-| K3 | Graceful rolling restart of every node | now |
+| Id | Scenario | Witness | Requires |
+|---|---|---|---|
+| K1 | Seeded random `SIGKILL` of any node, about every 30 minutes | the kill and the node's readiness after restart | now |
+| K2 | `SIGKILL` at edges observed through public status: checkpoint, journal recycle, bootstrap stage, migration phase | the status observed at the kill | now |
+| K3 | Graceful rolling restart of every node | each node's readiness | now |
 
-Fifty-six scenarios; 25 are marked "now". Failpoints are compiled only into `test-fixtures` builds,
-so the qualifying run, which uses the release artifact, places kills by
-observing public status and files. Exact crash tables stay in the repository's
-process-cut tests.
+Fifty-six scenarios; 25 are marked "now". Failpoints are compiled only into
+`test-fixtures` builds, so the qualifying run, which uses the release
+artifact, places kills by observing public status and files. Exact crash
+tables stay in the repository's process-cut tests.
 
 ## Oracle
 
 The recorder writes, for every client operation, the invoke and return times
 on the load machine's monotonic clock, the worker, language, node, database,
 key, idempotency key, input digest, result class, and whatever the response
-carried: commit sequence, history incarnation, leadership epoch, contract
-version, and causal token. A result is `ok`, `failed` (a typed error that
-guarantees no commit), or `unknown`.
+carried: commit sequence, history incarnation, contract version, and causal
+token. Leadership epoch is not in any public command response and is not
+recorded. A result is `ok`, `failed` (a typed error that guarantees no
+commit), or `unknown`; the table that maps typed errors to `failed` or
+`unknown` is derived from SPEC's commit-state semantics, not written by the
+harness, and a misclassified error is an injected-defect test.
 
 1. **No acknowledged write lost.** Every `ok` append is present in the final
-   log of its key on every node, and in every read invoked after its return
-   that is linearizable or carries its causal token. In profile A this has no
-   exception. In profile B the only exception is the exact sequence range a
-   promotion receipt records as its RPO.
+   log of its key on every node, in every default primary read invoked after
+   its return, and in every read whose token covers its sequence. In profile A
+   this has no exception. In profile B the only exception is the range the
+   oracle derives from the follower frontier observed before the fence.
 2. **No unacknowledged write visible.** A `failed` append is never read. An
    `unknown` append is absent or present; once read it is present in every
    later read of that lineage, and its outcome lookup agrees.
-3. **Per-key order.** All reads of one key are prefixes of one sequence
-   (linearizability for primary and causal reads, checked against real-time
-   order; sequential consistency for `Bounded` and `Available` follower reads,
-   which must be monotonic per session). Commit sequences within an
-   incarnation are unique and agree with real-time order of acknowledged
-   writes.
+3. **Per-key order.** Every read's length and tail window is consistent with
+   one sequence per key. Default primary reads are linearizable against
+   real-time order. A `Causal` read contains every write up to its token and
+   is a prefix of the order; it is not required to be linearizable. `Bounded`
+   and `Available` reads are prefixes only; no per-session monotonicity is
+   required, because the product does not promise it across replicas.
+   Commit sequences within an incarnation are unique and agree with the
+   real-time order of acknowledged writes.
 4. **Exactly once per idempotency key.** Each key has at most one effect;
    every retry and recovery of the same key and input returns the identical
    stored outcome on any node and incarnation; a different input is refused.
-5. **One primary.** No write invoked after the first acknowledgement under a
-   higher epoch or incarnation has returned is acknowledged under a lower
-   one, and a probe writer addressed to every node each second is accepted by
-   at most one node per round.
+5. **One primary.** No write is acknowledged under an incarnation after a
+   write under a higher incarnation has returned, and a probe writer
+   addressed to every node each second is accepted by at most one node per
+   round. The probe covers switchovers, which keep the incarnation.
 6. **Contract version.** Per database, observed contract versions never go
    backwards on any node, across any failover, and the first observation of a
    successor is not earlier than the durable migration status showing the
    required members prepared.
-7. **Projections.** At each quiescent checkpoint, every projection on every
-   node equals an independent recomputation from that node's exported
+7. **Quiescent checkpoints.** Each lap's checkpoint pauses every writer,
+   including sagas and MCP, and drains consumers. Every live node must reach
+   one common applied sequence within a frozen bound, or the attempt fails.
+   There, every projection on every node equals an independent recomputation
+   from that node's export, and all nodes produce the same content digest of
    authoritative state.
-8. **Replica equality.** At each quiescent checkpoint, all nodes at the same
-   applied sequence produce the same content digest of authoritative state.
+8. **Events, outbox, consumers.** Every event intent of a committed command
+   reaches each consumer and its effect is applied exactly once; no intent of
+   a command that did not commit is delivered; outbox rows equal committed
+   intents at checkpoints; consumer checkpoints never regress.
 9. **Sagas.** Every saga is in a declared terminal state at the end, or
    abandoned with its uncompensated steps recorded; the conservation law
    holds, so no compensation ran twice or was skipped.
 10. **Retention.** No registered follower inside its hold budget receives
     `history_pruned`; no projection becomes invalid because of a prune.
-11. **RPO and RTO.** RPO is zero for every quorum-acknowledged write. RTO is
+11. **Conversion.** Before and after the pre-phase conversion, the
+    authoritative export digest, consumer checkpoints, outbox rows, outcomes
+    and idempotency records, and audit rows are equal.
+12. **RPO and RTO.** RPO is zero for every quorum-acknowledged write. RTO is
     measured per event from fault injection to the first acknowledged write
     and gated at ceilings for the chosen machine shape: 60 seconds for
     automatic failover, including promotion validation on the long-running
-    campaign store and not only on a fresh one, 30 seconds of write pause for a switchover, 120
-    seconds for a restart, 480 seconds for a restore into an empty
-    replacement. These are not product service levels. The upgrade outage is
-    recorded with a frozen bound.
-12. **Latency and throughput.** Five-minute windows report p50, p95, p99,
+    campaign store and not only on a fresh one, 30 seconds of write pause for
+    a switchover, 120 seconds for a restart, 480 seconds for a restore into an
+    empty replacement. These are not product service levels. The upgrade
+    outage has its own frozen bound.
+13. **Latency and throughput.** Five-minute windows report p50, p95, p99,
     p99.9, and the exact maximum from a histogram that covers 1 microsecond to
     120 seconds; a sample outside it fails the window instead of landing in an
-    overflow bucket. Fault windows are reported, not dropped. Latency and
-    throughput are records, not claims: the gate is that fault-free windows
-    sustain the offered rates with p99 under one second.
-13. **Retries.** At most three outer retries per logical operation, each
-    inside a scheduled fault window plus 60 seconds. A retry outside one is an
-    unexplained error.
-14. **Resources.** Memory, database, journal, backup, queue, and backlog
-    growth stay inside the declared fixed-plus-retained model on every node;
-    no backlog rises through the final fault-free period.
-15. **Errors.** Every error is typed, and the manifest's closed table says in
+    overflow bucket. Fault windows are reported, not dropped. The gate is that
+    fault-free windows sustain the offered rates with p99 under one second.
+14. **Retries.** At most three outer retries per logical operation, each
+    inside an observed fault window (from the action's injection to its
+    recovered witness) plus 60 seconds. A retry outside one is an unexplained
+    error.
+15. **Resources.** Memory, database, journal, backup, queue, and backlog
+    growth stay inside the declared fixed-plus-retained model on every node,
+    including the ANN cache term; no backlog rises through the final
+    fault-free period.
+16. **Errors.** Every error is typed and in the closed table, which says in
     which scenarios each kind is expected. Anything else fails the run.
 
-Items 1 to 6 and 13 are also checked continuously over a sliding window so a
-violation stops the run within minutes.
+Items 1 to 6, 8, and 14 are also checked continuously over a sliding window so
+a violation stops the run within minutes.
 
-## Evidence
+## Classification and evidence
 
-Proposed schemas: `riffdb.multi-node-endurance-manifest/v1`,
-`-schedule/v1`, `-action-result/v1`, `-history-summary/v1`, and
+Proposed schemas: `riffdb.multi-node-endurance-manifest/v1`, `-catalog/v1`,
+`-schedule/v1`, `-action-result/v1`, `-history-summary/v1`, `-ledger/v1`, and
 `-receipt/v1`. The receipt binds the 40-hex source revision of a clean tree,
-the `Cargo.lock` digest, the digests of the installed release artifact and of
-each binary, the previous-release artifact digest, the manifest and schedule
-digests, per-machine host-validity records, the observation and action-result
-digests, the history digest and operation counts, the checker's own identity,
-and the shake-down receipt that covers quorum under `hardened`.
+the `Cargo.lock` digest, the digests of the installed candidate and 0.2.5
+artifacts and of each binary, the manifest, catalog, and schedule digests,
+per-machine host-validity records, the provider-record digest and slot-keyed
+summary, the observation, action-result, history, and conversion digests,
+operation counts, the checker's own identity, the attempt number, and the
+shake-down receipt that covers quorum under `hardened`.
 
-`classification` is one of `qualifying`, `shake_down`, `partial`, `failed`,
-`interrupted`; `qualifies_release` is true only for `qualifying`. A run with
-any scenario skipped because its prerequisite has not landed is `partial` and
-lists each skip with the package it waits for. A failed or interrupted run
-keeps its receipt, with the first violated invariant and a bounded minimal
-history excerpt, under the same directory. Nothing is rerun under the same
-identity.
+`classification` is derived by the validator only:
 
-Evidence lives under `release/evidence/multi-node-endurance/`. Raw histories
-and logs are too large and too raw to commit: they stay outside the
-repository and only digests and bounded summaries are committed. Committed
-evidence never contains hostnames, addresses, DNS names, account or project
-names, home paths, credentials or their digests, private keys, process
-arguments, raw logs, or tool output.
+| Class | Meaning | Repeat rule |
+|---|---|---|
+| `qualifying` | every rule met | none needed |
+| `shake_down` | local or calibration profile | never qualifies |
+| `partial` | a catalog ID missing, unwitnessed, or skipped for a prerequisite | rerun when the prerequisite lands |
+| `failed` | any oracle violation, whatever the host validity | only after a product change or a maintainer decision |
+| `invalid_host` | host validity broken and no oracle violation | shared limit |
+| `interrupted` | harness or infrastructure stop, or a failing capacity probe | shared limit |
+| `over_budget` | a phase missed its deadline, or the ceiling or teardown rule broken | shared limit |
+
+The shared limit: `invalid_host`, `interrupted`, and `over_budget` attempts
+may be repeated without a product change at most twice per release candidate
+in total; a third repeat needs explicit maintainer approval, recorded in the
+ledger. Every attempt is registered in the ledger before its machines are
+created and counts. A failed or interrupted run keeps its receipt, with the
+first violated invariant or stop reason and a bounded minimal history
+excerpt. Nothing is rerun under the same attempt number.
+
+Evidence lives under `release/evidence/multi-node-endurance/`. Raw histories,
+logs, and provider exports stay outside the repository; only digests and
+bounded summaries are committed. Committed evidence never contains
+hostnames, addresses, DNS names, cloud resource names, zone, account or
+project names, home paths, credentials or their digests, private keys,
+process arguments, raw logs, or tool output.
 
 Verification: a `--self-test` that proves the validator rejects each failure
-class (short duration, host interference, skipped scenario, missing node,
-lost acknowledged write, duplicate effect, stale read, two primaries, version
-regression, overflowed latency, unexplained retry), run by the full battery;
-and a release-receipt verification that the 0.3.0 release procedure requires
-for the exact artifact being tagged.
+class (short duration, host interference, an oracle violation inside a
+host-invalid window, a skipped, missing, or unwitnessed scenario, a missing
+node, an unregistered attempt, an attempt over budget, a machine without a
+deletion record, a committed resource name, lost acknowledged write,
+duplicate effect, stale read, two primaries, version regression, overflowed
+latency, unexplained retry), run by the full battery; and a release-tag
+check that refuses 0.3.0 without a qualifying receipt for the exact artifact.
 
-## Proposed requirement wording
+## Requirements
 
-Wording only; the first implementing package edits `SPEC.md` and takes the
-next free END identifiers, shown here as END-012 to END-018.
-
-- *END-012:* A release from 0.3.0 MUST retain one uninterrupted valid 24-hour
-  multi-node endurance receipt bound to its exact release artifact;
-  shake-down, partial, failed, and interrupted receipts MUST NOT qualify.
-- *END-013:* The campaign MUST run a quorum-acknowledged cluster with automatic
-  failover and at least three voters, and a local-acknowledgement pair, under
-  both commit profiles, with auto-issued TLS, under a closed manifest.
-- *END-014:* The schedule MUST combine retention, contract migration,
-  promotion, retirement, restore, upgrade, saga, client-recovery, hosted MCP,
-  network, storage, and clock scenarios, and a skipped scenario MUST make the
-  receipt non-qualifying.
-- *END-015:* A recorded client history MUST prove that no acknowledged write is
-  lost, no failed write is visible, primary and causal reads are linearizable
-  per key, and each idempotency key has exactly one effect and one outcome.
-- *END-016:* Evidence MUST prove at most one writable primary at any instant,
-  contract versions that never regress, equal replica digests, and projections
-  equal to recomputation from authoritative state at quiescent points.
-- *END-017:* RPO MUST be zero for quorum-acknowledged writes, every failover
-  MUST record an RTO within its frozen bound, and latency MUST be reported
-  with exact maxima and no overflow bucket.
-- *END-018:* Committed campaign evidence MUST describe machines by
-  specification only and MUST NOT contain addresses, names of machines or
-  accounts, credentials, or raw logs.
+END-012 to END-018 are registered in `SPEC.md` (binding when ADR-0385 is
+accepted) and claimed by the packages: END-012 by WP-975, END-013 by WP-971,
+END-014 by WP-974, END-015 and END-016 by WP-972, END-017 by WP-972 and
+WP-975, and END-018 by WP-971. END-010's single-node receipt is not claimed by
+this campaign.
 
 ## Shake-down profile
 
 Forty-five minutes, every scenario once, profile A under both commit profiles
-and profile B, on one workstation. The orchestration takes a topology
-description as data (slots, placement, disks, links), so the shake-down and
-the qualifying run execute the same code with a different description: here
-every node is a container, every link passes through the relay, and
-partitions, one-way drops, and delay are injected there. Rates are a tenth of
-the campaign's. This is sound for logic and ordering and weak for storage:
-the containers share one device, so stall scenarios use a process stop and
-prove little about sync behavior, and no latency or RTO figure means
-anything. The clock scenario runs only where the container runtime can give
-a node its own wall clock; otherwise it is skipped and listed. Its receipt is
+and profile B, on one workstation, with no cloud time. The orchestration takes
+a topology description as data (slots, placement, disks, links), so the
+shake-down and the qualifying run execute the same code with a different
+description: here every node is a container, every link passes through the
+relay, and partitions and delay are injected there. The pre-phase runs on a
+small 0.2.5 history. Rates are a tenth of the campaign's. This is sound for
+logic and ordering and weak for storage: the containers share one device, so
+stall scenarios use a process stop and prove little about sync behavior, and
+no latency or RTO figure means anything. The clock scenario is skipped and
+listed, because containers cannot have their own wall clock. Its receipt is
 always `shake_down`. It is what a developer runs before asking for machines,
 and a seeded ten-minute subset is small enough for the full battery.
-
-The one-hour calibration on the campaign shapes (see Machine-hours per
-attempt) also serves as the only cloud shake-down and as the
-separate-machines half of WP-971's exit gate. Preemptible capacity is allowed
-for it, because its receipt never qualifies. No other cloud time is spent
-while the harness is being built.
 
 ## What exists and what must be built
 
@@ -605,8 +666,9 @@ replication, so it contributes seeded schedules and nothing else here. The
 existing fault script is single-node and its "network interrupt" is a process
 stop.
 
-To build: multi-machine orchestration and role tracking; a per-link relay
-that can drop one direction and add delay; an I/O throttle and a clock step;
-the history recorder in four languages and the checker, with injected-defect
-tests; the `orderdesk` application and the TicketDesk additions; the scenario
-set; the receipt and its validator.
+To build: multi-machine orchestration, phase deadlines, teardown, ledger, and
+role tracking; a per-link relay that severs, delays, and forms non-transitive
+partitions; the device-mapper storage stall and the clock step; the history
+recorder in four languages and the checker, with injected-defect tests; the
+pre-phase 0.2.5 driver; the `orderdesk` application and the TicketDesk
+additions; the scenario catalog and set; the receipt and its validator.

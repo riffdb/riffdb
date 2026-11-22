@@ -37516,18 +37516,21 @@ work_packages:
   name: Multi-node endurance orchestration, fault injection, manifest, and receipt validator
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0385 decisions 2 to 5, 10, 16, 17, and 19 as a harness
-    with no scenarios of its own. It takes the topology as data (slots,
-    placement, disks, links), so workstation containers and separate cloud
-    machines run the same code. It starts, tracks, and stops the profile A and
-    profile B clusters from a release artifact, obtains and verifies the pinned
-    published previous-release artifact, creates and deletes machines per
-    attempt, owns the per-link relay, I/O throttle, clock step, and signals, and
-    validates the versioned manifest, schedule, action results, and receipt.
-    It registers the END wording of decision 20 in SPEC.md. Estimated 6,000 to
-    8,000 lines.
-  requirements: [END-005, END-007, END-010]
-  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+  objective: Implement ADR-0386 and ADR-0385 decisions 2 to 5, 10, 17, and 18 as
+    a harness with no scenarios of its own. It takes the topology as data
+    (slots, placement, disks, links), so workstation containers and separate
+    cloud machines run the same code; the cloud topology file stays
+    operator-local. It starts, tracks, and stops the 0.2.5 cluster and the
+    profile A and profile B clusters, obtains the published 0.2.5 artifact and
+    checks it against the pinned digest and its published checksums, registers
+    each attempt in the evidence ledger before creating machines, enforces the
+    ADR-0386 phase deadlines with automatic teardown, binds provider records,
+    owns the per-link relay, device-mapper storage stall, clock step with time
+    synchronisation disabled, and signals, and validates the versioned
+    manifest, catalog, schedule, action results, and receipt. Estimated 6,000
+    to 8,000 lines.
+  requirements: [END-005, END-007, END-013, END-018]
+  required_adrs: [ADR-0385, ADR-0386, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37540,10 +37543,10 @@ work_packages:
   - docs/**
   - release/evidence/multi-node-endurance/**
   deliverables:
-  - Campaign script with setup, teardown, role tracking, per-machine host validity, and a validator self-test that rejects each receipt failure class.
-  - Per-link relay that can sever, drop one direction, and delay; storage write throttle; wall-clock step; all orchestrator-only.
-  - Checked manifest and schedule schemas with drift rejection, and the receipt classification rule.
-  - SPEC.md END requirements for the campaign and the design page kept current.
+  - Campaign script with setup, phase deadlines, automatic teardown, attempt ledger, provider-record binding, role tracking, per-machine host validity, and a validator self-test that rejects each receipt failure class.
+  - Per-link relay that severs, delays, and forms non-transitive partitions; device-mapper storage stall; wall-clock step; all orchestrator-only.
+  - Checked manifest, catalog, and schedule schemas with drift rejection, and the ADR-0385 decision 17 classification with its precedence and repeat limit.
+  - Tests tagged END-013 and END-018, and the design page kept current.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-971
   - ./scripts/check-adr-obligations
@@ -37566,15 +37569,19 @@ work_packages:
   name: Client history recorder and consistency oracle
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0385 decisions 12 to 15. Record every client operation
+  objective: Implement ADR-0385 decisions 12 to 16. Record every client operation
     from the four language workers with one monotonic clock and check the
     history, continuously over a window and completely at the end, for lost
-    acknowledged writes, visible failed writes, per-key order, exactly-once
-    idempotency, a single writable primary, contract-version monotonicity,
-    recovery bounds, honest percentiles, and explained retries. Estimated 4,000
-    to 6,000 lines.
-  requirements: [END-007, END-008, REP-004, REP-005]
-  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+    acknowledged writes, visible failed writes, per-key prefix order with
+    linearizable primary reads and read-your-token causal reads, exactly-once
+    idempotency, a single writable primary by incarnation and probe,
+    contract-version monotonicity, event and consumer conservation, quiescent
+    replica and projection equality, the before-and-after conversion
+    comparison, profile B's derived loss range, recovery bounds, honest
+    percentiles, and explained retries. The result-class table is derived from
+    SPEC's commit-state semantics. Estimated 4,000 to 6,000 lines.
+  requirements: [END-007, END-008, END-015, END-016, END-017, REP-004, REP-005]
+  required_adrs: [ADR-0385, ADR-0386, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37588,7 +37595,7 @@ work_packages:
   deliverables:
   - History record format and recorders for Rust, Go, TypeScript, and Python workers.
   - Linear-time checker for the per-key append model, the idempotency rule, the primary rule, and the version rule, with a bounded minimal counterexample on failure.
-  - Injected-defect tests proving the checker reports a lost acknowledged write, a duplicate effect, a stale or non-monotonic read, two primaries, a version regression, an overflowed latency sample, and an unexplained retry.
+  - Injected-defect tests proving the checker reports a lost acknowledged write, a visible failed write, a duplicate effect, a non-prefix or stale read, a causal read missing its token's writes, two primaries, a version regression, a misclassified error, a non-conserved consumer effect, a conversion that drops a row, a profile B range that differs from the derived one, an overflowed latency sample, and an unexplained retry.
   - Latency histogram with exact maximum and no overflow bucket, shared by the four languages.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-972
@@ -37611,13 +37618,15 @@ work_packages:
     a TicketDesk campaign application with a chain of successor contracts; add
     a second example application with DSL sagas, compensations, and a
     conservation law; drive both, plus consumers, outbox, hosted MCP sessions,
-    and follower reads, at the manifest rates from four languages. It owns
-    vector index writes and ANN queries, with the ANN cache limit declared as
+    and follower reads, at the manifest rates from four languages, plus the
+    pre-phase 0.2.5 driver (a Rust client and the TicketDesk contract built
+    from the v0.2.5 tag) and the online migration from that contract to the
+    campaign contract. It owns vector index writes and ANN queries, with the ANN cache limit declared as
     a term of each node's memory model. Saga abandon and pinned compensation
     paths wait for WP-954. Estimated 4,000 to
     6,000 lines.
   requirements: [END-005, END-006, REP-004]
-  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+  required_adrs: [ADR-0385, ADR-0386, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37652,15 +37661,16 @@ work_packages:
   name: Multi-node endurance scenario set and shake-down profile
   tier: guarantee
   depends_on: [WP-971, WP-972, WP-973]
-  objective: Implement ADR-0385 decisions 8, 9, 11, and 18, the 56 scenarios of the
-    design page as scheduled action sequences with their evidence, and the
-    45-minute shake-down. Built incrementally. The 25 scenarios marked "now"
+  objective: Implement ADR-0385 decisions 8, 9, 11, 14, and 19, the frozen
+    56-scenario catalog of the design page as scheduled action sequences with
+    their witnesses, the upgrade pre-phase, and the 45-minute shake-down. Built incrementally. The 25 scenarios marked "now"
     come first; each remaining scenario is enabled when the package it names
     is complete (WP-950 to WP-960, the catalog foundation WP-965 to WP-970, and
-    the projection packages that replace WP-961 to WP-964), and until then the receipt lists it as skipped and is
-    partial. Estimated 6,000 to 9,000 lines.
-  requirements: [END-005, END-006, END-008, REP-005, REP-006, REP-011]
-  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+    WP-976 to WP-979, and the ADR-0384 decision 19(a) projection packages),
+    and until then the receipt lists it as skipped and is partial. Estimated
+    6,000 to 9,000 lines.
+  requirements: [END-005, END-006, END-008, END-014, REP-005, REP-006, REP-011]
+  required_adrs: [ADR-0385, ADR-0386, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37681,8 +37691,10 @@ work_packages:
   - ./scripts/acceptance --wp WP-974
   - ./scripts/check-adr-obligations
   - ./scripts/ci-all
-  exit_gate: A shake-down on the release candidate runs all 56 scenarios with
-    none skipped and a clean oracle verdict, under both commit profiles.
+  exit_gate: A local shake-down runs every scenario marked "now" with its
+    witness and a clean oracle verdict under both commit profiles, lists every
+    other scenario as skipped with its prerequisite, and the receipt is
+    partial; the full catalog with none skipped is WP-975's.
   standing_design_tests:
     interface_safety: Scenarios act only through operator commands, signals, relays, and files a deployment exposes; no stopped-store edit or synthetic observation satisfies one.
     scale: Each scenario has a bounded duration and a bounded recovery wait; the schedule validator rejects overlap that would hide a failure.
@@ -37692,16 +37704,18 @@ work_packages:
 - id: WP-975
   name: Twenty-four-hour multi-node qualification for release 0.3.0
   tier: guarantee
-  depends_on: [WP-974, WP-950, WP-951, WP-952, WP-953, WP-954, WP-955, WP-956, WP-957, WP-958, WP-959, WP-960, WP-961, WP-962, WP-963, WP-964, WP-965, WP-966, WP-967, WP-968, WP-969, WP-970, WP-976, WP-977, WP-978, WP-979]
-  objective: Implement ADR-0385 decisions 1 and 19. Freeze the manifest, schedule,
-    thresholds, error table, and hardware inventory, then run the exact frozen
-    campaign (profile A for 24 uninterrupted hours, then profile B for six) on
-    the release candidate on machines described by specification, preserve every failed attempt, and wire
-    release-receipt verification into the release procedure. The projection
-    dependencies follow whichever packages replace WP-961 to WP-964. Under
-    1,000 lines plus the run.
-  requirements: [END-005, END-006, END-007, END-008, END-010, REP-004, REP-005, REP-006, REP-011]
-  required_adrs: [ADR-0385, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+  depends_on: [WP-974, WP-950, WP-951, WP-952, WP-953, WP-954, WP-955, WP-956, WP-957, WP-958, WP-959, WP-960, WP-965, WP-966, WP-967, WP-968, WP-969, WP-970, WP-976, WP-977, WP-978, WP-979]
+  objective: Implement ADR-0385 decisions 1 and 19 and ADR-0386 decision 5. Run
+    the calibration, run a shake-down of the full catalog with none skipped,
+    freeze the manifest, catalog, schedule, thresholds, error table, and
+    hardware inventory, then run the exact frozen attempt (pre-phase, profile
+    A for 24 uninterrupted hours, profile B for three) on the release
+    candidate inside the 148 machine-hour budget, preserve every attempt, and
+    wire release-receipt verification into the release-tag check. The
+    projection dependencies are the ADR-0384 decision 19(a) packages once
+    registered. Under 1,000 lines plus the run.
+  requirements: [END-005, END-006, END-007, END-008, END-012, END-017, REP-004, REP-005, REP-006, REP-011]
+  required_adrs: [ADR-0385, ADR-0386, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
