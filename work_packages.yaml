@@ -38534,7 +38534,7 @@ work_packages:
   - Seeder, Source factory, MetadataReader, generation and source pins, and the ProjectionSourceClosure hold.
   - Removal of derived/checkpoint.rs, read_projection_recovery_checkpoint, and the Deferred and re-read paths.
   - scripts/check-source-publication-interference with bench evidence recorded in ADR-0392.
-  - Boundary and process-kill tests for every WP-991 obligation under both commit profiles; SPEC and handbook.
+  - Boundary and process-kill tests for every WP-991 obligation under both commit profiles; handbook pages.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-991
   - ./scripts/check-adr-obligations
@@ -38602,12 +38602,12 @@ work_packages:
   name: Follower generations in a sidecar, rollover before prune apply, validation and acknowledgement
   tier: guarantee
   depends_on: [WP-992]
-  objective: Implement ADR-0392 decisions 10 to 13 and 15 to 16. Move a
+  objective: Implement ADR-0392 decisions 10 to 13 and 15. Move a
     follower's generations and controls to its sidecar, roll over before a
     closure-breaking prune frame, validate after catch-up without gating
     replication, acknowledge independently of projection replay except at the
-    ADR-0380 generation swap, carry sources through bootstrap, and apply the
-    SPEC wording.
+    ADR-0380 generation swap, and carry sources through bootstrap. ADR-0392's
+    acceptance commit installs its SPEC text.
   requirements: [REC-003, PRJ-003, PRJ-004, REP-002]
   required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380]
   allowed_paths:
@@ -38627,7 +38627,7 @@ work_packages:
   - Rollover or D20 before a closure-breaking prune frame, with a kill at each edge.
   - Follower start-up validation to Clean, with the discarded call removed.
   - Acknowledgement on authoritative durability; projection replay before acknowledging C at the generation swap.
-  - Bootstrap, backup, archive and point-in-time replay seeding from sources; preserved error kinds; SPEC text of decision 16.
+  - Bootstrap, backup, archive and point-in-time replay seeding from sources, and preserved error kinds.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-993
   - ./scripts/check-adr-obligations
