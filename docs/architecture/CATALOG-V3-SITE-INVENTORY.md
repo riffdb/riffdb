@@ -241,7 +241,7 @@ first ADR-0384 draft. All rows are **R**; the open questions are listed after.
 | `administration.rs` `published_reactive_module_sequence` | decodes every Audit row as an administration record; anything else is `CorruptData` | generic Audit readers join WP-965 |
 | v0.2.5 `cli.rs`, `RetireFollower` | an audited follower retirement already exists | the conversion removes only validated Retired registrations |
 | v0.2.5 tree | no online contract migration exists | the migration-in-flight refusal applies to main-built stores |
-| `changelog_v3/receipt.rs` | no `PromotionRetirement` attribution yet | catalog revision-3 vectors freeze after WP-952 |
+| `changelog_v3/receipt.rs` | no `PromotionRetirement` attribution yet; `catalog_source_count` maps V3 to 35 | WP-965 raises the V3 count to 36, widening the V3 frame header, and freezes it |
 | 75 files call `initialize_database`; 17 targets spawn `riffdbd`; 29 harness sites call `env_clear()` | an environment selector would be lost by spawned daemons | the V3 leg is a build configuration with a version-output witness |
 | `format_preflight.rs` | both markers present is `AmbiguousInventory` | the preflight accepts exactly the v1 fence plus current v2 pair |
 | `changelog_v3/frame.rs` `validate_receipt_shape` | attribution must not exceed the catalog's source count (V2 34, V3 35) | promotion retirement is V3-only, written after the cut |

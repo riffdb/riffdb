@@ -6,76 +6,12 @@ tier: guarantee
 date: 2026-11-21
 accepted: null
 acceptance: null
-requires: [ADR-0378]
+requires: [ADR-0378, ADR-0384]
 amends: [ADR-0334, ADR-0377]
 supersedes: []
 requirements: [SEC-001, WF-005, WF-013, REC-001, TXN-042]
-packages: [WP-954]
-obligations:
-  - id: revoked-capability-compensates
-    description: A saga whose starting capability is revoked after an effectful step is cancelled by its owner or an unscoped orchestrator, compensates under the capability pinned on that step, reaches Compensated, and retire-before succeeds.
-    package: WP-954
-    proof: cancel_compensates_under_the_pinned_capability_after_revocation_and_retire_before_succeeds
-  - id: expired-capability-compensates
-    description: Compensation completes when the pinned capability has expired, and row policy is evaluated with the principal facts of that capability as authorised, not as they would be today.
-    package: WP-954
-    proof: compensation_completes_after_the_pinned_capability_expired_using_its_recorded_principal_facts
-  - id: revocation-stops-forward-work
-    description: After revocation no forward step commits; a pinned capability never authorises a forward step.
-    package: WP-954
-    proof: pinned_capability_never_authorises_a_forward_step
-  - id: pin-closed-to-declared-compensation
-    description: A pin authorises only the declared compensating command of its own committed effectful step with the input derived from the start input and ledger outcomes; any other command, step, input, tenant, or partition is denied.
-    package: WP-954
-    proof: pinned_capability_authorises_only_the_declared_compensation_of_its_committed_step
-  - id: forged-authority-refused
-    description: A compensation authority value that does not match the stored saga row and its pinned capability is refused before and after evaluation.
-    package: WP-954
-    proof: forged_saga_compensation_authority_is_refused
-  - id: grant-immutable-per-capability
-    description: A capability record is insert-once, revocation changes only lifecycle and revision, and no operation deletes a record or changes its grant, audiences, issue and expiry times, or row-policy principal.
-    package: WP-954
-    proof: capability_grant_and_principal_facts_are_immutable_per_capability_id
-  - id: resume-during-compensation
-    description: An unscoped orchestrator resumes a compensating saga without any authority comparison and without changing retained authority, and cancel never rebinds authority.
-    package: WP-954
-    proof: unscoped_orchestrator_resumes_a_compensating_saga_without_rebinding_authority
-  - id: denied-compensation-retries
-    description: A compensation denied under its pinned grant parks as CompensationFailed with no outcome, and a resume retries the same identity.
-    package: WP-954
-    proof: denied_compensation_parks_and_resume_retries_the_same_identity
-  - id: cancel-with-no-handler
-    description: Cancel after an effectful step with no compensation handler parks the saga as CompensationFailed with reason NoHandler; the test first records the internal-defect loop of the unpatched code.
-    package: WP-954
-    proof: cancel_after_an_effectful_step_without_a_handler_parks_with_a_reason
-  - id: abandon-eligible-states
-    description: An unscoped full-role orchestrator abandons a CompensationFailed saga from each stuck reason; the saga becomes AbortedUncompensated recording operator, reason, and the exact uncompensated steps, and retire-before succeeds.
-    package: WP-954
-    proof: abandon_ends_a_stuck_saga_from_each_eligible_reason_and_records_the_uncompensated_steps
-  - id: abandon-refused-otherwise
-    description: Abandon is refused for any other caller and for a saga whose compensation can still run.
-    package: WP-954
-    proof: abandon_is_refused_for_scoped_callers_and_for_sagas_that_can_still_compensate
-  - id: conversion-pins-revoked-saga
-    description: The offline conversion of a saga whose capability was revoked yields pinned ledger entries and a saga that compensates.
-    package: WP-954
-    proof: offline_conversion_of_a_revoked_capability_saga_yields_a_pinned_compensable_saga
-  - id: conversion-covers-wal-and-journal
-    description: The offline conversion carries saga rows held only in the saga write-ahead file or in journal saga frames, and loses no saga.
-    package: WP-954
-    proof: offline_conversion_carries_sagas_from_the_sagalog_and_journal_frames
-  - id: old-format-refused
-    description: The new server treats an old-format saga row, saga log, or saga frame as a typed format error naming the offline upgrade, never as absent, and a predecessor binary refuses a converted store.
-    package: WP-954
-    proof: old_format_saga_row_is_a_typed_format_error_naming_the_offline_upgrade
-  - id: saga-v2-fixture
-    description: The V2 saga instance encoding has a frozen golden fixture that round-trips byte for byte.
-    package: WP-954
-    proof: stored_saga_instance_v2_golden_fixture_round_trips
-  - id: crash-during-compensation
-    description: A process crash at each point of a pinned compensation and of an abandon converges on restart to one compensating commit per step and one terminal row.
-    package: WP-954
-    proof: crash_during_pinned_compensation_or_abandon_converges
+packages: [WP-954, WP-976]
+obligations: []
 review_triggers:
   - Any operation changes a capability's grant, audiences, issue or expiry time, or row-policy principal in place, or deletes a capability record.
   - A pinned capability authorises a forward step, a command the pinned plan does not declare as that step's compensation, or a step that is not a committed effectful ledger entry.
@@ -104,10 +40,12 @@ Read at `ec8f88f12`, not executed. Capability creation is insert-once (`administ
 8. **Cancel and resume.** Who may cancel or resume is unchanged: same tenant, the saga's execution role, and owning principal or unscoped full-role orchestrator. Cancel never changes retained authority; `cancelled_retained_authority` is removed. Cancel of a `BlockedAuthority` saga with a pending `Compensate` invocation moves it to `Compensating`. Cancel that reaches an effectful step with no handler parks with `NoHandler` instead of today's internal-defect loop (`saga_operations.rs:1798`); the regression test records that loop first. Resume of a saga that is compensating, or `CompensationFailed` with `DeniedUnderPin`, makes no authority comparison, changes no authority, and re-drives the same identity, which is vacant after a denial. Resume of the other reasons changes nothing. ADR-0378's token advance on cancel of a running saga stays.
 9. **Abandon.** A new operator operation `AbandonSaga(saga_id, reason)` on the administration gRPC surface and CLI only, not MCP and not the application SDK surface. The caller must be an unscoped full-role orchestrator in the saga's tenant. It is allowed only when the saga is `CompensationFailed`; a compensation "can still run" exactly when the saga is not `CompensationFailed`, that is, its next step has a handler, a derivable pin, no committed non-success outcome, and no recorded denial awaiting a resume. For `DeniedUnderPin` the operator chooses between resume and abandon. Abandon is one fenced saga transition to terminal `AbortedUncompensated` storing the operator's principal and capability id, the bounded reason text, the time, and the exact list of committed effectful steps left uncompensated, with a service-audit row carrying the same. No command runs.
 10. **Audit and provenance.** A compensating commit's audit row carries an explicit discriminator that it ran under the pinned grant of the named capability and revision, which may be revoked or expired. The builder adds it as the least closed-set extension of the audit record, inside the same format advance. Provenance gains no field; the actor stays the delegated saga actor.
-11. **Encoding.** The saga row becomes `StoredSagaInstanceV2` (magic `riffdb.saga.instance/v2`): V1 plus the pin on each ledger entry, the stuck reason, and the abandon record. The saga log header and saga journal frames advance with it. The encoding exists only on catalog V3 stores: there the server writes and reads V2 only, while until ADR-0384's switch a catalog V2 store keeps today's V1 saga behaviour and never holds a V2 row. An old-format row, log, or frame is a typed format error naming the offline upgrade, never "not a saga". A golden V2 fixture is frozen; the V1 fixture is kept as conversion input. Predecessor binaries refuse a converted store at preflight.
-12. **Offline conversion.** The node is stopped and `riffdbd --convert-storage <ALIAS> [start args]`, the host of ADR-0379 decision 12 and ADR-0384 decision 7 (WP-956), runs the saga conversion as a registered conversion. The conversion alone keeps a V1 decoder. Order within the host's preparation, all before any journal file is removed and under the markers as found: (1) the host's recovery to the tail folds journal saga frames into saga rows; (2) the saga conversion's preparation reads the `.sagalog` and the recovered rows, folds the log into its staged set and checks every staged row decodes; (3) only then does the host hydrate stubs and remove the journal files (ADR-0384 decision 10 (ii)); the `.sagalog` stays. The conversion commits only after ADR-0384's cut, on the catalog V3 store: it rewrites every row as V2 and leaves a V2 log and no V1 frame; the `.sagalog` therefore survives until those commits. For each committed effectful ledger entry the pin is derived by capability id, never by revision equality: from the principal of the step commit's audit row when retained; otherwise from the saga's retained authority, which under the ADR-0377 subset rule is never wider than what authorised an earlier step. The named capability record must exist; if no evidence names one, the entry is `Underivable`, the saga id and step are listed in the report, and the saga later parks as `AuthorityUnderivable` if that step must be compensated. Rows that are `BlockedAuthority` with a pending `Compensate` invocation are written as `Compensating`. Nothing is dropped.
-13. **Host, order, and writer.** The host is WP-956 and is a dependency of WP-954, which also depends on WP-965 for catalog V3; `riffdb storage upgrade` is not used. The conversion runs once, inside ADR-0384's 0.3.0 conversion, and nowhere else: no in-place writer advance and no conversion of saga rows on a catalog V2 store is built. Its commit order is ADR-0384's cut, then the saga rows, then (after validation) the promotion retirement; the promotion's receipt join and complete validation run in preparation, before any commit, over the store exactly as the promoting release wrote it, and the saga conversion reads nothing the cut or the retirement writes. The saga conversion is idempotent per row (a V2 row is skipped), so it may take several bounded commits and is repeated by a rerun after a crash. It declares no backup requirement because it decides each row by the row's own form (V1 magic converted, V2 skipped), not by the marker, and a V1 row is rewritten only by its own commit; ADR-0384 decision 18 still takes an old-binary backup before the run. This record claims no format writer; the store's identity is ADR-0384's epoch 2, writer 4.
-14. **Specification.** The implementing change adds beside `WF-005`: "`WF-015` Each committed saga step MUST durably record the capability that authorised it. A compensating step MUST be authorised against the stored grant and principal facts of the capability recorded for the step it undoes, irrespective of that capability's later lifecycle or expiry, and MUST NOT be authorised for any other command, step, or input. A capability's grant and principal facts MUST be immutable per capability id. A saga whose compensation cannot proceed MUST remain non-terminal until it is retried or explicitly abandoned by an unscoped operator, and an abandoned saga MUST record the steps left uncompensated."
+11. **Encoding.** The saga row becomes `StoredSagaInstanceV2` (magic `riffdb.saga.instance/v2`): V1 plus the pin on each ledger entry, the stuck reason, and the abandon record. Saga journal frames advance with it. The `.sagalog` has no writer in v0.2.5 or main (`saga.rs` only reads it), so no new log format is defined: the conversion folds and deletes it. The encoding exists only on catalog V3 stores: there the server writes and reads V2 only, while until ADR-0384's switch a catalog V2 store keeps today's V1 saga behaviour and never holds a V2 row. An old-format row or frame, or any `.sagalog`, on a catalog V3 store is a typed format error naming the offline upgrade, never "not a saga". A golden V2 fixture is frozen; the V1 fixture is kept as conversion input. Predecessor binaries refuse a converted store at preflight.
+12. **Offline conversion.** The node is stopped and `riffdbd --convert-storage <ALIAS> [start args]`, the host of ADR-0379 decision 12 and ADR-0384 decision 7 (WP-956), runs the saga conversion as a registered conversion. The conversion alone keeps a V1 decoder. In preparation the host's recovery folds journal saga frames into saga rows (ADR-0384 decision 10 (ii)(a)), and the saga conversion reads the `.sagalog`, keeping for each saga the higher revision of row and log, and checks every staged row decodes; stub hydration and journal removal touch neither saga rows nor the `.sagalog`. After ADR-0384's cut the conversion commits on the catalog V3 store: it rewrites every row as V2, then deletes the `.sagalog` and fsyncs the directory. For each committed effectful ledger entry the pin is derived by capability id, never by revision equality: from the principal of the step commit's audit row when retained; otherwise from the saga's retained authority, which under the ADR-0377 subset rule is never wider than what authorised an earlier step. The named capability record must exist; if no evidence names one, the entry is `Underivable`, the saga id and step are listed in the report, and the saga later parks as `AuthorityUnderivable` if that step must be compensated. Rows that are `BlockedAuthority` with a pending `Compensate` invocation are written as `Compensating`. Nothing is dropped.
+13. **Host, order, and writer.** The host is WP-956 and is a dependency of WP-954, which also depends on WP-965 for catalog V3; `riffdb storage upgrade` is not used. The conversion runs once, inside ADR-0384's 0.3.0 conversion, and nowhere else: no in-place writer advance and no conversion of saga rows on a catalog V2 store is built. Its commit order is ADR-0384's cut, then the saga rows, then (after validation) the promotion retirement; the promotion's receipt join and complete validation run in preparation, before any commit, over the store exactly as the promoting release wrote it, and the saga conversion reads nothing the cut or the retirement writes. The saga conversion is idempotent per row (a V2 row is skipped), so it may take several bounded commits under the existing direct attribution `StorageFormatMigration` (18) and is repeated by a rerun after a crash; the conversion is registered and proved by ADR-0384's WP-976, and WP-954 supplies the row transform and pin derivation. It declares no backup requirement because it decides each row by the row's own form (V1 magic converted, V2 skipped), not by the marker, and a V1 row is rewritten only by its own commit; ADR-0384 decision 18 still takes an old-binary backup before the run. This record claims no format writer; the store's identity is ADR-0384's epoch 2, writer 4.
+14. **Specification.** This record's acceptance commit adds beside `WF-005`: "`WF-015` Each committed saga step MUST durably record the capability that authorised it. A compensating step MUST be authorised against the stored grant and principal facts of the capability recorded for the step it undoes, irrespective of that capability's later lifecycle or expiry, and MUST NOT be authorised for any other command, step, or input. A capability's grant and principal facts MUST be immutable per capability id. A saga whose compensation cannot proceed MUST remain non-terminal until it is retried or explicitly abandoned by an unscoped operator, and an abandoned saga MUST record the steps left uncompensated."
+
+15. **Requirements and acceptance.** This record keeps no deferred obligation. Its proofs are the pending requirements `SGC-001` to `SGC-012` of `docs/architecture/CATALOG-V3-PENDING-REQUIREMENTS.md`, owned by WP-954 except `SGC-012` (the conversion), owned by WP-976. The acceptance commit adds them and `WF-015` to `SPEC.md`, to `requirements` here and to those packages, as ADR-0384 decision 20 states; the proofs of the capability invariant and the golden fixture sit under `crates/*/tests`.
 
 ## Options considered
 
