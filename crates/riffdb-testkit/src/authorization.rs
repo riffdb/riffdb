@@ -77,6 +77,7 @@ pub struct AuthorizationFixtureConfig {
     audience: Audience,
     times: AuthorizationFixtureTimes,
     grant: CapabilityGrantV1,
+    capability_seed: u8,
 }
 
 impl AuthorizationFixtureConfig {
@@ -100,7 +101,16 @@ impl AuthorizationFixtureConfig {
             audience,
             times,
             grant,
+            capability_seed: DEFAULT_CAPABILITY_SEED,
         }
+    }
+
+    /// Gives the fixture a distinct capability identity, so two fixtures model
+    /// two capabilities (and principals) rather than one under two names.
+    #[must_use]
+    pub const fn with_capability_seed(mut self, seed: u8) -> Self {
+        self.capability_seed = seed;
+        self
     }
 }
 
@@ -158,7 +168,7 @@ impl AuthorizationFixture {
         let token = RawCapabilityToken::parse_canonical(TEST_TOKEN)
             .map_err(|_| AuthorizationFixtureError::InvalidConfiguration)?;
         let token_digest = keys.current_digest(&token);
-        let capability_id = fixture_capability_id();
+        let capability_id = fixture_capability_id(config.capability_seed);
         let record = StoredCapabilityRecordV1::from_stored_parts(
             capability_id,
             NonZeroU64::MIN,
@@ -384,8 +394,11 @@ fn fixture_storage_error() -> StorageError {
     StorageError::new(StorageErrorKind::Unavailable, None)
 }
 
-fn fixture_capability_id() -> CapabilityId {
-    CapabilityId::from_bytes(fixture_uuid_bytes(0x21)).expect("fixture capability ID is UUIDv7")
+/// Fill byte of the default fixture capability ID.
+const DEFAULT_CAPABILITY_SEED: u8 = 0x21;
+
+fn fixture_capability_id(seed: u8) -> CapabilityId {
+    CapabilityId::from_bytes(fixture_uuid_bytes(seed)).expect("fixture capability ID is UUIDv7")
 }
 
 fn fixture_request_id() -> RequestId {
@@ -455,7 +468,10 @@ mod tests {
     fn authenticates_through_real_boundary_and_resolves_current_state() {
         let fixture = AuthorizationFixture::new(config()).expect("fixture");
         let principal = fixture.authenticated_principal();
-        assert_eq!(principal.capability_id(), fixture_capability_id());
+        assert_eq!(
+            principal.capability_id(),
+            fixture_capability_id(DEFAULT_CAPABILITY_SEED)
+        );
         assert_eq!(principal.actor_kind(), ActorKind::Agent);
         assert_eq!(principal.authenticated_at(), timestamp(150));
 

@@ -3805,3 +3805,162 @@ fn f09_f49_systemd_unit_with_another_backup_root_is_refused_before_it_is_stopped
     fixture.primary.stop()?;
     Ok(())
 }
+
+impl OnlineUpgradeFixture {
+    fn assert_daemon_still_serves(&self, work: &Path, case: &str) -> TestResult<()> {
+        let health = run_admin_cli_json(
+            &self.bins.riffdb,
+            work,
+            &self.primary_endpoint,
+            &self.certs.ca_pem,
+            &self.upgrade_cred,
+            &["server", "health"],
+        )?;
+        assert_eq!(
+            health["ok"], true,
+            "{case}: the refusal must leave the predecessor serving: {health}"
+        );
+        Ok(())
+    }
+}
+
+// F-09/F-49: `RIFFDB_BACKUP_ROOT` must be absolute, as the daemon requires.
+// A relative root is refused before the predecessor is verified, fenced, or
+// signalled.
+// req: REP-005, REC-001
+#[test]
+fn f09_f49_relative_backup_root_is_refused_with_backup_root_invalid() -> TestResult<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-f09-relative-backup-root-")
+        .tempdir()?;
+    let work = temp.path();
+    let mut fixture = OnlineUpgradeFixture::start(work)?;
+    let inode_before = fixture.database_inode()?;
+    let predecessor_pid = fixture
+        .primary
+        .pid()
+        .ok_or_else(|| err("predecessor pid missing"))?;
+
+    let refused = fixture.online_upgrade_with_backup_root(
+        work,
+        Some(predecessor_pid),
+        Some(Path::new("relative-backups")),
+    )?;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "backup_root_invalid", "{refused}");
+    assert_eq!(fixture.database_inode()?, inode_before);
+    assert!(fixture.retained_predecessor_stores()?.is_empty());
+    assert!(
+        !work.join("relative-backups").exists(),
+        "a refused backup root must not be created"
+    );
+    fixture.assert_daemon_still_serves(work, "backup_root_invalid")?;
+    fixture.primary.stop()?;
+    Ok(())
+}
+
+// F-09/F-49: a swap whose lock state cannot be established is refused
+// fail-closed, here because the owner lock is not a lockable file.
+// req: REP-005, REC-001
+#[test]
+fn f09_f49_unverifiable_owner_lock_refuses_the_swap_with_predecessor_lock_probe_failed()
+-> TestResult<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-f09-lock-probe-failed-")
+        .tempdir()?;
+    let work = temp.path();
+    let mut fixture = OnlineUpgradeFixture::start(work)?;
+
+    // No `--predecessor-pid`: the promoted successor stays in its stage directory.
+    let staged = fixture.online_upgrade(work, None)?;
+    assert_eq!(staged["ok"], true, "{staged}");
+    assert_eq!(staged["result"]["status"], "upgraded_online");
+    fixture.primary.stop()?;
+    let inode_before = fixture.database_inode()?;
+
+    // The predecessor is gone, but its owner lock cannot be opened as a file.
+    let owner_lock = work.join("primary/backups/.maintenance/owner.lock");
+    assert!(
+        owner_lock.is_file(),
+        "the daemon left its owner lock behind"
+    );
+    fs::remove_file(&owner_lock)?;
+    fs::create_dir(&owner_lock)?;
+
+    let refused = fixture.online_upgrade(work, Some(reaped_process_pid()?))?;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "predecessor_lock_probe_failed",
+        "{refused}"
+    );
+    assert_eq!(
+        fixture.database_inode()?,
+        inode_before,
+        "an unverifiable lock must leave the predecessor database in place"
+    );
+    assert!(
+        fixture.retained_predecessor_stores()?.is_empty(),
+        "an unverifiable lock must not move predecessor files"
+    );
+    assert!(
+        owner_lock.is_dir(),
+        "the refused swap must not replace the owner lock"
+    );
+    Ok(())
+}
+
+// F-09/F-49: an unreadable swap journal of this database blocks the upgrade
+// and names its own path; another database's corrupt journal in the same
+// directory, which sorts first, does not.
+// req: REP-005, REC-001
+#[test]
+fn f09_f49_corrupt_swap_journal_is_scoped_to_its_database_and_reports_journal_path()
+-> TestResult<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("riffdb-f09-corrupt-swap-journal-")
+        .tempdir()?;
+    let work = temp.path();
+    let mut fixture = OnlineUpgradeFixture::start(work)?;
+    let inode_before = fixture.database_inode()?;
+    let data_dir = work.join("primary/data");
+    let corrupt_stage = |database_file: &str| -> TestResult<PathBuf> {
+        let stage = data_dir.join(format!(
+            ".riffdb-online-upgrade-{database_file}-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+        ));
+        fs::create_dir_all(&stage)?;
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))?;
+        let journal = stage.join("swap-journal.json");
+        write_mode_0600(&journal, b"{not-valid-json")?;
+        Ok(journal)
+    };
+    let other_database_journal = corrupt_stage("aaa.redb")?;
+    let own_journal = corrupt_stage("default.redb")?;
+    let predecessor_pid = fixture
+        .primary
+        .pid()
+        .ok_or_else(|| err("predecessor pid missing"))?;
+
+    let refused = fixture.online_upgrade(work, Some(predecessor_pid))?;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "corrupt_swap_journal",
+        "{refused}"
+    );
+    let reported = refused["error"]["journal_path"].as_str().ok_or_else(|| {
+        err(format!(
+            "corrupt_swap_journal omitted journal_path: {refused}"
+        ))
+    })?;
+    assert_eq!(
+        fs::canonicalize(reported)?,
+        fs::canonicalize(&own_journal)?,
+        "the error must name this database's journal: {refused}"
+    );
+    assert_eq!(fs::read(&own_journal)?, b"{not-valid-json");
+    assert_eq!(fs::read(&other_database_journal)?, b"{not-valid-json");
+    assert_eq!(fixture.database_inode()?, inode_before);
+    assert!(fixture.retained_predecessor_stores()?.is_empty());
+    fixture.assert_daemon_still_serves(work, "corrupt_swap_journal")?;
+    fixture.primary.stop()?;
+    Ok(())
+}

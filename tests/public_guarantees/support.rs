@@ -1543,6 +1543,19 @@ impl McpSession {
         &self.session_id
     }
 
+    /// Posts `tools/list` on this session with `bearer_token` in place of the
+    /// session's own credential and returns the HTTP status.
+    pub(crate) fn list_tools_status_with(&self, bearer_token: &str) -> TestResult<u16> {
+        let body = br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+        Ok(mcp_http_post(self.address, bearer_token, Some(&self.session_id), body)?.status)
+    }
+
+    /// Posts `tools/list` on this session with its own credential and returns
+    /// the HTTP status.
+    pub(crate) fn list_tools_status(&self) -> TestResult<u16> {
+        self.list_tools_status_with(&self.bearer_token)
+    }
+
     pub(crate) fn call_tool(&self, name: &str, arguments: Value) -> TestResult<Value> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -1644,7 +1657,8 @@ impl McpStdioSession {
         self.roundtrip(&req)
     }
 
-    fn roundtrip(&mut self, req: &Value) -> TestResult<Value> {
+    /// Sends one JSON-RPC request line and reads one response line.
+    pub(crate) fn roundtrip(&mut self, req: &Value) -> TestResult<Value> {
         let encoded = serde_json::to_vec(req)?;
         let stdin_ref = self.stdin.as_mut().ok_or("missing riffdb-mcp stdin")?;
         stdin_ref.write_all(&encoded)?;

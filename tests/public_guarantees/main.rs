@@ -9,6 +9,7 @@
 //! MCP Streamable HTTP, `riffdb` CLI JSON, and `StableApplicationClient`
 //! verified-TLS gRPC across composed guarantee boundaries.
 
+mod hosted_mcp_session_failures;
 mod idempotency_group_epochs;
 mod invariant_rejection_boundary;
 mod query_role_auth_agreement;
@@ -137,6 +138,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         rolling_client_rollout::run().await?;
         eprintln!(
             "[public_guarantees] rolling_client_rollout passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "hosted_mcp_session_failures") {
+        let started = Instant::now();
+        hosted_mcp_session_failures::run().await?;
+        eprintln!(
+            "[public_guarantees] hosted_mcp_session_failures passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;

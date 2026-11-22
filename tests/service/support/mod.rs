@@ -886,11 +886,22 @@ impl ServiceHarness {
         request_seed: u8,
         deadline: Instant,
     ) -> (RequestContext, RequestCancellationHandle) {
+        self.context_as(request_seed, deadline, self.policy.principal())
+    }
+
+    /// A request context for `principal`, such as one from
+    /// [`HarnessPolicy::install_second_principal`].
+    pub(crate) fn context_as(
+        &self,
+        request_seed: u8,
+        deadline: Instant,
+        principal: AuthenticatedPrincipal,
+    ) -> (RequestContext, RequestCancellationHandle) {
         let (control, cancellation) = RequestControl::new(deadline);
         (
             RequestContext::new(
                 request_id(request_seed),
-                self.policy.principal(),
+                principal,
                 ServiceIngressKindV1::Grpc,
                 UntrustedInvocationClaims::new(None, None, None, None, None),
                 control,
@@ -2912,6 +2923,11 @@ pub(crate) struct HarnessPolicy {
     park_after_allowed_call: AtomicUsize,
     park_state: Mutex<ParkState>,
     park_changed: Condvar,
+    /// Grant inputs shared by every principal the harness can mint, before the
+    /// first principal's extra permissions.
+    second_principal_template: (PartitionScopeV1, Vec<CapabilityPermissionV1>),
+    /// A second capability, held by another principal, once a test installs it.
+    second_fixture: std::sync::OnceLock<AuthorizationFixture>,
 }
 
 #[derive(Default)]
@@ -3009,6 +3025,7 @@ impl HarnessPolicy {
                 ));
             }
         }
+        let second_principal_template = (partition_scope.clone(), permissions.clone());
         permissions.extend(extra_permissions);
         permissions.push(
             CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::DeployContract)
@@ -3109,7 +3126,59 @@ impl HarnessPolicy {
             park_after_allowed_call: AtomicUsize::new(0),
             park_state: Mutex::new(ParkState::default()),
             park_changed: Condvar::new(),
+            second_principal_template,
+            second_fixture: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Installs a second capability, held by another principal, whose grant is
+    /// the harness base grant plus `extra_permissions`, and returns its
+    /// principal. Requests from it are authorized against its own capability.
+    pub(crate) fn install_second_principal(
+        &self,
+        extra_permissions: Vec<CapabilityPermissionV1>,
+    ) -> AuthenticatedPrincipal {
+        let (partition_scope, mut permissions) = self.second_principal_template.clone();
+        permissions.push(
+            CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::DeployContract)
+                .expect("unparameterized deploy-contract permission"),
+        );
+        permissions.extend(extra_permissions);
+        let grant = CapabilityGrantV1::new(
+            TenantScope::Global,
+            partition_scope,
+            CapabilityPermissionsV1::new(permissions).expect("canonical permissions"),
+            Vec::new(),
+            NonZeroU16::new(100).expect("nonzero row limit"),
+            Vec::new(),
+        )
+        .expect("bounded second-principal grant");
+        let fixture = AuthorizationFixture::new(
+            AuthorizationFixtureConfig::new(
+                database_id(),
+                environment(),
+                ActorId::new("service-harness-second-principal").expect("bounded principal"),
+                ActorKind::Agent,
+                audience(),
+                AuthorizationFixtureTimes::new(
+                    timestamp(BASE_SECONDS),
+                    timestamp(BASE_SECONDS + 1_000),
+                    timestamp(BASE_SECONDS + 10),
+                ),
+                grant,
+            )
+            .with_capability_seed(0x22),
+        )
+        .expect("second-principal authorization fixture");
+        assert!(
+            self.second_fixture.set(fixture).is_ok(),
+            "one second principal per harness"
+        );
+        self.second_fixture
+            .get()
+            .expect("second principal installed")
+            .authenticated_principal()
+            .clone()
     }
 
     pub(crate) fn principal(&self) -> AuthenticatedPrincipal {
@@ -3300,10 +3369,10 @@ impl riffdb_service::CurrentPolicyPort for HarnessPolicy {
             !self.panic_next.swap(false, Ordering::AcqRel),
             "injected current-policy panic"
         );
-        let fixture = if self.use_narrowed_fixture.load(Ordering::Acquire) {
-            &self.narrowed_fixture
-        } else {
-            &self.fixture
+        let fixture = match self.second_fixture.get() {
+            Some(second) if second.authenticated_principal() == principal => second,
+            _ if self.use_narrowed_fixture.load(Ordering::Acquire) => &self.narrowed_fixture,
+            _ => &self.fixture,
         };
         let resolver = fixture.current_capability_resolver();
         let decision = CurrentAuthorizer::new(

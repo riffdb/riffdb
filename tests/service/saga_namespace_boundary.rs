@@ -3,7 +3,7 @@
 //! The `saga:` principal namespace is reserved for compiler-derived delegated
 //! saga actors (`ADR-0378`): a real `riffdbd` refuses to create a capability
 //! named in it, by bootstrap and by ordinary creation, and never authenticates
-//! one that is already stored, on gRPC or on hosted MCP.
+//! one that is already stored, on gRPC, the CLI, hosted MCP, or stdio MCP.
 
 use std::fs;
 use std::num::{NonZeroU16, NonZeroU32};
@@ -34,7 +34,8 @@ use riffdb_types::{
 };
 
 use super::support::{
-    CommitProfile, GRPC_AUDIENCE, McpSession, ServerOptions, TestResult, TestWorkspace, run_cli,
+    CommitProfile, GRPC_AUDIENCE, McpSession, McpStdioSession, ServerOptions, TestResult,
+    TestWorkspace, run_cli,
 };
 
 const ENVIRONMENT: &str = "development";
@@ -264,6 +265,14 @@ async fn creation_refuses_the_saga_namespace() -> TestResult<()> {
     server.shutdown()?;
     let mut server = ws.spawn_server(&server_options())?;
     ws.bootstrap_operator()?;
+    // Control for the stdio MCP negative below: an ordinary principal's
+    // credential gets its tools over the same bridge.
+    let listed = stdio_tools_list(&ws, &ws.operator_credential_path)?;
+    if !listed["result"]["tools"].is_array() {
+        return Err(
+            format!("an ordinary principal must list tools over stdio MCP: {listed}").into(),
+        );
+    }
     let (mut operator, operator_meta) = ws.connect_operator_grpc().await?;
     match operator
         .create_capability(capability_request(SAGA_PRINCIPAL, 0x61)?, &operator_meta)
@@ -402,8 +411,45 @@ async fn stored_saga_namespace_capability_never_authenticates() -> TestResult<()
         }
     }
 
+    stdio_mcp_never_authenticates_a_stored_saga_namespace_capability(&ws, &credential_path)?;
+
     server.shutdown()?;
     Ok(())
+}
+
+/// The stdio MCP bridge presents its configured credential to the daemon over
+/// gRPC on every call. A stored saga-namespace capability gets no tool from
+/// it: MCP has no capability-creation tool to refuse, so the negative is that
+/// the credential never authenticates through this transport either.
+fn stdio_mcp_never_authenticates_a_stored_saga_namespace_capability(
+    ws: &TestWorkspace,
+    credential_path: &Path,
+) -> TestResult<()> {
+    let listed = stdio_tools_list(ws, credential_path)?;
+    // The bridge hides why discovery failed; the ordinary-principal control in
+    // `creation_refuses_the_saga_namespace` lists tools over the same path.
+    if listed.get("result").is_some()
+        || listed["error"]["code"] != -32602
+        || listed["error"]["message"] != "discovery unavailable"
+    {
+        return Err(format!(
+            "a stored saga-namespace capability must get no tool over stdio MCP, got {listed}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// One `tools/list` over a fresh stdio MCP bridge presenting `credential_path`.
+fn stdio_tools_list(ws: &TestWorkspace, credential_path: &Path) -> TestResult<serde_json::Value> {
+    let mut session = McpStdioSession::spawn(ws, credential_path)?;
+    let listed = session.roundtrip(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "tools/list",
+    }))?;
+    drop(session);
+    Ok(listed)
 }
 
 /// `ADR-0378` obligation `saga-namespace-reserved`.

@@ -3416,6 +3416,107 @@ fn f166_discovery_skips_only_badly_named_legacy_tools_and_reports_them_once() {
     });
 }
 
+/// Named-query tools one principal discovers, as `(tool name, source query)`.
+async fn discovered_named_queries(
+    harness: &ServiceHarness,
+    request_seed: u8,
+    principal: riffdb_auth::AuthenticatedPrincipal,
+) -> Vec<(String, String)> {
+    let (context, _cancellation) = harness.context_as(
+        request_seed,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        principal,
+    );
+    let tools = harness
+        .service
+        .discover_command_tools(context, DiscoverCommandToolsRequest::default())
+        .await
+        .expect("a badly named legacy query tool must not fail discovery");
+    let DiscoverCommandToolsResultRef::Page { page, .. } = tools.result() else {
+        panic!("default command discovery must return a full page");
+    };
+    page.items()
+        .iter()
+        .filter_map(|item| match item {
+            riffdb_service::CommandToolDiscoveryItem::NamedQuery(query) => Some((
+                query.name().to_owned(),
+                query.source_query().as_str().to_owned(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+// req: MCP-001, SEC-001
+#[test]
+fn f166_a_second_principal_sees_the_same_legacy_skip_and_its_own_collision_winner() {
+    run_async(async move {
+        let seed = ServiceHarness::operations();
+        let validated = seed.active_validated_bundle();
+        let overlong = overlong_legacy_query_name();
+        // One query whose derived tool name is invalid, and two whose names
+        // collide on `legacy_get_budget`.
+        let module = stored_legacy_budget_module(
+            &validated,
+            "lg",
+            "legacy",
+            // Canonical (bytewise) query order.
+            &[overlong.as_str(), "getBudget", "get_budget"],
+        );
+        let identity = module.identity();
+        let (harness, telemetry) = discovery_harness_recording_telemetry(
+            &validated,
+            module,
+            &["get_budget", overlong.as_str()],
+        );
+        // Another capability, held by another principal, authorized for the
+        // other colliding query and for the badly named one.
+        let named = |name: &str| {
+            riffdb_types::CapabilityPermissionV1::ExecuteNamedQuery(
+                validated.lineage().clone(),
+                identity,
+                riffdb_types::QueryOperationName::new(name).expect("query name"),
+            )
+        };
+        let second = harness
+            .policy
+            .install_second_principal(vec![named("getBudget"), named(overlong.as_str())]);
+        let first = harness.policy.principal();
+        assert_ne!(
+            first, second,
+            "the harness must hold two distinct principals"
+        );
+
+        for request_seed in [0xD1, 0xD3] {
+            // The invalid name is skipped for both alike, although each is
+            // authorized for it; the collision resolves per principal.
+            assert_eq!(
+                discovered_named_queries(&harness, request_seed, first.clone()).await,
+                [("legacy_get_budget".to_owned(), "get_budget".to_owned())]
+            );
+            assert_eq!(
+                discovered_named_queries(&harness, request_seed + 1, second.clone()).await,
+                [("legacy_get_budget".to_owned(), "getBudget".to_owned())]
+            );
+        }
+        assert_eq!(
+            count_events(&telemetry, |event| matches!(
+                event,
+                ServiceTelemetryEvent::LegacyQueryToolsSkipped
+            )),
+            1,
+            "the skip is reported once per module per service instance, whoever discovers it"
+        );
+        assert_eq!(
+            count_events(&telemetry, |event| matches!(
+                event,
+                ServiceTelemetryEvent::InternalIntegrity { .. }
+            )),
+            0
+        );
+    });
+}
+
 // req: MCP-001, SEC-001
 #[test]
 fn f166_discovery_fails_closed_when_a_legacy_module_carries_a_tool_broken_for_another_reason() {
