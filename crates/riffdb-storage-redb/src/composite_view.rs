@@ -1228,12 +1228,6 @@ fn validate_canonical_entry(
             if let Some(value) = value {
                 match riffdb_storage_api::decode_command_audit_locator_v1(value) {
                     Ok(_) => {}
-                    // A catalog fact's envelope is checked by its role
-                    // inspection; its exact bytes by the origin context.
-                    Err(error)
-                        if error.kind()
-                            == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType
-                            && crate::codec::is_catalog_fact_audit_row(value) => {}
                     Err(error)
                         if error.kind()
                             == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
@@ -1924,6 +1918,95 @@ mod tests {
         drop(predecessor);
         drop(surviving);
         assert_eq!(budget.observation().unwrap().owned_bytes, 0);
+    }
+
+    /// ADR-0384 decision 2: a catalog fact is written only by its creation
+    /// recipe, never by a composite mutation. The exact origin row a Fresh V3
+    /// recipe writes is refused as a composite Audit value at any key, and a
+    /// frame carrying it is refused by the operational store this leg creates:
+    /// catalog V2 on the default leg, catalog V3 on the V3 leg.
+    #[test]
+    fn composite_audit_refuses_a_catalog_fact_row_on_every_catalog() {
+        let origin = {
+            let scope = crate::test_path::ScopedDirectory::new("composite-origin-source");
+            let mut source = RedbStore::open(scope.join("db.redb")).expect("open");
+            assert!(matches!(
+                source
+                    .initialize_projection_source_fixture(database_id())
+                    .expect("fresh V3 fixture"),
+                riffdb_storage_api::DatabaseInitializationResult::Installed(_)
+            ));
+            let read = source.shared.database.begin_read().expect("read");
+            let audit = read.open_table(crate::layout::AUDIT).expect("audit");
+            let first = crate::keys::encode_audit_key(AdministrationSequence::first());
+            let row = audit
+                .get(first.as_slice())
+                .expect("get")
+                .expect("origin row");
+            assert!(crate::codec::is_catalog_fact_audit_row(row.value()));
+            row.value().to_vec()
+        };
+
+        let (_path, store, ports) = operational("composite-catalog-fact");
+        {
+            let read = store.shared.database.begin_read().expect("read");
+            let meta = read.open_table(META).expect("meta");
+            let history = meta
+                .get(
+                    riffdb_storage_api::AuthoritativeNamespaceV1::ChangelogHistoryState
+                        .metadata_key()
+                        .expect("history key"),
+                )
+                .expect("get")
+                .expect("history");
+            let history =
+                riffdb_storage_api::proto_codec::decode_changelog_history_state_v3(history.value())
+                    .expect("decode history");
+            assert_eq!(
+                history.value().lineage().catalog_digest(),
+                crate::creation_catalog_digest()
+            );
+        }
+        let head = admin_head(&store);
+        for sequence in [
+            AdministrationSequence::first(),
+            admin(head, 1).expect("next"),
+        ] {
+            let key = crate::keys::encode_audit_key(sequence);
+            assert!(
+                matches!(
+                    validate_canonical_entry(CompositeTableV1::Audit, &key, Some(&origin)),
+                    Err(StorageValueError::InvalidShape)
+                ),
+                "a catalog fact passed composite Audit validation at {sequence:?}"
+            );
+        }
+
+        let mut builder = RedbCompositeViewBuilder::capture(&ports, [0; 32]).expect("capture");
+        let key = crate::keys::encode_audit_key(admin(head, 1).expect("next"));
+        let frame = CompositeFrameV1::new(
+            CompositeFrameKindV1::ServiceAudit,
+            database_id(),
+            None,
+            None,
+            admin(head, 0),
+            admin(head, 1),
+            1,
+            256,
+            [0; 32],
+            [1; 32],
+            vec![
+                CompositeMutationV1::put(
+                    CompositeTableV1::Audit,
+                    key.as_slice(),
+                    origin.as_slice(),
+                )
+                .expect("mutation"),
+            ],
+        )
+        .expect("frame");
+        let refused = builder.apply_composite_frame(&frame).expect_err("refused");
+        assert_eq!(refused.kind(), StorageErrorKind::CorruptData);
     }
 
     #[test]

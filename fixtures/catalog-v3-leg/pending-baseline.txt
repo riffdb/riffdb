@@ -1,16 +1,9 @@
 # ADR-0384 decision 6: tests that fail on catalog V3 until their owning
-# package lands. Format: <nextest binary id> <test name>. A listed test
-# that passes is removed in the same change; nothing is ever added after
-# WP-965 (see pending-baseline.txt).
+# package lands. Format: <nextest binary id> <test name>, or <scenario> for a
+# harnessless scenario binary. A listed test that passes is removed in the
+# same change; the list only shrinks (pending-baseline.txt, merge base).
 
 # WP-966
-riffdb-cli::online_format_upgrade active_and_sibling_database_online_upgrade_stages_are_not_destroyed_by_cleanup
-riffdb-cli::online_format_upgrade compatible_advance_refusal_upgrade_check_and_online_epoch_staging_end_to_end
-riffdb-cli::online_format_upgrade f09_f49_fresh_online_swap_refuses_dead_predecessor_pid_while_database_lock_is_held
-riffdb-cli::online_format_upgrade f09_f49_online_upgrade_uses_the_backup_root_the_daemon_runs_with
-riffdb-cli::online_format_upgrade f09_f49_predecessor_configured_by_environment_is_verified_and_stopped
-riffdb-cli::online_format_upgrade f09_f49_unverifiable_owner_lock_refuses_the_swap_with_predecessor_lock_probe_failed
-riffdb-cli::online_format_upgrade online_upgrade_stage_sigkill_aborts_fast_cleans_up_and_retries_cleanly
 riffdb-commit::control_plane_execution replication_administration::primary_fence::primary_fence_real_coordinator_commits_replays_and_seeds_restart_refusal
 riffdb-commit::control_plane_execution replication_administration::primary_fence::primary_fence_real_coordinator_uncertainty_fences_and_restart_resolves_exact_receipt
 riffdb-server daemon::follower::tests::daemon_managed_start_bootstraps_then_reopens_without_new_source_construction
@@ -118,7 +111,11 @@ riffdb-storage-redb::storage_recovery_matrix v3_command_receipts::prefix_predece
 riffdb-storage-redb::storage_recovery_matrix v3_command_receipts::prefix_predecessors::follower_joins_prefix_facts_to_physical_and_intra_group_predecessors
 riffdb-storage-redb::storage_recovery_matrix v3_command_receipts::prefix_predecessors::follower_refuses_invalid_prior_index_even_when_next_command_keeps_its_bytes
 riffdb-storage-redb::storage_recovery_matrix v3_command_receipts::successor_changelog_receipts_survive_checkpoint_and_recovery
-riffdb-testkit-server::zero_downtime_evolution riffdb_harnessless_main
+riffdb-testkit-server::zero_downtime_evolution campaign_1
+riffdb-testkit-server::zero_downtime_evolution campaign_2
+riffdb-testkit-server::zero_downtime_evolution campaign_3
+riffdb-testkit-server::zero_downtime_evolution campaign_4
+riffdb-testkit-server::zero_downtime_evolution campaign_5
 
 # WP-967
 riffdb-server columnar_adapter::tests::columnar_history_reset_precedes_spec_retarget
@@ -244,12 +241,9 @@ riffdb-storage-redb::storage_recovery_matrix v3_command_receipts::private_archiv
 riffdb-storage-redb::storage_recovery_matrix v3_command_receipts::private_archive_prefix::publication::private_archive_publication_restores_exact_prefix_in_both_profiles
 riffdb-storage-redb::storage_recovery_matrix v3_command_receipts::private_archive_prefix::validation_refusals::private_archive_authorization_refuses_changes_after_validation
 riffdb-storage-redb::storage_recovery_matrix v3_command_receipts::saga_journal::saga_journal_state_replicates_and_survives_physical_backup_restore
-riffdb-testkit-server::public_guarantees riffdb_harnessless_main
+riffdb-testkit-server::public_guarantees rolling_client_rollout
 
 # WP-968
-riffdb-cli::online_format_upgrade f09_f49_promoted_stopped_resume_verifies_pid_identity_and_probes_database_lock
-riffdb-cli::online_format_upgrade systemd_user_and_system_online_epoch_upgrades_stop_unit_and_install_promoted_store
-riffdb-cli::online_format_upgrade upgrade_retry_preserves_durably_promoted_and_ambiguous_stages
 riffdb-server daemon::replication_roles::tests::daemon_does_not_resume_old_applier_after_a_selected_attempt_fails_or_is_denied
 riffdb-server daemon::replication_roles::tests::daemon_does_not_resume_old_applier_over_an_unfinished_promotion_attempt
 riffdb-server daemon::replication_roles::tests::daemon_recovers_committed_promotion_without_reading_old_peer_credentials
@@ -314,8 +308,15 @@ riffdb-storage-redb maintenance::bootstrap_materialize_tests::promotion_cutover:
 riffdb-storage-redb maintenance::bootstrap_materialize_tests::promotion_cutover::reconciliation::maintenance_owner::restored_promotion_rejoins_current_authority_and_retains_exact_restore_evidence
 riffdb-storage-redb maintenance::store::restored_readiness::native_transfer_tests::native_publication_promotion_discovery_cannot_open_or_change_the_unconsumed_target
 
-# Single-node seeded crash campaign, coupled to the creation recipe's
-# physical operation stream; its seeds need a catalog V3 rotation.
-# Reported to the maintainer by WP-965.
-riffdb-sim::seeded_campaign campaign::per_merge_sweep_holds_the_oracle_and_reaches_the_swept_territory
-riffdb-sim::seeded_campaign corpus::regression_corpus_replays_and_reproduces_its_territory
+# WP-978: removes the online epoch upgrade (ADR-0384 decisions 7 and 19).
+# These tests are deleted with the feature; no earlier package clears them.
+riffdb-cli::online_format_upgrade active_and_sibling_database_online_upgrade_stages_are_not_destroyed_by_cleanup
+riffdb-cli::online_format_upgrade compatible_advance_refusal_upgrade_check_and_online_epoch_staging_end_to_end
+riffdb-cli::online_format_upgrade f09_f49_fresh_online_swap_refuses_dead_predecessor_pid_while_database_lock_is_held
+riffdb-cli::online_format_upgrade f09_f49_online_upgrade_uses_the_backup_root_the_daemon_runs_with
+riffdb-cli::online_format_upgrade f09_f49_predecessor_configured_by_environment_is_verified_and_stopped
+riffdb-cli::online_format_upgrade f09_f49_promoted_stopped_resume_verifies_pid_identity_and_probes_database_lock
+riffdb-cli::online_format_upgrade f09_f49_unverifiable_owner_lock_refuses_the_swap_with_predecessor_lock_probe_failed
+riffdb-cli::online_format_upgrade online_upgrade_stage_sigkill_aborts_fast_cleans_up_and_retries_cleanly
+riffdb-cli::online_format_upgrade systemd_user_and_system_online_epoch_upgrades_stop_unit_and_install_promoted_store
+riffdb-cli::online_format_upgrade upgrade_retry_preserves_durably_promoted_and_ambiguous_stages

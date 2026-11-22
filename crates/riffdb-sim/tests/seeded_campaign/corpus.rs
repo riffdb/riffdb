@@ -1142,11 +1142,12 @@ const TERRITORY_WITNESS_SCAN: u64 = 4_096;
 /// than schedule luck; the bar every receipt in the corpus records.
 const TERRITORY_WITNESS_RERUNS: u32 = 12;
 
-/// The corpus's territory-witness rule, shared with the successor scout: the
-/// first seed at or above `from` whose campaign completes its whole plan,
-/// reproduces every expectation of `entry`, leaves every expectation `entry`
-/// retires unreached, and repeats its full report identically
-/// [`TERRITORY_WITNESS_RERUNS`] times.
+/// The corpus's territory-witness rule: the first seed at or above `from`
+/// whose campaign completes its whole plan, reproduces every expectation of
+/// `entry`, leaves every expectation `entry` retires unreached, and repeats
+/// its full report identically [`TERRITORY_WITNESS_RERUNS`] times. It applies
+/// the bar `wp725_scout_successor_witnesses` applies to its candidates, and
+/// adds the retirement check, which that scout does not make.
 fn select_territory_witness(entry: &CorpusEntry, from: u64) -> Option<(u64, CampaignReport)> {
     let CorpusOutcome::Completes(expectations) = entry.outcome else {
         panic!(

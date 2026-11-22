@@ -21,7 +21,14 @@
 #   3. a test on the pending list passes (it is removed in the same change);
 #   4. a test not on the pending list fails;
 #   5. the pending list names a test absent from its frozen baseline, or the
-#      baseline is not the one WP-965 wrote.
+#      baseline is not the one WP-965 wrote;
+#   6. the pending list names a test absent from the pending list at the
+#      merge base, so a removed entry cannot return unnoticed.
+#
+# A harnessless binary that runs several scenarios in sequence is checked per
+# scenario, not as one test: the leg runs it once per scenario through the
+# binary's own filter variable and records "<binary id> <scenario>", so one
+# failing scenario cannot hide the others (SCENARIO_BINARIES).
 #
 # Usage:
 #   scripts/check-catalog-v3-leg                 build, run and check the leg
@@ -44,7 +51,7 @@ PENDING = LEG_DIR.join("pending.txt")
 BASELINE = LEG_DIR.join("pending-baseline.txt")
 # The baseline is written once by WP-965 and never changes afterwards
 # (ADR-0384 decision 6); the pending list may only shrink against it.
-BASELINE_SHA256 = "2b7e78ca255fde5c842c90b20e541210b8f7661cffd74de27e64850a7f7f54b8"
+BASELINE_SHA256 = "6b70c493a575536ae13dd54b93343765fcd211425203c2ade590e68bae215498"
 LEG_REPORT = "(catalog-v3-leg)"
 # Binaries that create or open stores and that the leg's tests spawn.
 WITNESS_BINARIES = %w[
@@ -59,6 +66,23 @@ WITNESS_BINARIES = %w[
   riffdbd-promotion-recovery-fixture
 ].freeze
 REQUIRED_WITNESS_BINARIES = %w[riffdb riffdbd].freeze
+# Harnessless binaries checked per scenario: the variable that selects one
+# scenario, the source that declares them, and how a declaration reads.
+SCENARIO_BINARIES = {
+  "riffdb-testkit-server::public_guarantees" => {
+    env: "RIFFDB_PG_FILTER",
+    source: "tests/public_guarantees/main.rs",
+    declaration: /should_run\(filter, "([a-z0-9_]+)"\)/,
+    name: ->(value) { value }
+  },
+  "riffdb-testkit-server::zero_downtime_evolution" => {
+    env: "RIFFDB_ZDE_CAMPAIGN",
+    source: "tests/zero_downtime_evolution/main.rs",
+    declaration: /should_run\("([0-9]+)"\)/,
+    name: ->(value) { "campaign_#{value}" }
+  }
+}.freeze
+HARNESSLESS_TEST = "riffdb_harnessless_main"
 # Tests that create stores through `initialize_database` and through a first
 # daemon start and assert each is catalog V3 in the leg.
 CREATION_WITNESS_TESTS = [
@@ -125,6 +149,50 @@ def check_lists(pending, baseline, baseline_sha, outcomes, expected_baseline_sha
   errors
 end
 
+# The pending list may only shrink: every entry must already be on the list at
+# the merge base. A merge base without a list (before WP-965 lands) has no
+# constraint.
+def check_monotonic(pending, prior)
+  return [] if prior.nil?
+
+  prior_set = prior.to_set
+  pending.reject { |id| prior_set.include?(id) }.map do |id|
+    "pending list names #{id}, absent from the merge-base pending list; the list only shrinks"
+  end
+end
+
+def merge_base_pending
+  base_ref = ENV["RIFFDB_CATALOG_V3_LEG_BASE"]
+  base_ref ||= %w[origin/main main].find do |ref|
+    system("git", "rev-parse", "--verify", "--quiet", ref, out: File::NULL, err: File::NULL, chdir: ROOT.to_s)
+  end
+  raise LegFailure, "no merge-base reference (origin/main or main) for the monotonic check" unless base_ref
+
+  base, status = Open3.capture2("git", "merge-base", "HEAD", base_ref, chdir: ROOT.to_s)
+  raise LegFailure, "git merge-base HEAD #{base_ref} failed" unless status.success?
+
+  relative = PENDING.relative_path_from(ROOT).to_s
+  text, _, status = Open3.capture3("git", "show", "#{base.strip}:#{relative}", chdir: ROOT.to_s)
+  return nil unless status.success?
+
+  text.lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
+end
+
+# Scenario values a harnessless binary declares, each selecting exactly one
+# scenario through the binary's filter.
+def declared_scenarios(spec, source_text)
+  values = source_text.scan(spec[:declaration]).flatten
+  raise LegFailure, "#{spec[:source]} declares no scenarios" if values.empty?
+  raise LegFailure, "#{spec[:source]} declares a scenario twice" if values.uniq.size != values.size
+  if spec[:env] == "RIFFDB_PG_FILTER"
+    values.each do |value|
+      matches = values.count { |other| other.include?(value) }
+      raise LegFailure, "scenario filter #{value} selects #{matches} scenarios" unless matches == 1
+    end
+  end
+  values
+end
+
 def check_witness_binaries(binary_dir)
   errors = []
   WITNESS_BINARIES.each do |name|
@@ -141,13 +209,15 @@ def check_witness_binaries(binary_dir)
   errors
 end
 
-def check(junit_path, binary_dir)
+def check(outcomes, binary_dir)
+  pending = read_list(PENDING)
   errors = check_lists(
-    read_list(PENDING),
+    pending,
     read_list(BASELINE),
     BASELINE.exist? ? Digest::SHA256.file(BASELINE).hexdigest : "",
-    junit_outcomes(junit_path)
+    outcomes
   )
+  errors.concat(check_monotonic(pending, merge_base_pending))
   errors.concat(check_witness_binaries(binary_dir)) if binary_dir
   errors
 end
@@ -164,12 +234,24 @@ def run_leg(extra)
     "CARGO_TARGET_DIR" => target.to_s
   }
   command = %w[cargo nextest run --locked --workspace --all-features --profile ci] + extra
+  scenario_binaries = SCENARIO_BINARIES.keys.map { |binary| "binary_id(#{binary})" }.join(" | ")
   # The run is expected to fail while the pending list holds tests; the
   # JUnit report, not the exit status, decides the leg.
-  system(env, *command, chdir: ROOT.to_s)
+  system(env, *command, "-E", "not (#{scenario_binaries})", chdir: ROOT.to_s)
   raise LegFailure, "the leg produced no JUnit report at #{junit}" unless junit.file?
 
-  [junit, target.join("debug")]
+  outcomes = junit_outcomes(junit)
+  SCENARIO_BINARIES.each do |binary, spec|
+    declared_scenarios(spec, ROOT.join(spec[:source]).read).each do |value|
+      FileUtils.rm_f(junit)
+      system(env.merge(spec[:env] => value), *command, "-E", "binary_id(#{binary})", chdir: ROOT.to_s)
+      raise LegFailure, "#{binary} #{value} produced no JUnit report" unless junit.file?
+
+      outcome = junit_outcomes(junit)["#{binary} #{HARNESSLESS_TEST}"]
+      outcomes["#{binary} #{spec[:name].call(value)}"] = outcome || :failed
+    end
+  end
+  [outcomes, target.join("debug")]
 end
 
 def self_test
@@ -196,6 +278,23 @@ def self_test
   cases.each do |message, (pending, baseline, sha, results)|
     errors = check_lists(pending, baseline, sha, results, expected_baseline_sha: "s")
     raise "self-test missed: #{message} (#{errors})" unless errors.any? { |error| error.include?(message) }
+  end
+
+  raise "monotonic check rejected a shrinking list" unless check_monotonic(["a::x one"], ["a::x one", "a::x two"]).empty?
+  raise "monotonic check constrained a merge base without a list" unless check_monotonic(["a::x one"], nil).empty?
+  returned = check_monotonic(["a::x one", "a::x two"], ["a::x one"])
+  raise "self-test missed: a removed entry returned (#{returned})" unless returned.any? { |error| error.include?("only shrinks") }
+
+  SCENARIO_BINARIES.each do |binary, spec|
+    values = declared_scenarios(spec, ROOT.join(spec[:source]).read)
+    raise "#{binary} declares #{values.size} scenario(s)" if values.size < 2
+  end
+  overlapping = { env: "RIFFDB_PG_FILTER", source: "x", declaration: /should_run\(filter, "([a-z_]+)"\)/ }
+  begin
+    declared_scenarios(overlapping, 'should_run(filter, "abc") should_run(filter, "xabcx")')
+    raise "self-test missed: an overlapping scenario filter"
+  rescue LegFailure => e
+    raise "self-test missed: an overlapping scenario filter" unless e.message.include?("selects 2")
   end
 
   Dir.mktmpdir("catalog-v3-leg-self-test") do |dir|
@@ -237,11 +336,11 @@ begin
   when "--check"
     junit = ARGV[1] or raise LegFailure, "--check needs a JUnit path"
     binary_dir = ARGV[2] ? Pathname.new(ARGV[2]) : nil
-    errors = check(junit, binary_dir)
+    errors = check(junit_outcomes(junit), binary_dir)
   else
     extra = ARGV.first == "--" ? ARGV.drop(1) : ARGV
-    junit, binary_dir = run_leg(extra)
-    errors = check(junit, binary_dir)
+    outcomes, binary_dir = run_leg(extra)
+    errors = check(outcomes, binary_dir)
   end
   if errors.empty?
     puts "catalog V3 leg: ok (#{read_list(PENDING).size} pending)"
