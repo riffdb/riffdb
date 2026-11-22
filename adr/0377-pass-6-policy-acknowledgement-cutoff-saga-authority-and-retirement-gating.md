@@ -1,11 +1,11 @@
 ---
 adr: "0377"
 title: Pass 6 Policy Acknowledgement Cutoff Saga Authority And Retirement Gating
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0376]
 amends: [ADR-0376]
 supersedes: []
