@@ -1,0 +1,5 @@
+# riffdb.structural-validation-vectors/v1
+# Captured from a real riffdbd by tests/grpc/structural_validation.rs (ADR-0391).
+# Regenerate with RIFFDB_UPDATE_STRUCTURAL_VALIDATION_VECTORS=1; never hand-edit.
+sentinel	5249464644422d5356452d53454e54494e454c2d633066666565
+validation_details	0801121176616c69646174696f6e5f6661696c65641a19726571756573742076616c69646174696f6e206661696c656420012a040a020803
