@@ -38063,8 +38063,11 @@ work_packages:
     4.3 and 4.7, and answer U3.
     Bind coordinator admission and release to leadership, the node's own
     designation and the data lease; make the epoch the term; fence frames and
-    acknowledgements by the persisted vote under the report lock; build the
-    sealed frontier designation ranked by (last-frame epoch, sequence) with
+    acknowledgements by the persisted vote under the report lock, and fence
+    the primary's own admission and release by its vote cell read after
+    durability; build the
+    sealed frontier designation ranked by the (epoch, sequence) of the last
+    durable received frame with
     leadership transfer; close admission before any transfer or vote request;
     credit the lease from quorum-acknowledged heartbeat send time converted to
     CLOCK_BOOTTIME; remove the custom election, epoch vote, certificate, voter
@@ -38090,7 +38093,8 @@ work_packages:
   - proto/**
   deliverables:
   - "Real-daemon tests at three voters (the primary included) plus a learner: `two_of_three_voters_designate_a_new_primary_after_the_primary_dies` (the learner re-attaches), `a_stale_lineage_voter_is_never_designated_over_quorum_acknowledged_commits` (a survivor holds a longer older-epoch suffix) and `three_live_voters_keep_a_writing_primary_leased`, RED on the unpatched tree and GREEN after, each with a zero-lost-quorum-commit assertion. `a_sole_voter_elects_itself_after_its_primary_dies` has no majority after primary loss under Raft; it is replaced by the first and its tags move."
-  - An explored-schedule model in `riffdb-sim` (seeded network, pauses, kills, leadership transfers, membership phases, suffix truncations and clock rates within the bound; Shuttle where task interleavings matter, including the acknowledgement and report lock) checking one writer per epoch, no overlapping writers in real time, lineage ranking, and that every designee holds, and no truncation removes, any quorum-acknowledged commit.
+  - A deterministic test that a primary stepped down to a higher vote, with its authority cell still open, releases nothing durable after the vote reaches its cell, under clock-rate error beyond the bound.
+  - An explored-schedule model in `riffdb-sim` (seeded network, pauses, kills, leadership transfers, membership phases with the barrier, policy changes, suffix truncations, and clock rates within and beyond the bound; Shuttle where task interleavings matter, including the acknowledgement and report lock) checking one writer per epoch, no overlapping writers in real time, lineage ranking, and that every designee holds, and no truncation removes, any quorum-acknowledged commit.
   - Real-daemon tests that a release after lease expiry returns `OutcomeUnknown`, that a member refuses frames and acknowledgements of an epoch below its vote, and that changelog acknowledgement latency never fences a leased primary.
   - Removal of `QuorumFenceCertificateV1`, `RequestReplicationEpochVote`, the voter exclusion, `promised-epoch.v1` handling and `PrimaryQuorumLeaseTracker`, with their tags moved to the replacing tests.
   - PERF-008 interactive and write-only runs without a control plane within the ADR-0171 stability rule of the pre-change build, and a test that such a deployment has no control store or Raft task.
@@ -38116,8 +38120,10 @@ work_packages:
   tier: guarantee
   depends_on: [WP-983]
   objective: Implement ADR-0387 decisions 8, 10, 11 (identity), 12 and 14 and
-    annex 4.4 to 4.6, answering U5, U6 and U9 first. Explicit membership phases
-    with the voter-drop barrier through `riffdb cluster`, learners for
+    annex 4.4 to 4.6 and 4.8, answering U5, U6 and U9 first. Explicit
+    membership phases, with new voters staged as learners and the voter-drop
+    barrier counting both configurations, through `riffdb cluster`; the
+    replicated policy and `cluster policy`; learners for
     asynchronous followers, registration and retirement gating, node identity
     and the join marker with restore refusal, automatic re-attachment of prefix
     followers including across a Fork, automatic suffix truncation with its
@@ -38145,7 +38151,7 @@ work_packages:
   - release/RELEASE_NOTES.md
   deliverables:
   - "`riffdb cluster init|status|member add|promote|remove|replace|switchover|promote` over administrative gRPC, with typed refusals for intersection-breaking changes, removal of the designated primary, and promotion that could lose a quorum-acknowledged commit."
-  - Real-daemon tests that a three-voter cluster replaces a dead voter and then survives a second primary loss; that removing a voter waits for the new configuration to cover the highest quorum-acknowledged sequence; that followers re-attach without operator action; that under quorum acknowledgement the deposed primary truncates its suffix after a durable receipt naming the range and digests, including after a kill at each truncation step; that under local acknowledgement a diverged node is refused and rejoins only by `riffdb follower rebootstrap` with an accepted-loss receipt; and that a member with a lost control store refuses to start and a member's restore is refused.
+  - Real-daemon tests that a three-voter cluster replaces a dead voter and then survives a second primary loss; that removing a voter waits for the new configuration to cover the barrier target while releases during the barrier count both configurations; that a node whose acknowledgement configuration disagrees with the replicated policy refuses start; that a suffix of an epoch designated under local acknowledgement is never truncated automatically; that followers re-attach without operator action; that under quorum acknowledgement the deposed primary truncates its suffix after a durable receipt naming the range and digests, including after a kill at each truncation step; that under local acknowledgement a diverged node is refused and rejoins only by `riffdb follower rebootstrap` with an accepted-loss receipt; and that a member with a lost control store refuses to start and a member's restore is refused.
   - Configuration refusing `voters`, automatic failover without a control plane and quorum acknowledgement, and an out-of-range clock bound; Helm values for the control plane.
   - "Handbook: follower administration, configuration and a cluster page reachable from `docs/SUMMARY.md`; `docs/VISION.md`'s replication sentence; the release-note entry."
   acceptance_commands:
