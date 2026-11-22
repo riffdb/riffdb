@@ -36503,6 +36503,15 @@ work_packages:
   - A reverse index can be read under an unchecked partition route.
 
 - id: WP-948
+  closure:
+    status: superseded
+    evidence: adr/0387-raft-control-plane-for-leadership-membership-and-fencing.md
+    decision: ADR-0366 is superseded by ADR-0387, accepted by the maintainer on
+      2026-11-22. The static voter set this package checked is replaced by Raft
+      membership; the daemon's existing refusal of non-intersecting or ambiguous
+      quorum configuration stays on main, and lease, commit acknowledgement and
+      membership move to WP-980 to WP-985 and WP-987, with REP-011 carried by
+      WP-984.
   name: Lease and commit quorum intersection
   tier: guarantee
   depends_on: []
