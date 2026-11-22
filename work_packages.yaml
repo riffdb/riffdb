@@ -38304,3 +38304,46 @@ work_packages:
   human_review_triggers:
   - A detected rollback can be overridden without removing the member.
   - Detection requires a second volume or a non-local service.
+- id: WP-988
+  name: Serve maintenance and migration status reads from a lock-free receipt reader
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0389 decisions 1 to 5. Add MaintenanceReceiptReader,
+    route GetMaintenanceOperation, GetContractMigrationOperation lineage and
+    observation, and the installation receipt reader through it without taking
+    the maintenance slot or the online receipt lock, and remove the ADR-0373
+    decision 6 observation cache. Decision 6 keeps every writer unchanged.
+  requirements: [MIG-018]
+  required_adrs: [ADR-0389, ADR-0373, ADR-0352]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0389-maintenance-status-reads-never-contend-with-maintenance-custody.md
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-server/**
+  - crates/riffdb-testkit-server/**
+  - tests/**
+  - docs/backup-restore.md
+  - docs/contracts/MIGRATIONS.md
+  deliverables:
+  - MaintenanceReceiptReader in riffdb-storage-redb with path-guarded, open-once, bounded, lock-free reads of every receipt kind and migration artifact.
+  - observe_receipt, resolve_contract_migration_lineage, observe_contract_migration, and InstallationMigrationReceiptReader reading only through it, with the observation cache and the try_write in observe_receipt removed.
+  - Test-fixture barriers that hold an online backup inside its artifact build and a promotion inside its cutover.
+  - The five obligation tests of ADR-0389 at the public boundary.
+  - Handbook text in docs/backup-restore.md and docs/contracts/MIGRATIONS.md stating that status reads answer during long maintenance and promotion.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-988
+  - ./scripts/check-adr-obligations
+  - ./scripts/handbook check
+  - ./scripts/ci-all
+  exit_gate: A status read during an online backup and one during the promotion
+    cutover both return the published phase at the public boundary, no status
+    path acquires the maintenance slot or the receipt lock, and full verification passes.
+  standing_design_tests:
+    interface_safety: No request gains a field and no error kind or retry hint is added; StorageUnavailable from a status read means a real I/O failure, never contention.
+    scale: Each status read is constant, bounded file I/O, independent of database size and of how long a writer holds the slot.
+  human_review_triggers:
+  - A status read acquires the maintenance slot, the online receipt lock, or any lock a maintenance writer holds.
+  - A status read can report an unpublished receipt or a phase earlier than one it already reported on the same node.
+  - Any writer's hold of the maintenance slot or the exclusion between maintenance custody holders changes.
