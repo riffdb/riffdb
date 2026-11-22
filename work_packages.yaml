@@ -36777,11 +36777,14 @@ work_packages:
 - id: WP-954
   name: Saga compensation under the capability pinned per step, and operator abandon
   tier: guarantee
-  depends_on: [WP-951, WP-956]
-  objective: Implement ADR-0381. Pin the authorising capability on each ledger
-    entry in the V2 saga row (decisions 1, 2, 11), authorise compensation against
-    it (3 to 6, 10), define stuck states, cancel, resume, and abandon (7 to 9),
-    and convert existing sagas offline (12, 13).
+  depends_on: [WP-951, WP-956, WP-965]
+  objective: Implement ADR-0381 on catalog V3 stores only. Pin the authorising
+    capability on each ledger entry in the V2 saga row (decisions 1, 2, 11),
+    authorise compensation against it (3 to 6, 10), define stuck states, cancel,
+    resume, and abandon (7 to 9), and provide the saga conversion that
+    ADR-0384's 0.3.0 conversion runs after the cut (12, 13). A catalog V2 store
+    keeps today's saga behaviour; no writer advance and no V2 saga conversion
+    is built.
   requirements: [SEC-001, WF-005, WF-013, REC-001, TXN-042]
   required_adrs: [ADR-0381, ADR-0378]
   allowed_paths:
@@ -36801,7 +36804,7 @@ work_packages:
   - SagaCompensationAuthority, authorize_saga_compensation, and the post-evaluation twin.
   - Cancel without rebinding, resume during compensation, and the no-handler park with its RED test.
   - AbandonSaga on the administration gRPC surface and CLI, audited.
-  - Offline saga conversion covering rows, the saga log, and journal saga frames, registered on the riffdbd --convert-storage host of WP-956, folding journal saga frames and the saga log during preparation before the journal is removed.
+  - Offline saga conversion covering rows, the saga log, and journal saga frames, registered on the riffdbd --convert-storage host of WP-956, folding journal saga frames and the saga log during preparation before the journal is removed and committing only after ADR-0384's cut.
   - Capability immutability test, SPEC.md requirement WF-015, handbook and release-note entries.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-954
@@ -36868,11 +36871,12 @@ work_packages:
   objective: Implement ADR-0379 decision 12's host as riffdbd --convert-storage
     <ALIAS> [start args], reusing the daemon's configuration resolution and
     validation inputs under the same exclusive maintenance owner and lock. It
-    decides every refusal before any marker change, runs registered idempotent
-    conversions with preparation (recovery, stub hydration, journal removal)
-    before the marker step and commits after it, and on main advances epoch-2
-    stores from writer 2 to 3 for the saga-row conversion of ADR-0381. Shared
-    prerequisite of WP-952, WP-954 and ADR-0384's conversion.
+    decides every refusal before any marker change and runs registered
+    idempotent conversions, each split into a preparation phase before the
+    marker step and commits after it. It registers no production conversion
+    and changes no marker of its own; ADR-0384's conversion (WP-969, WP-976)
+    is its first and only production use, and main never gains a writer 3.
+    Shared prerequisite of WP-952, WP-954 and ADR-0384's conversion.
   requirements: [REC-001, REC-004, STO-012]
   required_adrs: [ADR-0379]
   allowed_paths:
@@ -36886,20 +36890,19 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - riffdbd --convert-storage with its conversion registry, fixed order, and preparation before the marker step.
+  - riffdbd --convert-storage with its conversion registry, fixed order, and the preparation and commit phases.
   - Validation inputs built from server.toml as the daemon builds them, under the exclusive maintenance owner.
-  - Format writer 3 for the saga-row conversion, with refusals decided before any marker change and a refused store left byte-identical.
-  - Process-crash tests of the host around each conversion and the marker advance; handbook and release notes.
+  - Refusals decided before any marker change and a refused store left byte-identical, proved with a fixture conversion under test-fixtures.
+  - Process-crash tests of the host around each phase of the fixture conversion.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-956
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/check-version-topology
   - ./scripts/ci-all
-  exit_gate: A writer-2 store is converted by one run of the host with no
-    registered conversion failing and then opens; a refused run changes no byte;
-    a crash at any point leaves it convertible or converted and openable by the
-    earlier binary until the marker step.
+  exit_gate: The host refuses a live or foreign store, a refused run changes no
+    byte, and a fixture conversion is idempotent across a process cut in each
+    phase; no production store's marker or rows change.
   standing_design_tests:
     interface_safety: The host cannot run against a live store, skip a
       conversion, change the marker before every conversion has prepared, or
@@ -37762,7 +37765,7 @@ work_packages:
   name: Conversion markers, conversions, the cut and the post-cut retirement
   tier: guarantee
   depends_on: [WP-969, WP-952]
-  objective: "Implement ADR-0384 decisions 10 (iv) to (vi), 11 and 14. Probe first that no post-cut reader (outcome lookup, export, consumers, point-in-time recovery) needs a pre-cut history row and whether full V3 validation accepts rows below the anchor; stop and report if the first fails. Then the marker steps after every preparation and before any conversion commit (v1 fence marker first, then the v2 marker at epoch 2, writer 4, minimum reader 4), marker restore on failure before the first commit, the saga-row conversion on epoch-1 stores, the one cut commit with the V2ToV3 fact and removal of validated Retired registrations, the post-cut promotion retirement under attribution 36, validation at and above the anchor, the rerun over every intermediate inventory, and the complete dry run."
+  objective: "Implement ADR-0384 decisions 10 (iv) to (vi), 11 and 14. Probe first that no post-cut reader (outcome lookup, export, consumers, point-in-time recovery) needs a pre-cut history row and whether full V3 validation accepts rows below the anchor; stop and report if the first fails. Then the marker steps after every preparation and before any conversion commit (v1 fence marker first, then the v2 marker at epoch 2, writer 4, minimum reader 4), marker restore on failure before the first commit, the one cut commit with the V2ToV3 fact and removal of validated Retired registrations, the saga-row conversion after the cut, the post-cut promotion retirement under attribution 36, validation at and above the anchor, the rerun over every intermediate inventory, and the complete dry run."
   requirements: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37780,7 +37783,7 @@ work_packages:
   deliverables:
   - Probe report for the two premises, recorded in the inventory page.
   - The ordered marker steps, the v1 fence marker vector, and marker restore before the first commit, with process cuts at each file edge.
-  - The saga-row conversion on epoch-1 stores, the cut transaction with its frozen V2ToV3 vector, and the post-cut retirement deriving the control row from the cut fact.
+  - The cut transaction with its frozen V2ToV3 vector, the saga-row conversion after the cut, and the post-cut retirement deriving the control row from the cut fact.
   - Process cuts at every edge from the first marker write to the post-cut validation, each refused by both pinned binaries and completed by a rerun.
   - The dry run extended to stage the cut and the retirement.
   acceptance_commands:
