@@ -36733,12 +36733,12 @@ work_packages:
   name: Cutover compose and commit, prepared marker, and proposal encodings
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0380 decisions 7, 9 (the prepared-cutover rank type and
-    its comparison), and 18 in storage and types. Split cutover finalization into a
-    compose that aborts and a single-transaction commit on source and follower
+  objective: Implement ADR-0380 decisions 7 and 18 in storage and types. Split
+    cutover finalization into a compose that aborts and a single-transaction commit on source and follower
     stages, and add receipt format 2 with its sidecar, the prepared marker, sync
     event format 2, and the held-cutover fence evidence with frozen vectors. No
-    epoch-vote or certificate revision is added; ADR-0387 removes both.
+    epoch-vote or certificate revision is added (ADR-0387 removes both), and the
+    prepared-cutover rank belongs to ADR-0387's frontier report (WP-982).
     This package adds codecs and storage paths only and changes no behaviour; its
     follower-stage proof needs a storage-level follower stage harness, which does
     not exist yet and which this package creates. Both obligations are proven
@@ -36759,7 +36759,7 @@ work_packages:
   deliverables:
   - Compose and commit of the cutover on a source stage and a follower stage.
   - Receipt format 2, proposal sidecar with audit intents, prepared marker, stage-format sidecar.
-  - Sync event format 2, the prepared-cutover rank type and comparison, and fence evidence V2 with frozen vectors.
+  - Sync event format 2 and fence evidence V2 with frozen vectors.
   - A storage-level follower stage harness for the commit proof.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-953
@@ -37030,7 +37030,7 @@ work_packages:
   tier: guarantee
   depends_on: [WP-958, WP-984]
   objective: Implement ADR-0380 decisions 1 (control-plane counting sets), 8, 9
-    (the prepared rank in ADR-0387's frontier report and designation), 13
+    (setting ADR-0387's prepared-cutover rank from the marker and sidecar), 13
     through 15, and 16 (follower). Follower readiness, trial apply, marker under
     the report lock, typed prepare refusal, held notice and swap; per-configuration
     counting and the membership and designation races; the silent node at an
@@ -37052,7 +37052,7 @@ work_packages:
   - release/**
   deliverables:
   - Follower readiness lifetime, trial apply, prepared marker, prepare refusal, held notice, swap, and restart rules.
-  - Prepared rank in the frontier report, designation, transfer choice and designee check; per-configuration counting.
+  - The prepared rank set from the marker and the primary's sidecar in ADR-0387's frontier report; per-configuration counting.
   - Membership commands that withdraw or wait during a proposal, and a prepared designee that commits C before designating.
   - Promotion from a prepared marker and the new-epoch hold that counts markers.
   - Fence evidence V2, the accepted-loss flag, receipt, audit, and log reporting.
