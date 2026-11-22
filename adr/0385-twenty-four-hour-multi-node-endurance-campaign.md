@@ -14,31 +14,7 @@ packages: [WP-971, WP-972, WP-973, WP-974, WP-975]
 # One entry per deferred obligation. `proof` is a test function name or a
 # scripts/<name>; ./scripts/check-adr-obligations requires it to exist as a
 # definition once the owning package is complete.
-obligations:
-  - id: validator-rejects-every-failure-class
-    description: The receipt validator self-test rejects every class decisions 9, 17, and 18 name, including a missing catalog ID, an unwitnessed scenario, an oracle violation inside a host-invalid window, and an unregistered attempt.
-    package: WP-971
-    proof: multi_node_endurance_validator_rejects_every_failure_class
-  - id: oracle-detects-injected-defects
-    description: The history oracle detects every injected defect class of decisions 12 and 13 from a recorded history, including a misclassified error and a non-conserved consumer effect.
-    package: WP-972
-    proof: history_oracle_detects_every_injected_defect_class
-  - id: oracle-accepts-clean-real-history
-    description: A clean history recorded from real daemons passes the oracle in its continuous and complete modes.
-    package: WP-972
-    proof: history_oracle_accepts_a_clean_two_node_history
-  - id: conversion-preserves-authoritative-state
-    description: The pre-phase converts a historied 0.2.5 store by the supported procedure and the public-surface comparison of decision 14 passes with only the declared deltas; a dropped entity, a moved consumer checkpoint, or a changed stored outcome fails it.
-    package: WP-975
-    proof: upgrade_pre_phase_conversion_preserves_authoritative_state
-  - id: shake-down-subset-in-battery
-    description: A seeded ten-minute shake-down subset runs every scenario family on local containers in the full battery, starting from a fresh candidate store until the pre-phase prerequisites close.
-    package: WP-974
-    proof: multi_node_shake_down_subset_passes_on_local_containers
-  - id: release-tag-requires-receipt
-    description: The release-tag check refuses 0.3.0 without a qualifying receipt bound to the exact release artifact.
-    package: WP-975
-    proof: release_tag_requires_a_qualifying_multi_node_endurance_receipt
+obligations: []
 review_triggers:
   - A scenario, witness, invariant, node, or profile is removed, or a threshold is changed after the freeze.
   - A partial, shake-down, failed, invalid, interrupted, or over-budget receipt is treated as qualifying.
@@ -210,11 +186,12 @@ holds the catalog, oracle detail, and budget.
     schedule, thresholds, error table, resource model, and hardware inventory
     are frozen by digest before the qualifying run; an unmet threshold blocks
     the release and is not lowered.
-20. **Requirements.** The acceptance commit adds END-012 to END-018 to SPEC
-    with the design page wording at the accepted revision and, in the same
-    commit, to this record's `requirements` and to the packages: END-012
-    WP-975, END-013 WP-971, END-014 WP-974, END-015/016 WP-972, END-017
-    WP-972 and WP-975, END-018 WP-971.
+20. **Requirements.** This record is accepted before building and keeps no
+    deferred obligation: each proof that lands in a later package is a
+    pending requirement owned by it (END-019 to END-024). One acceptance
+    commit adds END-012 to END-024, worded on the design page at the accepted
+    revision, to SPEC, to this record's `requirements`, and to each owning
+    package's `requirements`, using the page's mapping.
 
 ## Options considered
 

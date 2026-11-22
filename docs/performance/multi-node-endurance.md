@@ -681,16 +681,38 @@ check that refuses 0.3.0 without a qualifying receipt for the exact artifact.
 
 ## Requirements
 
-END-012 to END-018 are pending: they are not in `SPEC.md` while ADR-0385 is
-proposed. The acceptance commit of ADR-0385 does three things together: it
-adds them to SPEC section 24.5.10, after END-011, with the wording below as
-it stands at the accepted revision; it adds them to ADR-0385's
-`requirements`; and it adds each to the named package's `requirements`, so
-requirement coverage holds in that same commit. ADR-0386 adds no
-requirement. The package mapping: END-012 by WP-975, END-013 by WP-971,
-END-014 by WP-974, END-015 and END-016 by WP-972, END-017 by WP-972 and
-WP-975, and END-018 by WP-971. END-010's single-node receipt is not claimed by
-this campaign.
+Both records are accepted before any building, so no code merges ahead of
+acceptance, and neither keeps a deferred obligation: every proof that lands
+in a later package is registered as a requirement owned by that package
+(docs/CONTRIBUTING.md, "Obligations and requirement tags"), and the package
+cannot close without a tagged test proving it. END-012 to END-027 are
+pending: none is in `SPEC.md` while the records are proposed.
+
+The acceptance commit of ADR-0385 does three things together: it adds
+END-012 to END-024 to SPEC section 24.5.10, after END-011, with the wording
+below as it stands at the accepted revision; it adds them to ADR-0385's
+`requirements`; and it adds each to its owning package's `requirements`, so
+requirement coverage holds in that same commit. The acceptance commit of
+ADR-0386 does the same for END-025 to END-027 and WP-971.
+
+| Pending ID | Owner | Origin |
+|---|---|---|
+| END-012 | WP-975 | release gate |
+| END-013 | WP-971 | topology and phases |
+| END-014 | WP-974 | catalog and witnesses |
+| END-015, END-016 | WP-972 | client history, cluster invariants |
+| END-017 | WP-972, WP-975 | recovery and measurement |
+| END-018 | WP-971 | evidence redaction |
+| END-019 | WP-971 | former ADR-0385 obligation: validator rejects every failure class |
+| END-020, END-021 | WP-972 | former ADR-0385 obligations: oracle defects, clean real history |
+| END-022 | WP-975 | former ADR-0385 obligation: conversion preserves state |
+| END-023 | WP-974 | former ADR-0385 obligation: shake-down subset in the battery |
+| END-024 | WP-975 | former ADR-0385 obligation: release-tag check |
+| END-025 to END-027 | WP-971 | former ADR-0386 obligations: budget and teardown, slot-only evidence, committed cloud topology |
+
+END-010's single-node receipt is not claimed by this campaign. The outbox
+rows and audit facts of the conversion rest on ADR-0384's `convert-keeps-data`
+obligation on WP-976.
 
 Wording added to SPEC in the acceptance commit:
 
@@ -736,6 +758,41 @@ Wording added to SPEC in the acceptance commit:
   cloud resource names, accounts, credentials or their digests, process
   arguments, or raw logs. Acceptance: the validator rejects each disclosure
   class.
+- `END-019`: The multi-node endurance validator self-test MUST reject every
+  failure class ADR-0385 decisions 9, 17, and 18 name, including a missing
+  catalog ID, an unwitnessed scenario, an oracle violation inside a
+  host-invalid window, and an unregistered attempt. Proof:
+  `multi_node_endurance_validator_rejects_every_failure_class`.
+- `END-020`: The history oracle MUST detect every injected defect class of
+  ADR-0385 decisions 12 and 13 from a recorded history, including a
+  misclassified error and a non-conserved consumer effect. Proof:
+  `history_oracle_detects_every_injected_defect_class`.
+- `END-021`: A clean history recorded from real daemons MUST pass the oracle
+  in its continuous and complete modes. Proof:
+  `history_oracle_accepts_a_clean_two_node_history`.
+- `END-022`: The pre-phase MUST convert a historied 0.2.5 store by the
+  supported procedure and pass the public-surface comparison of ADR-0385
+  decision 14 with only the declared deltas; a dropped entity, a moved
+  consumer checkpoint, or a changed stored outcome MUST fail it. Proof:
+  `upgrade_pre_phase_conversion_preserves_authoritative_state`.
+- `END-023`: A seeded ten-minute shake-down subset MUST run every scenario
+  family on local containers in the full battery, starting from a fresh
+  candidate store until the pre-phase prerequisites close. Proof:
+  `multi_node_shake_down_subset_passes_on_local_containers`.
+- `END-024`: The release-tag check MUST refuse 0.3.0 without a qualifying
+  multi-node endurance receipt bound to the exact release artifact. Proof:
+  `release_tag_requires_a_qualifying_multi_node_endurance_receipt`.
+- `END-025`: The validator MUST reject as non-qualifying an attempt whose
+  provider-recorded machine-hours exceed 148, a created machine without a
+  deletion record, an unregistered attempt, and a phase past its deadline.
+  Proof: `multi_node_endurance_validator_enforces_attempt_budget_and_teardown`.
+- `END-026`: The validator MUST reject committed evidence carrying a cloud
+  resource name, hostname, address, zone, project, or account, and accept
+  slot names and specifications. Proof:
+  `multi_node_endurance_evidence_names_slots_only`.
+- `END-027`: A committed topology description of the cloud kind, or one
+  carrying a zone, address, or resource name, MUST fail the full battery.
+  Proof: `multi_node_endurance_rejects_a_committed_cloud_topology`.
 
 ## Shake-down profile
 

@@ -14,19 +14,7 @@ packages: [WP-971, WP-975]
 # One entry per deferred obligation. `proof` is a test function name or a
 # scripts/<name>; ./scripts/check-adr-obligations requires it to exist as a
 # definition once the owning package is complete.
-obligations:
-  - id: attempt-budget-and-teardown
-    description: The validator rejects as non-qualifying an attempt whose provider-recorded machine-hours exceed 148, a created machine without a deletion record, an unregistered attempt, and a phase past its deadline.
-    package: WP-971
-    proof: multi_node_endurance_validator_enforces_attempt_budget_and_teardown
-  - id: evidence-names-slots-only
-    description: The validator rejects committed evidence carrying a cloud resource name, hostname, address, zone, project, or account, and accepts slot names and specifications.
-    package: WP-971
-    proof: multi_node_endurance_evidence_names_slots_only
-  - id: committed-cloud-topology-rejected
-    description: A committed topology description of the cloud kind, or one carrying a zone, address, or resource name, fails the full battery.
-    package: WP-971
-    proof: multi_node_endurance_rejects_a_committed_cloud_topology
+obligations: []
 review_triggers:
   - The topology, a machine shape, the 148 machine-hour ceiling, or a phase budget changes.
   - Preemptible capacity serves a qualifying attempt, or machines survive between attempts.
@@ -42,8 +30,10 @@ maintainer chose the lean separated topology and a ceiling of 148
 machine-hours per attempt, with teardown between attempts. This record fixes
 the machines, the budget and how it is enforced, the fault mechanisms, and
 the operating rules, so that ADR-0385 can stay a record of claims and oracle.
-It adds no requirement of its own; END-013 and END-018, which it serves, join
-SPEC through ADR-0385's acceptance commit.
+It keeps no deferred obligation: its three proofs land in WP-971 and are
+pending END-025 to END-027, which its acceptance commit adds to SPEC, to
+its `requirements`, and to WP-971's `requirements` in one commit, with the
+wording on the design page; END-013 and END-018 join through ADR-0385's.
 
 ## Decision
 
