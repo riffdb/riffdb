@@ -77,3 +77,6 @@ service-account*.json
 
 # Agent working notes are never committed.
 cowboy-work/
+
+# Operator-local multi-node endurance cloud topology (ADR-0386 decision 6); never committed.
+multi-node-topology-cloud*.json
