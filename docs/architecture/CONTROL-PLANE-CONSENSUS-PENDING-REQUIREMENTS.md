@@ -109,13 +109,14 @@ A later commit marks this page superseded by `SPEC.md`.
   quorum-acknowledged write released that a successor's history lacks, a
   local-acknowledgement write released that a successor lacks outside an
   accepted-loss receipt, or a linearizable read answered from state older than
-  a write released before the read arrived.
+  a write released before the read arrived outside an accepted-loss receipt.
 - `CPC-010` (WP-984): Voters and learners MUST change only through the
   operator surface as explicit membership phases, never a library single-step
-  change; a dead voter MUST be replaceable while a majority is live; a change
-  that leaves the configured quorum acknowledgement count outside
-  ceil(N/2) − 1 to N − 1 voter followers, or removes the designated primary,
-  MUST be refused.
+  change; a dead voter MUST be replaceable while a majority is live; a
+  membership change MUST keep both the current epoch's designated K and the
+  latest policy's K within ceil(N/2) − 1 to N − 1 for every configuration it
+  creates, and MUST be refused otherwise or if it removes the designated
+  primary.
 - `CPC-011` (WP-984): A member or learner whose history is a prefix of the
   designee's lineage MUST re-attach without operator action; a node past its
   fork point whose suffix epochs were all designated under quorum
@@ -164,8 +165,9 @@ A later commit marks this page superseded by `SPEC.md`.
 - `CPC-019` (WP-984): A suffix truncation MUST be preceded by a durable,
   audited receipt on the primary naming the node, fork point, range and its
   first, last and chained digests; MUST remove only frames past the fork
-  point; and MUST complete or resume after a crash at any step without
-  serving, acknowledging or reporting a position the receipt does not cover.
+  point; MUST complete or resume after a crash at any step without serving,
+  acknowledging or reporting a position the receipt does not cover; and
+  resume MUST NOT remove a frame outside the receipt's range.
 - `CPC-020` (WP-983): A linearizable read MUST be answered, and a
   local-acknowledgement write released, only after a heartbeat round broadcast
   after the read's snapshot or the write's durability is acknowledged by a
@@ -223,8 +225,9 @@ with
   and the delta to the most advanced reporter as a lower bound. When
   `auto_failover = true` is configured it MUST run over an ADR-0387 control
   plane whose replicated policy is `commit_acknowledgement = "quorum"`; the
-  primary MUST stop admitting writes when its data lease ends, before any
-  voter can vote for a higher term, and MUST NOT release a result once its
+  primary MUST stop admitting writes when its data lease ends, which under
+  decision 7's clock assumptions is before any voter can vote for a higher
+  term, and MUST NOT release a result once its
   persisted vote leaves its epoch; a linearizable read or
   local-acknowledgement release MUST wait for a fresh quorum heartbeat
   confirmation; the designee MUST hold every quorum-acknowledged commit;
@@ -336,9 +339,11 @@ cell alone is not enough, because it follows OpenRaft's metrics watch
 asynchronously and a primary that has stepped down to a higher vote can grant
 votes at once [R: `engine/engine_impl.rs` `handle_vote_req`, which refuses only
 under a committed vote's lease or a live leader's quorum lease]. The primary's
-own report reads its durable head under the same report lock. So every commit
-the primary releases is at or below every report it sends for a later term,
-whatever the clocks do.
+own report reads its durable head under the same report lock. The head
+publication and vote-cell load on release, and the vote-cell store and head
+load on report, are sequentially consistent (SeqCst atomics or the report
+lock). So every commit the primary releases is at or below every report it
+sends for a later term, whatever the clocks do.
 
 ### 4.2 Ranking and lineage (decision 6c)
 
@@ -398,7 +403,9 @@ Barrier, before the first entry that excludes a current voter from either half:
 the primary fixes the target T, the highest sequence quorum-acknowledged
 before the barrier starts. From the start of the barrier, a release requires
 the acknowledgement condition in both the current and the new configuration.
-The primary waits, for at most the quorum acknowledgement timeout, until K
+Here and in every release K is the K of the current epoch's designation; N
+stays within `MAX_REPLICATION_VOTERS_V1`. The
+primary waits, for at most the quorum acknowledgement timeout, until K
 voters of the new configuration alone, acknowledging under its epoch, have
 reached T; it then appends the joint entry. Writes during the barrier wait on
 both configurations and may end as `OutcomeUnknown`. On timeout the change is
@@ -452,7 +459,11 @@ under the intent; otherwise by bootstrapping a sibling store from the primary
 and swapping it in by rename and directory fsync, keeping the old store until
 the new one validates. The selection is made once, by WP-984 from the probe,
 not per run; an in-place rewind that meets a receipt it cannot invert stops,
-and the node continues by the sibling path from the same intent.
+and the node continues by the sibling path from the same intent. Each inverse
+step is one durable transaction that also lowers the head; on resume the node
+rewinds only while its head hash is a frame of the receipt's chained range. A
+head at the fork point, or a validated sibling store, proceeds to step 5. The
+intent records which path was taken.
 (5) It removes the intent and re-attaches. A crash resumes from the intent;
 the receipt is idempotent. During (1) to (5) the node serves no reads, sends
 no acknowledgements, and reports its pre-truncation store, which ranks below
@@ -485,8 +496,10 @@ lease after.
 
 The policy is the acknowledgement mode, K and `auto_failover`. `cluster init`
 writes it in `ClusterInit`; `cluster policy` appends a `ReplicationPolicy`
-entry, refused unless K stays within decision 8's range for the current
-membership. Each `DesignatePrimary` carries the policy in force when it is
+entry, refused unless the new K is in range for the current membership; it
+does not change the current epoch's K. A membership change must keep both the
+current epoch's designated K and the latest policy's K in range for every
+configuration it creates (decision 8). Each `DesignatePrimary` carries the policy in force when it is
 appended, and that policy governs its whole epoch: the primary releases by it,
 and an epoch is designated under quorum exactly when its designation carries
 quorum mode. A new policy therefore takes effect at the next designation (a

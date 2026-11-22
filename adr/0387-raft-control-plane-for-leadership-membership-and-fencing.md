@@ -131,8 +131,9 @@ annex sections 4 and 5 are normative parts of this record.
    first a learner), never `change_membership`; configuration `voters` is
    removed. Before a voter is dropped, a barrier (annex 4.4) makes every release
    count both configurations and waits until the new one alone covers what was
-   quorum-acknowledged. With N voters including the primary, K stays within
-   ceil(N/2) − 1 to N − 1 and N within `MAX_REPLICATION_VOTERS_V1`; the
+   quorum-acknowledged. With N voters including the primary, every change
+   keeps the current epoch's K and the latest policy's K within ceil(N/2) − 1
+   to N − 1 for each configuration it creates, N within the voter limit; the
    designated primary leaves only after a transfer; replacement is never
    automatic. A new primary ensures, through the audited path, a registration
    for every member and learner before writes [U5: WP-984], which cannot be
@@ -223,8 +224,7 @@ annex sections 4 and 5 are normative parts of this record.
 
 ## Checks
 
-Each CPC requirement (annex section 1) is tagged on a public-boundary test or a
-CI-wired script: library probes (WP-980); the confinement check, a control-store
-crash matrix and an explored-schedule model of decisions 5 to 10 including
-truncation (WP-981, WP-983); real-daemon partition, pause, kill, membership and
-restore tests at N = 3 plus a learner (WP-983 to WP-985); ADR-0385 profile A.
+Each CPC requirement is tagged on a public-boundary test or CI-wired script:
+library probes; confinement check; control-store crash matrix; explored model
+of decisions 5 to 10 with truncation; real-daemon partition, pause, frozen
+clock, kill, membership and restore tests at N = 3 plus a learner; profile A.
