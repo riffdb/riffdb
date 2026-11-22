@@ -1,11 +1,11 @@
 ---
 adr: "0390"
 title: Query Deadline Propagation And Routed Replica Budget
-status: proposed
+status: accepted
 tier: surface
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0164]
 amends: []
 supersedes: []
