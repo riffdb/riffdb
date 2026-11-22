@@ -51,8 +51,8 @@ obligations:
   - id: promotion-behind-custody
     package: WP-989
     proof: promotion_cutover_waits_for_custody_held_by_an_online_backup
-    boundary_exempt_reason: A promotion runs only on a follower, which never runs online maintenance, so no public call can make it meet a backup; the ordering is proven over the custody claim under explored schedules.
-    says: Under every explored schedule of a backup holding custody against a promotion acquiring it, the promotion's cutover begins only after the backup releases custody. No slot write is held across the backup's artifact phase.
+    boundary_proof: a_follower_refuses_every_maintenance_start_as_follower_mode_until_promoted
+    says: Under every explored schedule of a backup holding custody against a promotion acquiring it, the promotion's cutover begins only after the backup releases custody. No slot write is held across the backup's artifact phase. At the public boundary the two never meet. On a real follower, CreateOfflineBackup, RestoreOfflineBackup, RestoreArchivedBackup, RetireOfflineBackup, StartOfflineStorageScrub and ApplyContractMigration each return FollowerMode and write no receipt. After the follower is promoted, CreateOfflineBackup is ACCEPTED.
 review_triggers:
   - A read-only status call acquires the maintenance slot, maintenance custody, the online receipt lock, or any lock a maintenance writer holds.
   - A status, control, or start call blocks a BlockingPortDriver worker on anything other than bounded file I/O or a slot hold bounded by one receipt write.
@@ -60,6 +60,7 @@ review_triggers:
   - Maintenance custody is acquired or released at a point other than those decision 6 lists, or the slot write is held across an artifact, scrub, or restore-staging phase.
   - A control or start returns StorageUnavailable for contention, or returns busy for an operation that does not conflict under decision 8.
   - A new public error kind, retry hint, or consistency option is added beyond the MaintenanceBusy response of decision 9.
+  - A follower admits any maintenance start, or a maintenance start on a follower writes a receipt before it is refused.
 ---
 # ADR-0389: Lock-Free Maintenance Status Reads and Narrowed Maintenance Custody
 
@@ -106,15 +107,16 @@ A multi-database supervisor tick (daemon.rs 2349) used `try_read` and silently s
    - Status reads never conflict.
    - A start conflicts with any custody holder and with any nonterminal lifecycle operation (MIG-007). A repeat of an existing operation ID is answered from its receipt (`ALREADY_ACCEPTED` or `TERMINAL`) before custody is consulted, so it is never busy.
    - Pause, Resume and Abort conflict only with a role change, startup, recovery or an offline loan holding custody. Under a maintenance task's custody they proceed: the lifecycle admits one nonterminal operation, so their target is terminal or absent, and they return what they return today for that state.
-   - A control that the online worker has not honoured within its stop wait conflicts with that migration itself.
+   - A control that the online worker has not honoured within its stop wait conflicts with that migration itself. The maintainer ruled on 2026-11-22 that a pending Pause or Abort is busy, not `StorageUnavailable`.
    - A conflicting call never waits. It returns the busy response of decision 9.
 9. **The busy response.** `admin.proto` gains `message MaintenanceBusy { MaintenanceHolderKind holder = 1; bytes holder_operation_id = 2; }` and `enum MaintenanceHolderKind` with values `UNSPECIFIED`, `ONLINE_BACKUP`, `ONLINE_SCRUB`, `ONLINE_RESTORE`, `OFFLINE_MAINTENANCE`, `CONTRACT_MIGRATION`, `PROMOTION`, `DEMOTION` and `STARTUP_OR_RECOVERY`.
    - `OfflineMaintenanceStartDisposition` gains `BUSY = 4` and `ContractMigrationStartDisposition` gains `BUSY = 5`. Every start response gains `MaintenanceBusy busy = 3`, and `operation` is left unset when it is busy.
    - The `result` oneofs of the Pause, Resume and Abort responses gain `MaintenanceBusy busy = 3`.
    - The retry hint is the holder and its operation ID, empty only for startup and recovery. The operator polls the matching `Get` call until the holder is terminal, then repeats the request. No duration is estimated.
    - The service port errors gain `Busy(MaintenanceBusyV1)`. The stable Rust operator client returns the new messages. The CLI renders a domain failure, `maintenance_busy`, exit code 1, naming the holder and its operation ID.
-   - `PublicErrorKind` is unchanged, so application clients, MCP and the SDKs are unaffected.
-10. **Compatibility.** This is a breaking change for operators, allowed before 1.0. Calls that returned `StorageUnavailable` for these conflicts now return a busy response, and an older CLI or operator client receives an unknown enum value or oneof case. The release notes state it. `docs/contracts/MIGRATIONS.md` (the pending-abort and pause paragraphs) and `docs/backup-restore.md` change. No durable byte changes, so the offline upgrade path is the existing database.
+   - `PublicErrorKind` is unchanged, so application clients, MCP and the SDKs are unaffected. The maintainer chose this response-level shape over a new error kind on 2026-11-22.
+10. **A follower runs no maintenance.** On a follower, the six maintenance starts are refused with the existing typed `FollowerMode` error before any receipt, custody or slot is touched: CreateOfflineBackup, RestoreOfflineBackup, RestoreArchivedBackup, RetireOfflineBackup, StartOfflineStorageScrub and ApplyContractMigration. The refusal holds until a promotion has completed and the promoted graph is routed. `ApplyContractMigration` is already refused this way by `requires_primary` in `crates/riffdb-service/src/follower_admission.rs`. The offline maintenance starts go through `OfflineMaintenanceApplication` and bypass that admission. This is reading only and unverified, but what a follower returns for them today is not specified. WP-989 gives them the same check.
+11. **Compatibility.** This is a breaking change for operators, allowed before 1.0. Calls that returned `StorageUnavailable` for these conflicts now return a busy response, and an older CLI or operator client receives an unknown enum value or oneof case. A follower's offline maintenance starts now return `FollowerMode`. The release notes state both changes. `docs/contracts/MIGRATIONS.md` (the pending-abort and pause paragraphs) and `docs/backup-restore.md` change. No durable byte changes, so the offline upgrade path is the existing database.
 
 ### Why role changes stay serialised behind a backup
 
@@ -138,7 +140,7 @@ The operations that stop waiting behind a long holder need none of A1 to A4 or R
 - votes write only the promise record, which no artifact reads and which role changes order by the slot as today;
 - controls under a backup's custody act on a terminal or absent migration, and under a role change's custody they are refused busy.
 
-The single-database supervisor still awaits the online maintenance task before it completes a demotion. Locks are always taken in the order custody, receipt lock, slot, so the narrowing adds no deadlock.
+A promotion never meets a backup on the same node. A promotion runs only on a follower, and decision 10 refuses every maintenance start on a follower until the promotion has completed. That impossibility is itself proven at the public boundary. Custody orders the two anyway, so the guarantee does not depend on it. The single-database supervisor still awaits the online maintenance task before it completes a demotion. Locks are always taken in the order custody, receipt lock, slot, so the narrowing adds no deadlock.
 
 ## Options considered
 
@@ -152,7 +154,7 @@ The single-database supervisor still awaits the online maintenance task before i
 - Operators see the live durable phase during long maintenance and promotion. Controls on a terminal migration answer normally during a backup, and real conflicts name their holder.
 - Each status read is one bounded, lock-free file read per receipt kind it checks; receipts are at most 16 KiB. No pool worker waits on custody.
 - A status read can trail a transition that is still being written by the time one rename takes.
-- Two work packages: WP-988 implements decisions 1 to 5, and WP-989 implements decisions 6 to 10 and depends on WP-988.
+- Two work packages: WP-988 implements decisions 1 to 5, and WP-989 implements decisions 6 to 11 and depends on WP-988.
 
 ## Standing design tests
 
@@ -167,6 +169,7 @@ The single-database supervisor still awaits the online maintenance task before i
 ## Checks
 
 - Real-daemon tests under `tests/storage_recovery/` for each obligation with a boundary proof, using barrier-file fixtures and no sleeps.
+- A real-follower test that every maintenance start returns `FollowerMode` until promotion, the boundary proof for the promotion ordering.
 - An explored-schedule test over `MaintenanceCustody` for the promotion ordering, using Shuttle as `riffdb-conflict` already does, as AGENTS.md requires for a concurrency primitive.
 - Regenerated `proto` artifacts and compatibility fixtures, and the CLI checkpoint for `maintenance_busy`.
 - `./scripts/acceptance --wp WP-988` and `--wp WP-989`, `./scripts/check-generated`, `./scripts/check-adr-obligations` and `./scripts/handbook check`.

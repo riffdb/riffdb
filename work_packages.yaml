@@ -38352,7 +38352,7 @@ work_packages:
   name: Narrow maintenance custody and refuse conflicting controls and starts as MaintenanceBusy
   tier: guarantee
   depends_on: [WP-988]
-  objective: Implement ADR-0389 decisions 6 to 10. Add the per-database
+  objective: Implement ADR-0389 decisions 6 to 11. Add the per-database
     MaintenanceCustody claim at exactly the spans decision 6 lists, hold the slot
     write only for short owner mutations, run artifact, scrub, and restore
     staging phases through MaintenanceArtifactHandle, and return the typed
@@ -38384,6 +38384,8 @@ work_packages:
   - MaintenanceBusy, MaintenanceHolderKind, the BUSY start dispositions, and the busy oneof cases in admin.proto, with regenerated proto, DTO, conversion, operator client, and compatibility fixtures.
   - The service Busy port errors, the CLI maintenance_busy domain failure, and its CLI checkpoint fixtures.
   - The four real-daemon obligation tests and the explored-schedule promotion ordering test of ADR-0389.
+  - FollowerMode refusal of every offline maintenance start on a follower before any receipt is written, with its real-follower boundary test through promotion.
+  - The existing abort_that_outlives_the_worker_stop_wait test changed to expect busy for the pending Abort, late Pause and late Resume.
   - Updated pending-abort and pause paragraphs in docs/contracts/MIGRATIONS.md, busy handling in docs/backup-restore.md, and a release-notes entry for the breaking operator response change.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-989
