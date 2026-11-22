@@ -206,6 +206,42 @@ async fn managed_receiver(eof: bool) {
         )
         .await
         .unwrap();
-    assert!(follower.advance(&peer).await.unwrap().is_some());
+    // One frame carries every receipt published before it was read, so after
+    // the non-EOF advance above the follower already holds the source tail and
+    // an idle stream would only end at its bounded lifetime. Publish a real
+    // later source transaction: in both variants the reopened follower must
+    // advance to exactly the new source tail.
+    let later = publish_later_source_receipt(&ports, root);
+    assert_eq!(follower.advance(&peer).await.unwrap(), Some(later));
     follower.close().await.unwrap();
+}
+
+/// Durably records a second source bootstrap hold, a real source transaction
+/// published after the follower reached the source tail, and returns the new
+/// source tail.
+fn publish_later_source_receipt(
+    ports: &riffdb_storage_redb::RedbOperationalPorts,
+    root: &std::path::Path,
+) -> riffdb_storage_api::ChangelogHistoryPointV3 {
+    let tail = || {
+        ports
+            .published_changelog_snapshot_v3()
+            .unwrap()
+            .authoritative_state_v3()
+            .unwrap()
+            .history()
+            .tail()
+    };
+    let before = tail();
+    let repository = ports
+        .bootstrap_repository(&root.join("later-source-scratch"))
+        .unwrap();
+    let mut source = repository
+        .begin(riffdb_types::ReplicationSourceHoldIdV1::new([0x73; 16]).unwrap())
+        .unwrap();
+    while !source.advance().unwrap() {}
+    drop(source.finish().unwrap());
+    let after = tail();
+    assert!(after.sequence() > before.sequence());
+    after
 }
