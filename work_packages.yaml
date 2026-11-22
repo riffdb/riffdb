@@ -38074,7 +38074,9 @@ work_packages:
     exclusion and lease tracker. Starts by re-topologising the repro tests of
     2026-11-21 to three voters (the primary included) plus a learner in
     `tests/replication_follower/auto_failover.rs` and recording them RED. It
-    claims pending CPC-004 to CPC-008 and CPC-014.
+    inventories the primary read paths that promise current state (U10) and
+    gates them and local-acknowledgement releases on a batched ReadIndex
+    confirmation. It claims pending CPC-004 to CPC-008, CPC-014 and CPC-020.
   requirements: [REP-003, REP-005, REP-006]
   required_adrs: [ADR-0387, ADR-0337, ADR-0072, ADR-0353, ADR-0384]
   allowed_paths:
@@ -38093,6 +38095,7 @@ work_packages:
   - proto/**
   deliverables:
   - "Real-daemon tests at three voters (the primary included) plus a learner: `two_of_three_voters_designate_a_new_primary_after_the_primary_dies` (the learner re-attaches), `a_stale_lineage_voter_is_never_designated_over_quorum_acknowledged_commits` (a survivor holds a longer older-epoch suffix) and `three_live_voters_keep_a_writing_primary_leased`, RED on the unpatched tree and GREEN after, each with a zero-lost-quorum-commit assertion. `a_sole_voter_elects_itself_after_its_primary_dies` has no majority after primary loss under Raft; it is replaced by the first and its tags move."
+  - "A batched release gate over `ReadPolicy::ReadIndex` for linearizable reads and local-acknowledgement releases, with a real-daemon test that `Causal`, `Bounded` and `Available` reads never wait on it, and a measurement of its latency and throughput cost on ADR-0385 profile A recorded in the package closure."
   - A deterministic test that a primary stepped down to a higher vote, with its authority cell still open, releases nothing durable after the vote reaches its cell, under clock-rate error beyond the bound.
   - An explored-schedule model in `riffdb-sim` (seeded network, pauses, kills, leadership transfers, membership phases with the barrier, policy changes, suffix truncations, and clock rates within and beyond the bound; Shuttle where task interleavings matter, including the acknowledgement and report lock) checking one writer per epoch, no overlapping writers in real time, lineage ranking, and that every designee holds, and no truncation removes, any quorum-acknowledged commit.
   - Real-daemon tests that a release after lease expiry returns `OutcomeUnknown`, that a member refuses frames and acknowledgements of an epoch below its vote, and that changelog acknowledgement latency never fences a leased primary.
@@ -38127,7 +38130,8 @@ work_packages:
     asynchronous followers, registration and retirement gating, node identity
     and the join marker with restore refusal, automatic re-attachment of prefix
     followers including across a Fork, automatic suffix truncation with its
-    audited receipt under quorum acknowledgement and `riffdb follower
+    audited receipt, rewinding in place if U9 holds and otherwise rebuilding a
+    sibling store and swapping it in, under quorum acknowledgement and `riffdb follower
     rebootstrap` with accepted loss under local acknowledgement, switchover by
     leadership transfer, accepted-loss promotion under local acknowledgement
     only, configuration and Helm values, and the handbook. It claims pending
@@ -38174,9 +38178,9 @@ work_packages:
   name: Real-daemon partition, pause and kill matrix and endurance prerequisites
   tier: guarantee
   depends_on: [WP-984]
-  objective: Implement ADR-0387 decision 7's clock assumptions as evidence and
-    answer U4. Run real-daemon partitions (relay, non-transitive), process
-    pause beyond the lease, kills at designation, transfer and membership
+  objective: Prove ADR-0387 decision 7's clock-free confirmation under frozen
+    clocks and measure U4 for availability. Run real-daemon partitions (relay,
+    non-transitive), process pause beyond the lease, kills at designation, transfer and membership
     boundaries, and learner loss; name WP-983 to WP-985 as prerequisites of
     ADR-0385's failover, partition and membership scenarios in its design page
     and catalog. It claims pending CPC-009 and CPC-015.
@@ -38193,19 +38197,21 @@ work_packages:
   - docs/**
   deliverables:
   - A real-daemon matrix under quorum acknowledgement with a history check that no two nodes acknowledge writes in overlapping intervals and no acknowledged write is missing from a successor, under each fault including leadership transfer and membership change, repeated over a frozen seed set.
-  - A leader pause beyond the lease that resumes fenced, and a detected suspension that closes the lease until a later heartbeat is quorum-acknowledged.
+  - "A frozen-clock pause: an explored schedule in `riffdb-sim` and a real-daemon fault test that stops the primary with its clock source frozen through a `test-fixtures` clock seam while a successor is designated (by failover under quorum, by `promote --accept-loss` under local), then resumes it, asserting that no linearizable read answers stale state and no local-acknowledgement write is released that the successor lacks outside the accepted-loss receipt."
+  - A leader pause beyond the lease, with clocks advancing, that resumes with admission closed.
   - ADR-0385 catalog entries for voter replacement, transfer switchover, minority-leader partition and pause beyond the lease, each naming its prerequisite packages, and the measured VM-pause clock behaviour recorded for U4.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-985
   - ./scripts/check-adr-obligations
   - ./scripts/ci-all
-  exit_gate: The matrix passes every fault over the frozen seed set with zero
-    history violations, and U4 is answered in an ADR-0387 amendment.
+  exit_gate: The matrix, including the frozen-clock pause, passes every fault
+    over the frozen seed set with zero history violations, and U4's measured
+    availability effect is recorded with ADR-0385 N8.
   standing_design_tests:
     interface_safety: Fault control lives in the harness only; no product protocol or release binary gains a hook.
     scale: Each run is bounded in nodes, operations and duration; histories stream to disk.
   human_review_triggers:
-  - A fault hook enters a product crate or release binary.
+  - A fault hook enters a product crate or release binary, or the clock seam is reachable outside test-fixtures.
   - A history violation is reclassified rather than fixed.
 - id: WP-986
   name: Report an operator abort of a contract migration as OperatorAborted with its backup
@@ -38257,3 +38263,44 @@ work_packages:
   - OperatorAborted is reported for any outcome other than an operator abort.
   - OperatorAborted becomes durable bytes, a changelog payload value, or a format version change.
   - An aborted receipt omits a pre-migration backup the abort kept.
+- id: WP-987
+  name: Detect out-of-band rollback of a control-plane member
+  tier: guarantee
+  depends_on: [WP-984]
+  objective: Follow-up to ADR-0387 assumption A1, not a 0.3.0 gate. Detect a
+    member whose data directory, carrying its control store, was rolled back
+    out of band (file, volume or virtual machine snapshot) before it votes,
+    acknowledges or serves. Evaluate a monotonic counter kept outside the data
+    directory on the same disk, which catches a directory-level restore, with
+    peer-held high-water marks (each voter keeps, per member, the highest term
+    that member voted in and the highest frame it acknowledged), which also
+    catch a whole-disk or virtual machine rollback; a detected rollback
+    refuses start with a typed remedy (`member replace`). Must work on a
+    single-disk deployment; no separate volume may be required. Starts by
+    proposing the design as an ADR-0387 amendment.
+  requirements: [REP-005]
+  required_adrs: [ADR-0387]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/**
+  - docs/**
+  - crates/riffdb-replication/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-server/**
+  - crates/riffdb-testkit-server/**
+  - tests/**
+  deliverables:
+  - A proposed amendment record choosing the detection mechanism, with its proof that a rolled-back member cannot vote twice in a term or forget an acknowledgement it sent.
+  - Real-daemon tests that restore a member's data directory from an older copy, and that roll back the whole node, each refused before the member votes, acknowledges or serves.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-987
+  - ./scripts/ci-all
+  exit_gate: Both rollback tests are refused on a single-disk deployment and the
+    amendment is accepted.
+  standing_design_tests:
+    interface_safety: Detection adds refusals only; no command can override a detected rollback.
+    scale: One counter per member and one high-water pair per member per voter, bounded by membership.
+  human_review_triggers:
+  - A detected rollback can be overridden without removing the member.
+  - Detection requires a second volume or a non-local service.

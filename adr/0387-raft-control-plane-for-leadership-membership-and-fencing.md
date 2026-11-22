@@ -10,9 +10,9 @@ requires: [ADR-0072, ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0358, ADR-0366,
 amends: [ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0374, ADR-0375, ADR-0376]
 supersedes: [ADR-0358, ADR-0366]
 requirements: [REP-001, REP-003, REP-005, REP-006, REP-011]
-packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985]
+packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987]
 # No deferred obligation: no proof exists before building. Each proof is a
-# pending requirement CPC-001..CPC-019 owned by one package, worded in
+# pending requirement CPC-001..CPC-020 owned by one package, worded in
 # docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
 obligations: []
@@ -25,6 +25,7 @@ review_triggers:
   - The acknowledgement mode or count is taken from node configuration rather than replicated control state, or an automatic Fork or truncation discards an epoch not designated under quorum.
   - A voter starts without its control store, is restored, wiped or rewound while a member, or a suffix is truncated that the never-quorum-acknowledged proof does not cover, or without its durable receipt.
   - Leadership transfer or a campaign is sent before write and read admission is closed.
+  - A linearizable read or local-acknowledgement release is answered on the lease alone, without a quorum heartbeat round broadcast after its snapshot or durability.
   - A deployment without a control plane gains a control store, a Raft task or an admission check.
 ---
 # ADR-0387: Raft Control Plane For Leadership Membership And Fencing
@@ -85,14 +86,15 @@ annex sections 4 and 5 are normative parts of this record.
 5. **Admission.** The coordinator admits a write, and releases a durable result
    or a linearizable read, only while the node is leader at term t, has applied
    its own designation at base + t, its vote cell (decision 6a) still maps to
-   that epoch, read after the write is durable, and its data lease is
-   unexpired. The authority cell holds epoch and deadline from OpenRaft's
-   metrics watch; a check is atomic loads and a clock read, with no await, I/O
-   or lock; a read checks after its snapshot. The binding closes write and read
-   admission synchronously before it sends a transfer or a vote request. Loss
-   closes the epoch, as `CoordinatorFenceHandle` does [R]; a failed release
-   check returns `OutcomeUnknown`. A new designation opens a new admission
-   generation [U3: WP-983; else the switchover role transition is reused].
+   that epoch, read after the write is durable, its data lease is unexpired,
+   and, for a read or local release, decision 7's confirmation holds. The
+   authority cell holds epoch and deadline from OpenRaft's metrics watch; a
+   check is atomic loads and a clock read, with no await, I/O or lock; a read
+   checks after its snapshot. The binding closes write and read admission
+   synchronously before it sends a transfer or a vote request. Loss closes the
+   epoch, as `CoordinatorFenceHandle` does [R]; a failed release check returns
+   `OutcomeUnknown`. A new designation opens a new admission generation [U3:
+   WP-983; else the switchover role transition is reused].
 6. **Frontier-respecting designation.** (a) The vote cell is set in
    `save_vote` before the vote reply. A member stops applying frames of epoch e
    once its vote maps above e and acknowledges a durable frame only under the
@@ -109,21 +111,21 @@ annex sections 4 and 5 are normative parts of this record.
    new term. (d) The designee holds every quorum-acknowledged commit (annex
    section 5). (e) Later commits were never quorum-acknowledged; the
    designation and any receipt record every report.
-7. **Lease.** L is `lease_duration_ms`, set as OpenRaft's
+7. **Lease and confirmation.** L is `lease_duration_ms`, set as OpenRaft's
    `election_timeout_max`; heartbeats are at most L/4 apart; pre-vote is
-   `Some(true)`. The data lease ends at t_s + L(1 − ρ)/(1 + ρ) − L/100, where
-   t_s is the send time of the newest heartbeat round acknowledged by a
-   majority of every configuration, moved from OpenRaft's monotonic clock to
-   `CLOCK_BOOTTIME` by an offset sampled before it (annex 4.3), so a host
-   suspension counts against the lease, and ρ is `max_clock_rate_error_ppm`
-   (default 50,000, range 1,000 to 100,000); L/100 covers sampling and reads;
-   a self-quorum leader's lease holds while not transferring. Assumed:
-   monotonic clocks, relative rate error at most ρ, a paused virtual machine's
-   clocks advance [U4: WP-985, ADR-0385], and no out-of-band rollback of a
-   member's data directory (annex 4.3). No voter can vote while
-   it holds, except after a transfer or campaign, which decision 5 precedes by
-   closing admission. Quorum-acknowledged writes never depend on clocks (6d);
-   linearizable reads and local-acknowledgement writes do.
+   `Some(true)`. The data lease ends at t_s + L(1 − ρ)/(1 + ρ) − L/100, t_s
+   being the send time of the newest heartbeat round acknowledged by a
+   majority of every configuration, moved to `CLOCK_BOOTTIME` (annex 4.3), ρ
+   `max_clock_rate_error_ppm` (default 50,000, range 1,000 to 100,000); a
+   self-quorum leader's lease holds while not transferring. The lease gates
+   admission; no safety property rests on it. A linearizable read, after its
+   snapshot, and a local-acknowledgement release, after durability, wait for a
+   heartbeat round broadcast after that point and acknowledged by a majority
+   of every configuration (OpenRaft `ReadPolicy::ReadIndex`, batched), then
+   recheck decision 5; quorum acknowledgement already implies it (6d). So a
+   primary whose clocks froze in a pause cannot answer past its real lease
+   (annex 4.9: no cheaper guard can close this). Assumed: no out-of-band
+   rollback of a member's data directory (A1; detection is follow-up WP-987).
 8. **Membership.** Voters and learners are the Raft membership, changed only by
    operator commands as explicit `append_membership` phases (a new voter is
    first a learner), never `change_membership`; configuration `voters` is
@@ -146,15 +148,16 @@ annex sections 4 and 5 are normative parts of this record.
     read the designee from applied control state and reconnect with their hold.
     A prefix of the designee's lineage resumes, across a `Fork` through
     ADR-0384's inheritance fact [U6: WP-984]. A node past its fork point (the
-    latest anchor on the designee's lineage that its history extends), whose
-    suffix epochs were all designated under quorum, truncates exactly that
-    suffix with no operator step: the primary first commits an audited receipt
-    naming the node, fork point, range and its first, last and chained digests,
-    then the node rebuilds to the fork point and re-attaches. Annex 4.6 proves
-    the suffix was never quorum-acknowledged and gives the crash, hold and
-    backup rules. Otherwise the suffix may have been acknowledged: the node is
-    refused as `history_diverged`, keeps its data, and rejoins only by `riffdb
-    follower rebootstrap`, whose receipt records accepted loss.
+    end of its common prefix with the designee's lineage) whose suffix epochs
+    were all designated under quorum truncates exactly that suffix with no
+    operator step: the primary first commits an audited receipt naming the
+    node, fork point, range and its first, last and chained digests; the node
+    then rewinds in place if U9 holds, else bootstraps a sibling store and
+    swaps it in, keeping the old one until the new validates (maintainer), and
+    re-attaches. Annex 4.6 gives the proof and the crash, hold and backup rules.
+    Otherwise the suffix may have been acknowledged: the node is refused as
+    `history_diverged`, keeps its data, and rejoins only by `riffdb follower
+    rebootstrap`, whose receipt records accepted loss.
 11. **Persistence and identity.** Per database, `<database>.control.redb` in
     `riffdb-storage-redb` behind a `riffdb-storage-api` port: own writer,
     immediate durability for every vote, append, purge and snapshot, under the
@@ -194,12 +197,11 @@ annex sections 4 and 5 are normative parts of this record.
 1. **Control-plane Raft through OpenRaft (chosen):** proven election, lease and
    membership, for a fast-moving dependency, a store and heartbeats per
    database, epoch gaps and a binding we model-check.
-2. **Repair the custom protocol:** each fix a format change, plus hand-built
-   joint consensus with no external evidence.
+2. **Repair the custom protocol:** format changes and unproven joint consensus.
 3. **Full Raft data path:** a second fsync on the hot path and changed
    acknowledgement (ADR-0178's objection). Rejected.
-4. **External coordinator (etcd):** another failure domain, TTL leases, still
-   this binding. Rejected. raft-rs is weighed in annex section 3.
+4. **External coordinator (etcd):** another failure domain, still this
+   binding. Rejected. Annex section 3 weighs raft-rs; 4.9 the read guards.
 
 ## Consequences
 
@@ -216,9 +218,8 @@ annex sections 4 and 5 are normative parts of this record.
   expresses an epoch, term, vote, designation, forced membership, unfence, or a
   promotion that can lose a quorum-acknowledged commit; automatic truncation
   covers only proven never-acknowledged suffixes, and accepted loss exists only
-  outside quorum epochs, named and recorded; no request skips the lease.
-- **Scale:** Raft carries only control entries; membership, reports, log and
-  store are bounded; each of 32 databases has its own group; no co-location.
+  outside quorum epochs, named and recorded; no request skips confirmation.
+- **Scale:** only control entries enter Raft; one bounded group per database.
 
 ## Checks
 

@@ -18,7 +18,7 @@ touches only `adr/**`, `work_packages.yaml` and `SPEC.md`, and does all of the
 following together:
 
 1. Sets ADR-0387 `status: accepted`, `accepted:` and `acceptance:`, adds
-   `CPC-001` to `CPC-019` to its `requirements`, and regenerates the index.
+   `CPC-001` to `CPC-020` to its `requirements`, and regenerates the index.
 2. Sets `status: superseded` and `superseded_by: [ADR-0387]` on ADR-0358 and
    ADR-0366 (precedent ADR-0197), leaving their bodies unchanged.
 3. Retires ADR-0337's `OBL-0337-2` and `OBL-0337-3` whole by removing them
@@ -104,10 +104,12 @@ A later commit marks this page superseded by `SPEC.md`.
   vote for a higher term under the stated clock assumptions, and MUST stay
   valid while a writing primary's voters are live, independent of changelog
   acknowledgement latency.
-- `CPC-009` (WP-985): Under quorum acknowledgement, a stopped, partitioned,
-  suspended or clock-skewed primary within the bound MUST never have a write
-  acknowledged that a successor's history lacks, and a leader pause beyond the
-  lease MUST resume with admission closed.
+- `CPC-009` (WP-985): A stopped, partitioned, suspended or clock-skewed
+  primary, including one whose clocks froze during a pause, MUST never have a
+  quorum-acknowledged write released that a successor's history lacks, a
+  local-acknowledgement write released that a successor lacks outside an
+  accepted-loss receipt, or a linearizable read answered from state older than
+  a write released before the read arrived.
 - `CPC-010` (WP-984): Voters and learners MUST change only through the
   operator surface as explicit membership phases, never a library single-step
   change; a dead voter MUST be replaceable while a majority is live; a change
@@ -164,6 +166,13 @@ A later commit marks this page superseded by `SPEC.md`.
   first, last and chained digests; MUST remove only frames past the fork
   point; and MUST complete or resume after a crash at any step without
   serving, acknowledging or reporting a position the receipt does not cover.
+- `CPC-020` (WP-983): A linearizable read MUST be answered, and a
+  local-acknowledgement write released, only after a heartbeat round broadcast
+  after the read's snapshot or the write's durability is acknowledged by a
+  majority of every voter configuration and its leadership, designation and
+  persisted vote are rechecked, with no
+  dependence on any clock; concurrent requests MUST share one round; and
+  reads under `Causal`, `Bounded` and `Available` MUST NOT wait for it.
 
 ## 2. SPEC replacements
 
@@ -214,9 +223,11 @@ with
   and the delta to the most advanced reporter as a lower bound. When
   `auto_failover = true` is configured it MUST run over an ADR-0387 control
   plane whose replicated policy is `commit_acknowledgement = "quorum"`; the
-  primary MUST stop admitting writes and releasing results when its data lease
-  ends, before any voter can vote for a higher term, or when its persisted vote
-  leaves its epoch; the designee MUST hold every quorum-acknowledged commit;
+  primary MUST stop admitting writes when its data lease ends, before any
+  voter can vote for a higher term, and MUST NOT release a result once its
+  persisted vote leaves its epoch; a linearizable read or
+  local-acknowledgement release MUST wait for a fresh quorum heartbeat
+  confirmation; the designee MUST hold every quorum-acknowledged commit;
   and a promotion or history truncation that can discard an epoch designated
   without quorum acknowledgement MUST be explicit and record accepted loss.
 
@@ -364,11 +375,16 @@ follower's lease end. A self-quorum leader (only voter) holds its lease while
 it is leader and not transferring, as OpenRaft's own `is_lease_valid` does; no
 other node can vote.
 
-Assumptions, beside U4: a paused virtual machine's clocks advance, and a
-node's data directory, which carries its control store, is never rolled back
-out of band (a file, volume or virtual machine snapshot restored under a
-running membership). Neither is detected; a rollback can make a node vote
-twice in one term or forget a durable acknowledgement.
+No safety property rests on this lease (4.9); it bounds how long a deposed
+primary keeps admitting writes that cannot complete, and so availability. A
+paused virtual machine whose clocks freeze (U4) costs only that.
+
+Assumption A1: a node's data directory, which carries its control store, is
+never rolled back out of band (a file, volume or virtual machine snapshot
+restored under a running membership). It is not detected in 0.3.0; a rollback
+can make a node vote twice in one term or forget a durable acknowledgement.
+Follow-up WP-987, not a 0.3.0 gate, adds detection that works on a single
+disk.
 
 ### 4.4 Membership phases and barrier (decision 8)
 
@@ -429,10 +445,14 @@ head. (2) It asks the primary to record `SuffixDiscarded`; the primary checks
 that the fork point is on its lineage with a matching hash and commits an
 audit receipt through the coordinator, idempotent by node id, incarnation and
 range, and quorum-acknowledged. (3) The node writes a CRC intent file naming
-the receipt. (4) It rebuilds to the fork point: by inverse application of the
-suffix's receipts if they carry enough to invert [U9: WP-984 probes], else by
-bootstrapping a sibling store from the primary and swapping it in by rename
-and directory fsync, keeping the old store until the new one validates.
+the receipt. (4) It rebuilds to the fork point (maintainer, 2026-11-21): if
+WP-984's U9 probe proves that V3 receipts carry enough to invert, by rewinding
+in place, applying the inverse of each suffix receipt from the head down
+under the intent; otherwise by bootstrapping a sibling store from the primary
+and swapping it in by rename and directory fsync, keeping the old store until
+the new one validates. The selection is made once, by WP-984 from the probe,
+not per run; an in-place rewind that meets a receipt it cannot invert stops,
+and the node continues by the sibling path from the same intent.
 (5) It removes the intent and re-attaches. A crash resumes from the intent;
 the receipt is idempotent. During (1) to (5) the node serves no reads, sends
 no acknowledgements, and reports its pre-truncation store, which ranks below
@@ -478,6 +498,71 @@ permitted only when every epoch it can discard, from the fork point to the
 discarded head, was designated under quorum; otherwise only `promote
 --accept-loss` or `riffdb follower rebootstrap` applies.
 
+### 4.9 Confirmation of reads and local releases (decision 7)
+
+*Scope.* A linearizable read is a result the primary answers as its current
+committed state with no frontier or token bounding it: the reads ADR-0337 and
+ADR-0358 call linearizable, including a read-only command's outcome. Reads
+under `Causal`, `Bounded` and `Available` are defined by frontiers: a deposed
+primary answers them from its own lineage, and a token naming a later
+lineage fails closed (REP-004), so they need no confirmation. Which primary
+paths promise current state is inventoried first by WP-983 [U10].
+
+*Guard.* The release gate collects linearizable reads whose snapshot is taken
+and local-acknowledgement writes that are durable, then calls OpenRaft's read
+linearizer with `ReadPolicy::ReadIndex`, once for the whole batch, after the
+last member joined it. OpenRaft answers only when a heartbeat round broadcast
+after the call is acknowledged by a quorum of the effective membership, which
+for a joint membership is a majority of each configuration; it orders rounds
+by a send stamp of time and heartbeat round number, so a round broadcast after
+the call ranks above every earlier one even if the clock has not moved [R:
+`core/raft_core.rs`, the comment and comparison around `SendStamp::new(now -
+max_quorum_ack_age, heartbeat_round)`]. The gate then rechecks decision 5
+(leadership, designation, vote cell) and answers; any failure returns the
+read as unavailable and the write as `OutcomeUnknown`.
+
+*Proof.* Let x be the batch's call point, after every member's snapshot or
+durability. Each acknowledging voter acknowledged at term t after x, so it had
+not then voted above t. A higher-term leader needs votes from a majority of
+every configuration, which meets the acknowledging quorum (4.4 keeps
+configurations overlapping), so it was elected after some acknowledger's
+acknowledgement, after x. So at x this primary was the only one that could
+have released anything at a higher position, and no other designation existed.
+A read linearizes at its snapshot point: every write released before it was
+released by this primary or its predecessors and is in the snapshot. A local
+write was durable on this primary before any successor's designation, so a
+successor either holds it or discards it inside an explicit accepted-loss
+receipt that covers the old primary's unreported suffix. Nothing uses a clock,
+so a frozen, stepped or skewed clock cannot break it. Quorum acknowledgement
+needs no extra round: K voters acknowledging under the epoch after durability,
+plus the primary, form the same kind of quorum (section 5).
+
+*No cheaper guard closes the hole.* Between resuming and receiving its first
+message from a peer, a primary whose clocks froze holds exactly the state it
+had before the pause, so any rule decided only from local state answers as it
+would have without the pause, while in real time a successor may already
+write. A guard must therefore wait for a message from a majority sent after
+the request point: one round trip. The options weighed: followers reporting
+elapsed time, or refusing stale heartbeat stamps, inform the leader only on
+the next round, which is this guard at a later moment; comparing
+`CLOCK_BOOTTIME` with `CLOCK_REALTIME` or a peer clock catches a jump only
+once real time is corrected (NTP may step much later, and a hypervisor may
+correct both clocks together), so it narrows the window but does not close
+it; a fresh round only after a detected discontinuity inherits that
+detector's gap.
+
+*Cost.* One control-plane round trip to the fastest majority, added to each
+linearizable read and each local-acknowledgement release; heartbeats write
+nothing (U8), so no follower fsync: a same-zone round trip is well under a
+millisecond, against the hundreds of microseconds to milliseconds of a local
+fsync already on the write path. Batching shares one round among all
+requests waiting, so the message cost is one round per batch rather than per
+request; the throughput effect is measured by WP-983 on ADR-0385 profile A,
+not assumed. Writes under quorum acknowledgement and
+`Causal`, `Bounded` or `Available` reads pay nothing. A single-voter cluster
+confirms at once. The lease-only alternative (zero cost) stays open to the
+maintainer only by reinstating U4 as a safety assumption.
+
 ## 5. Proof of decision 6(d)
 
 Let c be a commit of epoch e, released under quorum acknowledgement: it was
@@ -503,13 +588,14 @@ designee ranks at or above h, so the designee's history contains c.
 | U1 | The initial vote can be seeded so the epoch base is 0 | WP-980 |
 | U2 | Only promotion and the certificate assume epoch + 1 | WP-980 |
 | U3 | The coordinator can open a new admission generation in process | WP-983 |
-| U4 | A paused virtual machine's clocks advance on the campaign hosts | WP-985, ADR-0385 |
+| U4 | A paused virtual machine's clocks advance on the campaign hosts; now availability only (4.9) | WP-985, ADR-0385 N8 |
 | U5 | Replicated registrations survive promotion as usable holds | WP-984 |
 | U6 | A prefix follower resumes across a `Fork` through the inheritance fact | WP-984 |
 | U7 | The exclusive maintenance owner covers the control store | WP-981 |
 | U8 | Steady-state heartbeats write nothing to the control store | WP-980 |
 | U9 | V3 receipts carry enough to invert a suffix in place | WP-984 |
-| A1 | No out-of-band rollback of a member's data directory (4.3); not detected | assumption |
+| U10 | The primary read paths promising current state are enumerable and gateable | WP-983 |
+| A1 | No out-of-band rollback of a member's data directory (4.3); detection is follow-up WP-987 | assumption |
 
 A premise that proves false stops its package, which reports to the
 maintainer before building around it.
