@@ -36979,8 +36979,9 @@ work_packages:
   tier: guarantee
   depends_on: [WP-953]
   objective: Implement ADR-0380 decisions 2 through 6, 10 through 12, 16 (primary),
-    17, and the SPEC wording of 22. Add the proposal mode and paced release to the
-    existing CutoverHoldGate, hold and resume the saga, outbox, retention, and
+    and 17; ADR-0380's acceptance commit installs decision 22's SPEC text. Add
+    the proposal mode and paced release to the existing CutoverHoldGate, hold
+    and resume the saga, outbox, retention, and
     columnar workers, add the backstops and the write-ahead stream audit, drive
     propose, activate, and stage-preserving withdrawal with retry on single and
     multi-database paths, and fix the measured readiness and swap budgets.
@@ -37011,7 +37012,7 @@ work_packages:
   - Primary proposal driver, activation, withdrawal with the replicated withdrawn record, retry, and restart rules.
   - Gate bypass for status, controls, and fence; status phases and counts; CLI progress lines.
   - Write-park and swap measurements on both bench profiles and the evidence check script.
-  - Real-daemon and process-crash tests for every WP-958 requirement, CQA-003 to CQA-009; SPEC, handbook, and release notes.
+  - Real-daemon and process-crash tests for every WP-958 requirement, CQA-003 to CQA-009; handbook and release notes.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-958
   - ./scripts/check-adr-obligations
@@ -37110,7 +37111,7 @@ work_packages:
   deliverables:
   - Handshake protocol revision with typed refusal on both roles and a follower health finding.
   - Refusal before format mutation for in-flight format 1 receipts, naming the operation, and the offline abort.
-  - Old-binary fixtures, the offline upgrade test, REP-010 wording, upgrade handbook page, release notes.
+  - Old-binary fixtures, the offline upgrade test, upgrade handbook page, release notes.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-960
   - ./scripts/check-adr-obligations

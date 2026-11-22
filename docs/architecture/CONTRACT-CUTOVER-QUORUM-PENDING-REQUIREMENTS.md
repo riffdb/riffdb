@@ -14,7 +14,8 @@ the requirement. The prefix `CQA` occurs nowhere in `SPEC.md`.
 
 ## Acceptance-commit mechanics
 
-ADR-0387 is accepted before ADR-0380, which requires it. The ADR-0380
+ADR-0384 and ADR-0387 are accepted before ADR-0380, which requires
+ADR-0387 and edits SPEC passages both of them replace. The ADR-0380
 acceptance commit touches only `adr/**`, `work_packages.yaml` and `SPEC.md`,
 and does all of the following together:
 
@@ -28,12 +29,14 @@ and does all of the following together:
    row `` | `CQA-*` | Contract cutover activation at follower quorum | `` after
    the `MIG-*` row of Appendix E, without which `check-requirement-coverage`
    treats the identifiers as unknown.
-3. Adds each identifier to its owning package's `requirements`.
-
-Decision 22's SPEC wording is not installed by this commit. WP-958 applies it
-with the behaviour, as its objective states: decision 22 gives verbatim text
-for `MIG-022`, `REP-006` and `REP-010`, but only describes the `MIG-023` and
-`REP-005` additions, so there is no exact text to install at acceptance.
+3. Applies section 2 verbatim (decision 22), after ADR-0384's and
+   ADR-0387's SPEC edits are already in `SPEC.md`, in this order: (a)
+   `MIG-022`'s final sentence; (b) `MIG-023` whole; (c) the append to
+   `REP-005` as ADR-0387 replaces it; (d) the append to `REP-006` as ADR-0387
+   replaces it; (e) the append to `REP-010` as ADR-0384 replaces it. Existing
+   `req:` tags on replaced text stay; the packages that change the behaviour
+   (WP-958, WP-959, WP-960) re-check them.
+4. Adds each identifier to its owning package's `requirements`.
 
 `./scripts/check-adr-obligations` then passes because the record declares no
 obligation, and `./scripts/check-requirement-coverage` passes because every new
@@ -144,3 +147,67 @@ superseded by `SPEC.md`.
 - `CQA-017` (WP-955; `an_offline_apply_serves_the_successor_only_after_the_quorum_holds_it`):
   An offline apply under quorum acknowledgement MUST admit no application
   request under the successor until the required followers hold the cutover.
+
+## 2. SPEC text (decision 22)
+
+Each passage is installed verbatim by step 3 of the mechanics above.
+
+**(a) `MIG-022`.** Replace the sentence beginning `Final `CuttingOver` MUST
+park incoming requests` and ending `release parked requests into `v2`.` with:
+
+Final `CuttingOver` MUST hold writes while reads continue on `v1`, propose one
+`ContractMigrationCutover`, and swap the generation only after the followers
+required by `MIG-023` have durably prepared it; a proposal that is not
+prepared in time MUST be withdrawn with every stage retained and proposed
+again.
+
+**(b) `MIG-023`.** Replace the whole requirement with:
+
+`MIG-023` Primary `Changelog V3` MUST emit `OnlineMigrationPrepareV1` (binding
+`MigrationBundleV1` and `anchor_seq`), `ContractMigrationCutoverV1`, and
+`OnlineMigrationAbortV1` so attached followers stage the deterministic
+migration in parallel without manual follower rebuilds. A follower whose stage
+has replayed every receipt through its acknowledged position MUST report
+readiness, and readiness MUST NOT count as holding a cutover. Under quorum
+acknowledgement the primary MUST propose the cutover bound to the exact
+predecessor tail P only when enough followers are ready; a caught-up follower
+MUST trial-apply it and durably write a prepared marker before reporting it
+prepared, and a marker is not an acknowledgement. The cutover is held when,
+in every counting set, the lesser of K + 1 and the set's size have prepared or
+applied it, each reporting under the primary's epoch; K is the acknowledgement
+count of the primary's epoch, and the counting sets are, under an ADR-0387
+control plane, each voter configuration in effect without the primary and
+excluding learners, and otherwise the registered followers. The primary MUST
+activate the cutover only once it is held, and then notify its followers; a prepared follower
+MUST commit the cutover from its marker on that notice only while its
+persisted vote maps to the marker's epoch, and otherwise only as a frame
+streamed by a later designee. A node MUST NOT answer an application request
+under the successor before it knows the cutover is held. A proposal not held by its
+deadline MUST be withdrawn by a replicated record committed as the primary's
+next transaction, every stage MUST be kept, and a follower MUST delete its
+marker when it applies any transaction after P other than the cutover. Under
+local acknowledgement or without replication the cutover is held at once.
+
+**(c) `REP-005`, as ADR-0387 replaces it.** Append:
+
+A node whose store contains a contract cutover it does not know to be held
+MUST answer no application request until it learns that the cutover is held.
+Under an ADR-0387 control plane a designee whose frontier report ranks
+prepared for a cutover MUST commit it from its marker before its designation
+is appended, and a node whose store holds a cutover that the designee's
+lineage lacks MUST report `unheld_cutover_abandoned` and MUST NOT serve.
+Without a control plane, a promotion whose target has neither applied nor
+prepared the fenced primary's latest held cutover MUST be refused with
+`HELD_CUTOVER_LOSS_NOT_ACCEPTED` unless the request names that operation as
+accepted loss, and the promotion receipt, audit record and log MUST then
+record the dropped cutover.
+
+**(d) `REP-006`, as ADR-0387 replaces it.** Append:
+
+Activation of a contract cutover is an outcome under this rule.
+
+**(e) `REP-010`, as ADR-0384 replaces it.** Append:
+
+A release that changes the replication protocol revision MUST be refused at
+the stream handshake by both sides with a typed outcome until both run it, and
+no contract migration may be in flight across it.
