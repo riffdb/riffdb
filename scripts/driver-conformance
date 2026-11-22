@@ -484,6 +484,35 @@ export RIFFDB_CONFORMANCE_UNCERTAIN_SOCKET="$uncertain_socket"
 export RIFFDB_CONFORMANCE_UNCERTAIN_IDENTITY="$work_root/uncertain-identity.json"
 export RIFFDB_CONFORMANCE_ARM_FILE="$arm_file"
 
+# Stored-outcome mode: the reply is severed once and the server stays
+# reachable, so every runner's recovery call must return the stored outcome,
+# and a different request under the same key must be refused as key reuse.
+rm -f "$arm_file"
+RIFFDB_CONFORMANCE_EXPECT_STORED=1 run_rust_surface >"$work_root/rust-stored.json"
+rm -f "$arm_file"
+RIFFDB_CONFORMANCE_EXPECT_STORED=1 "$go_runner" >"$work_root/go-stored.json"
+rm -f "$arm_file"
+RIFFDB_CONFORMANCE_EXPECT_STORED=1 node "$application_source/runner/typescript.mjs" >"$work_root/typescript-stored.json"
+rm -f "$arm_file"
+RIFFDB_CONFORMANCE_EXPECT_STORED=1 \
+    PYTHONPATH="$work_root/application/generated/python" \
+    "$python_bin" "$application_source/runner/python.py" >"$work_root/python-stored.json"
+rm -f "$arm_file"
+RIFFDB_CONFORMANCE_EXPECT_STORED=1 \
+    RIFFDB_CONFORMANCE_TRANSPORT=driver_socket \
+    PYTHONPATH="$work_root/application/generated/python" \
+    "$python_bin" "$application_source/runner/python.py" >"$work_root/python-socket-stored.json"
+rm -f "$arm_file"
+"$python_bin" "$repo_root/scripts/driver_conformance_surfaces.py" run-cli \
+    --cli-bin "$cli_bin" \
+    --app-dir "$work_root/application" \
+    --config "$work_root/app-cli.toml" \
+    --mode stored \
+    --uncertain-endpoint "https://127.0.0.1:$proxy_port" \
+    --arm-file "$arm_file" >"$work_root/cli-stored.json"
+
+# Unknown mode: the reply is severed and the proxy then refuses every
+# connection, so the recovery call cannot reach the server.
 rm -f "$arm_file"
 RIFFDB_CONFORMANCE_EXPECT_UNCERTAIN=1 run_rust_surface >"$work_root/rust-uncertain.json"
 rm -f "$arm_file"
@@ -508,13 +537,8 @@ rm -f "$arm_file"
     --uncertain-endpoint "https://127.0.0.1:$proxy_port" \
     --arm-file "$arm_file" >"$work_root/cli-uncertain.json"
 
-for surface in rust go typescript python python-socket cli; do
-    jq -e '.schema == "riffdb.driver-conformance-fault/v1"
-           and .fault == "outcome_unknown"
-           and .uncertain == true
-           and .replayed == true' \
-        "$work_root/$surface-uncertain.json" >/dev/null
-done
+# Every runner must have reported exactly the same recovery in both modes.
+"$python_bin" "$repo_root/tests/drivers/recovery_parity.py" --reports-dir "$work_root"
 
 kill_bg_pid "$uncertain_driver_pid"
 uncertain_driver_pid=

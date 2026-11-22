@@ -83,6 +83,80 @@ async fn run_async() -> TestResult<()> {
     let organization_id = "018f0f8b-7c6d-7e31-8a4f-000000000100".to_owned();
     let item_id = "018f0f8b-7c6d-7e31-8a4f-000000000101".to_owned();
 
+    if std::env::var_os("RIFFDB_CONFORMANCE_EXPECT_STORED").is_some() {
+        // The reply is severed once and the server stays reachable, so the
+        // client's recovery call must return the stored outcome as the
+        // command's own result, with no error and no resubmission.
+        let uncertain_endpoint = required("RIFFDB_CONFORMANCE_UNCERTAIN_ENDPOINT")?;
+        let arm_file = PathBuf::from(required("RIFFDB_CONFORMANCE_ARM_FILE")?);
+        let mut stored_client =
+            connect_client(&uncertain_endpoint, &trust_root, &credential_path, 1).await?;
+        let warm = generated::ItemPageParams {
+            organization_id: organization_id.clone(),
+            item_id: item_id.clone(),
+        };
+        let _ = stored_client.item_page(warm.clone()).await?;
+        let stored_input = generated::CreateItemInput {
+            title: "Stored Rust item".to_owned(),
+            token_digest: "rust-stored-secret".to_owned(),
+            item_id: "018f0f8b-7c6d-7e31-8a4f-000000000198".to_owned(),
+            idempotency_key: "driver-conformance-rust-stored-v1".to_owned(),
+            organization_id: organization_id.clone(),
+        };
+        // The same key with different input: a different request.
+        let reused_key_input = generated::CreateItemInput {
+            title: "Different Rust item under a used key".to_owned(),
+            item_id: "018f0f8b-7c6d-7e31-8a4f-000000000197".to_owned(),
+            ..stored_input.clone()
+        };
+        fs::write(&arm_file, b"once\n")?;
+        let recovered = stored_client
+            .create_item(stored_input)
+            .await
+            .map_err(|error| {
+                format!("Rust did not return the stored outcome after a severed reply: {error:?}")
+            })?;
+        if !recovered.replayed
+            || !matches!(recovered.outcome, generated::CreateItemOutcome::Created)
+        {
+            return Err("Rust stored outcome was not the replayed Created outcome".into());
+        }
+        fs::remove_file(&arm_file)?;
+        let _ = stored_client.item_page(warm).await?;
+        fs::write(&arm_file, b"once\n")?;
+        let reuse = stored_client.create_item(reused_key_input).await;
+        fs::remove_file(&arm_file)?;
+        let key_reuse_refused = match &reuse {
+            Err(ApplicationClientError::Client(error)) => {
+                error.public_error().is_some_and(|error| {
+                    error.kind() == riffdb_errors::PublicErrorKind::IdempotencyKeyReuse
+                }) || error.application_error().is_some_and(|error| {
+                    error.code() == riffdb_errors::ApplicationErrorCode::IdempotencyKeyReuse
+                })
+            }
+            _ => false,
+        };
+        if !key_reuse_refused {
+            return Err(format!(
+                "Rust did not report idempotency-key reuse for a different request under a used \
+                 key, got {:?}",
+                reuse.map(|result| result.replayed)
+            )
+            .into());
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "riffdb.driver-conformance-fault/v1",
+                "fault": "stored_outcome",
+                "recovered": true,
+                "replayed": true,
+                "key_reuse_refused": true,
+            })
+        );
+        return Ok(());
+    }
+
     if std::env::var_os("RIFFDB_CONFORMANCE_EXPECT_UNCERTAIN").is_some() {
         let uncertain_endpoint = required("RIFFDB_CONFORMANCE_UNCERTAIN_ENDPOINT")?;
         let arm_file = PathBuf::from(required("RIFFDB_CONFORMANCE_ARM_FILE")?);

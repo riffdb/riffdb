@@ -95,6 +95,69 @@ def main() -> None:
     extra_3 = UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}53")
     extra_4 = UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}54")
 
+    if os.environ.get("RIFFDB_CONFORMANCE_EXPECT_STORED") == "1":
+        # The reply is severed once and the server stays reachable, so the
+        # shared client's recovery call must return the stored outcome as the
+        # command's own result, with no error and no resubmission.
+        arm_file = Path(os.environ["RIFFDB_CONFORMANCE_ARM_FILE"])
+        stored_input = CreateItemInput(
+            title=f"Stored {surface_name} item",
+            token_digest=f"{surface_name}-stored-secret",
+            item_id=UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}98"),
+            idempotency_key=f"driver-conformance-{surface_name}-stored-v1",
+            organization_id=organization_id,
+        )
+        # The same key with different input: a different request.
+        reused_key_input = CreateItemInput(
+            title=f"Different {surface_name} item under a used key",
+            token_digest=f"{surface_name}-stored-secret",
+            item_id=UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}97"),
+            idempotency_key=f"driver-conformance-{surface_name}-stored-v1",
+            organization_id=organization_id,
+        )
+        key_reuse_refused = False
+        with connect_transport(uncertain=True) as stored_transport:
+            stored_client = DriverConformanceClient(stored_transport, AttemptBudget(1))
+            stored_client.item_page(
+                ItemPageParams(organization_id=organization_id, item_id=item_id)
+            )
+            arm_file.write_text("once\n", encoding="utf-8")
+            recovered = stored_client.create_item(stored_input)
+            if not recovered.replayed or not isinstance(recovered.outcome, CreateItemCreated):
+                raise RuntimeError(
+                    f"{surface_name} did not return the stored outcome after a severed reply"
+                )
+            arm_file.unlink()
+            stored_client.item_page(
+                ItemPageParams(organization_id=organization_id, item_id=item_id)
+            )
+            arm_file.write_text("once\n", encoding="utf-8")
+            try:
+                stored_client.create_item(reused_key_input)
+            except RiffDbApplicationError as error:
+                key_reuse_refused = (
+                    error.details.code is ApplicationErrorCode.IDEMPOTENCY_KEY_REUSE
+                )
+            arm_file.unlink()
+        if not key_reuse_refused:
+            raise RuntimeError(
+                f"{surface_name} did not report idempotency-key reuse for a different "
+                "request under a used key"
+            )
+        print(
+            json.dumps(
+                {
+                    "schema": "riffdb.driver-conformance-fault/v1",
+                    "fault": "stored_outcome",
+                    "recovered": True,
+                    "replayed": True,
+                    "key_reuse_refused": True,
+                },
+                separators=(",", ":"),
+            )
+        )
+        return
+
     if os.environ.get("RIFFDB_CONFORMANCE_EXPECT_UNCERTAIN") == "1":
         uncertain_input = CreateItemInput(
             title=f"Uncertain {surface_name} item",

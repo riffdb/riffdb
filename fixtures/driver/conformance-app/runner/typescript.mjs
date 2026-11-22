@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -20,7 +20,68 @@ const identity = await loadIdentity(process.env.RIFFDB_CONFORMANCE_IDENTITY);
 const organizationId = "018f0f8b-7c6d-7e31-8a4f-000000000300";
 const itemId = "018f0f8b-7c6d-7e31-8a4f-000000000301";
 
-if (process.env.RIFFDB_CONFORMANCE_EXPECT_UNCERTAIN === "1") {
+if (process.env.RIFFDB_CONFORMANCE_EXPECT_STORED === "1") {
+  // The reply is severed once and the server stays reachable, so the shared
+  // client's recovery call must return the stored outcome as the command's
+  // own result, with no error and no resubmission.
+  const storedIdentity = await loadIdentity(process.env.RIFFDB_CONFORMANCE_UNCERTAIN_IDENTITY);
+  const storedDriver = await DriverApplicationTransport.connect({
+    socketPath: process.env.RIFFDB_CONFORMANCE_UNCERTAIN_SOCKET,
+    identity: storedIdentity,
+  });
+  const armFile = process.env.RIFFDB_CONFORMANCE_ARM_FILE;
+  const storedInput = {
+    title: "Stored TypeScript item",
+    token_digest: "ts-stored-secret",
+    item_id: "018f0f8b-7c6d-7e31-8a4f-000000000398",
+    idempotency_key: "driver-conformance-typescript-stored-v1",
+    organization_id: organizationId,
+  };
+  // The same key with different input: a different request.
+  const reusedKeyInput = {
+    ...storedInput,
+    title: "Different TypeScript item under a used key",
+    item_id: "018f0f8b-7c6d-7e31-8a4f-000000000397",
+  };
+  let keyReuseRefused = false;
+  try {
+    const storedClient = new DriverConformanceClient(
+      new DriverGeneratedApplicationTransport(storedDriver),
+      1,
+    );
+    await storedClient.itemPage({ organization_id: organizationId, item_id: itemId });
+    await writeFile(armFile, "once\n");
+    const recovered = await storedClient.createItem(storedInput);
+    if (!recovered.replayed || recovered.outcome.outcome !== "Created") {
+      throw new Error("TypeScript did not return the stored outcome after a severed reply");
+    }
+    await rm(armFile);
+    await storedClient.itemPage({ organization_id: organizationId, item_id: itemId });
+    await writeFile(armFile, "once\n");
+    try {
+      await storedClient.createItem(reusedKeyInput);
+    } catch (error) {
+      keyReuseRefused = error instanceof DriverApplicationError
+        && error.details.code === "RDB-COMMAND-0101"
+        && error.details.outcomeUncertain === false;
+    }
+    await rm(armFile);
+  } finally {
+    await storedDriver.shutdown();
+  }
+  if (!keyReuseRefused) {
+    throw new Error(
+      "TypeScript did not report idempotency-key reuse for a different request under a used key",
+    );
+  }
+  console.log(JSON.stringify({
+    schema: "riffdb.driver-conformance-fault/v1",
+    fault: "stored_outcome",
+    recovered: true,
+    replayed: true,
+    key_reuse_refused: true,
+  }));
+} else if (process.env.RIFFDB_CONFORMANCE_EXPECT_UNCERTAIN === "1") {
   const uncertainIdentity = await loadIdentity(process.env.RIFFDB_CONFORMANCE_UNCERTAIN_IDENTITY);
   const uncertainDriver = await DriverApplicationTransport.connect({
     socketPath: process.env.RIFFDB_CONFORMANCE_UNCERTAIN_SOCKET,

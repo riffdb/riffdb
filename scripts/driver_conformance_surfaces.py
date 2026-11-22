@@ -39,6 +39,13 @@ def reset_close(sock: socket.socket) -> None:
 
 _PROXY_LOCK = threading.Lock()
 _BLACKOUT_TOKEN: tuple[int, int] | None = None
+# An arm that has already severed its one reply and no longer affects traffic.
+_SPENT_TOKEN: tuple[int, int] | None = None
+
+# Arm-file content that severs exactly one reply and then lets traffic
+# through again, so the client's recovery call reaches the server. Any other
+# content severs the reply and then refuses every connection (a blackout).
+ARM_ONCE = "once\n"
 
 
 def _current_arm_token(arm_file: Path) -> tuple[int, int] | None:
@@ -49,7 +56,30 @@ def _current_arm_token(arm_file: Path) -> tuple[int, int] | None:
             global _BLACKOUT_TOKEN
             _BLACKOUT_TOKEN = None
         return None
-    return (st.st_mtime_ns, st.st_size)
+    token = (st.st_mtime_ns, st.st_size)
+    with _PROXY_LOCK:
+        if _SPENT_TOKEN == token:
+            return None
+    return token
+
+
+def _arm_severs_once(arm_file: Path) -> bool:
+    try:
+        return arm_file.read_text(encoding="utf-8") == ARM_ONCE
+    except OSError:
+        return False
+
+
+def spent_marker(arm_file: Path) -> Path:
+    """The file a sever-once arm leaves behind once it has cut its reply."""
+    return arm_file.with_name(arm_file.name + ".spent")
+
+
+def _mark_spent(token: tuple[int, int], arm_file: Path) -> None:
+    with _PROXY_LOCK:
+        global _SPENT_TOKEN
+        _SPENT_TOKEN = token
+    spent_marker(arm_file).write_text("spent\n", encoding="utf-8")
 
 
 def _is_blackout(token: tuple[int, int] | None) -> bool:
@@ -127,9 +157,11 @@ def handle_proxy_conn(
                     ):
                         # Drain remaining response frames from riffdbd so the
                         # group-commit epoch has durably flushed before severing
-                        # the client connection with TCP RST, and hold blackout
-                        # for this arm token so automatic GetOutcome follow-ups
-                        # on the uncertain endpoint also fail closed.
+                        # the client connection with TCP RST. A blackout arm
+                        # then refuses every connection for this arm token, so
+                        # the client's recovery call also fails closed; a
+                        # sever-once arm is spent, so the recovery call
+                        # reaches the server.
                         while True:
                             more, _, _ = select.select([upstream_sock], [], [], 0.15)
                             if not more:
@@ -140,7 +172,10 @@ def handle_proxy_conn(
                                 break
                             if not extra:
                                 break
-                        _mark_blackout(token)
+                        if _arm_severs_once(arm_file):
+                            _mark_spent(token, arm_file)
+                        else:
+                            _mark_blackout(token)
                         reset_close(client_sock)
                         return
                     client_sock.setblocking(True)
@@ -848,6 +883,87 @@ def run_cli_surface(
             dest.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
             return dest
 
+        if mode == "stored":
+            # The reply is severed once and the server stays reachable, so
+            # the CLI's recovery call must return the stored outcome as the
+            # command's own result. Each CLI run opens a fresh connection
+            # while armed, and the proxy cannot tell where in that new TLS
+            # stream the command lies, so the cut may land before the command
+            # reaches the server. The outcome is therefore stored first; the
+            # armed run must then recover it wherever the cut lands, and a run
+            # without recovery reports an unknown outcome instead.
+            assert uncertain_endpoint is not None and arm_file is not None
+            stored_payload = {
+                "title": "Stored CLI item",
+                "token_digest": "cli-stored-secret",
+                "item_id": {"$uuid": "018f0f8b-7c6d-7e31-8a4f-000000000798"},
+                "idempotency_key": "driver-conformance-cli-stored-v1",
+                "organization_id": {"$uuid": org_id},
+            }
+            # The same key with different input: a different request.
+            reused_key_payload = dict(
+                stored_payload,
+                title="Different CLI item under a used key",
+                item_id={"$uuid": "018f0f8b-7c6d-7e31-8a4f-000000000797"},
+            )
+            stored_args = [
+                "--endpoint",
+                uncertain_endpoint,
+                "--max-attempts",
+                "1",
+                "command",
+                "run",
+                "CreateItem",
+                "--input",
+            ]
+            stored_file = write_payload(stored_payload)
+            rc_first, parsed_first, combined_first = invoke_cli(
+                ["command", "run", "CreateItem", "--input", str(stored_file)]
+            )
+            if rc_first != 0 or parsed_first.get("result", {}).get("status") != "committed":
+                raise RuntimeError(f"CLI stored-mode command did not commit: {combined_first}")
+            marker = spent_marker(arm_file)
+            marker.unlink(missing_ok=True)
+            arm_file.write_text(ARM_ONCE, encoding="utf-8")
+            rc, parsed, combined = invoke_cli([*stored_args, str(stored_file)])
+            if not marker.exists():
+                raise RuntimeError("the proxy did not sever the CLI's stored-mode reply")
+            if rc != 0 or parsed.get("result", {}).get("status") != "replayed":
+                raise RuntimeError(
+                    f"CLI did not return the stored outcome after a severed reply: {combined}"
+                )
+            arm_file.unlink()
+            marker.unlink()
+            arm_file.write_text(ARM_ONCE, encoding="utf-8")
+            rc_reuse, parsed_reuse, combined_reuse = invoke_cli(
+                [*stored_args, str(write_payload(reused_key_payload))]
+            )
+            arm_file.unlink()
+            if not marker.exists():
+                raise RuntimeError("the proxy did not sever the CLI's key-reuse reply")
+            marker.unlink()
+            if rc_reuse == 0 or (
+                "RDB-COMMAND-0101" not in combined_reuse
+                and "idempotency_key_reuse" not in combined_reuse
+            ):
+                raise RuntimeError(
+                    "CLI did not report idempotency-key reuse for a different request "
+                    f"under a used key: rc={rc_reuse}: {combined_reuse}"
+                )
+            print(
+                json.dumps(
+                    {
+                        "schema": "riffdb.driver-conformance-fault/v1",
+                        "fault": "stored_outcome",
+                        "recovered": True,
+                        "replayed": True,
+                        "key_reuse_refused": True,
+                    },
+                    separators=(",", ":"),
+                )
+            )
+            return 0
+
         if mode == "uncertain":
             assert uncertain_endpoint is not None and arm_file is not None
             uncertain_payload = {
@@ -1502,7 +1618,7 @@ def main() -> int:
     cli.add_argument("--config", type=Path, required=True)
     cli.add_argument(
         "--mode",
-        choices=("normal", "uncertain", "auth-diag", "revoked"),
+        choices=("normal", "stored", "uncertain", "auth-diag", "revoked"),
         default="normal",
     )
     cli.add_argument("--uncertain-endpoint", default=None)

@@ -94,6 +94,74 @@ func run() error {
 	organizationID := "018f0f8b-7c6d-7e31-8a4f-000000000200"
 	itemID := "018f0f8b-7c6d-7e31-8a4f-000000000201"
 
+	if os.Getenv("RIFFDB_CONFORMANCE_EXPECT_STORED") == "1" {
+		// The reply is severed once and the server stays reachable, so the
+		// shared client's recovery call must return the stored outcome as the
+		// command's own result, with no error and no resubmission.
+		storedIdentity, err := loadIdentity(os.Getenv("RIFFDB_CONFORMANCE_UNCERTAIN_IDENTITY"))
+		if err != nil {
+			return err
+		}
+		storedSession, err := riffdb.Connect(ctx, os.Getenv("RIFFDB_CONFORMANCE_UNCERTAIN_SOCKET"), storedIdentity)
+		if err != nil {
+			return err
+		}
+		defer storedSession.Close()
+		storedClient, err := generated.NewClient(storedSession, 1)
+		if err != nil {
+			return err
+		}
+		armFile := os.Getenv("RIFFDB_CONFORMANCE_ARM_FILE")
+		storedInput := generated.CreateItemInput{
+			Title:          "Stored Go item",
+			TokenDigest:    "go-stored-secret",
+			ItemId:         "018f0f8b-7c6d-7e31-8a4f-000000000298",
+			IdempotencyKey: "driver-conformance-go-stored-v1",
+			OrganizationId: organizationID,
+		}
+		// The same key with different input: a different request.
+		reusedKeyInput := storedInput
+		reusedKeyInput.Title = "Different Go item under a used key"
+		reusedKeyInput.ItemId = "018f0f8b-7c6d-7e31-8a4f-000000000297"
+		if _, err := storedClient.ItemPage(ctx, generated.ItemPageParams{OrganizationId: organizationID, ItemId: itemID}); err != nil {
+			return err
+		}
+		if err := os.WriteFile(armFile, []byte("once\n"), 0o600); err != nil {
+			return err
+		}
+		recovered, err := storedClient.CreateItem(ctx, storedInput)
+		if err != nil {
+			return fmt.Errorf("Go did not return the stored outcome after a severed reply: %w", err)
+		}
+		if !recovered.Replayed {
+			return errors.New("Go stored outcome was not marked replayed")
+		}
+		if err := os.Remove(armFile); err != nil {
+			return err
+		}
+		if _, err := storedClient.ItemPage(ctx, generated.ItemPageParams{OrganizationId: organizationID, ItemId: itemID}); err != nil {
+			return err
+		}
+		if err := os.WriteFile(armFile, []byte("once\n"), 0o600); err != nil {
+			return err
+		}
+		_, err = storedClient.CreateItem(ctx, reusedKeyInput)
+		var reuseErr *riffdb.ApplicationError
+		if !errors.As(err, &reuseErr) || reuseErr.Details.Code != "RDB-COMMAND-0101" || reuseErr.Details.OutcomeUncertain {
+			return fmt.Errorf("Go did not report idempotency-key reuse for a different request under a used key, got: %w", err)
+		}
+		if err := os.Remove(armFile); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"schema":            "riffdb.driver-conformance-fault/v1",
+			"fault":             "stored_outcome",
+			"recovered":         true,
+			"replayed":          true,
+			"key_reuse_refused": true,
+		})
+	}
+
 	if os.Getenv("RIFFDB_CONFORMANCE_EXPECT_UNCERTAIN") == "1" {
 		uncertainIdentity, err := loadIdentity(os.Getenv("RIFFDB_CONFORMANCE_UNCERTAIN_IDENTITY"))
 		if err != nil {
