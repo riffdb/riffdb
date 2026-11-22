@@ -11001,6 +11001,77 @@ behavior:
   crash state, and fail startup on missing published artifacts unless one exact
   valid terminal retirement receipt proves their removal. External filesystem
   deletion, receipt deletion, or absence-tolerant reconciliation is forbidden.
+- `END-012`: Release 0.3.0 MUST retain one uninterrupted multi-node endurance
+  receipt that the validator classifies `qualifying`, bound to the exact release
+  artifact, and the release-tag check MUST verify it. Any oracle violation MUST
+  classify an attempt `failed` whatever its host validity. Acceptance: the
+  release-tag check refuses a missing receipt, one bound to another artifact,
+  and every non-qualifying class.
+- `END-013`: The campaign MUST convert a historied 0.2.5 cluster by the one
+  supported offline procedure, then run the converted store for 24 hours as a
+  quorum-acknowledged primary with three voters and one learner under an
+  ADR-0387 control plane and automatic failover, then a local-acknowledgement
+  pair under the hardened profile, every replica on its own machine and disk,
+  under a closed manifest and inside its declared machine budget. Acceptance:
+  the validator rejects a different topology, duration, placement, missing
+  pre-phase history, or an attempt over budget.
+- `END-014`: The schedule MUST run every scenario of a frozen catalog that
+  combines retention, contract migration, promotion, retirement, restore, saga,
+  client-recovery, hosted MCP, network, storage, clock, and certificate faults,
+  and each scenario MUST record its declared witness. Acceptance: a skipped,
+  missing, or unwitnessed scenario makes the receipt `partial`.
+- `END-015`: A recorded client history MUST prove that no acknowledged write is
+  lost, no failed write is visible, primary reads are linearizable per key,
+  causal reads include every write up to their token, every read is a prefix of
+  one per-key order, and each idempotency key has exactly one effect and one
+  stored outcome. Acceptance: every injected defect class is detected and a
+  clean history from real daemons passes.
+- `END-016`: Evidence MUST prove at most one writable primary, contract versions
+  that never regress, equal replica digests and projections equal to
+  recomputation at quiescent checkpoints every live node reaches, conservation
+  of committed events through the outbox and consumers, and an offline
+  conversion after which every pre-conversion row read through public surfaces
+  is present and unchanged except declared deltas. Acceptance: every injected
+  defect class is detected.
+- `END-017`: RPO MUST be zero for quorum-acknowledged writes; a
+  local-acknowledgement promotion's loss MUST be non-zero and equal to the range
+  derived from the follower frontier observed before the fence; every failover,
+  switchover pause, restart, restore, and the upgrade outage MUST stay within
+  the ceilings of ADR-0385 decision 15; latency MUST be reported with exact
+  maxima and no overflow bucket. Acceptance: the validator rejects each of those
+  violations.
+- `END-018`: Committed campaign evidence MUST describe machines by specification
+  and slot only and MUST NOT contain addresses, hostnames, cloud resource names,
+  zones, projects, accounts, credentials or their digests, process arguments, or
+  raw logs. Acceptance: the validator rejects each disclosure class and accepts
+  slot names and specifications. Proof:
+  `multi_node_endurance_evidence_names_slots_only`.
+- `END-019`: The multi-node endurance validator self-test MUST reject every
+  failure class ADR-0385 decisions 9, 17, and 18 name, including a missing
+  catalog ID, an unwitnessed scenario, an oracle violation inside a host-invalid
+  window, and an unregistered attempt. Proof:
+  `multi_node_endurance_validator_rejects_every_failure_class`.
+- `END-020`: The history oracle MUST detect every injected defect class of
+  ADR-0385 decisions 12 and 13 from a recorded history, including a
+  misclassified error, a non-conserved consumer effect, a saga conservation
+  break, an ANN result out of scope or below recall, `history_pruned` sent to a
+  follower inside its hold budget, and a projection invalidated by a prune.
+  Proof: `history_oracle_detects_every_injected_defect_class`.
+- `END-021`: A clean history recorded from real daemons MUST pass the oracle in
+  its continuous and complete modes. Proof:
+  `history_oracle_accepts_a_clean_two_node_history`.
+- `END-022`: The pre-phase MUST convert a historied 0.2.5 store by the supported
+  procedure and pass the public-surface comparison of ADR-0385 decision 14 with
+  only the declared deltas; a dropped entity, a moved consumer checkpoint, or a
+  changed stored outcome MUST fail it. Proof:
+  `upgrade_pre_phase_conversion_preserves_authoritative_state`.
+- `END-023`: A seeded ten-minute shake-down subset MUST run every scenario
+  family on local containers in the full battery, starting from a fresh
+  candidate store until every U1 prerequisite closes, the projection successor
+  included. Proof: `multi_node_shake_down_subset_passes_on_local_containers`.
+- `END-024`: The release-tag check MUST refuse 0.3.0 without a qualifying
+  multi-node endurance receipt bound to the exact release artifact. Proof:
+  `release_tag_requires_a_qualifying_multi_node_endurance_receipt`.
 - `END-025`: The validator MUST reject as non-qualifying an attempt whose
   provider-recorded machine-hours exceed 148, a created machine without a
   deletion record, an unregistered attempt, and a phase past its deadline.

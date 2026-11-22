@@ -417,7 +417,7 @@ record with no front matter.
 | [0382](0382-compiler-sealed-idempotency-binding-for-client-outcome-recovery.md) | Input Bound Outcome Recovery For Uncertain Commands | Accepted | guarantee |
 | [0383](0383-projection-recovery-base-across-retention-pruning.md) | Projection Recovery Base Across Retention Pruning | Withdrawn | guarantee |
 | [0384](0384-catalog-v3-production-foundation-and-offline-catalog-cut.md) | Catalog V3 Production Foundation And Offline Catalog Cut | Accepted | guarantee |
-| [0385](0385-twenty-four-hour-multi-node-endurance-campaign.md) | Twenty Four Hour Multi Node Endurance Campaign | Proposed | guarantee |
+| [0385](0385-twenty-four-hour-multi-node-endurance-campaign.md) | Twenty Four Hour Multi Node Endurance Campaign | Accepted | guarantee |
 | [0386](0386-multi-node-endurance-machines-budget-and-operations.md) | Multi Node Endurance Machines Budget And Operations | Accepted | surface |
 | [0387](0387-raft-control-plane-for-leadership-membership-and-fencing.md) | Raft Control Plane For Leadership Membership And Fencing | Accepted | guarantee |
 | [0388](0388-operator-aborted-migration-failure-class.md) | Operator Aborted Migration Failure Class | Proposed | surface |

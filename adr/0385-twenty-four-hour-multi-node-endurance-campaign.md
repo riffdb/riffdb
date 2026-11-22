@@ -1,15 +1,15 @@
 ---
 adr: "0385"
 title: Twenty Four Hour Multi Node Endurance Campaign
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375, ADR-0386, ADR-0387]
 amends: []
 supersedes: []
-requirements: [END-005, END-006, END-007, END-008, REP-004, REP-005, REP-006, REP-011]
+requirements: [END-005, END-006, END-007, END-008, REP-004, REP-005, REP-006, REP-011, END-012, END-013, END-014, END-015, END-016, END-017, END-018, END-019, END-020, END-021, END-022, END-023, END-024]
 packages: [WP-971, WP-972, WP-973, WP-974, WP-975]
 # One entry per deferred obligation. `proof` is a test function name or a
 # scripts/<name>; ./scripts/check-adr-obligations requires it to exist as a
