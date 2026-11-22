@@ -390,6 +390,14 @@ impl OperationalEvent<'_> {
                 {
                     attributes["class"] = json!(format!("{:?}", source.kind()));
                 }
+                if let DaemonError::Startup(crate::startup::RedbStartupError::Format(refusal)) =
+                    error
+                {
+                    // The same typed refusal an unlogged start prints: manifest
+                    // identities, bounded action metadata and static guidance
+                    // naming the next step, with no path or stored value.
+                    attributes["refusal"] = json!(format!("RDB-FORMAT-0101: {refusal}"));
+                }
                 if let DaemonError::MaintenanceStorage(source) = error {
                     let origin = crate::daemon::MaintenanceStartupOrigin::BackupRootDirectory;
                     attributes["class"] = json!(format!("{:?}", source.kind()));

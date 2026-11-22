@@ -26,7 +26,9 @@ available. Do not remove or modify private metadata to select a different path.
 See [Startup Integrity and Clean Restarts](STARTUP-INTEGRITY.md).
 
 If stderr reports `RDB-FORMAT-0101`, keep the service stopped and inspect the
-same immutable decision explicitly:
+same immutable decision explicitly. With operational logging on, the same
+refusal text appears as the `refusal` attribute of the `RDB-LOG-0004` start
+failure record:
 
 ```bash
 riffdb storage preflight --database-path /absolute/path/to/riffdb.redb

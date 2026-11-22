@@ -309,6 +309,62 @@ migration DestructiveOnlineCutover from 1 to 2 {
 #[path = "online_migration_cutover_promotion.rs"]
 mod promotion_mid_backfill;
 
+// A start refused at the durable format preflight prints the typed
+// RDB-FORMAT-0101 refusal even with operational logging on: the start failure
+// record RDB-LOG-0004 carries the same refusal text, which names the binary's
+// and the store's format identities and the next step, and no path.
+// req: DX-003, END-007
+#[test]
+fn a_format_refusal_reaches_the_operational_log_start_failure_record() {
+    let fixture = ClusterFixture::new("format-refusal-logged");
+    let mut primary = fixture.start("primary", None);
+    fixture.stop(&mut primary);
+    // A store written by a later format writer than this binary reads.
+    let database = fixture.database("primary");
+    let current = riffdb_storage_api::current_durable_format_marker();
+    let later = riffdb_storage_api::DurableFormatMarker::new(
+        current.storage_epoch(),
+        current.physical_layout_version(),
+        riffdb_storage_api::DurableFormatReaderVersion::new(current.min_reader_version().get() + 1)
+            .expect("nonzero reader"),
+        riffdb_storage_api::DurableFormatWriter::new(current.active_writer_version().get() + 1),
+    );
+    fs::write(
+        riffdb_storage_redb::durable_format_marker_path(&database),
+        riffdb_storage_api::encode_durable_format_marker(later),
+    )
+    .expect("write a later writer's marker");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_riffdbd"))
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .arg("--config")
+        .arg(fixture.config("primary"))
+        .args(["--log-format", "json"])
+        .output()
+        .expect("run riffdbd");
+    assert!(
+        !output.status.success(),
+        "a later-format store must not start"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let failure = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record["event_code"] == "RDB-LOG-0004")
+        .unwrap_or_else(|| panic!("no RDB-LOG-0004 start failure record: {stderr}"));
+    let refusal = failure["attributes"]["refusal"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the start failure record omits the typed refusal: {failure}"));
+    assert!(refusal.starts_with("RDB-FORMAT-0101: "), "{refusal}");
+    let root = fixture.root.path().to_str().expect("utf-8 scratch path");
+    assert!(
+        !refusal.contains(root),
+        "the refusal must name no path: {refusal}"
+    );
+    assert!(!stderr.contains(root), "the log must name no path");
+}
+
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(100);
 
 fn next_request_id() -> Vec<u8> {
