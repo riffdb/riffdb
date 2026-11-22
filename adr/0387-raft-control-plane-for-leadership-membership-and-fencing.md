@@ -55,8 +55,8 @@ and the hot path, which this does not. [R] read, [P] probed, [U] unverified.
    unsafe inventory, release history]. It ships what decisions 6 and 7 need:
    lease credited at heartbeat send time, vote refusal under a live lease,
    pre-vote, leadership transfer and joint consensus [R: crate protocol docs;
-   WP-980 pins each by test]. WP-980 may move the pin within 0.10.x as a
-   recorded amendment; a minor or major change stops under AGENTS.md.
+   WP-980 pins each by test]. Maintainer, 2026-11-21: accepted at this pin,
+   which may move within 0.10.x once WP-980's tests pass; minor or major stops.
 2. **Confinement.** Only a new crate, `riffdb-replication`, depends on
    OpenRaft; it has its own layer between `riffdb-commit` and `riffdb-service`
    in `scripts/check-crate-graph`, and only `riffdb-server` depends on it. No
@@ -132,11 +132,11 @@ and the hot path, which this does not. [R] read, [P] probed, [U] unverified.
    and learner before writes [U5: WP-984 probes replicated registrations]. A
    member's registration cannot be retired; retirement needs leadership, lease
    and quorum acknowledgement, and member removal replaces the dead-voter skip
-   of ADR-0374 decision 5 and ADR-0376. Without a majority nothing is
-   designated: restart durable voters or restore a new database; no forced reset.
-9. **Automatic failover.** `auto_failover = true` needs a control plane and
-   quorum acknowledgement within decision 8, and permits a `Fork` designation of
-   the decision 6 designee; otherwise only `Continue` or `cluster promote`.
+   of ADR-0374 decision 5 and ADR-0376. No majority, no designation: restart
+   voters or restore; no forced reset in 0.3.0 (maintainer, 2026-11-21).
+9. **Automatic failover** (maintainer, 2026-11-21) is refused without a control
+   plane and `commit_acknowledgement = "quorum"` within decision 8; it permits a
+   `Fork` of the decision 6 designee, otherwise only `Continue` or `promote`.
 10. **Re-attach.** Members and learners read the designee from applied control
     state and reconnect with their hold. A prefix at or below the anchor
     resumes, across a `Fork` through ADR-0384's inheritance fact [U6: WP-984
@@ -202,9 +202,9 @@ and the hot path, which this does not. [R] read, [P] probed, [U] unverified.
 
 - A dead voter needs an operator replacement; losing a majority stops writes.
 - ADR-0385's failover, partition and membership scenarios name WP-983 to
-  WP-985 as prerequisites (earlier receipts are `partial`); profile A's four
-  nodes are four voters. Deferred: lost-majority recovery, automatic
-  replacement, route placement, mixed-version clusters.
+  WP-985 as prerequisites (earlier receipts are `partial`); profile A is three
+  voters plus one learner (maintainer, 2026-11-21). Deferred: lost-majority
+  recovery, automatic replacement, route placement, mixed-version clusters.
 
 ## Standing design tests
 
