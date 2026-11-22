@@ -1,0 +1,21 @@
+[package]
+name = "riffdb-replication"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+# ADR-0387 decision 2: the only crate that depends on OpenRaft.
+openraft = { workspace = true }
+
+[dev-dependencies]
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

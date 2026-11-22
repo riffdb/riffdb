@@ -37,6 +37,7 @@ members = [
     "crates/riffdb-query-executor",
     "crates/riffdb-query-module",
     "crates/riffdb-reactive-syntax",
+    "crates/riffdb-replication",
     "crates/riffdb-runtime",
     "crates/riffdb-scheduler",
     "crates/riffdb-riffql-syntax",
@@ -89,6 +90,12 @@ tempfile = { version = "=3.27.0", default-features = false }
 # swap that changed the polynomial would fail rather than silently rewrite
 # every envelope checksum. Pinned exact per house style.
 crc32c = { version = "=0.6.9", default-features = false }
+# ADR-0387 decision 1: the control-plane consensus library, used only by
+# riffdb-replication (REP-001). Default features off drops `clap`; `tokio-rt`
+# is the only runtime feature. The leader-id mode, `leader_id_std`, is chosen in
+# the type configuration, not by a feature. Pinned exact: WP-980's tests pin
+# each behaviour ADR-0387 relies on before the pin may move within 0.10.x.
+openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt"] }
 
 # h2 v0.4.20 plus two commits, proposed upstream as hyperium/h2#980 (issue #979):
 # trailers queued behind a chained DATA frame are written in the same vectored

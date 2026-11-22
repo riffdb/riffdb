@@ -23,6 +23,9 @@ LAYERS = [
      riffdb-outbox riffdb-scheduler riffdb-query-module riffdb-application
      riffdb-diagnostics],
   %w[riffdb-commit],
+  # ADR-0387 decision 2: the control-plane binding, the only OpenRaft user,
+  # sits between the coordinator it gates and the service.
+  %w[riffdb-replication],
   %w[riffdb-service],
   %w[riffdb-api-grpc riffdb-api-mcp],
   %w[riffdb-server riffdb-cli riffdb-mcp-stdio]
