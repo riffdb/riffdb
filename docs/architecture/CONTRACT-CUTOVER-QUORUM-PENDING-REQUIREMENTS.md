@@ -208,7 +208,7 @@ quorum epoch, a node whose store holds a cutover still marked prepared (its
 marker, or the proposing primary's `Proposed` or `Activating` receipt) that
 the designee's lineage lacks MUST report `unheld_cutover_abandoned` and MUST
 NOT serve until ADR-0387 decision 10's truncation re-attaches it. Direct
-primary fence evidence is `PrimaryFenceSourceEvidenceV2`, which adds the
+primary fence evidence is `PrimaryFenceSourceEvidenceV2`, which replaces `PrimaryFenceSourceEvidenceV1` above and adds the
 fenced primary's latest held cutover. Without a control plane, a promotion
 whose target has neither applied nor prepared that cutover MUST be refused
 with `HELD_CUTOVER_LOSS_NOT_ACCEPTED` unless the request names that operation
