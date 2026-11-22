@@ -72,7 +72,25 @@ def scrub(source)
   out
 end
 
+# Visits the files git tracks or would track (ignored debris such as build
+# output or local tool state is not repository content and may be unreadable);
+# a root that is not a git work tree, such as the self-test's, is walked.
 def walk(root, &block)
+  listed = IO.popen(
+    ["git", "-C", root.to_s, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    err: File::NULL, &:read
+  )
+  if $?.success? && File.exist?(root.join(".git"))
+    listed.split("\0").sort.each do |relative|
+      path = root.join(relative)
+      next if path.symlink? || !path.file?
+      next if relative.split("/").any? { |part| SKIPPED_DIRECTORIES.include?(part) }
+
+      block.call(path)
+    end
+    return
+  end
+
   pending = [root]
   until pending.empty?
     directory = pending.pop
