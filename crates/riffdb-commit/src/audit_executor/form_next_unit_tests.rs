@@ -397,22 +397,19 @@ fn audited_command_preparation_with_digest(
     digest_byte: u8,
 ) -> CommandExecutionPreparation {
     command_preparation_with_digest(seed, caller_key, digest_byte)
-        .with_audited_lifecycle(
-            Box::new(CheckedInput {
-                request_id: request_id(seed),
-                operation: ServiceOperationV1::ExecuteCommand,
-                phase: ServiceAuditPhaseV1::Started,
-                principal_id: ActorId::new("form-kernel-principal").expect("principal"),
-                actor_kind: ActorKind::Agent,
-                capability_id: capability_id(2),
-                capability_revision: NonZeroU64::MIN,
-                ingress: ServiceIngressKindV1::Grpc,
-                targets: ServiceAuditTargetsV1::empty(),
-                approval_id: None,
-                link: ServiceAuditLinkV1::None,
-            }),
-            crate::AuditedStartDurability::Deferred,
-        )
+        .with_audited_lifecycle(Box::new(CheckedInput {
+            request_id: request_id(seed),
+            operation: ServiceOperationV1::ExecuteCommand,
+            phase: ServiceAuditPhaseV1::Started,
+            principal_id: ActorId::new("form-kernel-principal").expect("principal"),
+            actor_kind: ActorKind::Agent,
+            capability_id: capability_id(2),
+            capability_revision: NonZeroU64::MIN,
+            ingress: ServiceIngressKindV1::Grpc,
+            targets: ServiceAuditTargetsV1::empty(),
+            approval_id: None,
+            link: ServiceAuditLinkV1::None,
+        }))
         .expect("audited command preparation")
 }
 

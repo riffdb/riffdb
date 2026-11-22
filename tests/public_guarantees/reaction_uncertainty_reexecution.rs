@@ -709,6 +709,159 @@ fn read_committed_outcome(
         .ok_or("the command's stored outcome")?)
 }
 
+/// Reads every service-audit record from a stopped server's database.
+fn service_audit_records(
+    ws: &TestWorkspace,
+) -> TestResult<Vec<riffdb_storage_api::StoredServiceAuditRecordV1>> {
+    use riffdb_storage_api::{
+        AdministrationAuditReader, AdministrationAuditScan, AdministrationAuditScanRequest,
+        StorageScanLimit, StoredAdministrationAuditRecordV1,
+    };
+
+    let ports = open_stopped_database(ws)?;
+    let mut after = None;
+    let mut service = Vec::new();
+    // Bounded: a test store holds a few hundred administration records.
+    for _ in 0..64 {
+        let request =
+            AdministrationAuditScanRequest::new(after, StorageScanLimit::new(128).ok_or("limit")?);
+        let (records, next) = match ports.scan_administration_audit(request)? {
+            AdministrationAuditScan::Page {
+                records,
+                next_after,
+            } => (records, Some(next_after)),
+            AdministrationAuditScan::ExactEnd { records } => (records, None),
+        };
+        service.extend(records.into_iter().filter_map(|item| match item.value() {
+            StoredAdministrationAuditRecordV1::Service(record) => Some(record.clone()),
+            _ => None,
+        }));
+        match next {
+            Some(next) => after = Some(next),
+            None => return Ok(service),
+        }
+    }
+    Err("the administration audit stream ends within its bound".into())
+}
+
+/// Asserts that `request_id`'s service audit is exactly one `Started` record
+/// followed by one terminal record in `phase`, and returns the terminal.
+fn assert_one_audit_lifecycle(
+    records: &[riffdb_storage_api::StoredServiceAuditRecordV1],
+    request_id: riffdb_types::RequestId,
+    phase: riffdb_types::ServiceAuditPhaseV1,
+) -> riffdb_storage_api::StoredServiceAuditRecordV1 {
+    let lifecycle = records
+        .iter()
+        .filter(|record| record.request_id() == request_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lifecycle.len(),
+        2,
+        "the resuming request has exactly one Started and one terminal record: {lifecycle:?}"
+    );
+    assert_eq!(
+        lifecycle[0].phase(),
+        riffdb_types::ServiceAuditPhaseV1::Started
+    );
+    assert_eq!(lifecycle[0].link(), riffdb_types::ServiceAuditLinkV1::None);
+    assert_eq!(lifecycle[1].phase(), phase);
+    assert!(
+        lifecycle[0].administration_sequence() < lifecycle[1].administration_sequence(),
+        "Started precedes the terminal record"
+    );
+    lifecycle[1].clone()
+}
+
+/// Asserts that the request that committed at `sequence` was audited as
+/// exactly one `Started` record and one `Succeeded` record linked to that
+/// commit. Later replays of the commit link it too, each from its own request.
+fn assert_resumed_commit_audit(
+    records: &[riffdb_storage_api::StoredServiceAuditRecordV1],
+    sequence: u64,
+) {
+    let linked = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.link(),
+                riffdb_types::ServiceAuditLinkV1::Command { commit_sequence, .. }
+                    if commit_sequence.get() == sequence
+            )
+        })
+        .collect::<Vec<_>>();
+    let first = linked
+        .first()
+        .expect("a terminal record links the resumed commit");
+    let terminal = assert_one_audit_lifecycle(
+        records,
+        first.request_id(),
+        riffdb_types::ServiceAuditPhaseV1::Succeeded,
+    );
+    assert_eq!(terminal, **first);
+    let requests = linked
+        .iter()
+        .map(|record| record.request_id())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        requests.len(),
+        linked.len(),
+        "each replay is its own request"
+    );
+}
+
+/// Asserts the durable provenance of a commit that resumed `outcome`'s
+/// pending admission.
+async fn assert_resumed_provenance(
+    operator: &mut riffdb_client_rust::RiffDbClient,
+    metadata: &CallMetadata,
+    commit: &v1::Commit,
+    outcome: &riffdb_storage_api::StoredOutcomeV1,
+) -> TestResult<()> {
+    let Some(provenance) = trace(operator, metadata, commit.commit_sequence).await? else {
+        return Err("the resumed commit's provenance is durably resolvable".into());
+    };
+    assert_eq!(provenance.commit_sequence, commit.commit_sequence);
+    assert_eq!(
+        provenance.admission_request_id,
+        outcome.admission_request_id().into_bytes().to_vec(),
+        "the provenance names the seeded admission"
+    );
+    assert_eq!(provenance.command_id, commit.command_id);
+    assert_eq!(provenance.plan_hash, commit.plan_hash);
+    let actor = provenance.actor.ok_or("provenance names its actor")?;
+    assert_eq!(actor.principal_id, "pg-primary-agent");
+    assert_eq!(actor.actor_kind, v1::ActorKind::Agent as i32);
+    Ok(())
+}
+
+async fn trace(
+    operator: &mut riffdb_client_rust::RiffDbClient,
+    metadata: &CallMetadata,
+    sequence: u64,
+) -> TestResult<Option<v1::Provenance>> {
+    let traced = operator
+        .trace_provenance(
+            v1::TraceProvenanceRequest {
+                request_id: riffdb_client_rust::generate_request_id()?
+                    .into_bytes()
+                    .to_vec(),
+                selector: Some(v1::ProvenanceSelection {
+                    selection: Some(v1::provenance_selection::Selection::CommitSequence(
+                        sequence,
+                    )),
+                }),
+            },
+            metadata,
+        )
+        .await
+        .map_err(|error| format!("provenance trace: {error}"))?;
+    Ok(match traced.result {
+        Some(v1::trace_provenance_response::Result::Found(provenance)) => Some(provenance),
+        _ => None,
+    })
+}
+
 /// Seeds, through the storage API, the durable pending admission that an
 /// earlier admission path would have left for exactly the facts of `outcome`.
 fn seed_pending_admission(
@@ -941,8 +1094,17 @@ async fn a_stale_reaction_token_never_resumes_a_stored_pending_admission_and_a_l
         outcome.admission_request_id().into_bytes().to_vec(),
         "the commit resumed the seeded pending admission"
     );
+    assert_resumed_provenance(
+        &mut operator,
+        &operator_metadata,
+        reaction_commits[0],
+        &outcome,
+    )
+    .await?;
     drop(direct);
+    drop(operator);
     server.shutdown()?;
+    assert_resumed_commit_audit(&service_audit_records(&ws)?, comment_sequence);
     Ok(())
 }
 
@@ -1119,18 +1281,85 @@ async fn resume_behind_an_unpublished_commit(end: ResumedEnd) -> TestResult<()> 
     );
     let (mut operator, operator_metadata) = connect_auditor(&ws).await?;
     let seeded = outcome.admission_request_id().into_bytes().to_vec();
-    let resumed_commits = commits(&mut operator, &operator_metadata)
-        .await?
-        .into_iter()
+    let all = commits(&mut operator, &operator_metadata).await?;
+    let resumed_commits = all
+        .iter()
         .filter(|commit| commit.admission_request_id == seeded)
-        .map(|commit| commit.commit_sequence)
         .collect::<Vec<_>>();
     assert_eq!(
-        resumed_commits,
+        resumed_commits
+            .iter()
+            .map(|commit| commit.commit_sequence)
+            .collect::<Vec<_>>(),
         resumed_sequence.into_iter().collect::<Vec<_>>(),
         "the seeded pending admission commits exactly once, or not at all on failure"
     );
+    match end {
+        ResumedEnd::Commits => {
+            assert_resumed_provenance(
+                &mut operator,
+                &operator_metadata,
+                resumed_commits[0],
+                &outcome,
+            )
+            .await?;
+        }
+        ResumedEnd::FailsOnUniqueEmail => {
+            for commit in &all {
+                let provenance = trace(&mut operator, &operator_metadata, commit.commit_sequence)
+                    .await?
+                    .ok_or("every commit has provenance")?;
+                assert_ne!(
+                    provenance.admission_request_id, seeded,
+                    "no provenance names the failed seeded admission"
+                );
+            }
+        }
+    }
     drop(direct);
+    drop(operator);
     server.shutdown()?;
+
+    let audit = service_audit_records(&ws)?;
+    match resumed_sequence {
+        Some(sequence) => assert_resumed_commit_audit(&audit, sequence),
+        None => {
+            // The resuming request's failure is the first failed command
+            // after the rival's commit; its replay comes later.
+            let rival_terminal = audit
+                .iter()
+                .find(|record| {
+                    matches!(
+                        record.link(),
+                        riffdb_types::ServiceAuditLinkV1::Command { commit_sequence, .. }
+                            if commit_sequence.get() == rival_sequence
+                    )
+                })
+                .ok_or("the rival's terminal audit record")?;
+            let failed = audit
+                .iter()
+                .find(|record| {
+                    record.administration_sequence() > rival_terminal.administration_sequence()
+                        && record.operation() == riffdb_types::ServiceOperationV1::ExecuteCommand
+                        && record.phase() == riffdb_types::ServiceAuditPhaseV1::Failed
+                })
+                .ok_or("the resumed command's failure is audited")?;
+            let terminal = assert_one_audit_lifecycle(
+                &audit,
+                failed.request_id(),
+                riffdb_types::ServiceAuditPhaseV1::Failed,
+            );
+            assert_eq!(terminal.link(), riffdb_types::ServiceAuditLinkV1::None);
+            let ports = open_stopped_database(&ws)?;
+            assert!(
+                riffdb_storage_api::AuthoritativePointReader::read_stored_outcome(
+                    &ports,
+                    outcome.identity()
+                )?
+                .is_none(),
+                "the failed seeded admission stores no outcome"
+            );
+        }
+    }
     Ok(())
 }

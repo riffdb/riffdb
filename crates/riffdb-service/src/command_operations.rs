@@ -1077,10 +1077,7 @@ async fn execute_mutation(
             context.ingress(),
             control,
         )
-        .and_then(|preparation| {
-            preparation
-                .with_audited_lifecycle(Box::new(started), invocation.compound_start_durability())
-        })
+        .and_then(|preparation| preparation.with_audited_lifecycle(Box::new(started)))
         .and_then(|preparation| {
             preparation.with_post_evaluation_authorizer(Box::new(post_evaluation_authorizer))
         })

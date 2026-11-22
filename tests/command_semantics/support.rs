@@ -1102,12 +1102,9 @@ impl BulkRowsDatabase {
             control,
         )
         .expect("join exact bulk command preparation proofs")
-        .with_audited_lifecycle(
-            Box::new(StartedCommandAuditInput::new(request_id(
-                admission_request_seed,
-            ))),
-            riffdb_commit::AuditedStartDurability::Deferred,
-        )
+        .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(request_id(
+            admission_request_seed,
+        ))))
         .expect("attach exact bulk audit lifecycle")
         .with_post_evaluation_authorizer(Box::new(post_evaluation_authorization))
         .expect("attach exact bulk post-evaluation authorization");
@@ -1659,12 +1656,9 @@ impl UniqueUserDatabase {
         .expect("join exact unique command preparation proofs");
         if let Some(post_evaluation_authorization) = post_evaluation_authorization {
             preparation
-                .with_audited_lifecycle(
-                    Box::new(StartedCommandAuditInput::new(request_id(
-                        attempt.request_seed,
-                    ))),
-                    riffdb_commit::AuditedStartDurability::Deferred,
-                )
+                .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(request_id(
+                    attempt.request_seed,
+                ))))
                 .expect("attach exact unique command audit lifecycle")
                 .with_post_evaluation_authorizer(Box::new(post_evaluation_authorization))
                 .expect("attach exact unique command post-evaluation authorization")
@@ -1804,10 +1798,9 @@ impl UniqueUserDatabase {
         .expect("join exact organization preparation proofs");
         if let Some(post_evaluation_authorization) = post_evaluation_authorization {
             preparation
-                .with_audited_lifecycle(
-                    Box::new(StartedCommandAuditInput::new(request_id(request_seed))),
-                    riffdb_commit::AuditedStartDurability::Deferred,
-                )
+                .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(request_id(
+                    request_seed,
+                ))))
                 .expect("attach matching checked Started audit lifecycle")
                 .with_post_evaluation_authorizer(Box::new(post_evaluation_authorization))
                 .expect("attach exact post-evaluation authorization safe point")
@@ -2183,12 +2176,9 @@ impl FrameworkProfileDatabase {
         .expect("join exact profile command preparation proofs");
         if let Some(post_evaluation_authorization) = post_evaluation_authorization {
             preparation
-                .with_audited_lifecycle(
-                    Box::new(StartedCommandAuditInput::new(request_id(
-                        admission_request_seed,
-                    ))),
-                    riffdb_commit::AuditedStartDurability::Deferred,
-                )
+                .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(request_id(
+                    admission_request_seed,
+                ))))
                 .expect("attach exact profile audit lifecycle")
                 .with_post_evaluation_authorizer(Box::new(post_evaluation_authorization))
                 .expect("attach exact profile post-evaluation authorization")
@@ -2587,10 +2577,9 @@ impl BudgetDatabase {
             control,
         )
         .expect("join exact command preparation proofs")
-        .with_audited_lifecycle(
-            Box::new(StartedCommandAuditInput::new(request_id(request_seed))),
-            riffdb_commit::AuditedStartDurability::Deferred,
-        )
+        .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(request_id(
+            request_seed,
+        ))))
         .expect("attach exact budget audit lifecycle")
         .with_post_evaluation_authorizer(Box::new(post_evaluation_authorization))
         .expect("attach exact budget post-evaluation authorization")

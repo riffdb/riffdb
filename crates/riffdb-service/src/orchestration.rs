@@ -749,18 +749,6 @@ impl BegunInvocation {
         self.deferred_start.load(Ordering::Acquire)
     }
 
-    /// The durability of this invocation's `Started` record, which alone
-    /// decides whether the coordinator fuses it into the terminal transition
-    /// (ADR-0382 decision 9).
-    #[must_use]
-    pub(crate) fn compound_start_durability(&self) -> riffdb_commit::AuditedStartDurability {
-        if self.is_deferred_start_pending() {
-            riffdb_commit::AuditedStartDurability::Deferred
-        } else {
-            riffdb_commit::AuditedStartDurability::Durable
-        }
-    }
-
     /// Settles a pre-admission capacity rejection without durable audit I/O.
     ///
     /// ADR-0071 sanctions this only for capacity rejections when no durable

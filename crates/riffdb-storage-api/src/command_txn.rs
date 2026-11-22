@@ -397,7 +397,10 @@ pub trait NonEmptyCommandBatch: Sized {
 /// Audit rows that must accompany one command in the authoritative commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandServiceAuditTransitionV1 {
-    /// Recovery of a legacy `Pending` command whose start is already durable.
+    /// A terminal whose `Started` record is already durable. The command
+    /// coordinator never builds one: every command start is deferred, so a
+    /// fresh or resumed command uses `StartedAndTerminal` (ADR-0382
+    /// decision 9).
     TerminalOnly(crate::ServiceAuditAppendIntentV1),
     /// A fresh synchronous command whose complete lifecycle is fused.
     StartedAndTerminal {
@@ -453,21 +456,6 @@ impl CommandServiceAuditTransitionV1 {
             ));
         }
         Ok(Self::StartedAndTerminal { started, terminal })
-    }
-
-    /// Validates a failed terminal belonging to an already durable start.
-    pub fn failure_terminal_only(
-        terminal: crate::ServiceAuditAppendIntentV1,
-    ) -> Result<Self, StorageError> {
-        if terminal.phase() != riffdb_types::ServiceAuditPhaseV1::Failed
-            || terminal.link() != riffdb_types::ServiceAuditLinkV1::None
-        {
-            return Err(StorageError::new(
-                crate::StorageErrorKind::InvariantViolation,
-                None,
-            ));
-        }
-        Ok(Self::TerminalOnly(terminal))
     }
 
     /// Validates a complete same-invocation failed command lifecycle.

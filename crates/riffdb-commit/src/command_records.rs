@@ -343,18 +343,6 @@ where
             })
     }
 
-    pub(super) fn requires_fused_starts(&self) -> impl Iterator<Item = bool> + '_ {
-        self.entries.iter().map(|entry| {
-            entry.candidate.audited_lifecycle().is_some_and(
-                crate::command_preparation::AuditedCommandLifecycle::requires_fused_start,
-            )
-        })
-    }
-
-    pub(super) fn requires_fused_start(&self) -> bool {
-        self.requires_fused_starts().next().unwrap_or(false)
-    }
-
     pub(super) fn into_storage_and_entries(
         self,
     ) -> (S, Vec<CheckedStagedCommandEntry>, DurabilityMode) {

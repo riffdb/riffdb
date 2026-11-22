@@ -4334,34 +4334,27 @@ where
             let prepared = staged
                 .audited_starts()
                 .zip(staged.terminal_links())
-                .zip(staged.requires_fused_starts())
-                .try_for_each(|((started, link), fused)| {
+                .try_for_each(|(started, link)| {
                     let started = started.ok_or(())?;
-                    let fused_start = if fused {
-                        Some(
-                            crate::audit_executor::prepare_administration_audit(
-                                administration_clock,
-                                started,
-                            )
-                            .map_err(|_| ())?,
-                        )
-                    } else {
-                        None
-                    };
+                    // Every command start is deferred, so its Started record
+                    // commits with the terminal (ADR-0382 decision 9).
+                    let fused_start = crate::audit_executor::prepare_administration_audit(
+                        administration_clock,
+                        started,
+                    )
+                    .map_err(|_| ())?;
                     let terminal = crate::audit_executor::prepare_command_terminal_audit(
                         administration_clock,
                         started,
                         link,
                     )
                     .map_err(|_| ())?;
-                    let transition = if let Some(started) = fused_start {
+                    let transition =
                         riffdb_storage_api::CommandServiceAuditTransitionV1::started_and_terminal(
-                            started, terminal,
+                            fused_start,
+                            terminal,
                         )
-                    } else {
-                        riffdb_storage_api::CommandServiceAuditTransitionV1::terminal_only(terminal)
-                    }
-                    .map_err(|_| ())?;
+                        .map_err(|_| ())?;
                     audits.push(transition);
                     Ok::<(), ()>(())
                 });
@@ -5153,34 +5146,27 @@ where
             let prepared = staged
                 .audited_starts()
                 .zip(staged.terminal_links())
-                .zip(staged.requires_fused_starts())
-                .try_for_each(|((started, link), fused)| {
+                .try_for_each(|(started, link)| {
                     let started = started.ok_or(())?;
-                    let fused_start = if fused {
-                        Some(
-                            crate::audit_executor::prepare_administration_audit(
-                                administration_clock,
-                                started,
-                            )
-                            .map_err(|_| ())?,
-                        )
-                    } else {
-                        None
-                    };
+                    // Every command start is deferred, so its Started record
+                    // commits with the terminal (ADR-0382 decision 9).
+                    let fused_start = crate::audit_executor::prepare_administration_audit(
+                        administration_clock,
+                        started,
+                    )
+                    .map_err(|_| ())?;
                     let terminal = crate::audit_executor::prepare_command_terminal_audit(
                         administration_clock,
                         started,
                         link,
                     )
                     .map_err(|_| ())?;
-                    let transition = if let Some(started) = fused_start {
+                    let transition =
                         riffdb_storage_api::CommandServiceAuditTransitionV1::started_and_terminal(
-                            started, terminal,
+                            fused_start,
+                            terminal,
                         )
-                    } else {
-                        riffdb_storage_api::CommandServiceAuditTransitionV1::terminal_only(terminal)
-                    }
-                    .map_err(|_| ())?;
+                        .map_err(|_| ())?;
                     audits.push(transition);
                     Ok::<(), ()>(())
                 });
@@ -5699,14 +5685,13 @@ where
     };
     let audit = match (staged.audited_start(), administration_clock) {
         (Some(started), Some(clock)) => {
-            let fused_start = if staged.requires_fused_start() {
+            // Every command start is deferred, so its Started record commits
+            // with the terminal (ADR-0382 decision 9).
+            let fused_start =
                 match crate::audit_executor::prepare_administration_audit(clock, started) {
-                    Ok(started) => Some(started),
+                    Ok(started) => started,
                     Err(_) => return internal_defect(lifecycle),
-                }
-            } else {
-                None
-            };
+                };
             let terminal = match crate::audit_executor::prepare_command_terminal_audit(
                 clock,
                 started,
@@ -5715,13 +5700,11 @@ where
                 Ok(terminal) => terminal,
                 Err(_) => return internal_defect(lifecycle),
             };
-            let transition = if let Some(started) = fused_start {
+            let transition =
                 riffdb_storage_api::CommandServiceAuditTransitionV1::started_and_terminal(
-                    started, terminal,
-                )
-            } else {
-                riffdb_storage_api::CommandServiceAuditTransitionV1::terminal_only(terminal)
-            };
+                    fused_start,
+                    terminal,
+                );
             match transition {
                 Ok(transition) => Some(transition),
                 Err(_) => return internal_defect(lifecycle),
@@ -6388,23 +6371,16 @@ fn prepare_execution_failure_audit(
     };
     let clock = administration_clock.ok_or(())?;
     let started_input = audited.started.as_ref();
-    if attempt.requires_fused_start() {
-        let started = crate::audit_executor::prepare_administration_audit(clock, started_input)
+    // Every command start is deferred, so its Started record commits with the
+    // failure terminal (ADR-0382 decision 9).
+    let started = crate::audit_executor::prepare_administration_audit(clock, started_input)
+        .map_err(|_| ())?;
+    let terminal =
+        crate::audit_executor::prepare_command_failure_terminal_audit(clock, started_input)
             .map_err(|_| ())?;
-        let terminal =
-            crate::audit_executor::prepare_command_failure_terminal_audit(clock, started_input)
-                .map_err(|_| ())?;
-        riffdb_storage_api::CommandServiceAuditTransitionV1::started_and_failure(started, terminal)
-            .map(Some)
-            .map_err(|_| ())
-    } else {
-        let terminal =
-            crate::audit_executor::prepare_command_failure_terminal_audit(clock, started_input)
-                .map_err(|_| ())?;
-        riffdb_storage_api::CommandServiceAuditTransitionV1::failure_terminal_only(terminal)
-            .map(Some)
-            .map_err(|_| ())
-    }
+    riffdb_storage_api::CommandServiceAuditTransitionV1::started_and_failure(started, terminal)
+        .map(Some)
+        .map_err(|_| ())
 }
 
 /// Revalidates and terminalizes one deterministic execution fault.

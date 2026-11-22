@@ -984,15 +984,6 @@ impl ExecutionFaultAttempt {
         self.state().core.audited_lifecycle.as_ref()
     }
 
-    /// Returns whether this failure must fuse its previously non-durable start.
-    ///
-    /// Decided by the request's own start durability, never by whether the
-    /// admission resumed a stored Pending (ADR-0382 decision 9).
-    pub(super) fn requires_fused_start(&self) -> bool {
-        self.audited_lifecycle()
-            .is_some_and(AuditedCommandLifecycle::requires_fused_start)
-    }
-
     /// Borrows the exact influential dependencies retained by the failed snapshot.
     pub(super) const fn read_dependencies(&self) -> &riffdb_storage_api::ReadDependencies {
         match self {
@@ -1493,8 +1484,11 @@ fn lower_acquired_admission(
 ///
 /// A fresh terminal admission may take this path on either frontier. A
 /// command resuming a stored Pending takes it only on the writer-private
-/// frontier, which admits every audited attempt and has no public-snapshot
-/// fallback (ADR-0382 decision 9). It needs no separate durable-Pending
+/// frontier, which admits every audited attempt (ADR-0382 decision 9). A
+/// deterministic execution fault found here is rolled back and the attempt
+/// is driven again through `drive_pending_items`, which reads the latest
+/// committed root; on either path the write transaction validates the
+/// attempt's reads before it commits. It needs no separate durable-Pending
 /// lookup here: the writer transaction's candidate admission rechecks that
 /// the stored Pending is still exactly this attempt's before staging.
 pub(crate) fn evaluate_transaction_local_acquired_command_attempt(

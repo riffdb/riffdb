@@ -354,12 +354,9 @@ impl IndexedMutationBulkDatabase {
             control,
         )
         .expect("join exact command preparation proofs")
-        .with_audited_lifecycle(
-            Box::new(StartedCommandAuditInput::new(request_id(
-                admission_request_seed,
-            ))),
-            riffdb_commit::AuditedStartDurability::Deferred,
-        )
+        .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(request_id(
+            admission_request_seed,
+        ))))
         .expect("attach exact audit lifecycle")
         .with_post_evaluation_authorizer(Box::new(post_evaluation_authorization))
         .expect("attach exact post-evaluation authorization")
