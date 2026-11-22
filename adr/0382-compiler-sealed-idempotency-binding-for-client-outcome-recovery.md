@@ -76,15 +76,15 @@ obligations:
     proof: replay_only_admission_never_resumes_a_pending_admission_or_admits_a_vacant_one
     boundary_proof: a_stale_reaction_token_never_resumes_a_stored_pending_admission_and_a_live_redelivery_completes_it_once
   - id: resumed-pending-fuses-its-start
-    description: A stored pending admission resumed by a later request whose Started record was never written commits Started and the terminal record in one transaction, so a real daemon completes it once and keeps serving instead of refusing a terminal-only audit transition.
+    description: A stored pending admission resumed by a later request whose Started record was never written commits Started and the terminal record in one transaction, so a real daemon completes it once and keeps serving; the resuming request's audit is exactly one Started then one Succeeded record linked to the commit, and the commit's provenance names the seeded admission, command, plan, and actor.
     package: WP-957
     proof: a_stale_reaction_token_never_resumes_a_stored_pending_admission_and_a_live_redelivery_completes_it_once
   - id: resumed-pending-failure-fuses-its-start
-    description: A resumed pending admission whose re-execution fails deterministically is terminalized once as CommandExecutionFailed with its Started record in the same transaction; the failure replays, writes no application commit, and the daemon keeps serving.
+    description: A resumed pending admission whose re-execution fails deterministically is terminalized once as CommandExecutionFailed with its Started record in the same transaction, audited as exactly one Started then one Failed record; the failure replays, writes no application commit, outcome, or provenance, and the daemon keeps serving.
     package: WP-957
     proof: a_resumed_pending_admission_whose_reexecution_fails_records_one_execution_failure
   - id: resumed-pending-evaluates-on-the-writer-private-frontier
-    description: A pending admission resumed behind a commit the writer has not yet published is evaluated on the writer-private frontier and admitted by the same-transaction candidate recheck, committing exactly once.
+    description: A pending admission resumed behind a commit the writer has not yet published is evaluated on the writer-private frontier and admitted by the same-transaction candidate recheck, committing exactly once with one Started and one linked Succeeded audit record and provenance naming the seeded admission.
     package: WP-957
     proof: a_resumed_pending_admission_behind_an_unpublished_commit_completes_once
   - id: reaction-reexecution-answer-is-definite-or-unknown
@@ -131,7 +131,7 @@ review_triggers:
   - The client returns a reaction re-execution's answer as itself when it is not a replayed outcome, CommandExecutionFailed, or IdempotencyKeyReuse.
   - A contract command can share a saga's name, carry the `__saga_` name prefix, or declare a `__saga_op` input.
   - A saga operation on any binding is offered to RecoverOutcome.
-  - A terminal audit transition is written terminal-only for a request whose Started record is not durable, or fusing is decided by whether the key was vacant or held a pending admission.
+  - The coordinator builds a terminal-only command audit transition, or a command's Started record becomes durable before its terminal transaction.
   - Evaluation-frontier eligibility changes, or an attempt is evaluated on the writer-private or transaction-local path without the same-transaction candidate recheck, or with read or conflict validation that differs from a fresh terminal attempt's on that frontier.
   - RecoverCommandOutcome changes tag, shares another operation's registry declaration, or is exposed on MCP or REST.
   - An acceptance stamp is written by anyone other than the maintainer.
@@ -214,21 +214,21 @@ lookup returns whatever the key holds, even another request's outcome.
    `OutcomeUnknown` with `resolve_with_same_idempotency_key`.
 9. A stored Pending (an earlier admission path's, or carried by ADR-0384's
    offline conversion) is resumed by a later request (maintainer decision).
-   (a) A terminal audit transition, success or execution failure, is
-   terminal-only only when that request's own `Started` record is already
-   durable, as its audited lifecycle states; otherwise `Started` and the
-   terminal record commit in one transaction. Whether the key was vacant or
-   held a Pending never decides it.
+   (a) Every command start is deferred, so no command reaches the
+   coordinator with a durable `Started` record: its terminal audit
+   transition, success or execution failure, fresh or resumed, writes
+   `Started` and the terminal record in one transaction. The coordinator
+   builds no terminal-only command transition.
    (b) A resumed Pending is evaluated on the frontier the writer selects,
-   including the writer-private frontier behind an unpublished predecessor
-   (no public-snapshot fallback). It is admitted there only because the
-   writer transaction's candidate recheck is authoritative and runs in the
-   transaction that mutates: the stored Pending must still equal the
-   attempt's, else an equal stored outcome or failure is replayed, else
-   Integrity. Its conflict keys are acquired, and its reads taken through
-   that transaction and validated against the unpublished predecessor,
-   exactly as a fresh terminal attempt's; only the admission expectation
-   differs, so no private-frontier read goes unvalidated.
+   including the writer-private frontier behind an unpublished predecessor.
+   It is admitted there only because the writer transaction's candidate
+   recheck is authoritative and runs in the transaction that mutates: the
+   stored Pending must still equal the attempt's, else an equal stored
+   outcome or failure is replayed, else Integrity. Its conflict keys are
+   acquired, and its reads taken through that transaction and validated
+   against the unpublished predecessor, exactly as a fresh terminal
+   attempt's; a deterministic fault there rolls back and re-drives it from
+   the latest committed root, which the write transaction validates too.
 10. The driver host and the Python in-process path accept no idempotency
     binding from their local caller; the in-process field `idempotency_input`
     and its `RegenerationRequired` refusal are retired (invalid input now).

@@ -36955,7 +36955,7 @@ work_packages:
   - One recovery routine in riffdb-client-rust for every command surface, with no caller-supplied recovery argument and sagas never offered to recovery.
   - Contextual reaction re-execution under the same causation token in the Rust reaction paths, returning a re-execution's answer only when it is a replayed outcome, CommandExecutionFailed, or IdempotencyKeyReuse, and replay-only coordinator admission on the server for a lease that is no longer live, which never resumes a pending admission.
   - Compiler refusal of a command sharing a saga's name, a `__saga_` command name, and a `__saga_op` input, with source-span snapshots.
-  - Resumption of a stored pending admission that completes once (ADR-0382 decision 9) - the terminal audit transition writes Started whenever the request's own Started record is not durable, on the success and execution-failure paths, and a resumed pending admission is evaluated on the writer-private frontier under the same-transaction candidate recheck.
+  - Resumption of a stored pending admission that completes once (ADR-0382 decision 9) - every command terminal audit transition writes the deferred Started record with the terminal record, on the success and execution-failure paths, and a resumed pending admission is evaluated on the writer-private frontier under the same-transaction candidate recheck.
   - Driver host and in-process Python request that accept no caller binding; catalog V7 binding checks and the typed V6 refusal.
   - Real-daemon and service boundary tests, the conformance stored-outcome mode for every language runner, handbook and release notes; the final DRV-001, DRV-003, and CTX-005 text quoted in ADR-0382 for the acceptance commit.
   acceptance_commands:
