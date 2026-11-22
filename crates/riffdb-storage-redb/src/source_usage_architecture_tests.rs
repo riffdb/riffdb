@@ -904,7 +904,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     ),
     (
         "changelog_v3_write.rs",
-        "6f2e28d7b9b65adb38a3f26ea549bc503bedd2117822d2a1c216b91f9eaec2a2",
+        "26169a2f8c6dcf582bb404ee29135b33bae4226f2b2f75cfbe9a28978382ca11",
     ),
     (
         "layout.rs",

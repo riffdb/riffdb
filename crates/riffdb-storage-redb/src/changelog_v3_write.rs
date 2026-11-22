@@ -873,46 +873,109 @@ pub(crate) fn value_error(error: ChangelogV3Error) -> StorageError {
     })
 }
 
+/// The engine reads the inventory and predecessor checks need, from either a
+/// read transaction (an owner deciding refusals before any write) or the write
+/// transaction that then applies them. Both open the same tables.
+pub(crate) trait EngineTables {
+    type Meta<'a>: ReadableTable<&'static str, &'static [u8]>
+    where
+        Self: 'a;
+    type Bytes<'a>: ReadableTable<&'static [u8], &'static [u8]>
+    where
+        Self: 'a;
+    fn meta_table(&self) -> Result<Self::Meta<'_>, StorageError>;
+    fn bytes_table(
+        &self,
+        definition: TableDefinition<'_, &'static [u8], &'static [u8]>,
+    ) -> Result<Self::Bytes<'_>, StorageError>;
+    fn has_multimap_tables(&self) -> Result<bool, StorageError>;
+    /// Visits table names in engine order until `visit` returns an error.
+    fn visit_table_names(
+        &self,
+        visit: &mut dyn FnMut(usize, &str) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError>;
+}
+
+macro_rules! engine_tables {
+    ($transaction:ty, $meta:ty, $bytes:ty) => {
+        impl EngineTables for $transaction {
+            type Meta<'a> = $meta;
+            type Bytes<'a> = $bytes;
+            fn meta_table(&self) -> Result<Self::Meta<'_>, StorageError> {
+                self.open_table(META).map_err(table_error)
+            }
+            fn bytes_table(
+                &self,
+                definition: TableDefinition<'_, &'static [u8], &'static [u8]>,
+            ) -> Result<Self::Bytes<'_>, StorageError> {
+                self.open_table(definition).map_err(table_error)
+            }
+            fn has_multimap_tables(&self) -> Result<bool, StorageError> {
+                Ok(self
+                    .list_multimap_tables()
+                    .map_err(precommit_storage_error)?
+                    .next()
+                    .is_some())
+            }
+            fn visit_table_names(
+                &self,
+                visit: &mut dyn FnMut(usize, &str) -> Result<(), StorageError>,
+            ) -> Result<(), StorageError> {
+                for (count, table) in self
+                    .list_tables()
+                    .map_err(precommit_storage_error)?
+                    .enumerate()
+                {
+                    visit(count, table.name())?;
+                }
+                Ok(())
+            }
+        }
+    };
+}
+engine_tables!(
+    WriteTransaction,
+    redb::Table<'a, &'static str, &'static [u8]>,
+    redb::Table<'a, &'static [u8], &'static [u8]>
+);
+engine_tables!(
+    redb::ReadTransaction,
+    redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    redb::ReadOnlyTable<&'static [u8], &'static [u8]>
+);
+
 pub(crate) fn table_inventory(
-    transaction: &WriteTransaction,
+    transaction: &impl EngineTables,
 ) -> Result<BTreeSet<&'static str>, StorageError> {
-    if transaction
-        .list_multimap_tables()
-        .map_err(precommit_storage_error)?
-        .next()
-        .is_some()
-    {
+    if transaction.has_multimap_tables()? {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
     let mut tables = BTreeSet::new();
     let maximum = riffdb_storage_api::AuthoritativeStateCatalogV3
         .namespaces()
         .count();
-    for (count, table) in transaction
-        .list_tables()
-        .map_err(precommit_storage_error)?
-        .enumerate()
-    {
+    transaction.visit_table_names(&mut |count, name| {
         if count >= maximum {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
         let namespace = riffdb_storage_api::AuthoritativeStateCatalogV3
             .namespaces()
-            .find(|namespace| namespace.table() == table.name())
+            .find(|namespace| namespace.table() == name)
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
         if namespace.is_retired_locator_table() {
-            continue;
+            return Ok(());
         }
         if !crate::catalog_dispatch::primary_physical_namespace(namespace) {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
         tables.insert(namespace.table());
-    }
+        Ok(())
+    })?;
     // A probe must not create META on an empty/inactive write transaction.
     // Catalog absence admits only frozen legacy physical names, not V3 source
     // authority. Strict root/layout checks remain activation's separate owner.
     let declared = if tables.contains(META.name()) {
-        let meta = transaction.open_table(META).map_err(table_error)?;
+        let meta = transaction.meta_table()?;
         crate::catalog_dispatch::declared_catalog(&meta)?
     } else {
         None
@@ -931,7 +994,7 @@ pub(crate) fn table_inventory(
 }
 
 pub(crate) fn check_predecessor(
-    transaction: &WriteTransaction,
+    transaction: &impl EngineTables,
     mutation: &AuthoritativeMutationV3,
 ) -> Result<(), StorageError> {
     if mutation.namespace().is_retired_locator_table() {
@@ -947,13 +1010,13 @@ pub(crate) fn check_predecessor(
         Ok(())
     };
     if let Some(key) = mutation.namespace().metadata_key() {
-        let table = transaction.open_table(META).map_err(table_error)?;
+        let table = transaction.meta_table()?;
         let before = table.get(key).map_err(precommit_storage_error)?;
         check(before.as_ref().map(|row| row.value()))
     } else {
         let definition: TableDefinition<&[u8], &[u8]> =
             TableDefinition::new(mutation.namespace().table());
-        let table = transaction.open_table(definition).map_err(table_error)?;
+        let table = transaction.bytes_table(definition)?;
         let before = table.get(mutation.key()).map_err(precommit_storage_error)?;
         match before.as_ref().map(|row| row.value()) {
             // A predecessor binds a history stub's resolved segment (ADR-0263 C3).

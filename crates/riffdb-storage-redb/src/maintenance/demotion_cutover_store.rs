@@ -1,14 +1,17 @@
 //! Closed offline conversion of a drained primary database into an attached
 //! follower at the lossless switchover handoff anchor (`ADR-0353` Decision 3).
+//!
+//! Every refusal is decided before any byte of the store is written. The
+//! anchor receipt is checked first, from its bytes alone; the store is then
+//! inspected on an [`InspectionEngine`] (read-only for a cleanly closed file);
+//! only an operation that will proceed opens it writable, and the write
+//! transaction binds itself to the inspected history roots.
 
 use super::*;
 use crate::{
     changelog_v3_activation::{HISTORY, SOURCE_HOLDS},
     changelog_v3_write::{apply_mutation, check_predecessor, table_inventory},
-    error::{
-        codec_error, commit_error, database_error, precommit_storage_error, table_error,
-        transaction_error,
-    },
+    error::{codec_error, commit_error, precommit_storage_error, table_error, transaction_error},
     layout::{
         AUDIT, AUDIT_BY_REQUEST, AUDIT_BY_REQUEST_LOCATORS, COMMITS, META,
         META_ADMINISTRATION_SEQUENCE, META_CLEAN_CLOSE_LIFECYCLE, META_VALIDATED_PREFIX_CHECKPOINT,
@@ -16,11 +19,11 @@ use crate::{
     },
     promotion_cutover::corrupt,
 };
-use redb::{Durability, ReadableDatabase, ReadableTable};
+use redb::{Durability, ReadTransaction, ReadableTable, WriteTransaction};
 use riffdb_storage_api::{
-    AdministrationSequenceAllocator, AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3,
-    AuthoritativeStateCatalogV2, AuthoritativeTransactionV3, ChangelogAttributionV3,
-    ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
+    AdministrationSequenceAllocator, AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N,
+    AuthoritativeNamespaceV3, AuthoritativeStateCatalogV2, AuthoritativeTransactionV3,
+    ChangelogAttributionV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
     ReplicationAuthorityClassV1, ReplicationFollowerStateV3, ReplicationSourceHoldIdV1,
     ReplicationTransferV1, proto_codec::*,
 };
@@ -38,10 +41,16 @@ impl RedbMaintenanceStorage {
         encoded_promotion_anchor_receipt: &[u8],
     ) -> Result<ChangelogHistoryPointV3, StorageError> {
         self.verify_path_custody()?;
+        let anchor = SwitchoverAnchor::decode(new_lineage, encoded_promotion_anchor_receipt)?;
+        let (file, mut marker) = self.pin_admissible_store()?;
+        let mut inspection = self.inspect_pinned_store(&file)?;
 
-        // If the closed former primary used Standard (Group) commit profile and
-        // still has an uncheckpointed journal suffix, replay and checkpoint it
-        // into redb tables via Hardened open before opening raw Database::builder().
+        // A closed former primary on the Standard (Group) profile may still
+        // hold an uncheckpointed journal suffix, which a Hardened open replays
+        // into the engine tables. That replay is recovery: it materialises
+        // only transactions the store already committed. It runs only when the
+        // journal is not proven to sit at the engine's frontier, and before the
+        // state-dependent checks, which must see the replayed state.
         let has_journal_sidecar = [
             crate::journal::journal_path(&self.database_file),
             crate::journal::checkpoint_journal_path(&self.database_file),
@@ -49,279 +58,57 @@ impl RedbMaintenanceStorage {
         ]
         .iter()
         .any(|p| p.exists());
-        if has_journal_sidecar {
+        if has_journal_sidecar && !inspection.journal_at_engine_frontier(&self.database_file)? {
+            drop(inspection);
             let store = crate::RedbStore::open_with_commit_profile(
                 &self.database_file,
                 crate::RedbCommitProfile::Hardened,
             )?;
             drop(store);
+            inspection = self.inspect_pinned_store(&file)?;
         }
 
-        let name = self.database_file.file_name().ok_or_else(invariant)?;
-        let file = self
-            .database_parent_guard
-            .open_file_read_write(name)?
-            .into_std();
-        let marker_path = crate::durable_format_marker_path(&self.database_file);
-        let marker_name = marker_path.file_name().ok_or_else(invariant)?;
-        let mut marker = self
-            .database_parent_guard
-            .open_file(marker_name)?
-            .into_std();
-        super::super::path_guard::check_admissible_marker(&mut marker)?;
-        if !self
-            .database_parent_guard
-            .regular_file_matches(name, &file)?
-        {
-            return Err(corrupt());
-        }
-        let database = redb::Database::builder()
-            .create_file(file.try_clone().map_err(io_unavailable)?)
-            .map_err(database_error)?;
-        let read_for_extents = database.begin_read().map_err(transaction_error)?;
-        let _extent_resolver = crate::history_stub::HistoryResolver::register_beside(
-            &self.database_file,
-            &read_for_extents,
-        );
-        drop(read_for_extents);
+        let (plan, _extent_resolver) = {
+            let read = inspection.begin_read()?;
+            let resolver =
+                crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
+            (
+                plan_demotion(&read, expected_handoff, new_lineage, &anchor)?,
+                resolver,
+            )
+        };
 
+        let database = inspection.into_writable(&file)?;
         let mut transaction = database.begin_write().map_err(transaction_error)?;
         transaction.set_two_phase_commit(true);
         transaction
             .set_durability(Durability::Immediate)
             .map_err(|_| invariant())?;
-
-        let before = crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
-            .ok_or_else(corrupt)?;
-        if before.tail().sequence() < expected_handoff.sequence()
-            || before.lineage().database_id() != new_lineage.database_id()
-            || before.lineage().history_incarnation() != new_lineage.history_incarnation()
-            || before.lineage().leadership_epoch().checked_next()
-                != Some(new_lineage.leadership_epoch())
-            || before.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest()
-            || new_lineage.catalog_digest() != AuthoritativeStateCatalogV2.digest()
+        // The exclusive owner and the pinned file admit no other writer, so the
+        // inspected state is this transaction's state; bind it by its roots.
+        if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
+            != Some(plan.before)
         {
             return Err(corrupt());
         }
-
-        let promotion_receipt =
-            AuthoritativeTransactionV3::decode(encoded_promotion_anchor_receipt)
-                .map_err(|_| corrupt())?;
-        let handoff_seq = promotion_receipt
-            .binding()
-            .predecessor
-            .ok_or_else(corrupt)?;
-        let handoff_point = ChangelogHistoryPointV3::new(
-            handoff_seq,
-            promotion_receipt.binding().prior_history_hash,
-            promotion_receipt.binding().predecessor_frontier,
-        );
-        if promotion_receipt.attribution() != ChangelogAttributionV3::Promotion
-            || promotion_receipt.binding().database_id != new_lineage.database_id()
-            || promotion_receipt.binding().history_incarnation != new_lineage.history_incarnation()
-            || promotion_receipt.binding().sequence
-                != handoff_seq.checked_next().ok_or_else(corrupt)?
-            || handoff_seq > before.tail().sequence()
-            || handoff_point.frontier().application() != before.tail().frontier().application()
-        {
-            return Err(corrupt());
-        }
-        // F-08: Verify `promotion_receipt` is byte-for-byte identical to the
-        // canonical `promotion_cutover::receipt(&record)` derived from its
-        // `StoredPromotionAdministrationV1` record (blocking arbitrary entity,
-        // capability, or contract mutations injected via Phase 2 demotion).
-        let promotion_record = promotion_receipt
-            .mutations()
-            .iter()
-            .filter(|mutation| mutation.namespace() == N::Audit)
-            .find_map(|mutation| {
-                mutation
-                    .value()
-                    .and_then(|bytes| decode_promotion_administration_v1(bytes).ok())
-                    .map(|decoded| decoded.value().clone())
-            })
-            .ok_or_else(corrupt)?;
-        let promotion_selection = promotion_record.attempt().selection().ok_or_else(corrupt)?;
-        if !promotion_selection.is_lossless_switchover()
-            || promotion_selection.published_lineage() != new_lineage
-            || promotion_selection.applied() != handoff_point
-        {
-            return Err(corrupt());
-        }
-        let expected_promotion_receipt = crate::promotion_cutover::receipt(&promotion_record)?;
-        if promotion_receipt != expected_promotion_receipt {
-            return Err(corrupt());
-        }
-
-        // Rewind any fenced-only ServiceAudit / SourceOnly / lifecycle receipts appended
-        // on the former primary after the promoted follower's handoff point (for example,
-        // the stream-audit receipt of `authenticated_primary_fence` or `CleanClose`),
-        // failing closed if any application, contract, or capability state changed.
-        if before.tail().sequence() > handoff_seq {
-            let mut audit_keys_to_remove = Vec::new();
-            let mut audit_by_req_keys_to_remove = Vec::new();
-            let mut audit_loc_keys_to_remove = Vec::new();
-            let mut cursor_point = before.tail();
-            {
-                let history_tbl = transaction.open_table(HISTORY).map_err(table_error)?;
-                let mut seq = before.tail().sequence().get();
-                while seq > handoff_seq.get() {
-                    let row = history_tbl
-                        .get(seq.to_be_bytes().as_slice())
-                        .map_err(precommit_storage_error)?
-                        .ok_or_else(corrupt)?;
-                    let resolved = crate::history_stub::resolve_history_value(row.value())?;
-                    let rec =
-                        AuthoritativeTransactionV3::decode(&resolved).map_err(|_| corrupt())?;
-                    let rec_point =
-                        ChangelogHistoryPointV3::from_receipt(&rec).map_err(|_| corrupt())?;
-                    if rec_point != cursor_point
-                        || rec_point.frontier().application()
-                            != handoff_point.frontier().application()
-                    {
-                        return Err(corrupt());
-                    }
-                    for mutation in rec.mutations() {
-                        match mutation.namespace() {
-                            ns if ns == AuthoritativeNamespaceV3::from(N::Audit) => {
-                                if mutation.expected_hash().is_some() {
-                                    return Err(corrupt());
-                                }
-                                audit_keys_to_remove.push(mutation.key().to_vec());
-                            }
-                            ns if ns == AuthoritativeNamespaceV3::from(N::AuditByRequest) => {
-                                if mutation.expected_hash().is_some() {
-                                    return Err(corrupt());
-                                }
-                                audit_by_req_keys_to_remove.push(mutation.key().to_vec());
-                            }
-                            ns if ns
-                                == AuthoritativeNamespaceV3::from(N::AuditByRequestLocators) =>
-                            {
-                                if mutation.expected_hash().is_some() {
-                                    return Err(corrupt());
-                                }
-                                audit_loc_keys_to_remove.push(mutation.key().to_vec());
-                            }
-                            ns if ns
-                                == AuthoritativeNamespaceV3::from(
-                                    N::NextAdministrationSequence,
-                                )
-                                || ns
-                                    == AuthoritativeNamespaceV3::from(
-                                        N::NextChangelogTransaction,
-                                    )
-                                || ns
-                                    == AuthoritativeNamespaceV3::from(N::ChangelogHistoryState) => {
-                            }
-                            ns if ns.class()
-                                == ReplicationAuthorityClassV1::ReplicationControl(
-                                    ReplicationTransferV1::SourceOnly,
-                                )
-                                || ns.table()
-                                    == redb::TableHandle::name(&VALIDATED_PREFIX_ENTITY_HEADS)
-                                || matches!(
-                                    ns.metadata_key(),
-                                    Some(
-                                        META_CLEAN_CLOSE_LIFECYCLE
-                                            | META_VALIDATED_PREFIX_CHECKPOINT
-                                    )
-                                ) => {}
-                            _ => return Err(corrupt()),
-                        }
-                    }
-                    let pred_seq = rec.binding().predecessor.ok_or_else(corrupt)?;
-                    cursor_point = ChangelogHistoryPointV3::new(
-                        pred_seq,
-                        rec.binding().prior_history_hash,
-                        rec.binding().predecessor_frontier,
-                    );
-                    seq -= 1;
-                }
-            }
-            if cursor_point != handoff_point {
-                return Err(corrupt());
-            }
-            if !audit_keys_to_remove.is_empty() {
-                let mut audit = transaction.open_table(AUDIT).map_err(table_error)?;
-                for key in &audit_keys_to_remove {
-                    let _ = audit
-                        .remove(key.as_slice())
-                        .map_err(precommit_storage_error)?;
-                }
-            }
-            if !audit_by_req_keys_to_remove.is_empty() {
-                let mut audit_by_req = transaction
-                    .open_table(AUDIT_BY_REQUEST)
-                    .map_err(table_error)?;
-                for key in &audit_by_req_keys_to_remove {
-                    let _ = audit_by_req
-                        .remove(key.as_slice())
-                        .map_err(precommit_storage_error)?;
-                }
-            }
-            if !audit_loc_keys_to_remove.is_empty()
-                && table_inventory(&transaction)?
-                    .contains(redb::TableHandle::name(&AUDIT_BY_REQUEST_LOCATORS))
-            {
-                let mut audit_loc = transaction
-                    .open_table(AUDIT_BY_REQUEST_LOCATORS)
-                    .map_err(table_error)?;
-                for key in &audit_loc_keys_to_remove {
-                    let _ = audit_loc
-                        .remove(key.as_slice())
-                        .map_err(precommit_storage_error)?;
-                }
-            }
-            let handoff_alloc = match handoff_point.frontier().administration() {
-                None => AdministrationSequenceAllocator::initial(),
-                Some(last) => match last.checked_next() {
-                    Some(next) => AdministrationSequenceAllocator::next(next),
-                    None => AdministrationSequenceAllocator::Exhausted,
-                },
-            };
-            let encoded_alloc =
-                encode_administration_sequence_allocator_v1(handoff_alloc).map_err(codec_error)?;
-            transaction
-                .open_table(META)
-                .map_err(table_error)?
-                .insert(META_ADMINISTRATION_SEQUENCE, encoded_alloc.as_bytes())
-                .map_err(precommit_storage_error)?;
-        } else if before.tail() != handoff_point {
-            return Err(corrupt());
-        }
-        let anchor_point =
-            ChangelogHistoryPointV3::from_receipt(&promotion_receipt).map_err(|_| corrupt())?;
-        let after =
-            ChangelogHistoryStateV3::new(new_lineage, anchor_point, anchor_point, anchor_point)
-                .map_err(|_| corrupt())?;
+        plan.rewind.apply(&transaction)?;
+        let after = anchor.follower_state(new_lineage)?;
 
         // Materialize any Standard-profile HistoryStub rows in COMMITS inline
         // before retiring source-only sealed journal extents.
         let tables = table_inventory(&transaction)?;
-        if tables.contains(redb::TableHandle::name(&COMMITS)) {
-            let mut hydrated = Vec::new();
-            {
-                let commits = transaction.open_table(COMMITS).map_err(table_error)?;
-                for entry in commits.iter().map_err(precommit_storage_error)? {
-                    let (k, v) = entry.map_err(precommit_storage_error)?;
-                    if crate::history_stub::HistoryStub::decode(v.value())?.is_some() {
-                        let resolved = crate::history_stub::resolve_commits_value(v.value())?;
-                        hydrated.push((k.value().to_vec(), resolved.into_owned()));
-                    }
-                }
-            }
-            if !hydrated.is_empty() {
-                let mut commits = transaction.open_table(COMMITS).map_err(table_error)?;
-                for (k, v) in hydrated {
-                    commits
-                        .insert(k.as_slice(), v.as_slice())
-                        .map_err(precommit_storage_error)?;
-                }
+        if !plan.hydrated.is_empty() {
+            let mut commits = transaction.open_table(COMMITS).map_err(table_error)?;
+            for (k, v) in &plan.hydrated {
+                commits
+                    .insert(k.as_slice(), v.as_slice())
+                    .map_err(precommit_storage_error)?;
             }
         }
 
-        for mutation in promotion_receipt.mutations() {
+        // Inspection decided these against the rewound state; they are repeated
+        // here as the guard of the writes they precede.
+        for mutation in anchor.receipt.mutations() {
             if !tables.contains(mutation.namespace().table()) {
                 return Err(corrupt());
             }
@@ -331,14 +118,14 @@ impl RedbMaintenanceStorage {
         let allocator = encode_changelog_transaction_allocator_v3(after.expected_allocator())
             .map_err(codec_error)?;
         let attached = encode_replication_follower_state_v3(
-            ReplicationFollowerStateV3::attached(new_lineage, anchor_point, Some(anchor_point))
+            ReplicationFollowerStateV3::attached(new_lineage, anchor.point, Some(anchor.point))
                 .map_err(|_| corrupt())?,
         )
         .map_err(codec_error)?;
         let epoch =
             encode_leadership_epoch_v1(new_lineage.leadership_epoch()).map_err(codec_error)?;
 
-        for mutation in promotion_receipt.mutations() {
+        for mutation in anchor.receipt.mutations() {
             apply_mutation(&transaction, mutation)?;
         }
 
@@ -401,12 +188,7 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         self.verify_path_custody()?;
-        if !self
-            .database_parent_guard
-            .regular_file_matches(name, &file)?
-        {
-            return Err(corrupt());
-        }
+        self.require_pinned_store(&file)?;
         super::super::path_guard::check_admissible_marker(&mut marker)?;
         transaction.commit().map_err(commit_error)?;
 
@@ -419,7 +201,7 @@ impl RedbMaintenanceStorage {
             &self.database_file,
             &crate::media::RealJournalMedia,
         )?;
-        Ok(anchor_point)
+        Ok(anchor.point)
     }
 
     fn cleanup_demoted_follower_artifacts(&mut self) -> Result<(), StorageError> {
@@ -467,77 +249,36 @@ impl RedbMaintenanceStorage {
     /// Completes any interrupted post-commit cleanup after
     /// `apply_demotion_to_attached_follower` committed its redb transaction
     /// (`ADR-0359`, F-06), validates follower open invariants, and returns the
-    /// attached follower's durable `ChangelogHistoryStateV3`.
+    /// attached follower's durable `ChangelogHistoryStateV3`. A store that is
+    /// not an attached follower is answered `None` without writing to it.
     pub fn finalize_demoted_follower_post_commit_cleanup(
         &mut self,
     ) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
         self.verify_path_custody()?;
-        let name = self.database_file.file_name().ok_or_else(invariant)?;
-        let file = self
-            .database_parent_guard
-            .open_file_read_write(name)?
-            .into_std();
-        let marker_path = crate::durable_format_marker_path(&self.database_file);
-        let marker_name = marker_path.file_name().ok_or_else(invariant)?;
-        let mut marker = self
-            .database_parent_guard
-            .open_file(marker_name)?
-            .into_std();
-        super::super::path_guard::check_admissible_marker(&mut marker)?;
-        if !self
-            .database_parent_guard
-            .regular_file_matches(name, &file)?
-        {
-            return Err(corrupt());
-        }
-        let database = redb::Database::builder()
-            .create_file(file)
-            .map_err(database_error)?;
+        let (file, _marker) = self.pin_admissible_store()?;
+        let inspection = self.inspect_pinned_store(&file)?;
         let history = {
-            let read = database.begin_read().map_err(transaction_error)?;
+            let read = inspection.begin_read()?;
             if !crate::follower_lifecycle::is_attached(&read)? {
                 return Ok(None);
             }
             crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)?
         };
         self.cleanup_demoted_follower_artifacts()?;
-        crate::store::validate_follower_open(
-            &database,
-            &self.database_file,
-            &crate::media::RealJournalMedia,
-        )?;
+        inspection.validate_follower_open(&self.database_file)?;
         Ok(Some(history))
     }
 
     /// Reads the durable `ChangelogHistoryStateV3` of an existing attached-follower
     /// database under pinned custody, returning `Ok(None)` if the database is not
-    /// an attached follower.
+    /// an attached follower. It writes no byte of a cleanly closed store.
     pub fn read_attached_follower_history_state(
         &self,
     ) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
         self.verify_path_custody()?;
-        let name = self.database_file.file_name().ok_or_else(invariant)?;
-        let file = self
-            .database_parent_guard
-            .open_file_read_write(name)?
-            .into_std();
-        let marker_path = crate::durable_format_marker_path(&self.database_file);
-        let marker_name = marker_path.file_name().ok_or_else(invariant)?;
-        let mut marker = self
-            .database_parent_guard
-            .open_file(marker_name)?
-            .into_std();
-        super::super::path_guard::check_admissible_marker(&mut marker)?;
-        if !self
-            .database_parent_guard
-            .regular_file_matches(name, &file)?
-        {
-            return Err(corrupt());
-        }
-        let database = redb::Database::builder()
-            .create_file(file)
-            .map_err(database_error)?;
-        let read = database.begin_read().map_err(transaction_error)?;
+        let (file, _marker) = self.pin_admissible_store()?;
+        let inspection = self.inspect_pinned_store(&file)?;
+        let read = inspection.begin_read()?;
         if !crate::follower_lifecycle::is_attached(&read)? {
             return Ok(None);
         }
@@ -554,267 +295,31 @@ impl RedbMaintenanceStorage {
         encoded_promotion_anchor_receipt: &[u8],
     ) -> Result<ChangelogHistoryPointV3, StorageError> {
         self.verify_path_custody()?;
-        let name = self.database_file.file_name().ok_or_else(invariant)?;
-        let file = self
-            .database_parent_guard
-            .open_file_read_write(name)?
-            .into_std();
-        let marker_path = crate::durable_format_marker_path(&self.database_file);
-        let marker_name = marker_path.file_name().ok_or_else(invariant)?;
-        let mut marker = self
-            .database_parent_guard
-            .open_file(marker_name)?
-            .into_std();
-        super::super::path_guard::check_admissible_marker(&mut marker)?;
-        if !self
-            .database_parent_guard
-            .regular_file_matches(name, &file)?
-        {
-            return Err(corrupt());
-        }
-        let database = redb::Database::builder()
-            .create_file(file.try_clone().map_err(io_unavailable)?)
-            .map_err(database_error)?;
-        {
-            let read = database.begin_read().map_err(transaction_error)?;
-            if !crate::follower_lifecycle::is_attached(&read)? {
-                return Err(corrupt());
-            }
-        }
+        let anchor = SwitchoverAnchor::decode(new_lineage, encoded_promotion_anchor_receipt)?;
+        let (file, mut marker) = self.pin_admissible_store()?;
+        let inspection = self.inspect_pinned_store(&file)?;
+        let plan = plan_anchor_advance(&inspection.begin_read()?, new_lineage, &anchor)?;
 
+        let database = inspection.into_writable(&file)?;
         let mut transaction = database.begin_write().map_err(transaction_error)?;
         transaction.set_two_phase_commit(true);
         transaction
             .set_durability(Durability::Immediate)
             .map_err(|_| invariant())?;
-
-        let before = crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
-            .ok_or_else(corrupt)?;
-        if before.lineage().database_id() != new_lineage.database_id()
-            || before.lineage().history_incarnation() != new_lineage.history_incarnation()
-            || before.lineage().leadership_epoch().checked_next()
-                != Some(new_lineage.leadership_epoch())
-            || before.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest()
-            || new_lineage.catalog_digest() != AuthoritativeStateCatalogV2.digest()
+        // The exclusive owner and the pinned file admit no other writer, so the
+        // inspected state is this transaction's state; bind it by its roots.
+        if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
+            != Some(plan.before)
         {
             return Err(corrupt());
         }
+        plan.rewind.apply(&transaction)?;
 
-        let promotion_receipt =
-            AuthoritativeTransactionV3::decode(encoded_promotion_anchor_receipt)
-                .map_err(|_| corrupt())?;
-        let handoff_seq = promotion_receipt
-            .binding()
-            .predecessor
-            .ok_or_else(corrupt)?;
-        let handoff_point = ChangelogHistoryPointV3::new(
-            handoff_seq,
-            promotion_receipt.binding().prior_history_hash,
-            promotion_receipt.binding().predecessor_frontier,
-        );
-        if promotion_receipt.attribution() != ChangelogAttributionV3::Promotion
-            || promotion_receipt.binding().database_id != new_lineage.database_id()
-            || promotion_receipt.binding().history_incarnation != new_lineage.history_incarnation()
-            || promotion_receipt.binding().sequence
-                != handoff_seq.checked_next().ok_or_else(corrupt)?
-            || handoff_seq > before.tail().sequence()
-            || handoff_point.frontier().application() != before.tail().frontier().application()
-        {
-            return Err(corrupt());
-        }
-        // F-08: Verify `promotion_receipt` is byte-for-byte identical to the
-        // canonical `promotion_cutover::receipt(&record)` derived from its
-        // `StoredPromotionAdministrationV1` record (blocking arbitrary entity,
-        // capability, or contract mutations injected via Phase 2 demotion).
-        let promotion_record = promotion_receipt
-            .mutations()
-            .iter()
-            .filter(|mutation| mutation.namespace() == N::Audit)
-            .find_map(|mutation| {
-                mutation
-                    .value()
-                    .and_then(|bytes| decode_promotion_administration_v1(bytes).ok())
-                    .map(|decoded| decoded.value().clone())
-            })
-            .ok_or_else(corrupt)?;
-        let promotion_selection = promotion_record.attempt().selection().ok_or_else(corrupt)?;
-        if !promotion_selection.is_lossless_switchover()
-            || promotion_selection.published_lineage() != new_lineage
-            || promotion_selection.applied() != handoff_point
-        {
-            return Err(corrupt());
-        }
-        let expected_promotion_receipt = crate::promotion_cutover::receipt(&promotion_record)?;
-        if promotion_receipt != expected_promotion_receipt {
-            return Err(corrupt());
-        }
-
-        // If the sibling follower replicated post-fence source-only (`ServiceAudit`,
-        // `Retention`, or `Replication` hold-maintenance) frames on the predecessor
-        // primary's epoch after `handoff_point`, rewind ONLY those verified entries;
-        // fail closed if any catalog, capability, fence, or promotion record exists
-        // above `handoff_point.frontier().administration()`.
-        if before.tail().sequence() > handoff_seq {
-            if before
-                .tail()
-                .sequence()
-                .get()
-                .saturating_sub(handoff_seq.get())
-                > 4_096
-            {
-                return Err(corrupt());
-            }
-            // M-1: When local `HISTORY` retains the tail receipts, prove exact
-            // cryptographic hash-chain ancestry back to `handoff_point` before
-            // rewinding source-only audit entries.
-            if table_inventory(&transaction)?.contains(redb::TableHandle::name(&HISTORY)) {
-                let history_tbl = transaction.open_table(HISTORY).map_err(table_error)?;
-                let mut cursor_point = before.tail();
-                let mut seq = before.tail().sequence().get();
-                let mut walked_any = false;
-                while seq > handoff_seq.get() {
-                    let Some(row) = history_tbl
-                        .get(seq.to_be_bytes().as_slice())
-                        .map_err(precommit_storage_error)?
-                    else {
-                        if walked_any {
-                            return Err(corrupt());
-                        }
-                        break;
-                    };
-                    walked_any = true;
-                    let resolved = crate::history_stub::resolve_history_value(row.value())?;
-                    let rec =
-                        AuthoritativeTransactionV3::decode(&resolved).map_err(|_| corrupt())?;
-                    let rec_point =
-                        ChangelogHistoryPointV3::from_receipt(&rec).map_err(|_| corrupt())?;
-                    if rec_point != cursor_point
-                        || rec_point.frontier().application()
-                            != handoff_point.frontier().application()
-                    {
-                        return Err(corrupt());
-                    }
-                    let pred_seq = rec.binding().predecessor.ok_or_else(corrupt)?;
-                    cursor_point = ChangelogHistoryPointV3::new(
-                        pred_seq,
-                        rec.binding().prior_history_hash,
-                        rec.binding().predecessor_frontier,
-                    );
-                    seq = pred_seq.get();
-                }
-                if walked_any && cursor_point != handoff_point {
-                    return Err(corrupt());
-                }
-            }
-            let start_key = match handoff_point.frontier().administration() {
-                None => crate::keys::encode_audit_key(
-                    riffdb_types::AdministrationSequence::new(1).ok_or_else(corrupt)?,
-                ),
-                Some(last) => {
-                    crate::keys::encode_audit_key(last.checked_next().ok_or_else(corrupt)?)
-                }
-            };
-            let mut audit_keys = Vec::new();
-            let mut audit_req_keys = Vec::new();
-            {
-                let audit = transaction.open_table(AUDIT).map_err(table_error)?;
-                for row in audit
-                    .range(start_key.as_slice()..)
-                    .map_err(precommit_storage_error)?
-                {
-                    let (k, v) = row.map_err(precommit_storage_error)?;
-                    let decoded = crate::codec::decode_administration_audit_record_v1(v.value())?;
-                    match decoded.value() {
-                        riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(rec) => {
-                            if k.value()
-                                != crate::keys::encode_audit_key(rec.administration_sequence())
-                            {
-                                return Err(corrupt());
-                            }
-                            audit_keys.push(k.value().to_vec());
-                            audit_req_keys.push(
-                                crate::keys::encode_audit_by_request_key(
-                                    rec.request_id(),
-                                    rec.administration_sequence(),
-                                )
-                                .to_vec(),
-                            );
-                        }
-                        riffdb_storage_api::StoredAdministrationAuditRecordV1::Retention(rec) => {
-                            if k.value()
-                                != crate::keys::encode_audit_key(rec.administration_sequence())
-                            {
-                                return Err(corrupt());
-                            }
-                            audit_keys.push(k.value().to_vec());
-                        }
-                        riffdb_storage_api::StoredAdministrationAuditRecordV1::Replication(rec) => {
-                            if k.value()
-                                != crate::keys::encode_audit_key(rec.administration_sequence())
-                            {
-                                return Err(corrupt());
-                            }
-                            audit_keys.push(k.value().to_vec());
-                        }
-                        _ => return Err(corrupt()),
-                    }
-                }
-            }
-            if !audit_keys.is_empty() {
-                let mut audit = transaction.open_table(AUDIT).map_err(table_error)?;
-                for k in &audit_keys {
-                    let _ = audit
-                        .remove(k.as_slice())
-                        .map_err(precommit_storage_error)?;
-                }
-            }
-            if !audit_req_keys.is_empty() {
-                let mut audit_by_req = transaction
-                    .open_table(AUDIT_BY_REQUEST)
-                    .map_err(table_error)?;
-                for k in &audit_req_keys {
-                    let _ = audit_by_req
-                        .remove(k.as_slice())
-                        .map_err(precommit_storage_error)?;
-                }
-                if table_inventory(&transaction)?
-                    .contains(redb::TableHandle::name(&AUDIT_BY_REQUEST_LOCATORS))
-                {
-                    let mut audit_loc = transaction
-                        .open_table(AUDIT_BY_REQUEST_LOCATORS)
-                        .map_err(table_error)?;
-                    for k in &audit_req_keys {
-                        let _ = audit_loc
-                            .remove(k.as_slice())
-                            .map_err(precommit_storage_error)?;
-                    }
-                }
-            }
-            let handoff_alloc = match handoff_point.frontier().administration() {
-                None => AdministrationSequenceAllocator::initial(),
-                Some(last) => match last.checked_next() {
-                    Some(next) => AdministrationSequenceAllocator::next(next),
-                    None => AdministrationSequenceAllocator::Exhausted,
-                },
-            };
-            let encoded_alloc =
-                encode_administration_sequence_allocator_v1(handoff_alloc).map_err(codec_error)?;
-            transaction
-                .open_table(META)
-                .map_err(table_error)?
-                .insert(META_ADMINISTRATION_SEQUENCE, encoded_alloc.as_bytes())
-                .map_err(precommit_storage_error)?;
-        } else if before.tail() != handoff_point {
-            return Err(corrupt());
-        }
-
-        let anchor_point =
-            ChangelogHistoryPointV3::from_receipt(&promotion_receipt).map_err(|_| corrupt())?;
-        let after =
-            ChangelogHistoryStateV3::new(new_lineage, anchor_point, anchor_point, anchor_point)
-                .map_err(|_| corrupt())?;
+        let after = anchor.follower_state(new_lineage)?;
         let tables = table_inventory(&transaction)?;
-        for mutation in promotion_receipt.mutations() {
+        // Inspection decided these against the rewound state; they are repeated
+        // here as the guard of the writes they precede.
+        for mutation in anchor.receipt.mutations() {
             if !tables.contains(mutation.namespace().table()) {
                 return Err(corrupt());
             }
@@ -824,14 +329,14 @@ impl RedbMaintenanceStorage {
         let allocator = encode_changelog_transaction_allocator_v3(after.expected_allocator())
             .map_err(codec_error)?;
         let attached = encode_replication_follower_state_v3(
-            ReplicationFollowerStateV3::attached(new_lineage, anchor_point, Some(anchor_point))
+            ReplicationFollowerStateV3::attached(new_lineage, anchor.point, Some(anchor.point))
                 .map_err(|_| corrupt())?,
         )
         .map_err(codec_error)?;
         let epoch =
             encode_leadership_epoch_v1(new_lineage.leadership_epoch()).map_err(codec_error)?;
 
-        for mutation in promotion_receipt.mutations() {
+        for mutation in anchor.receipt.mutations() {
             apply_mutation(&transaction, mutation)?;
         }
         {
@@ -854,12 +359,7 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         self.verify_path_custody()?;
-        if !self
-            .database_parent_guard
-            .regular_file_matches(name, &file)?
-        {
-            return Err(corrupt());
-        }
+        self.require_pinned_store(&file)?;
         super::super::path_guard::check_admissible_marker(&mut marker)?;
         transaction.commit().map_err(commit_error)?;
 
@@ -868,8 +368,497 @@ impl RedbMaintenanceStorage {
             &self.database_file,
             &crate::media::RealJournalMedia,
         )?;
-        Ok(anchor_point)
+        Ok(anchor.point)
     }
+
+    /// Pins the store file and its admissible format marker under custody.
+    fn pin_admissible_store(&self) -> Result<(File, File), StorageError> {
+        let name = self.database_file.file_name().ok_or_else(invariant)?;
+        let file = self
+            .database_parent_guard
+            .open_file_read_write(name)?
+            .into_std();
+        let marker_path = crate::durable_format_marker_path(&self.database_file);
+        let marker_name = marker_path.file_name().ok_or_else(invariant)?;
+        let mut marker = self
+            .database_parent_guard
+            .open_file(marker_name)?
+            .into_std();
+        super::super::path_guard::check_admissible_marker(&mut marker)?;
+        self.require_pinned_store(&file)?;
+        Ok((file, marker))
+    }
+
+    fn require_pinned_store(&self, file: &File) -> Result<(), StorageError> {
+        let name = self.database_file.file_name().ok_or_else(invariant)?;
+        if !self
+            .database_parent_guard
+            .regular_file_matches(name, file)?
+        {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
+    /// Opens the pinned store for inspection. The read-only engine opens by
+    /// path, so the pinned handle must still name the store afterwards.
+    fn inspect_pinned_store(&self, file: &File) -> Result<InspectionEngine, StorageError> {
+        let engine = InspectionEngine::open(&self.database_file, file)?;
+        self.require_pinned_store(file)?;
+        Ok(engine)
+    }
+}
+
+/// A lossless switchover `Promotion` anchor receipt, checked from its bytes
+/// alone: no store state is needed to refuse a malformed or non-canonical one.
+struct SwitchoverAnchor {
+    receipt: AuthoritativeTransactionV3,
+    handoff: ChangelogHistoryPointV3,
+    point: ChangelogHistoryPointV3,
+}
+
+impl SwitchoverAnchor {
+    fn decode(new_lineage: ChangelogLineageV3, encoded: &[u8]) -> Result<Self, StorageError> {
+        if new_lineage.catalog_digest() != AuthoritativeStateCatalogV2.digest() {
+            return Err(corrupt());
+        }
+        let receipt = AuthoritativeTransactionV3::decode(encoded).map_err(|_| corrupt())?;
+        let handoff_seq = receipt.binding().predecessor.ok_or_else(corrupt)?;
+        let handoff = ChangelogHistoryPointV3::new(
+            handoff_seq,
+            receipt.binding().prior_history_hash,
+            receipt.binding().predecessor_frontier,
+        );
+        if receipt.attribution() != ChangelogAttributionV3::Promotion
+            || receipt.binding().database_id != new_lineage.database_id()
+            || receipt.binding().history_incarnation != new_lineage.history_incarnation()
+            || receipt.binding().sequence != handoff_seq.checked_next().ok_or_else(corrupt)?
+        {
+            return Err(corrupt());
+        }
+        // F-08: Verify `receipt` is byte-for-byte identical to the canonical
+        // `promotion_cutover::receipt(&record)` derived from its
+        // `StoredPromotionAdministrationV1` record (blocking arbitrary entity,
+        // capability, or contract mutations injected via Phase 2 demotion).
+        let record = receipt
+            .mutations()
+            .iter()
+            .filter(|mutation| mutation.namespace() == N::Audit)
+            .find_map(|mutation| {
+                mutation
+                    .value()
+                    .and_then(|bytes| decode_promotion_administration_v1(bytes).ok())
+                    .map(|decoded| decoded.value().clone())
+            })
+            .ok_or_else(corrupt)?;
+        let selection = record.attempt().selection().ok_or_else(corrupt)?;
+        if !selection.is_lossless_switchover()
+            || selection.published_lineage() != new_lineage
+            || selection.applied() != handoff
+        {
+            return Err(corrupt());
+        }
+        if receipt != crate::promotion_cutover::receipt(&record)? {
+            return Err(corrupt());
+        }
+        let point = ChangelogHistoryPointV3::from_receipt(&receipt).map_err(|_| corrupt())?;
+        Ok(Self {
+            receipt,
+            handoff,
+            point,
+        })
+    }
+
+    /// The store's roots must be the predecessor epoch of `new_lineage` and
+    /// hold the handoff point at or below their tail.
+    fn admits(
+        &self,
+        before: ChangelogHistoryStateV3,
+        new_lineage: ChangelogLineageV3,
+    ) -> Result<(), StorageError> {
+        if before.lineage().database_id() != new_lineage.database_id()
+            || before.lineage().history_incarnation() != new_lineage.history_incarnation()
+            || before.lineage().leadership_epoch().checked_next()
+                != Some(new_lineage.leadership_epoch())
+            || before.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest()
+            || self.handoff.sequence() > before.tail().sequence()
+            || self.handoff.frontier().application() != before.tail().frontier().application()
+        {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
+    fn follower_state(
+        &self,
+        new_lineage: ChangelogLineageV3,
+    ) -> Result<ChangelogHistoryStateV3, StorageError> {
+        ChangelogHistoryStateV3::new(new_lineage, self.point, self.point, self.point)
+            .map_err(|_| corrupt())
+    }
+
+    /// The encoded administration allocator as it stood at the handoff point.
+    fn handoff_allocator(&self) -> Result<Vec<u8>, StorageError> {
+        let allocator = match self.handoff.frontier().administration() {
+            None => AdministrationSequenceAllocator::initial(),
+            Some(last) => match last.checked_next() {
+                Some(next) => AdministrationSequenceAllocator::next(next),
+                None => AdministrationSequenceAllocator::Exhausted,
+            },
+        };
+        Ok(encode_administration_sequence_allocator_v1(allocator)
+            .map_err(codec_error)?
+            .as_bytes()
+            .to_vec())
+    }
+}
+
+/// The former epoch's source-only tail that a demotion or anchor advance
+/// removes, decided on inspection and applied unchanged in the write.
+#[derive(Default)]
+struct Rewind {
+    audit: Vec<Vec<u8>>,
+    audit_by_request: Vec<Vec<u8>>,
+    /// Populated only when the locator table exists.
+    audit_locators: Vec<Vec<u8>>,
+    /// The handoff administration allocator; present exactly when rewinding.
+    administration_allocator: Option<Vec<u8>>,
+}
+
+impl Rewind {
+    /// The value a row holds once this rewind is applied, or `None` when the
+    /// rewind does not touch the mutation's row.
+    fn prior(&self, mutation: &AuthoritativeMutationV3) -> Option<Option<&[u8]>> {
+        let namespace = mutation.namespace();
+        if let Some(allocator) = &self.administration_allocator
+            && namespace.metadata_key() == Some(META_ADMINISTRATION_SEQUENCE)
+        {
+            return Some(Some(allocator.as_slice()));
+        }
+        let removed = if namespace == AuthoritativeNamespaceV3::from(N::Audit) {
+            &self.audit
+        } else if namespace == AuthoritativeNamespaceV3::from(N::AuditByRequest) {
+            &self.audit_by_request
+        } else if namespace == AuthoritativeNamespaceV3::from(N::AuditByRequestLocators) {
+            &self.audit_locators
+        } else {
+            return None;
+        };
+        removed
+            .iter()
+            .any(|key| key.as_slice() == mutation.key())
+            .then_some(None)
+    }
+
+    /// Checks `mutation`'s predecessor against the state this rewind leaves.
+    fn check_predecessor(
+        &self,
+        read: &ReadTransaction,
+        mutation: &AuthoritativeMutationV3,
+    ) -> Result<(), StorageError> {
+        if mutation.namespace().is_retired_locator_table() {
+            return Err(corrupt());
+        }
+        match self.prior(mutation) {
+            Some(prior) if mutation.matches_prior(prior) => Ok(()),
+            Some(_) => Err(corrupt()),
+            None => check_predecessor(read, mutation),
+        }
+    }
+
+    /// Applies the rewind. Inspection proved every table it touches exists,
+    /// so it creates none.
+    fn apply(&self, transaction: &WriteTransaction) -> Result<(), StorageError> {
+        for (definition, keys) in [
+            (AUDIT, &self.audit),
+            (AUDIT_BY_REQUEST, &self.audit_by_request),
+            (AUDIT_BY_REQUEST_LOCATORS, &self.audit_locators),
+        ] {
+            if keys.is_empty() {
+                continue;
+            }
+            let mut table = transaction.open_table(definition).map_err(table_error)?;
+            for key in keys {
+                let _ = table
+                    .remove(key.as_slice())
+                    .map_err(precommit_storage_error)?;
+            }
+        }
+        if let Some(allocator) = &self.administration_allocator {
+            transaction
+                .open_table(META)
+                .map_err(table_error)?
+                .insert(META_ADMINISTRATION_SEQUENCE, allocator.as_slice())
+                .map_err(precommit_storage_error)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a rewind whose rows name a table the store does not hold.
+    fn require_tables(&self, tables: &BTreeSet<&'static str>) -> Result<(), StorageError> {
+        for (definition, keys) in [
+            (AUDIT, &self.audit),
+            (AUDIT_BY_REQUEST, &self.audit_by_request),
+            (AUDIT_BY_REQUEST_LOCATORS, &self.audit_locators),
+        ] {
+            if !keys.is_empty() && !tables.contains(redb::TableHandle::name(&definition)) {
+                return Err(corrupt());
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Plan {
+    before: ChangelogHistoryStateV3,
+    rewind: Rewind,
+    /// COMMITS history stubs with their resolved segments, to inline.
+    hydrated: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Decides every refusal of a demotion on a read transaction.
+fn plan_demotion(
+    read: &ReadTransaction,
+    expected_handoff: ChangelogHistoryPointV3,
+    new_lineage: ChangelogLineageV3,
+    anchor: &SwitchoverAnchor,
+) -> Result<Plan, StorageError> {
+    let before = crate::changelog_v3_roots::validate_retained_history(read)?.ok_or_else(corrupt)?;
+    if before.tail().sequence() < expected_handoff.sequence() {
+        return Err(corrupt());
+    }
+    anchor.admits(before, new_lineage)?;
+    let tables = table_inventory(read)?;
+    let handoff = anchor.handoff;
+
+    // Rewind any fenced-only ServiceAudit / SourceOnly / lifecycle receipts appended
+    // on the former primary after the promoted follower's handoff point (for example,
+    // the stream-audit receipt of `authenticated_primary_fence` or `CleanClose`),
+    // failing closed if any application, contract, or capability state changed.
+    let mut rewind = Rewind::default();
+    if before.tail().sequence() > handoff.sequence() {
+        let mut audit_locators = Vec::new();
+        let mut cursor_point = before.tail();
+        let history_tbl = read.open_table(HISTORY).map_err(table_error)?;
+        let mut seq = before.tail().sequence().get();
+        while seq > handoff.sequence().get() {
+            let row = history_tbl
+                .get(seq.to_be_bytes().as_slice())
+                .map_err(precommit_storage_error)?
+                .ok_or_else(corrupt)?;
+            let resolved = crate::history_stub::resolve_history_value(row.value())?;
+            let rec = AuthoritativeTransactionV3::decode(&resolved).map_err(|_| corrupt())?;
+            let rec_point = ChangelogHistoryPointV3::from_receipt(&rec).map_err(|_| corrupt())?;
+            if rec_point != cursor_point
+                || rec_point.frontier().application() != handoff.frontier().application()
+            {
+                return Err(corrupt());
+            }
+            for mutation in rec.mutations() {
+                let ns = mutation.namespace();
+                let removed = if ns == AuthoritativeNamespaceV3::from(N::Audit) {
+                    Some(&mut rewind.audit)
+                } else if ns == AuthoritativeNamespaceV3::from(N::AuditByRequest) {
+                    Some(&mut rewind.audit_by_request)
+                } else if ns == AuthoritativeNamespaceV3::from(N::AuditByRequestLocators) {
+                    Some(&mut audit_locators)
+                } else if ns == AuthoritativeNamespaceV3::from(N::NextAdministrationSequence)
+                    || ns == AuthoritativeNamespaceV3::from(N::NextChangelogTransaction)
+                    || ns == AuthoritativeNamespaceV3::from(N::ChangelogHistoryState)
+                    || ns.class()
+                        == ReplicationAuthorityClassV1::ReplicationControl(
+                            ReplicationTransferV1::SourceOnly,
+                        )
+                    || ns.table() == redb::TableHandle::name(&VALIDATED_PREFIX_ENTITY_HEADS)
+                    || matches!(
+                        ns.metadata_key(),
+                        Some(META_CLEAN_CLOSE_LIFECYCLE | META_VALIDATED_PREFIX_CHECKPOINT)
+                    )
+                {
+                    None
+                } else {
+                    return Err(corrupt());
+                };
+                if let Some(removed) = removed {
+                    if mutation.expected_hash().is_some() {
+                        return Err(corrupt());
+                    }
+                    removed.push(mutation.key().to_vec());
+                }
+            }
+            let pred_seq = rec.binding().predecessor.ok_or_else(corrupt)?;
+            cursor_point = ChangelogHistoryPointV3::new(
+                pred_seq,
+                rec.binding().prior_history_hash,
+                rec.binding().predecessor_frontier,
+            );
+            seq -= 1;
+        }
+        if cursor_point != handoff {
+            return Err(corrupt());
+        }
+        if tables.contains(redb::TableHandle::name(&AUDIT_BY_REQUEST_LOCATORS)) {
+            rewind.audit_locators = audit_locators;
+        }
+        rewind.administration_allocator = Some(anchor.handoff_allocator()?);
+    } else if before.tail() != handoff {
+        return Err(corrupt());
+    }
+    rewind.require_tables(&tables)?;
+
+    let mut hydrated = Vec::new();
+    if tables.contains(redb::TableHandle::name(&COMMITS)) {
+        let commits = read.open_table(COMMITS).map_err(table_error)?;
+        for entry in commits.iter().map_err(precommit_storage_error)? {
+            let (k, v) = entry.map_err(precommit_storage_error)?;
+            if crate::history_stub::HistoryStub::decode(v.value())?.is_some() {
+                let resolved = crate::history_stub::resolve_commits_value(v.value())?;
+                hydrated.push((k.value().to_vec(), resolved.into_owned()));
+            }
+        }
+    }
+    for mutation in anchor.receipt.mutations() {
+        if !tables.contains(mutation.namespace().table()) {
+            return Err(corrupt());
+        }
+        rewind.check_predecessor(read, mutation)?;
+    }
+    Ok(Plan {
+        before,
+        rewind,
+        hydrated,
+    })
+}
+
+/// Decides every refusal of an attached follower's anchor advance on a read
+/// transaction.
+fn plan_anchor_advance(
+    read: &ReadTransaction,
+    new_lineage: ChangelogLineageV3,
+    anchor: &SwitchoverAnchor,
+) -> Result<Plan, StorageError> {
+    if !crate::follower_lifecycle::is_attached(read)? {
+        return Err(corrupt());
+    }
+    let before = crate::changelog_v3_roots::read_checkpoint_roots(read)?.ok_or_else(corrupt)?;
+    anchor.admits(before, new_lineage)?;
+    let tables = table_inventory(read)?;
+    let handoff = anchor.handoff;
+
+    // If the sibling follower replicated post-fence source-only (`ServiceAudit`,
+    // `Retention`, or `Replication` hold-maintenance) frames on the predecessor
+    // primary's epoch after `handoff_point`, rewind ONLY those verified entries;
+    // fail closed if any catalog, capability, fence, or promotion record exists
+    // above `handoff_point.frontier().administration()`.
+    let mut rewind = Rewind::default();
+    if before.tail().sequence() > handoff.sequence() {
+        if before
+            .tail()
+            .sequence()
+            .get()
+            .saturating_sub(handoff.sequence().get())
+            > 4_096
+        {
+            return Err(corrupt());
+        }
+        // M-1: When local `HISTORY` retains the tail receipts, prove exact
+        // cryptographic hash-chain ancestry back to `handoff_point` before
+        // rewinding source-only audit entries.
+        if tables.contains(redb::TableHandle::name(&HISTORY)) {
+            let history_tbl = read.open_table(HISTORY).map_err(table_error)?;
+            let mut cursor_point = before.tail();
+            let mut seq = before.tail().sequence().get();
+            let mut walked_any = false;
+            while seq > handoff.sequence().get() {
+                let Some(row) = history_tbl
+                    .get(seq.to_be_bytes().as_slice())
+                    .map_err(precommit_storage_error)?
+                else {
+                    if walked_any {
+                        return Err(corrupt());
+                    }
+                    break;
+                };
+                walked_any = true;
+                let resolved = crate::history_stub::resolve_history_value(row.value())?;
+                let rec = AuthoritativeTransactionV3::decode(&resolved).map_err(|_| corrupt())?;
+                let rec_point =
+                    ChangelogHistoryPointV3::from_receipt(&rec).map_err(|_| corrupt())?;
+                if rec_point != cursor_point
+                    || rec_point.frontier().application() != handoff.frontier().application()
+                {
+                    return Err(corrupt());
+                }
+                let pred_seq = rec.binding().predecessor.ok_or_else(corrupt)?;
+                cursor_point = ChangelogHistoryPointV3::new(
+                    pred_seq,
+                    rec.binding().prior_history_hash,
+                    rec.binding().predecessor_frontier,
+                );
+                seq = pred_seq.get();
+            }
+            if walked_any && cursor_point != handoff {
+                return Err(corrupt());
+            }
+        }
+        let start_key = match handoff.frontier().administration() {
+            None => crate::keys::encode_audit_key(
+                riffdb_types::AdministrationSequence::new(1).ok_or_else(corrupt)?,
+            ),
+            Some(last) => crate::keys::encode_audit_key(last.checked_next().ok_or_else(corrupt)?),
+        };
+        {
+            let audit = read.open_table(AUDIT).map_err(table_error)?;
+            for row in audit
+                .range(start_key.as_slice()..)
+                .map_err(precommit_storage_error)?
+            {
+                let (k, v) = row.map_err(precommit_storage_error)?;
+                let decoded = crate::codec::decode_administration_audit_record_v1(v.value())?;
+                let sequence = match decoded.value() {
+                    riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(rec) => {
+                        rewind.audit_by_request.push(
+                            crate::keys::encode_audit_by_request_key(
+                                rec.request_id(),
+                                rec.administration_sequence(),
+                            )
+                            .to_vec(),
+                        );
+                        rec.administration_sequence()
+                    }
+                    riffdb_storage_api::StoredAdministrationAuditRecordV1::Retention(rec) => {
+                        rec.administration_sequence()
+                    }
+                    riffdb_storage_api::StoredAdministrationAuditRecordV1::Replication(rec) => {
+                        rec.administration_sequence()
+                    }
+                    _ => return Err(corrupt()),
+                };
+                if k.value() != crate::keys::encode_audit_key(sequence) {
+                    return Err(corrupt());
+                }
+                rewind.audit.push(k.value().to_vec());
+            }
+        }
+        if tables.contains(redb::TableHandle::name(&AUDIT_BY_REQUEST_LOCATORS)) {
+            rewind.audit_locators = rewind.audit_by_request.clone();
+        }
+        rewind.administration_allocator = Some(anchor.handoff_allocator()?);
+    } else if before.tail() != handoff {
+        return Err(corrupt());
+    }
+    rewind.require_tables(&tables)?;
+    for mutation in anchor.receipt.mutations() {
+        if !tables.contains(mutation.namespace().table()) {
+            return Err(corrupt());
+        }
+        rewind.check_predecessor(read, mutation)?;
+    }
+    Ok(Plan {
+        before,
+        rewind,
+        hydrated: Vec::new(),
+    })
 }
 
 fn dest_key(namespace: N) -> Result<&'static str, StorageError> {

@@ -48,6 +48,9 @@ mod archive_reconciliation;
 mod archive_receipts;
 use archive_receipts::{archive_receipt_file_name, read_archive_receipt_file};
 
+#[path = "inspection_engine.rs"]
+mod inspection_engine;
+use inspection_engine::InspectionEngine;
 #[path = "demotion_cutover_store.rs"]
 mod demotion_cutover;
 #[path = "promotion_cutover_store.rs"]

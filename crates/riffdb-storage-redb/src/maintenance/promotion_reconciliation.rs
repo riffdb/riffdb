@@ -1,8 +1,6 @@
 //! Exact committed recovery. No path here can perform a new promotion cutover.
 use super::*;
-use crate::error::{
-    codec_error, database_error, precommit_storage_error, table_error, transaction_error,
-};
+use crate::error::{codec_error, precommit_storage_error, table_error, transaction_error};
 use crate::promotion_cutover::{corrupt, history, validate_record};
 use redb::ReadableDatabase;
 use riffdb_storage_api::{
@@ -416,40 +414,6 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         Ok(())
-    }
-}
-
-/// An engine opened only to inspect a store before start-up decides whether to
-/// refuse it. A cleanly closed file is opened read-only, so an inspection that
-/// ends in a refusal writes no byte of it. Only a file the engine reports as
-/// needing repair is opened read-write: that repair keeps every committed row,
-/// and any binary, including the previous one, performs it on its first open.
-enum InspectionEngine {
-    ReadOnly(redb::ReadOnlyDatabase),
-    Repairing(redb::Database),
-}
-
-impl InspectionEngine {
-    /// Opens the store at `path`, whose pinned handle is `file`. The read-only
-    /// engine opens by path, so the caller verifies the pinned handle still
-    /// names the store after this returns.
-    fn open(path: &std::path::Path, file: &File) -> Result<Self, StorageError> {
-        match redb::ReadOnlyDatabase::open(path) {
-            Ok(database) => Ok(Self::ReadOnly(database)),
-            Err(redb::DatabaseError::RepairAborted) => redb::Database::builder()
-                .create_file(file.try_clone().map_err(io_unavailable)?)
-                .map(Self::Repairing)
-                .map_err(database_error),
-            Err(error) => Err(database_error(error)),
-        }
-    }
-
-    fn begin_read(&self) -> Result<redb::ReadTransaction, StorageError> {
-        match self {
-            Self::ReadOnly(database) => database.begin_read(),
-            Self::Repairing(database) => database.begin_read(),
-        }
-        .map_err(transaction_error)
     }
 }
 

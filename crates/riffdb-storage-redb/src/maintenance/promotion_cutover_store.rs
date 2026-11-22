@@ -3,18 +3,15 @@ use super::*;
 use crate::{
     changelog_v3_activation::{HISTORY, SOURCE_HOLDS},
     changelog_v3_write::{apply_mutation, check_predecessor, table_inventory},
-    error::{
-        codec_error, commit_error, database_error, precommit_storage_error, table_error,
-        transaction_error,
-    },
+    error::{codec_error, commit_error, precommit_storage_error, table_error, transaction_error},
     layout::META,
     promotion_cutover::{corrupt, history, receipt},
 };
 use redb::{Durability, ReadableTable};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV2, ReplicationAuthorityClassV1,
-    ReplicationFollowerStateV3, ReplicationPrimaryAdmissionV1, ReplicationTransferV1,
-    StoredPromotionAdministrationV1, proto_codec::*,
+    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV2, ChangelogHistoryStateV3,
+    ReplicationAuthorityClassV1, ReplicationFollowerStateV3, ReplicationPrimaryAdmissionV1,
+    ReplicationTransferV1, StoredPromotionAdministrationV1, proto_codec::*,
 };
 
 impl RedbMaintenanceStorage {
@@ -60,106 +57,47 @@ impl RedbMaintenanceStorage {
             .open_file(marker_name)?
             .into_std();
         super::super::path_guard::check_current_marker(&mut marker)?;
-        // create_file consumes an already pinned existing file. It cannot create
-        // or follow a substituted database pathname.
         if !self
             .database_parent_guard
             .regular_file_matches(name, &file)?
         {
             return Err(corrupt());
         }
-        let database = redb::Database::builder()
-            .create_file(file.try_clone().map_err(io_unavailable)?)
-            .map_err(database_error)?;
-        crate::store::validate_follower_open(
-            &database,
-            &self.database_file,
-            &crate::media::RealJournalMedia,
-        )?;
+        // Every refusal is decided before any byte of the store is written:
+        // a cleanly closed store is inspected read-only, and only a store
+        // needing engine repair is opened writable (allocator state only).
+        let inspection = InspectionEngine::open(&self.database_file, &file)?;
+        if !self
+            .database_parent_guard
+            .regular_file_matches(name, &file)?
+        {
+            return Err(corrupt());
+        }
+        let inspected = inspect_cutover(&inspection, &self.database_file, record)?;
+        // create_file consumes an already pinned existing file. It cannot create
+        // or follow a substituted database pathname.
+        let database = inspection.into_writable(&file)?;
         let mut transaction = database.begin_write().map_err(transaction_error)?;
         transaction.set_two_phase_commit(true);
         transaction
             .set_durability(Durability::Immediate)
             .map_err(|_| invariant())?;
         edge("opened");
-        let before = crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
-            .ok_or_else(corrupt)?;
-        edge("roots-read");
-        let selected = record.attempt().selection().ok_or_else(corrupt)?;
-        if before.lineage() != selected.evidence().source_history().lineage()
-            || before.tail() != selected.applied()
-            || before.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest()
+        // The exclusive owner and the pinned file admit no other writer, so the
+        // inspected state is this transaction's state. Bind it by its roots
+        // rather than repeating the full history, audit and segment scans.
+        if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
+            != Some(inspected)
         {
             return Err(corrupt());
         }
-        {
-            let meta = transaction.open_table(META).map_err(table_error)?;
-            let follower = decode_replication_follower_state_v3(
-                meta.get(key(N::ReplicationFollowerState)?)
-                    .map_err(precommit_storage_error)?
-                    .ok_or_else(corrupt)?
-                    .value(),
-            )
-            .map_err(codec_error)?;
-            if !matches!(follower.value().attached_state(), Some((lineage, applied, _))
-                if lineage == before.lineage() && applied == before.tail())
-                || crate::primary_admission_roots::read(&meta)?.is_some()
-            {
-                return Err(corrupt());
-            }
-        }
+        edge("roots-read");
         edge("follower-checked");
         let tables = table_inventory(&transaction)?;
-        // A request ID must never acquire another lifecycle, including command
-        // audits represented by command segments instead of physical audit rows.
-        let prefix = crate::keys::encode_audit_by_request_prefix(record.attempt().request_id());
-        if !tables.contains(redb::TableHandle::name(&crate::layout::AUDIT_BY_REQUEST))
-            || !tables.contains(redb::TableHandle::name(&crate::layout::COMMITS))
-        {
-            return Err(corrupt());
-        }
-        {
-            let table = transaction
-                .open_table(crate::layout::AUDIT_BY_REQUEST)
-                .map_err(table_error)?;
-            if let Some(row) = table
-                .range(prefix.as_slice()..)
-                .map_err(precommit_storage_error)?
-                .next()
-            {
-                let (key, _) = row.map_err(precommit_storage_error)?;
-                if key.value().starts_with(&prefix) {
-                    return Err(corrupt());
-                }
-            }
-        }
-        {
-            let commits = transaction
-                .open_table(crate::layout::COMMITS)
-                .map_err(table_error)?;
-            for entry in commits.iter().map_err(precommit_storage_error)? {
-                let (_, value) = entry.map_err(precommit_storage_error)?;
-                let segment = match crate::history_stub::decode_segment_value(value.value()) {
-                    Ok(segment) => segment,
-                    Err(error)
-                        if error.kind()
-                            == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return Err(corrupt()),
-                };
-                if segment.value().manifest().entries().iter().any(|row| {
-                    row.kind() == riffdb_storage_api::CommandDerivedIndexKindV1::AuditRequest
-                        && row.exact_key().starts_with(&prefix)
-                }) {
-                    return Err(corrupt());
-                }
-            }
-        }
         let receipt = receipt(record)?;
         edge("receipt-built");
         let after = history(record)?;
+        // Predecessor checks stay with the writes they guard.
         for mutation in receipt.mutations() {
             if !tables.contains(mutation.namespace().table()) {
                 return Err(corrupt());
@@ -264,6 +202,99 @@ impl RedbMaintenanceStorage {
         }
         Ok(())
     }
+}
+
+/// Decides every refusal of a promotion cutover on a read transaction and
+/// returns the inspected history roots the write phase binds to.
+fn inspect_cutover(
+    engine: &InspectionEngine,
+    path: &Path,
+    record: &StoredPromotionAdministrationV1,
+) -> Result<ChangelogHistoryStateV3, StorageError> {
+    engine.validate_follower_open(path)?;
+    let transaction = engine.begin_read()?;
+    let before =
+        crate::changelog_v3_roots::validate_retained_history(&transaction)?.ok_or_else(corrupt)?;
+    let selected = record.attempt().selection().ok_or_else(corrupt)?;
+    if before.lineage() != selected.evidence().source_history().lineage()
+        || before.tail() != selected.applied()
+        || before.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest()
+    {
+        return Err(corrupt());
+    }
+    {
+        let meta = transaction.open_table(META).map_err(table_error)?;
+        let follower = decode_replication_follower_state_v3(
+            meta.get(key(N::ReplicationFollowerState)?)
+                .map_err(precommit_storage_error)?
+                .ok_or_else(corrupt)?
+                .value(),
+        )
+        .map_err(codec_error)?;
+        if !matches!(follower.value().attached_state(), Some((lineage, applied, _))
+            if lineage == before.lineage() && applied == before.tail())
+            || crate::primary_admission_roots::read(&meta)?.is_some()
+        {
+            return Err(corrupt());
+        }
+    }
+    let tables = table_inventory(&transaction)?;
+    // A request ID must never acquire another lifecycle, including command
+    // audits represented by command segments instead of physical audit rows.
+    let prefix = crate::keys::encode_audit_by_request_prefix(record.attempt().request_id());
+    if !tables.contains(redb::TableHandle::name(&crate::layout::AUDIT_BY_REQUEST))
+        || !tables.contains(redb::TableHandle::name(&crate::layout::COMMITS))
+    {
+        return Err(corrupt());
+    }
+    {
+        let table = transaction
+            .open_table(crate::layout::AUDIT_BY_REQUEST)
+            .map_err(table_error)?;
+        if let Some(row) = table
+            .range(prefix.as_slice()..)
+            .map_err(precommit_storage_error)?
+            .next()
+        {
+            let (key, _) = row.map_err(precommit_storage_error)?;
+            if key.value().starts_with(&prefix) {
+                return Err(corrupt());
+            }
+        }
+    }
+    {
+        let commits = transaction
+            .open_table(crate::layout::COMMITS)
+            .map_err(table_error)?;
+        for entry in commits.iter().map_err(precommit_storage_error)? {
+            let (_, value) = entry.map_err(precommit_storage_error)?;
+            let segment = match crate::history_stub::decode_segment_value(value.value()) {
+                Ok(segment) => segment,
+                Err(error)
+                    if error.kind()
+                        == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(corrupt()),
+            };
+            if segment.value().manifest().entries().iter().any(|row| {
+                row.kind() == riffdb_storage_api::CommandDerivedIndexKindV1::AuditRequest
+                    && row.exact_key().starts_with(&prefix)
+            }) {
+                return Err(corrupt());
+            }
+        }
+    }
+    let receipt = receipt(record)?;
+    history(record)?;
+    for mutation in receipt.mutations() {
+        if !tables.contains(mutation.namespace().table()) {
+            return Err(corrupt());
+        }
+        check_predecessor(&transaction, mutation)?;
+    }
+    Ok(before)
 }
 
 fn key(namespace: N) -> Result<&'static str, StorageError> {

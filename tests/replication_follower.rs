@@ -36,6 +36,8 @@ mod promotion_load;
 mod promotion_retry;
 #[path = "replication_follower/proxy.rs"]
 mod proxy;
+#[path = "replication_follower/refused_cutover.rs"]
+mod refused_cutover;
 #[path = "replication_follower/refused_start.rs"]
 mod refused_start;
 #[path = "replication_follower/retire_gate.rs"]

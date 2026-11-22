@@ -33,12 +33,18 @@ async fn promoted_backup_restore_rewinds_data_and_recovers_source_role_after_res
     promoted_restart(true, None, true).await;
 }
 
-async fn promoted_restart(
-    exercise_backup: bool,
-    abort_point: Option<&'static str>,
-    exercise_restore: bool,
-) {
-    let fixture = Fixture::new();
+/// A follower attached to a real primary, both stopped cleanly, whose offline
+/// promotion attempt reached `CutoverPending` under the returned owner. The
+/// cutover itself is left to the caller.
+pub(super) struct CutoverPending {
+    pub(super) owner: RedbMaintenanceStorage,
+    pub(super) record: StoredPromotionAdministrationV1,
+    pub(super) admin: CallMetadata,
+    pub(super) expected: riffdb_storage_api::ChangelogLineageV3,
+    pub(super) root: std::path::PathBuf,
+}
+
+pub(super) async fn cutover_pending_follower(fixture: &Fixture) -> CutoverPending {
     let mut primary = fixture.start("primary", None);
     stop(&mut primary);
     let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
@@ -202,12 +208,34 @@ async fn promoted_restart(
     owner.persist_promotion_receipt(&attempt).unwrap();
     let record =
         StoredPromotionAdministrationV1::new(attempt, now(), ServiceIngressKindV1::Grpc).unwrap();
+    CutoverPending {
+        owner,
+        record,
+        admin,
+        expected,
+        root,
+    }
+}
+
+async fn promoted_restart(
+    exercise_backup: bool,
+    abort_point: Option<&'static str>,
+    exercise_restore: bool,
+) {
+    let fixture = Fixture::new();
+    let CutoverPending {
+        mut owner,
+        record,
+        admin,
+        expected,
+        root,
+    } = cutover_pending_follower(&fixture).await;
     owner.apply_promotion_cutover(&record).unwrap();
     drop(owner);
 
     // Keep the original follower configuration: local committed authority owns
     // the role. Readiness must not require loading its vanished peer credential.
-    follower = match abort_point {
+    let mut follower = match abort_point {
         Some(point) => armed_follower(&fixture, point),
         None => fixture.start("follower", Some("follower")),
     };

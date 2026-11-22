@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// A populated primary written through the public API and stopped cleanly.
-async fn stopped_populated_primary(fixture: &Fixture) -> (ChangelogLineageV3, String) {
+pub(super) async fn stopped_populated_primary(fixture: &Fixture) -> (ChangelogLineageV3, String) {
     let mut primary = fixture.start("primary", None);
     stop(&mut primary);
     let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
@@ -27,7 +27,7 @@ async fn stopped_populated_primary(fixture: &Fixture) -> (ChangelogLineageV3, St
 }
 
 /// Every file and directory under the fixture root, with exact file bytes.
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub(super) fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut entries = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -46,7 +46,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     entries
 }
 
-fn assert_unchanged(
+pub(super) fn assert_unchanged(
     before: &BTreeMap<PathBuf, Option<Vec<u8>>>,
     after: &BTreeMap<PathBuf, Option<Vec<u8>>>,
 ) {
@@ -75,11 +75,11 @@ fn assert_unchanged(
     }
     assert!(
         changes.is_empty(),
-        "a refused start mutated the store: {changes:#?}"
+        "a refusal mutated the store: {changes:#?}"
     );
 }
 
-fn assert_refused(fixture: &Fixture, name: &str, mode: Option<&str>) {
+pub(super) fn assert_refused(fixture: &Fixture, name: &str, mode: Option<&str>) {
     let mut child = fixture.spawn(name, mode);
     let exit = child.wait_for_exit(STARTUP_TIMEOUT).unwrap();
     assert!(!exit.status.success(), "the daemon must refuse to start");
