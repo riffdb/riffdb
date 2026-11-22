@@ -36946,6 +36946,7 @@ work_packages:
   - docs/**
   - release/**
   - scripts/**
+  - proto/**
   deliverables:
   - Catalog V7 with the declared idempotency input, the typed V6 refusal, and every regenerated catalog, lock, and Python module.
   - One recovery routine in riffdb-client-rust used by the symbolic and generated command forms, with the required binding on ApplicationCommand.
