@@ -5223,6 +5223,33 @@ creation rejects bootstrap metadata, and bootstrap rejects ordinary
 `authorization` metadata. The service-owned closed results and exact public
 fields are frozen by WP-127 before WP-130 implements them.
 
+### Structural validation errors (ADR-0391)
+
+- `SVE-001`: Over a real daemon with an authenticated raw-bytes call, a body
+  that fails strict wire decoding on `Health`, `GetCommit`,
+  `CreateOfflineBackup` and `Execute` MUST return `INVALID_ARGUMENT` with
+  checked `PublicError` details of kind `Validation`, exactly one issue, code
+  `InvalidValue`, and an empty path, and the next valid call on the same
+  connection MUST succeed.
+- `SVE-002`: Over a real daemon, a body that decodes but fails conversion
+  (`ApplyContractMigration` with undecodable bundles, `CreateCapability` with an
+  unspecified mode, a malformed `grpc-timeout` on `WatchNamedQuery`) MUST return
+  the same status and details as the decoder rejection.
+- `SVE-003`: The stable Rust client MUST return `ClientError::Public` with kind
+  `Validation` for `ApplyContractMigration` with undecodable bundles, not
+  `Protocol(MissingPublicErrorDetails)`.
+- `SVE-004`: For rejected requests whose fields carry a fixed sentinel byte
+  string, neither `grpc-message` nor the details bytes MAY contain the sentinel,
+  a field number, a length, or a count, and every rejection's details bytes MUST
+  be identical.
+- `SVE-005`: A CI-wired script MUST decode the golden details bytes captured
+  from a real daemon with `protoc` against `proto/riffdb/v1`, a decoder that
+  shares no code with `riffdb-proto`, and check kind, the single root
+  `InvalidValue` issue, the static message, and the absence of the sentinel.
+- `SVE-006`: An `app.v1` RPC rejected by the decoder or by conversion MUST still
+  return its `ApplicationError` `InvalidRequest` envelope, byte for byte as
+  before.
+
 ## 11.4 Limits
 
 - Maximum ordinary unary request size: fixed at 1 MiB in the POC.
@@ -11662,6 +11689,7 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `STO-*` | Durable storage and compatibility |
 | `REC-*` | Restart and recovery behavior |
 | `API-*` | Shared service and public API |
+| `SVE-*` | Typed validation errors for structurally invalid `riffdb.v1` requests |
 | `MCP-*` | Model Context Protocol interface |
 | `MDB-*` | Multiple isolated databases in one standalone process |
 | `SEC-*` | Authorization, capabilities, and data handling |

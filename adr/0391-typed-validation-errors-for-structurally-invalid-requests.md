@@ -1,15 +1,15 @@
 ---
 adr: "0391"
 title: Typed Validation Errors for Structurally Invalid Requests
-status: proposed
+status: accepted
 tier: surface
 date: 2026-11-22
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0006, ADR-0028]
 amends: []
 supersedes: []
-requirements: [API-001]
+requirements: [API-001, SVE-001, SVE-002, SVE-003, SVE-004, SVE-005, SVE-006]
 packages: [WP-990]
 # No deferred obligation: no proof exists before building. Each planned proof
 # is a pending requirement SVE-001..SVE-006 owned by WP-990, worded in

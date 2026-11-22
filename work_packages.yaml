@@ -38467,7 +38467,7 @@ work_packages:
     real daemon in Rust and with an independent protoc decoder. It claims
     pending SVE-001 to SVE-006 once ADR-0391's acceptance commit adds them to
     SPEC.
-  requirements: [API-001]
+  requirements: [API-001, SVE-001, SVE-002, SVE-003, SVE-004, SVE-005, SVE-006]
   required_adrs: [ADR-0391, ADR-0006, ADR-0028]
   allowed_paths:
   - SPEC.md

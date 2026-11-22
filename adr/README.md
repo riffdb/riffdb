@@ -423,7 +423,7 @@ record with no front matter.
 | [0388](0388-operator-aborted-migration-failure-class.md) | Operator Aborted Migration Failure Class | Accepted | surface |
 | [0389](0389-lock-free-maintenance-status-reads-and-narrowed-maintenance-custody.md) | Lock-Free Maintenance Status Reads and Narrowed Maintenance Custody | Accepted | guarantee |
 | [0390](0390-query-deadline-propagation-and-routed-replica-budget.md) | Query Deadline Propagation And Routed Replica Budget | Accepted | surface |
-| [0391](0391-typed-validation-errors-for-structurally-invalid-requests.md) | Typed Validation Errors for Structurally Invalid Requests | Proposed | surface |
+| [0391](0391-typed-validation-errors-for-structurally-invalid-requests.md) | Typed Validation Errors for Structurally Invalid Requests | Accepted | surface |
 | [0392](0392-projection-sources-on-catalog-v3-across-retention-pruning.md) | Projection Sources On Catalog V3 Across Retention Pruning | Proposed | guarantee |
 <!-- adr-index:end -->
 
