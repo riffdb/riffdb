@@ -424,7 +424,10 @@ impl CreditLedgerDatabase {
             control,
         )
         .expect("build command execution preparation")
-        .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(req_id)))
+        .with_audited_lifecycle(
+            Box::new(StartedCommandAuditInput::new(req_id)),
+            riffdb_commit::AuditedStartDurability::Deferred,
+        )
         .expect("attach audited lifecycle")
         .with_post_evaluation_authorizer(Box::new(post_eval))
         .expect("attach post-evaluation authorizer")

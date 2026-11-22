@@ -1212,13 +1212,7 @@ fn command_attempt_owns_sealed_authority_around_synchronous_recheck_snapshot_and
     assert!(lower < post_lookup_control);
     assert!(post_lookup_control < snapshot_read);
 
-    let admission_lowering = production_source
-        .split_once("fn lower_acquired_admission(")
-        .and_then(|(_, remainder)| {
-            remainder.split_once("\n/// Deterministically evaluates a fresh synchronous attempt")
-        })
-        .map(|(body, _)| body)
-        .expect("admission lowering");
+    let admission_lowering = function_body(production_source, "fn lower_acquired_admission(");
     assert!(admission_lowering.contains("CommandAttemptResolution::OutcomeReplay(outcome)"));
     assert!(
         admission_lowering.contains("CommandAttemptResolution::ExecutionFailureReplay(failure)")

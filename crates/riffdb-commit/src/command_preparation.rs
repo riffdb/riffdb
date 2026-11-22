@@ -248,7 +248,33 @@ pub struct CommandExecutionPreparation {
 
 pub(crate) struct AuditedCommandLifecycle {
     pub(crate) started: Box<dyn AdministrationAuditInputView>,
+    pub(crate) start_durability: AuditedStartDurability,
     pub(crate) release: CompleteOutcomeReleaseProof,
+}
+
+impl AuditedCommandLifecycle {
+    /// Whether the terminal transaction must also write this request's
+    /// `Started` record (ADR-0382 decision 9).
+    ///
+    /// A terminal-only audit transition is correct only when this request's
+    /// own `Started` record is already durable. Whether the idempotency key
+    /// is vacant or holds a stored Pending says nothing about that: a stored
+    /// Pending is always resumed by a later request.
+    pub(crate) const fn requires_fused_start(&self) -> bool {
+        matches!(self.start_durability, AuditedStartDurability::Deferred)
+    }
+}
+
+/// Whether the request's `Started` service-audit record is already durable
+/// when its command reaches the coordinator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuditedStartDurability {
+    /// The `Started` record has not been written; the terminal transaction
+    /// writes it together with the terminal record.
+    Deferred,
+    /// The `Started` record is already durable; the terminal transaction
+    /// writes only the terminal record.
+    Durable,
 }
 
 /// Private compiler-and-policy-owned proof that a successful command response
@@ -461,11 +487,14 @@ impl CommandExecutionPreparation {
 
     /// Attaches the exact service start record after the final policy allow.
     ///
+    /// `start_durability` states whether that record is already durable; it
+    /// alone decides whether the terminal audit transition also writes it.
     /// The complete-outcome proof is minted only from the same resolved plan
     /// and authorization already sealed into this preparation.
     pub fn with_audited_lifecycle(
         mut self,
         started: Box<dyn AdministrationAuditInputView>,
+        start_durability: AuditedStartDurability,
     ) -> Result<Self, CommandExecutionPreparationError> {
         if self.audited_lifecycle.is_some()
             || started.request_id() != &self.request_id
@@ -481,6 +510,7 @@ impl CommandExecutionPreparation {
         }
         self.audited_lifecycle = Some(AuditedCommandLifecycle {
             started,
+            start_durability,
             release: CompleteOutcomeReleaseProof { _private: () },
         });
         Ok(self)

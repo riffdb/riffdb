@@ -33,6 +33,10 @@ pub(crate) async fn run() -> TestResult<()> {
     for profile in [CommitProfile::StandardGroup, CommitProfile::HardenedSync] {
         a_lost_reaction_reply_is_reexecuted_and_replays_its_stored_outcome(profile).await?;
     }
+    a_stale_reaction_token_never_resumes_a_stored_pending_admission_and_a_live_redelivery_completes_it_once()
+        .await?;
+    a_resumed_pending_admission_behind_an_unpublished_commit_completes_once().await?;
+    a_resumed_pending_admission_whose_reexecution_fails_records_one_execution_failure().await?;
     Ok(())
 }
 
@@ -556,5 +560,577 @@ async fn a_reaction_whose_lease_moved_on_after_a_lost_reply_replays_its_stored_o
         Some(comment_sequence),
         "nothing committed after the cut-off reaction"
     );
+    Ok(())
+}
+
+/// Whether a workspace entry is server-owned database state: the redb file,
+/// anything named after it, and the derived projections root.
+fn is_database_state(ws: &TestWorkspace, name: &str) -> bool {
+    let database = ws.database_path.file_name().and_then(|name| name.to_str());
+    let projections = ws
+        .server_config_path
+        .with_extension("projections")
+        .file_name()
+        .and_then(|name| name.to_str().map(str::to_owned));
+    database.is_some_and(|database| name == database || name.starts_with(&format!("{database}.")))
+        || projections.is_some_and(|projections| name == projections)
+}
+
+/// Copies a stopped server's database state into `to`, replacing it.
+fn copy_database_state(ws: &TestWorkspace, to: &std::path::Path) -> TestResult<()> {
+    if to.exists() {
+        std::fs::remove_dir_all(to)?;
+    }
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(ws.root())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or("workspace entry name")?;
+        if is_database_state(ws, name) {
+            copy_tree(&entry.path(), &to.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> TestResult<()> {
+    if from.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        // The server refuses state directories with wider permissions.
+        std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())?;
+    } else {
+        std::fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+/// Replaces the stopped server's database state with a saved copy.
+fn restore_database_state(ws: &TestWorkspace, saved: &std::path::Path) -> TestResult<()> {
+    for entry in std::fs::read_dir(ws.root())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or("workspace entry name")?;
+        if is_database_state(ws, name) {
+            if entry.path().is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    for entry in std::fs::read_dir(saved)? {
+        let entry = entry?;
+        copy_tree(&entry.path(), &ws.root().join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// Opens a stopped server's database through the storage API with the
+/// workspace's digest key identities.
+fn open_stopped_database(
+    ws: &TestWorkspace,
+) -> TestResult<riffdb_storage_redb::RedbOperationalPorts> {
+    use riffdb_storage_api::{
+        EvidencePageLimit, ReadableCapabilityDigestInventory, ReadableDigestKey,
+        ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
+        StructuralEvidenceOpen as _, StructuralEvidencePage, StructuralEvidenceSession as _,
+        StructuralOpenOutcome,
+    };
+    use riffdb_types::{DigestKeyId, Timestamp};
+
+    let key = || -> TestResult<ReadableDigestKey> {
+        Ok(ReadableDigestKey::v1(
+            DigestKeyId::new(1).ok_or("digest key id")?,
+        ))
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let inputs = StartupValidationInputs::new(
+        Timestamp::new(i64::try_from(now)?, 0)?,
+        ReadableCapabilityDigestInventory::new(vec![key()?])?,
+        ReadableIdempotencyDigestInventory::new(vec![key()?])?,
+    );
+    let store = riffdb_storage_redb::RedbStore::open(&ws.database_path)?;
+    let mut session = store.begin_structural_evidence(inputs)?;
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    let end = loop {
+        match session.read_structural_evidence(cursor, EvidencePageLimit::new(64).ok_or("page")?)? {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                assert!(
+                    findings.is_empty(),
+                    "a cleanly stopped store has no findings: {findings:?}"
+                );
+                cursor = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (catalog, historical) =
+        riffdb_catalog::validate_catalog_history(&mut session)?.into_parts();
+    assert!(matches!(
+        catalog,
+        riffdb_catalog::CatalogHistoryOutcome::Ready(_)
+    ));
+    let StructuralOpenOutcome::Clean(opened) = session.finish(end, historical)? else {
+        return Err("a current store needs no migration".into());
+    };
+    let ports = opened
+        .into_parts()
+        .3
+        .into_operational_after_catalog_validation()?;
+    ports.wait_for_exact_locator_fixture_completion()?;
+    Ok(ports)
+}
+
+/// Reads the stored outcome of the command committed at `sequence` from a
+/// stopped server's database.
+fn read_committed_outcome(
+    ws: &TestWorkspace,
+    sequence: u64,
+) -> TestResult<riffdb_storage_api::StoredOutcomeV1> {
+    use riffdb_storage_api::AuthoritativePointReader;
+    use riffdb_types::CommitSequence;
+
+    let ports = open_stopped_database(ws)?;
+    let commit = ports
+        .read_commit(CommitSequence::new(sequence).ok_or("commit sequence")?)?
+        .ok_or("the command's commit")?;
+    let provenance = ports
+        .read_provenance(commit.provenance_id())?
+        .ok_or("the command's provenance")?;
+    Ok(ports
+        .read_stored_outcome(provenance.identity())?
+        .ok_or("the command's stored outcome")?)
+}
+
+/// Seeds, through the storage API, the durable pending admission that an
+/// earlier admission path would have left for exactly the facts of `outcome`.
+fn seed_pending_admission(
+    ws: &TestWorkspace,
+    outcome: &riffdb_storage_api::StoredOutcomeV1,
+) -> TestResult<()> {
+    use riffdb_storage_api::{
+        AdmissionRepository, AdmissionRequestV1, AdmissionResultV1, IdempotencyLookupCandidatesV1,
+        PreEvaluationCommitContext, StoredPendingAdmissionV1,
+    };
+    use riffdb_types::hash_partition_key;
+
+    let ports = open_stopped_database(ws)?;
+    let pending = StoredPendingAdmissionV1::new_with_causation(
+        outcome.identity().clone(),
+        outcome.canonical_input_hash(),
+        outcome.admission_request_id(),
+        outcome.plan().clone(),
+        outcome.logical_time(),
+        outcome.actor().clone(),
+        outcome.partition_key().clone(),
+        outcome.admitted_claims().clone(),
+        outcome.causation(),
+    )?
+    .with_service_values(outcome.service_values().clone())?;
+    let context = PreEvaluationCommitContext::new(
+        pending.clone(),
+        hash_partition_key(pending.partition_key().as_bytes()),
+        Vec::new(),
+    )?;
+    let request = AdmissionRequestV1::new(
+        IdempotencyLookupCandidatesV1::new(vec![pending.identity().clone()])?,
+        &context,
+    )?;
+    assert!(matches!(
+        AdmissionRepository::admit_or_resolve(&ports, request)?,
+        AdmissionResultV1::Created(_)
+    ));
+    Ok(())
+}
+
+/// A durable pending admission under a reaction's token-bound key exists in a
+/// store written by an earlier admission path, and ADR-0384's offline
+/// conversion carries it forward. The pending admission is seeded, through
+/// the storage API, with exactly the facts the server froze for that
+/// reaction (taken from the same reaction committed in a copy of the store).
+/// After the event is redelivered, the first lease's token is stale: its
+/// re-execution reports `OutcomeUnknown` and commits nothing, because a
+/// reaction without a live lease is admitted replay-only and never resumes a
+/// pending admission. The redelivered lease's token is live and resumes the
+/// pending admission, which commits exactly once (ADR-0382 decision 6). The
+/// resuming request's own `Started` audit record was never written, so the
+/// terminal transaction writes it too (ADR-0382 decision 9); before that
+/// rule, the resume stopped the server.
+// req: CTX-004, CTX-005, CTX-007
+async fn a_stale_reaction_token_never_resumes_a_stored_pending_admission_and_a_live_redelivery_completes_it_once()
+-> TestResult<()> {
+    let options = ServerOptions {
+        commit_profile: CommitProfile::StandardGroup,
+        environment: "development",
+        authorization_diagnostics: None,
+    };
+    let ws = TestWorkspace::new("pg-reaction-seeded-pending")?;
+    let mut server = ws
+        .spawn_server(&options)
+        .map_err(|error| format!("riffdbd the first start: {error}"))?;
+    ws.bootstrap_operator()?;
+    ws.write_ticketdesk_reaction_application(REACTION_ROLE, "development")?;
+    let app = ws.lock_and_deploy_written(REACTION_ROLE)?;
+    let lock: Value = serde_json::from_slice(&std::fs::read(
+        ws.app_dir.join("riffdb.application.lock.json"),
+    )?)?;
+    let reactive_module_hash = decode_hex_32(
+        lock["reactive_modules"][0]["module_hash"]
+            .as_str()
+            .ok_or("missing reactive_modules[0].module_hash in lock")?,
+    )?;
+    let consumer = ApplicationEventConsumer::new(
+        ApplicationReactiveOperation::new(
+            reactive_module_hash,
+            "TriageTicket",
+            BTreeMap::from([("organization_id".to_owned(), app_uuid(1))]),
+        )?,
+        "triage-worker",
+    )?;
+    let (mut direct, metadata) = ws.connect_app_client(&app.role_credential_path).await?;
+    let ticket_sequence = seed(&mut direct, &metadata).await?;
+    let mut items = direct
+        .consume_contextual_subscription(&consumer, CONTEXTUAL_WAIT_NANOS, &metadata)
+        .await
+        .map_err(|error| format!("contextual pull: {error}"))?
+        .items;
+    assert_eq!(items.len(), 1);
+    let first_lease = items.remove(0);
+    let first_token = first_lease
+        .available_reactions
+        .iter()
+        .find(|reaction| reaction.name == "comment")
+        .ok_or("the comment reaction is authorized")?
+        .clone();
+    drop(direct);
+    server.shutdown()?;
+
+    // Learn the exact facts the server freezes for this reaction by
+    // committing it in the store, then put the store back as it was.
+    let saved = ws.root().join("before-reaction");
+    copy_database_state(&ws, &saved)?;
+    let mut server = ws
+        .spawn_server(&options)
+        .map_err(|error| format!("riffdbd the start on the copy: {error}"))?;
+    let (mut direct, metadata) = ws.connect_app_client(&app.role_credential_path).await?;
+    let committed = direct
+        .execute_contextual_reaction(
+            &consumer,
+            &first_token,
+            comment_command("learn-the-frozen-facts")?,
+            &metadata,
+        )
+        .await
+        .map_err(|error| format!("reaction in the copy: {error}"))?;
+    let learned_sequence = committed
+        .commit_sequence
+        .ok_or("the reaction is journaled")?;
+    drop(direct);
+    server.shutdown()?;
+    let outcome = read_committed_outcome(&ws, learned_sequence)?;
+    assert!(
+        outcome.causation().is_some(),
+        "a reaction's admission carries its causation"
+    );
+    restore_database_state(&ws, &saved)?;
+    seed_pending_admission(&ws, &outcome)?;
+
+    let mut server = ws
+        .spawn_server(&options)
+        .map_err(|error| format!("riffdbd the start on the seeded store: {error}"))?;
+    let (mut direct, metadata) = ws.connect_app_client(&app.role_credential_path).await?;
+    direct
+        .negative_acknowledge_contextual_item(&consumer, &first_lease, 0, &metadata)
+        .await
+        .map_err(|error| format!("negative acknowledgement: {error}"))?;
+    let mut redelivered = direct
+        .consume_contextual_subscription(&consumer, CONTEXTUAL_WAIT_NANOS, &metadata)
+        .await
+        .map_err(|error| format!("redelivery pull: {error}"))?
+        .items;
+    assert_eq!(redelivered.len(), 1, "the event is redelivered");
+    let second_lease = redelivered.remove(0);
+    assert_eq!(
+        second_lease.delivery.event.id,
+        first_lease.delivery.event.id
+    );
+    assert!(second_lease.delivery.attempt > first_lease.delivery.attempt);
+
+    // The stale token never resumes the pending admission.
+    let stale = direct
+        .execute_contextual_reaction(
+            &consumer,
+            &first_token,
+            comment_command("stale-token")?,
+            &metadata,
+        )
+        .await
+        .expect_err("a stale token cannot complete a pending reaction");
+    assert!(
+        matches!(
+            stale,
+            ApplicationClientError::Client(ClientError::OutcomeUnknown(_))
+        ),
+        "a pending reaction under a stale token is unknown, got: {stale:?}"
+    );
+    let (mut operator, operator_metadata) = connect_auditor(&ws).await?;
+    let before = commits(&mut operator, &operator_metadata).await?;
+    assert_eq!(
+        before.last().map(|last| last.commit_sequence),
+        Some(ticket_sequence),
+        "the stale token committed nothing"
+    );
+
+    // The live redelivery resumes the pending admission and commits once.
+    let live_token = second_lease
+        .available_reactions
+        .iter()
+        .find(|reaction| reaction.name == "comment")
+        .ok_or("the comment reaction is authorized on redelivery")?
+        .clone();
+    let completed = direct
+        .execute_contextual_reaction(
+            &consumer,
+            &live_token,
+            comment_command("live-redelivery")?,
+            &metadata,
+        )
+        .await
+        .map_err(|error| format!("the live redelivery completes the reaction: {error:?}"))?;
+    assert!(!completed.replayed, "the pending admission commits now");
+    assert_eq!(completed.outcome.as_deref(), Some("Created"));
+    let comment_sequence = completed
+        .commit_sequence
+        .ok_or("the completed reaction is journaled")?;
+    let again = direct
+        .execute_contextual_reaction(
+            &consumer,
+            &live_token,
+            comment_command("live-redelivery-again")?,
+            &metadata,
+        )
+        .await
+        .map_err(|error| format!("a repeat replays: {error}"))?;
+    assert!(again.replayed);
+    assert_eq!(again.commit_sequence, Some(comment_sequence));
+    direct
+        .acknowledge_contextual_item(&consumer, &second_lease, &metadata)
+        .await
+        .map_err(|error| format!("acknowledgement: {error}"))?;
+
+    let all = commits(&mut operator, &operator_metadata).await?;
+    let reaction_commits = all
+        .iter()
+        .filter(|commit| commit.command_id == first_token.command_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reaction_commits.len(),
+        1,
+        "the reaction committed exactly once"
+    );
+    assert_eq!(reaction_commits[0].commit_sequence, comment_sequence);
+    assert_eq!(
+        reaction_commits[0].admission_request_id,
+        outcome.admission_request_id().into_bytes().to_vec(),
+        "the commit resumed the seeded pending admission"
+    );
+    drop(direct);
+    server.shutdown()?;
+    Ok(())
+}
+
+fn create_user(key: &str, user: u32, email: &str) -> TestResult<ApplicationCommand> {
+    command(
+        "CreateUser",
+        vec![
+            ("idempotency_key", text(key)),
+            ("organization_id", app_uuid(1)),
+            ("user_id", app_uuid(user)),
+            ("email", text(email)),
+            ("display_name", text("Resumed")),
+        ],
+    )
+}
+
+fn is_execution_failure(error: &ApplicationClientError) -> bool {
+    matches!(
+        error,
+        ApplicationClientError::Client(ClientError::Application(error))
+            if error.code() == riffdb_client_rust::ApplicationErrorCode::CommandExecutionFailed
+    )
+}
+
+/// How the resumed command's evaluation ends once the rival has committed.
+#[derive(Clone, Copy, Debug)]
+enum ResumedEnd {
+    /// The rival takes a different email, so the resumed command commits.
+    Commits,
+    /// The rival takes the same email, so the resumed command fails.
+    FailsOnUniqueEmail,
+}
+
+/// A stored pending admission resumed by the next request behind a commit the
+/// writer has not yet published is evaluated on the writer-private frontier,
+/// and the writer transaction's candidate recheck admits it (ADR-0382
+/// decision 9). Before that rule, the resume stopped the server.
+// req: OUT-001, TXN-010, TXN-042
+async fn a_resumed_pending_admission_behind_an_unpublished_commit_completes_once() -> TestResult<()>
+{
+    resume_behind_an_unpublished_commit(ResumedEnd::Commits).await
+}
+
+/// A stored pending admission whose re-execution fails deterministically is
+/// terminalized once as an execution failure, and the server keeps serving.
+/// The resuming request's `Started` audit record was never written, so the
+/// failure transaction writes it with the failure terminal, and the resume
+/// runs behind the rival's unpublished commit on the writer-private frontier
+/// (ADR-0382 decision 9). Before that rule, the resume stopped the server.
+// req: OUT-003, TXN-010, TXN-042
+async fn a_resumed_pending_admission_whose_reexecution_fails_records_one_execution_failure()
+-> TestResult<()> {
+    resume_behind_an_unpublished_commit(ResumedEnd::FailsOnUniqueEmail).await
+}
+
+/// Seeds a pending `CreateUser` admission, commits a rival user, and resumes
+/// the pending admission with the next request.
+async fn resume_behind_an_unpublished_commit(end: ResumedEnd) -> TestResult<()> {
+    const RESUMED_EMAIL: &str = "taken@example.com";
+    let rival_email = match end {
+        ResumedEnd::Commits => "rival@example.com",
+        ResumedEnd::FailsOnUniqueEmail => RESUMED_EMAIL,
+    };
+    let options = ServerOptions {
+        commit_profile: CommitProfile::StandardGroup,
+        environment: "development",
+        authorization_diagnostics: None,
+    };
+    let ws = TestWorkspace::new(match end {
+        ResumedEnd::Commits => "pg-seeded-pending-commit",
+        ResumedEnd::FailsOnUniqueEmail => "pg-seeded-pending-failure",
+    })?;
+    let mut server = ws
+        .spawn_server(&options)
+        .map_err(|error| format!("riffdbd the first start: {error}"))?;
+    ws.bootstrap_operator()?;
+    ws.write_ticketdesk_reaction_application(REACTION_ROLE, "development")?;
+    let app = ws.lock_and_deploy_written(REACTION_ROLE)?;
+    let (mut direct, metadata) = ws.connect_app_client(&app.role_credential_path).await?;
+    seed(&mut direct, &metadata).await?;
+    drop(direct);
+    server.shutdown()?;
+
+    // Learn the exact facts the server freezes for the command by committing
+    // it in the store, then put the store back as it was.
+    let saved = ws.root().join("before-command");
+    copy_database_state(&ws, &saved)?;
+    let mut server = ws
+        .spawn_server(&options)
+        .map_err(|error| format!("riffdbd the start on the copy: {error}"))?;
+    let (mut direct, metadata) = ws.connect_app_client(&app.role_credential_path).await?;
+    let learned = direct
+        .execute_command(
+            create_user("resumed-user", 6, RESUMED_EMAIL)?,
+            AttemptBudget::new(1).ok_or("budget")?,
+            &metadata,
+        )
+        .await
+        .map_err(|error| format!("command in the copy: {error}"))?;
+    let learned_sequence = learned.commit_sequence.ok_or("the command is journaled")?;
+    drop(direct);
+    server.shutdown()?;
+    let outcome = read_committed_outcome(&ws, learned_sequence)?;
+    restore_database_state(&ws, &saved)?;
+    seed_pending_admission(&ws, &outcome)?;
+
+    let mut server = ws
+        .spawn_server(&options)
+        .map_err(|error| format!("riffdbd the start on the seeded store: {error}"))?;
+    let (mut direct, metadata) = ws.connect_app_client(&app.role_credential_path).await?;
+    let rival = direct
+        .execute_command(
+            create_user("rival-user", 7, rival_email)?,
+            AttemptBudget::new(1).ok_or("budget")?,
+            &metadata,
+        )
+        .await
+        .map_err(|error| format!("the rival user: {error}"))?;
+    let rival_sequence = rival.commit_sequence.ok_or("the rival is journaled")?;
+
+    let resumed = direct
+        .execute_command(
+            create_user("resumed-user", 6, RESUMED_EMAIL)?,
+            AttemptBudget::new(1).ok_or("budget")?,
+            &metadata,
+        )
+        .await;
+    let repeated = direct
+        .execute_command(
+            create_user("resumed-user", 6, RESUMED_EMAIL)?,
+            AttemptBudget::new(1).ok_or("budget")?,
+            &metadata,
+        )
+        .await;
+    let resumed_sequence = match end {
+        ResumedEnd::Commits => {
+            let resumed =
+                resumed.map_err(|error| format!("the resumed command commits: {error:?}"))?;
+            assert!(!resumed.replayed, "the pending admission commits now");
+            assert_eq!(resumed.outcome.as_deref(), Some("Created"));
+            assert_eq!(resumed.commit_sequence, Some(rival_sequence + 1));
+            let repeated = repeated.map_err(|error| format!("a repeat replays: {error:?}"))?;
+            assert!(repeated.replayed);
+            assert_eq!(repeated.commit_sequence, resumed.commit_sequence);
+            resumed.commit_sequence
+        }
+        ResumedEnd::FailsOnUniqueEmail => {
+            let failed = resumed.expect_err("the resumed command conflicts with the rival");
+            assert!(
+                is_execution_failure(&failed),
+                "the resumed pending admission fails as an execution failure, got: {failed:?}"
+            );
+            let replayed = repeated.expect_err("the stored execution failure replays");
+            assert!(
+                is_execution_failure(&replayed),
+                "the stored execution failure replays, got: {replayed:?}"
+            );
+            None
+        }
+    };
+
+    // The server kept serving.
+    let after = direct
+        .execute_command(
+            create_user("after-resume", 8, "after@example.com")?,
+            AttemptBudget::new(1).ok_or("budget")?,
+            &metadata,
+        )
+        .await
+        .map_err(|error| format!("a later command: {error}"))?;
+    assert_eq!(
+        after.commit_sequence,
+        Some(resumed_sequence.unwrap_or(rival_sequence) + 1)
+    );
+    let (mut operator, operator_metadata) = connect_auditor(&ws).await?;
+    let seeded = outcome.admission_request_id().into_bytes().to_vec();
+    let resumed_commits = commits(&mut operator, &operator_metadata)
+        .await?
+        .into_iter()
+        .filter(|commit| commit.admission_request_id == seeded)
+        .map(|commit| commit.commit_sequence)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        resumed_commits,
+        resumed_sequence.into_iter().collect::<Vec<_>>(),
+        "the seeded pending admission commits exactly once, or not at all on failure"
+    );
+    drop(direct);
+    server.shutdown()?;
     Ok(())
 }

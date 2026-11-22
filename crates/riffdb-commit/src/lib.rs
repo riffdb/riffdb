@@ -67,9 +67,9 @@ pub use command_execution::{
     CoordinatorDurability, ExecutionFailedOutcome,
 };
 pub use command_preparation::{
-    CommandCancellationHandle, CommandExecutionPreparation, CommandExecutionPreparationError,
-    CommandRequestControl, PostEvaluationAuthorizationError, PostEvaluationCommandAuthorizer,
-    queued_preparation_units,
+    AuditedStartDurability, CommandCancellationHandle, CommandExecutionPreparation,
+    CommandExecutionPreparationError, CommandRequestControl, PostEvaluationAuthorizationError,
+    PostEvaluationCommandAuthorizer, queued_preparation_units,
 };
 pub use control_plane::primary_fence::{
     PrimaryFenceExecutionResult, PrimaryFenceOutcome, PrimaryFenceRefusal,

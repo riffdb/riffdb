@@ -2522,7 +2522,14 @@ async fn execute_or_resolve_saga_step(
         step_ingress,
         cmd_control,
     )
-    .and_then(|prep| prep.with_audited_lifecycle(Box::new(started)))
+    // A saga step's `Started` record is never written before its terminal
+    // transaction, so the coordinator always fuses it (ADR-0382 decision 9).
+    .and_then(|prep| {
+        prep.with_audited_lifecycle(
+            Box::new(started),
+            riffdb_commit::AuditedStartDurability::Deferred,
+        )
+    })
     .and_then(|prep| prep.with_post_evaluation_authorizer(Box::new(post_evaluation_authorizer)))
     .map_err(|_| {
         service.internal_failure(

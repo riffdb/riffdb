@@ -985,8 +985,12 @@ impl ExecutionFaultAttempt {
     }
 
     /// Returns whether this failure must fuse its previously non-durable start.
-    pub(super) const fn requires_fused_start(&self) -> bool {
-        self.state().core.terminal_admission
+    ///
+    /// Decided by the request's own start durability, never by whether the
+    /// admission resumed a stored Pending (ADR-0382 decision 9).
+    pub(super) fn requires_fused_start(&self) -> bool {
+        self.audited_lifecycle()
+            .is_some_and(AuditedCommandLifecycle::requires_fused_start)
     }
 
     /// Borrows the exact influential dependencies retained by the failed snapshot.
@@ -1484,14 +1488,21 @@ fn lower_acquired_admission(
     Ok(AcquiredAdmissionDecision::Continue { state, lease })
 }
 
-/// Deterministically evaluates a fresh synchronous attempt from the exact
-/// snapshot read through its private serial-batch transaction.
+/// Deterministically evaluates an attempt from the exact snapshot read
+/// through its private serial-batch transaction.
+///
+/// A fresh terminal admission may take this path on either frontier. A
+/// command resuming a stored Pending takes it only on the writer-private
+/// frontier, which admits every audited attempt and has no public-snapshot
+/// fallback (ADR-0382 decision 9). It needs no separate durable-Pending
+/// lookup here: the writer transaction's candidate admission rechecks that
+/// the stored Pending is still exactly this attempt's before staging.
 pub(crate) fn evaluate_transaction_local_acquired_command_attempt(
     acquired: AcquiredCommandAttempt,
     raw_snapshot: ReadSnapshot,
 ) -> Result<CommandAttemptResolution, CommandAttemptError> {
     let AcquiredCommandAttempt { state, lease } = acquired;
-    if !state.terminal_admission {
+    if !state.terminal_admission && !state.has_audited_lifecycle() {
         return Err(CommandAttemptError::Integrity);
     }
     finish_acquired_evaluation(state, lease, raw_snapshot)
@@ -1727,7 +1738,9 @@ pub(crate) async fn acquire_transaction_local_serial_group(
 /// Acquires the FIFO writer authority for successors of an unpublished root.
 ///
 /// Unlike a fresh serial micro-batch, this path also admits one command and a
-/// resumable command whose `Started` audit is already durable. The sole writer
+/// command resuming a stored Pending. Every member carries an audited
+/// lifecycle; whether its terminal transition also writes `Started` follows
+/// that request's own start durability, not the admission. The sole writer
 /// has already selected a private successor frontier, so every member must use
 /// transaction-local evaluation; falling back to the public snapshot would be
 /// stale by construction.

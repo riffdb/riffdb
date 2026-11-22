@@ -345,9 +345,8 @@ where
 
     pub(super) fn requires_fused_starts(&self) -> impl Iterator<Item = bool> + '_ {
         self.entries.iter().map(|entry| {
-            matches!(
-                entry.candidate.exact_intent().admission_expectation(),
-                riffdb_storage_api::CommandAdmissionExpectationV1::Vacant(_)
+            entry.candidate.audited_lifecycle().is_some_and(
+                crate::command_preparation::AuditedCommandLifecycle::requires_fused_start,
             )
         })
     }

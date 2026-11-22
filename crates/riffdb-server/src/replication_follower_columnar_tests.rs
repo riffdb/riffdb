@@ -771,7 +771,10 @@ fn prepare_embedded_document(
         control,
     )
     .unwrap()
-    .with_audited_lifecycle(Box::new(DocAuditInput::new(request_id)))
+    .with_audited_lifecycle(
+        Box::new(DocAuditInput::new(request_id)),
+        riffdb_commit::AuditedStartDurability::Deferred,
+    )
     .unwrap()
     .with_post_evaluation_authorizer(Box::new(DocPostAuthorizer {
         database,
