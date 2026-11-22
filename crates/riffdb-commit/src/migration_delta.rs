@@ -310,9 +310,14 @@ impl MigrationDeltaCatchUpApplier {
             plan.rebuilt_projections(),
         )
         .map_err(|_| MigrationFinding::from_stage_error(MigrationStageError::LimitExceeded))?;
-        let frozen_frontier = stage.migration_frozen_frontier();
+        // Successor projections are caught up through the stage's own applied
+        // application frontier, not the snapshot's: every replayed delta
+        // commit is history the projection must fold before cutover
+        // (`ADR-0352` Decision 1.3). The snapshot frontier
+        // (`migration_frozen_frontier`) only bounds the backfill build.
+        let stage_frontier = stage_point.frontier().application();
         let projection_readiness = projections
-            .rebuild(frozen_frontier, projection_builder)
+            .rebuild(stage_frontier, projection_builder)
             .map_err(|_| MigrationFinding::from_stage_error(MigrationStageError::Integrity))?;
         let required_projections = projection_readiness.projection_ids();
         stage

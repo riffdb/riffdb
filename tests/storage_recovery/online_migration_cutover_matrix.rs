@@ -365,6 +365,10 @@ fn a_format_refusal_reaches_the_operational_log_start_failure_record() {
     assert!(!stderr.contains(root), "the log must name no path");
 }
 
+#[cfg(feature = "test-fixtures")]
+#[path = "online_migration_cutover_projection.rs"]
+mod rebuilt_projection;
+
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(100);
 
 fn next_request_id() -> Vec<u8> {
@@ -3412,6 +3416,32 @@ async fn create_union_capability(
                 v1::LineageScopedStableId {
                     contract_lineage: lineage.into(),
                     stable_id: *eid,
+                },
+            )),
+        });
+    }
+    // 8 (QueryProjection) < 9 (ReadProjectionStatus) sit between ReadEntity and ReadCommit.
+    let projection_ids = [parent_bundle, candidate_bundle]
+        .into_iter()
+        .flat_map(|bundle| bundle.projections())
+        .map(|projection| projection.projection_id().get())
+        .collect::<std::collections::BTreeSet<_>>();
+    for projection_id in &projection_ids {
+        permissions.push(v1::CapabilityPermission {
+            permission: Some(v1::capability_permission::Permission::QueryProjection(
+                v1::LineageScopedStableId {
+                    contract_lineage: lineage.into(),
+                    stable_id: *projection_id,
+                },
+            )),
+        });
+    }
+    for projection_id in &projection_ids {
+        permissions.push(v1::CapabilityPermission {
+            permission: Some(v1::capability_permission::Permission::ReadProjectionStatus(
+                v1::LineageScopedStableId {
+                    contract_lineage: lineage.into(),
+                    stable_id: *projection_id,
                 },
             )),
         });

@@ -750,37 +750,36 @@ fn rebuild_migration_projection(
             continue;
         }
         match status.lifecycle() {
-            ProjectionLifecycleV1::Ready if target_generation.is_none() => {
-                match controller
-                    .allocate_rebuild(identity)
-                    .map_err(|_| MigrationProjectionError::BuildFailed)?
-                {
-                    ProjectionControlResult::Updated(control)
-                    | ProjectionControlResult::AlreadyInitialized(control) => {
-                        target_generation = control
-                            .candidate()
-                            .map(ProjectionGenerationPosition::generation);
-                    }
-                    ProjectionControlResult::StateChanged => {}
-                    ProjectionControlResult::GenerationExhausted => {
-                        return Err(MigrationProjectionError::BuildFailed);
-                    }
-                }
-            }
             ProjectionLifecycleV1::Ready => {
+                // A successor-only projection has no predecessor state on the
+                // private stage: its one published generation is the fresh one
+                // this builder built from history. An online stage replays
+                // catch-up deltas after that build, so the generation is
+                // carried forward through them, exactly as live application
+                // would, instead of being reported at a stale frontier.
                 let published = status
                     .published()
                     .ok_or(MigrationProjectionError::EvidenceMismatch)?;
-                if Some(published.generation()) == target_generation
-                    && published.frontier() == expected
+                if target_generation.is_some_and(|target| target != published.generation())
+                    || published.frontier() > expected
                 {
+                    return Err(MigrationProjectionError::EvidenceMismatch);
+                }
+                target_generation = Some(published.generation());
+                if published.frontier() == expected {
                     return Ok(MigrationProjectionBuildObservation::ready(
                         projection_id(identity),
                         published.generation(),
                         frontier,
                     ));
                 }
-                return Err(MigrationProjectionError::EvidenceMismatch);
+                let _ = apply_migration_generation(
+                    controller,
+                    resolved,
+                    schema,
+                    published.generation(),
+                    expected,
+                )?;
             }
             ProjectionLifecycleV1::Building => {
                 target_generation = status
@@ -833,6 +832,11 @@ fn apply_migration_generation(
     let mut frontier = status
         .candidate()
         .filter(|position| position.generation() == generation)
+        .or_else(|| {
+            status
+                .published()
+                .filter(|position| position.generation() == generation)
+        })
         .map(ProjectionGenerationPosition::frontier)
         .ok_or(MigrationProjectionError::EvidenceMismatch)?;
     let limit =
