@@ -421,7 +421,7 @@ record with no front matter.
 | [0386](0386-multi-node-endurance-machines-budget-and-operations.md) | Multi Node Endurance Machines Budget And Operations | Proposed | surface |
 | [0387](0387-raft-control-plane-for-leadership-membership-and-fencing.md) | Raft Control Plane For Leadership Membership And Fencing | Proposed | guarantee |
 | [0388](0388-operator-aborted-migration-failure-class.md) | Operator Aborted Migration Failure Class | Proposed | surface |
-| [0389](0389-maintenance-status-reads-never-contend-with-maintenance-custody.md) | Maintenance Status Reads Never Contend With Maintenance Custody | Proposed | guarantee |
+| [0389](0389-lock-free-maintenance-status-reads-and-narrowed-maintenance-custody.md) | Lock-Free Maintenance Status Reads and Narrowed Maintenance Custody | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

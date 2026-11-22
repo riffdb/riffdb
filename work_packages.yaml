@@ -38309,17 +38309,17 @@ work_packages:
   tier: guarantee
   depends_on: []
   objective: Implement ADR-0389 decisions 1 to 5. Add MaintenanceReceiptReader,
-    route GetMaintenanceOperation, GetContractMigrationOperation lineage and
-    observation, and the installation receipt reader through it without taking
-    the maintenance slot or the online receipt lock, and remove the ADR-0373
-    decision 6 observation cache. Decision 6 keeps every writer unchanged.
+    route GetOfflineMaintenanceOperation, GetContractMigrationOperation lineage
+    and observation, and the installation receipt reader through it without
+    taking the maintenance slot, custody, or the online receipt lock, and remove
+    the ADR-0373 decision 6 observation cache.
   requirements: [MIG-018]
   required_adrs: [ADR-0389, ADR-0373, ADR-0352]
   allowed_paths:
   - SPEC.md
   - work_packages.yaml
   - adr/README.md
-  - adr/0389-maintenance-status-reads-never-contend-with-maintenance-custody.md
+  - adr/0389-lock-free-maintenance-status-reads-and-narrowed-maintenance-custody.md
   - crates/riffdb-storage-redb/**
   - crates/riffdb-server/**
   - crates/riffdb-testkit-server/**
@@ -38332,6 +38332,7 @@ work_packages:
   - Test-fixture barriers that hold an online backup inside its artifact build and a promotion inside its cutover.
   - The five obligation tests of ADR-0389 at the public boundary.
   - Handbook text in docs/backup-restore.md and docs/contracts/MIGRATIONS.md stating that status reads answer during long maintenance and promotion.
+  - The ADR-0389 reads-take-no-slot-lock architecture coverage, with no status path reaching SharedMaintenanceStorage::read, try_read, write, or try_write.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-988
   - ./scripts/check-adr-obligations
@@ -38347,3 +38348,56 @@ work_packages:
   - A status read acquires the maintenance slot, the online receipt lock, or any lock a maintenance writer holds.
   - A status read can report an unpublished receipt or a phase earlier than one it already reported on the same node.
   - Any writer's hold of the maintenance slot or the exclusion between maintenance custody holders changes.
+- id: WP-989
+  name: Narrow maintenance custody and refuse conflicting controls and starts as MaintenanceBusy
+  tier: guarantee
+  depends_on: [WP-988]
+  objective: Implement ADR-0389 decisions 6 to 10. Add the per-database
+    MaintenanceCustody claim at exactly the spans decision 6 lists, hold the slot
+    write only for short owner mutations, run artifact, scrub, and restore
+    staging phases through MaintenanceArtifactHandle, and return the typed
+    MaintenanceBusy response for the conflicts decision 8 defines.
+  requirements: [MIG-024]
+  required_adrs: [ADR-0389, ADR-0373, ADR-0352]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0389-lock-free-maintenance-status-reads-and-narrowed-maintenance-custody.md
+  - proto/riffdb/v1/admin.proto
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-server/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-testkit-server/**
+  - tests/**
+  - fixtures/**
+  - docs/**
+  - release/**
+  deliverables:
+  - MaintenanceCustody with the acquisition points of ADR-0389 decision 6, waiting acquisition on blocking tasks only, and the custody, receipt lock, slot order.
+  - Online backup, scrub, and restore preparation holding the slot write only for receipt transitions, with their long phases running through MaintenanceArtifactHandle.
+  - MaintenanceBusy, MaintenanceHolderKind, the BUSY start dispositions, and the busy oneof cases in admin.proto, with regenerated proto, DTO, conversion, operator client, and compatibility fixtures.
+  - The service Busy port errors, the CLI maintenance_busy domain failure, and its CLI checkpoint fixtures.
+  - The four real-daemon obligation tests and the explored-schedule promotion ordering test of ADR-0389.
+  - Updated pending-abort and pause paragraphs in docs/contracts/MIGRATIONS.md, busy handling in docs/backup-restore.md, and a release-notes entry for the breaking operator response change.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-989
+  - ./scripts/check-generated
+  - ./scripts/check-adr-obligations
+  - ./scripts/handbook check
+  - ./scripts/ci-all
+  exit_gate: During a held online backup no control or start returns StorageUnavailable,
+    conflicting starts return BUSY naming the backup, a demotion is applied only
+    after the backup is terminal, and full verification passes.
+  standing_design_tests:
+    interface_safety: No caller can wait for custody or bypass the one-operation rule; a conflict is a typed MaintenanceBusy naming the holder, and StorageUnavailable means a real I/O failure.
+    scale: A control or start does constant work plus at most one short slot hold and never waits for custody, so concurrent operator calls cannot starve the port pool.
+  human_review_triggers:
+  - Custody is acquired or released at a point other than ADR-0389 decision 6, or the slot write is held across an artifact, scrub, or restore-staging phase.
+  - A demotion or promotion cutover can begin while an online backup, scrub, or restore preparation holds custody.
+  - A control or start returns StorageUnavailable for contention, or busy for a call decision 8 does not make conflict.
