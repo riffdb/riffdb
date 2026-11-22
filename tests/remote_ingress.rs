@@ -246,45 +246,38 @@ fn direct_tls_real_process_acceptance() -> TestResult<()> {
     let leaf_before = fs::read(&issued_certificate)?;
     fs::remove_file(&issued_ca)?;
     fs::remove_file(&issued_ca_key)?;
+    let key_before = fs::read(&issued_key)?;
     let orphaned = orphaned_start_up(&auto_config)?;
+    assert_ca_missing_refusal(&orphaned, "a leaf with neither CA file")?;
+    // The daemon's own outcome: it failed before minting anything, so neither
+    // CA file exists and the leaf it found is unchanged.
     assert!(
-        !orphaned.status.success(),
-        "start-up with a leaf but no CA must fail closed"
-    );
-    let diagnostics = format!(
-        "{}{}",
-        String::from_utf8_lossy(&orphaned.stdout),
-        String::from_utf8_lossy(&orphaned.stderr)
+        !issued_ca.exists() && !issued_ca_key.exists(),
+        "start-up minted a replacement CA under an existing leaf"
     );
     assert!(
-        diagnostics.contains("tls_auto_issue_ca_missing"),
-        "the refusal must name its typed failure kind"
+        fs::read(&issued_certificate)? == leaf_before && fs::read(&issued_key)? == key_before,
+        "the orphaned leaf must be left untouched"
     );
 
     // One CA file alone is the same condition, with or without the other.
     let ca_only = fs::read(&trust_root)?;
     fs::write(&issued_ca, &ca_only)?;
     let half = orphaned_start_up(&auto_config)?;
-    assert!(!half.status.success());
+    assert_ca_missing_refusal(&half, "a CA certificate without its key")?;
     assert!(
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&half.stdout),
-            String::from_utf8_lossy(&half.stderr)
-        )
-        .contains("tls_auto_issue_ca_missing"),
-        "a CA certificate without its key must report the same typed kind"
-    );
-    assert!(!issued_ca_key.exists(), "no CA key may be minted");
-    fs::remove_file(&issued_ca)?;
-    assert!(
-        !issued_ca.exists() && !issued_ca_key.exists(),
-        "start-up minted a replacement CA under an existing leaf"
+        !issued_ca_key.exists(),
+        "no CA key may be minted beside a lone CA certificate"
     );
     assert!(
-        fs::read(&issued_certificate)? == leaf_before,
+        fs::read(&issued_ca)? == ca_only,
+        "the lone CA certificate must be left untouched"
+    );
+    assert!(
+        fs::read(&issued_certificate)? == leaf_before && fs::read(&issued_key)? == key_before,
         "the orphaned leaf must be left untouched"
     );
+    fs::remove_file(&issued_ca)?;
 
     // The documented operator procedure: remove the leaf and the CA together.
     // That is a first issuance again, with a new CA for clients to re-pin.
@@ -441,6 +434,33 @@ fn write_server_config(
 /// The refusal is bounded by `START_TIMEOUT`: a daemon that wrongly starts
 /// serves until it is stopped, so it is killed and reported as a failure
 /// instead of being waited on.
+/// The daemon refused start-up itself with the typed `F-189` kind: it exited
+/// with the failure status, never announced readiness, and named the kind.
+fn assert_ca_missing_refusal(output: &std::process::Output, case: &str) -> TestResult<()> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() != Some(1) {
+        return Err(format!(
+            "{case}: start-up must exit with the failure status, got {}",
+            output.status
+        )
+        .into());
+    }
+    if stdout.contains(READY_PREFIX) {
+        return Err(format!("{case}: the daemon announced readiness before refusing").into());
+    }
+    // The lifecycle failure record carries the closed kind as its cause.
+    if !stderr.lines().any(|line| {
+        line.contains("RDB-LOG-0004") && line.contains(r#"{"cause":"tls_auto_issue_ca_missing"}"#)
+    }) {
+        return Err(format!(
+            "{case}: the refusal must name its typed failure kind, got stderr={stderr}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn orphaned_start_up(config: &Path) -> TestResult<std::process::Output> {
     let mut child = std::process::Command::new(std::env::current_exe()?)
         .env_clear()
