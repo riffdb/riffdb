@@ -40,6 +40,10 @@ pub(crate) enum CommandAdmissionResult {
     PreparationChanged,
     /// The same plan and idempotency identity retained another canonical input.
     InputMismatch,
+    /// Replay-only admission found a pending admission it must not resume.
+    ReplayOnlyPending,
+    /// Replay-only admission found no stored admission and admits nothing.
+    ReplayOnlyVacant,
 }
 
 /// Move-only evidence retained when pending-admission durability is uncertain.
@@ -120,6 +124,8 @@ impl fmt::Debug for CommandAdmissionResult {
             Self::ExecutionFailed(_) => "ExecutionFailed([REDACTED])",
             Self::PreparationChanged => "PreparationChanged",
             Self::InputMismatch => "InputMismatch",
+            Self::ReplayOnlyPending => "ReplayOnlyPending",
+            Self::ReplayOnlyVacant => "ReplayOnlyVacant",
         })
     }
 }
@@ -474,6 +480,7 @@ fn prepare_command_admission_with_hash(
         audited_lifecycle,
         post_evaluation_authorizer,
         causation,
+        replay_only,
     } = preparation.into_parts();
     let parts = AdmissionPreparationParts {
         resolved_plan,
@@ -514,6 +521,27 @@ fn prepare_command_admission_with_hash(
             return Ok(PreparedCommandAdmission::Complete(Box::new(
                 PreparedCompleteAdmission {
                     result: CommandAdmissionResult::InputMismatch,
+                    audited_lifecycle: parts.audited_lifecycle,
+                    audit_recheck: None,
+                },
+            )));
+        }
+    }
+
+    // Replay-only admission never resumes or starts an execution: a pending
+    // admission is in flight elsewhere, so its outcome is unknown here.
+    if replay_only {
+        let result = match &rechecked {
+            IdempotencyRecheckResultV1::Pending(_) => {
+                Some(CommandAdmissionResult::ReplayOnlyPending)
+            }
+            IdempotencyRecheckResultV1::Vacant(_) => Some(CommandAdmissionResult::ReplayOnlyVacant),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return Ok(PreparedCommandAdmission::Complete(Box::new(
+                PreparedCompleteAdmission {
+                    result,
                     audited_lifecycle: parts.audited_lifecycle,
                     audit_recheck: None,
                 },
@@ -1699,6 +1727,76 @@ contract ServiceValues version 1 {
             control,
         )
         .expect("exact command preparation")
+    }
+
+    // A durable pending admission (a crash between the pending write and the
+    // commit) under replay-only admission, as a contextual reaction whose
+    // lease is no longer live is admitted, is never resumed: the outcome is
+    // unknown, nothing is written, and no execution candidate exists. The
+    // same pending admission under ordinary admission, as a redelivered event
+    // with a live lease submits it under the attempt-independent reaction
+    // key, resumes and executes it once. A vacant identity under replay-only
+    // admission admits nothing (ADR-0382 decision 6, CTX-005).
+    // req: CTX-005, CTX-007
+    #[test]
+    fn replay_only_admission_never_resumes_a_pending_admission_or_admits_a_vacant_one() {
+        let command = fixture();
+        let stored = pending(
+            &command,
+            command.reference.clone(),
+            input_hash(&command),
+            request_id(8),
+            LogicalTime::new(timestamp(888)),
+            actor(ActorKind::Service),
+            StoredAdmittedProvenanceClaimsV1::new(None, None, None, None).expect("claims"),
+        );
+        let state = StoredAdmissionStateV1::Pending(stored.clone());
+        let found = || AdmissionLookupResultV1::Found(Box::new(state.clone()));
+
+        let stale = ScriptedRepository::new(found(), AdmitBehavior::EchoCreated);
+        let clock = ScriptedClock::fixed(timestamp(999));
+        let result = reduce_command_admission(
+            &stale,
+            &clock,
+            &FixedServiceUuids,
+            preparation(&command, found(), request_id(9)).replay_only(),
+        )
+        .expect("replay-only admission answers");
+        assert!(
+            matches!(result, CommandAdmissionResult::ReplayOnlyPending),
+            "a stale reaction must never resume the pending admission: {result:?}"
+        );
+        assert_eq!(stale.admission_calls.get(), 0);
+        assert_eq!(clock.calls.load(Ordering::Relaxed), 0);
+
+        let live = ScriptedRepository::new(found(), AdmitBehavior::EchoCreated);
+        let resumed = reduce_command_admission(
+            &live,
+            &ScriptedClock::fixed(timestamp(999)),
+            &FixedServiceUuids,
+            preparation(&command, found(), request_id(10)),
+        )
+        .expect("live admission resumes");
+        let CommandAdmissionResult::Execute(candidate) = resumed else {
+            panic!("a live redelivery resumes the pending admission once");
+        };
+        assert_eq!(candidate.commit_context().pending(), &stored);
+        assert_eq!(live.admission_calls.get(), 0);
+
+        let vacant = ScriptedRepository::new(
+            AdmissionLookupResultV1::NotFound,
+            AdmitBehavior::EchoCreated,
+        );
+        let vacant_clock = ScriptedClock::fixed(timestamp(999));
+        let result = reduce_command_admission(
+            &vacant,
+            &vacant_clock,
+            &FixedServiceUuids,
+            preparation(&command, AdmissionLookupResultV1::NotFound, request_id(11)).replay_only(),
+        )
+        .expect("replay-only admission answers");
+        assert!(matches!(result, CommandAdmissionResult::ReplayOnlyVacant));
+        assert_eq!(vacant_clock.calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]

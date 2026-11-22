@@ -1083,9 +1083,20 @@ async fn execute_mutation(
         })
         .and_then(|preparation| match mode {
             CommandInvocationMode::Ordinary => Ok(preparation),
-            CommandInvocationMode::Contextual { causation, .. } => {
-                preparation.with_causation(causation.causing_event_id, causation.root_request_id)
-            }
+            CommandInvocationMode::Contextual {
+                causation,
+                admit_new,
+            } => preparation
+                .with_causation(causation.causing_event_id, causation.root_request_id)
+                .map(|preparation| {
+                    // A reaction without a live lease replays only: the
+                    // coordinator never resumes or starts its command.
+                    if admit_new {
+                        preparation
+                    } else {
+                        preparation.replay_only()
+                    }
+                }),
         }) {
             Ok(preparation) => preparation,
             Err(_) => {

@@ -1166,6 +1166,16 @@ where
             });
             return Ok(CommandExecutionResult::InputMismatch);
         }
+        Ok(CommandAdmissionResult::ReplayOnlyPending) => {
+            return Err(CommandExecutionError::without_detail(
+                CommandExecutionErrorKind::OutcomeUnknown,
+            ));
+        }
+        Ok(CommandAdmissionResult::ReplayOnlyVacant) => {
+            return Err(CommandExecutionError::without_detail(
+                CommandExecutionErrorKind::AuthorizationDenied,
+            ));
+        }
         Err(CommandAdmissionError::AdmissionStatusUnknown(uncertain)) => {
             let write = uncertain.cause().clone();
             lifecycle.fence();
@@ -1553,6 +1563,16 @@ where
                 observation: CommitIdempotencyObservation::Mismatch,
             });
             return Err(Ok(CommandExecutionResult::InputMismatch));
+        }
+        Ok(CommandAdmissionResult::ReplayOnlyPending) => {
+            return Err(Err(CommandExecutionError::without_detail(
+                CommandExecutionErrorKind::OutcomeUnknown,
+            )));
+        }
+        Ok(CommandAdmissionResult::ReplayOnlyVacant) => {
+            return Err(Err(CommandExecutionError::without_detail(
+                CommandExecutionErrorKind::AuthorizationDenied,
+            )));
         }
         Err(CommandAdmissionError::AdmissionStatusUnknown(uncertain)) => {
             let write = uncertain.cause().clone();

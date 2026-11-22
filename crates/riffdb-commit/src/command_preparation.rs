@@ -242,6 +242,7 @@ pub struct CommandExecutionPreparation {
     audited_lifecycle: Option<AuditedCommandLifecycle>,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
+    replay_only: bool,
     queued_byte_units_override: Option<u32>,
 }
 
@@ -381,6 +382,7 @@ impl CommandExecutionPreparation {
             audited_lifecycle: None,
             post_evaluation_authorizer: None,
             causation: None,
+            replay_only: false,
             queued_byte_units_override: None,
         })
     }
@@ -452,6 +454,7 @@ impl CommandExecutionPreparation {
             audited_lifecycle: None,
             post_evaluation_authorizer: None,
             causation: None,
+            replay_only: false,
             queued_byte_units_override: None,
         })
     }
@@ -512,6 +515,17 @@ impl CommandExecutionPreparation {
         Ok(self)
     }
 
+    /// Restricts admission to replaying what is already stored under this
+    /// command's idempotency identity. A stored outcome or execution failure
+    /// is replayed; a pending admission is never resumed and reports the
+    /// outcome unknown; a vacant identity admits nothing. A contextual
+    /// reaction whose lease is no longer live is admitted this way
+    /// (ADR-0382, CTX-005).
+    pub const fn replay_only(mut self) -> Self {
+        self.replay_only = true;
+        self
+    }
+
     pub(crate) fn telemetry_identity(&self) -> (CommandId, ServiceIngressKindV1) {
         (self.resolved_plan.reference().command_id(), self.ingress)
     }
@@ -538,6 +552,7 @@ impl CommandExecutionPreparation {
             audited_lifecycle: self.audited_lifecycle,
             post_evaluation_authorizer: self.post_evaluation_authorizer,
             causation: self.causation,
+            replay_only: self.replay_only,
         }
     }
 }
@@ -561,6 +576,7 @@ pub(crate) struct CommandExecutionPreparationParts {
     pub(crate) audited_lifecycle: Option<AuditedCommandLifecycle>,
     pub(crate) post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     pub(crate) causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
+    pub(crate) replay_only: bool,
 }
 
 #[cfg(test)]
