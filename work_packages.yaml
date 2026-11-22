@@ -36607,7 +36607,7 @@ work_packages:
   - Least-sufficient V27 selection with acknowledgement checks at deploy, admission, and load.
   - Saga resume and cancel authority rules with boundary regression tests.
   - Lease-enforcing follower retirement gate and voter-scoped progress counts.
-  - Public-boundary proofs for every item under ADR-0377 Proof gaps.
+  - Public-boundary proofs for every decision ADR-0377 Consequences lists as first covered only in-crate.
   acceptance_commands:
   - ./scripts/check-adr-form
   - ./scripts/adr-index --check
@@ -36625,7 +36625,7 @@ work_packages:
   human_review_triggers:
   - Bundle format V27 is written for a successor with no role or row-policy change.
   - Saga resume replaces retained authority on a running saga or with a wider grant.
-  - Saga cancel drops a pending forward step without a durable idempotency fence.
+  - Saga cancel drops a pending forward step by any path other than the atomic drop and saga step fence of ADR-0378.
   - Follower retirement proceeds without a valid primary lease.
 - id: WP-951
   name: Saga-fenced step commit and atomic cancel drop
@@ -36670,7 +36670,8 @@ work_packages:
   - A saga step commits on a path that does not check its fence inside the staging transaction.
   - Cancel drops a pending step by any transition other than the atomic drop.
   - Anything added by ADR-0378 becomes durable bytes, a wire field, or a changelog attribution.
-  - Any builder-must-verify item in ADR-0378 Consequences proves false.
+  - Any item under "Verified by the built tests" in ADR-0378 Consequences proves false.
+  - Cancel rebinds retained authority to a capability that is not a grant_subset of the retained grant with the retained actor kind and audience.
 - id: WP-952
   name: Promotion retirement record as the last step of promotion
   tier: guarantee
