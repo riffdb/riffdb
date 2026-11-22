@@ -147,7 +147,7 @@ holds the catalog, oracle detail, and budget.
     WP-976's export probe), consumer checkpoints by consumer status, and
     outcomes by the same-key lookup of every recorded pre-phase operation.
     Outbox rows and audit facts have no public surface; ADR-0384's
-    `convert-keeps-data` obligation on WP-976 proves them.
+    `convert-keeps-data` obligation on WP-976 proves them (maintainer, 2026-11-21).
 15. **Recovery bounds.** RPO is zero for every quorum-acknowledged write. In
     profile B, lag is induced before the fence; the excused range is derived
     by the oracle from the follower frontier observed before the fence, MUST
@@ -155,7 +155,7 @@ holds the catalog, oracle detail, and budget.
     ceilings for this machine shape, not service levels: 60 s automatic
     failover, including promotion validation on the long-running store; 30 s
     switchover pause; 120 s restart; 480 s restore into an empty replacement;
-    45 minutes of upgrade outage, from the writer pause to the first
+    45 minutes of upgrade outage (maintainer, 2026-11-21), from the writer pause to the first
     quorum-acknowledged candidate write.
 16. **Measurement.** Windows report exact maxima from a 1 microsecond to 120 s
     histogram with no overflow bucket; fault-free windows sustain the rates
@@ -182,7 +182,7 @@ holds the catalog, oracle detail, and budget.
     pre-phase prerequisites close; its receipt is always `shake_down`, and a
     seeded ten-minute subset runs in the full battery. The full-catalog
     shake-down runs the pre-phase at full history size and refuses the
-    freeze if it does not fit ADR-0386's pre-measurement deadline. Workload, catalog,
+    freeze unless its time times 1.5 (maintainer, 2026-11-21) fits ADR-0386's pre-measurement deadline. Workload, catalog,
     schedule, thresholds, error table, resource model, and hardware inventory
     are frozen by digest before the qualifying run; an unmet threshold blocks
     the release and is not lowered.
