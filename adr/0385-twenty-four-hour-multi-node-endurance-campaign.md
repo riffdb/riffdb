@@ -6,7 +6,7 @@ tier: guarantee
 date: 2026-11-21
 accepted: null
 acceptance: null
-requires: [ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375, ADR-0386]
+requires: [ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375, ADR-0386, ADR-0387]
 amends: []
 supersedes: []
 requirements: [END-005, END-006, END-007, END-008, REP-004, REP-005, REP-006, REP-011]
@@ -32,11 +32,9 @@ defects found in the week of 2026-11-16 were all in those combinations. On
 2026-11-21 the maintainer decided on a 24-hour multi-node campaign gating
 release 0.3.0. That authorizes this draft, not its acceptance.
 
-This record owns the claims, oracle, classification, and evidence; proposed
-ADR-0386 owns machines, budget, fault mechanisms, and operations. The behaviour
-under test is being built under proposed ADR-0377 to ADR-0384, so each
-scenario names what must land first. `docs/performance/multi-node-endurance.md`
-holds the catalog, oracle detail, and budget.
+ADR-0386 owns machines, budget, faults, and operations. The behaviour under
+test is being built under proposed ADR-0377 to ADR-0384 and ADR-0387, so each
+scenario names what must land first; the design page holds the catalog.
 
 ## Decision
 
@@ -45,24 +43,24 @@ holds the catalog, oracle detail, and budget.
 2. **Phases.** An attempt is an upgrade pre-phase, then profile A for 24
    measured hours on the converted store, then profile B for 3 measured hours,
    on the ADR-0386 machines and inside its budget.
-3. **Profile A.** A primary and three voters, `commit_acknowledgement =
-   "quorum"` with two required followers, `auto_failover = true`, default lease
-   and election timeouts, commit profile `standard`, and a non-voter rotating
-   slot (bootstrap target, restore target, read follower).
-4. **Profile B.** A primary and one follower, local acknowledgement, commit
-   profile `hardened`, for direct-fence and accepted-loss promotion and
-   retirement without a lease tracker; quorum under `hardened` is shake-down
-   only.
+3. **Profile A.** An ADR-0387 control plane with three voters, the primary
+   included, and one learner on the fourth replica (maintainer, 2026-11-21),
+   membership by `riffdb cluster` commands (no static `voters`);
+   `commit_acknowledgement = "quorum"` with one required follower,
+   `auto_failover = true`, default lease and election timeouts, commit profile
+   `standard`, and a rotating learner slot (bootstrap, restore, read follower).
+4. **Profile B.** A primary and one follower, no control plane, local
+   acknowledgement, commit profile `hardened`, for direct-fence and
+   accepted-loss promotion and retirement; quorum under `hardened` is
+   shake-down only.
 5. **Databases and TLS.** Profile A serves the converted TicketDesk store, a
-   saga application, and a projection above the per-source bound of ADR-0384
-   decision 19(a). Links use auto-issued one-day `direct_tls` leaves; one
-   natural renewal per node and about eight retention cycles are sufficient
-   (maintainer, 2026-11-21); nothing is time-compressed.
-6. **Rates.** Correctness under combined faults, not throughput: profile A
-   offers 100 commands/s and 400 reads/s, half the reads on followers, a
-   ten-minute 300 commands/s burst each hour, and at most 32 in flight;
-   profile B a quarter of each. Each profile's steady rate MUST be at most 25
-   percent and its burst 75 percent of the closed-loop capacity a probe
+   saga application, and a projection above ADR-0384 decision 19(a)'s bound,
+   over one-day auto-issued `direct_tls` leaves; one renewal per node and
+   about eight retention cycles suffice (maintainer, 2026-11-21).
+6. **Rates.** Profile A offers 100 commands/s and 400 reads/s, half the reads
+   on followers, a ten-minute 300 commands/s burst each hour, and at most 32 in
+   flight; profile B a quarter of each. Each profile's steady rate MUST be at
+   most 25 percent and its burst 75 percent of the closed-loop capacity a probe
    measures on the candidate, in its commit profile, inside the attempt.
 7. **Workload.** Profile A clients use the candidate's bindings and public
    named operations only, in four languages (Go, TypeScript, and Python
@@ -83,10 +81,12 @@ holds the catalog, oracle detail, and budget.
      writer, consumers included (the outage starts); take a verified backup of
      the primary with the 0.2.5 binary; take the before export, its frontier
      bound to the cut receipt, with no commit between it and the stop; stop
-     every node; dry run; convert; start the primary; take a base backup; empty
-     and bootstrap every follower. `--accept-missing-promotion-receipt` is forbidden. An operator
-     acceptance the projection-successor record requires on the converted
-     store is a declared manifest step, never an override.
+     every node; dry run; convert; start the primary; take a base backup;
+     `riffdb cluster init`; empty and bootstrap every follower and add it by
+     member commands (ADR-0387 decision 14).
+     `--accept-missing-promotion-receipt` is forbidden. An operator acceptance
+     the projection-successor record requires on the converted store is a
+     declared manifest step, never an override.
    - U1, U3, and all of profile A require the projection successor (ADR-0384
      decision 19(a)), because followers bootstrap from a pruned store. WP-978
      removes the online edge first. U2 requires only the candidate's typed
@@ -96,7 +96,8 @@ holds the catalog, oracle detail, and budget.
    each: a recorded observation proving the fault reached its path. An ID
    absent from the run, run without its witness, or skipped because a
    prerequisite package is not closed in `work_packages.yaml` at the receipt's
-   source revision makes the receipt `partial`. Edges no public observation
+   source revision makes the receipt `partial`; every failover, partition,
+   and membership scenario names WP-983 to WP-985. Edges no public observation
    can place (ADR-0380's prepare edges) are recorded as edge-hit counts and
    claim recovery only.
 10. **Release binary only.** No `test-fixtures` build or in-product fault hook;
@@ -108,18 +109,18 @@ holds the catalog, oracle detail, and budget.
     270; the last 90 minutes are fault-free, kill track included.
 12. **History oracle.** Each operation records invoke and return on one
     monotonic clock, worker, language, node, database, key, idempotency key,
-    input digest, result class, and the commit sequence, incarnation,
-    contract version, and token returned (leadership epoch is not public). A
-    typed error is `failed` or `unknown` by a table derived from SPEC. A per-key read returns
-    a bounded tail window and length at one snapshot sequence; full logs are
-    compared from exports at checkpoints. The checker requires: every `ok`
-    write present on every node and in every later default primary read and
-    every read whose token covers it; no `failed` write ever read; an
-    `unknown` write stable once read; every read a prefix of one per-key
-    order; default primary reads linearizable; causal reads containing every
-    write up to their token; `Bounded` and `Available` reads prefixes only;
-    one effect and one stored outcome per idempotency key on every node and
-    incarnation, and a different input refused.
+    input digest, result class, and the commit sequence, incarnation, contract
+    version, and token returned (leadership epoch is not public). A typed error
+    is `failed` or `unknown` by a table derived from SPEC. A per-key read
+    returns a bounded tail window and length at one snapshot sequence; full
+    logs are compared from exports at checkpoints. The checker requires: every
+    `ok` write present on every node and in every later default primary read
+    and every read whose token covers it; no `failed` write ever read; an
+    `unknown` write stable once read; every read a prefix of one per-key order;
+    default primary reads linearizable; causal reads containing every write up
+    to their token; `Bounded` and `Available` reads prefixes only; one effect
+    and one stored outcome per idempotency key on every node and incarnation,
+    and a different input refused.
 13. **Cluster invariants.**
     - One primary: no write is acknowledged under an incarnation after a write
       under a higher one has returned, and a per-second probe write to every
@@ -220,5 +221,4 @@ holds the catalog, oracle detail, and budget.
 
 ## Checks
 
-- Validator self-test, oracle injected-defect tests, and a shake-down subset
-  in the full battery; release-tag verification of the exact artifact.
+- Validator, oracle, and shake-down subset tests in ci-all; the release-tag check.

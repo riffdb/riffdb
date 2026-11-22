@@ -100,7 +100,7 @@ script, for each identifier it owns.
    - A per-link TCP relay severs links and adds delay. A one-direction drop
      on one TLS connection stalls both directions, so the asymmetric scenario
      is a non-transitive partition: the primary loses one voter while that
-     voter still reaches the others.
+     voter still reaches the other voter.
    - A storage stall suspends the replica's data device through device-mapper
      for 20 s, which stalls fsync; a cgroup throttle is not used.
    - A clock step disables time synchronisation on the target first and

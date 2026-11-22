@@ -70,17 +70,25 @@ the purpose is correctness under combined faults, not throughput.
 
 | Slot | Role at start | Placement |
 |---|---|---|
-| a1 | primary: `commit_acknowledgement = "quorum"`, `quorum_ack_followers = 2`, `auto_failover = true`, lease 3000 ms, election timeout 6000 ms (product defaults) | replica machine 1 |
-| a2, a3, a4 | voter followers, all listed in `voters` with endpoints | replica machines 2 to 4 |
-| a5 | rotating slot: fresh bootstrap target, restore target, and between those a registered non-voter read follower | load machine, own disk |
+| a1 | primary and voter: `[server.replication.control_plane]` (ADR-0387), `commit_acknowledgement = "quorum"`, `quorum_ack_followers = 1`, `auto_failover = true`, lease and election timeout at the product defaults | replica machine 1 |
+| a2, a3 | voters, added by `riffdb cluster member add` and `promote` after `riffdb cluster init` on a1 | replica machines 2 and 3 |
+| a4 | non-voting learner: registered, bootstrapped, and added by `riffdb cluster member add`; receives every frame and serves follower reads | replica machine 4 |
+| a5 | rotating slot: fresh bootstrap target, restore target, and between those a registered learner read follower | load machine, own disk |
 
-Three voters, not two: with two voters an election needs both, so any follower
-fault that overlaps a primary fault is declared unavailability rather than a
-failover, and the combinations this campaign exists for could not occur. With
-`N = 3`, `K = 2` satisfies ADR-0366 (`ceil(N/2) <= K <= N`), an election needs
-two votes, and one follower may be down while the primary is killed or a
-cutover is proposed. Roles move during the run. The rotating slot never votes
-and is never counted toward the quorum, so sharing the load machine costs it
+Three voters plus one learner (maintainer, 2026-11-21). Under ADR-0387 the
+voters include the primary, asynchronous followers are learners, automatic
+failover needs a control plane and quorum acknowledgement, and membership
+changes only by `riffdb cluster member` commands: there is no static `voters`
+setting, and a configured one is refused. With `N = 3` voters, `K = 1` is
+inside ADR-0387 decision 8's range (`ceil(N/2) - 1` to `N - 1`): a write needs
+the primary and one voter, an election needs two of three votes, and one voter
+may be down while writes continue. A voter fault that overlaps a primary
+fault is unavailability until a voter returns, which the oracle accepts only
+as typed unavailability, never as loss. Four voters would tolerate no more
+faults (a majority of four is three) and would leave the learner path
+untested; the learner is the standing replacement in the membership
+scenarios (P3, P4). Roles move during the run. Learners never vote and are
+never counted toward the quorum, so sharing the load machine costs a5
 latency fidelity only.
 
 Profile A serves three named databases, each replicated:
@@ -100,11 +108,12 @@ Commit profile: `standard` (group commit), the production default.
 **Profile B, secondary (3 measured hours, after profile A).** Two replica
 machines are deleted when profile A ends; the other two are reused with fresh
 stores beside the load machine: primary and one follower,
-`commit_acknowledgement = "local"`, no voters, no automatic failover, commit
-profile `hardened`. It is needed because three code paths are unreachable in
-profile A: direct-fence promotion without voters (ADR-0380 decision 13),
-accepted-loss promotion with a non-zero recorded RPO, and follower retirement
-without a lease tracker (ADR-0377 decision 9). It also carries the `hardened`
+`commit_acknowledgement = "local"`, no control plane, no automatic failover,
+commit profile `hardened`. It is needed because three code paths are
+unreachable in profile A: direct-fence promotion without a control plane
+(ADR-0380 decision 13, kept for non-control deployments by ADR-0387 decision
+12), accepted-loss promotion with a non-zero recorded RPO, and follower
+retirement outside a control plane (ADR-0377 decision 9). It also carries the `hardened`
 profile on real disks.
 
 **Hardened under quorum.** Covered by the shake-down, which runs the profile A
@@ -224,9 +233,8 @@ Rejected alternatives, with their machine-hours: eight 8-vCPU machines running
 both profiles for 24 hours (208); profile B as extra processes on two of
 profile A's machines (130; A and B would share CPU, kernel, and machine-wide
 faults, so a red verdict could not be attributed); three 2-vCPU replicas with
-two voters and a 4-vCPU load machine (122; a follower fault during a primary
-fault becomes unavailability, and CPU starvation makes elections and every
-timing bound unreliable).
+a 4-vCPU load machine (122; no learner remains for the membership scenarios,
+and CPU starvation makes elections and every timing bound unreliable).
 
 What these machine sizes change in the claims:
 
@@ -311,7 +319,7 @@ acknowledgements 8/s. Half of the reads go to followers.
 - **Hosted MCP.** Eight concurrent hosted sessions per capability across three
   capabilities, reconnecting at the 900-second session lifetime.
 - **Follower reads.** `Causal` reads with tokens from the writing client,
-  `Bounded`, and `Available`, on voters and on the non-voter.
+  `Bounded`, and `Available`, on voters and on the learners.
 
 ## Upgrade pre-phase
 
@@ -349,10 +357,12 @@ before the freeze, and the campaign does not run "every declared edge".
    floor, then the before snapshot through the export surfaces of step 5; its
    frontier is recorded and must equal the frontier the cut receipt names, so
    no commit may land between the before export and the stop. (d) Stop every
-   node and install the candidate everywhere. (e) Run the conversion's dry run, then
-   the conversion, on the primary. (f) Start the primary and take a new base
-   backup. (g) Empty every follower's and every fenced node's data directory
-   and bootstrap it. The flag `--accept-missing-promotion-receipt` is
+   node and install the candidate everywhere. (e) Run the conversion's dry
+   run, then the conversion, on the primary. (f) Start the primary and take a new base
+   backup, then run `riffdb cluster init` on it. (g) Empty every follower's
+   and every fenced node's data directory, bootstrap it, and add a2 and a3 as
+   voters (learner, then voter once caught up) and a4 as a learner by
+   `riffdb cluster member` commands (ADR-0387 decision 14). The flag `--accept-missing-promotion-receipt` is
    forbidden; its use fails the attempt. If the accepted projection-successor
    record requires an operator acceptance on the converted store (for a
    projection over a pruned range), it is a declared manifest step executed
@@ -394,7 +404,7 @@ wait for.
 
 | Id | Scenario | Witness | Requires |
 |---|---|---|---|
-| U1 | The pre-phase procedure on the historied store, within its outage bound | the cut completion reported by the conversion and the first quorum-acknowledged write | WP-956, WP-965 to WP-970, WP-976 to WP-979, projection successor |
+| U1 | The pre-phase procedure on the historied store, within its outage bound | the cut completion reported by the conversion and the first quorum-acknowledged write | WP-956, WP-965 to WP-970, WP-976 to WP-979, WP-983, WP-984, projection successor |
 | U2 | A 0.2.5 node pointed at the converted primary is refused typed; no corruption on either side and no service to the 0.2.5 node | the typed refusal recorded on the candidate | WP-970 |
 | U3 | The converted store includes the 0.2.5 promotion and retired follower and passes the conversion oracle without the override flag | the conversion oracle with only declared deltas | WP-956, WP-965 to WP-970, WP-976 to WP-979, projection successor |
 
@@ -448,15 +458,18 @@ its `depends_on` when it is registered.
 "Requires" names what must have landed before a scenario can pass. "now" means
 it can be built and pass on the current tree. "Projection successor" means the
 ADR-0384 decision 19(a) projection packages, once registered, which replace
-WP-961 to WP-964.
+WP-961 to WP-964. "Control plane" means WP-983 to WP-985 (ADR-0387): every
+scenario that fails over, partitions, kills or restarts the primary, switches
+over, or changes membership needs it, and a receipt run before they close is
+`partial`.
 
 ### Retention
 
 | Id | Scenario | Witness | Requires |
 |---|---|---|---|
-| R1 | Online prune replicates, then the primary is killed and a voter is elected; the promoted node serves, prunes again, and restarts | retention watermark advanced on every node before the kill; new incarnation | projection successor, WP-952 |
-| R2 | Online prune replicates, then a voter is restarted and must validate and rejoin | the voter's applied frontier resumes past the watermark | projection successor |
-| R3 | Online prune, then a5 bootstraps empty from the pruned primary and serves follower reads | a5 bootstrap completion; a follower read served | projection successor |
+| R1 | Online prune replicates, then the primary is killed and a voter is elected; the promoted node serves, prunes again, and restarts | retention watermark advanced on every node before the kill; new incarnation | projection successor, WP-952, control plane |
+| R2 | Online prune replicates, then a voter is restarted and must validate and rejoin | the voter's applied frontier resumes past the watermark | projection successor, control plane |
+| R3 | Online prune, then a5 bootstraps empty from the pruned primary and serves follower reads | a5 bootstrap completion; a follower read served | projection successor, control plane |
 | R4 | A follower is held behind its hold budget during a burst; prune never passes its acknowledged frontier and health degrades typed first | typed hold health on the primary | now |
 | R5 | `wide`: prune is held with a typed reason naming the projection; nothing is pruned | the typed hold naming the projection | projection successor |
 
@@ -465,12 +478,12 @@ WP-961 to WP-964.
 | Id | Scenario | Witness | Requires |
 |---|---|---|---|
 | M1 | Two-phase cutover of `desk` and `orders` started together; activation only after `K + 1` members are prepared | migration status showing prepared members before activation | WP-953, WP-958, WP-959 |
-| M2 | Primary killed while `Proposed`, and in another lap after `Activating` is durable | migration status phase observed before the kill | WP-953, WP-958, WP-959 |
-| M3 | A voter killed during the prepare phases; recovery invariants only, with the phase observed at each kill recorded as an edge-hit count (exact prepare edges stay in ADR-0380's process-cut tests) | the recorded phase per kill | WP-959 |
-| M4 | Two voters partitioned during the proposal; the proposal is withdrawn at its deadline, writes resume on the predecessor, the retry succeeds | the withdrawal status and the successful retry | WP-958 |
-| M5 | Migration on a node that was promoted earlier in the run, live and again after its restart | the node's promotion incarnation at the migration's start | WP-952 |
+| M2 | Primary killed while `Proposed`, and in another lap after `Activating` is durable | migration status phase observed before the kill | WP-953, WP-958, WP-959, control plane |
+| M3 | A voter killed during the prepare phases; recovery invariants only, with the phase observed at each kill recorded as an edge-hit count (exact prepare edges stay in ADR-0380's process-cut tests) | the recorded phase per kill | WP-959, control plane |
+| M4 | Both voters partitioned from the primary during the proposal; the primary self-fences at lease expiry, a voter is elected, the proposal is withdrawn at its deadline, writes resume on the predecessor contract, and the retry succeeds after the heal | the withdrawal status and the successful retry | WP-958, control plane |
+| M5 | Migration on a node that was promoted earlier in the run, live and again after its restart | the node's promotion incarnation at the migration's start | WP-952, control plane |
 | M6 | A successor changing a role and a row policy with `acknowledge`; the same successor without acknowledgement is refused | the typed refusal | WP-950 |
-| M7 | Automatic failover onto a voter holding a prepared cutover; a target that has not prepared it is refused without the explicit loss acceptance | the prepared marker reported before the failover; the typed refusal | WP-959 |
+| M7 | Automatic failover onto a voter holding a prepared cutover; an operator promotion of a target that has not prepared it is refused typed (no loss acceptance exists under quorum acknowledgement, ADR-0387 decision 12) | the prepared marker reported before the failover; the typed refusal | WP-959, control plane |
 | M8 | Pause, resume, and abort of a running migration under load, each racing a restart | migration status after each restart | WP-950 |
 | M9 | Offline contract apply: no request is admitted until `K` members hold the cutover | refused requests until the status shows `K` members | WP-955 |
 
@@ -478,12 +491,12 @@ WP-961 to WP-964.
 
 | Id | Scenario | Witness | Requires |
 |---|---|---|---|
-| P1 | Lossless switchover under load; the former primary reattaches by delta | switchover receipt; reattached frontier | now |
+| P1 | Lossless switchover under load; the former primary reattaches by delta | switchover receipt; reattached frontier | control plane |
 | P2 | Profile B: lag induced on the link, then fence and accepted-loss promotion with writes in flight; the oracle derives the lost range from the follower frontier observed before the fence, it is non-zero, and the receipt's RPO equals it | the pre-fence follower frontier and the promotion receipt | now |
-| P3 | Retire a live voter under write load, then register a replacement | the retirement receipt | WP-950 |
-| P4 | Kill a voter, wait three lease periods, retire it | the retirement receipt | WP-950 |
-| P5 | Failover of a node that was itself promoted earlier, then restart; no promotion validation walk on the second start | startup reports no validation walk | WP-952 |
-| P6 | The fenced former primary is re-bootstrapped and rejoins as a voter | its bootstrap completion | now |
+| P3 | Replace a live voter with the learner under write load by one joint membership change, then retire the removed member's registration and re-add it as the learner | the membership change and the retirement receipt | WP-950, control plane |
+| P4 | Kill a voter; writes continue on the remaining majority; the operator replaces it with the learner by one joint change and retires the dead member's registration after its removal | the membership change and the retirement receipt | WP-950, control plane |
+| P5 | Failover of a node that was itself promoted earlier, then restart; no promotion validation walk on the second start | startup reports no validation walk | WP-952, control plane |
+| P6 | The deposed former primary, beyond the designation anchor, is refused as `history_diverged`, keeps its data, and rejoins by `riffdb follower rebootstrap` as a learner, then a voter | the typed refusal, the rebootstrap receipt, and the membership change | control plane |
 
 ### Sagas
 
@@ -496,7 +509,7 @@ fault rather than running alone.
 | S2 | Resume with a narrowed capability succeeds; with a wider one is denied | migration family, minute 100 | the typed denial | WP-950 |
 | S3 | Compensation runs after the starting capability expired | network family, during N6 | the capability's expiry observed | WP-954 |
 | S4 | A compensation that cannot proceed parks; operator abandon records the uncompensated steps | backup family, minute 200 | the abandon record | WP-954 |
-| S5 | The executor is superseded mid-step by a failover; the step commits once | promotion family, during the automatic failover | the step's single commit across incarnations | WP-951 |
+| S5 | The executor is superseded mid-step by a failover; the step commits once | promotion family, during the automatic failover | the step's single commit across incarnations | WP-951, control plane |
 | S6 | A capability named in the reserved saga namespace is refused | retention family, minute 10 | the typed refusal | WP-951 |
 
 ### Clients and consumers
@@ -505,9 +518,9 @@ fault rather than running alone.
 |---|---|---|---|---|
 | C1 | The TLS-severing relay cuts a dedicated client connection after the request has passed and the response is drained; each of the four languages recovers the stored outcome by the same-key lookup | migration family, minute 120 | at least one recovered stored outcome per language | WP-957 (ADR-0382 shared same-key lookup) |
 | C2 | Same idempotency key with different input is refused typed; no second effect | retention family, minute 30 | the typed refusal | now |
-| C3 | Sever as in C1, then kill the primary before the lookup; recovery completes on the promoted node or reports `OutcomeUnknown`, and the oracle resolves it | promotion family, with the automatic failover | the lookup result on the promoted node | WP-957 (ADR-0382 shared same-key lookup) |
-| C4 | A causal token or cursor from a previous incarnation is refused after a failover and still honoured after a switchover | promotion family, after P1 and the failover | the typed refusal and the honoured read | now |
-| C5 | A consumer is killed after its command and before its acknowledgement while the primary fails over; redelivery replays the stored outcome | promotion family, with the automatic failover | the redelivery and its replayed outcome | now |
+| C3 | Sever as in C1, then kill the primary before the lookup; recovery completes on the promoted node or reports `OutcomeUnknown`, and the oracle resolves it | promotion family, with the automatic failover | the lookup result on the promoted node | WP-957 (ADR-0382 shared same-key lookup), control plane |
+| C4 | A causal token or cursor from a previous incarnation is refused after a failover and still honoured after a switchover | promotion family, after P1 and the failover | the typed refusal and the honoured read | control plane |
+| C5 | A consumer is killed after its command and before its acknowledgement while the primary fails over; redelivery replays the stored outcome | promotion family, with the automatic failover | the redelivery and its replayed outcome | control plane |
 
 ### Hosted MCP
 
@@ -516,7 +529,7 @@ fault rather than running alone.
 | H1 | A session exceeds its rate bucket and receives the typed limit; others are unaffected | network family, minute 250 | the typed limit | now |
 | H2 | Five wrong credentials terminate one session; authenticated activity resets the count | backup family, minute 210 | the termination | WP-950 |
 | H3 | Idle expiry, lifetime expiry, and explicit delete each end a session | whole lap, lifetime-driven | each end observed | now |
-| H4 | Sessions on a killed primary fail typed and are re-established on the promoted node | promotion family, with the automatic failover | re-established sessions | now |
+| H4 | Sessions on a killed primary fail typed and are re-established on the promoted node | promotion family, with the automatic failover | re-established sessions | control plane |
 
 ### Backup and restore
 
@@ -540,29 +553,30 @@ fault rather than running alone.
 
 | Id | Scenario | Witness | Requires |
 |---|---|---|---|
-| N1 | Primary isolated from every voter: it self-fences at lease expiry, a voter is elected, the partition heals | the old primary's fenced status; a new incarnation | now |
-| N2 | One voter isolated and healed; it resumes from its acknowledged sequence | its frontier stall and resume | now |
-| N3 | Non-transitive partition: the primary loses one voter while that voter still reaches the other voters; writes continue on the remaining quorum, the cut voter's election attempts are refused, and no incarnation changes | no new incarnation; the voter's lag and resume | now |
+| N1 | Primary isolated from every voter: it self-fences at lease expiry, a voter is elected, the partition heals | the old primary's fenced status; a new incarnation | control plane |
+| N2 | One voter isolated and healed; it resumes from its acknowledged sequence | its frontier stall and resume | control plane |
+| N3 | Non-transitive partition: the primary loses one voter while that voter still reaches the other voter; writes continue on the remaining quorum, the cut voter's election attempts are refused, and no incarnation changes | no new incarnation; the voter's lag and resume | control plane |
 | N4 | The primary's data device is suspended for 20 seconds | a client-observed write stall of at least 15 seconds on the primary | now |
 | N5 | One voter's data device is suspended for 20 seconds | that voter's applied frontier stalls at least 15 seconds | now |
 | N6 | Time synchronisation is disabled on one node, its wall clock is stepped forward and back by ten minutes, then synchronisation is restored; leases, which are monotonic, are unaffected, and a capability built to expire inside the step answers typed expiry | no election during the step; the typed expiry | now |
 | N7 | 200 ms of added delay on one replication link during a burst | the link's lag rising and draining | now |
+| N8 | The primary's process is stopped for twice the lease, then resumed: a voter is elected, the resumed node admits no write and releases no result after its lease ended, and it re-attaches or is refused `history_diverged` | the new designation before the resume; no acknowledged write from the old primary after its lease | control plane |
 
 A one-direction drop on a single TLS connection is not used: replication
 acknowledgements and flow control share the connection with the frames, so an
-L4 relay dropping one direction stalls both, and with `K = 2` of three voters
-one follower's missing acknowledgements would not produce `OutcomeUnknown`
-anyway. Certificate behavior under the clock step is recorded, not claimed.
+L4 relay dropping one direction stalls both, and with `K = 1` of two follower
+voters one follower's missing acknowledgements would not produce
+`OutcomeUnknown` anyway. Certificate behavior under the clock step is recorded, not claimed.
 
 ### Process kills
 
 | Id | Scenario | Witness | Requires |
 |---|---|---|---|
-| K1 | Seeded random `SIGKILL` of any node, about every 30 minutes | the kill and the node's readiness after restart | now |
-| K2 | `SIGKILL` at edges observed through public status: checkpoint, journal recycle, bootstrap stage, migration phase | the status observed at the kill | now |
-| K3 | Graceful rolling restart of every node | each node's readiness | now |
+| K1 | Seeded random `SIGKILL` of any node, about every 30 minutes | the kill and the node's readiness after restart | control plane |
+| K2 | `SIGKILL` at edges observed through public status: checkpoint, journal recycle, bootstrap stage, migration phase | the status observed at the kill | control plane |
+| K3 | Graceful rolling restart of every node | each node's readiness | control plane |
 
-Fifty-six scenarios; 25 are marked "now". Failpoints are compiled only into
+Fifty-seven scenarios; 14 are marked "now". Failpoints are compiled only into
 `test-fixtures` builds, so the qualifying run, which uses the release
 artifact, places kills by observing public status and files. Exact crash
 tables stay in the repository's process-cut tests.
@@ -751,7 +765,8 @@ Wording added to SPEC in the acceptance commit:
   another artifact, and every non-qualifying class.
 - `END-013`: The campaign MUST convert a historied 0.2.5 cluster by the one
   supported offline procedure, then run the converted store for 24 hours as a
-  quorum-acknowledged primary with three voters and automatic failover, then
+  quorum-acknowledged primary with three voters and one learner under an
+  ADR-0387 control plane and automatic failover, then
   a local-acknowledgement pair under the hardened profile, every replica on
   its own machine and disk, under a closed manifest and inside its declared
   machine budget. Acceptance: the validator rejects a different topology,
@@ -830,9 +845,9 @@ a topology description as data (slots, placement, disks, links), so the
 shake-down and the qualifying run execute the same code with a different
 description: here every node is a container, every link passes through the
 relay, and partitions and delay are injected there. Until every U1
-prerequisite closes (WP-956, WP-965 to WP-970, WP-976 to WP-979, and the
-projection successor), the shake-down skips the pre-phase and starts on a
-fresh candidate store, listing U1 to U3 as skipped; afterwards it runs the
+prerequisite closes (WP-956, WP-965 to WP-970, WP-976 to WP-979, WP-983,
+WP-984, and the projection successor), the shake-down skips the pre-phase
+and starts on a fresh candidate store, listing U1 to U3 as skipped; afterwards it runs the
 pre-phase on a small 0.2.5 history. Rates are a tenth of the campaign's,
 except in WP-975's full-catalog run, whose pre-phase runs at campaign rates
 and the manifest's operation count for the freeze-fit check. This is sound
