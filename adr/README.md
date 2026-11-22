@@ -422,6 +422,7 @@ record with no front matter.
 | [0387](0387-raft-control-plane-for-leadership-membership-and-fencing.md) | Raft Control Plane For Leadership Membership And Fencing | Proposed | guarantee |
 | [0388](0388-operator-aborted-migration-failure-class.md) | Operator Aborted Migration Failure Class | Proposed | surface |
 | [0389](0389-lock-free-maintenance-status-reads-and-narrowed-maintenance-custody.md) | Lock-Free Maintenance Status Reads and Narrowed Maintenance Custody | Proposed | guarantee |
+| [0390](0390-query-deadline-propagation-and-routed-replica-budget.md) | Query Deadline Propagation And Routed Replica Budget | Proposed | surface |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
