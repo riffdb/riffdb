@@ -90,9 +90,12 @@ script, for each identifier it owns.
    Resource names are never committed: evidence uses slot names. The cloud
    topology file, which maps slots to resources and carries zone and
    addresses, is operator-local and never committed; only the local
-   container topology is a committed fixture. WP-971 adds a `.gitignore`
-   pattern for the operator-local file name and a validator check, run in the
-   full battery, that rejects any committed topology of the cloud kind.
+   container topology is a committed fixture
+   (`multi-node-topology-local-v1.json`). The operator-local file is named
+   `multi-node-topology-cloud-v<N>.json`, and the root `.gitignore` carries
+   the pattern `multi-node-topology-cloud*.json`; WP-971's validator check,
+   run in the full battery, rejects any committed topology of the cloud kind
+   whatever its name.
 7. **Fault mechanisms, orchestrator-only.**
    - A per-link TCP relay severs links and adds delay. A one-direction drop
      on one TLS connection stalls both directions, so the asymmetric scenario

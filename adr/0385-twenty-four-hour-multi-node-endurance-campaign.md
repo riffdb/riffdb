@@ -71,13 +71,13 @@ holds the catalog, oracle detail, and budget.
    projection, a columnar view, vectors and ANN queries (WP-973), hosted MCP,
    and follower reads at every consistency policy.
 8. **Upgrade pre-phase.**
-   - The published 0.2.5 artifact (pinned SHA-256 and its published checksums,
-     never built from the tag) runs under local acknowledgement, driven by a
-     Rust client and TicketDesk contract built from the v0.2.5 tag, in the
-     manifest's fixed order: a promotion, re-bootstrap of the fenced node, a
-     retirement, then the online prune and journal recycle last, with no
-     follower restart after the prune (ADR-0383's probe found restart,
-     promotion, and bootstrap fail after a replicated prune).
+   - `riffdbd` 0.2.5, from the verified release bundle and pinned by digest
+     (the signed installer installs only the CLI), runs under local
+     acknowledgement, driven by a Rust client and TicketDesk contract built
+     from the v0.2.5 tag, in the manifest's fixed order: a promotion,
+     re-bootstrap of the fenced node, a retirement, then the online prune and
+     journal recycle last, with no follower restart after the prune (ADR-0383's
+     probe: restart, promotion, and bootstrap fail after it).
    - Then the procedure of the accepted record governing 0.2.5 to 0.3.0 (today
      proposed ADR-0384 decision 18): retire followers; pause every 0.2.5
      writer, consumers included (the outage starts); take a verified backup of

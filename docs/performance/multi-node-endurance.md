@@ -148,10 +148,14 @@ names are never committed, because on most platforms an instance name is
 also its hostname: evidence uses slot names (a1 to a5) only. The cloud
 topology file, which maps slots to resources and carries the zone and
 addresses, is operator-local and is never committed. The local container
-topology is the only topology description committed as a fixture. WP-971
-adds a `.gitignore` pattern for the operator-local file name and a validator
-check, run in the full battery, that rejects any committed topology of the
-cloud kind or one carrying a zone, address, or resource name.
+topology, `fixtures/endurance/multi-node-topology-local-v1.json`, is the only
+topology description committed as a fixture. The operator-local file is named
+`multi-node-topology-cloud-v<N>.json` and kept in the harness's operator-local
+state directory outside the repository; the root `.gitignore` carries the
+pattern `multi-node-topology-cloud*.json` (no leading slash, so it matches at
+any depth) as a second guard. WP-971's validator check, run in the full
+battery, rejects any committed topology of the cloud kind or one carrying a
+zone, address, or resource name, whatever its file name.
 
 ### Budget and teardown
 
@@ -317,12 +321,13 @@ the accepted text differs. No other upgrade path is exercised: the
 release-pairs fixture's `online_epoch_upgrade` edge is removed by WP-978
 before the freeze, and the campaign does not run "every declared edge".
 
-1. **Source artifact.** The published 0.2.5 artifact, never built from the
-   tag. The frozen manifest pins the artifact's SHA-256 and each binary's
-   SHA-256; setup checks them and the checksums published with 0.2.5, and
-   refuses on any mismatch. The 0.2.5 installer verifies no signature
-   (signature verification arrived later), so a detached signature is
-   verified only if one is published for 0.2.5; the receipt records which.
+1. **Source artifact.** `riffdbd` 0.2.5 comes from the published, verified
+   0.2.5 release bundle, never built from the tag. The 0.2.5 signed installer
+   installs only the `riffdb` CLI, so it cannot supply the server. The frozen
+   manifest pins the bundle's SHA-256 and each binary's SHA-256, `riffdbd`
+   included; setup checks them and the checksums published with the bundle,
+   and refuses on any mismatch. The receipt records the digests and how the
+   bundle was verified.
 2. **0.2.5 history, in a fixed order.** a1 to a4 run 0.2.5 under local
    acknowledgement and manual promotion, driven by a Rust client and the
    TicketDesk contract built from the v0.2.5 tag (a client, not the server
