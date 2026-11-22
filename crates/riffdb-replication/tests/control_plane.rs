@@ -43,7 +43,11 @@ fn node() -> Node {
     let root = PathBuf::from(dir.path()).canonicalize().unwrap();
     let (owner, _) =
         RedbMaintenanceStorage::open(root.join("database.redb"), root.join("backups")).unwrap();
-    let store = Arc::new(owner.create_control_store(cluster()).unwrap());
+    let store = Arc::new(
+        owner
+            .create_control_store(node_entropy(), cluster())
+            .unwrap(),
+    );
     Node {
         _dir: dir,
         owner,
@@ -420,4 +424,13 @@ async fn a_control_store_failure_closes_admission_without_aborting() {
         Err(AdmissionRefusal::Closed)
     );
     plane.shutdown().await;
+}
+
+/// Test-supplied node entropy; the production caller samples the OS source.
+fn node_entropy() -> riffdb_storage_api::control_store::ControlNodeEntropyV1 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    riffdb_storage_api::control_store::ControlNodeEntropyV1::from_bytes(
+        NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes(),
+    )
 }

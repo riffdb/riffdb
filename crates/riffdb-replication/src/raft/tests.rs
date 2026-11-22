@@ -113,7 +113,12 @@ async fn a_slow_append_leaves_the_core_serving_other_messages() {
         RedbMaintenanceStorage::open(root.join("database.redb"), root.join("backups")).unwrap();
     let cluster = ControlClusterIdV1::new([0x71; 16]).unwrap();
     let store = Arc::new(SlowAppends {
-        inner: owner.create_control_store(cluster).unwrap(),
+        inner: owner
+            .create_control_store(
+                riffdb_storage_api::control_store::ControlNodeEntropyV1::from_bytes([7; 8]),
+                cluster,
+            )
+            .unwrap(),
         slow: AtomicBool::new(false),
         delay: config.heartbeat_interval * 3,
         entered: tokio::sync::Notify::new(),

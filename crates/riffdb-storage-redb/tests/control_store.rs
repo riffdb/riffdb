@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use riffdb_storage_api::StorageErrorKind;
 use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlEntryPayloadV1, ControlLogEntryV1, ControlLogIdV1,
-    ControlLogStateV1, ControlSnapshotV1, ControlStateMachineV1, ControlStorePort, ControlVoteV1,
-    MAX_CONTROL_BATCH_ENTRIES_V1,
+    ControlLogStateV1, ControlNodeEntropyV1, ControlSnapshotV1, ControlStateMachineV1,
+    ControlStorePort, ControlVoteV1, MAX_CONTROL_BATCH_ENTRIES_V1,
 };
 use riffdb_storage_redb::{RedbMaintenanceStorage, control_store_path};
 
@@ -62,20 +62,42 @@ fn blank(term: u64, index: u64) -> ControlLogEntryV1 {
     }
 }
 
+/// The node id is exactly the entropy the caller supplies: the storage crate
+/// samples none (ADR-0018). Distinct supplied ids record distinct ids, and
+/// both survive a reopen.
 #[test]
-fn the_control_store_is_a_separate_file_minted_with_a_random_node_id() {
+fn the_control_store_is_a_separate_file_recording_the_supplied_node_id() {
     let first = TestRoot::new("identity-a");
     let second = TestRoot::new("identity-b");
-    let a = first
-        .owner()
-        .create_control_store(cluster())
+    let entropy_a =
+        ControlNodeEntropyV1::from_bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+    let entropy_b =
+        ControlNodeEntropyV1::from_bytes([0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    let owner_a = first.owner();
+    let a = owner_a
+        .create_control_store(entropy_a, cluster())
         .expect("create");
     let b = second
         .owner()
-        .create_control_store(cluster())
+        .create_control_store(entropy_b, cluster())
         .expect("create");
+    assert_eq!(Some(a.identity().node_id), entropy_a.node_id());
+    assert_eq!(Some(b.identity().node_id), entropy_b.node_id());
     assert_ne!(a.identity().node_id, b.identity().node_id);
     assert_eq!(a.identity().cluster_id, cluster());
+    drop(a);
+    assert_eq!(
+        Some(
+            owner_a
+                .open_control_store()
+                .expect("reopen")
+                .identity()
+                .node_id
+        ),
+        entropy_a.node_id(),
+        "the supplied id is the durable identity"
+    );
+    drop(owner_a);
     let path = control_store_path(&first.database());
     assert!(path.is_file(), "the control store is its own file");
     assert!(
@@ -92,11 +114,16 @@ fn the_control_store_is_a_separate_file_minted_with_a_random_node_id() {
 fn the_exclusive_maintenance_owner_covers_the_control_store() {
     let root = TestRoot::new("owner");
     let owner = root.owner();
-    let store = owner.create_control_store(cluster()).expect("create");
+    let store = owner
+        .create_control_store(node_entropy(), cluster())
+        .expect("create");
     let identity = store.identity();
     // A second store is never created over the first.
     assert_eq!(
-        owner.create_control_store(cluster()).unwrap_err().kind(),
+        owner
+            .create_control_store(node_entropy(), cluster())
+            .unwrap_err()
+            .kind(),
         StorageErrorKind::RequestConflict
     );
     // While the owner is held, restore, bootstrap and every other
@@ -132,6 +159,29 @@ fn the_exclusive_maintenance_owner_covers_the_control_store() {
     assert_eq!(store.read_vote().unwrap(), Some(vote));
 }
 
+/// All-zero entropy denotes no node id: creation is refused with a typed
+/// error before any file, final or staging, is written.
+#[test]
+fn all_zero_node_entropy_is_refused_before_any_file_is_written() {
+    let root = TestRoot::new("zero-entropy");
+    let owner = root.owner();
+    let error = owner
+        .create_control_store(ControlNodeEntropyV1::from_bytes([0; 8]), cluster())
+        .unwrap_err();
+    assert_eq!(error.kind(), StorageErrorKind::InvariantViolation);
+    let path = control_store_path(&root.database());
+    assert!(!path.exists(), "no store is published");
+    let mut staging = path.into_os_string();
+    staging.push(".creating");
+    assert!(!PathBuf::from(staging).exists(), "no staging file is left");
+    // A valid id then creates normally.
+    let entropy = ControlNodeEntropyV1::from_bytes([1, 0, 0, 0, 0, 0, 0, 0]);
+    let store = owner
+        .create_control_store(entropy, cluster())
+        .expect("create");
+    assert_eq!(Some(store.identity().node_id), entropy.node_id());
+}
+
 #[test]
 fn a_missing_control_store_is_refused_not_created() {
     let root = TestRoot::new("missing");
@@ -147,7 +197,9 @@ fn a_missing_control_store_is_refused_not_created() {
 fn log_snapshot_and_state_survive_reopen_and_stay_bounded() {
     let root = TestRoot::new("log");
     let owner = root.owner();
-    let store = owner.create_control_store(cluster()).expect("create");
+    let store = owner
+        .create_control_store(node_entropy(), cluster())
+        .expect("create");
     assert_eq!(
         store.append(&[blank(1, 3)]).unwrap_err().kind(),
         StorageErrorKind::InvariantViolation,
@@ -233,4 +285,13 @@ fn log_snapshot_and_state_survive_reopen_and_stay_bounded() {
     store.install_snapshot(&installed).expect("install");
     assert_eq!(store.read_state_machine().unwrap(), later);
     assert_eq!(store.read_snapshot().unwrap(), Some(installed));
+}
+
+/// Test-supplied node entropy; the production caller samples the OS source.
+fn node_entropy() -> riffdb_storage_api::control_store::ControlNodeEntropyV1 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    riffdb_storage_api::control_store::ControlNodeEntropyV1::from_bytes(
+        NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes(),
+    )
 }

@@ -69,7 +69,7 @@ mod control_store;
 pub use control_store::arm_control_store_create_kill;
 pub use control_store::{
     CONTROL_STORE_SUFFIX, ControlDurabilityBoundary, ControlKillPhase, ControlKillPoint,
-    RedbControlStore, control_store_path, mint_control_cluster_id,
+    RedbControlStore, control_store_path,
 };
 mod composite_view;
 mod consumer;

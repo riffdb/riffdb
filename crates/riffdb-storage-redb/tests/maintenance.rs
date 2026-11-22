@@ -308,7 +308,10 @@ fn named_backups_never_carry_the_control_store() {
     let (mut storage, _) =
         RedbMaintenanceStorage::open(&database, &backup_root).expect("maintenance storage");
     let control = storage
-        .create_control_store(ControlClusterIdV1::new([9; 16]).unwrap())
+        .create_control_store(
+            riffdb_storage_api::control_store::ControlNodeEntropyV1::from_bytes([5; 8]),
+            ControlClusterIdV1::new([9; 16]).unwrap(),
+        )
         .expect("control store");
     control
         .save_vote(&ControlVoteV1 {

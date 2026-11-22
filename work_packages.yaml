@@ -38256,7 +38256,7 @@ work_packages:
     status: complete
     completed_at: '2026-11-22'
     requirements_satisfied: [REP-001, CPC-001, CPC-002, CPC-003]
-    evidence: ./scripts/acceptance --wp WP-981 and the plan's 28-crate nextest set (17 of 19 steps pass; nextest runs 7174 tests and 7173 pass, the failure being zero_downtime_evolution, which needs the TypeScript runtime npm install, and check-generated fails only its Node 26 query-client step);
+    evidence: ./scripts/acceptance --wp WP-981 and the plan's 28-crate nextest set (17 of 19 steps pass; nextest runs 7175 tests and 7174 pass, the failure being zero_downtime_evolution, which needs the TypeScript runtime npm install, and check-generated fails only its Node 26 query-client step);
       ./scripts/check-consensus-confinement and --self-test. CPC-002 is tagged in
       crates/riffdb-storage-api/tests/control_store.rs and
       crates/riffdb-replication/tests/control_plane.rs; CPC-003 in
@@ -38288,11 +38288,12 @@ work_packages:
       `create_control_store` and `open_control_store`; every store operation re-checks a
       custody token that the owner revokes, under a write lock, before it releases the lock,
       so an operation either completes under the owner or is refused.
-    - Node and cluster ids are 64 and 128 random bits read from /dev/urandom, with no new
-      dependency. Review finding D7 asked for getrandom =0.3.4 instead, but accepted
-      ADR-0018 fixes the direct getrandom owners at riffdb-auth, riffdb-client-rust and
-      riffdb-server, names every storage crate as a non-owner and requires renewed human
-      dependency review for any other owner, so that change awaits a human decision.
+    - The storage crates hold no entropy source. ADR-0018 fixes the direct getrandom owners
+      at riffdb-auth, riffdb-client-rust and riffdb-server, so, by its consumer-owned port,
+      `create_control_store` takes a typed `ControlNodeEntropyV1` (64 bits) from its caller
+      along with the cluster id, refuses all-zero entropy with a typed InvariantViolation
+      before any file is written, and records exactly the denoted node id. The earlier
+      /dev/urandom reader and `mint_control_cluster_id` are removed; tests supply the bytes.
     - The admission authority cell and the vote cell are `riffdb-commit` types. A cell has one
       writer for life, an `AuthorityWriter` claimed once through `try_claim_writer`, not
       Clone, closing the cell when dropped; a second start on the same cells is refused with
@@ -38330,15 +38331,17 @@ work_packages:
       step (Node 26 rejects the TypeScript `as const` it syntax-checks); every artifact this
       package touches is current. The lease clock is process-monotonic rather than
       CLOCK_BOOTTIME, and the close latch before a transfer or a vote is WP-983's. There is
-      no transport, so the plane is one voter (WP-982). The node id's entropy source (review
-      D7) is open pending the ADR-0018 dependency review.
+      no transport, so the plane is one voter (WP-982). No production caller creates a
+      control store yet, so no production entropy is sampled (WP-983).
     follow_ups:
     - WP-982 owns the full slow-store lease probe once a transport exists, a follower whose
       appends lag by three heartbeat intervals while the leader's cell stays open, and the
       Raft-level refusal of a second candidate's vote in one term; this package proves only
       that a slow append leaves the core serving other messages, and that a durable vote for
       another candidate survives a kill.
-    - WP-983
+    - WP-983 wires the production caller of `create_control_store` in riffdb-server, which
+      samples the node entropy (and the cluster id for `cluster init`) through its existing
+      reviewed getrandom ownership and passes them in; the storage crate never samples.
 
 - id: WP-982
   name: Authenticated control-plane transport and frontier report RPC

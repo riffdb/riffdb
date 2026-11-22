@@ -49,7 +49,7 @@ pub const MAX_CONTROL_RETAINED_ENTRIES_V1: u64 = 4096;
 /// Entries one append or one read may carry.
 pub const MAX_CONTROL_BATCH_ENTRIES_V1: usize = 1024;
 
-/// Random, nonzero node id minted when a control store is created.
+/// Random, nonzero node id fixed when a control store is created.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ControlNodeIdV1(NonZeroU64);
 
@@ -73,6 +73,27 @@ impl ControlNodeIdV1 {
 impl std::fmt::Display for ControlNodeIdV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:016x}", self.0.get())
+    }
+}
+
+/// Sixty-four bits of entropy the creator of a control store supplies for its
+/// node id. The storage crates hold no entropy source (ADR-0018 fixes the
+/// direct `getrandom` owners); the production caller samples one, and a store
+/// refuses a value that is not a valid node id.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlNodeEntropyV1([u8; 8]);
+
+impl ControlNodeEntropyV1 {
+    /// Wraps sampled bytes.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 8]) -> Self {
+        Self(bytes)
+    }
+
+    /// The node id these bytes denote; all-zero bytes denote none.
+    #[must_use]
+    pub const fn node_id(self) -> Option<ControlNodeIdV1> {
+        ControlNodeIdV1::new(u64::from_le_bytes(self.0))
     }
 }
 

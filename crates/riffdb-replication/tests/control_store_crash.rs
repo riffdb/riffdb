@@ -227,7 +227,11 @@ fn blank(term: u64, index: u64) -> ControlLogEntryV1 {
 
 async fn plane_child(dir: &Path, point: ControlKillPoint) {
     let owner = owner(dir);
-    let store = Arc::new(owner.create_control_store(cluster()).unwrap());
+    let store = Arc::new(
+        owner
+            .create_control_store(node_entropy(), cluster())
+            .unwrap(),
+    );
     store.arm_kill_point(point);
     let mut progress = Progress(fs::File::create(dir.join("progress")).unwrap());
     let member = ControlMemberV1::default();
@@ -262,7 +266,9 @@ async fn plane_child(dir: &Path, point: ControlKillPoint) {
 
 fn store_child(dir: &Path, point: ControlKillPoint) {
     let owner = owner(dir);
-    let store = owner.create_control_store(cluster()).unwrap();
+    let store = owner
+        .create_control_store(node_entropy(), cluster())
+        .unwrap();
     let mut progress = Progress(fs::File::create(dir.join("progress")).unwrap());
     store
         .append(&(0..10).map(|index| blank(1, index)).collect::<Vec<_>>())
@@ -285,7 +291,7 @@ fn store_child(dir: &Path, point: ControlKillPoint) {
 fn create_child(dir: &Path, phase: Phase) {
     let owner = owner(dir);
     arm_control_store_create_kill(phase);
-    let _store = owner.create_control_store(cluster());
+    let _store = owner.create_control_store(node_entropy(), cluster());
     fs::write(dir.join("progress"), "done\n").unwrap();
 }
 
@@ -532,14 +538,17 @@ fn verify_create_recovery(dir: &Path, phase: Phase) {
         assert_eq!(store.identity().cluster_id, cluster(), "{phase:?}");
         drop(store);
         assert_eq!(
-            owner.create_control_store(cluster()).unwrap_err().kind(),
+            owner
+                .create_control_store(node_entropy(), cluster())
+                .unwrap_err()
+                .kind(),
             StorageErrorKind::RequestConflict,
             "{phase:?}"
         );
     } else {
         assert_ne!(phase, Phase::AfterPublish, "a published store vanished");
         let store = owner
-            .create_control_store(cluster())
+            .create_control_store(node_entropy(), cluster())
             .unwrap_or_else(|error| {
                 panic!("{phase:?}: an abandoned creation must not block creation: {error:?}")
             });
@@ -547,4 +556,13 @@ fn verify_create_recovery(dir: &Path, phase: Phase) {
         drop(store);
         assert_eq!(owner.open_control_store().unwrap().identity(), identity);
     }
+}
+
+/// Test-supplied node entropy; the production caller samples the OS source.
+fn node_entropy() -> riffdb_storage_api::control_store::ControlNodeEntropyV1 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    riffdb_storage_api::control_store::ControlNodeEntropyV1::from_bytes(
+        NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes(),
+    )
 }

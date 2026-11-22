@@ -541,16 +541,19 @@ impl RedbMaintenanceStorage {
         verify_regular_file_path(self.ownership_lock.file()?, &self.ownership_lock_path)
     }
 
-    /// Creates this database's control store under the exclusive owner,
-    /// minting a random node id (ADR-0387 decision 11). An existing store is
+    /// Creates this database's control store under the exclusive owner, with
+    /// the node id `node_entropy` denotes (ADR-0387 decision 11). The caller
+    /// samples the entropy; all-zero entropy and an existing store are
     /// refused.
     pub fn create_control_store(
         &self,
+        node_entropy: riffdb_storage_api::control_store::ControlNodeEntropyV1,
         cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
     ) -> Result<crate::RedbControlStore, StorageError> {
         self.verify_path_ownership()?;
         crate::RedbControlStore::create(
             &crate::control_store_path(&self.database_file),
+            node_entropy,
             cluster_id,
             &self.control_custody,
         )

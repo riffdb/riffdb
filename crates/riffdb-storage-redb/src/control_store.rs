@@ -9,7 +9,6 @@
 //! control store (premise U7).
 
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -18,7 +17,7 @@ use redb::{
 };
 use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlCodecError, ControlLogEntryV1, ControlLogIdV1, ControlLogStateV1,
-    ControlNodeIdV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
+    ControlNodeEntropyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
     ControlStorePort, ControlVoteV1, MAX_CONTROL_BATCH_ENTRIES_V1, MAX_CONTROL_RETAINED_ENTRIES_V1,
     decode_control_identity, decode_control_log_entry, decode_control_log_id,
     decode_control_snapshot, decode_control_state_machine, decode_control_vote,
@@ -210,35 +209,6 @@ fn unavailable() -> StorageError {
     storage_error(StorageErrorKind::Unavailable)
 }
 
-fn random_bytes<const N: usize>() -> Result<[u8; N], StorageError> {
-    let mut bytes = [0; N];
-    // ADR-0018 fixes the direct `getrandom` owners; this storage crate is not
-    // one, so it reads the kernel source directly.
-    fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut bytes))
-        .map_err(|_| unavailable())?;
-    Ok(bytes)
-}
-
-/// Mints a random cluster id for `cluster init`.
-pub fn mint_control_cluster_id() -> Result<ControlClusterIdV1, StorageError> {
-    for _ in 0..8 {
-        if let Some(id) = ControlClusterIdV1::new(random_bytes()?) {
-            return Ok(id);
-        }
-    }
-    Err(unavailable())
-}
-
-fn mint_node_id() -> Result<ControlNodeIdV1, StorageError> {
-    for _ in 0..8 {
-        if let Some(id) = ControlNodeIdV1::new(u64::from_le_bytes(random_bytes()?)) {
-            return Ok(id);
-        }
-    }
-    Err(unavailable())
-}
-
 fn get_meta<T>(
     engine: &Database,
     key: &str,
@@ -253,15 +223,21 @@ fn get_meta<T>(
 }
 
 impl RedbControlStore {
-    /// Creates the store at `path`, minting a random node id, durably and
+    /// Creates the store at `path` with the node id `node_entropy` denotes,
+    /// durably and
     /// atomically: the store is built and committed under a staging name in
     /// the same directory, then renamed into place. A crash leaves either no
     /// store, and creation may run again, or the complete store.
     pub(crate) fn create(
         path: &Path,
+        node_entropy: ControlNodeEntropyV1,
         cluster_id: ControlClusterIdV1,
         custody: &ControlStoreCustody,
     ) -> Result<Self, StorageError> {
+        // The caller supplies the entropy (ADR-0018: this crate holds no
+        // entropy source); bytes that denote no node id are refused before
+        // any file is written.
+        let node_id = node_entropy.node_id().ok_or_else(invariant)?;
         match fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Ok(_) => return Err(storage_error(StorageErrorKind::RequestConflict)),
@@ -280,7 +256,7 @@ impl RedbControlStore {
             Err(_) => return Err(unavailable()),
         }
         let identity = ControlStoreIdentityV1 {
-            node_id: mint_node_id()?,
+            node_id,
             cluster_id,
         };
         let encoded = encode_control_identity(&identity).map_err(codec)?;
