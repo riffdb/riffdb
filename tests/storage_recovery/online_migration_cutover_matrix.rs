@@ -1788,13 +1788,16 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
         .client
         .apply_contract_migration(second_apply(operation_id(0xB7)), &parked.app_meta)
         .await;
-    assert!(
-        !matches!(
-            &refused,
-            Ok(response)
-                if response.disposition == v1::ContractMigrationStartDisposition::Accepted as i32
-        ),
-        "a second migration must not be accepted while the first receipt is non-terminal: {refused:?}"
+    // The claim is held, so the second start is refused retryably, not
+    // accepted, queued, or reported as already applied.
+    assert_eq!(
+        refused
+            .as_ref()
+            .err()
+            .and_then(|error| error.public_error())
+            .map(|error| error.kind()),
+        Some(PublicErrorKind::StorageUnavailable),
+        "a second migration must be refused while the first receipt is non-terminal: {refused:?}"
     );
 
     // A later Pause must not downgrade the pending Abort, and a Resume must
@@ -1836,22 +1839,73 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
     parked
         .wait_for_online_phase(v1::OnlineContractMigrationPhase::Aborted)
         .await;
+    // The exact terminal receipt: the operator abort, recorded as a
+    // fail-closed apply that published nothing, and not the later Pause.
+    let aborted = parked
+        .client
+        .get_contract_migration_operation(
+            v1::GetContractMigrationOperationRequest {
+                request_id: next_request_id(),
+                operation_id: parked.operation_id.as_bytes().to_vec(),
+            },
+            &parked.app_meta,
+        )
+        .await
+        .expect("GetContractMigrationOperation after the abort");
+    let Some(v1::get_contract_migration_operation_response::Result::Found(aborted)) =
+        aborted.result
+    else {
+        panic!("the aborted migration receipt must remain observable");
+    };
+    assert_eq!(
+        aborted.operation_id,
+        parked.operation_id.as_bytes().to_vec()
+    );
+    assert_eq!(
+        aborted.kind,
+        v1::ContractMigrationOperationKind::Apply as i32
+    );
+    assert_eq!(
+        aborted.online_phase,
+        v1::OnlineContractMigrationPhase::Aborted as i32
+    );
+    assert_eq!(
+        aborted.phase,
+        v1::ContractMigrationPhase::FailedClosed as i32,
+        "an aborted online migration is terminal: {aborted:?}"
+    );
+    assert_eq!(
+        aborted.failure,
+        v1::ContractMigrationFailureClass::InvalidPredecessor as i32,
+        "{aborted:?}"
+    );
+    assert!(
+        aborted.backup_name.is_empty() && aborted.backup_manifest_hash.is_empty(),
+        "an aborted online migration publishes no backup: {aborted:?}"
+    );
     assert_eq!(
         active_contract_version(&mut parked.client, &parked.app_meta).await,
         1
     );
+    // The claim is released for the terminal receipt. Until the worker has
+    // let go of it, a start is refused exactly as while it ran.
     let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
     loop {
         let accepted = parked
             .client
             .apply_contract_migration(second_apply(operation_id(0xB8)), &parked.app_meta)
             .await;
-        if matches!(
-            &accepted,
+        match &accepted {
             Ok(response)
-                if response.disposition == v1::ContractMigrationStartDisposition::Accepted as i32
-        ) {
-            break;
+                if response.disposition
+                    == v1::ContractMigrationStartDisposition::Accepted as i32 =>
+            {
+                break;
+            }
+            Err(error)
+                if error.public_error().map(|public| public.kind())
+                    == Some(PublicErrorKind::StorageUnavailable) => {}
+            other => panic!("the claim release must end in acceptance, got {other:?}"),
         }
         assert!(
             std::time::Instant::now() < deadline,
