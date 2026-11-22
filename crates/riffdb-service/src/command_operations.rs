@@ -274,7 +274,7 @@ impl CommandApplication for RiffDbService {
         let ingress = context.ingress();
         self.spawn_operation(
             context.control().fork(),
-            ServiceOperationV1::ResolveCommandOutcome,
+            ServiceOperationV1::RecoverCommandOutcome,
             ingress,
             async move { recover_command_outcome(service.as_ref(), context, request).await },
         )
@@ -1336,10 +1336,10 @@ impl RecoverySubmission {
             self.active.resolved.bundle().bundle().schema(),
             self.request.input(),
         )
-        .map_err(|error| input_error(service, ServiceOperationV1::ResolveCommandOutcome, error))?;
+        .map_err(|error| input_error(service, ServiceOperationV1::RecoverCommandOutcome, error))?;
         let Some(idempotency_field) = stored.plan().idempotency_input() else {
             return Err(service.internal_failure(
-                ServiceOperationV1::ResolveCommandOutcome,
+                ServiceOperationV1::RecoverCommandOutcome,
                 InternalDefect::ProofMismatch,
             ));
         };
@@ -1353,7 +1353,7 @@ impl RecoverySubmission {
                 Ok(RecoveryInputMatch::Different)
             }
             Err(_) => Err(service.internal_failure(
-                ServiceOperationV1::ResolveCommandOutcome,
+                ServiceOperationV1::RecoverCommandOutcome,
                 InternalDefect::ProofMismatch,
             )),
         }
@@ -1379,7 +1379,7 @@ async fn recover_command_outcome(
         active.resolved.bundle().bundle().schema(),
         request.input(),
     )
-    .map_err(|error| input_error(service, ServiceOperationV1::ResolveCommandOutcome, error))?;
+    .map_err(|error| input_error(service, ServiceOperationV1::RecoverCommandOutcome, error))?;
     let lookup = ResolveCommandOutcomeRequest::new(
         active.catalog_request.lineage().clone(),
         request.command().clone(),
@@ -1399,6 +1399,13 @@ async fn resolve_command_outcome(
     request: ResolveCommandOutcomeRequest,
     submission: Option<RecoverySubmission>,
 ) -> ServiceResult<ResolveCommandOutcomeResult> {
+    // An input-bound recovery is its own audited operation; it is authorized
+    // with exactly the permission and stored-fact checks of a key lookup.
+    let operation = if submission.is_some() {
+        ServiceOperationV1::RecoverCommandOutcome
+    } else {
+        ServiceOperationV1::ResolveCommandOutcome
+    };
     let (lineage, command_id) = match request.selector() {
         ResolveCommandOutcomeSelectorRef::RawKey {
             lineage,
@@ -1415,9 +1422,7 @@ async fn resolve_command_outcome(
             )
             .await
             .map_err(map_controlled_wait)?
-            .map_err(|error| {
-                map_catalog_error(service, ServiceOperationV1::ResolveCommandOutcome, error)
-            })?
+            .map_err(|error| map_catalog_error(service, operation, error))?
             .ok_or_else(|| invalid_root(ValidationCode::InvalidValue))?;
             if active.pointer().lineage() != lineage {
                 return Err(invalid_root(ValidationCode::InvalidValue).into());
@@ -1470,14 +1475,12 @@ async fn resolve_command_outcome(
         return Err(invalid_root(ValidationCode::InvalidValue).into());
     }
     let targets = ServiceAuditTargetMap::resolve_command_outcome(lineage.clone(), command_id)
-        .map_err(|_| {
-            service.internal_failure(
-                ServiceOperationV1::ResolveCommandOutcome,
-                InternalDefect::ProofMismatch,
-            )
-        })?;
-    let policy_request =
+        .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+    let mut policy_request =
         OperationRequest::resolve_command_outcome_pre_lookup(lineage.clone(), command_id);
+    if submission.is_some() {
+        policy_request = policy_request.for_recovery();
+    }
     let begun = service
         .begin_invocation(
             &context,
@@ -1512,10 +1515,7 @@ async fn resolve_command_outcome(
     };
     let authorization = begun.reauthorize(service, &context).await?;
     if !outcome_authorization_matches(service, &authorization, &policy_request, None) {
-        let failure = service.internal_failure(
-            ServiceOperationV1::ResolveCommandOutcome,
-            InternalDefect::ProofMismatch,
-        );
+        let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
         return Err(
             finish_failure(service, &context, &begun, failure, TerminalKind::Ordinary).await,
         );
@@ -1571,17 +1571,13 @@ async fn resolve_command_outcome(
     {
         Ok(Ok(Ok(snapshot))) => snapshot,
         Ok(Ok(Err(error))) => {
-            let failure =
-                map_authoritative_error(service, ServiceOperationV1::ResolveCommandOutcome, error);
+            let failure = map_authoritative_error(service, operation, error);
             return Err(
                 finish_failure(service, &context, &begun, failure, TerminalKind::Ordinary).await,
             );
         }
         Ok(Err(PortDriverStopped)) => {
-            let failure = service.internal_failure(
-                ServiceOperationV1::ResolveCommandOutcome,
-                InternalDefect::LowerIntegrity,
-            );
+            let failure = service.internal_failure(operation, InternalDefect::LowerIntegrity);
             return Err(
                 finish_failure(service, &context, &begun, failure, TerminalKind::Ordinary).await,
             );
@@ -1611,10 +1607,7 @@ async fn resolve_command_outcome(
         return finish_outcome_not_found(service, &context, &begun).await;
     }
     if facts_mismatch {
-        let failure = service.internal_failure(
-            ServiceOperationV1::ResolveCommandOutcome,
-            InternalDefect::LowerIntegrity,
-        );
+        let failure = service.internal_failure(operation, InternalDefect::LowerIntegrity);
         return Err(
             finish_failure(service, &context, &begun, failure, TerminalKind::Ordinary).await,
         );
@@ -1631,14 +1624,7 @@ async fn resolve_command_outcome(
         facts.command_id(),
         facts.plan_hash(),
     );
-    let resolved = match load_plan(
-        service,
-        &context,
-        ServiceOperationV1::ResolveCommandOutcome,
-        plan_request,
-    )
-    .await
-    {
+    let resolved = match load_plan(service, &context, operation, plan_request).await {
         Ok(resolved) => resolved,
         Err(failure) => {
             return Err(finish_failure(
@@ -1653,10 +1639,7 @@ async fn resolve_command_outcome(
     };
     let recovered_outcome_catalog = CheckedOutcomeCatalog::from_resolved(&resolved);
     let Some(historical_tool_name) = recovered_outcome_catalog.tool_name.as_ref() else {
-        let failure = service.internal_failure(
-            ServiceOperationV1::ResolveCommandOutcome,
-            InternalDefect::LowerIntegrity,
-        );
+        let failure = service.internal_failure(operation, InternalDefect::LowerIntegrity);
         return Err(finish_failure(
             service,
             &context,
@@ -1671,7 +1654,7 @@ async fn resolve_command_outcome(
     {
         return finish_outcome_not_found(service, &context, &begun).await;
     }
-    let full_request = OperationRequest::resolve_command_outcome(
+    let mut full_request = OperationRequest::resolve_command_outcome(
         facts.lineage().clone(),
         facts.contract_version(),
         facts.command_id(),
@@ -1679,6 +1662,9 @@ async fn resolve_command_outcome(
         facts.owner_tenant_scope().clone(),
         facts.partition().clone(),
     );
+    if submission.is_some() {
+        full_request = full_request.for_recovery();
+    }
     let expected_partition =
         ScopedPartitionV1::new(facts.lineage().clone(), facts.partition().clone());
     let authorization = begun
@@ -1690,10 +1676,7 @@ async fn resolve_command_outcome(
         &full_request,
         Some(&expected_partition),
     ) {
-        let failure = service.internal_failure(
-            ServiceOperationV1::ResolveCommandOutcome,
-            InternalDefect::ProofMismatch,
-        );
+        let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
         return Err(
             finish_failure(service, &context, &begun, failure, TerminalKind::Ordinary).await,
         );
@@ -1739,7 +1722,7 @@ async fn resolve_command_outcome(
         AuthoritativeOutcomeSnapshot::Journaled { facts: _, result } => {
             let outcome = match declared_outcome_view(
                 service,
-                ServiceOperationV1::ResolveCommandOutcome,
+                operation,
                 &recovered_outcome_catalog,
                 result.outcome_id(),
                 result.value().clone(),
@@ -1767,10 +1750,8 @@ async fn resolve_command_outcome(
                     ) {
                         Ok(locator) => locator,
                         Err(_) => {
-                            let failure = service.internal_failure(
-                                ServiceOperationV1::ResolveCommandOutcome,
-                                InternalDefect::ProofMismatch,
-                            );
+                            let failure =
+                                service.internal_failure(operation, InternalDefect::ProofMismatch);
                             return Err(finish_failure(
                                 service,
                                 &context,
@@ -1794,10 +1775,8 @@ async fn resolve_command_outcome(
             ) {
                 Ok(result) => result,
                 Err(_) => {
-                    let failure = service.internal_failure(
-                        ServiceOperationV1::ResolveCommandOutcome,
-                        InternalDefect::ProofMismatch,
-                    );
+                    let failure =
+                        service.internal_failure(operation, InternalDefect::ProofMismatch);
                     return Err(finish_failure(
                         service,
                         &context,
@@ -1815,10 +1794,8 @@ async fn resolve_command_outcome(
             let result = match RecoveredJournaledCommandResult::new(result) {
                 Ok(result) => ResolveCommandOutcomeResult::Found(Box::new(result)),
                 Err(_) => {
-                    let failure = service.internal_failure(
-                        ServiceOperationV1::ResolveCommandOutcome,
-                        InternalDefect::ProofMismatch,
-                    );
+                    let failure =
+                        service.internal_failure(operation, InternalDefect::ProofMismatch);
                     return Err(finish_failure(
                         service,
                         &context,
@@ -2992,7 +2969,10 @@ fn declared_outcome_view(
     value: CanonicalRecord,
 ) -> ServiceResult<DeclaredOutcomeView> {
     let integrity_failure = || {
-        if operation == ServiceOperationV1::ResolveCommandOutcome {
+        if matches!(
+            operation,
+            ServiceOperationV1::ResolveCommandOutcome | ServiceOperationV1::RecoverCommandOutcome
+        ) {
             service
                 .providers
                 .health
@@ -3217,7 +3197,11 @@ fn outcome_authorization_matches(
     authorization.database_id() == service.identity.database_id()
         && authorization.environment() == service.identity.environment()
         && authorization.request() == expected_request
-        && authorization.operation() == ServiceOperationV1::ResolveCommandOutcome
+        && authorization.operation() == expected_request.operation()
+        && matches!(
+            authorization.operation(),
+            ServiceOperationV1::ResolveCommandOutcome | ServiceOperationV1::RecoverCommandOutcome
+        )
         && obligations.effective_tenant_scope() == &TenantScope::Global
         && partition_matches
         && obligations.field_mask().is_none()

@@ -213,7 +213,7 @@ are not part of the `v0.2.5` artifacts.
 - **Breaking: every SDK now recovers an uncertain command through one
   input-bound `RecoverOutcome` call (`ADR-0382`).** After an uncertain
   submission the Rust symbolic API, the generated Rust API, batch items that
-  re-enter one at a time, contextual reactions, the generated CLI, and the Go,
+  re-enter one at a time, the generated CLI, and the Go,
   TypeScript, and Python bindings all offer the exact request they submitted
   once to the new `CommandService.RecoverOutcome` RPC and return a stored
   outcome as the result. Previously only generated Rust commands looked the
@@ -241,8 +241,15 @@ are not part of the `v0.2.5` artifacts.
   - The generated operations catalog is now
     `riffdb-generated-application-operations/v7`; each command entry states
     its `idempotency_input`. `riffdb-driverd` refuses a V6 catalog at start.
-  - The Python runtime and generated Python modules must come from the same
-    release; a request from an older module raises `RegenerationRequired`.
+  - Recovery is audited as its own service operation,
+    `recover_command_outcome` (durable tag 63). A binary from an earlier
+    release that reads such an audit record refuses it as corrupt data, so
+    do not downgrade a database after a client has recovered through it.
+  - Contextual reactions are not yet recovered: the server binds a
+    reaction's idempotency value from its causation token, so recovery of
+    the submitted request cannot find the reaction's stored outcome. Treat
+    an uncertain reaction as unresolved and re-execute it with the same
+    causation token, which replays its stored outcome.
 
   **Upgrade step:** upgrade `riffdbd`, then regenerate every application and
   adapter with the new CLI (`riffdb application lock --write`) and redeploy

@@ -247,7 +247,7 @@ macro_rules! declaration {
 }
 
 /// Exactly one declaration per [`ServiceOperationV1`], in stable tag order.
-pub const OPERATIONS: [OperationDeclaration; 62] = [
+pub const OPERATIONS: [OperationDeclaration; 63] = [
     declaration_with_types!(
         ValidateContract,
         "riffdb.v1",
@@ -970,6 +970,28 @@ pub const OPERATIONS: [OperationDeclaration; 62] = [
             OPERATOR_AUDIENCE
         )
     },
+    // Input-bound outcome recovery: the request is the original command
+    // submission, so it carries the command bounds. It is an SDK transport
+    // call, never an MCP or REST surface.
+    OperationDeclaration {
+        ingress: &[
+            ServiceIngressKindV1::Grpc,
+            ServiceIngressKindV1::InProcessTestComparison,
+        ],
+        ..declaration_with_types_and_bounds!(
+            RecoverCommandOutcome,
+            "riffdb.v1",
+            "ExecuteCommandRequest",
+            "GetOutcomeResponse",
+            "riffdb_service::ExecuteCommandRequest",
+            "riffdb_service::ResolveCommandOutcomeResult",
+            COMMAND_EXCHANGE_BOUNDS,
+            InvokeCommand,
+            ReadOnly,
+            ServiceRedacted,
+            APP_AUDIENCE
+        )
+    },
 ];
 
 /// Complete registry declaration for one public receipted offline-maintenance
@@ -1263,6 +1285,7 @@ mod tests {
                     | ServiceOperationV1::FenceReplicationPrimary
                     | ServiceOperationV1::StreamChangelog
                     | ServiceOperationV1::PromoteFollower
+                    | ServiceOperationV1::RecoverCommandOutcome
             );
             assert_eq!(
                 entry.ingress,

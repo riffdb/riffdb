@@ -265,7 +265,6 @@ class {{ outcome.name }}:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name={{ command.wire_name }}, plan_hash={{ command.constant }}_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input={{ command.idempotency_input }},
         )
         outcomes = {
 {% for outcome in command.outcomes %}            {{ outcome.wire_name }}: {{ outcome.name }},
@@ -311,7 +310,6 @@ class {{ outcome.name }}:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name={{ saga.wire_name }}, plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
             input=encoded, attempts=self._command_attempts,
-            idempotency_input=None,
         )
 
 {% for action in ["get", "await", "cancel", "resume"] %}    {% if client.async %}async {% endif %}def {{ action }}_{{ saga.method }}(self, saga_id: str{% if action == "await" %}, await_millis: int = 5000{% elif action == "cancel" %}, cancel_idempotency_key: str{% endif %}) -> TypedCommandResult[dict[str, object]]:
@@ -324,7 +322,6 @@ class {{ outcome.name }}:
 {% if action == "await" %}                "__await_millis": {"kind": "u64", "value": await_millis},
 {% elif action == "cancel" %}                "idempotency_key": {"kind": "string", "value": cancel_idempotency_key},
 {% endif %}            }, attempts=self._command_attempts,
-            idempotency_input=None,
         )
 
 {% endfor %}{% endfor %}{% endif %}{% endfor %}{% if features.reactive %}

@@ -1696,8 +1696,11 @@ fn normal_v1_method(path: &str) -> Option<(ServiceOperationV1, bool, bool)> {
         "/riffdb.v1.CommandService/Execute" | "/riffdb.v1.CommandService/ExecuteBatch" => {
             Some((ServiceOperationV1::ExecuteCommand, true, false))
         }
-        "/riffdb.v1.CommandService/GetOutcome" | "/riffdb.v1.CommandService/RecoverOutcome" => {
+        "/riffdb.v1.CommandService/GetOutcome" => {
             Some((ServiceOperationV1::ResolveCommandOutcome, true, false))
+        }
+        "/riffdb.v1.CommandService/RecoverOutcome" => {
+            Some((ServiceOperationV1::RecoverCommandOutcome, true, false))
         }
         "/riffdb.v1.ApplicationSessionService/Open" => {
             Some((ServiceOperationV1::DescribeContract, false, false))
@@ -3569,7 +3572,7 @@ impl CommandService for GrpcApplication {
             .ok_or_else(service_not_ready)?;
         let (service, principal, deadline) = self.normal_batch_invocation_with(
             lifecycle.as_ref(),
-            ServiceOperationV1::ResolveCommandOutcome,
+            ServiceOperationV1::RecoverCommandOutcome,
             &metadata,
         )?;
         // The submission is decoded by the execution conversion, so recovery

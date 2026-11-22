@@ -1021,6 +1021,7 @@ enum OperationKind {
         lineage: ContractLineage,
         command_id: CommandId,
         tenant_scope: OperationTenantScope,
+        recovery: bool,
     },
     ExecuteSaga {
         lineage: ContractLineage,
@@ -1034,6 +1035,7 @@ enum OperationKind {
         owner_principal_id: ActorId,
         owner_tenant_scope: TenantScope,
         scope: ExactDataScope,
+        recovery: bool,
     },
     GetEntity {
         lineage: ContractLineage,
@@ -1284,6 +1286,7 @@ impl OperationRequest {
             lineage,
             command_id,
             tenant_scope: OperationTenantScope::grammar_v1_global(),
+            recovery: false,
         })
     }
 
@@ -1321,7 +1324,46 @@ impl OperationRequest {
             owner_principal_id,
             owner_tenant_scope,
             scope,
+            recovery: false,
         })
+    }
+
+    /// Marks an outcome authorization request as belonging to an input-bound
+    /// recovery. The permission and the stored facts it checks are unchanged;
+    /// only the audited service operation becomes `RecoverCommandOutcome`.
+    #[must_use]
+    pub fn for_recovery(self) -> Self {
+        match self.0 {
+            OperationKind::ResolveCommandOutcomePreLookup {
+                lineage,
+                command_id,
+                tenant_scope,
+                ..
+            } => Self(OperationKind::ResolveCommandOutcomePreLookup {
+                lineage,
+                command_id,
+                tenant_scope,
+                recovery: true,
+            }),
+            OperationKind::ResolveCommandOutcome {
+                lineage,
+                version,
+                command_id,
+                owner_principal_id,
+                owner_tenant_scope,
+                scope,
+                ..
+            } => Self(OperationKind::ResolveCommandOutcome {
+                lineage,
+                version,
+                command_id,
+                owner_principal_id,
+                owner_tenant_scope,
+                scope,
+                recovery: true,
+            }),
+            other => Self(other),
+        }
     }
 
     /// Constructs an exact entity read with requested non-key fields.
@@ -1772,9 +1814,13 @@ impl OperationRequest {
             OperationKind::ExecuteCommand { .. } | OperationKind::ExecuteSaga { .. } => {
                 ServiceOperationV1::ExecuteCommand
             }
-            OperationKind::ResolveCommandOutcomePreLookup { .. }
-            | OperationKind::ResolveCommandOutcome { .. } => {
-                ServiceOperationV1::ResolveCommandOutcome
+            OperationKind::ResolveCommandOutcomePreLookup { recovery, .. }
+            | OperationKind::ResolveCommandOutcome { recovery, .. } => {
+                if *recovery {
+                    ServiceOperationV1::RecoverCommandOutcome
+                } else {
+                    ServiceOperationV1::ResolveCommandOutcome
+                }
             }
             OperationKind::GetEntity { .. } => ServiceOperationV1::GetEntity,
             OperationKind::ScanIndex { .. } => ServiceOperationV1::ScanIndex,
@@ -2828,6 +2874,8 @@ mod tests {
                 TenantScope::Global,
                 partition(),
             ),
+            OperationRequest::resolve_command_outcome_pre_lookup(lineage.clone(), command())
+                .for_recovery(),
             OperationRequest::get_entity(
                 lineage.clone(),
                 version(),
@@ -2942,7 +2990,7 @@ mod tests {
     #[test]
     fn request_inventory_covers_every_shared_operation() {
         let requests = requests();
-        assert_eq!(requests.len(), 50);
+        assert_eq!(requests.len(), 51);
         // Migration, export, reimport and follower lifecycle have dedicated
         // current-policy request types:
         // they must not be representable through the ordinary permission
@@ -3088,6 +3136,27 @@ mod tests {
         assert_eq!(scope.tenant_scope(), &TenantScope::Global);
         assert_eq!(scope, OperationTenantScope::global_only());
         assert_eq!(format!("{scope:?}"), "OperationTenantScope::GlobalOnly");
+    }
+
+    // An input-bound recovery is authorized exactly as a key lookup: the same
+    // permission requirement, audited under its own operation.
+    // req: DRV-001, SEC-001
+    #[test]
+    fn recovery_requires_exactly_the_outcome_lookup_permission() {
+        let lookup = OperationRequest::resolve_command_outcome_pre_lookup(lineage(), command());
+        let recovery = lookup.clone().for_recovery();
+        assert_eq!(
+            recovery.operation(),
+            ServiceOperationV1::RecoverCommandOutcome
+        );
+        for request in [&lookup, &recovery] {
+            assert!(matches!(
+                request.permission_requirement(),
+                Some(PermissionRequirement::Exact(
+                    CapabilityPermissionV1::InvokeCommand(required_lineage, required_command)
+                )) if required_lineage == lineage() && required_command == command()
+            ));
+        }
     }
 
     #[test]

@@ -650,6 +650,7 @@ mod tests {
         for safe_operation in [
             ServiceOperationV1::ExecuteQuery,
             ServiceOperationV1::ResolveCommandOutcome,
+            ServiceOperationV1::RecoverCommandOutcome,
             ServiceOperationV1::StartApplicationExport,
             ServiceOperationV1::GetApplicationExportPage,
             ServiceOperationV1::RevokeCapability,

@@ -153,11 +153,9 @@ offers the exact submitted request once to the server's input-bound
 ordinary result. A record the key holds for different input raises the
 idempotency-key-reuse `RiffDbApplicationError`, and a server that predates the
 call raises `OutcomeRecoveryUnsupported` (a subclass of `OutcomeUnknown`) that
-names the server upgrade. The generated module states the command's declared
-idempotency input in every command request; a request from a module generated
-by an earlier release raises `RegenerationRequired` (a subclass of
-`InvalidInput`) before anything is sent, so regenerate with
-`riffdb application lock --write` when upgrading. Generated named queries and commands are supported over
+names the server upgrade. The server derives the key from the request itself,
+so a command request names no idempotency binding of its own; one that does
+raises `InvalidInput` before anything is sent. Generated named queries and commands are supported over
 the driver socket; reactive event streams, contextual subscriptions, and live
 queries require a gRPC endpoint and raise `UnsupportedTransportOperation` before
 any request is sent over a socket transport.

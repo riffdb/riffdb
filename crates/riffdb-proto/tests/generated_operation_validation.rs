@@ -173,8 +173,8 @@ fn generated_adapters_reproduce_frozen_public_fixtures_byte_for_byte() {
 #[test]
 fn generated_inventory_covers_every_registry_operation_in_tag_order() {
     assert_eq!(riffdb_proto::GENERATED_OPERATION_REGISTRY_VERSION, 1);
-    assert_eq!(riffdb_proto::GENERATED_PUBLIC_OPERATION_COUNT, 62);
-    assert_eq!(riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES.len(), 62);
+    assert_eq!(riffdb_proto::GENERATED_PUBLIC_OPERATION_COUNT, 63);
+    assert_eq!(riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES.len(), 63);
     let stream = &riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES[60];
     assert_eq!((stream.tag, stream.operation), (0x3d, "StreamChangelog"));
     assert_eq!(
@@ -204,6 +204,24 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
     assert_eq!(
         (promotion.request_fields, promotion.response_fields),
         (6, 1)
+    );
+    // Input-bound recovery resubmits the original command request, so it is
+    // bounded exactly as command execution is.
+    let recovery = &riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES[62];
+    assert_eq!(
+        (recovery.tag, recovery.operation),
+        (0x3f, "RecoverCommandOutcome")
+    );
+    assert_eq!(
+        (recovery.request, recovery.response),
+        (
+            "riffdb.v1.ExecuteCommandRequest",
+            "riffdb.v1.GetOutcomeResponse"
+        )
+    );
+    assert_eq!(
+        (recovery.request_bytes, recovery.response_bytes),
+        (8 * 1024 * 1024, 4 * 1024 * 1024)
     );
     for (index, entry) in riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES
         .iter()

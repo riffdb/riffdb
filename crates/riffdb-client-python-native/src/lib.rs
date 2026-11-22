@@ -2128,7 +2128,6 @@ fn application_client_error(error: ApplicationClientError) -> PyErr {
 
 fn protocol_core_error(error: ProtocolCoreError) -> PyErr {
     match error {
-        ProtocolCoreError::RegenerationRequired => native_error("regeneration_required", None),
         ProtocolCoreError::InvalidInput | ProtocolCoreError::InvalidApplicationInput => {
             native_error("invalid_input", None)
         }

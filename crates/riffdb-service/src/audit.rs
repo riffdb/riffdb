@@ -116,7 +116,9 @@ fn validate_phase_link(
         }
         ServiceAuditLinkV1::Command { .. } => matches!(
             operation,
-            ServiceOperationV1::ExecuteCommand | ServiceOperationV1::ResolveCommandOutcome
+            ServiceOperationV1::ExecuteCommand
+                | ServiceOperationV1::ResolveCommandOutcome
+                | ServiceOperationV1::RecoverCommandOutcome
         ),
         ServiceAuditLinkV1::ControlPlane { .. } => matches!(
             operation,
@@ -940,6 +942,11 @@ mod tests {
                 ServiceAuditTargetsV1::empty(),
             ),
             (ServiceOperationV1::PromoteFollower, follower_targets()),
+            (
+                ServiceOperationV1::RecoverCommandOutcome,
+                ServiceAuditTargetMap::resolve_command_outcome(lineage.clone(), command_id)
+                    .expect("canonical targets"),
+            ),
         ];
 
         let public_operations = ServiceOperationV1::ALL
@@ -958,7 +965,7 @@ mod tests {
         let expected_nonempty_lengths = [
             0, 2, 1, 0, 1, 2, 1, 2, 2, 2, 2, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1,
             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1,
-            1, 0, 1,
+            1, 0, 1, 1,
         ];
         assert_eq!(
             mapped.each_ref().map(|(_, targets)| targets.len()),

@@ -137,11 +137,14 @@ pub enum ServiceOperationV1 {
     StreamChangelog,
     /// Promote one drained follower under authenticated source fencing.
     PromoteFollower,
+    /// Recover the stored outcome of one exact uncertain command submission,
+    /// answered only for that submission's input.
+    RecoverCommandOutcome,
 }
 
 impl ServiceOperationV1 {
     /// Every accepted v1 service operation, in tag order.
-    pub const ALL: [Self; 62] = [
+    pub const ALL: [Self; 63] = [
         Self::ValidateContract,
         Self::ExplainCommand,
         Self::DeployContract,
@@ -204,6 +207,7 @@ impl ServiceOperationV1 {
         Self::FenceReplicationPrimary,
         Self::StreamChangelog,
         Self::PromoteFollower,
+        Self::RecoverCommandOutcome,
     ];
 
     /// Returns the stable v1 semantic tag.
@@ -272,6 +276,7 @@ impl ServiceOperationV1 {
             Self::FenceReplicationPrimary => 0x3c,
             Self::StreamChangelog => 0x3d,
             Self::PromoteFollower => 0x3e,
+            Self::RecoverCommandOutcome => 0x3f,
         }
     }
 
@@ -341,6 +346,7 @@ impl ServiceOperationV1 {
             0x3c => Some(Self::FenceReplicationPrimary),
             0x3d => Some(Self::StreamChangelog),
             0x3e => Some(Self::PromoteFollower),
+            0x3f => Some(Self::RecoverCommandOutcome),
             _ => None,
         }
     }
@@ -859,7 +865,7 @@ mod tests {
 
     #[test]
     fn service_operation_registry_is_exact_and_closed() {
-        let expected: Vec<u8> = (0x01..=0x3e).collect();
+        let expected: Vec<u8> = (0x01..=0x3f).collect();
         assert_eq!(
             ServiceOperationV1::ALL
                 .into_iter()
@@ -910,7 +916,11 @@ mod tests {
             ServiceOperationV1::from_tag(0x3e),
             Some(ServiceOperationV1::PromoteFollower)
         );
-        assert_eq!(ServiceOperationV1::from_tag(0x3f), None);
+        assert_eq!(
+            ServiceOperationV1::from_tag(0x3f),
+            Some(ServiceOperationV1::RecoverCommandOutcome)
+        );
+        assert_eq!(ServiceOperationV1::from_tag(0x40), None);
         assert_eq!(ServiceOperationV1::from_tag(u8::MAX), None);
     }
 

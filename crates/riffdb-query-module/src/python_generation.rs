@@ -609,23 +609,13 @@ pub(crate) fn python_generation_model(module: &QueryModule, contract: &ContractB
                     "version_input": python_identifier(&facade.version_input_name),
                 })
             }).collect::<Vec<_>>();
-            // A validated plan's declared idempotency input is a field of its
-            // own input record; an unresolved one is never rendered as "none".
-            let idempotency_field = command.idempotency_input().map(|id| {
-                command
-                    .input()
-                    .record()
-                    .field(id)
-                    .expect("validated plan idempotency input is an input field")
-                    .name()
-            });
+            let idempotency_field = command
+                .idempotency_input()
+                .and_then(|id| command.input().record().field(id))
+                .map(|field| field.name());
             json!({
                 "name": name,
                 "wire_name": format!("{:?}", wire_name),
-                // Declared idempotency input the Rust transport resolves an
-                // uncertain submission by; `None` when the command has none.
-                "idempotency_input": idempotency_field
-                    .map_or_else(|| "None".to_owned(), |field| format!("{field:?}")),
                 "method": method,
                 "has_batch": has_batch,
                 "constant": screaming_snake(wire_name),
@@ -1794,8 +1784,8 @@ mod tests {
             )
         );
         assert!(generated.contains("idempotency_key: str = field(default_factory=lambda: str(__import__(\"uuid\").uuid4()), metadata={\"wire\": \"idempotencyKey\"})"));
-        // Every command request states the input the contract declares, by
-        // its contract name, so the Rust transport can recover its outcome.
-        assert!(generated.contains("idempotency_input=\"idempotencyKey\","));
+        // The server derives the outcome key from the request itself, so a
+        // command request names no idempotency input of its own.
+        assert!(!generated.contains("idempotency_input"));
     }
 }

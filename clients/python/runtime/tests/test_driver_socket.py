@@ -27,7 +27,6 @@ from riffdb_application import (
     OutcomeUnknown,
     ProtocolError,
     QueryOptions,
-    RegenerationRequired,
     SyncApplicationTransport,
     UnsupportedTransportOperation,
 )
@@ -170,44 +169,33 @@ def _create_order(transport: SyncApplicationTransport) -> object:
         plan_hash="1" * 64,
         input={"name": {"kind": "string", "value": "widget"}},
         attempts=AttemptBudget(1),
-        idempotency_input=None,
     )
 
 
 class DriverSocketCommandUncertaintyTests(unittest.TestCase):
-    def test_command_request_must_state_its_idempotency_input(self) -> None:
-        # The generated module always states the declared idempotency input,
-        # None included. A request that leaves it out was built by a module
-        # from an earlier release and is refused with the error that names
-        # regeneration; one that names an input the command does not carry is
-        # invalid. Either is refused before anything is sent.
+    def test_command_request_names_no_idempotency_binding(self) -> None:
+        # The server derives the outcome key from the request itself, so the
+        # driver accepts no binding from the module: a request that names one
+        # is refused before anything is sent.
         def script(peer: _ScriptedDriver) -> None:
             conn = peer.accept()
-            assert _read_frame(conn) is None, "an unstated request reached the driver"
+            assert _read_frame(conn) is None, "a bound request reached the driver"
             conn.close()
 
         peer = _ScriptedDriver(script)
         transport = SyncApplicationTransport.connect_driver_socket(peer.path, _METADATA)
         try:
-            for binding, refusal in (
-                ({}, RegenerationRequired),
-                ({"idempotency_input": "absent_input"}, InvalidInput),
-            ):
-                with self.assertRaises(refusal) as raised:
-                    transport._execute_command(
-                        contract_lineage="orders",
-                        contract_version=1,
-                        command_name="CreateOrder",
-                        plan_hash="1" * 64,
-                        input={"name": {"kind": "string", "value": "widget"}},
-                        attempts=AttemptBudget(1),
-                        **binding,
-                    )
-                self.assertIs(type(raised.exception), refusal)
-                if refusal is RegenerationRequired:
-                    self.assertIn(
-                        "riffdb application lock --write", str(raised.exception)
-                    )
+            with self.assertRaises(InvalidInput) as raised:
+                transport._execute_command(
+                    contract_lineage="orders",
+                    contract_version=1,
+                    command_name="CreateOrder",
+                    plan_hash="1" * 64,
+                    input={"name": {"kind": "string", "value": "widget"}},
+                    attempts=AttemptBudget(1),
+                    idempotency_input="name",
+                )
+            self.assertIs(type(raised.exception), InvalidInput)
         finally:
             transport.close()
             peer.finish()

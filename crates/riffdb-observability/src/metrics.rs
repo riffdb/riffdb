@@ -1654,6 +1654,7 @@ const fn operation_name(operation: ServiceOperationV1) -> &'static str {
         ServiceOperationV1::GetContractVersion => "get_contract_version",
         ServiceOperationV1::ExecuteCommand => "execute_command",
         ServiceOperationV1::ResolveCommandOutcome => "resolve_command_outcome",
+        ServiceOperationV1::RecoverCommandOutcome => "recover_command_outcome",
         ServiceOperationV1::GetEntity => "get_entity",
         ServiceOperationV1::ScanIndex => "scan_index",
         ServiceOperationV1::QueryProjection => "query_projection",

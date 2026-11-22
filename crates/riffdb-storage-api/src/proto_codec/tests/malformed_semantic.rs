@@ -505,6 +505,48 @@ fn canonical_keys_records_and_event_hashes_are_revalidated() {
     )));
 }
 
+// The input-bound recovery operation is persisted as service-operation tag
+// 63. Its succeeded record carries the stored command's commit link, and a
+// reader that does not know a persisted operation tag refuses the record with
+// a typed codec error instead of decoding it as another operation. Tag 64 is
+// unassigned here, so it stands for what a reader built before tag 63 sees.
+// req: DRV-001
+#[test]
+fn recover_command_outcome_audit_is_tag_63_and_unknown_tags_are_refused() {
+    let record = crate::StoredServiceAuditRecordV1::from_stored_parts(
+        riffdb_types::AdministrationSequence::first(),
+        sample::request_id(),
+        riffdb_types::Timestamp::new(72, 1).expect("timestamp"),
+        riffdb_types::ServiceOperationV1::RecoverCommandOutcome,
+        riffdb_types::ServiceAuditPhaseV1::Succeeded,
+        Some(sample::audit_principal()),
+        riffdb_types::ServiceIngressKindV1::Grpc,
+        riffdb_types::ServiceAuditTargetsV1::empty(),
+        None,
+        riffdb_types::ServiceAuditLinkV1::Command {
+            commit_sequence: CommitSequence::first(),
+            provenance_id: sample::provenance_id(),
+        },
+    )
+    .expect("a succeeded recovery audit links the stored command");
+    let canonical = encode_service_audit_record_v2(&record).expect("recovery audit encodes");
+    let message = payload_message::<wire::ServiceAuditRecordV2>(canonical.as_bytes());
+    assert_eq!(message.operation, 63);
+    assert_eq!(
+        decode_service_audit_record(canonical.as_bytes())
+            .expect("recovery audit decodes")
+            .value(),
+        &record
+    );
+
+    let mut unknown = message;
+    unknown.operation = 64;
+    assert_corrupt(decode_service_audit_record(&checked_envelope(
+        "riffdb.storage.v1.ServiceAuditRecordV2",
+        &unknown,
+    )));
+}
+
 #[test]
 fn audit_target_shape_order_and_cardinality_fail_closed() {
     use wire::service_audit_target_v2::Target;

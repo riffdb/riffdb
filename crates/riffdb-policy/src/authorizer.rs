@@ -990,7 +990,9 @@ fn evaluate(
     let delegated_saga_command = principal.saga_delegation.is_some()
         && matches!(
             request.operation(),
-            ServiceOperationV1::ExecuteCommand | ServiceOperationV1::ResolveCommandOutcome
+            ServiceOperationV1::ExecuteCommand
+                | ServiceOperationV1::ResolveCommandOutcome
+                | ServiceOperationV1::RecoverCommandOutcome
         );
     if !delegated_saga_command && let Some(requirement) = request.permission_requirement() {
         match check_permission(&current.grant, &requirement) {
@@ -1289,18 +1291,18 @@ fn validate_current_for_operation(
         PermissionCheck::Allowed => {}
     }
     match request.operation() {
-        ServiceOperationV1::ExecuteCommand | ServiceOperationV1::ResolveCommandOutcome => {
-            match request.permission_requirement() {
-                Some(crate::operation::PermissionRequirement::Exact(
-                    CapabilityPermissionV1::InvokeCommand(lineage, command_id),
-                )) if &lineage == delegation.contract_lineage()
-                    && delegation.allowed_commands().contains(&command_id) =>
-                {
-                    Ok(())
-                }
-                _ => Err(PolicyCode::DelegationExceedsAuthority),
+        ServiceOperationV1::ExecuteCommand
+        | ServiceOperationV1::ResolveCommandOutcome
+        | ServiceOperationV1::RecoverCommandOutcome => match request.permission_requirement() {
+            Some(crate::operation::PermissionRequirement::Exact(
+                CapabilityPermissionV1::InvokeCommand(lineage, command_id),
+            )) if &lineage == delegation.contract_lineage()
+                && delegation.allowed_commands().contains(&command_id) =>
+            {
+                Ok(())
             }
-        }
+            _ => Err(PolicyCode::DelegationExceedsAuthority),
+        },
         ServiceOperationV1::GetActiveContract | ServiceOperationV1::DescribeContract => Ok(()),
         _ => Err(PolicyCode::DelegationExceedsAuthority),
     }

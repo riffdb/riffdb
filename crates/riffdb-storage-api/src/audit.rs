@@ -841,6 +841,7 @@ fn validate_service_audit_phase_link(
                     operation,
                     ServiceOperationV1::ExecuteCommand
                         | ServiceOperationV1::ResolveCommandOutcome
+                        | ServiceOperationV1::RecoverCommandOutcome
                         | ServiceOperationV1::DeployContract
                         | ServiceOperationV1::DeployQueryModule
                         | ServiceOperationV1::ApplyContractMigration
@@ -860,7 +861,9 @@ fn validate_service_audit_phase_link(
             }
             ServiceAuditLinkV1::Command { .. } => matches!(
                 operation,
-                ServiceOperationV1::ExecuteCommand | ServiceOperationV1::ResolveCommandOutcome
+                ServiceOperationV1::ExecuteCommand
+                    | ServiceOperationV1::ResolveCommandOutcome
+                    | ServiceOperationV1::RecoverCommandOutcome
             ),
             // Every operation named here has a live emitter of a linked
             // success. The five coordinator control-plane operations finish
@@ -1423,6 +1426,7 @@ mod tests {
     const COMMAND_LINKED_SUCCESS_OPERATIONS: &[ServiceOperationV1] = &[
         ServiceOperationV1::ExecuteCommand,
         ServiceOperationV1::ResolveCommandOutcome,
+        ServiceOperationV1::RecoverCommandOutcome,
     ];
 
     /// Operations whose successful terminal audit names an authoritative
@@ -1456,6 +1460,7 @@ mod tests {
     const APPEND_LINKLESS_SUCCESS_EXCLUSIONS: &[ServiceOperationV1] = &[
         ServiceOperationV1::ExecuteCommand,
         ServiceOperationV1::ResolveCommandOutcome,
+        ServiceOperationV1::RecoverCommandOutcome,
         ServiceOperationV1::DeployContract,
         ServiceOperationV1::DeployQueryModule,
         ServiceOperationV1::DeployReactiveModule,
@@ -1481,6 +1486,7 @@ mod tests {
     const RECONSTRUCT_LINKLESS_SUCCESS_EXCLUSIONS: &[ServiceOperationV1] = &[
         ServiceOperationV1::ExecuteCommand,
         ServiceOperationV1::ResolveCommandOutcome,
+        ServiceOperationV1::RecoverCommandOutcome,
         ServiceOperationV1::DeployContract,
         ServiceOperationV1::DeployQueryModule,
         ServiceOperationV1::ApplyContractMigration,

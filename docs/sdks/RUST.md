@@ -165,8 +165,12 @@ pending or absent record leaves the outcome unknown. The call never admits,
 reserves, or executes, and it is authorized as executing the command would be.
 
 Generated commands, symbolic commands, batch items that re-enter one at a time,
-contextual reactions, and the generated CLI recover through the same routine,
-and so do the Go, TypeScript, and Python bindings through the driver host. A
+and the generated CLI recover through the same routine, and so do the Go,
+TypeScript, and Python bindings through the driver host. Contextual reactions
+are not yet recovered: the server binds a reaction's idempotency value from its
+causation token, so recovery of the submitted request cannot find the
+reaction's stored outcome; re-execute an uncertain reaction with the same
+causation token, which replays it. A
 caller states nothing about recovery: `ApplicationCommand::new(name,
 expected_contract_version, input)` has no recovery argument. Kernel saga
 operations store no command outcome; an uncertain saga operation reports

@@ -8321,6 +8321,7 @@ fn service_link_is_valid(
                     record.operation(),
                     riffdb_types::ServiceOperationV1::ExecuteCommand
                         | riffdb_types::ServiceOperationV1::ResolveCommandOutcome
+                        | riffdb_types::ServiceOperationV1::RecoverCommandOutcome
                         | riffdb_types::ServiceOperationV1::DeployContract
                         | riffdb_types::ServiceOperationV1::DeployQueryModule
                         | riffdb_types::ServiceOperationV1::CreateCapability
@@ -8335,6 +8336,7 @@ fn service_link_is_valid(
                     record.operation(),
                     riffdb_types::ServiceOperationV1::ExecuteCommand
                         | riffdb_types::ServiceOperationV1::ResolveCommandOutcome
+                        | riffdb_types::ServiceOperationV1::RecoverCommandOutcome
                 )
             {
                 return Ok(false);

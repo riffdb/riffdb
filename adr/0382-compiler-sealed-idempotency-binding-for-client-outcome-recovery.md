@@ -1,162 +1,194 @@
 ---
 adr: "0382"
-title: Compiler Sealed Idempotency Binding For Client Outcome Recovery
+title: Input Bound Outcome Recovery For Uncertain Commands
 status: proposed
 tier: guarantee
 date: 2026-11-21
 accepted: null
 acceptance: null
-requires: [ADR-0198]
+requires: [ADR-0179, ADR-0198]
 amends: []
 supersedes: []
 requirements: [DRV-001, DRV-003, DRV-012, PYD-002, PYD-012]
 packages: [WP-957]
 obligations:
-  - id: catalog-declares-idempotency-input
-    description: Generated operations catalog V7 states every command entry's compiler-declared idempotency input, null when the command stores no outcome, and the driver host refuses an unstated or foreign binding.
+  - id: server-answers-only-for-the-request
+    description: RecoverOutcome returns a stored outcome only when its canonical input hash equals the submitted request's, reports idempotency-key reuse for a key that holds different input, and never admits or executes.
     package: WP-957
-    proof: every_command_states_its_compiler_declared_idempotency_input
-  - id: v6-catalog-refused-with-regeneration
-    description: A V6 catalog is refused with a typed error that names the regeneration command; no predecessor reader exists.
-    package: WP-957
-    proof: a_catalog_without_declared_idempotency_inputs_requires_regeneration
+    proof: uncertain_command_recovery_is_equal_across_language_runners
   - id: symbolic-recovery-returns-stored-outcome
-    description: The symbolic Rust API returns the stored outcome after an uncertain submission, with one exact lookup and no resubmission.
+    description: The symbolic Rust API returns the stored outcome after an uncertain submission through one RecoverOutcome call, without resubmitting.
     package: WP-957
     proof: symbolic_command_returns_the_stored_outcome_after_an_uncertain_submission
   - id: generated-recovery-returns-stored-outcome
     description: The generated Rust API returns the stored outcome through the same routine.
     package: WP-957
     proof: generated_command_returns_the_stored_outcome_after_an_uncertain_submission
-  - id: unresolved-lookup-stays-unknown
-    description: A lookup that finds nothing leaves OutcomeUnknown on both Rust surfaces.
+  - id: another-inputs-outcome-is-never-returned
+    description: A key that holds a different request's outcome is reported as idempotency-key reuse on both Rust surfaces.
+    package: WP-957
+    proof: symbolic_command_never_receives_another_inputs_outcome_under_the_same_key
+  - id: unresolved-recovery-stays-unknown
+    description: An absent or pending outcome leaves OutcomeUnknown.
     package: WP-957
     proof: symbolic_command_reports_outcome_unknown_when_no_outcome_is_stored
-  - id: in-process-binding-recovers
-    description: The in-process request the Python binding sends recovers by the idempotency input its generated module states, and a request that does not state it is refused.
+  - id: batch-item-recovers
+    description: A batch item that re-enters individually after an uncertain batch returns its stored outcome.
     package: WP-957
-    proof: an_uncertain_in_process_command_returns_its_stored_outcome
-  - id: undispatched-lookup-is-typed
-    description: Only a lookup the transport's typed error marks as never dispatched is issued again.
+    proof: a_batch_item_returns_the_stored_outcome_after_an_uncertain_batch
+  - id: old-server-refused-by-naming-upgrade
+    description: A server without RecoverOutcome is reported as a typed refusal that names the server upgrade.
+    package: WP-957
+    proof: a_server_without_the_recovery_call_is_refused_by_naming_the_upgrade
+  - id: recovery-has-its-own-operation
+    description: RecoverOutcome is the durable service operation RecoverCommandOutcome (tag 63) with exactly one registry declaration, bounded as command execution is.
+    package: WP-957
+    proof: every_public_operation_has_exactly_one_registry_declaration
+  - id: recovery-audit-is-tag-63
+    description: A succeeded RecoverCommandOutcome audit record carries the stored command's link and persists tag 63; a reader that does not know a persisted operation tag refuses the record with a typed codec error.
+    package: WP-957
+    proof: recover_command_outcome_audit_is_tag_63_and_unknown_tags_are_refused
+    boundary_exempt_reason: The tag and its refusal are a durable codec invariant of the storage API; the public boundary cannot write an arbitrary operation tag.
+  - id: host-accepts-no-caller-binding
+    description: The driver host and the Python in-process path accept no idempotency binding from their local caller.
+    package: WP-957
+    proof: a_request_that_names_its_own_idempotency_binding_is_refused
+  - id: undispatched-call-is-typed
+    description: Only a recovery call the transport's typed error marks as never dispatched is issued again.
     package: WP-957
     proof: a_request_offered_to_a_closed_connection_failed_before_dispatch
     boundary_exempt_reason: The classification reads a transport error type that arises only from a connection-teardown race no public-boundary test can force.
-  - id: language-runners-recover-equally
-    description: The Go, TypeScript, and Python conformance runners observe the stored outcome after an injected uncertain submission and OutcomeUnknown when nothing is stored.
+  - id: catalog-declares-idempotency-input
+    description: Generated operations catalog V7 states every command entry's compiler-declared idempotency input, and the driver host refuses an unstated or foreign binding.
     package: WP-957
-    proof: uncertain_command_recovery_is_equal_across_language_runners
+    proof: every_command_states_its_compiler_declared_idempotency_input
+  - id: v6-catalog-refused-with-regeneration
+    description: A V6 catalog is refused with a typed error that names the regeneration command.
+    package: WP-957
+    proof: a_catalog_without_declared_idempotency_inputs_requires_regeneration
 review_triggers:
-  - A command entry omits its idempotency input, or a reader infers it from anything but the catalog or the generated binding.
-  - The driver host accepts an idempotency input named by its local caller.
-  - Recovery resubmits a command, repeats a lookup that was sent, or exceeds three dispatches.
-  - A V6 catalog is read, or a predecessor reader is added.
-  - A public command constructor makes the recovery binding optional or defaulted.
+  - SDK recovery uses the key-only GetOutcome lookup, or RecoverOutcome answers for anything but the exact submitted request.
+  - RecoverOutcome admits, reserves, or executes, or is authorized more weakly than executing the command.
+  - Recovery resubmits a command, repeats a call that was sent, exceeds three dispatches, or outlives one request deadline.
+  - The driver host accepts an idempotency binding from its local caller.
+  - RecoverCommandOutcome changes tag, shares another operation's registry declaration, or is exposed on MCP or REST.
   - An acceptance stamp is written by anyone other than the maintainer.
 ---
-# ADR-0382: Compiler Sealed Idempotency Binding For Client Outcome Recovery
+# ADR-0382: Input Bound Outcome Recovery For Uncertain Commands
 
 ## Context
 
-After an uncertain command submission the generated Rust binding looked the
-outcome up once by the same idempotency key, while the symbolic Rust API, and
+After an uncertain command submission only the generated Rust binding looked
+the outcome up, by the key-only `GetOutcome` call. The symbolic Rust API, and
 through it the driver host and the Go, TypeScript, and Python bindings,
-reported `OutcomeUnknown` without asking. The same failure therefore returned
-a stored outcome on one surface and an error on four. `DRV-012` and `PYD-012`
-require equal recovery across languages, and the maintainer decided on
-2026-11-21 that the lookup belongs in the shared path.
+reported `OutcomeUnknown`. `DRV-012` and `PYD-012` require equal recovery
+across languages, and the maintainer decided on 2026-11-21 that recovery
+belongs in the shared path.
 
-The lookup needs the command's contract lineage, name, and idempotency key.
-The key is whichever input the contract names in its `idempotency_key` clause.
-Only the compiled plan and generated per-command code knew that name. The
-symbolic command, the generated operations catalog (V6), and the local driver
-protocol did not carry it, so the shared path could not form the lookup.
+A key-only lookup cannot be safe there. It needs the name of the idempotency
+input, which only the compiled plan knew, and it returns whatever outcome the
+key holds, including the outcome of a different request that reused the key.
+The first revision of this record sealed the input name into the catalog and
+the Python module. Review found that the stored-outcome mode could then
+return another request's outcome, so the key and the comparison moved to the
+server.
 
 ## Decision
 
-1. The generated operations catalog advances to
-   `riffdb-generated-application-operations/v7`. V7 is V6 plus one field on
-   every command entry, `idempotency_input`: the name of the input the plan
-   declares, or `null` for a command that stores no outcome (a command with no
-   idempotency clause, or a saga control operation). The key is always present.
-2. V7 is the only command-bearing identity written or read. A V6 catalog is
-   refused with `CatalogError::RegenerationRequired`, whose message names
-   `riffdb application lock --write`. There is no V6 reader and no dual-read path.
-   V2 through V5, which carry no commands, are unchanged.
-3. The driver host takes the binding from the catalog and the lineage from the
-   exact lock. It never accepts an idempotency input from its local caller.
-   The Go and TypeScript socket protocol is unchanged.
-4. The in-process request of the Python binding gains a required
-   `idempotency_input` (a name or `null`). The generated Python module emits
-   it from the compiled plan, as it already emits the plan hash. A request
-   that omits the key, or names an input the command does not carry, is
-   refused before anything is sent. That path has no catalog to read, so the
-   compiler-generated module is its sealed source.
-5. `ApplicationCommand::new` takes a required `CommandOutcomeRecovery`:
-   `IdempotencyInput { contract_lineage, input }` or `NoStoredOutcome`. The
-   named input must be present as a nonempty string or a UUID. There is no
-   default and no optional form.
-6. One routine in the Rust client performs recovery for every surface: submit
-   within the attempt budget; if that ends in `OutcomeUnknown`, issue the
-   exact same-key lookup once; return a found outcome as the command's
-   response; otherwise report `OutcomeUnknown`. The symbolic and generated
-   command forms are its only two lookup sources.
-7. A lookup the transport's typed error marks as never dispatched is issued
-   again on a fresh connection, at most three dispatches in all. A lookup
-   that was sent is never repeated, whatever its result. Recovery never
-   resubmits the command, and each dispatched lookup keeps the channel's own
-   request deadline.
-8. A UUID idempotency input is looked up under its canonical text, which is
-   the text the server stores the outcome under.
+1. `CommandService.RecoverOutcome(ExecuteCommandRequest) returns
+   (GetOutcomeResponse)` is added. The request is the exact submitted
+   command request.
+2. The server prepares the active command as execution does, extracts the key
+   from the request, and authorizes before any key probe, exactly as
+   executing the command would be authorized. It selects the stored plan as
+   execution does, normalizes the input, and derives the canonical input hash
+   with the same function execution uses. A stored outcome with an equal
+   hash is returned; a record the key holds for a different hash is reported
+   as `IdempotencyKeyReuse`; an absent record is `NotFound`; a pending one is
+   `OutcomeUnknown`. Recovery never admits, reserves, or executes. On a
+   replicated primary a found outcome waits for commit quorum and requires a
+   valid primary lease.
+3. RecoverOutcome is its own durable service operation,
+   `ServiceOperationV1::RecoverCommandOutcome` (tag 63), with its own
+   registry declaration (`ExecuteCommandRequest` to `GetOutcomeResponse`,
+   command exchange bounds, `InvokeCommand`, read-only, gRPC and in-process
+   ingress only). It is not exposed on MCP or REST. It is authorized with the
+   same permission and stored-fact checks as an outcome lookup and audited
+   under its own tag; a succeeded record links the stored command. ADR-0179
+   is unchanged. The new tag is written into service-audit record V2.
+4. One routine in the Rust client recovers for every surface: symbolic and
+   generated commands, batch items that re-enter individually after an
+   uncertain batch, the generated CLI (`command run`), and the driver host for
+   Go, TypeScript, and Python. After an uncertain submission it offers the
+   exact request once to RecoverOutcome and returns a found outcome as the
+   command's response; otherwise it reports `OutcomeUnknown`.
+5. The whole recovery is bounded by one request deadline. A call the
+   transport's typed error marks as never dispatched is issued again on a
+   fresh connection, at most three dispatches. A call that was sent is never
+   repeated, and recovery never resubmits the command.
+6. A server that answers `Unimplemented` is reported as
+   `ProtocolFailureKind::OutcomeRecoveryUnsupported` (driver code
+   `RDB-DRIVER-0102`, Python `OutcomeRecoveryUnsupported`), which names the
+   server upgrade.
+7. Kernel saga operations store no command outcome and are never offered to
+   recovery. Loss of the local driver socket after the host accepted an
+   invocation is reported as `OutcomeUnknown` with
+   `resolve_with_same_idempotency_key`.
+8. The driver host and the Python in-process path accept no idempotency
+   binding from their local caller. The in-process request field
+   `idempotency_input` and its `RegenerationRequired` refusal are retired; a
+   request that names a binding is invalid input.
+9. Generated operations catalog V7 still states each command's
+   `idempotency_input`, and the driver host still checks it against the input
+   schema and refuses V6 with `CatalogError::RegenerationRequired`. Recovery
+   no longer reads it.
 
 ## Options considered
 
-1. **Catalog declares the binding (chosen):** the compiler states it once and
-   the host reads it. The socket protocol and the Go and TypeScript generators
-   do not change.
-2. **Each binding sends the input name with every invocation:** rejected. The
-   host would trust a name supplied by its local caller, and the protocol and
-   three generators would change.
-3. **The server resolves the key from a resubmitted input:** rejected. It adds
-   a wire message and moves client recovery into the authoritative path.
-4. **Keep V6 readable beside V7:** rejected. Catalogs are generated artifacts;
-   regenerating is the upgrade, and a second reader would leave a path with no
-   recovery.
+1. **Server-derived key and comparison (chosen):** the server already owns
+   the key, the plan, and the hash, so no client can name a wrong input or
+   receive another request's outcome.
+2. **Catalog-sealed input name with a client lookup (first revision):**
+   rejected. A key-only lookup returns another request's outcome under a
+   reused key, and the binding must be carried by every surface.
+3. **Reuse `ResolveCommandOutcome` as the operation (ADR-0179):** rejected.
+   Recovery takes a different request and authorization path, so it gets its
+   own declaration and tag.
 
 ## Consequences
 
-- Breaking: every application and adapter with commands must be regenerated
-  with the new CLI. Regeneration rewrites `generated/mcp/tools.json`, the
-  generated Python module, and the two matching hashes in the application
-  lock. Contract bundles, plan hashes, and stored database bytes do not
-  change, so no data conversion exists or is needed.
-- Breaking: every Rust caller of `ApplicationCommand::new` states the
-  recovery binding.
-- Breaking: a Python runtime and a generated Python module from different
-  releases refuse each other's command requests.
-- A stored outcome is now returned where four surfaces reported
-  `OutcomeUnknown`. Callers that resolved those themselves keep working.
-- Not covered: items of a symbolic command batch that end in uncertainty
-  still re-enter by resubmission under the same key and report
-  `OutcomeUnknown` without a lookup. Contextual reactions resolve by their
-  event delivery identity and declare `NoStoredOutcome`.
+- Breaking: a server without RecoverOutcome refuses recovery by naming the
+  upgrade; an old server still serves the command itself.
+- A new durable audit operation tag: a binary built before tag 63 that reads
+  such a record refuses it with `DurableCodecErrorKind::CorruptData`, not
+  with an unknown-generation refusal.
+- Not resolved, maintainer decision required: contextual reactions. The
+  client offers a reaction's command to RecoverOutcome, but the server binds
+  a reaction's idempotency value from its causation claims at execution, so
+  the submitted request derives a different key and recovery answers
+  `NotFound`, leaving `OutcomeUnknown`. Re-executing the reaction with the
+  same causation token replays its stored outcome under the bound key.
+- Not resolved, maintainer decision required: retiring catalog V7's
+  `idempotency_input`. V7 is unreleased; retirement restores V6 as the sole
+  command-bearing identity, refuses V7, edits the version topology, and
+  regenerates every application lock and dependent fixture.
 
 ## Standing design tests
 
-- **Interface safety:** a public caller cannot build a command without
-  stating how its uncertainty resolves, cannot make the host use a binding the
-  compiler did not emit, and cannot cause a resubmission through recovery.
-- **Scale:** recovery adds at most one served lookup and three dispatches per
-  uncertain command, independent of data size and concurrency.
+- **Interface safety:** a caller cannot name the key recovery uses, cannot
+  receive an outcome stored for a different request, and cannot cause a
+  resubmission or an execution through recovery.
+- **Scale:** recovery adds at most one served call and three dispatches per
+  uncertain command within one deadline, independent of data size.
 
 ## Checks
 
-- `crates/riffdb-driver-host/tests/application_boundary.rs` freezes the V7
-  field, its refusals, and the V6 refusal.
-- `tests/grpc/standby_failover_uncertainty.rs` proves both Rust surfaces
-  against a peer that loses the connection and then answers the lookup.
-- `crates/riffdb-driver-host/tests/in_process_recovery.rs` proves the Python
-  in-process path; the driver host's own tests prove the locally invoked path.
-- `./scripts/check-version-topology` holds V6 retired and V7 current;
-  `./scripts/check-generated` holds every regenerated catalog and lock.
-- Open under WP-957: the per-language conformance runners do not yet inject
-  an uncertain submission.
+- `tests/grpc/standby_failover_uncertainty.rs` proves both Rust surfaces,
+  batch re-entry, key reuse, pending outcomes, failover, and the upgrade
+  refusal against a peer that loses the connection.
+- `tests/drivers/recovery_parity.py` runs every language runner and the CLI
+  against a real server behind a severing proxy, stored and unknown.
+- `tests/public_guarantees/uncertainty_and_restart_recovery.rs` proves the
+  real server refuses a different request under a used key.
+- `crates/riffdb-proto/tests/generated_operation_validation.rs` holds the
+  registry declaration; the storage-API codec tests hold tag 63.

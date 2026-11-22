@@ -90,6 +90,7 @@ pub const fn operation_grows_authoritative_storage(operation: ServiceOperationV1
         | WatchNamedQuery
         | InspectVectorState
         | ResolveCommandOutcome
+        | RecoverCommandOutcome
         | GetCommit
         | ScanCommits
         | SubscribeToCommits
@@ -178,6 +179,7 @@ pub const fn operation_uses_write_rate_bucket(operation: ServiceOperationV1) -> 
         | WatchNamedQuery
         | InspectVectorState
         | ResolveCommandOutcome
+        | RecoverCommandOutcome
         | GetCommit
         | ScanCommits
         | SubscribeToCommits
@@ -225,6 +227,7 @@ fn requires_primary(operation: ServiceOperationV1) -> bool {
         DeployContract
         | ExecuteCommand
         | ResolveCommandOutcome
+        | RecoverCommandOutcome
         | GetCommit
         | ScanCommits
         | SubscribeToCommits
@@ -288,6 +291,7 @@ mod tests {
         for operation in [
             ExecuteCommand,
             ResolveCommandOutcome,
+            RecoverCommandOutcome,
             DeployContract,
             DeployQueryModule,
             DeployReactiveModule,
@@ -360,6 +364,7 @@ mod tests {
 
         for non_growing_read_or_recovery in [
             ResolveCommandOutcome,
+            RecoverCommandOutcome,
             GetEntity,
             ScanIndex,
             QueryProjection,

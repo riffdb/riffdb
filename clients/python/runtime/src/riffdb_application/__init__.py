@@ -582,14 +582,6 @@ class OutcomeRecoveryUnsupported(OutcomeUnknown):
     """
 
 
-class RegenerationRequired(InvalidInput):
-    """The generated application module comes from an earlier RiffDB release.
-
-    The request was refused before anything was sent. Regenerate the
-    application with ``riffdb application lock --write``.
-    """
-
-
 class UnsupportedTransportOperation(Exception):
     """The connected transport cannot carry this operation.
 
@@ -637,12 +629,6 @@ def _translate_native(error: BaseException, *, mutating: bool = False) -> Except
         return ProtocolError("the RiffDB peer returned an invalid application response")
     if kind == "connection_failure":
         return ConnectionFailure("the RiffDB transport is unavailable")
-    if kind == "regeneration_required":
-        return RegenerationRequired(
-            "generated application module was produced by an earlier RiffDB "
-            "release; regenerate the application with "
-            "`riffdb application lock --write`"
-        )
     if kind == "outcome_unknown":
         return OutcomeUnknown("the command outcome remains unknown")
     if kind == "outcome_recovery_unsupported":
@@ -1570,7 +1556,6 @@ __all__ = [
     "QueryOptions",
     "QueryConsistency",
     "QueryResponseIdentity",
-    "RegenerationRequired",
     "RiffDate",
     "RiffDbApplicationError",
     "SourceSpan",
