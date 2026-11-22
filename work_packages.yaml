@@ -36636,6 +36636,35 @@ work_packages:
   - Saga resume replaces retained authority on a running saga or with a wider grant.
   - Saga cancel drops a pending forward step by any path other than the atomic drop and saga step fence of ADR-0378.
   - Follower retirement proceeds without a valid primary lease.
+  closure:
+    status: complete
+    completed_at: '2026-11-22'
+    evidence: adr/0377-pass-6-policy-acknowledgement-cutoff-saga-authority-and-retirement-gating.md
+    decision: ADR-0377 was accepted by the maintainer on 2026-11-22 with the
+      implementation already on main. The proof-gap commits 63c37a114, 38d9afec1,
+      517d337e0 and c5775f8a6 added the public-boundary proofs the record's
+      Consequences list; all 25 obligations resolve to existing tests and every
+      listed requirement carries a tag on a package test.
+    decisions_taken:
+    - Saga resume by a different capability does not compare expiry (ADR-0377
+      decision 5, builder choice, confirmed by the maintainer's acceptance of the
+      record text).
+    - Voter-scoped replication health reads the published durable snapshot through
+      a new storage-api method, replication_source_progress_for_voters_v3, whose
+      default implementation refuses; the redb snapshot implements it with the
+      existing observe_for_voters.
+    - The second-principal F-166 proof runs on the service harness, not a real
+      daemon, because a stored legacy module cannot reach a daemon through a
+      public path (ADR-0377 Consequences).
+    requirements_satisfied:
+    - MIG-015
+    - SEC-001
+    - MCP-001
+    - REP-003
+    - TXN-001
+    - CMP-001
+    - DSL-001
+    - REC-001
 - id: WP-951
   name: Saga-fenced step commit and atomic cancel drop
   tier: guarantee
