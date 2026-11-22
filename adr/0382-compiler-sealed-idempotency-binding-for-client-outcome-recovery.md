@@ -1,11 +1,11 @@
 ---
 adr: "0382"
 title: Input Bound Outcome Recovery For Uncertain Commands
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: accepted the exact text at the tip of builder-e-recover-outcome (490bd4c75), titled Input Bound Outcome Recovery For Uncertain Commands'
 requires: [ADR-0179, ADR-0198]
 amends: []
 supersedes: []

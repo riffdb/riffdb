@@ -1225,8 +1225,10 @@ P8 support is limited to one direct UUID or bounded-string idempotency input.
 
 `CTX-005` Before a new reaction commit, the service MUST validate causation
 token, live lease, history incarnation, database, partition, principal, and
-target command. An expired token MAY resolve an exact prior outcome but MUST
-NOT admit a new command.
+target command. A reaction whose lease is no longer live, or whose token has
+expired, MUST run replay-only: the exact prior outcome stored under its
+token-bound key for the same principal and command MAY be returned, subject to
+the ordinary stored-fact checks, and a new command MUST NOT be admitted.
 
 `CTX-006` Reaction provenance MUST persist the causing event and inherited root
 request correlation atomically with the command. Normal event delivery MUST
@@ -9143,25 +9145,58 @@ expressiveness shape. Classification does not substitute for execution.
 - `DRV-001`: The first-party Rust application client MUST remain the sole owner
   of remote endpoint/TLS trust, connection pooling, credential/database
   handshake, public-status validation, retry, replay, uncertainty recovery,
-  cancellation, read-after-commit, and reactive cursor resumption.
-  After an uncertain command submission the Rust client MUST perform one
-  bounded same-key outcome lookup before reporting `OutcomeUnknown`, for
-  every calling surface: symbolic, generated, and driver-hosted Go,
-  TypeScript, and Python. A stored outcome MUST be returned as the command
-  result. A lookup that provably never left the process MAY be issued again
-  on a fresh connection, at most three dispatches; a lookup that was sent
-  MUST NOT be repeated, and recovery MUST NOT resubmit the command
+  cancellation, read-after-commit, and reactive cursor resumption. After an
+  uncertain contract command submission the Rust client MUST offer the exact
+  submitted request once to the server's input-bound `RecoverOutcome` call
+  before reporting `OutcomeUnknown`, for every calling surface: symbolic and
+  generated commands, command batch items that re-enter individually, the
+  generated CLI, and driver-hosted Go, TypeScript, and Python. SDK recovery MUST
+  NOT use the key-only `GetOutcome` lookup. The server MUST answer only for that
+  request: a stored outcome whose canonical input hash equals the request's MUST
+  be returned as the command result, a stored deterministic failure of that
+  request MUST be returned as `CommandExecutionFailed`, a record the same key
+  holds for different input MUST be reported as idempotency-key reuse, a pending
+  record of that request, or an absent record, MUST leave the outcome unknown,
+  and recovery MUST NOT admit, reserve, or execute. `RecoverOutcome` MUST
+  require the permission to invoke the command, MUST release an answer only when
+  the stored owner, tenant, and partition match the caller, and MUST reveal
+  nothing to a caller who could not execute the command. A recovery call that
+  provably never left the process MAY be issued again on a fresh connection, at
+  most three dispatches; a call that was sent MUST NOT be repeated, recovery
+  MUST NOT resubmit the command, and the whole recovery MUST be bounded by one
+  request deadline. A server without the call MUST be reported as a typed
+  refusal that names the server upgrade. Kernel saga operations store no command
+  outcome and are keyed by their saga identity, so an uncertain saga operation
+  MUST NOT be offered to `RecoverOutcome` on any binding; it reports
+  `OutcomeUnknown` and is resolved by reading or repeating it under that
+  identity. A contextual reaction's idempotency value is bound by the server
+  from its causation token, so an uncertain reaction MUST NOT be offered to
+  `RecoverOutcome`: the client MUST re-execute the same reaction with the same
+  causation token, selection, and command, at most three dispatches within one
+  request deadline, and the server MUST replay the outcome stored under the
+  token-bound key without a second commit, also after the reaction's lease
+  expired or was redelivered (`CTX-005`); a reaction still uncertain after that
+  reports `OutcomeUnknown`. The loss of a local driver socket after the host
+  accepted an invocation is reported to the binding as `OutcomeUnknown` with
+  `resolve_with_same_idempotency_key`; the binding's same-key resubmission is
+  deduplicated by the server. Same-key failover resubmission to a standby after
+  recovery on the primary reported `OutcomeUnknown` is the bounded attempt
+  policy, not recovery, and each peer runs the same input-bound recovery
   (ADR-0382).
 - `DRV-002`: Go and server-side TypeScript MUST use one long-lived first-party
   Rust `riffdb-driverd` process over a protected local socket; generated target
   code MUST NOT implement remote gRPC trust or start one subprocess per call.
 - `DRV-003`: The driver host MUST load one exact application lock, generated
   operation catalog, database selector, and protected role credentials and
-  expose only named application operations present in that catalog.
-  The generated operation catalog MUST declare each mutating command's
-  idempotency input, and the driver host MUST take that binding from the
-  catalog and never from its local caller. A catalog that does not declare
-  it MUST be refused with a typed error that names regeneration (ADR-0382).
+  expose only named application operations present in that catalog. The
+  generated operation catalog MUST state every command entry's idempotency
+  input, as the input its contract names in the `idempotency_key` clause or
+  `null` for an entry without one. The driver host MUST refuse a catalog that
+  omits it, names an input the command does not have, or names an input that is
+  not a direct string or UUID, and MUST refuse a V6 catalog with a typed error
+  that names regeneration. The driver host MUST NOT accept an idempotency
+  binding from its local caller; outcome recovery derives the key on the server
+  from the submitted request (ADR-0382).
 - `DRV-004`: The local driver protocol MUST be closed, versioned, length-bounded,
   schema-hashed, and identity-pinned. It MUST NOT carry bearer credentials,
   numeric IDs, field masks, raw Protobuf, arbitrary methods, endpoints, kernel
