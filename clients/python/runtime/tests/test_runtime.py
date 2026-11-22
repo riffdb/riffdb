@@ -351,6 +351,28 @@ class RuntimeTests(unittest.TestCase):
             _translate_native(cancellation)
         self.assertIs(raised.exception, cancellation)
 
+    # req: DRV-001, DRV-012, PYD-002
+    def test_recovery_refusals_are_typed_and_name_their_remedy(self) -> None:
+        from riffdb_application import (
+            InvalidInput,
+            OutcomeRecoveryUnsupported,
+            OutcomeUnknown,
+            RegenerationRequired,
+        )
+
+        unsupported = _translate_native(
+            _native.NativeError("outcome_recovery_unsupported", ""), mutating=True
+        )
+        self.assertIs(type(unsupported), OutcomeRecoveryUnsupported)
+        # The outcome is still unknown, so existing handlers keep working.
+        self.assertIsInstance(unsupported, OutcomeUnknown)
+        self.assertIn("upgrade the server", str(unsupported))
+
+        regeneration = _translate_native(_native.NativeError("regeneration_required", ""))
+        self.assertIs(type(regeneration), RegenerationRequired)
+        self.assertIsInstance(regeneration, InvalidInput)
+        self.assertIn("riffdb application lock --write", str(regeneration))
+
     # req: DRV-012
     def test_checked_public_storage_failure_remains_typed_and_retryable(self) -> None:
         encoded = json.dumps(

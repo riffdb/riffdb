@@ -173,7 +173,8 @@ bind the compiler's command ID and underscore MCP name, exact input and outcome
 schemas, the service-owned operation envelope, and the mechanically composed
 hosted output schema. Each command entry also states `idempotency_input`: the
 input its contract names in the `idempotency_key` clause, or `null` for a
-command that stores no outcome. Command and visible-query `mcp_descriptor` objects contain
+command that stores no outcome. Outcome recovery does not read it; the server
+derives the key from the submitted request. Command and visible-query `mcp_descriptor` objects contain
 only `name`, `inputSchema`, `outputSchema`, and the four standard safety hints.
 The catalog is a generated expectation for parity checking; the live policy
 grant still decides visibility and the service still owns dispatch.
@@ -192,15 +193,22 @@ contract bundle, plan hashes, and database contents are untouched.
 
 ### Uncertain commands
 
-When a command's submissions end in uncertainty, the host looks its outcome up
-once by the value of the declared idempotency input before it answers. A
-stored outcome is returned as an ordinary result. Only when nothing is stored,
-or the lookup itself cannot be answered, does the caller receive the
-`OutcomeUnknown` error with `outcome_uncertain: true`. The host takes the
-input name from the catalog; nothing a local caller sends can change it. The
-command is never resubmitted by this recovery. Go, TypeScript, and
-socket-connected Python callers get this behaviour without any change to
-their generated code. Commands that are part of a batch are not looked up. Reactive entries retain their closed
+When a command's submissions end in uncertainty, the host offers the exact
+request it submitted once to the server's input-bound `RecoverOutcome` call
+before it answers. The server derives the key and compares the input itself:
+a stored outcome of the same input is returned as an ordinary result, and a
+record the same key holds for different input is the `RDB-COMMAND-0101`
+idempotency-key-reuse error with `outcome_uncertain: false`, never the other
+request's result. Only when nothing is stored, the record is still pending,
+or the call cannot be answered does the caller receive the `OutcomeUnknown`
+error with `outcome_uncertain: true`. Nothing a local caller sends can change
+which request is recovered. The command is never resubmitted by this
+recovery. A server that predates the call is reported as `RDB-DRIVER-0102`
+("the server does not support outcome recovery; upgrade the server") with
+`outcome_uncertain: true`. Go, TypeScript, and socket-connected Python callers
+get this behaviour without any change to their generated code. Batch items
+whose batch reply is lost re-enter one at a time under their own keys, and a
+re-entry that ends in uncertainty is recovered the same way. Reactive entries retain their closed
 operation kind and action, and contextual reactions still pin the declared
 reaction and target command identity.
 

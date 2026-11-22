@@ -35,12 +35,13 @@ pub use protocol::{
     DriverValue, DriverVector, FrameCodec, InvokeOptions, MAX_DRIVER_FRAME_BYTES, ProtocolError,
 };
 pub use protocol_core::{
-    BindingError, DriverSocketState, InProcessCommand, InProcessQuery, ProtocolCoreError,
-    QueryDispatchResult, VerifiedSocketSession, application_value_to_python_json,
-    classify_application_client_error, classify_client_error, classify_driver_error_response,
-    dispatch_command, dispatch_named_query, lower_driver_value, normalize_python_value,
-    normalize_python_value_request, parse_in_process_command, parse_in_process_query,
-    raise_driver_value, validate_driver_role_name,
+    BindingError, DriverSocketState, InProcessCommand, InProcessQuery,
+    OUTCOME_RECOVERY_UNSUPPORTED_CODE, ProtocolCoreError, QueryDispatchResult,
+    VerifiedSocketSession, application_value_to_python_json, classify_application_client_error,
+    classify_client_error, classify_driver_error_response, dispatch_command, dispatch_named_query,
+    lower_driver_value, normalize_python_value, normalize_python_value_request,
+    parse_in_process_command, parse_in_process_query, raise_driver_value,
+    validate_driver_role_name,
 };
 pub use socket::{DriverSocket, SocketError};
 
@@ -58,10 +59,10 @@ pub mod in_process {
         ApplicationEventMutationResult, ApplicationEventProgressCursor,
         ApplicationEventPullDisposition, ApplicationLiveQueryStream, ApplicationLiveQueryUpdate,
         ApplicationReactiveOperation, ApplicationRecord, ApplicationValue, BearerCredential,
-        CallMetadata, ClientError, CommandOutcomeRecovery, DatabaseAlias, DetailsFreeStatus,
-        EventConsumerOptions, LiveQueryCursor, LiveQueryPatchOperation, NamedQueryResult,
-        PublicError, StableApplicationClient, TraceParent, VectorStateInspection,
-        VectorStateInspectionKind, VectorStateInspectionResult, app_v1,
-        load_protected_bearer_credential, raise_query_result, raise_value,
+        CallMetadata, ClientError, DatabaseAlias, DetailsFreeStatus, EventConsumerOptions,
+        LiveQueryCursor, LiveQueryPatchOperation, NamedQueryResult, PublicError,
+        StableApplicationClient, TraceParent, VectorStateInspection, VectorStateInspectionKind,
+        VectorStateInspectionResult, app_v1, load_protected_bearer_credential, raise_query_result,
+        raise_value,
     };
 }

@@ -27,8 +27,8 @@ use riffdb_auth::bootstrap_secret::{
 use riffdb_client_rust::{
     ApplicationCommand, ApplicationContract, ApplicationValue, AttemptBudget, BearerCredential,
     BootstrapCallMetadata, BootstrapCredential as TransportBootstrapCredential, CallMetadata,
-    CommandOutcomeRecovery, NamedQuery, NamedQueryResult, RiffDbClient, StableApplicationClient,
-    app_v1, generate_capability_id, generate_request_id, v1,
+    NamedQuery, NamedQueryResult, RiffDbClient, StableApplicationClient, app_v1,
+    generate_capability_id, generate_request_id, v1,
 };
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_contract_ir::ContractBundle;
@@ -1888,7 +1888,6 @@ impl RiffdbSaasRunner {
                         ),
                         ("created_at".to_owned(), timestamp_value(org.created_at_ms)),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -1929,7 +1928,6 @@ impl RiffdbSaasRunner {
                         ),
                         ("active".to_owned(), ApplicationValue::Bool(user.active)),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -1992,7 +1990,6 @@ impl RiffdbSaasRunner {
                         ),
                         ("issued_at".to_owned(), timestamp_value(inv.issued_at_ms)),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -2037,7 +2034,6 @@ impl RiffdbSaasRunner {
                         ),
                         ("updated_at".to_owned(), timestamp_value(proj.updated_at_ms)),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -2113,7 +2109,6 @@ impl RiffdbSaasRunner {
                             timestamp_value(task.completed_at_ms),
                         ),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -2176,7 +2171,6 @@ impl RiffdbSaasRunner {
                             timestamp_value(sig.recorded_at_ms),
                         ),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -4129,15 +4123,6 @@ where
         .build()
         .map_err(|e| format!("tokio runtime build: {e}"))?;
     rt.block_on(Pin::from(Box::new(future)))
-}
-
-/// Every command this benchmark submits by name is a mutating command whose
-/// contract declares `idempotency_key idempotency_key`.
-fn idempotency_recovery() -> CommandOutcomeRecovery {
-    CommandOutcomeRecovery::IdempotencyInput {
-        contract_lineage: CONTRACT_LINEAGE.to_owned(),
-        input: "idempotency_key".to_owned(),
-    }
 }
 
 #[cfg(test)]

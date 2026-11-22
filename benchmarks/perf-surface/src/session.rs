@@ -16,7 +16,7 @@ use riffdb_auth::bootstrap_secret::{
 use riffdb_client_rust::{
     ApplicationCommand, ApplicationUuid, ApplicationValue, AttemptBudget, BearerCredential,
     BootstrapCallMetadata, BootstrapCredential as TransportBootstrapCredential, CallMetadata,
-    CommandOutcomeRecovery, RiffDbClient, StableApplicationClient, app_v1, generate_request_id, v1,
+    RiffDbClient, StableApplicationClient, app_v1, generate_request_id, v1,
 };
 
 /// Connect and per-call ceiling. Long enough for a cold start, short enough
@@ -213,24 +213,12 @@ pub fn publish_document_input(
 }
 
 /// Builds the named command the measurement drives.
-///
-/// Both commands of the `PerfSurface` contract template (`CreateWorkspace` and
-/// `PublishDocument`) are mutating and declare `idempotency_key
-/// idempotency_key` under every mechanism, so the recovery binding is fixed.
 pub fn command(
     name: &str,
     input: BTreeMap<String, ApplicationValue>,
 ) -> Result<ApplicationCommand, SessionError> {
-    ApplicationCommand::new(
-        name,
-        Some(1),
-        input,
-        CommandOutcomeRecovery::IdempotencyInput {
-            contract_lineage: "PerfSurface".to_owned(),
-            input: "idempotency_key".to_owned(),
-        },
-    )
-    .map_err(|error| SessionError::Input(format!("{error:?}")))
+    ApplicationCommand::new(name, Some(1), input)
+        .map_err(|error| SessionError::Input(format!("{error:?}")))
 }
 
 /// Connects an application client bound to `token`.

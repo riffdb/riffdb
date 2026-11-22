@@ -1054,6 +1054,12 @@ mod tests {
             riffdb_service::ResolveCommandOutcomeRequest,
             riffdb_service::ResolveCommandOutcomeResult
         );
+        denied_operation!(
+            recover_command_outcome,
+            RequestContext,
+            riffdb_service::ExecuteCommandRequest,
+            riffdb_service::ResolveCommandOutcomeResult
+        );
     }
 
     impl QueryApplication for ClosedApplicationService {

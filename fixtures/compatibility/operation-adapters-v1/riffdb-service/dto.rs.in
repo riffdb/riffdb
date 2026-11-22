@@ -3832,6 +3832,7 @@ pub struct AuthoritativeOutcomeFacts {
     owner_tenant_scope: TenantScope,
     partition: PartitionKey,
     locator_digest: OutcomeLocatorDigestEvidence,
+    canonical_input_hash: CanonicalInputHash,
 }
 
 impl AuthoritativeOutcomeFacts {
@@ -3848,6 +3849,7 @@ impl AuthoritativeOutcomeFacts {
         owner_tenant_scope: TenantScope,
         partition: PartitionKey,
         locator_digest: OutcomeLocatorDigestEvidence,
+        canonical_input_hash: CanonicalInputHash,
     ) -> Self {
         Self {
             lineage,
@@ -3859,6 +3861,7 @@ impl AuthoritativeOutcomeFacts {
             owner_tenant_scope,
             partition,
             locator_digest,
+            canonical_input_hash,
         }
     }
 
@@ -3914,6 +3917,15 @@ impl AuthoritativeOutcomeFacts {
     #[must_use]
     pub const fn locator_digest(&self) -> &OutcomeLocatorDigestEvidence {
         &self.locator_digest
+    }
+
+    /// Returns the canonical input hash admission stored with this identity.
+    ///
+    /// It is compared, never disclosed: input-bound outcome recovery answers
+    /// only when a resubmitted input derives the same hash.
+    #[must_use]
+    pub const fn canonical_input_hash(&self) -> CanonicalInputHash {
+        self.canonical_input_hash
     }
 }
 
@@ -11409,6 +11421,11 @@ contract OutcomeShapes version 1 {
             TenantScope::Global,
             partition.finish().expect("bounded partition key"),
             digest.clone(),
+            CanonicalInputHash::from_bytes([0x33; 32]),
+        );
+        assert_eq!(
+            facts.canonical_input_hash(),
+            CanonicalInputHash::from_bytes([0x33; 32])
         );
         let states = [
             AuthoritativeOutcomeSnapshot::Pending(facts.clone()),

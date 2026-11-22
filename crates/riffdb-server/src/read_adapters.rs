@@ -2204,6 +2204,7 @@ fn map_admission_state(
                 outcome.identity().tenant_scope().clone(),
                 outcome.partition_key().clone(),
                 outcome_locator_digest(outcome.identity())?,
+                outcome.canonical_input_hash(),
             );
             let result = AuthoritativeJournaledOutcome::new(
                 outcome.commit_sequence(),
@@ -2236,6 +2237,7 @@ fn outcome_facts(
         pending.identity().tenant_scope().clone(),
         pending.partition_key().clone(),
         outcome_locator_digest(pending.identity())?,
+        pending.canonical_input_hash(),
     ))
 }
 

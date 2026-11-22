@@ -676,6 +676,14 @@ impl riffdb_service::CommandApplication for ProjectionService {
         }
         Box::pin(async { Ok(ResolveCommandOutcomeResult::NotFound) })
     }
+    fn recover_command_outcome(
+        &self,
+        context: RequestContext,
+        _request: riffdb_service::ExecuteCommandRequest,
+    ) -> ServiceFuture<'_, ResolveCommandOutcomeResult> {
+        self.observe(&context, ServiceOperationV1::ResolveCommandOutcome);
+        Box::pin(async { Ok(ResolveCommandOutcomeResult::NotFound) })
+    }
 }
 
 impl QueryApplication for ProjectionService {
@@ -3785,8 +3793,8 @@ async fn transport_authenticates_and_caps_concurrency_before_decoding_command_an
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_named_queries_preserve_carrier_response_across_cache_races() {
     use riffdb_client_rust::{
-        ApplicationCommand, ApplicationContract, AttemptBudget, CommandOutcomeRecovery, NamedQuery,
-        QueryOptions, StableApplicationClient, clear_raised_query_caches_for_test,
+        ApplicationCommand, ApplicationContract, AttemptBudget, NamedQuery, QueryOptions,
+        StableApplicationClient, clear_raised_query_caches_for_test,
         install_before_raise_query_result_hook_for_test,
     };
     use riffdb_proto::{
@@ -3909,13 +3917,7 @@ async fn concurrent_named_queries_preserve_carrier_response_across_cache_races()
     // StrictProstDecoder::decode and raise_query_result_shared_from_client_wire.
     let write_head_1 = writer_client
         .execute_command(
-            ApplicationCommand::new(
-                "WriteTuple",
-                Some(1),
-                tuple_input(),
-                CommandOutcomeRecovery::NoStoredOutcome,
-            )
-            .expect("write command"),
+            ApplicationCommand::new("WriteTuple", Some(1), tuple_input()).expect("write command"),
             attempts,
             &metadata,
         )
@@ -4025,13 +4027,7 @@ async fn concurrent_named_queries_preserve_carrier_response_across_cache_races()
     install_client_query_wire_decode_hook_for_test(None);
     let write_head_2 = writer_client
         .execute_command(
-            ApplicationCommand::new(
-                "WriteTuple",
-                Some(1),
-                tuple_input(),
-                CommandOutcomeRecovery::NoStoredOutcome,
-            )
-            .expect("write command"),
+            ApplicationCommand::new("WriteTuple", Some(1), tuple_input()).expect("write command"),
             attempts,
             &metadata,
         )
@@ -4079,13 +4075,8 @@ async fn concurrent_named_queries_preserve_carrier_response_across_cache_races()
                 } else {
                     "WriteTuple"
                 };
-                let cmd = ApplicationCommand::new(
-                    command_name,
-                    Some(1),
-                    tuple_input(),
-                    CommandOutcomeRecovery::NoStoredOutcome,
-                )
-                .expect("authoritative tuple command");
+                let cmd = ApplicationCommand::new(command_name, Some(1), tuple_input())
+                    .expect("authoritative tuple command");
                 if let Err(err) = writer_client
                     .execute_command(cmd, attempts, &metadata)
                     .await

@@ -249,6 +249,28 @@ pub fn confirm_command_idempotency(
     idempotency_field: FieldId,
     caller_key: &IdempotencyKey,
 ) -> Result<PreparedCommandIdempotencyV1, IdempotencyPreparationError> {
+    let canonical_input_hash =
+        declared_field_canonical_input_hash(normalized_input, idempotency_field, caller_key)?;
+
+    Ok(PreparedCommandIdempotencyV1 {
+        input_binding: IdempotencyInputBindingV1::DeclaredField(idempotency_field),
+        canonical_input_hash,
+        lookup_candidates: lookup.lookup_candidates,
+    })
+}
+
+/// Derives the canonical input hash admission stores for a declared-field key.
+///
+/// This is the only derivation of that hash: [`confirm_command_idempotency`]
+/// calls it for every admission, and outcome recovery calls it to compare a
+/// resubmitted input against the hash a durable record already holds. The
+/// selected plan's normalized record must contain the exact caller-key field,
+/// which is omitted before canonical hashing.
+pub fn declared_field_canonical_input_hash(
+    normalized_input: &CanonicalRecord,
+    idempotency_field: FieldId,
+    caller_key: &IdempotencyKey,
+) -> Result<CanonicalInputHash, IdempotencyPreparationError> {
     let field_index = normalized_input
         .fields()
         .binary_search_by_key(&idempotency_field, |(field_id, _)| *field_id)
@@ -279,13 +301,7 @@ pub fn confirm_command_idempotency(
     .map_err(|_| IdempotencyPreparationError::InvalidCanonicalInput)?;
     let encoded = encode_canonical_command_input(&hash_input)
         .map_err(|_| IdempotencyPreparationError::InvalidCanonicalInput)?;
-    let canonical_input_hash = hash_command_input(&encoded);
-
-    Ok(PreparedCommandIdempotencyV1 {
-        input_binding: IdempotencyInputBindingV1::DeclaredField(idempotency_field),
-        canonical_input_hash,
-        lookup_candidates: lookup.lookup_candidates,
-    })
+    Ok(hash_command_input(&encoded))
 }
 
 /// Prepares exact full-input evidence under an operator-derived retry identity.

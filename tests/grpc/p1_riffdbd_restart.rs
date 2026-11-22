@@ -1772,8 +1772,8 @@ fn normal_capability_metadata(response: v1::CreateCapabilityResponse) -> TestRes
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_protected_projection_cannot_return_globally_aggregated_events() -> TestResult<()> {
     use riffdb_client_rust::{
-        ApplicationCommand, ApplicationContract, ApplicationUuid, ApplicationValue,
-        CommandOutcomeRecovery, NamedQuery, QueryOptions, StableApplicationClient,
+        ApplicationCommand, ApplicationContract, ApplicationUuid, ApplicationValue, NamedQuery,
+        QueryOptions, StableApplicationClient,
     };
     use std::collections::BTreeMap;
     use v1::capability_permission::Permission;
@@ -1980,10 +1980,6 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
                     ),
                     ("owner_id".into(), owner),
                 ]),
-                CommandOutcomeRecovery::IdempotencyInput {
-                    contract_lineage: lineage.clone(),
-                    input: "request_key".to_owned(),
-                },
             )?,
             one_attempt(),
             &writer,
@@ -2099,8 +2095,7 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_protected_consumer_isolates_progress_and_retirement_by_principal() -> TestResult<()> {
     use riffdb_client_rust::{
-        ApplicationCommand, ApplicationUuid, ApplicationValue, CommandOutcomeRecovery,
-        StableApplicationClient,
+        ApplicationCommand, ApplicationUuid, ApplicationValue, StableApplicationClient,
     };
     use std::collections::BTreeMap;
     use v1::capability_permission::Permission;
@@ -2267,10 +2262,6 @@ reactive DocumentActivity version 1 {
                     ),
                     ("owner_id".into(), owner),
                 ]),
-                CommandOutcomeRecovery::IdempotencyInput {
-                    contract_lineage: lineage.clone(),
-                    input: "request_key".to_owned(),
-                },
             )?,
             one_attempt(),
             &writer,
@@ -2462,8 +2453,7 @@ reactive DocumentActivity version 1 {
 async fn restrict_delete_checks_the_referencing_aggregate_and_replays_its_refusal() -> TestResult<()>
 {
     use riffdb_client_rust::{
-        ApplicationCommand, ApplicationUuid, ApplicationValue, CommandOutcomeRecovery,
-        StableApplicationClient,
+        ApplicationCommand, ApplicationUuid, ApplicationValue, StableApplicationClient,
     };
     use std::collections::BTreeMap;
 
@@ -2495,10 +2485,6 @@ async fn restrict_delete_checks_the_referencing_aggregate_and_replays_its_refusa
                     ApplicationValue::String("service vehicle".into()),
                 ),
             ]),
-            CommandOutcomeRecovery::IdempotencyInput {
-                contract_lineage: "FleetMaintenance".to_owned(),
-                input: "request_key".to_owned(),
-            },
         )
     };
     let create_work = ApplicationCommand::new(
@@ -2517,10 +2503,6 @@ async fn restrict_delete_checks_the_referencing_aggregate_and_replays_its_refusa
                 ApplicationValue::String("inspection".into()),
             ),
         ]),
-        CommandOutcomeRecovery::IdempotencyInput {
-            contract_lineage: "FleetMaintenance".to_owned(),
-            input: "request_key".to_owned(),
-        },
     )?;
     for command in [create_vehicle("first-vehicle")?, create_work] {
         let created = client
@@ -2542,10 +2524,6 @@ async fn restrict_delete_checks_the_referencing_aggregate_and_replays_its_refusa
                 ApplicationValue::List(vec![vehicle.clone()]),
             ),
         ]),
-        CommandOutcomeRecovery::IdempotencyInput {
-            contract_lineage: "FleetMaintenance".to_owned(),
-            input: "request_key".to_owned(),
-        },
     )?;
     let blocked = client
         .execute_command(delete.clone(), one_attempt(), &root)
@@ -2755,7 +2733,7 @@ contract ScopedDelegation version 1 {
 async fn concurrent_sagas_complete_and_replay_over_the_default_journal() -> TestResult<()> {
     use riffdb_client_rust::{
         ApplicationCommand, ApplicationValue, ClientSagaDisposition, ClientSagaStatus,
-        CommandOutcomeRecovery, StableApplicationClient,
+        StableApplicationClient,
     };
     use std::collections::BTreeMap;
     let temporary = TemporaryDirectory::new()?;
@@ -2779,15 +2757,7 @@ async fn concurrent_sagas_complete_and_replay_over_the_default_journal() -> Test
             (key.to_owned(), ApplicationValue::U64(1)),
             (value.to_owned(), ApplicationValue::U64(100)),
         ]);
-        let request = ApplicationCommand::new(
-            command.to_owned(),
-            Some(1),
-            input,
-            CommandOutcomeRecovery::IdempotencyInput {
-                contract_lineage: "CheckoutService".to_owned(),
-                input: "idempotency_key".to_owned(),
-            },
-        )?;
+        let request = ApplicationCommand::new(command.to_owned(), Some(1), input)?;
         let seeded = seed_client
             .execute_command(request, one_attempt(), &root)
             .await
@@ -2889,10 +2859,6 @@ async fn concurrent_sagas_complete_and_replay_over_the_default_journal() -> Test
             ("sku".to_owned(), ApplicationValue::U64(1)),
             ("frozen".to_owned(), ApplicationValue::Bool(true)),
         ]),
-        CommandOutcomeRecovery::IdempotencyInput {
-            contract_lineage: "CheckoutService".to_owned(),
-            input: "idempotency_key".to_owned(),
-        },
     )?;
     let frozen = seed_client
         .execute_command(freeze, one_attempt(), &root)

@@ -44,8 +44,8 @@ use crate::application::contextualize_command_client_error;
 use crate::command::{RetryDecision, RetryState, apply_overloaded_backoff};
 use crate::generated::{GeneratedCommand, GeneratedCommandError};
 use crate::status::{
-    ClientError, ProtocolFailure, ProtocolFailureKind, checked_application_status, checked_status,
-    failed_before_dispatch,
+    ClientError, ProtocolFailure, ProtocolFailureKind, checked_application_status,
+    checked_recovery_status, checked_status, failed_before_dispatch,
 };
 use crate::{
     AbortContractMigration, ApplyContractMigration, AttemptBudget, BootstrapCallMetadata,
@@ -74,21 +74,21 @@ pub(crate) trait ExecuteRetryAttempt {
     ) -> Result<v1::ExecuteCommandResponse, ClientError>;
 }
 
-/// Most dispatches of the outcome query one uncertainty recovery may make.
+/// Most dispatches of the recovery call one uncertainty recovery may make.
 /// Only a dispatch that failed before reaching a connection is followed by
 /// another, so at most one of them is ever seen by a server.
 const MAX_OUTCOME_RECOVERY_DISPATCHES: u32 = 3;
 
-/// Why one dispatch of the recovery outcome query failed.
+/// Why one dispatch of the recovery call failed.
 pub(crate) struct OutcomeAttemptFailure {
     error: ClientError,
-    /// The query was refused locally by a connection that had already closed,
+    /// The call was refused locally by a connection that had already closed,
     /// so no server received it.
     before_dispatch: bool,
 }
 
 impl OutcomeAttemptFailure {
-    /// A lookup that was sent and failed; it is never repeated.
+    /// A recovery call that was sent and failed; it is never repeated.
     pub(crate) const fn sent(error: ClientError) -> Self {
         Self {
             error,
@@ -97,12 +97,20 @@ impl OutcomeAttemptFailure {
     }
 }
 
+/// One peer's dispatch of the input-bound recovery call.
+///
+/// The request is the command submission itself, so recovery cannot be
+/// formed for any request other than the one whose result was lost.
 pub(crate) trait OutcomeRecoveryAttempt {
     async fn submit_outcome_attempt(
         &mut self,
-        request: v1::GetOutcomeRequest,
+        request: v1::ExecuteCommandRequest,
         metadata: &CallMetadata,
     ) -> Result<v1::GetOutcomeResponse, OutcomeAttemptFailure>;
+
+    /// The bound on the whole recovery, every dispatch included: one request
+    /// deadline of the channel the command was submitted on.
+    fn recovery_deadline(&self) -> Duration;
 }
 
 trait NormalCapabilityRetryAttempt {
@@ -238,6 +246,9 @@ pub struct RiffDbClient {
     /// fields that are still unset so callers can fence stale history after
     /// a destructive restore (ADR-0072).
     observed_history_incarnation: Option<u64>,
+    /// The request deadline of this client's channel. One uncertainty
+    /// recovery, every dispatch included, is bounded by it.
+    request_deadline: Duration,
 }
 
 impl RiffDbClient {
@@ -270,7 +281,16 @@ impl RiffDbClient {
                 .max_decoding_message_size(MAX_EXECUTE_RESPONSE_BYTES),
             bounded_application_session: None,
             observed_history_incarnation: None,
+            request_deadline: crate::command::DEFAULT_REQUEST_DEADLINE,
         }
+    }
+
+    /// Records the request deadline the channel was configured with, so one
+    /// uncertainty recovery is bounded by that same deadline.
+    #[must_use]
+    pub(crate) const fn with_request_deadline(mut self, request_deadline: Duration) -> Self {
+        self.request_deadline = request_deadline;
+        self
     }
 
     pub(crate) async fn enable_bounded_application_session(
@@ -1115,6 +1135,19 @@ impl RiffDbClient {
     /// module); other retryables resubmit immediately without inventing a
     /// generic retry policy. This method never mutates
     /// the command name, selected version, or opaque input.
+    ///
+    /// When the bounded submissions end in uncertainty, the same request is
+    /// offered once to the server's input-bound recovery call before
+    /// `OutcomeUnknown` is reported. This is the one recovery routine: the
+    /// symbolic and generated command forms, batch items, and every driver
+    /// binding submit through it. The server answers only for this exact
+    /// request: a stored outcome of the same input is returned as the
+    /// command's response, and a record the same key holds for different
+    /// input is the idempotency-key-reuse error. A recovery call a closed
+    /// connection refused locally never reached a server and is issued again
+    /// on a fresh connection, a bounded number of times; one that was sent is
+    /// never repeated, the command is never resubmitted by recovery, and the
+    /// whole recovery is bounded by one request deadline.
     pub async fn execute_with_retry(
         &mut self,
         command: &IdempotentCommand,
@@ -1122,7 +1155,19 @@ impl RiffDbClient {
         metadata: &CallMetadata,
     ) -> Result<v1::ExecuteCommandResponse, ClientError> {
         let mut request_ids = SystemIdSource::new();
-        execute_retry_attempts(self, command, attempt_budget, metadata, &mut request_ids).await
+        execute_recovering_attempts(self, command, attempt_budget, metadata, &mut request_ids)
+            .await
+    }
+
+    /// Resolves a command whose single, unretried submission ended in
+    /// uncertainty, through the same recovery routine.
+    pub(crate) async fn recover_uncertain_command(
+        &mut self,
+        command: &IdempotentCommand,
+        metadata: &CallMetadata,
+    ) -> Result<v1::ExecuteCommandResponse, ClientError> {
+        let mut request_ids = SystemIdSource::new();
+        recover_uncertain_command(self, command, metadata, &mut request_ids).await
     }
 
     /// Creates one normal capability with immutable identity and bounded retry.
@@ -1806,66 +1851,6 @@ impl RiffDbClient {
             .map_err(GeneratedExecutionError::CommandShape)?;
         Ok(GeneratedExecution { response, outcome })
     }
-
-    /// Executes one command and, when its bounded submissions end in
-    /// uncertainty, performs one exact same-key outcome lookup before
-    /// reporting `OutcomeUnknown`. Every calling surface recovers through this
-    /// routine.
-    ///
-    /// `recoverable` states that lookup for the caller's command; `None` from
-    /// it means the command carries no recoverable outcome. The uncertain submission usually leaves a severed connection
-    /// behind. A lookup that connection refuses locally never reached a server
-    /// and is issued again on a fresh connection, a bounded number of times. A
-    /// lookup that was sent is never repeated, and the command is never
-    /// resubmitted. A stored outcome is returned as the command's response.
-    pub(crate) async fn execute_with_outcome_recovery<R: RecoverableOutcome>(
-        &mut self,
-        command: &IdempotentCommand,
-        attempt_budget: AttemptBudget,
-        metadata: &CallMetadata,
-        recoverable: &R,
-    ) -> Result<v1::ExecuteCommandResponse, OutcomeRecoveryError> {
-        execute_recovering_attempts(self, command, attempt_budget, metadata, recoverable).await
-    }
-
-    /// Executes a generated command through the shared outcome-recovery
-    /// routine and decodes its outcome: after an uncertain submission the
-    /// outcome is looked up once by the same idempotency key, a stored outcome
-    /// is returned, and the command is never resubmitted.
-    pub async fn execute_generated_with_recovery<C: GeneratedCommand>(
-        &mut self,
-        command: &C,
-        attempt_budget: AttemptBudget,
-        metadata: &CallMetadata,
-    ) -> Result<GeneratedExecution<C::Outcome>, GeneratedExecutionError> {
-        let generic = command
-            .idempotent_command()
-            .map_err(GeneratedExecutionError::CommandShape)?;
-        let command_name = generic.command_name().to_owned();
-        let response = self
-            .execute_with_outcome_recovery(
-                &generic,
-                attempt_budget,
-                metadata,
-                &GeneratedOutcome(command),
-            )
-            .await
-            .map_err(|error| match error {
-                OutcomeRecoveryError::Request(shape) => {
-                    GeneratedExecutionError::CommandShape(shape)
-                }
-                OutcomeRecoveryError::Client(error @ ClientError::OutcomeUnknown(_)) => {
-                    GeneratedExecutionError::Client(error)
-                }
-                OutcomeRecoveryError::Client(error) => GeneratedExecutionError::Client(
-                    contextualize_command_client_error(error, &command_name),
-                ),
-            })?;
-        let outcome = command
-            .decode_outcome(&response)
-            .map_err(GeneratedExecutionError::CommandShape)?;
-        Ok(GeneratedExecution { response, outcome })
-    }
 }
 
 impl ExecuteRetryAttempt for RiffDbClient {
@@ -1887,142 +1872,109 @@ impl ExecuteRetryAttempt for RiffDbClient {
 impl OutcomeRecoveryAttempt for RiffDbClient {
     async fn submit_outcome_attempt(
         &mut self,
-        request: v1::GetOutcomeRequest,
+        request: v1::ExecuteCommandRequest,
         metadata: &CallMetadata,
     ) -> Result<v1::GetOutcomeResponse, OutcomeAttemptFailure> {
-        let sent = |error| OutcomeAttemptFailure {
-            error,
-            before_dispatch: false,
-        };
-        validate_outbound(&request).map_err(sent)?;
-        let exchange_request = request.clone();
+        validate_outbound(&request).map_err(OutcomeAttemptFailure::sent)?;
         let mut outbound = Request::new(request);
         metadata.apply(&mut outbound);
-        let response = match self.command.get_outcome(outbound).await {
+        let response = match self.command.recover_outcome(outbound).await {
             Ok(response) => response.into_inner(),
             Err(status) => {
                 return Err(OutcomeAttemptFailure {
                     before_dispatch: failed_before_dispatch(&status),
-                    error: checked_status(status),
+                    error: checked_recovery_status(status),
                 });
             }
         };
-        validate_get_outcome_exchange(&exchange_request, &response)
-            .map_err(|_| sent(invalid_inbound()))?;
+        // Recovery never executes, so a found outcome is always a replay.
+        if let Some(v1::get_outcome_response::Result::Found(found)) = &response.result
+            && found.status != v1::execute_command_response::CompletionStatus::Replayed as i32
+        {
+            return Err(OutcomeAttemptFailure::sent(invalid_inbound()));
+        }
         Ok(response)
     }
-}
 
-/// Why a command executed with outcome recovery did not produce a response.
-pub(crate) enum OutcomeRecoveryError {
-    /// The submission or the recovery lookup failed.
-    Client(ClientError),
-    /// The caller's command could not form its recovery lookup.
-    Request(GeneratedCommandError),
-}
-
-/// A command that states its one exact same-key outcome lookup. The symbolic
-/// and the generated command forms are the only implementations.
-pub(crate) trait RecoverableOutcome {
-    /// The lookup under a fresh request ID, or `None` when the command stores
-    /// no outcome.
-    fn outcome_lookup(
-        &self,
-        request_id: RequestId,
-    ) -> Result<Option<v1::GetOutcomeRequest>, GeneratedCommandError>;
-}
-
-/// The lookup a generated command's compiler-emitted binding states.
-struct GeneratedOutcome<'command, C>(&'command C);
-
-impl<C: GeneratedCommand> RecoverableOutcome for GeneratedOutcome<'_, C> {
-    fn outcome_lookup(
-        &self,
-        request_id: RequestId,
-    ) -> Result<Option<v1::GetOutcomeRequest>, GeneratedCommandError> {
-        self.0.outcome_request(request_id).map(Some)
-    }
-}
-
-/// One peer's bounded submission of a command, as the recovery routine sees it.
-pub(crate) trait CommandSubmission {
-    async fn submit_with_retry(
-        &mut self,
-        command: &IdempotentCommand,
-        attempt_budget: AttemptBudget,
-        metadata: &CallMetadata,
-    ) -> Result<v1::ExecuteCommandResponse, ClientError>;
-}
-
-impl CommandSubmission for RiffDbClient {
-    async fn submit_with_retry(
-        &mut self,
-        command: &IdempotentCommand,
-        attempt_budget: AttemptBudget,
-        metadata: &CallMetadata,
-    ) -> Result<v1::ExecuteCommandResponse, ClientError> {
-        self.execute_with_retry(command, attempt_budget, metadata)
-            .await
+    fn recovery_deadline(&self) -> Duration {
+        self.request_deadline
     }
 }
 
 /// The one uncertainty-recovery routine: submit within the attempt budget,
-/// and when that ends in uncertainty look the outcome up once.
-pub(crate) async fn execute_recovering_attempts<T, R>(
+/// and when that ends in uncertainty offer the same request once to the
+/// server's input-bound recovery call.
+pub(crate) async fn execute_recovering_attempts<T, S>(
     peer: &mut T,
     command: &IdempotentCommand,
     attempt_budget: AttemptBudget,
     metadata: &CallMetadata,
-    recoverable: &R,
-) -> Result<v1::ExecuteCommandResponse, OutcomeRecoveryError>
+    request_ids: &mut S,
+) -> Result<v1::ExecuteCommandResponse, ClientError>
 where
-    T: CommandSubmission + OutcomeRecoveryAttempt,
-    R: RecoverableOutcome,
+    T: ExecuteRetryAttempt + OutcomeRecoveryAttempt,
+    S: RetryRequestIdSource,
 {
-    match peer
-        .submit_with_retry(command, attempt_budget, metadata)
-        .await
-    {
+    match execute_retry_attempts(peer, command, attempt_budget, metadata, request_ids).await {
         Err(ClientError::OutcomeUnknown(_)) => {}
-        Ok(response) => return Ok(response),
-        Err(error) => return Err(OutcomeRecoveryError::Client(error)),
+        resolved => return resolved,
     }
-    let unknown =
-        || OutcomeRecoveryError::Client(ClientError::OutcomeUnknown(crate::OutcomeUnknown));
-    let request_id = crate::generate_request_id().map_err(|_| unknown())?;
-    let Some(request) = recoverable
-        .outcome_lookup(request_id)
-        .map_err(OutcomeRecoveryError::Request)?
-    else {
-        return Err(unknown());
-    };
-    resolve_uncertain_outcome(peer, &request, metadata)
-        .await
-        .map_err(OutcomeRecoveryError::Client)
+    recover_uncertain_command(peer, command, metadata, request_ids).await
 }
 
-/// Resolves an uncertain submission by its one outcome lookup: a stored
-/// outcome is the command's response, and anything else leaves the outcome
-/// unknown.
-async fn resolve_uncertain_outcome<T: OutcomeRecoveryAttempt>(
-    attempts: &mut T,
-    request: &v1::GetOutcomeRequest,
+/// Resolves one command whose submission ended in uncertainty: the second
+/// half of the recovery routine, also entered by a submission that is not
+/// retried, such as a contextual reaction.
+pub(crate) async fn recover_uncertain_command<T, S>(
+    peer: &mut T,
+    command: &IdempotentCommand,
     metadata: &CallMetadata,
+    request_ids: &mut S,
+) -> Result<v1::ExecuteCommandResponse, ClientError>
+where
+    T: OutcomeRecoveryAttempt,
+    S: RetryRequestIdSource,
+{
+    let unknown = || ClientError::OutcomeUnknown(crate::OutcomeUnknown);
+    if !command.stores_outcome() {
+        return Err(unknown());
+    }
+    let request_id = request_ids.next_request_id().map_err(|_| unknown())?;
+    let request = command.request(request_id);
+    let deadline = peer.recovery_deadline();
+    let recovered = crate::command::within_recovery_deadline(
+        deadline,
+        outcome_recovery_attempts(peer, &request, metadata),
+    )
+    .await;
+    resolve_uncertain_outcome(recovered)
+}
+
+/// Resolves an uncertain submission from its one recovery answer.
+///
+/// A stored outcome is the command's response. Three answers are definite
+/// and are returned as themselves: the key holds a record for different
+/// input, the stored record is a deterministic execution failure, and the
+/// server has no recovery call. Anything else, an elapsed recovery deadline
+/// included, leaves the outcome unknown.
+fn resolve_uncertain_outcome(
+    recovered: Option<Result<v1::GetOutcomeResponse, ClientError>>,
 ) -> Result<v1::ExecuteCommandResponse, ClientError> {
-    match outcome_recovery_attempts(attempts, request, metadata).await {
-        Ok(v1::GetOutcomeResponse {
+    match recovered {
+        Some(Ok(v1::GetOutcomeResponse {
             result: Some(v1::get_outcome_response::Result::Found(response)),
-        }) => Ok(response),
-        Ok(_) | Err(_) => Err(ClientError::OutcomeUnknown(crate::OutcomeUnknown)),
+        })) => Ok(response),
+        Some(Err(error)) if crate::command::recovery_answer_is_definite(&error) => Err(error),
+        Some(Ok(_) | Err(_)) | None => Err(ClientError::OutcomeUnknown(crate::OutcomeUnknown)),
     }
 }
 
-/// Issues the recovery outcome query, repeating it only while it fails before
-/// reaching a connection. Each dispatch that is sent keeps the channel's own
-/// request deadline and ends the loop whatever its result.
+/// Issues the recovery call, repeating it only while it fails before
+/// reaching a connection. A dispatch that is sent ends the loop whatever its
+/// result.
 async fn outcome_recovery_attempts<T: OutcomeRecoveryAttempt>(
     attempts: &mut T,
-    request: &v1::GetOutcomeRequest,
+    request: &v1::ExecuteCommandRequest,
     metadata: &CallMetadata,
 ) -> Result<v1::GetOutcomeResponse, ClientError> {
     let mut remaining = MAX_OUTCOME_RECOVERY_DISPATCHES;
@@ -2476,9 +2428,13 @@ mod tests {
         }
     }
 
+    /// A peer scripted for both halves of the recovery routine: its
+    /// submissions and its answers to the input-bound recovery call.
     struct OutcomeAttempts {
+        submissions: VecDeque<Result<v1::ExecuteCommandResponse, ClientError>>,
         results: VecDeque<Result<v1::GetOutcomeResponse, OutcomeAttemptFailure>>,
-        requests: Vec<v1::GetOutcomeRequest>,
+        submitted: Vec<v1::ExecuteCommandRequest>,
+        requests: Vec<v1::ExecuteCommandRequest>,
     }
 
     impl OutcomeAttempts {
@@ -2486,20 +2442,50 @@ mod tests {
             results: impl IntoIterator<Item = Result<v1::GetOutcomeResponse, OutcomeAttemptFailure>>,
         ) -> Self {
             Self {
+                submissions: VecDeque::new(),
                 results: results.into_iter().collect(),
+                submitted: Vec::new(),
                 requests: Vec::new(),
             }
+        }
+
+        /// One submission lost in transit, then the scripted recovery answers.
+        fn uncertain(
+            results: impl IntoIterator<Item = Result<v1::GetOutcomeResponse, OutcomeAttemptFailure>>,
+        ) -> Self {
+            let mut attempts = Self::new(results);
+            attempts.submissions.push_back(Err(ClientError::DetailsFree(
+                DetailsFreeStatus::TransportUnavailable,
+            )));
+            attempts
+        }
+    }
+
+    impl ExecuteRetryAttempt for OutcomeAttempts {
+        async fn submit_execute_attempt(
+            &mut self,
+            request: v1::ExecuteCommandRequest,
+            _metadata: &CallMetadata,
+        ) -> Result<v1::ExecuteCommandResponse, ClientError> {
+            self.submitted.push(request);
+            self.submissions
+                .pop_front()
+                .expect("scripted submission result")
         }
     }
 
     impl OutcomeRecoveryAttempt for OutcomeAttempts {
         async fn submit_outcome_attempt(
             &mut self,
-            request: v1::GetOutcomeRequest,
+            request: v1::ExecuteCommandRequest,
             _metadata: &CallMetadata,
         ) -> Result<v1::GetOutcomeResponse, OutcomeAttemptFailure> {
             self.requests.push(request);
             self.results.pop_front().expect("scripted outcome result")
+        }
+
+        fn recovery_deadline(&self) -> Duration {
+            Duration::from_secs(30)
         }
     }
 
@@ -2517,11 +2503,201 @@ mod tests {
         }
     }
 
-    fn outcome_request() -> v1::GetOutcomeRequest {
-        v1::GetOutcomeRequest {
-            idempotency_key: "idem-recovery-1".to_owned(),
-            ..v1::GetOutcomeRequest::default()
+    fn outcome_request() -> v1::ExecuteCommandRequest {
+        recovery_command().request(
+            RequestId::from_unix_milliseconds_and_random(1, [0x21; 10]).expect("request ID"),
+        )
+    }
+
+    fn recovery_command() -> IdempotentCommand {
+        IdempotentCommand::new(
+            "ticket.create",
+            Some(1),
+            v1::Value {
+                kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord {
+                    fields: vec![v1::ValueField {
+                        field_id: None,
+                        name: "idempotency_key".to_owned(),
+                        value: Some(v1::Value {
+                            kind: Some(v1::value::Kind::StringValue("idem-recovery-1".to_owned())),
+                        }),
+                    }],
+                })),
+            },
+        )
+        .expect("recovery command shape")
+    }
+
+    fn stored_outcome() -> v1::ExecuteCommandResponse {
+        v1::ExecuteCommandResponse {
+            status: v1::execute_command_response::CompletionStatus::Replayed as i32,
+            commit_sequence: 7,
+            ..v1::ExecuteCommandResponse::default()
         }
+    }
+
+    fn found(response: v1::ExecuteCommandResponse) -> v1::GetOutcomeResponse {
+        v1::GetOutcomeResponse {
+            result: Some(v1::get_outcome_response::Result::Found(response)),
+        }
+    }
+
+    fn recover(attempts: &mut OutcomeAttempts) -> Result<v1::ExecuteCommandResponse, ClientError> {
+        block_on_ready(execute_recovering_attempts(
+            attempts,
+            &recovery_command(),
+            AttemptBudget::new(1).expect("nonzero budget"),
+            &CallMetadata::default(),
+            &mut SystemIdSource::new(),
+        ))
+    }
+
+    // req: DRV-001, DRV-012
+    #[test]
+    fn recovery_offers_the_exact_uncertain_request_and_returns_its_stored_outcome() {
+        let mut attempts = OutcomeAttempts::uncertain([Ok(found(stored_outcome()))]);
+        assert_eq!(recover(&mut attempts).expect("stored outcome"), stored_outcome());
+        assert_eq!(attempts.submitted.len(), 1, "recovery never resubmits");
+        assert_eq!(attempts.requests.len(), 1, "one served recovery call");
+        let (sent, recovered) = (&attempts.submitted[0], &attempts.requests[0]);
+        assert_eq!(recovered.command_name, sent.command_name);
+        assert_eq!(recovered.expected_contract_version, sent.expected_contract_version);
+        assert_eq!(recovered.input, sent.input, "recovery carries the submitted input");
+        assert_ne!(recovered.request_id, sent.request_id, "under a fresh request ID");
+    }
+
+    // req: DRV-001, DRV-012
+    #[test]
+    fn recovery_reports_key_reuse_when_the_key_holds_different_input() {
+        let mut attempts = OutcomeAttempts::uncertain([Err(OutcomeAttemptFailure::sent(
+            ClientError::Public(PublicError::idempotency_key_reuse()),
+        ))]);
+        let error = recover(&mut attempts).expect_err("another request's outcome is not ours");
+        assert!(
+            matches!(
+                &error,
+                ClientError::Public(error)
+                    if error.kind() == riffdb_errors::PublicErrorKind::IdempotencyKeyReuse
+            ),
+            "{error:?}"
+        );
+        assert_eq!(attempts.submitted.len(), 1);
+    }
+
+    // req: DRV-001
+    #[test]
+    fn recovery_leaves_a_pending_or_absent_outcome_unknown() {
+        for answer in [
+            Ok(v1::GetOutcomeResponse {
+                result: Some(v1::get_outcome_response::Result::NotFound(v1::Unit {})),
+            }),
+            Err(OutcomeAttemptFailure::sent(ClientError::Public(
+                PublicError::outcome_unknown(),
+            ))),
+            Err(OutcomeAttemptFailure::sent(ClientError::Public(
+                PublicError::authorization_denied(),
+            ))),
+        ] {
+            let mut attempts = OutcomeAttempts::uncertain([answer]);
+            assert!(matches!(
+                recover(&mut attempts),
+                Err(ClientError::OutcomeUnknown(_))
+            ));
+            assert_eq!(attempts.submitted.len(), 1);
+            assert_eq!(attempts.requests.len(), 1);
+        }
+    }
+
+    // req: DRV-001
+    #[test]
+    fn recovery_refuses_a_server_without_the_recovery_call_by_naming_the_upgrade() {
+        let mut attempts = OutcomeAttempts::uncertain([Err(OutcomeAttemptFailure::sent(
+            checked_recovery_status(tonic::Status::unimplemented("")),
+        ))]);
+        let error = recover(&mut attempts).expect_err("an old server cannot recover");
+        assert!(matches!(
+            &error,
+            ClientError::Protocol(failure)
+                if failure.kind() == ProtocolFailureKind::OutcomeRecoveryUnsupported
+        ));
+        assert_eq!(
+            error.to_string(),
+            "the server does not support outcome recovery; upgrade the server"
+        );
+        assert_eq!(attempts.submitted.len(), 1, "no fallback and no resubmission");
+        assert_eq!(attempts.requests.len(), 1);
+    }
+
+    /// A peer whose recovery call never answers.
+    struct SilentRecovery {
+        deadline: Duration,
+        dispatched: usize,
+    }
+
+    impl ExecuteRetryAttempt for SilentRecovery {
+        async fn submit_execute_attempt(
+            &mut self,
+            _request: v1::ExecuteCommandRequest,
+            _metadata: &CallMetadata,
+        ) -> Result<v1::ExecuteCommandResponse, ClientError> {
+            Err(ClientError::DetailsFree(
+                DetailsFreeStatus::TransportUnavailable,
+            ))
+        }
+    }
+
+    impl OutcomeRecoveryAttempt for SilentRecovery {
+        async fn submit_outcome_attempt(
+            &mut self,
+            _request: v1::ExecuteCommandRequest,
+            _metadata: &CallMetadata,
+        ) -> Result<v1::GetOutcomeResponse, OutcomeAttemptFailure> {
+            self.dispatched += 1;
+            std::future::pending().await
+        }
+
+        fn recovery_deadline(&self) -> Duration {
+            self.deadline
+        }
+    }
+
+    // The whole recovery is bounded by one request deadline, whatever its
+    // dispatches do. Past it the outcome is unknown.
+    // req: DRV-001
+    #[test]
+    fn recovery_is_bounded_by_one_request_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("timer runtime");
+        let mut peer = SilentRecovery {
+            deadline: Duration::from_millis(10),
+            dispatched: 0,
+        };
+        let resolved = runtime.block_on(execute_recovering_attempts(
+            &mut peer,
+            &recovery_command(),
+            AttemptBudget::new(1).expect("nonzero budget"),
+            &CallMetadata::default(),
+            &mut SystemIdSource::new(),
+        ));
+        assert!(matches!(resolved, Err(ClientError::OutcomeUnknown(_))));
+        assert_eq!(peer.dispatched, 1, "the abandoned call is not repeated");
+    }
+
+    // req: DRV-001
+    #[test]
+    fn a_saga_operation_is_never_offered_to_command_outcome_recovery() {
+        let mut attempts = OutcomeAttempts::uncertain([]);
+        let resolved = block_on_ready(execute_recovering_attempts(
+            &mut attempts,
+            &recovery_command().into_saga_operation(),
+            AttemptBudget::new(1).expect("nonzero budget"),
+            &CallMetadata::default(),
+            &mut SystemIdSource::new(),
+        ));
+        assert!(matches!(resolved, Err(ClientError::OutcomeUnknown(_))));
+        assert!(attempts.requests.is_empty());
     }
 
     // req: DRV-001
@@ -2538,13 +2714,13 @@ mod tests {
             &CallMetadata::default(),
         ));
         assert_eq!(
-            resolved.expect("re-issued lookup is answered"),
+            resolved.expect("re-issued recovery call is answered"),
             v1::GetOutcomeResponse::default()
         );
         assert_eq!(
             attempts.requests,
             [request.clone(), request],
-            "the re-issued lookup is the same exact lookup"
+            "the re-issued recovery call is the same exact request"
         );
     }
 
@@ -2578,7 +2754,7 @@ mod tests {
             &request,
             &CallMetadata::default(),
         ))
-        .expect("answered lookup");
+        .expect("answered recovery call");
         assert_eq!(answered.requests.len(), 1);
     }
 

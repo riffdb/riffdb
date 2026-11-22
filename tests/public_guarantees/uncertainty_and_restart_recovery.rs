@@ -1,19 +1,26 @@
 // req: TXN-002, DRV-005, DX-003
-//! End-to-end proof that a post-send network disconnect after request bytes
-//! reach `riffdbd` is resolved by one same-key outcome lookup that returns the
-//! stored outcome, that a post-send local socket disconnect after request bytes
-//! reach `riffdb-driverd` classifies as `OutcomeUnknown` (never silently
-//! auto-retrying as non-idempotent or reporting definitive rollback), and that
-//! restarting `riffdbd` + `riffdb-driverd` on the same
-//! `redb` database replays the durable outcome cleanly under the original
-//! `idempotency_key`.
+//! End-to-end proof, against a real `riffdbd` behind a severing TLS proxy, of
+//! what the client does after a post-send network disconnect:
+//!
+//! - it offers the exact request to the server's input-bound recovery call
+//!   and returns the outcome the server stored for that request;
+//! - when the same key already holds an outcome for different input, it
+//!   reports idempotency-key reuse and never the other request's outcome;
+//! - when the recovery call cannot reach the server it reports
+//!   `OutcomeUnknown`, and the caller's same-key retry is deduplicated.
+//!
+//! A post-send local socket disconnect after request bytes reach
+//! `riffdb-driverd` classifies as `OutcomeUnknown` (never silently
+//! auto-retrying as non-idempotent or reporting definitive rollback), and
+//! restarting `riffdbd` + `riffdb-driverd` on the same `redb` database replays
+//! the durable outcome cleanly under the original `idempotency_key`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use riffdb_client_rust::ApplicationValue;
+use riffdb_client_rust::{ApplicationClientError, ApplicationValue, ClientError};
 use riffdb_driver_host::{DriverResponse, DriverSocketState, DriverValue, FrameCodec};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -99,11 +106,12 @@ async fn run_for_profile(profile: CommitProfile) -> TestResult<()> {
     )?;
 
     // The severed post-send TLS stream leaves the single submission
-    // (`attempts = 1`) uncertain. The client then looks the outcome up once by
-    // the same idempotency key on a fresh connection and returns the outcome
-    // the server stored, without resubmitting the command (ADR-0382). The
-    // committed sequence is the charge's own, so nothing was executed twice;
-    // the restart below still replays the same key.
+    // (`attempts = 1`) uncertain. The client then offers the exact request to
+    // the server's input-bound recovery call on a fresh connection and
+    // returns the outcome the server stored for it, without resubmitting the
+    // command (ADR-0382). The committed sequence is the charge's own, so
+    // nothing was executed twice; the restart below still replays the same
+    // key.
     // req: DRV-001
     let grpc_recovered =
         execute_grpc_command(&mut proxied_grpc, &proxied_meta, grpc_charge_cmd.clone(), 1)
@@ -117,6 +125,103 @@ async fn run_for_profile(profile: CommitProfile) -> TestResult<()> {
         open_res.commit_sequence.map(|sequence| sequence + 1),
         "the recovered outcome is the one commit of the severed submission"
     );
+
+    // The same key now holds the outcome of the 400 charge. A different
+    // request under that key is submitted and its reply is severed. The key
+    // lookup would find the 400 charge's outcome; recovery is bound to the
+    // submitted input, so the caller is told the key was reused and is never
+    // handed the other request's outcome as its own success.
+    // req: DRV-001, DRV-012, OUT-002
+    tcp_proxy.arm_drop_next_server_reply();
+    let reused_key_cmd = app.build_grpc_command(
+        "PostCharge",
+        BTreeMap::from([
+            (
+                "req_key".to_owned(),
+                ApplicationValue::String(grpc_uncertain_key.to_owned()),
+            ),
+            ("org_id".to_owned(), app_uuid(org_id)),
+            ("account_id".to_owned(), app_uuid(account_id)),
+            ("charge_id".to_owned(), app_uuid(9_103)),
+            ("amount".to_owned(), ApplicationValue::I64(999)),
+            (
+                "memo".to_owned(),
+                ApplicationValue::String("Different input, same key".to_owned()),
+            ),
+        ]),
+    )?;
+    let reuse = execute_grpc_command(&mut proxied_grpc, &proxied_meta, reused_key_cmd, 1).await;
+    match reuse {
+        Ok(result) => {
+            return Err(format!(
+                "a different request under a used key was told it succeeded with the stored \
+                 outcome of another request: {result:?}"
+            )
+            .into());
+        }
+        Err(ApplicationClientError::Client(error))
+            if error.public_error().is_some_and(|error| {
+                error.kind() == riffdb_errors::PublicErrorKind::IdempotencyKeyReuse
+            }) || error.application_error().is_some_and(|error| {
+                error.code() == riffdb_errors::ApplicationErrorCode::IdempotencyKeyReuse
+            }) => {}
+        Err(error) => {
+            return Err(format!("expected idempotency-key reuse, got: {error:?}").into());
+        }
+    }
+
+    // The recovery call itself cannot reach the server: the proxy severs the
+    // reply and then refuses every connection. Nothing can be learned, so the
+    // client reports `OutcomeUnknown`; it does not resubmit and does not
+    // invent a rollback.
+    // req: DRV-001
+    let blackout_key = "uncertain-grpc-blackout-v1";
+    let blackout_cmd = app.build_grpc_command(
+        "PostCharge",
+        BTreeMap::from([
+            (
+                "req_key".to_owned(),
+                ApplicationValue::String(blackout_key.to_owned()),
+            ),
+            ("org_id".to_owned(), app_uuid(org_id)),
+            ("account_id".to_owned(), app_uuid(account_id)),
+            ("charge_id".to_owned(), app_uuid(9_104)),
+            ("amount".to_owned(), ApplicationValue::I64(25)),
+            (
+                "memo".to_owned(),
+                ApplicationValue::String("Recovery call cannot reach the server".to_owned()),
+            ),
+        ]),
+    )?;
+    tcp_proxy.arm_drop_next_server_reply_then_blackout();
+    let blackout_err =
+        execute_grpc_command(&mut proxied_grpc, &proxied_meta, blackout_cmd.clone(), 1)
+            .await
+            .expect_err("an unreachable recovery call leaves the outcome unknown");
+    assert!(
+        matches!(
+            blackout_err,
+            ApplicationClientError::Client(ClientError::OutcomeUnknown(_))
+        ),
+        "expected ClientError::OutcomeUnknown while the server is unreachable, got: {blackout_err:?}"
+    );
+    // The server is reachable again and the caller retries under the same
+    // key: the retry is deduplicated to the one commit of the severed
+    // submission.
+    tcp_proxy.end_blackout();
+    let (mut direct_grpc, direct_meta) = ws.connect_app_client(&app.role_credential_path).await?;
+    let blackout_replay =
+        execute_grpc_command(&mut direct_grpc, &direct_meta, blackout_cmd, 3).await?;
+    assert!(
+        blackout_replay.replayed,
+        "the same-key retry after an unknown outcome is deduplicated"
+    );
+    assert_eq!(
+        blackout_replay.commit_sequence,
+        grpc_recovered.commit_sequence.map(|sequence| sequence + 1),
+        "the severed submission committed once, and the rejected reuse committed nothing"
+    );
+    drop(direct_grpc);
 
     // 2. Start a deterministic Unix-socket fault proxy in front of `riffdb-driverd`.
     let proxy_sock_path = ws.root().join("p1.sock");
@@ -203,7 +308,8 @@ async fn run_for_profile(profile: CommitProfile) -> TestResult<()> {
 
     // 4. Replay both uncertain commands with their original `idempotency_key`s
     // and payloads against the restarted processes: both MUST return `replayed = true`
-    // and the account balance MUST equal `400 + 350 = 750` (single application each).
+    // and the account balance MUST equal `400 + 25 + 350 = 775` (single application each;
+    // the rejected 999 reuse applied nothing).
     let (mut recovery_grpc, recovery_meta) =
         ws.connect_app_client(&app.role_credential_path).await?;
     let grpc_replay =
@@ -255,8 +361,8 @@ async fn run_for_profile(profile: CommitProfile) -> TestResult<()> {
         check_res.fields["account"].records[0]
             .fields
             .get("posted_total"),
-        Some(&ApplicationValue::I64(750)),
-        "exact once-only debit across restart recovery: 400 + 350 == 750"
+        Some(&ApplicationValue::I64(775)),
+        "exact once-only debit across restart recovery: 400 + 25 + 350 == 775"
     );
 
     restarted_driver.shutdown().await?;
@@ -267,6 +373,10 @@ async fn run_for_profile(profile: CommitProfile) -> TestResult<()> {
 struct TcpDropResponseProxy {
     listen_port: u16,
     arm_drop: Arc<AtomicBool>,
+    /// Armed with the drop: once the reply is severed, refuse connections.
+    blackout_after_drop: Arc<AtomicBool>,
+    /// While set, every new connection is closed without reaching `riffdbd`.
+    blackout: Arc<AtomicBool>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
@@ -276,15 +386,33 @@ impl TcpDropResponseProxy {
         let listen_port = listener.local_addr()?.port();
         let arm_drop = Arc::new(AtomicBool::new(false));
         let arm_ref = Arc::clone(&arm_drop);
+        let blackout_after_drop = Arc::new(AtomicBool::new(false));
+        let blackout_after_drop_ref = Arc::clone(&blackout_after_drop);
+        let blackout = Arc::new(AtomicBool::new(false));
+        let blackout_ref = Arc::clone(&blackout);
 
         let accept_task = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
+                if blackout_ref.load(Ordering::SeqCst) {
+                    // Closed before any byte reaches `riffdbd`.
+                    drop(client);
+                    continue;
+                }
                 let Ok(upstream) = TcpStream::connect(("127.0.0.1", upstream_port)).await else {
                     return;
                 };
                 let arm_conn = Arc::clone(&arm_ref);
+                let blackout_after_drop = Arc::clone(&blackout_after_drop_ref);
+                let blackout = Arc::clone(&blackout_ref);
                 tokio::spawn(async move {
-                    let _ = relay_tcp_until_armed_drop(client, upstream, arm_conn).await;
+                    let _ = relay_tcp_until_armed_drop(
+                        client,
+                        upstream,
+                        arm_conn,
+                        blackout_after_drop,
+                        blackout,
+                    )
+                    .await;
                 });
             }
         });
@@ -292,12 +420,25 @@ impl TcpDropResponseProxy {
         Ok(Self {
             listen_port,
             arm_drop,
+            blackout_after_drop,
+            blackout,
             accept_task,
         })
     }
 
     fn arm_drop_next_server_reply(&self) {
         self.arm_drop.store(true, Ordering::SeqCst);
+    }
+
+    /// Severs the next reply and, in the same step, starts refusing every
+    /// connection, so the client's recovery call cannot reach the server.
+    fn arm_drop_next_server_reply_then_blackout(&self) {
+        self.blackout_after_drop.store(true, Ordering::SeqCst);
+        self.arm_drop.store(true, Ordering::SeqCst);
+    }
+
+    fn end_blackout(&self) {
+        self.blackout.store(false, Ordering::SeqCst);
     }
 }
 
@@ -311,6 +452,8 @@ async fn relay_tcp_until_armed_drop(
     mut client: TcpStream,
     mut upstream: TcpStream,
     arm_drop: Arc<AtomicBool>,
+    blackout_after_drop: Arc<AtomicBool>,
+    blackout: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let mut c2u_buf = vec![0_u8; 16 * 1024];
     let mut u2c_buf = vec![0_u8; 16 * 1024];
@@ -336,7 +479,11 @@ async fn relay_tcp_until_armed_drop(
                 }
                 if drop_next_upstream_chunk {
                     // Upstream `riffdbd` processed the request and sent response
-                    // bytes; sever client socket without delivering them!
+                    // bytes; sever client socket without delivering them! The
+                    // blackout starts before the client can observe the loss.
+                    if blackout_after_drop.swap(false, Ordering::SeqCst) {
+                        blackout.store(true, Ordering::SeqCst);
+                    }
                     let _ = client.shutdown().await;
                     return Ok(());
                 }

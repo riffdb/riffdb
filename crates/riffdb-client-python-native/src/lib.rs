@@ -1363,9 +1363,6 @@ fn parse_contextual_reaction(source: &str) -> PyResult<ParsedContextualReaction>
         request.command_name.clone(),
         Some(request.contract_version),
         input,
-        // A contextual reaction resolves by its event delivery identity, not
-        // by an outcome lookup.
-        riffdb_driver_host::in_process::CommandOutcomeRecovery::NoStoredOutcome,
     )
     .map_err(application_client_error)?;
     Ok(ParsedContextualReaction {
@@ -2129,8 +2126,13 @@ fn application_client_error(error: ApplicationClientError) -> PyErr {
     binding_error(classify_application_client_error(error))
 }
 
-fn protocol_core_error(_error: ProtocolCoreError) -> PyErr {
-    native_error("invalid_input", None)
+fn protocol_core_error(error: ProtocolCoreError) -> PyErr {
+    match error {
+        ProtocolCoreError::RegenerationRequired => native_error("regeneration_required", None),
+        ProtocolCoreError::InvalidInput | ProtocolCoreError::InvalidApplicationInput => {
+            native_error("invalid_input", None)
+        }
+    }
 }
 
 fn client_error(error: ClientError) -> PyErr {

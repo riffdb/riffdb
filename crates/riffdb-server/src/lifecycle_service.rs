@@ -412,6 +412,10 @@ delegate_operation! {
             context: RequestContext,
             request: ResolveCommandOutcomeRequest
         ) -> ResolveCommandOutcomeResult => ResolveCommandOutcome;
+        recover_command_outcome(
+            context: RequestContext,
+            request: ExecuteCommandRequest
+        ) -> ResolveCommandOutcomeResult => ResolveCommandOutcome;
     }
 }
 
@@ -1616,6 +1620,30 @@ impl CommandApplication for ProductionApplicationService {
             Ok(result)
         })
     }
+
+    fn recover_command_outcome(
+        &self,
+        context: RequestContext,
+        request: ExecuteCommandRequest,
+    ) -> ServiceFuture<'_, ResolveCommandOutcomeResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        // The submission is prepared exactly as execution prepares it, so the
+        // input compared with the stored record is the input that would run.
+        let request = self.normalize_historical_replay_request(&context, request);
+        Box::pin(async move {
+            let result = self
+                .service
+                .recover_command_outcome(context, request)
+                .await?;
+            if let ResolveCommandOutcomeResult::Found(ref recovered) = result {
+                self.wait_for_commit_quorum(recovered.commit_sequence())
+                    .await?;
+            }
+            Ok(result)
+        })
+    }
 }
 
 delegate_direct_operation! {
@@ -2577,6 +2605,10 @@ delegate_swappable_operation! {
         resolve_command_outcome(
             context: RequestContext,
             request: ResolveCommandOutcomeRequest
+        ) -> ResolveCommandOutcomeResult;
+        recover_command_outcome(
+            context: RequestContext,
+            request: ExecuteCommandRequest
         ) -> ResolveCommandOutcomeResult;
     }
 }

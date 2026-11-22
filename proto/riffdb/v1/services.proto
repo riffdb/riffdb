@@ -32,6 +32,13 @@ service CommandService {
   rpc Execute(ExecuteCommandRequest) returns (ExecuteCommandResponse);
   rpc ExecuteBatch(ExecuteCommandBatchRequest) returns (ExecuteCommandBatchResponse);
   rpc GetOutcome(GetOutcomeRequest) returns (GetOutcomeResponse);
+  // Uncertainty recovery for one exact submission. The request is the
+  // ExecuteCommandRequest whose result was lost; the server never admits,
+  // reserves, or executes it. A stored outcome is returned only when the
+  // durable record holds the same canonical input; a record for different
+  // input fails with IDEMPOTENCY_KEY_REUSE, and a pending admission with
+  // OUTCOME_UNKNOWN.
+  rpc RecoverOutcome(ExecuteCommandRequest) returns (GetOutcomeResponse);
 }
 
 service QueryService {

@@ -2024,6 +2024,57 @@ impl ServiceHarness {
         self.ports.set_outcome_response(Ok(Some(snapshot)));
     }
 
+    /// The canonical input hash admission stored for this harness's command
+    /// input under its caller key. The scripted read port holds no admission,
+    /// so its canned facts carry what storage would: the hash of the request
+    /// `execute_command_request` builds, by the admission derivation itself.
+    fn stored_outcome_input_hash(&self) -> CanonicalInputHash {
+        let plan = self.database.executable_plan.plan();
+        riffdb_commit::recovery_canonical_input_hash(
+            &self.database.command_input,
+            plan.idempotency_input()
+                .expect("CreateBudget has a direct idempotency input"),
+            &IdempotencyKey::new(COMMAND_CALLER_KEY).expect("checked idempotency key"),
+        )
+        .expect("the harness command input hashes as admission hashes it")
+    }
+
+    /// The same command and caller key as `execute_command_request`, with a
+    /// different fiscal year: a different request under a used key.
+    pub(crate) fn execute_command_request_with_different_input(&self) -> ExecuteCommandRequest {
+        let plan = self.database.executable_plan.plan();
+        let fiscal_year = plan
+            .input()
+            .record()
+            .fields()
+            .iter()
+            .find(|field| field.name() == "fiscal_year")
+            .expect("CreateBudget declares fiscal_year")
+            .id();
+        let input = CanonicalRecord::new(
+            self.database
+                .command_input
+                .fields()
+                .iter()
+                .map(|(field, value)| {
+                    let value = if *field == fiscal_year {
+                        CanonicalValue::I64(FISCAL_YEAR + 1)
+                    } else {
+                        value.clone()
+                    };
+                    (*field, value)
+                })
+                .collect(),
+        )
+        .expect("canonical command input");
+        ExecuteCommandRequest::new(
+            SourceName::new(COMMAND_NAME).expect("checked command name"),
+            Some(self.database.executable_plan.reference().contract_version()),
+            SubmittedRecord::try_from(input).expect("bounded submitted command input"),
+        )
+        .expect("bounded command request")
+    }
+
     pub(crate) fn set_outcome_storage_failure(&self) {
         self.ports
             .set_outcome_response(Err(AuthoritativeReadError::Unavailable));
@@ -2073,6 +2124,7 @@ impl ServiceHarness {
             owner_tenant_scope,
             partition,
             result.outcome_locator().digest_evidence().clone(),
+            self.stored_outcome_input_hash(),
         );
         let stored = AuthoritativeJournaledOutcome::new(
             result.commit_sequence(),

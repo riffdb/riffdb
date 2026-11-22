@@ -574,6 +574,22 @@ class OutcomeUnknown(Exception):
     pass
 
 
+class OutcomeRecoveryUnsupported(OutcomeUnknown):
+    """The command outcome is unknown and the server cannot recover it.
+
+    The server predates the outcome recovery call. Nothing else was tried in
+    its place: upgrade the server.
+    """
+
+
+class RegenerationRequired(InvalidInput):
+    """The generated application module comes from an earlier RiffDB release.
+
+    The request was refused before anything was sent. Regenerate the
+    application with ``riffdb application lock --write``.
+    """
+
+
 class UnsupportedTransportOperation(Exception):
     """The connected transport cannot carry this operation.
 
@@ -621,8 +637,18 @@ def _translate_native(error: BaseException, *, mutating: bool = False) -> Except
         return ProtocolError("the RiffDB peer returned an invalid application response")
     if kind == "connection_failure":
         return ConnectionFailure("the RiffDB transport is unavailable")
+    if kind == "regeneration_required":
+        return RegenerationRequired(
+            "generated application module was produced by an earlier RiffDB "
+            "release; regenerate the application with "
+            "`riffdb application lock --write`"
+        )
     if kind == "outcome_unknown":
         return OutcomeUnknown("the command outcome remains unknown")
+    if kind == "outcome_recovery_unsupported":
+        return OutcomeRecoveryUnsupported(
+            "the server does not support outcome recovery; upgrade the server"
+        )
     if kind == "unsupported_transport":
         return UnsupportedTransportOperation(
             "reactive operations (event consumers, contextual subscriptions and "
@@ -1538,11 +1564,13 @@ __all__ = [
     "DatabaseAlias",
     "InvalidInput",
     "Money",
+    "OutcomeRecoveryUnsupported",
     "OutcomeUnknown",
     "ProtocolError",
     "QueryOptions",
     "QueryConsistency",
     "QueryResponseIdentity",
+    "RegenerationRequired",
     "RiffDate",
     "RiffDbApplicationError",
     "SourceSpan",

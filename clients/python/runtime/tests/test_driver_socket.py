@@ -27,6 +27,7 @@ from riffdb_application import (
     OutcomeUnknown,
     ProtocolError,
     QueryOptions,
+    RegenerationRequired,
     SyncApplicationTransport,
     UnsupportedTransportOperation,
 )
@@ -176,8 +177,10 @@ def _create_order(transport: SyncApplicationTransport) -> object:
 class DriverSocketCommandUncertaintyTests(unittest.TestCase):
     def test_command_request_must_state_its_idempotency_input(self) -> None:
         # The generated module always states the declared idempotency input,
-        # None included. A request that leaves it out, or names an input the
-        # command does not carry, is refused before anything is sent.
+        # None included. A request that leaves it out was built by a module
+        # from an earlier release and is refused with the error that names
+        # regeneration; one that names an input the command does not carry is
+        # invalid. Either is refused before anything is sent.
         def script(peer: _ScriptedDriver) -> None:
             conn = peer.accept()
             assert _read_frame(conn) is None, "an unstated request reached the driver"
@@ -186,8 +189,11 @@ class DriverSocketCommandUncertaintyTests(unittest.TestCase):
         peer = _ScriptedDriver(script)
         transport = SyncApplicationTransport.connect_driver_socket(peer.path, _METADATA)
         try:
-            for binding in ({}, {"idempotency_input": "absent_input"}):
-                with self.assertRaises(InvalidInput):
+            for binding, refusal in (
+                ({}, RegenerationRequired),
+                ({"idempotency_input": "absent_input"}, InvalidInput),
+            ):
+                with self.assertRaises(refusal) as raised:
                     transport._execute_command(
                         contract_lineage="orders",
                         contract_version=1,
@@ -196,6 +202,11 @@ class DriverSocketCommandUncertaintyTests(unittest.TestCase):
                         input={"name": {"kind": "string", "value": "widget"}},
                         attempts=AttemptBudget(1),
                         **binding,
+                    )
+                self.assertIs(type(raised.exception), refusal)
+                if refusal is RegenerationRequired:
+                    self.assertIn(
+                        "riffdb application lock --write", str(raised.exception)
                     )
         finally:
             transport.close()

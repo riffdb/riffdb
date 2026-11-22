@@ -86,6 +86,19 @@ pub trait CommandApplication: Send + Sync {
         context: RequestContext,
         request: ResolveCommandOutcomeRequest,
     ) -> ServiceFuture<'_, ResolveCommandOutcomeResult>;
+
+    /// Recovers the stored outcome of one exact resubmitted command.
+    ///
+    /// The request is the command submission whose result was lost. Nothing
+    /// is admitted, reserved, or executed: a stored outcome is returned only
+    /// when the durable record holds the same canonical input, a record for
+    /// different input is the idempotency-key-reuse error, an absent record
+    /// is `NotFound`, and a pending admission is `OutcomeUnknown`.
+    fn recover_command_outcome(
+        &self,
+        context: RequestContext,
+        request: ExecuteCommandRequest,
+    ) -> ServiceFuture<'_, ResolveCommandOutcomeResult>;
 }
 
 /// Authoritative and derived data queries.

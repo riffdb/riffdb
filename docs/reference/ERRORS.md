@@ -54,3 +54,14 @@ never a storage error, peer-controlled raw text, credential, or backtrace.
 the command's terminal result. It is not a declared business outcome and does
 not prove the command failed. Retain the same idempotency key and investigate
 service availability before making another logical attempt.
+
+Before reporting it, every SDK offers the exact submitted request once to the
+server's input-bound `RecoverOutcome` call. That call answers only for the
+request it carries: a record the key holds for different input is reported as
+idempotency-key reuse (`RDB-COMMAND-0101`), not as an unknown outcome and never
+as the other request's result. A server that predates the call leaves the
+outcome uncertain and is reported as a protocol failure that names the server
+upgrade: `ProtocolFailureKind::OutcomeRecoveryUnsupported` in the Rust client,
+`outcome_recovery_unsupported` in the CLI,
+`RDB-DRIVER-0102` from the driver host, and `OutcomeRecoveryUnsupported` in
+Python.

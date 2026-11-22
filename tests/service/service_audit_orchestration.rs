@@ -2341,6 +2341,135 @@ fn policy_revocation_between_outcome_checks_withholds_the_present_result() {
     });
 }
 
+// Input-bound outcome recovery. The request is the command submission whose
+// result was lost; the stored outcome is released only for that request.
+// req: OUT-002, TXN-002, DRV-001
+#[test]
+fn recovery_returns_the_stored_outcome_of_the_exact_resubmitted_request() {
+    run_async(async move {
+        const COMMAND_REQUEST: u8 = 0x71;
+        const RECOVER_REQUEST: u8 = 0x72;
+        let mut harness = ServiceHarness::command();
+        let committed = execute_journaled(&harness, COMMAND_REQUEST).await;
+        harness.set_actual_outcome(&committed);
+        let (context, _cancellation) = harness.context(RECOVER_REQUEST);
+
+        let recovered = harness
+            .service
+            .recover_command_outcome(context, harness.execute_command_request())
+            .await
+            .expect("the same request recovers its own stored outcome");
+
+        let ResolveCommandOutcomeResult::Found(replayed) = recovered else {
+            panic!("the exact committed outcome must be recovered");
+        };
+        assert_eq!(replayed.completion(), JournaledCompletion::Replayed);
+        assert_eq!(replayed.commit_sequence(), committed.commit_sequence());
+        assert_eq!(replayed.outcome(), committed.outcome());
+        harness.stop_coordinator();
+    });
+}
+
+// The blocker: the key holds an outcome for input A and the caller recovers
+// input B under that key. The answer is the idempotency-key-reuse error the
+// resubmission itself would get, never A's outcome.
+// req: OUT-002, TXN-002, DRV-001
+#[test]
+fn recovery_of_a_different_request_under_a_used_key_reports_key_reuse_and_discloses_nothing() {
+    run_async(async move {
+        const COMMAND_REQUEST: u8 = 0x73;
+        const RECOVER_REQUEST: u8 = 0x74;
+        let mut harness = ServiceHarness::command();
+        let committed = execute_journaled(&harness, COMMAND_REQUEST).await;
+        harness.set_actual_outcome(&committed);
+        let (context, _cancellation) = harness.context(RECOVER_REQUEST);
+
+        let failure = harness
+            .service
+            .recover_command_outcome(
+                context,
+                harness.execute_command_request_with_different_input(),
+            )
+            .await
+            .expect_err("another request's outcome is never released");
+
+        assert_eq!(
+            failure.public_error().map(|error| error.kind()),
+            Some(PublicErrorKind::IdempotencyKeyReuse)
+        );
+        harness.stop_coordinator();
+    });
+}
+
+// A caller without the command permission learns nothing beyond the ordinary
+// denial: authorization precedes the key probe, so storage is never asked.
+// req: SEC-001, DRV-001
+#[test]
+fn recovery_without_command_permission_is_denied_before_any_key_probe() {
+    run_async(async move {
+        const COMMAND_REQUEST: u8 = 0x75;
+        const RECOVER_REQUEST: u8 = 0x76;
+        let mut harness = ServiceHarness::command();
+        let committed = execute_journaled(&harness, COMMAND_REQUEST).await;
+        harness.set_actual_outcome(&committed);
+        let submissions_before = harness.ports.outcome_submissions();
+        harness.revoke_policy();
+        for (seed, request) in [
+            (RECOVER_REQUEST, harness.execute_command_request()),
+            (
+                RECOVER_REQUEST + 1,
+                harness.execute_command_request_with_different_input(),
+            ),
+        ] {
+            let (context, _cancellation) = harness.context(seed);
+            let failure = harness
+                .service
+                .recover_command_outcome(context, request)
+                .await
+                .expect_err("revoked authority recovers nothing");
+            assert_eq!(
+                failure.public_error().map(|error| error.kind()),
+                Some(PublicErrorKind::AuthorizationDenied),
+                "a matching and a mismatching request are indistinguishable when denied"
+            );
+        }
+        assert_eq!(
+            harness.ports.outcome_submissions(),
+            submissions_before,
+            "a denied caller never causes a key lookup"
+        );
+        harness.stop_coordinator();
+    });
+}
+
+// An absent record is "not found" and admits nothing: the same request can
+// still be executed afterwards as a first commit.
+// req: OUT-002, TXN-002, DRV-001
+#[test]
+fn recovery_of_an_unstored_request_is_not_found_and_admits_nothing() {
+    run_async(async move {
+        const RECOVER_REQUEST: u8 = 0x79;
+        const COMMAND_REQUEST: u8 = 0x7a;
+        let mut harness = ServiceHarness::command();
+        let (context, _cancellation) = harness.context(RECOVER_REQUEST);
+
+        let recovered = harness
+            .service
+            .recover_command_outcome(context, harness.execute_command_request())
+            .await
+            .expect("an absent record is an ordinary answer");
+        assert!(matches!(recovered, ResolveCommandOutcomeResult::NotFound));
+
+        let committed = execute_journaled(&harness, COMMAND_REQUEST).await;
+        assert_eq!(
+            committed.completion(),
+            JournaledCompletion::Committed,
+            "recovery reserved and admitted nothing, so this is the first commit"
+        );
+        harness.stop_coordinator();
+    });
+}
+
 #[test]
 fn wrong_stored_owner_and_tenant_are_internal_integrity_failures() {
     run_async(async move {

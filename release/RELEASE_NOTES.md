@@ -210,37 +210,48 @@ are not part of the `v0.2.5` artifacts.
   the same idempotency identity. Cancelling a running saga therefore refuses
   the step in flight, which is re-run and then compensated after the
   superseded executor's lease expires. See `docs/contracts/WORKFLOWS.md`.
-- **Breaking: every SDK now recovers an uncertain command by looking its
-  outcome up (`ADR-0382`).** After an uncertain submission the Rust symbolic
-  API, the generated Rust API, and the Go, TypeScript, and Python bindings all
-  look the outcome up once by the command's idempotency key and return a
-  stored outcome as the result; `OutcomeUnknown` is reported only when nothing
-  is stored or the lookup cannot be answered. Previously only generated Rust
-  commands did this. Batch items are not looked up. Three things change for
-  applications:
+- **Breaking: every SDK now recovers an uncertain command through one
+  input-bound `RecoverOutcome` call (`ADR-0382`).** After an uncertain
+  submission the Rust symbolic API, the generated Rust API, batch items that
+  re-enter one at a time, contextual reactions, the generated CLI, and the Go,
+  TypeScript, and Python bindings all offer the exact request they submitted
+  once to the new `CommandService.RecoverOutcome` RPC and return a stored
+  outcome as the result. Previously only generated Rust commands looked the
+  outcome up, and they did so by key alone, so a different request under a
+  used key could be handed the earlier request's outcome as success. The
+  server now derives the key and the canonical input hash from the carried
+  request with its own admission code and answers only for it: a record the
+  key holds for different input is the ordinary idempotency-key-reuse error.
+  The call never admits, reserves, or executes, is authorized as executing the
+  command would be, and is not exposed on MCP or the operator CLI; the
+  key-only `GetOutcome` remains the operator and diagnostic lookup. A recovery
+  call a closed connection refused locally is issued again on a fresh
+  connection, at most three dispatches; one that was sent is never repeated,
+  the command is never resubmitted by recovery, and the whole recovery is
+  bounded by one request deadline. Kernel saga operations store no command
+  outcome and still report `OutcomeUnknown`; read the saga by its identity.
+  What changes for applications and operators:
+  - Upgrade servers before or with clients. A client facing a server without
+    `RecoverOutcome` reports a typed refusal that names the server upgrade
+    (`ProtocolFailureKind::OutcomeRecoveryUnsupported`, CLI
+    `outcome_recovery_unsupported`, driver `RDB-DRIVER-0102`, Python
+    `OutcomeRecoveryUnsupported`) and leaves the outcome uncertain.
+  - `ApplicationCommand::new` in the Rust client takes no recovery argument;
+    `CommandOutcomeRecovery` is removed.
   - The generated operations catalog is now
     `riffdb-generated-application-operations/v7`; each command entry states
     its `idempotency_input`. `riffdb-driverd` refuses a V6 catalog at start.
-  - `ApplicationCommand::new` in the Rust client takes a required
-    `CommandOutcomeRecovery` argument.
   - The Python runtime and generated Python modules must come from the same
-    release.
+    release; a request from an older module raises `RegenerationRequired`.
 
-  **Upgrade step:** regenerate every application and adapter with the new CLI
-  (`riffdb application lock --write`) and redeploy the generated files with
-  the new binaries. Nothing stored changes: contract bundles, plan hashes,
-  and database files are untouched, and no data conversion is involved.
-  Regeneration changes the application lock's identity, as any regeneration
-  does, so finish an in-flight installation or reimport campaign before
-  regenerating; a campaign resumes only under the exact package it started
-  with.
-- **The Rust client re-issues an outcome lookup that never left the process.**
-  After an uncertain generated command the client looks its outcome up once
-  before reporting `OutcomeUnknown`. A lookup handed to the connection the
-  lost submission had just closed was cancelled locally and counted as that
-  one attempt. Such a lookup is now issued again on a fresh connection, at
-  most three dispatches; a lookup that was sent is never repeated and the
-  command is never resubmitted. See `docs/sdks/RUST.md`.
+  **Upgrade step:** upgrade `riffdbd`, then regenerate every application and
+  adapter with the new CLI (`riffdb application lock --write`) and redeploy
+  the generated files with the new binaries. Nothing stored changes: contract
+  bundles, plan hashes, and database files are untouched, and no data
+  conversion is involved. Regeneration changes the application lock's
+  identity, as any regeneration does, so finish an in-flight installation or
+  reimport campaign before regenerating; a campaign resumes only under the
+  exact package it started with. See `docs/sdks/RUST.md`.
 - **The `saga:` principal namespace is reserved.** `riffdb capability
   bootstrap` and `riffdb capability create` refuse a `principal_id` that
   begins with `saga:` as a validation error. A capability already stored

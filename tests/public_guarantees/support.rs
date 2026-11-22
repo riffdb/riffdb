@@ -16,9 +16,8 @@ use std::time::Duration;
 use riffdb_api_mcp::MCP_PROTOCOL_VERSION;
 use riffdb_client_rust::{
     ApplicationClientError, ApplicationCommand, ApplicationCommandResult, ApplicationContract,
-    ApplicationValue, AttemptBudget, CallMetadata, CommandOutcomeRecovery, DatabaseAlias,
-    NamedQuery, NamedQueryResult, QueryOptions, RiffDbClient, StableApplicationClient,
-    load_protected_bearer_credential,
+    ApplicationValue, AttemptBudget, CallMetadata, DatabaseAlias, NamedQuery, NamedQueryResult,
+    QueryOptions, RiffDbClient, StableApplicationClient, load_protected_bearer_credential,
 };
 use riffdb_config::{
     CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
@@ -1231,10 +1230,6 @@ impl DeployedApp {
             command_symbol.to_owned(),
             Some(CONTRACT_VERSION),
             input,
-            CommandOutcomeRecovery::IdempotencyInput {
-                contract_lineage: CONTRACT_LINEAGE.to_owned(),
-                input: "req_key".to_owned(),
-            },
         )?)
     }
 

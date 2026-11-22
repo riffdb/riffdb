@@ -263,7 +263,7 @@ async fn connect_with_trust_root(
         .connect()
         .await
         .map_err(|_| ClientError::Tls(TlsClientFailure::ConnectionOrPeerVerification))?;
-    Ok(RiffDbClient::from_channel(channel))
+    Ok(RiffDbClient::from_channel(channel).with_request_deadline(request_timeout))
 }
 
 fn read_client_identity_material(

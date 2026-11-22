@@ -154,36 +154,34 @@ the outcome is known. The stable client may retry only according to its bounded
 attempt policy. `OutcomeUnknown` means the server result could not be resolved;
 it does not mean the command failed.
 
-When a command's submissions end in uncertainty, the client looks the outcome
-up once by the same idempotency key before it reports `OutcomeUnknown`, and a
-stored outcome is returned as the command's result. Generated commands and
-symbolic commands recover through the same routine.
-The lost submission usually leaves a closed connection behind. A lookup that
-this connection refuses locally never reached a server, so the client issues it
-again on a fresh connection, at most three dispatches in all. A lookup that was
-sent is not repeated, whatever its result, and keeps the channel's request
-deadline. The command itself is never resubmitted by this recovery.
+When a command's submissions end in uncertainty, the client offers the exact
+request it submitted, input included, once to the server's `RecoverOutcome`
+call before it reports `OutcomeUnknown`. The server derives the idempotency key
+and the canonical input hash from that request with its own admission code, and
+answers only for it: a stored outcome of the same input is returned as the
+command's result, and a record the same key holds for different input is the
+ordinary idempotency-key-reuse error, never the other request's outcome. A
+pending or absent record leaves the outcome unknown. The call never admits,
+reserves, or executes, and it is authorized as executing the command would be.
 
-A symbolic command states how its uncertainty resolves when it is built.
-`ApplicationCommand::new` takes a required `CommandOutcomeRecovery`:
+Generated commands, symbolic commands, batch items that re-enter one at a time,
+contextual reactions, and the generated CLI recover through the same routine,
+and so do the Go, TypeScript, and Python bindings through the driver host. A
+caller states nothing about recovery: `ApplicationCommand::new(name,
+expected_contract_version, input)` has no recovery argument. Kernel saga
+operations store no command outcome; an uncertain saga operation reports
+`OutcomeUnknown` and is resolved by reading the saga by its identity.
 
-```rust,ignore
-let command = ApplicationCommand::new(
-    "CreateTicket",
-    Some(1),
-    input,
-    CommandOutcomeRecovery::IdempotencyInput {
-        contract_lineage: "TicketDesk".to_owned(),
-        input: "idempotency_key".to_owned(),
-    },
-)?;
-```
-
-`input` is the name the contract gives in the command's `idempotency_key`
-clause; its value must be present as a nonempty string or a UUID. Use
-`CommandOutcomeRecovery::NoStoredOutcome` only for a command whose contract
-declares no idempotency key. Generated bindings carry this from the compiler.
-Items of a command batch are not looked up.
+The lost submission usually leaves a closed connection behind. A recovery call
+that this connection refuses locally never reached a server, so the client
+issues it again on a fresh connection, at most three dispatches in all. A call
+that was sent is not repeated, whatever its result. The whole recovery is
+bounded by one request deadline of the channel, and the command itself is never
+resubmitted by recovery. A server that predates `RecoverOutcome` answers
+`Unimplemented`; the client reports that as `ProtocolFailureKind::
+OutcomeRecoveryUnsupported` ("the server does not support outcome recovery;
+upgrade the server") with the outcome still uncertain, and tries nothing else
+in its place.
 
 ## Migration administration
 

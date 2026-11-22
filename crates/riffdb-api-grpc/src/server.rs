@@ -1696,7 +1696,7 @@ fn normal_v1_method(path: &str) -> Option<(ServiceOperationV1, bool, bool)> {
         "/riffdb.v1.CommandService/Execute" | "/riffdb.v1.CommandService/ExecuteBatch" => {
             Some((ServiceOperationV1::ExecuteCommand, true, false))
         }
-        "/riffdb.v1.CommandService/GetOutcome" => {
+        "/riffdb.v1.CommandService/GetOutcome" | "/riffdb.v1.CommandService/RecoverOutcome" => {
             Some((ServiceOperationV1::ResolveCommandOutcome, true, false))
         }
         "/riffdb.v1.ApplicationSessionService/Open" => {
@@ -3552,6 +3552,32 @@ impl CommandService for GrpcApplication {
         let (context, _cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         let result = map_service(service.resolve_command_outcome(context, request).await)?;
+        Ok(Response::new(resolve_outcome_result_to_proto(
+            &result,
+            history_incarnation,
+        )?))
+    }
+
+    async fn recover_outcome(
+        &self,
+        request: Request<v1::ExecuteCommandRequest>,
+    ) -> Result<Response<v1::GetOutcomeResponse>, Status> {
+        let (metadata, _peer, message) = split_request(request);
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        let history_incarnation = lifecycle
+            .history_incarnation()
+            .ok_or_else(service_not_ready)?;
+        let (service, principal, deadline) = self.normal_batch_invocation_with(
+            lifecycle.as_ref(),
+            ServiceOperationV1::ResolveCommandOutcome,
+            &metadata,
+        )?;
+        // The submission is decoded by the execution conversion, so recovery
+        // compares exactly the request execution would have admitted.
+        let (request_id, request) = execute_command_request_from_proto(message)?;
+        let (context, _cancellation) =
+            Self::finish_normal_invocation(request_id, principal, deadline);
+        let result = map_service(service.recover_command_outcome(context, request).await)?;
         Ok(Response::new(resolve_outcome_result_to_proto(
             &result,
             history_incarnation,

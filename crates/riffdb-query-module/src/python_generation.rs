@@ -609,10 +609,16 @@ pub(crate) fn python_generation_model(module: &QueryModule, contract: &ContractB
                     "version_input": python_identifier(&facade.version_input_name),
                 })
             }).collect::<Vec<_>>();
-            let idempotency_field = command
-                .idempotency_input()
-                .and_then(|id| command.input().record().field(id))
-                .map(|field| field.name());
+            // A validated plan's declared idempotency input is a field of its
+            // own input record; an unresolved one is never rendered as "none".
+            let idempotency_field = command.idempotency_input().map(|id| {
+                command
+                    .input()
+                    .record()
+                    .field(id)
+                    .expect("validated plan idempotency input is an input field")
+                    .name()
+            });
             json!({
                 "name": name,
                 "wire_name": format!("{:?}", wire_name),

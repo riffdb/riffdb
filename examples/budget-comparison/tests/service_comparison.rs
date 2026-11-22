@@ -974,6 +974,14 @@ impl CommandApplication for TrackingBudgetService {
     ) -> ServiceFuture<'_, riffdb_service::ResolveCommandOutcomeResult> {
         self.service.resolve_command_outcome(context, request)
     }
+
+    fn recover_command_outcome(
+        &self,
+        context: RequestContext,
+        request: ExecuteCommandRequest,
+    ) -> ServiceFuture<'_, riffdb_service::ResolveCommandOutcomeResult> {
+        self.service.recover_command_outcome(context, request)
+    }
 }
 
 impl QueryApplication for TrackingBudgetService {

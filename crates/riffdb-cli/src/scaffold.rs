@@ -4407,10 +4407,19 @@ fn render_command_registry_entry(
             .get(plan.command_id())
             .filter(|entry| entry.source_command_name() == plan.name())
             .ok_or(ScaffoldError::IdentityMismatch)?;
+        // A declared idempotency field must resolve in the plan's own input
+        // record. An unresolved one is a broken plan identity, never a
+        // command that stores no outcome.
         idempotency_input = plan
             .idempotency_input()
-            .and_then(|id| plan.input().record().field(id))
-            .map(|field| field.name().to_owned());
+            .map(|id| {
+                plan.input()
+                    .record()
+                    .field(id)
+                    .map(|field| field.name().to_owned())
+                    .ok_or(ScaffoldError::IdentityMismatch)
+            })
+            .transpose()?;
         if command.operation_name != plan.name()
             || command.contract_bundle_hash != *contract.bundle_hash().as_bytes()
             || command.plan_hash != *plan.plan_hash().as_bytes()

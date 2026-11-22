@@ -1077,7 +1077,7 @@ impl StableApplicationClient {
         if command.command_name() != reaction.command_name {
             return Err(ApplicationClientError::InvalidInput);
         }
-        let response = self
+        let submitted = self
             .inner
             .execute_contextual_reaction(
                 v1::ExecuteContextualReactionRequest {
@@ -1089,7 +1089,19 @@ impl StableApplicationClient {
                 },
                 metadata,
             )
-            .await?;
+            .await;
+        // A reaction's command is admitted under the command's own
+        // idempotency identity, so an uncertain reaction is resolved by the
+        // same input-bound recovery call as any other command. The reaction
+        // is never resubmitted here: redelivery of the event does that.
+        let response = match submitted {
+            Err(error) if crate::status::carries_uncertainty(&error) => {
+                self.inner
+                    .recover_uncertain_command(&command, metadata)
+                    .await?
+            }
+            submitted => submitted?,
+        };
         raise_application_command_result(response)
     }
 

@@ -575,6 +575,18 @@ pub(crate) fn client_error(command: CommandIdentity, error: &ClientError) -> Ter
             "resolve_with_same_idempotency_key",
             None,
         ),
+        ClientError::Protocol(failure)
+            if failure.kind()
+                == riffdb_client_rust::ProtocolFailureKind::OutcomeRecoveryUnsupported =>
+        {
+            uncertain(
+                command,
+                "outcome_recovery_unsupported",
+                riffdb_client_rust::OUTCOME_RECOVERY_UNSUPPORTED,
+                "contact_operator",
+                None,
+            )
+        }
         ClientError::DetailsFree(status) => {
             let (code, message) = match status {
                 DetailsFreeStatus::Unauthenticated => {

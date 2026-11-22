@@ -139,48 +139,56 @@ struct ScriptedPeer {
     queries: Mutex<std::collections::VecDeque<Result<app_v1::ExecuteQueryResponse, ClientError>>>,
     outcomes: Mutex<std::collections::VecDeque<Result<v1::GetOutcomeResponse, ClientError>>>,
     recorded_command_inputs: Mutex<Vec<Option<v1::Value>>>,
-    recorded_outcome_lookups: Mutex<Vec<v1::GetOutcomeRequest>>,
+    recorded_outcome_lookups: Mutex<Vec<v1::ExecuteCommandRequest>>,
     recorded_queries: Mutex<Vec<(String, Option<u64>, bool)>>,
 }
 
 /// A scripted peer as the shared recovery routine drives it: scripted
-/// submissions and scripted answers to the outcome lookup.
-struct ScriptedRecovery<'peer>(&'peer mut PeerClient);
+/// submissions and scripted answers to the input-bound recovery call.
+struct ScriptedRecovery<'peer>(&'peer ScriptedPeer);
 
-impl crate::client::CommandSubmission for ScriptedRecovery<'_> {
-    async fn submit_with_retry(
+impl crate::client::ExecuteRetryAttempt for ScriptedRecovery<'_> {
+    async fn submit_execute_attempt(
         &mut self,
-        command: &IdempotentCommand,
-        attempts: AttemptBudget,
-        metadata: &CallMetadata,
+        request: v1::ExecuteCommandRequest,
+        _metadata: &CallMetadata,
     ) -> Result<v1::ExecuteCommandResponse, ClientError> {
-        self.0.execute_with_retry(command, attempts, metadata).await
+        self.0
+            .recorded_command_inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.input);
+        self.0
+            .commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(Err(ClientError::ConnectionFailure))
     }
 }
 
 impl crate::client::OutcomeRecoveryAttempt for ScriptedRecovery<'_> {
     async fn submit_outcome_attempt(
         &mut self,
-        request: v1::GetOutcomeRequest,
+        request: v1::ExecuteCommandRequest,
         _metadata: &CallMetadata,
     ) -> Result<v1::GetOutcomeResponse, crate::client::OutcomeAttemptFailure> {
-        let Some(scripted) = &self.0.scripted else {
-            return Err(crate::client::OutcomeAttemptFailure::sent(
-                ClientError::ConnectionFailure,
-            ));
-        };
-        scripted
+        self.0
             .recorded_outcome_lookups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(request);
-        scripted
+        self.0
             .outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front()
             .unwrap_or(Err(ClientError::ConnectionFailure))
             .map_err(crate::client::OutcomeAttemptFailure::sent)
+    }
+
+    fn recovery_deadline(&self) -> Duration {
+        crate::command::DEFAULT_REQUEST_DEADLINE
     }
 }
 
@@ -408,6 +416,9 @@ impl PeerClient {
             .map_err(|_| ApplicationClientError::InvalidResponse)
     }
 
+    /// Submits through the one shared recovery routine,
+    /// [`RiffDbClient::execute_with_retry`]. A scripted peer is driven by
+    /// that same routine, one scripted result per submission.
     async fn execute_with_retry(
         &mut self,
         command: &IdempotentCommand,
@@ -415,47 +426,17 @@ impl PeerClient {
         metadata: &CallMetadata,
     ) -> Result<v1::ExecuteCommandResponse, ClientError> {
         if let Some(scripted) = &self.scripted {
-            let request_id = generate_request_id().map_err(ClientError::IdentifierGeneration)?;
-            let request = command.request(request_id);
-            scripted
-                .recorded_command_inputs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(request.input);
-            return scripted
-                .commands
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front()
-                .unwrap_or(Err(ClientError::ConnectionFailure));
+            return crate::client::execute_recovering_attempts(
+                &mut ScriptedRecovery(scripted),
+                command,
+                AttemptBudget::new(1).unwrap_or(attempts),
+                metadata,
+                &mut crate::SystemIdSource::new(),
+            )
+            .await;
         }
         self.inner
             .execute_with_retry(command, attempts, metadata)
-            .await
-    }
-
-    /// Executes through the one shared recovery routine,
-    /// `RiffDbClient::execute_with_outcome_recovery`.
-    async fn execute_recovering(
-        &mut self,
-        command: &IdempotentCommand,
-        lookup: Option<&OutcomeLookup>,
-        attempts: AttemptBudget,
-        metadata: &CallMetadata,
-    ) -> Result<v1::ExecuteCommandResponse, ClientError> {
-        if self.scripted.is_some() {
-            return crate::client::execute_recovering_attempts(
-                &mut ScriptedRecovery(self),
-                command,
-                attempts,
-                metadata,
-                &lookup,
-            )
-            .await
-            .map_err(symbolic_recovery_error);
-        }
-        self.inner
-            .execute_recovering(command, lookup, attempts, metadata)
             .await
     }
 
@@ -823,7 +804,7 @@ impl StableApplicationClient {
 
     #[doc(hidden)]
     #[must_use]
-    pub fn scripted_outcome_lookups(&self) -> Vec<v1::GetOutcomeRequest> {
+    pub fn scripted_outcome_lookups(&self) -> Vec<v1::ExecuteCommandRequest> {
         self.scripted
             .as_ref()
             .map(|scripted| {
@@ -1522,11 +1503,10 @@ impl StableApplicationClient {
     ) -> Result<ApplicationCommandResult, ApplicationClientError> {
         self.sync_active_from_topology();
         let command_name = command.name.clone();
-        let lookup = command.outcome_lookup();
         let idempotent = command.into_idempotent_command()?;
         let mut active = self.peer_client();
         match active
-            .execute_recovering(&idempotent, lookup.as_ref(), attempts, metadata)
+            .execute_with_retry(&idempotent, attempts, metadata)
             .await
         {
             Ok(response) => raise_application_command_result(response),
@@ -1559,12 +1539,7 @@ impl StableApplicationClient {
                                 }
                             }
                             match candidate
-                                .execute_recovering(
-                                    &idempotent,
-                                    lookup.as_ref(),
-                                    attempts,
-                                    metadata,
-                                )
+                                .execute_with_retry(&idempotent, attempts, metadata)
                                 .await
                             {
                                 Ok(response) => {
@@ -1618,7 +1593,7 @@ impl StableApplicationClient {
         self.sync_active_from_topology();
         let execution = match self
             .inner
-            .execute_generated_with_recovery(command, attempts, metadata)
+            .execute_generated(command, attempts, metadata)
             .await
         {
             Ok(execution) => execution,
@@ -1664,7 +1639,7 @@ impl StableApplicationClient {
                             }
                             match candidate
                                 .inner
-                                .execute_generated_with_recovery(command, attempts, metadata)
+                                .execute_generated(command, attempts, metadata)
                                 .await
                             {
                                 Ok(execution) => {
@@ -2934,107 +2909,29 @@ pub struct TypedCommandResult<T> {
     pub workflow_revisions: Vec<crate::generated::WorkflowSuccessorRevision>,
 }
 
-/// How an uncertain submission of one symbolic command is resolved.
-///
-/// The contract declares which input is a mutating command's idempotency key.
-/// Generated bindings and the driver host take it from the compiler; a caller
-/// of the symbolic API states it here.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CommandOutcomeRecovery {
-    /// The command stores its outcome under the value of its declared
-    /// idempotency input. After an uncertain submission the client looks that
-    /// outcome up once before it reports `OutcomeUnknown`.
-    IdempotencyInput {
-        /// Lineage of the contract that declares the command.
-        contract_lineage: String,
-        /// Name of the command's declared idempotency input.
-        input: String,
-    },
-    /// The command stores no outcome to look up: a read-only command, or a
-    /// kernel-owned control operation that resolves by its own identity.
-    NoStoredOutcome,
-}
-
-/// A symbolic lookup is formed from validated parts and cannot fail to form;
-/// the fail-closed answer to that impossible case is an unknown outcome.
-fn symbolic_recovery_error(error: crate::client::OutcomeRecoveryError) -> ClientError {
-    match error {
-        crate::client::OutcomeRecoveryError::Client(error) => error,
-        crate::client::OutcomeRecoveryError::Request(_) => {
-            ClientError::OutcomeUnknown(crate::OutcomeUnknown)
-        }
-    }
-}
-
-/// Text under which the server stores a command's outcome: a nonempty string
-/// input as written, or a UUID input in its canonical text.
-fn idempotency_key_text(value: Option<&ApplicationValue>) -> Option<String> {
-    match value? {
-        ApplicationValue::String(key) if !key.is_empty() => Some(key.clone()),
-        ApplicationValue::Uuid(key) => Some(key.as_str().to_owned()),
-        _ => None,
-    }
-}
-
-/// The exact same-key outcome lookup for one symbolic command.
-#[derive(Clone, Debug)]
-pub(crate) struct OutcomeLookup {
-    contract_lineage: String,
-    command_name: String,
-    idempotency_key: String,
-}
-
-impl crate::client::RecoverableOutcome for Option<&OutcomeLookup> {
-    fn outcome_lookup(
-        &self,
-        request_id: riffdb_types::RequestId,
-    ) -> Result<Option<v1::GetOutcomeRequest>, crate::generated::GeneratedCommandError> {
-        Ok(self.map(|lookup| lookup.request(request_id)))
-    }
-}
-
-impl OutcomeLookup {
-    pub(crate) fn request(&self, request_id: riffdb_types::RequestId) -> v1::GetOutcomeRequest {
-        v1::GetOutcomeRequest {
-            request_id: request_id.into_bytes().to_vec(),
-            contract_lineage: self.contract_lineage.clone(),
-            command_name: self.command_name.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            outcome_uri: None,
-        }
-    }
-}
-
 /// One symbolic command invocation with only name-addressed input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplicationCommand {
     name: String,
     expected_contract_version: Option<u64>,
     input: BTreeMap<String, ApplicationValue>,
-    recovery: CommandOutcomeRecovery,
+    saga_operation: bool,
 }
 
 impl ApplicationCommand {
-    /// Builds a command invocation. `recovery` is required: a mutating
-    /// command names its declared idempotency input, whose value must be a
-    /// nonempty string present in `input`.
+    /// Builds a command invocation.
+    ///
+    /// The caller states nothing about uncertainty recovery. After an
+    /// uncertain submission the client offers this exact request to the
+    /// server, which derives the command's idempotency key and compares the
+    /// input itself, so there is no binding a caller could get wrong or leave
+    /// out.
     pub fn new(
         name: impl Into<String>,
         expected_contract_version: Option<u64>,
         input: BTreeMap<String, ApplicationValue>,
-        recovery: CommandOutcomeRecovery,
     ) -> Result<Self, ApplicationClientError> {
         let name = name.into();
-        if let CommandOutcomeRecovery::IdempotencyInput {
-            contract_lineage,
-            input: idempotency_input,
-        } = &recovery
-            && (contract_lineage.is_empty()
-                || contract_lineage.len() > 256
-                || idempotency_key_text(input.get(idempotency_input)).is_none())
-        {
-            return Err(ApplicationClientError::InvalidInput);
-        }
         if name.is_empty()
             || name.len() > 256
             || expected_contract_version == Some(0)
@@ -3050,32 +2947,35 @@ impl ApplicationCommand {
             name,
             expected_contract_version,
             input,
-            recovery,
+            saga_operation: false,
         })
     }
 
-    /// The outcome lookup this command's recovery declares, if it stores one.
-    pub(crate) fn outcome_lookup(&self) -> Option<OutcomeLookup> {
-        let CommandOutcomeRecovery::IdempotencyInput {
-            contract_lineage,
-            input,
-        } = &self.recovery
-        else {
-            return None;
-        };
-        Some(OutcomeLookup {
-            contract_lineage: contract_lineage.clone(),
-            command_name: self.name.clone(),
-            idempotency_key: idempotency_key_text(self.input.get(input))?,
-        })
+    /// Builds a kernel saga operation. A saga is keyed by its saga identity
+    /// and stores no command outcome, so an uncertain saga operation is
+    /// resolved by reading or repeating it under that identity and is never
+    /// offered to command outcome recovery. Only the saga client builds one.
+    pub(crate) fn saga_operation(
+        name: impl Into<String>,
+        expected_contract_version: Option<u64>,
+        input: BTreeMap<String, ApplicationValue>,
+    ) -> Result<Self, ApplicationClientError> {
+        let mut command = Self::new(name, expected_contract_version, input)?;
+        command.saga_operation = true;
+        Ok(command)
     }
 
     pub(crate) fn into_idempotent_command(
         self,
     ) -> Result<IdempotentCommand, ApplicationClientError> {
         let input = lower_value(ApplicationValue::Record(self.input))?;
-        IdempotentCommand::new(self.name, self.expected_contract_version, input)
-            .map_err(|_| ApplicationClientError::InvalidInput)
+        let command = IdempotentCommand::new(self.name, self.expected_contract_version, input)
+            .map_err(|_| ApplicationClientError::InvalidInput)?;
+        Ok(if self.saga_operation {
+            command.into_saga_operation()
+        } else {
+            command
+        })
     }
 }
 
@@ -3593,28 +3493,12 @@ impl RiffDbClient {
         metadata: &CallMetadata,
     ) -> Result<ApplicationCommandResult, ApplicationClientError> {
         let command_name = command.name.clone();
-        let lookup = command.outcome_lookup();
         let command = command.into_idempotent_command()?;
         let response = self
-            .execute_recovering(&command, lookup.as_ref(), attempts, metadata)
+            .execute_with_retry(&command, attempts, metadata)
             .await
             .map_err(|error| contextualize_command_client_error(error, &command_name))?;
         raise_application_command_result(response)
-    }
-
-    /// Executes through the one shared recovery routine,
-    /// `Self::execute_with_outcome_recovery`, with a symbolic command's
-    /// lookup.
-    pub(crate) async fn execute_recovering(
-        &mut self,
-        command: &IdempotentCommand,
-        lookup: Option<&OutcomeLookup>,
-        attempts: AttemptBudget,
-        metadata: &CallMetadata,
-    ) -> Result<v1::ExecuteCommandResponse, ClientError> {
-        self.execute_with_outcome_recovery(command, attempts, metadata, &lookup)
-            .await
-            .map_err(symbolic_recovery_error)
     }
 }
 
@@ -5726,7 +5610,6 @@ mod tests {
                     "title".to_owned(),
                     ApplicationValue::String("Failover ticket".to_owned()),
                 )]),
-                CommandOutcomeRecovery::NoStoredOutcome,
             )
             .expect("command");
             let result = client
@@ -5841,7 +5724,6 @@ mod tests {
                     "title".to_owned(),
                     ApplicationValue::String("Switchover in flight".to_owned()),
                 )]),
-                CommandOutcomeRecovery::NoStoredOutcome,
             )
             .expect("command");
             let result = client

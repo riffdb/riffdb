@@ -37,9 +37,9 @@ use std::time::{Duration, Instant};
 
 use riffdb_client_rust::{
     ApplicationCommand, ApplicationContract, ApplicationEventConsumer, ApplicationLiveQueryUpdate,
-    ApplicationReactiveOperation, ApplicationValue, AttemptBudget, CallMetadata,
-    CommandOutcomeRecovery, DatabaseAlias, EventConsumerOptions, NamedQuery, QueryOptions,
-    RiffDbClient, StableApplicationClient, load_protected_bearer_credential, v1,
+    ApplicationReactiveOperation, ApplicationValue, AttemptBudget, CallMetadata, DatabaseAlias,
+    EventConsumerOptions, NamedQuery, QueryOptions, RiffDbClient, StableApplicationClient,
+    load_protected_bearer_credential, v1,
 };
 use riffdb_driver_host::{ApplicationCatalog, DriverResponse, DriverValue};
 use riffdb_errors::PublicErrorKind;
@@ -70,14 +70,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const HOLD_NODE1: &str = "71717171717171717171717171717171";
 const HOLD_NODE2: &str = "72727272727272727272727272727272";
 const HOLD_NODE0_REATTACH: &str = "70707070707070707070707070707070";
-
-/// Every command of the suite contract declares `idempotency_key req_key`.
-fn recover_by_req_key() -> CommandOutcomeRecovery {
-    CommandOutcomeRecovery::IdempotencyInput {
-        contract_lineage: LINEAGE.to_owned(),
-        input: "req_key".to_owned(),
-    }
-}
 
 const V1_CONTRACT: &str = r#"
 contract ZdeSuite version 1 {
@@ -1364,7 +1356,6 @@ async fn test_demote_authorization_and_crash_failover_incarnation_fork() -> Test
                     ApplicationValue::String("Account".to_owned()),
                 ),
             ]),
-            recover_by_req_key(),
         )?,
         1,
     )
@@ -1833,7 +1824,6 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
                         ("account_id".to_owned(), app_uuid(2)),
                         ("delta".to_owned(), ApplicationValue::I64(1)),
                     ]),
-                    recover_by_req_key(),
                 )
                 .expect("cmd");
 
@@ -1975,7 +1965,6 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
                     ApplicationValue::String("Acct-07".to_owned()),
                 ),
             ]),
-            recover_by_req_key(),
         )?,
         3,
     )
@@ -2488,7 +2477,6 @@ async fn test_switchover_crash_recovery_and_idempotent_retry_across_all_phases()
                         ApplicationValue::String(format!("Acct-{acct:02}")),
                     ),
                 ]),
-                recover_by_req_key(),
             )?,
             3,
         )

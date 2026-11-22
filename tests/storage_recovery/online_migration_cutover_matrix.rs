@@ -2021,16 +2021,8 @@ async fn online_cutover_quiesces_all_writers_and_gates_sessions_before_tail_capt
             "value".to_owned(),
             riffdb_client_rust::ApplicationValue::I64(41),
         );
-        let cmd = riffdb_client_rust::ApplicationCommand::new(
-            "SaveRow",
-            Some(1),
-            fields,
-            riffdb_client_rust::CommandOutcomeRecovery::IdempotencyInput {
-                contract_lineage: GATE_A_LINEAGE.to_owned(),
-                input: "idempotency_key".to_owned(),
-            },
-        )
-        .expect("cmd");
+        let cmd =
+            riffdb_client_rust::ApplicationCommand::new("SaveRow", Some(1), fields).expect("cmd");
         session_client
             .execute_command(
                 cmd,
@@ -2467,16 +2459,9 @@ reactive RowActivity version 1 {
         "value".to_owned(),
         riffdb_client_rust::ApplicationValue::I64(19),
     );
-    let session_cmd = riffdb_client_rust::ApplicationCommand::new(
-        "SaveRow",
-        Some(1),
-        session_fields,
-        riffdb_client_rust::CommandOutcomeRecovery::IdempotencyInput {
-            contract_lineage: STREAM_LINEAGE.to_owned(),
-            input: "idempotency_key".to_owned(),
-        },
-    )
-    .expect("session cmd");
+    let session_cmd =
+        riffdb_client_rust::ApplicationCommand::new("SaveRow", Some(1), session_fields)
+            .expect("session cmd");
     let session_exec = opened_session_client
         .execute_command(
             session_cmd,

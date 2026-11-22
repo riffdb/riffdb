@@ -498,7 +498,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         }
     }
     methods.sort();
-    assert_eq!(methods.len(), 79);
+    assert_eq!(methods.len(), 80);
     let descriptor_order = descriptors
         .file
         .iter()
@@ -545,7 +545,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
     );
     assert_eq!(
         descriptor_order["CommandService"],
-        vec!["Execute", "ExecuteBatch", "GetOutcome"]
+        vec!["Execute", "ExecuteBatch", "GetOutcome", "RecoverOutcome"]
     );
     assert_eq!(
         descriptor_order["QueryService"],

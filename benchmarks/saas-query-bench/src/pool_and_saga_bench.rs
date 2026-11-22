@@ -22,8 +22,7 @@ use riffdb_auth::bootstrap_secret::BootstrapCredential as RetainedBootstrapCrede
 use riffdb_client_rust::{
     ApplicationCommand, ApplicationValue, AttemptBudget, BearerCredential, BootstrapCallMetadata,
     BootstrapCredential as TransportBootstrapCredential, CallMetadata, ClientSagaDisposition,
-    ClientSagaStatus, CommandOutcomeRecovery, RiffDbClient, StableApplicationClient,
-    generate_capability_id, v1,
+    ClientSagaStatus, RiffDbClient, StableApplicationClient, generate_capability_id, v1,
 };
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_types::{ContractLineage, SagaId};
@@ -595,7 +594,6 @@ impl RiffdbWriteSagaRunner {
                             ApplicationValue::I64(i64::try_from(slot_id).unwrap_or(0)),
                         ),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?;
                 self.transport
@@ -619,7 +617,6 @@ impl RiffdbWriteSagaRunner {
                     ("sku".to_owned(), ApplicationValue::U64(sku)),
                     ("available".to_owned(), ApplicationValue::U64(1_000_000)),
                 ]),
-                idempotency_recovery(),
             )
             .map_err(|e| format!("{e}"))?;
             self.transport
@@ -638,7 +635,6 @@ impl RiffdbWriteSagaRunner {
                     ("user_id".to_owned(), ApplicationValue::U64(user_id)),
                     ("balance".to_owned(), ApplicationValue::U64(100_000_000)),
                 ]),
-                idempotency_recovery(),
             )
             .map_err(|e| format!("{e}"))?;
             self.transport
@@ -668,7 +664,6 @@ impl RiffdbWriteSagaRunner {
                     ApplicationValue::String(worker_id.to_owned()),
                 ),
             ]),
-            idempotency_recovery(),
         )
         .map_err(|e| format!("{e}"))?;
         let res = self
@@ -1866,13 +1861,4 @@ fn measure_pg_write_concurrent(
         concurrency,
         max_worker_wall,
     ))
-}
-
-/// Every command this benchmark submits by name is a mutating command whose
-/// contract declares `idempotency_key idempotency_key`.
-fn idempotency_recovery() -> CommandOutcomeRecovery {
-    CommandOutcomeRecovery::IdempotencyInput {
-        contract_lineage: POOL_SAGA_CONTRACT_LINEAGE.to_owned(),
-        input: "idempotency_key".to_owned(),
-    }
 }

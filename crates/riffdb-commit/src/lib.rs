@@ -95,7 +95,7 @@ pub use coordinator_time::CoordinatorMonotonicClock;
 pub use idempotency_inspection::{
     CommandIdempotencyConfirmationError, CommandIdempotencyInspectionError,
     CommandIdempotencyInspectionErrorKind, CommandIdempotencyInspectionRequest,
-    CommandIdempotencyPlanSelection, InspectedCommandIdempotency,
+    CommandIdempotencyPlanSelection, InspectedCommandIdempotency, recovery_canonical_input_hash,
 };
 pub use initialization::{
     DatabaseInitializationCompletion, DatabaseInitializationDecision,

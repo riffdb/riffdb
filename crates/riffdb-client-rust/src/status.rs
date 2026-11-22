@@ -74,7 +74,15 @@ pub enum ProtocolFailureKind {
     ApplicationStatusCodeMismatch,
     /// The application status message disagreed with its registry-owned message.
     ApplicationStatusMessageMismatch,
+    /// A command's outcome is uncertain and the server has no input-bound
+    /// outcome recovery call, because it predates that call. There is no
+    /// fallback to a key-only lookup: the server must be upgraded.
+    OutcomeRecoveryUnsupported,
 }
+
+/// Safe message of [`ProtocolFailureKind::OutcomeRecoveryUnsupported`].
+pub const OUTCOME_RECOVERY_UNSUPPORTED: &str =
+    "the server does not support outcome recovery; upgrade the server";
 
 /// A bounded protocol failure containing no peer-provided text or bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,7 +104,10 @@ impl ProtocolFailure {
 
 impl fmt::Display for ProtocolFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("the RiffDB gRPC peer returned an invalid protocol response")
+        formatter.write_str(match self.kind {
+            ProtocolFailureKind::OutcomeRecoveryUnsupported => OUTCOME_RECOVERY_UNSUPPORTED,
+            _ => "the RiffDB gRPC peer returned an invalid protocol response",
+        })
     }
 }
 
@@ -140,6 +151,16 @@ impl ClientError {
     #[must_use]
     pub fn from_status(status: Status) -> Self {
         checked_status(status)
+    }
+
+    /// Validates an untrusted non-OK status of the outcome recovery call.
+    ///
+    /// It differs from [`Self::from_status`] in one case: a server that
+    /// predates the call is reported as
+    /// [`ProtocolFailureKind::OutcomeRecoveryUnsupported`].
+    #[must_use]
+    pub fn from_recovery_status(status: Status) -> Self {
+        checked_recovery_status(status)
     }
 
     /// Returns a checked public error, when this is one.
@@ -221,6 +242,22 @@ pub(crate) fn checked_status(status: Status) -> ClientError {
         return protocol(ProtocolFailureKind::StatusMessageMismatch);
     }
     ClientError::Public(error)
+}
+
+/// Classifies a failed dispatch of the input-bound recovery call.
+///
+/// A server that predates the call answers the unknown method with a
+/// source-free, details-free `Unimplemented`. That is a typed refusal naming
+/// the upgrade, never an unknown outcome and never a reason to fall back to
+/// a key-only lookup.
+pub(crate) fn checked_recovery_status(status: Status) -> ClientError {
+    if status.code() == Code::Unimplemented
+        && status.details().is_empty()
+        && Error::source(&status).is_none()
+    {
+        return protocol(ProtocolFailureKind::OutcomeRecoveryUnsupported);
+    }
+    checked_status(status)
 }
 
 /// Longest local source chain inspected for the transport's own error.

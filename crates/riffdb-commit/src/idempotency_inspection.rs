@@ -6,7 +6,7 @@ use riffdb_idempotency::{
     CommandIdempotencyScopeV1, IdempotencyDigestProvider, IdempotencyInspectionError,
     IdempotencyInspectionExecutor, IdempotencyPlanSelectionV1, IdempotencyPreparationError,
     IdempotencyRecheckIntegrityV1, InspectedIdempotencyV1, PreparedIdempotencyRecheckV1,
-    prepare_idempotency_lookup,
+    declared_field_canonical_input_hash, prepare_idempotency_lookup,
 };
 #[cfg(test)]
 use riffdb_storage_api::AdmissionRepository;
@@ -14,8 +14,8 @@ use riffdb_storage_api::{
     AdmissionLookupRepository, ExecutablePlanRef, StorageError, StorageErrorKind,
 };
 use riffdb_types::{
-    ActorId, CanonicalRecord, CommandId, ContractLineage, DatabaseId, Environment, FieldId,
-    IdempotencyKey, TenantScope,
+    ActorId, CanonicalInputHash, CanonicalRecord, CommandId, ContractLineage, DatabaseId,
+    Environment, FieldId, IdempotencyKey, TenantScope,
 };
 
 use crate::command_execution::CommandExecutionLifecycle;
@@ -197,6 +197,21 @@ impl fmt::Debug for InspectedCommandIdempotency {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("InspectedCommandIdempotency([REDACTED])")
     }
+}
+
+/// Derives the canonical input hash admission would store for one submission.
+///
+/// Outcome recovery compares this value with the hash an existing durable
+/// record holds. It is the derivation [`InspectedCommandIdempotency::confirm_selected_plan`]
+/// performs, with no digest call, storage access, reservation, or mutation,
+/// and it grants no admission authority.
+pub fn recovery_canonical_input_hash(
+    normalized_input: &CanonicalRecord,
+    idempotency_field: FieldId,
+    caller_key: &IdempotencyKey,
+) -> Result<CanonicalInputHash, CommandIdempotencyConfirmationError> {
+    declared_field_canonical_input_hash(normalized_input, idempotency_field, caller_key)
+        .map_err(CommandIdempotencyConfirmationError::from_preparation)
 }
 
 /// Closed safe failure while confirming input and one selected plan.

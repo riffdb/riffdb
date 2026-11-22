@@ -11,7 +11,8 @@ use riffdb_proto::v1;
 use riffdb_types::RequestId;
 
 use crate::status::{
-    ClientError, DetailsFreeStatus, OutcomeUnknown, carries_uncertainty, is_retryable,
+    ClientError, DetailsFreeStatus, OutcomeUnknown, ProtocolFailureKind, carries_uncertainty,
+    is_retryable,
 };
 
 /// A caller-selected nonzero bound on total transport submissions.
@@ -26,6 +27,9 @@ pub struct AttemptBudget(NonZeroU32);
 const OVERLOADED_BACKOFF_BASE: Duration = Duration::from_millis(25);
 /// Hard cap on Overloaded backoff delay.
 const OVERLOADED_BACKOFF_CAP: Duration = Duration::from_millis(400);
+/// Request deadline assumed for a channel the caller built itself. Channels
+/// this crate builds record the deadline they were configured with.
+pub(crate) const DEFAULT_REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 
 impl AttemptBudget {
     /// Constructs a total submission bound.
@@ -79,6 +83,21 @@ pub struct IdempotentCommand {
     command_name: String,
     expected_contract_version: Option<u64>,
     input: v1::Value,
+    kind: CommandKind,
+}
+
+/// What a submission is, as far as uncertainty recovery is concerned. The
+/// kind is fixed by the constructor that built the command and is never a
+/// caller's choice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandKind {
+    /// A contract command. After an uncertain submission the same request is
+    /// offered to the server's input-bound recovery call.
+    Contract,
+    /// A kernel saga operation. It is keyed by its saga identity, stores no
+    /// command outcome, and is resolved by reading or repeating the saga
+    /// operation under that identity.
+    SagaOperation,
 }
 
 impl fmt::Debug for IdempotentCommand {
@@ -110,7 +129,21 @@ impl IdempotentCommand {
             command_name,
             expected_contract_version,
             input,
+            kind: CommandKind::Contract,
         })
+    }
+
+    /// Marks this submission as a kernel saga operation. Only the saga client
+    /// builds one, from the reserved saga operation names.
+    pub(crate) fn into_saga_operation(mut self) -> Self {
+        self.kind = CommandKind::SagaOperation;
+        self
+    }
+
+    /// Whether an uncertain submission of this command is offered to the
+    /// server's recovery call.
+    pub(crate) const fn stores_outcome(&self) -> bool {
+        matches!(self.kind, CommandKind::Contract)
     }
 
     /// Borrows the exact command name reused by every attempt.
@@ -212,6 +245,45 @@ impl RetryState {
     }
 }
 
+/// Runs one uncertainty recovery under its overall deadline.
+///
+/// `None` means the deadline elapsed first; the recovery future is dropped
+/// and the outcome stays unknown. Kept beside the backoff so `client.rs`
+/// holds no timer authority of its own.
+pub(crate) async fn within_recovery_deadline<T>(
+    deadline: Duration,
+    recovery: impl Future<Output = T>,
+) -> Option<T> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return tokio::time::timeout(deadline, recovery).await.ok();
+    }
+    Some(recovery.await)
+}
+
+/// Whether a failed recovery call is itself the definite answer for the
+/// uncertain submission, rather than a reason the outcome stays unknown.
+pub(crate) fn recovery_answer_is_definite(error: &ClientError) -> bool {
+    match error {
+        ClientError::Protocol(failure) => {
+            failure.kind() == ProtocolFailureKind::OutcomeRecoveryUnsupported
+        }
+        ClientError::Public(error) => matches!(
+            error.kind(),
+            PublicErrorKind::IdempotencyKeyReuse | PublicErrorKind::CommandExecutionFailed
+        ),
+        ClientError::Application(error) => matches!(
+            error.code(),
+            ApplicationErrorCode::IdempotencyKeyReuse
+                | ApplicationErrorCode::CommandExecutionFailed
+        ),
+        ClientError::DetailsFree(_)
+        | ClientError::IdentifierGeneration(_)
+        | ClientError::ConnectionFailure
+        | ClientError::Tls(_)
+        | ClientError::OutcomeUnknown(_) => false,
+    }
+}
+
 /// Applies the Overloaded backoff delay without blocking the runtime thread.
 ///
 /// Kept out of `client.rs` so architecture boundaries continue to forbid generic
@@ -306,6 +378,53 @@ mod tests {
                     }),
                 }],
             })),
+        }
+    }
+
+    // req: DRV-001
+    #[test]
+    fn a_recovery_that_outlives_its_deadline_is_abandoned() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("timer runtime");
+        let abandoned = runtime.block_on(within_recovery_deadline(
+            Duration::from_millis(10),
+            std::future::pending::<()>(),
+        ));
+        assert_eq!(abandoned, None, "a recovery that never answers is bounded");
+        let answered = runtime.block_on(within_recovery_deadline(Duration::from_secs(30), async {
+            7_u8
+        }));
+        assert_eq!(answered, Some(7));
+    }
+
+    // req: DRV-001
+    #[test]
+    fn only_three_recovery_answers_are_definite() {
+        use riffdb_errors::PublicError;
+
+        for definite in [
+            ClientError::Public(PublicError::idempotency_key_reuse()),
+            ClientError::Protocol(crate::status::ProtocolFailure::new(
+                ProtocolFailureKind::OutcomeRecoveryUnsupported,
+            )),
+        ] {
+            assert!(recovery_answer_is_definite(&definite), "{definite:?}");
+        }
+        for unknown in [
+            ClientError::Public(PublicError::outcome_unknown()),
+            ClientError::Public(PublicError::authorization_denied()),
+            ClientError::Public(PublicError::storage_unavailable()),
+            ClientError::DetailsFree(DetailsFreeStatus::TransportUnavailable),
+            ClientError::DetailsFree(DetailsFreeStatus::DeadlineExceeded),
+            ClientError::ConnectionFailure,
+            ClientError::Protocol(crate::status::ProtocolFailure::new(
+                ProtocolFailureKind::InvalidInboundMessage,
+            )),
+            ClientError::OutcomeUnknown(OutcomeUnknown),
+        ] {
+            assert!(!recovery_answer_is_definite(&unknown), "{unknown:?}");
         }
     }
 

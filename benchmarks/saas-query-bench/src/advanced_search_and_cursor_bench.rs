@@ -25,8 +25,7 @@ use riffdb_auth::bootstrap_secret::BootstrapCredential as RetainedBootstrapCrede
 use riffdb_client_rust::{
     ApplicationCommand, ApplicationContract, ApplicationValue, AttemptBudget, BearerCredential,
     BootstrapCallMetadata, BootstrapCredential as TransportBootstrapCredential, CallMetadata,
-    CommandOutcomeRecovery, NamedQuery, QueryOptions, RiffDbClient, StableApplicationClient,
-    app_v1, v1,
+    NamedQuery, QueryOptions, RiffDbClient, StableApplicationClient, app_v1, v1,
 };
 use riffdb_columnar::{
     ColumnarProjectionDefinition, ColumnarSnapshot, LiveRow, NearestCandidate,
@@ -954,8 +953,11 @@ impl RiffdbAdvancedSearchState {
             QueryModuleName::new("adv_search_bench").expect("module name"),
             QueryModuleVersion::new(1).expect("v1"),
             vec![
-                NamedQuerySource::new("PaginateWideTraceSpans", PAGINATE_WIDE_TRACE_SPANS_QUERY)
-                    .expect("paginate wide trace spans query"),
+                NamedQuerySource::new(
+                    "PaginateWideTraceSpans",
+                    PAGINATE_WIDE_TRACE_SPANS_QUERY,
+                )
+                .expect("paginate wide trace spans query"),
                 NamedQuerySource::new(
                     "SearchIncidentsFuzzySnippets",
                     SEARCH_INCIDENTS_FUZZY_SNIPPETS_QUERY,
@@ -1298,11 +1300,7 @@ impl RiffdbAdvancedSearchState {
             } else {
                 500
             };
-            let optimizer_sort = if (17..=24).contains(&idx) {
-                99_i64
-            } else {
-                10_i64
-            };
+            let optimizer_sort = if (17..=24).contains(&idx) { 99_i64 } else { 10_i64 };
             let stage_sort = 20_i64;
             let mut entries = vec![
                 ("metric", "val_loss", val_loss),
@@ -1833,11 +1831,7 @@ impl PostgresAdvancedSearchWorker {
             } else {
                 500
             };
-            let optimizer_sort = if (17..=24).contains(&idx) {
-                99_i64
-            } else {
-                10_i64
-            };
+            let optimizer_sort = if (17..=24).contains(&idx) { 99_i64 } else { 10_i64 };
             let stage_sort = 20_i64;
             let mut entries = vec![
                 ("metric", "val_loss", val_loss),
@@ -2285,7 +2279,6 @@ impl RiffdbPublicSearchRunner {
                         ("project_id".to_owned(), ApplicationValue::String(proj_id)),
                         ("tier".to_owned(), ApplicationValue::String(tier.to_owned())),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -2337,7 +2330,6 @@ impl RiffdbPublicSearchRunner {
                         ("body".to_owned(), ApplicationValue::String(body)),
                         ("embedding".to_owned(), ApplicationValue::Vector(vec_vals)),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -2365,7 +2357,6 @@ impl RiffdbPublicSearchRunner {
                         ("log_id".to_owned(), ApplicationValue::U64(idx)),
                         ("line".to_owned(), ApplicationValue::String(line)),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -2400,7 +2391,6 @@ impl RiffdbPublicSearchRunner {
                             ApplicationValue::String(packed_span_json),
                         ),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -2438,7 +2428,6 @@ impl RiffdbPublicSearchRunner {
                             ApplicationValue::String(packed_payload),
                         ),
                     ]),
-                    idempotency_recovery(),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
@@ -2479,11 +2468,7 @@ impl RiffdbPublicSearchRunner {
             } else {
                 500
             };
-            let optimizer_sort = if (17..=24).contains(&idx) {
-                99_i64
-            } else {
-                10_i64
-            };
+            let optimizer_sort = if (17..=24).contains(&idx) { 99_i64 } else { 10_i64 };
             let stage_sort = 20_i64;
             let mut entries = vec![
                 ("metric", "val_loss", val_loss),
@@ -2512,14 +2497,16 @@ impl RiffdbPublicSearchRunner {
                                 ApplicationValue::String(run_id.clone()),
                             ),
                             ("entry_id".to_owned(), ApplicationValue::String(entry_id)),
-                            ("kind".to_owned(), ApplicationValue::String(kind.to_owned())),
+                            (
+                                "kind".to_owned(),
+                                ApplicationValue::String(kind.to_owned()),
+                            ),
                             (
                                 "item_key".to_owned(),
                                 ApplicationValue::String(item_key.to_owned()),
                             ),
                             ("sort_key".to_owned(), ApplicationValue::I64(sort_key)),
                         ]),
-                        idempotency_recovery(),
                     )
                     .map_err(|e| format!("{e}"))?,
                 );
@@ -3279,15 +3266,6 @@ fn measure_pg_concurrent(
         concurrency,
         max_wall,
     ))
-}
-
-/// Every command this benchmark submits by name is a mutating command whose
-/// contract declares `idempotency_key idempotency_key`.
-fn idempotency_recovery() -> CommandOutcomeRecovery {
-    CommandOutcomeRecovery::IdempotencyInput {
-        contract_lineage: ADV_CONTRACT_LINEAGE.to_owned(),
-        input: "idempotency_key".to_owned(),
-    }
 }
 
 #[cfg(test)]

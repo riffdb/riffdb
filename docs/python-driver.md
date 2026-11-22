@@ -148,10 +148,15 @@ handshake, correlates both success and `Error` frames by `request_id` (dropping
 the stream on any correlation failure), and classifies any post-send I/O
 failure, timeout, uncorrelated reply, or unpresentable frame during a command
 as `OutcomeUnknown`. Before that error reaches Python, the Rust transport
-looks the command's outcome up once by its declared idempotency input and
-returns a stored outcome as the ordinary result; the generated module states
-that input in every command request. A generated module and a runtime from
-different releases refuse each other's command requests, so regenerate with
+offers the exact submitted request once to the server's input-bound
+`RecoverOutcome` call and returns a stored outcome of that same input as the
+ordinary result. A record the key holds for different input raises the
+idempotency-key-reuse `RiffDbApplicationError`, and a server that predates the
+call raises `OutcomeRecoveryUnsupported` (a subclass of `OutcomeUnknown`) that
+names the server upgrade. The generated module states the command's declared
+idempotency input in every command request; a request from a module generated
+by an earlier release raises `RegenerationRequired` (a subclass of
+`InvalidInput`) before anything is sent, so regenerate with
 `riffdb application lock --write` when upgrading. Generated named queries and commands are supported over
 the driver socket; reactive event streams, contextual subscriptions, and live
 queries require a gRPC endpoint and raise `UnsupportedTransportOperation` before

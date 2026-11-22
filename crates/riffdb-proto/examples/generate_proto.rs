@@ -952,6 +952,7 @@ const EXPECTED_METHODS: &[(&str, &str, bool)] = &[
     ("CommandService", "Execute", false),
     ("CommandService", "ExecuteBatch", false),
     ("CommandService", "GetOutcome", false),
+    ("CommandService", "RecoverOutcome", false),
     ("CommitService", "GetCommit", false),
     ("CommitService", "ScanCommits", false),
     ("CommitService", "SubscribeCommits", true),
@@ -3248,7 +3249,7 @@ fn validate_service_inventory(descriptor_set: &FileDescriptorSet) -> Result<(), 
             };
             let input_type = match *method {
                 "Open" => ".riffdb.v1.ApplicationSessionRequest".to_owned(),
-                "Execute" => ".riffdb.v1.ExecuteCommandRequest".to_owned(),
+                "Execute" | "RecoverOutcome" => ".riffdb.v1.ExecuteCommandRequest".to_owned(),
                 "ExecuteBatch" => ".riffdb.v1.ExecuteCommandBatchRequest".to_owned(),
                 "StreamEventConsumer" => ".riffdb.v1.ConsumeEventStreamRequest".to_owned(),
                 _ => format!(".{package}.{method}Request"),
@@ -3259,6 +3260,7 @@ fn validate_service_inventory(descriptor_set: &FileDescriptorSet) -> Result<(), 
                     ".riffdb.v1.ExecuteCommandResponse".to_owned()
                 }
                 "ExecuteBatch" => ".riffdb.v1.ExecuteCommandBatchResponse".to_owned(),
+                "RecoverOutcome" => ".riffdb.v1.GetOutcomeResponse".to_owned(),
                 "SubscribeCommits" => ".riffdb.v1.CommitNotification".to_owned(),
                 "WatchNamedQuery" => ".riffdb.v1.LiveQueryUpdate".to_owned(),
                 "StreamEventConsumer" => ".riffdb.v1.ConsumeEventStreamResponse".to_owned(),
@@ -4223,6 +4225,36 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
         append_client_vector(
             &mut output,
             "CommandService.GetOutcome",
+            "response",
+            branch,
+            "riffdb.v1.GetOutcomeResponse",
+            &v1::GetOutcomeResponse {
+                result: Some(result),
+            },
+        );
+    }
+
+    append_client_vector(
+        &mut output,
+        "CommandService.RecoverOutcome",
+        "request",
+        "resubmission",
+        "riffdb.v1.ExecuteCommandRequest",
+        &execute_request,
+    );
+    for (branch, result) in [
+        (
+            "not-found",
+            v1::get_outcome_response::Result::NotFound(v1::Unit {}),
+        ),
+        (
+            "found-replayed",
+            v1::get_outcome_response::Result::Found(public_execute_response(2)),
+        ),
+    ] {
+        append_client_vector(
+            &mut output,
+            "CommandService.RecoverOutcome",
             "response",
             branch,
             "riffdb.v1.GetOutcomeResponse",

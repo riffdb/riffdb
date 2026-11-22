@@ -635,12 +635,7 @@ impl StableApplicationClient {
                 .map_err(|_| ApplicationClientError::InvalidInput)?;
             input.insert("__await_millis".to_owned(), ApplicationValue::U64(millis));
         }
-        let cmd = ApplicationCommand::new(
-            saga_name,
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd = ApplicationCommand::saga_operation(saga_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         let view = decode_mutating_saga_result(&res)?.ok_or(ApplicationClientError::Client(
             ClientError::OutcomeUnknown(OutcomeUnknown),
@@ -669,12 +664,7 @@ impl StableApplicationClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         let cmd_name = saga_name.map_or_else(|| "__saga_get__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::new(
-            cmd_name,
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_saga_command_result(&res)
     }
@@ -701,12 +691,7 @@ impl StableApplicationClient {
         );
         input.insert("__await_millis".to_owned(), ApplicationValue::U64(millis));
         let cmd_name = saga_name.map_or_else(|| "__saga_await__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::new(
-            cmd_name,
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_saga_command_result(&res)
     }
@@ -729,12 +714,7 @@ impl StableApplicationClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         let cmd_name = saga_name.map_or_else(|| "__saga_cancel__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::new(
-            cmd_name,
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_mutating_saga_result(&res)
     }
@@ -757,12 +737,7 @@ impl StableApplicationClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         let cmd_name = saga_name.map_or_else(|| "__saga_resume__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::new(
-            cmd_name,
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_mutating_saga_result(&res)
     }
@@ -790,12 +765,8 @@ impl RiffDbClient {
                 .map_err(|_| ApplicationClientError::InvalidInput)?;
             input.insert("__await_millis".to_owned(), ApplicationValue::U64(millis));
         }
-        let cmd = ApplicationCommand::new(
-            format!("__saga_start__{saga_name}"),
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd =
+            ApplicationCommand::saga_operation(format!("__saga_start__{saga_name}"), None, input)?;
         let idempotent = cmd.into_idempotent_command()?;
         let response = self
             .execute_with_retry(&idempotent, attempts, metadata)
@@ -825,12 +796,7 @@ impl RiffDbClient {
             "saga_id".to_owned(),
             ApplicationValue::String(saga_id.to_owned()),
         );
-        let cmd = ApplicationCommand::new(
-            "__saga_get__",
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd = ApplicationCommand::saga_operation("__saga_get__", None, input)?;
         let idempotent = cmd.into_idempotent_command()?;
         let response = self
             .execute_with_retry(&idempotent, attempts, metadata)
@@ -856,12 +822,7 @@ impl RiffDbClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         input.insert("__await_millis".to_owned(), ApplicationValue::U64(millis));
-        let cmd = ApplicationCommand::new(
-            "__saga_await__",
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd = ApplicationCommand::saga_operation("__saga_await__", None, input)?;
         let idempotent = cmd.into_idempotent_command()?;
         let response = self
             .execute_with_retry(&idempotent, attempts, metadata)
@@ -883,12 +844,7 @@ impl RiffDbClient {
             "saga_id".to_owned(),
             ApplicationValue::String(saga_id.to_owned()),
         );
-        let cmd = ApplicationCommand::new(
-            "__saga_cancel__",
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd = ApplicationCommand::saga_operation("__saga_cancel__", None, input)?;
         let idempotent = cmd.into_idempotent_command()?;
         let response = self
             .execute_with_retry(&idempotent, attempts, metadata)
@@ -912,12 +868,7 @@ impl RiffDbClient {
             "saga_id".to_owned(),
             ApplicationValue::String(saga_id.to_owned()),
         );
-        let cmd = ApplicationCommand::new(
-            "__saga_resume__",
-            None,
-            input,
-            crate::CommandOutcomeRecovery::NoStoredOutcome,
-        )?;
+        let cmd = ApplicationCommand::saga_operation("__saga_resume__", None, input)?;
         let idempotent = cmd.into_idempotent_command()?;
         let response = self
             .execute_with_retry(&idempotent, attempts, metadata)

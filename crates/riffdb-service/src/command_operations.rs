@@ -261,7 +261,22 @@ impl CommandApplication for RiffDbService {
             context.control().fork(),
             ServiceOperationV1::ResolveCommandOutcome,
             ingress,
-            async move { resolve_command_outcome(service.as_ref(), context, request).await },
+            async move { resolve_command_outcome(service.as_ref(), context, request, None).await },
+        )
+    }
+
+    fn recover_command_outcome(
+        &self,
+        context: RequestContext,
+        request: ExecuteCommandRequest,
+    ) -> ServiceFuture<'_, ResolveCommandOutcomeResult> {
+        let service = Arc::clone(&self.inner);
+        let ingress = context.ingress();
+        self.spawn_operation(
+            context.control().fork(),
+            ServiceOperationV1::ResolveCommandOutcome,
+            ingress,
+            async move { recover_command_outcome(service.as_ref(), context, request).await },
         )
     }
 }
@@ -1282,10 +1297,107 @@ pub(crate) fn command_operation(
     )
 }
 
+/// One resubmitted command whose stored outcome is being recovered.
+///
+/// The key-only lookup answers for whatever input the durable record holds.
+/// Recovery after an uncertain submission must answer only for the request
+/// that was sent, so it carries that request and the lookup releases an
+/// outcome only when the record's stored canonical input hash equals the hash
+/// admission would derive for this submission.
+struct RecoverySubmission {
+    active: ActiveCommand,
+    request: ExecuteCommandRequest,
+    caller_key: IdempotencyKey,
+}
+
+/// Closed result of comparing one submission with the stored admission.
+enum RecoveryInputMatch {
+    Equal,
+    Different,
+}
+
+impl RecoverySubmission {
+    /// Derives the submission's canonical input hash under the stored plan.
+    ///
+    /// The stored plan is the historical plan `execute_mutation` selects for
+    /// an existing record, normalization is the same call, and the hash is
+    /// the admission derivation itself. Nothing is admitted, reserved, or
+    /// evaluated.
+    fn compare(
+        &self,
+        service: &RiffDbServiceInner,
+        stored: &ResolvedExecutablePlan,
+        stored_hash: riffdb_types::CanonicalInputHash,
+    ) -> Result<RecoveryInputMatch, ServiceFailure> {
+        let normalized = normalize_command_input_with_schema(
+            stored.plan(),
+            stored.bundle().bundle().schema(),
+            self.active.resolved.plan(),
+            self.active.resolved.bundle().bundle().schema(),
+            self.request.input(),
+        )
+        .map_err(|error| input_error(service, ServiceOperationV1::ResolveCommandOutcome, error))?;
+        let Some(idempotency_field) = stored.plan().idempotency_input() else {
+            return Err(service.internal_failure(
+                ServiceOperationV1::ResolveCommandOutcome,
+                InternalDefect::ProofMismatch,
+            ));
+        };
+        match riffdb_commit::recovery_canonical_input_hash(
+            &normalized,
+            idempotency_field,
+            &self.caller_key,
+        ) {
+            Ok(hash) if hash == stored_hash => Ok(RecoveryInputMatch::Equal),
+            Ok(_) | Err(CommandIdempotencyConfirmationError::IdempotencyKeyMismatch) => {
+                Ok(RecoveryInputMatch::Different)
+            }
+            Err(_) => Err(service.internal_failure(
+                ServiceOperationV1::ResolveCommandOutcome,
+                InternalDefect::ProofMismatch,
+            )),
+        }
+    }
+}
+
+/// Recovers the stored outcome of one exact resubmitted command.
+///
+/// Input validation and key extraction are those of execution. The lookup is
+/// then the ordinary same-key outcome resolution, with its pre-lookup and
+/// stored-fact authorizations, bound to this submission's input.
+async fn recover_command_outcome(
+    service: &RiffDbServiceInner,
+    context: RequestContext,
+    request: ExecuteCommandRequest,
+) -> ServiceResult<ResolveCommandOutcomeResult> {
+    let active = prepare_active_command(service, &context, &request).await?;
+    if active.resolved.plan().execution_class() != ExecutionClass::IdempotentMutation {
+        return Err(invalid_root(ValidationCode::InvalidValue).into());
+    }
+    let caller_key = extract_submitted_idempotency_key(
+        active.resolved.plan(),
+        active.resolved.bundle().bundle().schema(),
+        request.input(),
+    )
+    .map_err(|error| input_error(service, ServiceOperationV1::ResolveCommandOutcome, error))?;
+    let lookup = ResolveCommandOutcomeRequest::new(
+        active.catalog_request.lineage().clone(),
+        request.command().clone(),
+        caller_key.clone(),
+    );
+    let submission = RecoverySubmission {
+        active,
+        request,
+        caller_key,
+    };
+    resolve_command_outcome(service, context, lookup, Some(submission)).await
+}
+
 async fn resolve_command_outcome(
     service: &RiffDbServiceInner,
     context: RequestContext,
     request: ResolveCommandOutcomeRequest,
+    submission: Option<RecoverySubmission>,
 ) -> ServiceResult<ResolveCommandOutcomeResult> {
     let (lineage, command_id) = match request.selector() {
         ResolveCommandOutcomeSelectorRef::RawKey {
@@ -1351,6 +1463,12 @@ async fn resolve_command_outcome(
             (locator.lineage().clone(), locator.command_id())
         }
     };
+    if submission
+        .as_ref()
+        .is_some_and(|submission| submission.active.catalog_request.command_id() != command_id)
+    {
+        return Err(invalid_root(ValidationCode::InvalidValue).into());
+    }
     let targets = ServiceAuditTargetMap::resolve_command_outcome(lineage.clone(), command_id)
         .map_err(|_| {
             service.internal_failure(
@@ -1579,6 +1697,32 @@ async fn resolve_command_outcome(
         return Err(
             finish_failure(service, &context, &begun, failure, TerminalKind::Ordinary).await,
         );
+    }
+    if let Some(submission) = &submission {
+        match submission.compare(service, &resolved, facts.canonical_input_hash()) {
+            Ok(RecoveryInputMatch::Equal) => {}
+            Ok(RecoveryInputMatch::Different) => {
+                let failure = PublicError::idempotency_key_reuse().into();
+                return Err(finish_failure(
+                    service,
+                    &context,
+                    &begun,
+                    failure,
+                    TerminalKind::Ordinary,
+                )
+                .await);
+            }
+            Err(failure) => {
+                return Err(finish_failure(
+                    service,
+                    &context,
+                    &begun,
+                    failure,
+                    TerminalKind::Ordinary,
+                )
+                .await);
+            }
+        }
     }
     match snapshot {
         AuthoritativeOutcomeSnapshot::Pending(_) => {
