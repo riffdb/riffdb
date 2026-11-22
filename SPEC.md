@@ -9148,8 +9148,8 @@ expressiveness shape. Classification does not substitute for execution.
   the exact submitted request once to the server's input-bound
   `RecoverOutcome` call before reporting `OutcomeUnknown`, for every calling
   surface: symbolic and generated commands, command batch items that re-enter
-  individually, contextual reactions, the generated CLI, and driver-hosted Go,
-  TypeScript, and Python. SDK recovery MUST NOT use the key-only `GetOutcome`
+  individually, the generated CLI, and driver-hosted Go, TypeScript, and
+  Python. SDK recovery MUST NOT use the key-only `GetOutcome`
   lookup. The server MUST answer only for that request: a stored outcome
   whose canonical input hash equals the request's MUST be returned as the
   command result, a record the same key holds for different input MUST be
@@ -9163,7 +9163,14 @@ expressiveness shape. Classification does not substitute for execution.
   reported as a typed refusal that names the server upgrade. Kernel saga
   operations store no command outcome and are keyed by their saga identity,
   so an uncertain saga operation reports `OutcomeUnknown` and is resolved by
-  reading or repeating it under that identity. The loss of a local driver
+  reading or repeating it under that identity. A contextual reaction's
+  idempotency value is bound by the server from its causation token, so an
+  uncertain reaction MUST NOT be offered to `RecoverOutcome`: the client MUST
+  re-execute the same reaction with the same causation token, selection, and
+  command, at most three dispatches within one request deadline, and the
+  server MUST replay the outcome stored under the token-bound key without a
+  second commit; a reaction still uncertain after that reports
+  `OutcomeUnknown`. The loss of a local driver
   socket after the host accepted an invocation is reported to the binding as
   `OutcomeUnknown` with `resolve_with_same_idempotency_key`; the binding's
   same-key resubmission is deduplicated by the server. Same-key failover

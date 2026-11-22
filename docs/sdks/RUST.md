@@ -166,15 +166,25 @@ reserves, or executes, and it is authorized as executing the command would be.
 
 Generated commands, symbolic commands, batch items that re-enter one at a time,
 and the generated CLI recover through the same routine, and so do the Go,
-TypeScript, and Python bindings through the driver host. Contextual reactions
-are not yet recovered: the server binds a reaction's idempotency value from its
-causation token, so recovery of the submitted request cannot find the
-reaction's stored outcome; re-execute an uncertain reaction with the same
-causation token, which replays it. A
-caller states nothing about recovery: `ApplicationCommand::new(name,
+TypeScript, and Python bindings through the driver host. A caller states
+nothing about recovery: `ApplicationCommand::new(name,
 expected_contract_version, input)` has no recovery argument. Kernel saga
 operations store no command outcome; an uncertain saga operation reports
 `OutcomeUnknown` and is resolved by reading the saga by its identity.
+
+Contextual reactions are resolved differently, because the server, not the
+caller, binds a reaction command's idempotency value from its causation token.
+When `execute_contextual_reaction` or `execute_generated_contextual_reaction`
+ends in uncertainty, the client re-executes the same reaction, with the same
+causation token, selection, and command, under a fresh request ID. The server
+derives the same key and returns the outcome it stored, with `replayed` set and
+the original commit sequence, so the command commits once; a reaction that was
+never admitted executes once. Only an uncertain result is re-executed, at most
+three dispatches in all within one request deadline, and a reaction still
+uncertain reports `OutcomeUnknown`. Reactions are never offered to
+`RecoverOutcome`. The Go, TypeScript, and Python bindings reach this path
+through the driver host. A re-execution after the lease has expired can still
+return the exact prior outcome but never admits a new command.
 
 The lost submission usually leaves a closed connection behind. A recovery call
 that this connection refuses locally never reached a server, so the client

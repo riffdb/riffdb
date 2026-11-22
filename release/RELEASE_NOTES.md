@@ -242,14 +242,21 @@ are not part of the `v0.2.5` artifacts.
     `riffdb-generated-application-operations/v7`; each command entry states
     its `idempotency_input`. `riffdb-driverd` refuses a V6 catalog at start.
   - Recovery is audited as its own service operation,
-    `recover_command_outcome` (durable tag 63). A binary from an earlier
-    release that reads such an audit record refuses it as corrupt data, so
-    do not downgrade a database after a client has recovered through it.
-  - Contextual reactions are not yet recovered: the server binds a
-    reaction's idempotency value from its causation token, so recovery of
-    the submitted request cannot find the reaction's stored outcome. Treat
-    an uncertain reaction as unresolved and re-execute it with the same
-    causation token, which replays its stored outcome.
+    `recover_command_outcome` (durable tag 63) with no new audit record
+    version. A binary from an earlier release that reads such an audit
+    record refuses it as corrupt data, as it does other later tags; older
+    binaries are not supported on a newer store before 1.0.
+  - Contextual reactions are not offered to `RecoverOutcome`: the server
+    binds a reaction's idempotency value from its causation token. An
+    uncertain reaction is instead re-executed by the client with the same
+    causation token, selection, and command, at most three dispatches
+    within one request deadline, and the server replays the stored outcome
+    with no second commit. This holds for the Rust reaction APIs and, through
+    the driver host, for Go, TypeScript, and Python.
+  - Catalog V7's `idempotency_input` stays. Recovery does not read it; the
+    driver host checks it against each command's input schema when it loads
+    a catalog. The Python in-process request field of that name is retired,
+    and a request that names its own binding is refused as invalid input.
 
   **Upgrade step:** upgrade `riffdbd`, then regenerate every application and
   adapter with the new CLI (`riffdb application lock --write`) and redeploy

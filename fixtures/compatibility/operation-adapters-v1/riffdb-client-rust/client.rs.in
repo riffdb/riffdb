@@ -1159,17 +1159,6 @@ impl RiffDbClient {
             .await
     }
 
-    /// Resolves a command whose single, unretried submission ended in
-    /// uncertainty, through the same recovery routine.
-    pub(crate) async fn recover_uncertain_command(
-        &mut self,
-        command: &IdempotentCommand,
-        metadata: &CallMetadata,
-    ) -> Result<v1::ExecuteCommandResponse, ClientError> {
-        let mut request_ids = SystemIdSource::new();
-        recover_uncertain_command(self, command, metadata, &mut request_ids).await
-    }
-
     /// Creates one normal capability with immutable identity and bounded retry.
     pub async fn create_capability_with_retry(
         &mut self,
@@ -1923,8 +1912,9 @@ where
 }
 
 /// Resolves one command whose submission ended in uncertainty: the second
-/// half of the recovery routine, also entered by a submission that is not
-/// retried, such as a contextual reaction.
+/// half of the recovery routine. A contextual reaction never enters it; its
+/// key is bound by the server from the causation token, so it is resolved by
+/// re-executing the reaction instead.
 pub(crate) async fn recover_uncertain_command<T, S>(
     peer: &mut T,
     command: &IdempotentCommand,

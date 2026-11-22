@@ -13,6 +13,7 @@ mod hosted_mcp_session_failures;
 mod idempotency_group_epochs;
 mod invariant_rejection_boundary;
 mod query_role_auth_agreement;
+mod reaction_uncertainty_reexecution;
 mod rolling_client_rollout;
 mod serving_window_evolution;
 mod support;
@@ -108,6 +109,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         uncertainty_and_restart_recovery::run().await?;
         eprintln!(
             "[public_guarantees] uncertainty_and_restart_recovery passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "reaction_uncertainty_reexecution") {
+        let started = Instant::now();
+        reaction_uncertainty_reexecution::run().await?;
+        eprintln!(
+            "[public_guarantees] reaction_uncertainty_reexecution passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;

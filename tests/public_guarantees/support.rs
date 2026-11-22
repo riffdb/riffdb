@@ -54,6 +54,15 @@ const IDEMPOTENCY_KEYS: &[u8] = b"riffdb-idempotency-digest-keys-v1\n1:202122232
 
 pub(crate) type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+pub(crate) const TICKETDESK_CONTRACT: &str =
+    include_str!("../../examples/ticketdesk/riffdb/contract.riff");
+pub(crate) const TICKETDESK_TICKET_PAGE: &str =
+    include_str!("../../examples/ticketdesk/riffdb/queries/ticket_page.riffq");
+pub(crate) const TICKETDESK_TICKET_QUEUE: &str =
+    include_str!("../../examples/ticketdesk/riffdb/queries/ticket_queue.riffq");
+pub(crate) const TICKETDESK_REACTIVE: &str =
+    include_str!("../../examples/ticketdesk/riffdb/reactive/ticket_activity.riffr");
+
 pub(crate) const GUARANTEE_CONTRACT: &str = r#"
 contract GuaranteeSuite version 1 {
   enum AccountSortOrder {
@@ -889,7 +898,98 @@ impl TestWorkspace {
 
     pub(crate) fn lock_and_deploy(&self, role_environment: &str) -> TestResult<DeployedApp> {
         self.write_guarantee_application(role_environment)?;
+        self.lock_and_deploy_written(PRIMARY_ROLE)
+    }
 
+    /// Writes the canonical reactive TicketDesk application with one role
+    /// that seeds, creates tickets, consumes the `TriageTicket` contextual
+    /// subscription, and executes its `comment` reaction.
+    pub(crate) fn write_ticketdesk_reaction_application(
+        &self,
+        role: &str,
+        role_environment: &str,
+    ) -> TestResult<()> {
+        fs::create_dir_all(self.app_dir.join("riffdb/reactive"))?;
+        fs::write(
+            self.app_dir.join("riffdb/contract.riff"),
+            TICKETDESK_CONTRACT,
+        )?;
+        fs::write(
+            self.app_dir.join("riffdb/queries/ticket_page.riffq"),
+            TICKETDESK_TICKET_PAGE,
+        )?;
+        fs::write(
+            self.app_dir.join("riffdb/queries/ticket_queue.riffq"),
+            TICKETDESK_TICKET_QUEUE,
+        )?;
+        fs::write(
+            self.app_dir.join("riffdb/reactive/ticket_activity.riffr"),
+            TICKETDESK_REACTIVE,
+        )?;
+        let manifest = serde_json::json!({
+            "schema": "riffdb.application-source/v6",
+            "application": "public-guarantees-reactions",
+            "contract": {
+                "source": "riffdb/contract.riff",
+                "lineage": "TicketDesk",
+                "version": 1
+            },
+            "generation": {
+                "go": "generated/go/client.go",
+                "rust": "generated/rust/client.rs",
+                "typescript": "generated/typescript/client.ts",
+                "python": "generated/python/client.py",
+                "mcp": "generated/mcp/tools.json"
+            },
+            "migrations": [],
+            "query_modules": [
+                {
+                    "name": "ticketdesk",
+                    "version": 1,
+                    "queries": [
+                        { "name": "TicketPage", "source": "riffdb/queries/ticket_page.riffq" },
+                        { "name": "TicketQueue", "source": "riffdb/queries/ticket_queue.riffq" }
+                    ]
+                }
+            ],
+            "reactive_modules": [
+                {
+                    "name": "TicketActivity",
+                    "version": 1,
+                    "source": "riffdb/reactive/ticket_activity.riffr"
+                }
+            ],
+            "roles": [
+                {
+                    "name": role,
+                    "environment": role_environment,
+                    "tenant_scope": "global",
+                    "queries": ["TicketPage"],
+                    "commands": [
+                        "CreateComment",
+                        "CreateOrganization",
+                        "CreateProject",
+                        "CreateTicket",
+                        "CreateUser"
+                    ],
+                    "event_streams": ["TicketEvents"],
+                    "watch_queries": [],
+                    "agent_subscriptions": ["TriageTicket"],
+                    "row_policies": []
+                }
+            ],
+            "seed_inputs": []
+        });
+        fs::write(
+            self.app_dir.join("riffdb.application.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        Ok(())
+    }
+
+    /// Locks, generates, and deploys the application already written to
+    /// the workspace, provisioning and binding `role`.
+    pub(crate) fn lock_and_deploy_written(&self, role: &str) -> TestResult<DeployedApp> {
         require_cli_success(
             run_cli(
                 [
@@ -927,7 +1027,7 @@ impl TestWorkspace {
                     "--lock".into(),
                     "riffdb.application.lock.json".into(),
                     "--provision-role".into(),
-                    PRIMARY_ROLE.into(),
+                    role.into(),
                     "--lifetime-seconds".into(),
                     "3600".into(),
                 ],
@@ -949,7 +1049,7 @@ impl TestWorkspace {
                     "bind".into(),
                     "riffdb.application.json".into(),
                     "--role".into(),
-                    PRIMARY_ROLE.into(),
+                    role.into(),
                     "--principal".into(),
                     "pg-primary-agent".into(),
                     "--actor-kind".into(),
@@ -979,7 +1079,7 @@ impl TestWorkspace {
             &manifest_bytes,
             &tools_bytes,
             "default",
-            PRIMARY_ROLE,
+            role,
         )?;
         let lock_json: Value = serde_json::from_slice(&lock_bytes)?;
         let tools_json: Value = serde_json::from_slice(&tools_bytes)?;
@@ -1111,8 +1211,17 @@ impl TestWorkspace {
     }
 
     pub(crate) async fn connect_operator_grpc(&self) -> TestResult<(RiffDbClient, CallMetadata)> {
+        self.connect_operator_grpc_with(&self.operator_credential_path)
+            .await
+    }
+
+    /// Connects the raw protocol client under another protected credential.
+    pub(crate) async fn connect_operator_grpc_with(
+        &self,
+        credential_path: &Path,
+    ) -> TestResult<(RiffDbClient, CallMetadata)> {
         let tls = self.tls_config()?;
-        let credential = load_protected_bearer_credential(&self.operator_credential_path)?;
+        let credential = load_protected_bearer_credential(credential_path)?;
         let metadata =
             CallMetadata::authenticated(credential).with_database(DatabaseAlias::default_alias());
         let client = RiffDbClient::connect_verified_tls(&tls).await?;

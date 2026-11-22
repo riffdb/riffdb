@@ -14,6 +14,52 @@ use crate::{
     QueryResponseIdentity, StableApplicationClient, TypedCommandResult, generate_request_id, v1,
 };
 
+/// Dispatches allowed for one contextual reaction: the first execution and
+/// its re-executions after an uncertain result.
+const REACTION_DISPATCHES: u32 = 3;
+
+/// Executes one contextual reaction and resolves an uncertain result by
+/// re-executing it with the same causation token (ADR-0382).
+///
+/// The server binds a reaction command's idempotency value from the causation
+/// token, never from the submitted input, so outcome recovery by the
+/// submitted request cannot find a reaction's outcome. Re-executing the same
+/// reaction, selection, token, and command reaches the same server-bound key:
+/// a stored outcome is replayed, and a reaction that was never admitted is
+/// executed once. Only an uncertain result is re-executed, at most
+/// [`REACTION_DISPATCHES`] dispatches in all, and the re-executions are
+/// bounded by one request deadline; anything else is returned as it is.
+async fn execute_reaction_resolving_uncertainty(
+    client: &mut crate::RiffDbClient,
+    request: impl Fn(crate::RequestId) -> v1::ExecuteContextualReactionRequest,
+    metadata: &CallMetadata,
+) -> Result<v1::ExecuteCommandResponse, crate::ClientError> {
+    use crate::client::OutcomeRecoveryAttempt as _;
+
+    let unknown = || crate::ClientError::OutcomeUnknown(crate::OutcomeUnknown);
+    let first = request(generate_request_id().map_err(crate::ClientError::IdentifierGeneration)?);
+    match client.execute_contextual_reaction(first, metadata).await {
+        Err(error) if crate::status::carries_uncertainty(&error) => {}
+        resolved => return resolved,
+    }
+    let deadline = client.recovery_deadline();
+    let reexecuted = crate::command::within_recovery_deadline(deadline, async {
+        for _ in 1..REACTION_DISPATCHES {
+            let request_id = generate_request_id().map_err(|_| unknown())?;
+            match client
+                .execute_contextual_reaction(request(request_id), metadata)
+                .await
+            {
+                Err(error) if crate::status::carries_uncertainty(&error) => {}
+                resolved => return resolved,
+            }
+        }
+        Err(unknown())
+    })
+    .await;
+    reexecuted.unwrap_or_else(|| Err(unknown()))
+}
+
 /// Exact immutable reactive operation selected by generated code.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplicationReactiveOperation {
@@ -835,9 +881,6 @@ impl StableApplicationClient {
         command: &C,
         metadata: &CallMetadata,
     ) -> Result<TypedCommandResult<C::Outcome>, GeneratedExecutionError> {
-        let request_id = generate_request_id().map_err(|error| {
-            GeneratedExecutionError::Client(crate::ClientError::IdentifierGeneration(error))
-        })?;
         let command_request = command
             .idempotent_command()
             .map_err(GeneratedExecutionError::CommandShape)?;
@@ -851,20 +894,19 @@ impl StableApplicationClient {
                 crate::generated::GeneratedCommandError::InvalidInputShape,
             )
         })?;
-        let response = self
-            .inner
-            .execute_contextual_reaction(
-                v1::ExecuteContextualReactionRequest {
-                    request_id: request_id.as_bytes().to_vec(),
-                    selection: Some(selection),
-                    causation_token: reaction.causation_token.clone(),
-                    reaction_name: reaction.name.clone(),
-                    command: Some(command_request.request(request_id)),
-                },
-                metadata,
-            )
-            .await
-            .map_err(GeneratedExecutionError::Client)?;
+        let response = execute_reaction_resolving_uncertainty(
+            &mut self.inner,
+            |request_id| v1::ExecuteContextualReactionRequest {
+                request_id: request_id.as_bytes().to_vec(),
+                selection: Some(selection.clone()),
+                causation_token: reaction.causation_token.clone(),
+                reaction_name: reaction.name.clone(),
+                command: Some(command_request.request(request_id)),
+            },
+            metadata,
+        )
+        .await
+        .map_err(GeneratedExecutionError::Client)?;
         let outcome = command
             .decode_outcome(&response)
             .map_err(GeneratedExecutionError::CommandShape)?;
@@ -1071,37 +1113,23 @@ impl StableApplicationClient {
         command: ApplicationCommand,
         metadata: &CallMetadata,
     ) -> Result<ApplicationCommandResult, ApplicationClientError> {
-        let request_id =
-            generate_request_id().map_err(|_| ApplicationClientError::IdentifierUnavailable)?;
         let command = command.into_idempotent_command()?;
         if command.command_name() != reaction.command_name {
             return Err(ApplicationClientError::InvalidInput);
         }
-        let submitted = self
-            .inner
-            .execute_contextual_reaction(
-                v1::ExecuteContextualReactionRequest {
-                    request_id: request_id.into_bytes().to_vec(),
-                    selection: Some(consumer.selection()?),
-                    causation_token: reaction.causation_token.clone(),
-                    reaction_name: reaction.name.clone(),
-                    command: Some(command.request(request_id)),
-                },
-                metadata,
-            )
-            .await;
-        // A reaction's command is admitted under the command's own
-        // idempotency identity, so an uncertain reaction is resolved by the
-        // same input-bound recovery call as any other command. The reaction
-        // is never resubmitted here: redelivery of the event does that.
-        let response = match submitted {
-            Err(error) if crate::status::carries_uncertainty(&error) => {
-                self.inner
-                    .recover_uncertain_command(&command, metadata)
-                    .await?
-            }
-            submitted => submitted?,
-        };
+        let selection = consumer.selection()?;
+        let response = execute_reaction_resolving_uncertainty(
+            &mut self.inner,
+            |request_id| v1::ExecuteContextualReactionRequest {
+                request_id: request_id.as_bytes().to_vec(),
+                selection: Some(selection.clone()),
+                causation_token: reaction.causation_token.clone(),
+                reaction_name: reaction.name.clone(),
+                command: Some(command.request(request_id)),
+            },
+            metadata,
+        )
+        .await?;
         raise_application_command_result(response)
     }
 

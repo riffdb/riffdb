@@ -370,8 +370,8 @@ async fn run_for_profile(profile: CommitProfile) -> TestResult<()> {
     Ok(())
 }
 
-struct TcpDropResponseProxy {
-    listen_port: u16,
+pub(crate) struct TcpDropResponseProxy {
+    pub(crate) listen_port: u16,
     arm_drop: Arc<AtomicBool>,
     /// Armed with the drop: once the reply is severed, refuse connections.
     blackout_after_drop: Arc<AtomicBool>,
@@ -381,7 +381,7 @@ struct TcpDropResponseProxy {
 }
 
 impl TcpDropResponseProxy {
-    async fn spawn(upstream_port: u16) -> TestResult<Self> {
+    pub(crate) async fn spawn(upstream_port: u16) -> TestResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let listen_port = listener.local_addr()?.port();
         let arm_drop = Arc::new(AtomicBool::new(false));
@@ -426,7 +426,7 @@ impl TcpDropResponseProxy {
         })
     }
 
-    fn arm_drop_next_server_reply(&self) {
+    pub(crate) fn arm_drop_next_server_reply(&self) {
         self.arm_drop.store(true, Ordering::SeqCst);
     }
 

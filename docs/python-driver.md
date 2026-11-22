@@ -257,9 +257,14 @@ async def run_approval_worker(
             ),
         )
 
-        # If the worker crashes or retries before acknowledging, re-executing
-        # the reaction resolves the exact persisted outcome (replayed=True)
-        # without applying a duplicate refund:
+        # If the reply to a reaction is lost after it reached the server, the
+        # Rust transport re-executes the same reaction with the same causation
+        # token (at most three dispatches within one request deadline) and
+        # returns the stored outcome; reactions are never offered to
+        # RecoverOutcome. If the worker crashes or retries before
+        # acknowledging, re-executing the reaction likewise resolves the exact
+        # persisted outcome (replayed=True) without applying a duplicate
+        # refund:
         replayed = await client.react_ticket_triage_approve_refund(
             params,
             consumer,
