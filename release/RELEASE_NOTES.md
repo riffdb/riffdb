@@ -254,8 +254,17 @@ are not part of the `v0.2.5` artifacts.
     with no second commit. This holds for the Rust reaction APIs and, through
     the driver host, for Go, TypeScript, and Python. A reaction whose lease
     has expired or was redelivered now runs replay-only: an outcome already
-    stored for it is returned (previously `authorization_denied`), and one
-    with no stored outcome is still refused.
+    stored for it is returned (previously `authorization_denied`), a pending
+    admission is never resumed and reports `outcome_unknown` (previously a
+    stale token could complete it), and one with no stored outcome is still
+    refused. The client returns a re-execution's answer only when it is a
+    replayed outcome, `command_execution_failed`, or `idempotency_key_reuse`;
+    any other answer, such as `follower_mode` or `authorization_denied`,
+    reports `outcome_unknown`.
+  - The compiler refuses, as `RDB-C002`, a command that shares a saga's name,
+    a command named with the reserved `__saga_` prefix, and an input named
+    `__saga_op`: the server dispatches each as a saga. A contract using one
+    must rename it.
   - Catalog V7's `idempotency_input` stays. Recovery does not read it; the
     driver host checks it when it loads a catalog, refusing a binding that
     is not one of the command's inputs or whose input is not a direct string

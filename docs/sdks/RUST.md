@@ -181,12 +181,18 @@ derives the same key and returns the outcome it stored, with `replayed` set and
 the original commit sequence, so the command commits once; a reaction that was
 never admitted executes once. Only an uncertain result is re-executed, at most
 three dispatches in all within one request deadline, and a reaction still
-uncertain reports `OutcomeUnknown`. Reactions are never offered to
+uncertain reports `OutcomeUnknown`. A re-execution's answer is returned as
+itself only when it is a replayed outcome, `CommandExecutionFailed`, or
+`IdempotencyKeyReuse`; any other answer, such as `FollowerMode` from a node
+demoted after the commit or `AuthorizationDenied`, reports `OutcomeUnknown`,
+because it says nothing about the first dispatch. Reactions are never offered to
 `RecoverOutcome`. The Go, TypeScript, and Python bindings reach this path
 through the driver host. The server runs a reaction whose lease has expired or
 was redelivered replay-only: an outcome already stored for that reaction,
-principal, and command is returned, and a reaction with no stored outcome is
-refused as unauthorized. Another principal presenting the token receives no
+principal, and command is returned, a reaction whose admission is still
+pending reports `OutcomeUnknown` and is never resumed, and a reaction with no
+stored outcome is refused as unauthorized. A redelivered event with a live
+lease completes a pending reaction once. Another principal presenting the token receives no
 outcome.
 
 The lost submission usually leaves a closed connection behind. A recovery call

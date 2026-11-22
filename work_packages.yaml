@@ -36953,7 +36953,8 @@ work_packages:
   deliverables:
   - RecoverOutcome in the public protocol, the RecoverCommandOutcome service operation (tag 63) with its registry declaration, and server answers bound to the submitted request's canonical input hash.
   - One recovery routine in riffdb-client-rust for every command surface, with no caller-supplied recovery argument and sagas never offered to recovery.
-  - Contextual reaction re-execution under the same causation token in the Rust reaction paths, and replay-first reaction execution on the server for a lease that is no longer live.
+  - Contextual reaction re-execution under the same causation token in the Rust reaction paths, returning a re-execution's answer only when it is a replayed outcome, CommandExecutionFailed, or IdempotencyKeyReuse, and replay-only coordinator admission on the server for a lease that is no longer live, which never resumes a pending admission.
+  - Compiler refusal of a command sharing a saga's name, a `__saga_` command name, and a `__saga_op` input, with source-span snapshots.
   - Driver host and in-process Python request that accept no caller binding; catalog V7 binding checks and the typed V6 refusal.
   - Real-daemon and service boundary tests, the conformance stored-outcome mode for every language runner, handbook and release notes; the final DRV-001, DRV-003, and CTX-005 text quoted in ADR-0382 for the acceptance commit.
   acceptance_commands:
@@ -36979,7 +36980,8 @@ work_packages:
   - SDK recovery uses the key-only GetOutcome lookup, or RecoverOutcome answers for anything but the exact submitted request.
   - The driver host accepts an idempotency binding from its local caller.
   - Recovery resubmits a command or repeats a call that was sent.
-  - A reaction whose lease is not live admits a new command.
+  - A reaction whose lease is not live admits or resumes a command.
+  - A reaction re-execution's refusal is returned as the reaction's answer.
   - A V6 catalog is read or a predecessor reader is added.
 - id: WP-958
   name: Service-layer write park gate and the primary cutover proposal
