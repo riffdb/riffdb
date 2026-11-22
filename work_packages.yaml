@@ -37022,6 +37022,48 @@ work_packages:
   - A reaction whose lease is not live admits or resumes a command.
   - A reaction re-execution's refusal is returned as the reaction's answer.
   - A V6 catalog is read or a predecessor reader is added.
+  closure:
+    status: complete
+    completed_at: '2026-11-22'
+    evidence: adr/0382-compiler-sealed-idempotency-binding-for-client-outcome-recovery.md
+    decision: ADR-0382 was accepted by the maintainer on 2026-11-22 with the
+      implementation already on main (cf667871d..d4ec0c88c). All 26 obligations
+      resolve to existing tests, every listed requirement carries a tag, SPEC.md
+      carries the final DRV-001, DRV-003 and CTX-005 text, and
+      ./scripts/driver-conformance --all-languages --remote passes the
+      stored and unknown recovery modes on every runner.
+    decisions_taken:
+    - Recovery is a distinct RPC, CommandService.RecoverOutcome, that carries the
+      original ExecuteCommandRequest (maintainer, in session, 2026-11-21).
+    - Recovery is audited as its own durable operation,
+      ServiceOperationV1::RecoverCommandOutcome (tag 63), with its own registry
+      declaration. It is an additive tag in service-audit record V2, so a binary
+      from before tag 63 refuses such a record as CorruptData, matching tags
+      0x28 to 0x39, and no audit V5 exists.
+    - Contextual reactions are re-executed under their causation token, not
+      offered to RecoverOutcome (maintainer, option A). The server replays a
+      stored reaction outcome before lease validation (maintainer decision), and
+      a reaction without a live lease is admitted replay-only.
+    - A reaction re-execution's answer is returned only when it is a replayed
+      outcome, CommandExecutionFailed or IdempotencyKeyReuse; anything else
+      reports OutcomeUnknown.
+    - The Python in-process idempotency_input field, its RegenerationRequired
+      refusal and the Python RegenerationRequired exception are retired. Catalog
+      V7 keeps idempotency_input, and a null binding stays accepted.
+    - Every command start is deferred. The unreachable Durable start path and
+      the terminal-only coordinator branches are deleted, so every command
+      terminal writes Started together with its terminal record.
+    - Saga dispatch name collisions are refused as RDB-C002 (DuplicateName),
+      with causes CommandSharesSagaName and ReservedSagaDispatchName.
+    requirements_satisfied:
+    - DRV-001
+    - DRV-003
+    - DRV-012
+    - PYD-002
+    - PYD-012
+    - CTX-004
+    - CTX-005
+    - CTX-007
 - id: WP-958
   name: Service-layer write park gate and the primary cutover proposal
   tier: guarantee
