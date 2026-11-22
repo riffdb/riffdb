@@ -1,0 +1,493 @@
+// req: CPC-002
+//! ADR-0387 decisions 3 and 4: the closed control entry set, its frozen
+//! encodings, and the apply-time designation rules.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use prost::Message;
+use riffdb_proto::control::v1 as wire;
+use riffdb_storage_api::control_store::{
+    CONTROL_RECORD_VERSION_V1, ControlAcknowledgementModeV1, ControlApplyOutcomeV1,
+    ControlClusterIdV1, ControlClusterInitV1, ControlCodecError, ControlDesignatePrimaryV1,
+    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlEntryPayloadV1, ControlLogEntryV1,
+    ControlLogIdV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1, ControlRefusalV1,
+    ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
+    ControlVoteV1, decode_control_identity, decode_control_log_entry, decode_control_snapshot,
+    decode_control_state_machine, decode_control_vote, encode_control_identity,
+    encode_control_log_entry, encode_control_snapshot, encode_control_state_machine,
+    encode_control_vote,
+};
+use riffdb_types::{DatabaseId, LeadershipEpochV1};
+
+const FIXTURE: &str = "../../fixtures/replication/control-plane-v1.hex";
+
+fn node(value: u64) -> ControlNodeIdV1 {
+    ControlNodeIdV1::new(value).unwrap()
+}
+
+fn policy() -> ControlReplicationPolicyV1 {
+    ControlReplicationPolicyV1 {
+        mode: ControlAcknowledgementModeV1::Quorum,
+        acknowledgement_count: 1,
+        auto_failover: true,
+    }
+}
+
+fn init(base: u64) -> ControlClusterInitV1 {
+    ControlClusterInitV1 {
+        database_id: DatabaseId::from_bytes([
+            0x01, 0x8f, 0, 0, 0, 0, 0x70, 1, 0x80, 2, 0, 0, 0, 0, 0, 1,
+        ])
+        .unwrap(),
+        cluster_id: ControlClusterIdV1::new([0x22; 16]).unwrap(),
+        epoch_base: base,
+        policy: policy(),
+    }
+}
+
+fn membership() -> ControlMembershipV1 {
+    let member = |port: u16, hold: Option<[u8; 16]>| ControlMemberV1 {
+        endpoint: format!("https://node.example.com:{port}"),
+        tls_identity: format!("spiffe://example.com/riffdb/{port}"),
+        registration_hold: hold,
+    };
+    ControlMembershipV1::new(
+        vec![
+            BTreeSet::from([node(1), node(2)]),
+            BTreeSet::from([node(2), node(3)]),
+        ],
+        BTreeMap::from([
+            (node(1), member(7001, Some([0x33; 16]))),
+            (node(2), member(7002, None)),
+            (node(3), member(7003, Some([0x44; 16]))),
+            (node(4), member(7004, None)),
+        ]),
+    )
+    .unwrap()
+}
+
+fn designation(designee: u64, epoch: u64) -> ControlDesignatePrimaryV1 {
+    ControlDesignatePrimaryV1 {
+        node_id: node(designee),
+        epoch: LeadershipEpochV1::new(epoch).unwrap(),
+        kind: ControlDesignationKindV1::Fork,
+        anchor: ControlDesignationAnchorV1 {
+            leadership_epoch: 7,
+            transaction_sequence: 900,
+            history_incarnation: 3,
+            history_hash: [0x55; 32],
+        },
+        policy: policy(),
+        reports_digest: [0x66; 32],
+        accepted_loss: false,
+    }
+}
+
+fn entry(term: u64, index: u64, payload: ControlEntryPayloadV1) -> ControlLogEntryV1 {
+    ControlLogEntryV1 {
+        log_id: ControlLogIdV1 { term, index },
+        payload,
+    }
+}
+
+/// One canonical entry of every kind in the closed set.
+fn closed_set() -> Vec<(&'static str, ControlLogEntryV1)> {
+    vec![
+        ("blank", entry(1, 2, ControlEntryPayloadV1::Blank)),
+        (
+            "cluster-init",
+            entry(0, 1, ControlEntryPayloadV1::ClusterInit(init(7))),
+        ),
+        (
+            "replication-policy",
+            entry(1, 3, ControlEntryPayloadV1::ReplicationPolicy(policy())),
+        ),
+        (
+            "membership",
+            entry(1, 4, ControlEntryPayloadV1::Membership(membership())),
+        ),
+        (
+            "designate-primary",
+            entry(
+                1,
+                5,
+                ControlEntryPayloadV1::DesignatePrimary(designation(2, 8)),
+            ),
+        ),
+    ]
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn vectors() -> String {
+    let mut lines = Vec::new();
+    for (name, value) in closed_set() {
+        lines.push(format!(
+            "entry-{name} {}",
+            hex(&encode_control_log_entry(&value).unwrap())
+        ));
+    }
+    let vote = ControlVoteV1 {
+        term: 9,
+        node_id: node(2),
+        committed: true,
+    };
+    lines.push(format!(
+        "vote {}",
+        hex(&encode_control_vote(&vote).unwrap())
+    ));
+    let identity = ControlStoreIdentityV1 {
+        node_id: node(2),
+        cluster_id: ControlClusterIdV1::new([0x22; 16]).unwrap(),
+    };
+    lines.push(format!(
+        "identity {}",
+        hex(&encode_control_identity(&identity).unwrap())
+    ));
+    let state = applied_state();
+    lines.push(format!(
+        "state-machine {}",
+        hex(&encode_control_state_machine(&state).unwrap())
+    ));
+    let snapshot = ControlSnapshotV1 {
+        last_log_id: state.last_applied,
+        snapshot_id: "control-1-5".to_owned(),
+        state,
+    };
+    lines.push(format!(
+        "snapshot {}",
+        hex(&encode_control_snapshot(&snapshot).unwrap())
+    ));
+    lines.join("\n") + "\n"
+}
+
+fn applied_state() -> ControlStateMachineV1 {
+    let mut state = ControlStateMachineV1::default();
+    let mut entries = closed_set();
+    entries.sort_by_key(|(_, value)| value.log_id.index);
+    for (_, value) in entries {
+        assert_eq!(state.apply(&value), Ok(ControlApplyOutcomeV1::Applied));
+    }
+    state
+}
+
+#[test]
+fn control_records_match_their_frozen_fixtures() {
+    let vectors = vectors();
+    if let Some(output) = std::env::var_os("RIFFDB_CONTROL_PLANE_VECTOR_OUTPUT") {
+        std::fs::write(output, &vectors).unwrap();
+        return;
+    }
+    let frozen = std::fs::read_to_string(FIXTURE).expect("frozen control-plane fixture");
+    assert_eq!(frozen, vectors, "a frozen control record encoding changed");
+    // Every frozen entry decodes back to exactly the closed-set value.
+    for ((name, value), line) in closed_set().into_iter().zip(frozen.lines()) {
+        let (label, encoded) = line.split_once(' ').unwrap();
+        assert_eq!(label, format!("entry-{name}"));
+        let bytes = (0..encoded.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&encoded[at..at + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(bytes[0], CONTROL_RECORD_VERSION_V1);
+        assert_eq!(decode_control_log_entry(&bytes).unwrap(), value);
+    }
+}
+
+#[test]
+fn every_control_record_round_trips() {
+    for (_, value) in closed_set() {
+        let bytes = encode_control_log_entry(&value).unwrap();
+        assert_eq!(decode_control_log_entry(&bytes).unwrap(), value);
+    }
+    let vote = ControlVoteV1 {
+        term: 3,
+        node_id: node(9),
+        committed: false,
+    };
+    assert_eq!(
+        decode_control_vote(&encode_control_vote(&vote).unwrap()).unwrap(),
+        vote
+    );
+    let identity = ControlStoreIdentityV1 {
+        node_id: node(9),
+        cluster_id: ControlClusterIdV1::new([1; 16]).unwrap(),
+    };
+    assert_eq!(
+        decode_control_identity(&encode_control_identity(&identity).unwrap()).unwrap(),
+        identity
+    );
+    let state = applied_state();
+    assert_eq!(
+        decode_control_state_machine(&encode_control_state_machine(&state).unwrap()).unwrap(),
+        state
+    );
+    let snapshot = ControlSnapshotV1 {
+        last_log_id: state.last_applied,
+        snapshot_id: "s".to_owned(),
+        state,
+    };
+    assert_eq!(
+        decode_control_snapshot(&encode_control_snapshot(&snapshot).unwrap()).unwrap(),
+        snapshot
+    );
+}
+
+fn framed(message: &impl Message) -> Vec<u8> {
+    let mut bytes = vec![CONTROL_RECORD_VERSION_V1];
+    bytes.extend(message.encode_to_vec());
+    bytes
+}
+
+/// No entry kind outside the closed set decodes: an absent payload, an
+/// unknown oneof member or field, an unknown version, an unspecified enum, a
+/// role that disagrees with the configurations, or an application payload.
+#[test]
+fn no_other_control_entry_kind_decodes() {
+    let blank = encode_control_log_entry(&closed_set()[0].1).unwrap();
+
+    let no_payload = framed(&wire::ControlLogEntryV1 {
+        term: 1,
+        index: 1,
+        payload: None,
+    });
+    assert_eq!(
+        decode_control_log_entry(&no_payload),
+        Err(ControlCodecError::Invalid)
+    );
+
+    // Field 8 would be a sixth oneof member, for example an application
+    // transaction or a changelog frame; field 15 any other unknown field.
+    for field in [8_u8, 15] {
+        let mut unknown = blank.clone();
+        unknown.extend([field << 3 | 2, 3, 0xde, 0xad, 0x01]);
+        assert_eq!(
+            decode_control_log_entry(&unknown),
+            Err(ControlCodecError::Invalid)
+        );
+    }
+
+    let mut version = blank.clone();
+    version[0] = 2;
+    assert_eq!(
+        decode_control_log_entry(&version),
+        Err(ControlCodecError::IncompatibleVersion)
+    );
+    assert_eq!(
+        decode_control_log_entry(&[]),
+        Err(ControlCodecError::Invalid)
+    );
+
+    let unspecified_policy = framed(&wire::ControlLogEntryV1 {
+        term: 1,
+        index: 1,
+        payload: Some(wire::control_log_entry_v1::Payload::ReplicationPolicy(
+            wire::ControlReplicationPolicyV1 {
+                mode: 0,
+                acknowledgement_count: 1,
+                auto_failover: false,
+            },
+        )),
+    });
+    assert_eq!(
+        decode_control_log_entry(&unspecified_policy),
+        Err(ControlCodecError::Invalid)
+    );
+
+    // A learner recorded as a voter.
+    let mut membership = wire::ControlLogEntryV1::decode(
+        &encode_control_log_entry(&closed_set()[3].1).unwrap()[1..],
+    )
+    .unwrap();
+    if let Some(wire::control_log_entry_v1::Payload::Membership(value)) = &mut membership.payload {
+        value.members.last_mut().unwrap().role = wire::ControlMemberRoleV1::Voter.into();
+    }
+    assert_eq!(
+        decode_control_log_entry(&framed(&membership)),
+        Err(ControlCodecError::Invalid)
+    );
+
+    // An epoch of zero is no epoch.
+    let mut zero = wire::ControlLogEntryV1::decode(
+        &encode_control_log_entry(&closed_set()[4].1).unwrap()[1..],
+    )
+    .unwrap();
+    if let Some(wire::control_log_entry_v1::Payload::DesignatePrimary(value)) = &mut zero.payload {
+        value.epoch = 0;
+    }
+    assert_eq!(
+        decode_control_log_entry(&framed(&zero)),
+        Err(ControlCodecError::Invalid)
+    );
+}
+
+fn seeded(base: u64) -> ControlStateMachineV1 {
+    let mut state = ControlStateMachineV1::default();
+    let one = ControlMembershipV1::new(
+        vec![BTreeSet::from([node(1), node(2), node(3)])],
+        [1, 2, 3]
+            .into_iter()
+            .map(|id| (node(id), ControlMemberV1::default()))
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        state.apply(&entry(0, 0, ControlEntryPayloadV1::Membership(one))),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    assert_eq!(
+        state.apply(&entry(0, 1, ControlEntryPayloadV1::ClusterInit(init(base)))),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    state
+}
+
+/// A designation's epoch is the epoch base plus the term of its own log id,
+/// never the term that commits it, and a second designation in one term is
+/// refused at apply, leaving the applied state unchanged.
+#[test]
+fn designation_epoch_comes_from_its_own_log_id_and_one_term_holds_one() {
+    const BASE: u64 = 40;
+    let mut state = seeded(BASE);
+    assert_eq!(
+        state.apply(&entry(3, 2, ControlEntryPayloadV1::Blank)),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+
+    // Appended at term 3 (committed by any later term): epoch BASE + 3 only.
+    for wrong in [BASE + 2, BASE + 4] {
+        let mut copy = state.clone();
+        assert_eq!(
+            copy.apply(&entry(
+                3,
+                3,
+                ControlEntryPayloadV1::DesignatePrimary(designation(2, wrong))
+            )),
+            Ok(ControlApplyOutcomeV1::Refused(
+                ControlRefusalV1::EpochMismatch
+            ))
+        );
+        assert_eq!(copy.designation, None);
+        assert_eq!(copy.refused_entries, 1);
+    }
+    assert_eq!(
+        state.apply(&entry(
+            3,
+            3,
+            ControlEntryPayloadV1::DesignatePrimary(designation(2, BASE + 3))
+        )),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    assert_eq!(state.designation.unwrap().node_id, node(2));
+    assert_eq!(
+        state.designation_log_id,
+        Some(ControlLogIdV1 { term: 3, index: 3 })
+    );
+
+    // A second designation in term 3, even of another voter at the same
+    // epoch, is refused and changes nothing but the applied position.
+    let before = state.clone();
+    assert_eq!(
+        state.apply(&entry(
+            3,
+            4,
+            ControlEntryPayloadV1::DesignatePrimary(designation(3, BASE + 3))
+        )),
+        Ok(ControlApplyOutcomeV1::Refused(
+            ControlRefusalV1::SecondDesignationInTerm
+        ))
+    );
+    assert_eq!(state.designation, before.designation);
+    assert_eq!(state.designation_log_id, before.designation_log_id);
+    assert_eq!(state.refused_entries, before.refused_entries + 1);
+
+    // An entry appended in term 3 but committed after term 5 began still
+    // carries term 3: refused as a second designation of term 3.
+    assert_eq!(
+        state.apply(&entry(
+            3,
+            5,
+            ControlEntryPayloadV1::DesignatePrimary(designation(3, BASE + 3))
+        )),
+        Ok(ControlApplyOutcomeV1::Refused(
+            ControlRefusalV1::SecondDesignationInTerm
+        ))
+    );
+    assert_eq!(
+        state.apply(&entry(5, 6, ControlEntryPayloadV1::Blank)),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    // A later term designates afresh.
+    assert_eq!(
+        state.apply(&entry(
+            5,
+            7,
+            ControlEntryPayloadV1::DesignatePrimary(designation(3, BASE + 5))
+        )),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    assert_eq!(state.designation.unwrap().epoch.get(), BASE + 5);
+    // A learner or unknown node is never designated.
+    assert_eq!(
+        state.apply(&entry(
+            6,
+            8,
+            ControlEntryPayloadV1::DesignatePrimary(designation(9, BASE + 6))
+        )),
+        Ok(ControlApplyOutcomeV1::Refused(
+            ControlRefusalV1::DesigneeNotVoter
+        ))
+    );
+}
+
+#[test]
+fn apply_refuses_entries_before_initialisation_and_out_of_order() {
+    let mut state = ControlStateMachineV1::default();
+    assert_eq!(
+        state.apply(&entry(
+            1,
+            0,
+            ControlEntryPayloadV1::DesignatePrimary(designation(1, 2))
+        )),
+        Ok(ControlApplyOutcomeV1::Refused(
+            ControlRefusalV1::NotInitialised
+        ))
+    );
+    assert_eq!(
+        state.apply(&entry(
+            1,
+            1,
+            ControlEntryPayloadV1::ReplicationPolicy(policy())
+        )),
+        Ok(ControlApplyOutcomeV1::Refused(
+            ControlRefusalV1::NotInitialised
+        ))
+    );
+    assert_eq!(
+        state.apply(&entry(1, 2, ControlEntryPayloadV1::ClusterInit(init(1)))),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    assert_eq!(
+        state.apply(&entry(1, 3, ControlEntryPayloadV1::ClusterInit(init(2)))),
+        Ok(ControlApplyOutcomeV1::Refused(
+            ControlRefusalV1::AlreadyInitialised
+        ))
+    );
+    assert_eq!(state.cluster_init.unwrap().epoch_base, 1);
+    // A gap or a lower term is an invariant violation, never applied.
+    assert!(
+        state
+            .apply(&entry(1, 5, ControlEntryPayloadV1::Blank))
+            .is_err()
+    );
+    assert!(
+        state
+            .apply(&entry(0, 4, ControlEntryPayloadV1::Blank))
+            .is_err()
+    );
+    assert_eq!(
+        state.last_applied,
+        Some(ControlLogIdV1 { term: 1, index: 3 })
+    );
+}

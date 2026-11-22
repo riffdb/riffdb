@@ -33,6 +33,15 @@ pub mod app {
     }
 }
 
+/// Checked-in Prost messages for the node-local control store (ADR-0387).
+pub mod control {
+    /// Checked-in Prost messages for the `riffdb.control.v1` package.
+    #[allow(missing_docs)]
+    pub mod v1 {
+        include!("generated/riffdb.control.v1.rs");
+    }
+}
+
 /// Checked-in Prost messages for RiffDB durable packages.
 pub mod storage {
     /// Checked-in Prost messages for the `riffdb.storage.v1` package.

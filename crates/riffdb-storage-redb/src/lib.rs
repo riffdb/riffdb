@@ -64,6 +64,11 @@ mod command_authority;
 mod command_prefix;
 mod command_segment_preparation;
 mod compaction;
+mod control_store;
+pub use control_store::{
+    CONTROL_STORE_SUFFIX, ControlDurabilityBoundary, ControlKillPhase, ControlKillPoint,
+    RedbControlStore, control_store_path, mint_control_cluster_id,
+};
 mod composite_view;
 mod consumer;
 mod consumer_ports;

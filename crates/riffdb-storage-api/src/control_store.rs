@@ -1,0 +1,396 @@
+//! Node-local control store of the ADR-0387 control plane.
+//!
+//! Decision 3 fixes the closed set of control log entries; decision 11 puts
+//! them, the vote and the applied control state in `<database>.control.redb`,
+//! a store of its own: never journaled, written by the commit coordinator,
+//! backed up or archived. Every type here is a RiffDB type. Terms, indexes and
+//! node ids are plain integers, so no record, key or port names a consensus
+//! library type (CPC-001).
+//!
+//! The applied control state is a bounded value: one membership, the cluster
+//! initialisation, the latest policy and the latest designation. Applying a
+//! designation takes its epoch from its own log id and refuses a second
+//! designation in one term (decision 4, CPC-002).
+
+mod codec;
+mod state_machine;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+
+use riffdb_types::{DatabaseId, LeadershipEpochV1, MAX_REPLICATION_VOTERS_V1};
+
+use crate::error::StorageError;
+
+pub use codec::{
+    CONTROL_RECORD_VERSION_V1, ControlCodecError, decode_control_identity,
+    decode_control_log_entry, decode_control_log_id, decode_control_snapshot,
+    decode_control_state_machine, decode_control_vote, encode_control_identity,
+    encode_control_log_entry, encode_control_log_id, encode_control_snapshot,
+    encode_control_state_machine, encode_control_vote,
+};
+pub use state_machine::{ControlApplyOutcomeV1, ControlRefusalV1};
+
+/// Members (voters and learners) one membership may name.
+pub const MAX_CONTROL_MEMBERS_V1: usize = 2 * MAX_REPLICATION_VOTERS_V1;
+/// Configurations one membership may hold: one, or two while joint.
+pub const MAX_CONTROL_CONFIGURATIONS_V1: usize = 2;
+/// Bytes of one member endpoint.
+pub const MAX_CONTROL_ENDPOINT_BYTES_V1: usize = 256;
+/// Bytes of one member TLS identity.
+pub const MAX_CONTROL_TLS_IDENTITY_BYTES_V1: usize = 512;
+/// Bytes of one snapshot id.
+pub const MAX_CONTROL_SNAPSHOT_ID_BYTES_V1: usize = 128;
+/// Bytes of one encoded control record, including its version byte.
+pub const MAX_CONTROL_RECORD_BYTES_V1: usize = 64 * 1024;
+/// Log entries the store retains between purges. Snapshots purge the log
+/// long before this bound; reaching it refuses the append.
+pub const MAX_CONTROL_RETAINED_ENTRIES_V1: u64 = 4096;
+/// Entries one append or one read may carry.
+pub const MAX_CONTROL_BATCH_ENTRIES_V1: usize = 1024;
+
+/// Random, nonzero node id minted when a control store is created.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ControlNodeIdV1(NonZeroU64);
+
+impl ControlNodeIdV1 {
+    /// Zero is unassigned.
+    #[must_use]
+    pub const fn new(value: u64) -> Option<Self> {
+        match NonZeroU64::new(value) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    /// The integer the store and the control records carry.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl std::fmt::Display for ControlNodeIdV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0.get())
+    }
+}
+
+/// Random, nonzero cluster id, checked on every control RPC (decision 11).
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ControlClusterIdV1([u8; 16]);
+
+impl ControlClusterIdV1 {
+    /// All-zero bytes are unassigned.
+    #[must_use]
+    pub fn new(bytes: [u8; 16]) -> Option<Self> {
+        (bytes != [0; 16]).then_some(Self(bytes))
+    }
+
+    /// Canonical bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ControlClusterIdV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlClusterIdV1([redacted])")
+    }
+}
+
+/// The identity a control store is created with and never changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlStoreIdentityV1 {
+    /// This node's id.
+    pub node_id: ControlNodeIdV1,
+    /// The cluster this node belongs to.
+    pub cluster_id: ControlClusterIdV1,
+}
+
+/// Position of one control log entry: the term that appended it and its index.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ControlLogIdV1 {
+    /// Term of the leader that appended the entry.
+    pub term: u64,
+    /// Consecutive log index.
+    pub index: u64,
+}
+
+/// The persisted vote: in one term a node votes for at most one candidate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlVoteV1 {
+    /// Term of the vote.
+    pub term: u64,
+    /// The candidate voted for.
+    pub node_id: ControlNodeIdV1,
+    /// Whether a quorum granted this vote.
+    pub committed: bool,
+}
+
+/// Acknowledgement mode of the replication policy (annex 4.8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlAcknowledgementModeV1 {
+    /// Release after local durability.
+    Local,
+    /// Release after K voters acknowledge.
+    Quorum,
+}
+
+/// Replication policy: mode, K and `auto_failover`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlReplicationPolicyV1 {
+    /// Acknowledgement mode.
+    pub mode: ControlAcknowledgementModeV1,
+    /// K, the acknowledgement count.
+    pub acknowledgement_count: u32,
+    /// Whether automatic failover is permitted.
+    pub auto_failover: bool,
+}
+
+/// Cluster initialisation entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlClusterInitV1 {
+    /// The database this control plane governs.
+    pub database_id: DatabaseId,
+    /// The cluster id.
+    pub cluster_id: ControlClusterIdV1,
+    /// The store's leadership epoch at initialisation; a designation's epoch
+    /// is this base plus the term of its own log id.
+    pub epoch_base: u64,
+    /// Initial policy.
+    pub policy: ControlReplicationPolicyV1,
+}
+
+/// Role of one member record.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ControlMemberRoleV1 {
+    /// Named in at least one voter configuration.
+    Voter,
+    /// Receives the log without voting.
+    Learner,
+}
+
+/// One member: endpoint, TLS identity, registration hold and role.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ControlMemberV1 {
+    /// Administrative replication endpoint.
+    pub endpoint: String,
+    /// Verified TLS identity the member authenticates as.
+    pub tls_identity: String,
+    /// The primary's registration hold for this member, once ensured.
+    pub registration_hold: Option<[u8; 16]>,
+}
+
+/// Membership: one or two voter configurations and every member record.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ControlMembershipV1 {
+    configurations: Vec<BTreeSet<ControlNodeIdV1>>,
+    members: BTreeMap<ControlNodeIdV1, ControlMemberV1>,
+}
+
+impl ControlMembershipV1 {
+    /// Validates bounds and that every voter has a member record.
+    pub fn new(
+        configurations: Vec<BTreeSet<ControlNodeIdV1>>,
+        members: BTreeMap<ControlNodeIdV1, ControlMemberV1>,
+    ) -> Result<Self, ControlCodecError> {
+        if configurations.len() > MAX_CONTROL_CONFIGURATIONS_V1
+            || members.len() > MAX_CONTROL_MEMBERS_V1
+            || configurations
+                .iter()
+                .any(|config| config.is_empty() || config.len() > MAX_REPLICATION_VOTERS_V1)
+            || configurations
+                .iter()
+                .flatten()
+                .any(|voter| !members.contains_key(voter))
+            || members.values().any(|member| {
+                member.endpoint.len() > MAX_CONTROL_ENDPOINT_BYTES_V1
+                    || member.tls_identity.len() > MAX_CONTROL_TLS_IDENTITY_BYTES_V1
+            })
+        {
+            return Err(ControlCodecError::Invalid);
+        }
+        Ok(Self {
+            configurations,
+            members,
+        })
+    }
+
+    /// The voter configurations, two while joint.
+    #[must_use]
+    pub fn configurations(&self) -> &[BTreeSet<ControlNodeIdV1>] {
+        &self.configurations
+    }
+
+    /// Every member record.
+    #[must_use]
+    pub const fn members(&self) -> &BTreeMap<ControlNodeIdV1, ControlMemberV1> {
+        &self.members
+    }
+
+    /// The role a member holds: voter when named in any configuration.
+    #[must_use]
+    pub fn role(&self, node: ControlNodeIdV1) -> Option<ControlMemberRoleV1> {
+        self.members.get(&node)?;
+        Some(
+            if self
+                .configurations
+                .iter()
+                .any(|config| config.contains(&node))
+            {
+                ControlMemberRoleV1::Voter
+            } else {
+                ControlMemberRoleV1::Learner
+            },
+        )
+    }
+}
+
+/// `Fork` mints a new incarnation; `Continue` keeps it (decision 4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlDesignationKindV1 {
+    /// New history incarnation through the ADR-0072 stamp path.
+    Fork,
+    /// Incarnation kept.
+    Continue,
+}
+
+/// The designee's durable head when it designates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlDesignationAnchorV1 {
+    /// Epoch of the head frame.
+    pub leadership_epoch: u64,
+    /// Transaction sequence of the head frame.
+    pub transaction_sequence: u64,
+    /// History incarnation of the head frame.
+    pub history_incarnation: u64,
+    /// History hash of the head frame.
+    pub history_hash: [u8; 32],
+}
+
+/// Primary designation entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlDesignatePrimaryV1 {
+    /// The designee.
+    pub node_id: ControlNodeIdV1,
+    /// Epoch base plus the term of this entry's own log id.
+    pub epoch: LeadershipEpochV1,
+    /// `Fork` or `Continue`.
+    pub kind: ControlDesignationKindV1,
+    /// The designee's head.
+    pub anchor: ControlDesignationAnchorV1,
+    /// The policy governing this epoch.
+    pub policy: ControlReplicationPolicyV1,
+    /// Digest of every frontier report used.
+    pub reports_digest: [u8; 32],
+    /// Whether the designation accepted loss.
+    pub accepted_loss: bool,
+}
+
+/// The closed control entry set of ADR-0387 decision 3.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ControlEntryPayloadV1 {
+    /// Library blank entry opening a term.
+    Blank,
+    /// Cluster initialisation.
+    ClusterInit(ControlClusterInitV1),
+    /// Replication policy change.
+    ReplicationPolicy(ControlReplicationPolicyV1),
+    /// Membership configuration.
+    Membership(ControlMembershipV1),
+    /// Primary designation.
+    DesignatePrimary(ControlDesignatePrimaryV1),
+}
+
+/// One control log entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControlLogEntryV1 {
+    /// Its position.
+    pub log_id: ControlLogIdV1,
+    /// Its payload.
+    pub payload: ControlEntryPayloadV1,
+}
+
+/// Bounds of the retained log.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ControlLogStateV1 {
+    /// Last entry purged into a snapshot.
+    pub last_purged: Option<ControlLogIdV1>,
+    /// Last entry present, or the last purged when none is.
+    pub last: Option<ControlLogIdV1>,
+}
+
+/// The bounded applied control state.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ControlStateMachineV1 {
+    /// Last applied entry.
+    pub last_applied: Option<ControlLogIdV1>,
+    /// Entry of the applied membership.
+    pub membership_log_id: Option<ControlLogIdV1>,
+    /// The applied membership.
+    pub membership: ControlMembershipV1,
+    /// Cluster initialisation, once applied.
+    pub cluster_init: Option<ControlClusterInitV1>,
+    /// Latest policy.
+    pub policy: Option<ControlReplicationPolicyV1>,
+    /// Entry of the latest designation.
+    pub designation_log_id: Option<ControlLogIdV1>,
+    /// Latest designation.
+    pub designation: Option<ControlDesignatePrimaryV1>,
+    /// Entries applied as refusals.
+    pub refused_entries: u64,
+}
+
+/// A snapshot of the applied control state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControlSnapshotV1 {
+    /// Last entry the snapshot covers.
+    pub last_log_id: Option<ControlLogIdV1>,
+    /// Bounded snapshot id.
+    pub snapshot_id: String,
+    /// The applied state at `last_log_id`.
+    pub state: ControlStateMachineV1,
+}
+
+/// Node-local persistence of one database's control plane.
+///
+/// Every mutating method is durable before it returns (decision 11: immediate
+/// durability for every vote, append, purge and snapshot). The store is held
+/// under the exclusive maintenance owner, is never written by the commit
+/// coordinator, and is never part of a backup or archive.
+pub trait ControlStorePort: Send + Sync + 'static {
+    /// The identity minted when the store was created.
+    fn identity(&self) -> ControlStoreIdentityV1;
+    /// Reads the persisted vote.
+    fn read_vote(&self) -> Result<Option<ControlVoteV1>, StorageError>;
+    /// Persists the vote durably.
+    fn save_vote(&self, vote: &ControlVoteV1) -> Result<(), StorageError>;
+    /// Reads the retained log bounds.
+    fn log_state(&self) -> Result<ControlLogStateV1, StorageError>;
+    /// Reads at most [`MAX_CONTROL_BATCH_ENTRIES_V1`] entries in
+    /// `start..end`, in index order.
+    fn read_entries(&self, start: u64, end: u64) -> Result<Vec<ControlLogEntryV1>, StorageError>;
+    /// Appends consecutive entries durably, replacing any at the same index.
+    fn append(&self, entries: &[ControlLogEntryV1]) -> Result<(), StorageError>;
+    /// Removes every entry after `last_kept` durably.
+    fn truncate_after(&self, last_kept: Option<ControlLogIdV1>) -> Result<(), StorageError>;
+    /// Removes every entry up to and including `through` durably.
+    fn purge_through(&self, through: ControlLogIdV1) -> Result<(), StorageError>;
+    /// Persists the committed position durably.
+    fn save_committed(&self, committed: Option<ControlLogIdV1>) -> Result<(), StorageError>;
+    /// Reads the committed position.
+    fn read_committed(&self) -> Result<Option<ControlLogIdV1>, StorageError>;
+    /// Reads the applied control state.
+    fn read_state_machine(&self) -> Result<ControlStateMachineV1, StorageError>;
+    /// Persists the applied control state durably.
+    fn save_state_machine(&self, state: &ControlStateMachineV1) -> Result<(), StorageError>;
+    /// Reads the current snapshot.
+    fn read_snapshot(&self) -> Result<Option<ControlSnapshotV1>, StorageError>;
+    /// Persists a built snapshot durably.
+    fn save_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError>;
+    /// Installs a received snapshot: the snapshot and its state replace the
+    /// applied state in one durable transaction.
+    fn install_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError>;
+}

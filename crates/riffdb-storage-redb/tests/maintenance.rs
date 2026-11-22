@@ -294,6 +294,52 @@ fn accepted_migration_receipt(
     .expect("accepted receipt")
 }
 
+// req: CPC-003
+/// ADR-0387 decision 11: a named backup carries the database, never the
+/// control store beside it.
+#[test]
+fn named_backups_never_carry_the_control_store() {
+    use riffdb_storage_api::control_store::{ControlClusterIdV1, ControlStorePort, ControlVoteV1};
+
+    let root = TestRoot::new("control-store-backup");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize(&database);
+    let (mut storage, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("maintenance storage");
+    let control = storage
+        .create_control_store(ControlClusterIdV1::new([9; 16]).unwrap())
+        .expect("control store");
+    control
+        .save_vote(&ControlVoteV1 {
+            term: 4,
+            node_id: control.identity().node_id,
+            committed: true,
+        })
+        .expect("vote");
+    let control_bytes = fs::read(riffdb_storage_redb::control_store_path(&database)).unwrap();
+    create_completed_named_backup(&mut storage, 0x5c);
+
+    let backup = backup_root.join(backup_name().as_str());
+    let mut pending = vec![backup.clone()];
+    let mut files = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).expect("backup directory") {
+            let entry = entry.expect("backup entry");
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            files += 1;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains("control"), "backup carries {name}");
+            assert_ne!(fs::read(&path).unwrap(), control_bytes);
+        }
+    }
+    assert!(files > 0, "the backup holds the database");
+}
+
 #[test]
 fn migration_artifacts_and_receipt_are_immutable_restart_evidence() {
     let root = TestRoot::new("migration-artifacts");

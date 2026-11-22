@@ -97,7 +97,14 @@ fn descriptors_are_normalized_and_use_only_accepted_packages() {
             .iter()
             .map(FileDescriptorProto::package)
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["riffdb.app.v1", "riffdb.storage.v1", "riffdb.v1"])
+        // `riffdb.control.v1` holds the node-local control-plane records of
+        // ADR-0387 decision 3, apart from the durable storage registry.
+        BTreeSet::from([
+            "riffdb.app.v1",
+            "riffdb.control.v1",
+            "riffdb.storage.v1",
+            "riffdb.v1"
+        ])
     );
 }
 

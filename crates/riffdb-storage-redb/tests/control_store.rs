@@ -1,0 +1,231 @@
+// req: CPC-003
+//! ADR-0387 decision 11 and premise U7: the control store is its own redb
+//! file, held under the exclusive maintenance owner, durable on every write.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use riffdb_storage_api::StorageErrorKind;
+use riffdb_storage_api::control_store::{
+    ControlClusterIdV1, ControlEntryPayloadV1, ControlLogEntryV1, ControlLogIdV1,
+    ControlLogStateV1, ControlSnapshotV1, ControlStateMachineV1, ControlStorePort, ControlVoteV1,
+    MAX_CONTROL_BATCH_ENTRIES_V1,
+};
+use riffdb_storage_redb::{RedbMaintenanceStorage, control_store_path};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new(label: &str) -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "riffdb-control-store-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("test root");
+        Self(path)
+    }
+
+    fn database(&self) -> PathBuf {
+        self.0.join("database.redb")
+    }
+
+    fn backups(&self) -> PathBuf {
+        self.0.join("backups")
+    }
+
+    fn owner(&self) -> RedbMaintenanceStorage {
+        RedbMaintenanceStorage::open(self.database(), self.backups())
+            .expect("maintenance owner")
+            .0
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cluster() -> ControlClusterIdV1 {
+    ControlClusterIdV1::new([7; 16]).unwrap()
+}
+
+fn blank(term: u64, index: u64) -> ControlLogEntryV1 {
+    ControlLogEntryV1 {
+        log_id: ControlLogIdV1 { term, index },
+        payload: ControlEntryPayloadV1::Blank,
+    }
+}
+
+#[test]
+fn the_control_store_is_a_separate_file_minted_with_a_random_node_id() {
+    let first = TestRoot::new("identity-a");
+    let second = TestRoot::new("identity-b");
+    let a = first
+        .owner()
+        .create_control_store(cluster())
+        .expect("create");
+    let b = second
+        .owner()
+        .create_control_store(cluster())
+        .expect("create");
+    assert_ne!(a.identity().node_id, b.identity().node_id);
+    assert_eq!(a.identity().cluster_id, cluster());
+    let path = control_store_path(&first.database());
+    assert!(path.is_file(), "the control store is its own file");
+    assert!(
+        path.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".control.redb")
+    );
+    // The control store neither creates nor writes the database or journal.
+    assert!(!first.database().exists());
+}
+
+#[test]
+fn the_exclusive_maintenance_owner_covers_the_control_store() {
+    let root = TestRoot::new("owner");
+    let owner = root.owner();
+    let store = owner.create_control_store(cluster()).expect("create");
+    let identity = store.identity();
+    // A second store is never created over the first.
+    assert_eq!(
+        owner.create_control_store(cluster()).unwrap_err().kind(),
+        StorageErrorKind::RequestConflict
+    );
+    // While the owner is held, restore, bootstrap and every other
+    // owner-taking operation are excluded.
+    assert!(RedbMaintenanceStorage::open(root.database(), root.backups()).is_err());
+    // And the store file cannot be opened twice.
+    assert_eq!(
+        owner.open_control_store().unwrap_err().kind(),
+        StorageErrorKind::Unavailable
+    );
+    let vote = ControlVoteV1 {
+        term: 3,
+        node_id: identity.node_id,
+        committed: false,
+    };
+    store.save_vote(&vote).expect("vote");
+
+    // Releasing the owner refuses every later control-store operation.
+    drop(owner);
+    assert_eq!(
+        store.read_vote().unwrap_err().kind(),
+        StorageErrorKind::Unavailable
+    );
+    assert_eq!(
+        store.save_vote(&vote).unwrap_err().kind(),
+        StorageErrorKind::Unavailable
+    );
+    drop(store);
+
+    let owner = root.owner();
+    let store = owner.open_control_store().expect("reopen");
+    assert_eq!(store.identity(), identity, "the identity never changes");
+    assert_eq!(store.read_vote().unwrap(), Some(vote));
+}
+
+#[test]
+fn a_missing_control_store_is_refused_not_created() {
+    let root = TestRoot::new("missing");
+    let owner = root.owner();
+    assert_eq!(
+        owner.open_control_store().unwrap_err().kind(),
+        StorageErrorKind::InvariantViolation
+    );
+    assert!(!control_store_path(&root.database()).exists());
+}
+
+#[test]
+fn log_snapshot_and_state_survive_reopen_and_stay_bounded() {
+    let root = TestRoot::new("log");
+    let owner = root.owner();
+    let store = owner.create_control_store(cluster()).expect("create");
+    store
+        .append(&(0..6).map(|index| blank(1, index)).collect::<Vec<_>>())
+        .expect("append");
+    assert_eq!(
+        store.append(&[blank(1, 7)]).unwrap_err().kind(),
+        StorageErrorKind::InvariantViolation,
+        "an append after a gap would leave a hole"
+    );
+    assert!(
+        store.append(&[blank(1, 3)]).is_err(),
+        "an append over existing entries would leave a stale tail"
+    );
+    store
+        .truncate_after(Some(ControlLogIdV1 { term: 1, index: 4 }))
+        .expect("truncate");
+    store
+        .purge_through(ControlLogIdV1 { term: 1, index: 1 })
+        .expect("purge");
+    store
+        .save_committed(Some(ControlLogIdV1 { term: 1, index: 3 }))
+        .expect("committed");
+    let mut state = ControlStateMachineV1::default();
+    for index in 0..=3 {
+        state.apply(&blank(1, index)).unwrap();
+    }
+    store.save_state_machine(&state).expect("state");
+    let snapshot = ControlSnapshotV1 {
+        last_log_id: state.last_applied,
+        snapshot_id: "control-1-3".to_owned(),
+        state: state.clone(),
+    };
+    store.save_snapshot(&snapshot).expect("snapshot");
+    assert!(
+        store
+            .append(&vec![blank(1, 9); MAX_CONTROL_BATCH_ENTRIES_V1 + 1])
+            .is_err(),
+        "one append is bounded"
+    );
+    assert!(
+        store.append(&[blank(1, 9), blank(1, 11)]).is_err(),
+        "an append leaves no hole"
+    );
+    drop(store);
+    drop(owner);
+
+    let owner = root.owner();
+    let store = owner.open_control_store().expect("reopen");
+    assert_eq!(
+        store.log_state().unwrap(),
+        ControlLogStateV1 {
+            last_purged: Some(ControlLogIdV1 { term: 1, index: 1 }),
+            last: Some(ControlLogIdV1 { term: 1, index: 4 }),
+        }
+    );
+    let entries = store.read_entries(0, u64::MAX).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.log_id.index)
+            .collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+    assert_eq!(
+        store.read_committed().unwrap(),
+        Some(ControlLogIdV1 { term: 1, index: 3 })
+    );
+    assert_eq!(store.read_state_machine().unwrap(), state);
+    assert_eq!(store.read_snapshot().unwrap(), Some(snapshot.clone()));
+
+    // Installing a snapshot replaces the applied state in one transaction.
+    let mut later = state.clone();
+    later.apply(&blank(2, 4)).unwrap();
+    let installed = ControlSnapshotV1 {
+        last_log_id: later.last_applied,
+        snapshot_id: "control-2-4".to_owned(),
+        state: later.clone(),
+    };
+    store.install_snapshot(&installed).expect("install");
+    assert_eq!(store.read_state_machine().unwrap(), later);
+    assert_eq!(store.read_snapshot().unwrap(), Some(installed));
+}

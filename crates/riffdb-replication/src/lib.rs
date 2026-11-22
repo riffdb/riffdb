@@ -2,15 +2,21 @@
 
 //! Control-plane consensus for RiffDB replication (ADR-0387).
 //!
-//! This crate is the only one that depends on OpenRaft. Raft here carries
-//! leadership terms, membership and primary designation only; application
-//! transactions, outcomes, events and changelog frames never enter its log
-//! (REP-001).
+//! This crate is the only one that depends on OpenRaft, and only its private
+//! `raft` module names an OpenRaft path. Raft here carries leadership terms,
+//! membership and primary designation only; application transactions,
+//! outcomes, events and changelog frames never enter its log (REP-001).
 //!
-//! It has no production consumer and no public item yet. WP-980 adds the
-//! pinned dependency and the probes in `tests/` that pin each library
-//! behaviour ADR-0387 decisions 4, 6, 7 and 8 rely on.
+//! The facade below speaks RiffDB types: a [`ControlPlane`] over a
+//! [`ControlStorePort`](riffdb_storage_api::control_store::ControlStorePort),
+//! a [`ControlMembershipView`], and the admission authority and vote cells of
+//! `riffdb-commit` it writes. It is not yet wired into the daemon; WP-982
+//! adds the transport and WP-983 the admission gating.
 
-// Admitted for the packages that build the binding; linked here so the pin
-// and its feature set are compiled and audited from the start.
-use openraft as _;
+mod control_plane;
+mod raft;
+
+pub use control_plane::{
+    ControlDesignationRequest, ControlMembershipView, ControlPlane, ControlPlaneCells,
+    ControlPlaneConfig, ControlPlaneError, MAX_CLOCK_RATE_ERROR_PPM, MIN_CLOCK_RATE_ERROR_PPM,
+};

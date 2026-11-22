@@ -27,6 +27,7 @@ mod command_preparation;
 mod command_records;
 mod command_selection_policy;
 mod command_validation;
+mod control_authority;
 mod control_plane;
 mod coordinator_time;
 mod idempotency_inspection;
@@ -70,6 +71,10 @@ pub use command_preparation::{
     CommandCancellationHandle, CommandExecutionPreparation, CommandExecutionPreparationError,
     CommandRequestControl, PostEvaluationAuthorizationError, PostEvaluationCommandAuthorizer,
     queued_preparation_units,
+};
+pub use control_authority::{
+    AdmissionAuthorityCell, AdmissionRefusal, AuthorityInstant, ControlLeaseClock, ControlVoteCell,
+    MonotonicLeaseClock,
 };
 pub use control_plane::primary_fence::{
     PrimaryFenceExecutionResult, PrimaryFenceOutcome, PrimaryFenceRefusal,

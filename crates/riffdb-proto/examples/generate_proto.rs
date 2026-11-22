@@ -125,6 +125,7 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "riffdb/storage/v1/changelog_history_state_v3.proto",
     "riffdb/storage/v1/replication_follower_state_v3.proto",
     "riffdb/app/v1/application.proto",
+    "riffdb/control/v1/control_plane_v1.proto",
     "riffdb/storage/v1/application.proto",
     "riffdb/storage/v1/audit.proto",
     "riffdb/storage/v1/capability.proto",

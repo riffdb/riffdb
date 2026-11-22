@@ -63,6 +63,14 @@ generate_promotion_administration_vectors() {
             cutover::codec::promotion_administration_vectors_preserve_exact_attempts_and_refuse_old_readers -- --exact
 }
 
+generate_control_plane_vectors() {
+    mkdir -p "$output_root/fixtures/replication"
+    LC_ALL=C TZ=UTC \
+        RIFFDB_CONTROL_PLANE_VECTOR_OUTPUT="$output_root/fixtures/replication/control-plane-v1.hex" \
+        cargo test --quiet --locked -p riffdb-storage-api --test control_store \
+            control_records_match_their_frozen_fixtures -- --exact
+}
+
 generate_registry_completion_vectors() {
     LC_ALL=C TZ=UTC \
         RIFFDB_REGISTRY_COMPLETION_V3_VECTOR_OUTPUT="$output_root/fixtures/proto/durable-registry-v3-wire-vectors.txt" \
@@ -82,6 +90,7 @@ generate_durable_relationship_vectors
 generate_command_prefix_vectors
 generate_replication_administration_vectors
 generate_promotion_administration_vectors
+generate_control_plane_vectors
 
 artifacts=(
     fixtures/proto/durable-registry-v3-wire-vectors.txt
@@ -90,6 +99,7 @@ artifacts=(
     crates/riffdb-proto/fixtures/durable-registry-v3-schema-hash.bin
     crates/riffdb-proto/fixtures/durable-registry-v3-record-bound.bin
     fixtures/replication/promotion-administration-v1.hex
+    fixtures/replication/control-plane-v1.hex
     fixtures/proto/durable-promotion-administration-v1-schema-hash.bin
     fixtures/proto/durable-promotion-administration-v1-record-bound.bin
     crates/riffdb-proto/fixtures/durable-promotion-administration-v1-schema-hash.bin
@@ -109,6 +119,7 @@ artifacts=(
     crates/riffdb-proto/fixtures/durable-replication-administration-v1-record-bound.bin
     fixtures/proto/durable-command-prefix-v7-wire-vectors.txt
     crates/riffdb-proto/src/generated/riffdb.app.v1.rs
+    crates/riffdb-proto/src/generated/riffdb.control.v1.rs
     crates/riffdb-proto/src/generated/riffdb.storage.v1.rs
     crates/riffdb-proto/src/generated/riffdb.v1.rs
     crates/riffdb-proto/fixtures/descriptors/riffdb-storage-v1-descriptor-set.bin
@@ -251,8 +262,8 @@ artifacts=(
     fixtures/proto/wire-vectors.txt
 )
 
-expected_proto_generated=$'crates/riffdb-proto/src/generated/riffdb.app.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.storage.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.v1.rs'
-expected_repo_generated=$'crates/riffdb-proto/src/generated/public_validation.rs\ncrates/riffdb-proto/src/generated/riffdb.app.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.storage.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.v1.rs'
+expected_proto_generated=$'crates/riffdb-proto/src/generated/riffdb.app.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.control.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.storage.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.v1.rs'
+expected_repo_generated=$'crates/riffdb-proto/src/generated/public_validation.rs\ncrates/riffdb-proto/src/generated/riffdb.app.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.control.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.storage.v1.rs\ncrates/riffdb-proto/src/generated/riffdb.v1.rs'
 
 check_generated_inventory() {
     local root="$1"

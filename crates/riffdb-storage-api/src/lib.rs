@@ -43,6 +43,7 @@ pub mod command_txn;
 pub mod composite_view;
 pub mod consumer;
 pub mod contract_migration;
+pub mod control_store;
 pub mod durable_format;
 pub mod entity_snapshot;
 pub mod entity_transition;

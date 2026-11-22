@@ -1,0 +1,136 @@
+syntax = "proto3";
+
+package riffdb.control.v1;
+
+// ADR-0387 decisions 3 and 11: the node-local control store of one database.
+// These records live only in `<database>.control.redb`; they are never
+// journaled, written by the commit coordinator, backed up or archived. No
+// field names or carries a consensus-library type: terms, indexes and node
+// ids are plain integers owned by RiffDB.
+
+enum ControlAcknowledgementModeV1 {
+  CONTROL_ACKNOWLEDGEMENT_MODE_V1_UNSPECIFIED = 0;
+  CONTROL_ACKNOWLEDGEMENT_MODE_V1_LOCAL = 1;
+  CONTROL_ACKNOWLEDGEMENT_MODE_V1_QUORUM = 2;
+}
+
+// Acknowledgement mode, acknowledgement count K and auto_failover (annex 4.8).
+message ControlReplicationPolicyV1 {
+  ControlAcknowledgementModeV1 mode = 1;
+  uint32 acknowledgement_count = 2;
+  bool auto_failover = 3;
+}
+
+// Cluster initialisation: database id, cluster id, epoch base and policy.
+message ControlClusterInitV1 {
+  bytes database_id = 1;
+  bytes cluster_id = 2;
+  uint64 epoch_base = 3;
+  ControlReplicationPolicyV1 policy = 4;
+}
+
+enum ControlMemberRoleV1 {
+  CONTROL_MEMBER_ROLE_V1_UNSPECIFIED = 0;
+  CONTROL_MEMBER_ROLE_V1_VOTER = 1;
+  CONTROL_MEMBER_ROLE_V1_LEARNER = 2;
+}
+
+// One member record: node id, endpoint, TLS identity, registration hold, role.
+message ControlMemberV1 {
+  uint64 node_id = 1;
+  string endpoint = 2;
+  string tls_identity = 3;
+  bytes registration_hold = 4;
+  ControlMemberRoleV1 role = 5;
+}
+
+message ControlVoterConfigurationV1 {
+  repeated uint64 voters = 1;
+}
+
+// One configuration, or two during a joint membership.
+message ControlMembershipV1 {
+  repeated ControlVoterConfigurationV1 configurations = 1;
+  repeated ControlMemberV1 members = 2;
+}
+
+enum ControlDesignationKindV1 {
+  CONTROL_DESIGNATION_KIND_V1_UNSPECIFIED = 0;
+  CONTROL_DESIGNATION_KIND_V1_FORK = 1;
+  CONTROL_DESIGNATION_KIND_V1_CONTINUE = 2;
+}
+
+// The designee's durable head when it designates.
+message ControlDesignationAnchorV1 {
+  uint64 leadership_epoch = 1;
+  uint64 transaction_sequence = 2;
+  uint64 history_incarnation = 3;
+  bytes history_hash = 4;
+}
+
+// Primary designation. `epoch` is the epoch base plus the term of this
+// entry's own log id; apply refuses any other value and a second designation
+// in one term (ADR-0387 decision 4).
+message ControlDesignatePrimaryV1 {
+  uint64 node_id = 1;
+  uint64 epoch = 2;
+  ControlDesignationKindV1 kind = 3;
+  ControlDesignationAnchorV1 anchor = 4;
+  ControlReplicationPolicyV1 policy = 5;
+  bytes reports_digest = 6;
+  bool accepted_loss = 7;
+}
+
+// A library blank entry: a new term's first entry.
+message ControlBlankV1 {}
+
+// The closed control log entry set (ADR-0387 decision 3). No other payload
+// decodes.
+message ControlLogEntryV1 {
+  uint64 term = 1;
+  uint64 index = 2;
+  oneof payload {
+    ControlBlankV1 blank = 3;
+    ControlClusterInitV1 cluster_init = 4;
+    ControlReplicationPolicyV1 replication_policy = 5;
+    ControlMembershipV1 membership = 6;
+    ControlDesignatePrimaryV1 designate_primary = 7;
+  }
+}
+
+message ControlLogIdV1 {
+  uint64 term = 1;
+  uint64 index = 2;
+}
+
+// The persisted vote: at most one candidate per term.
+message ControlVoteV1 {
+  uint64 term = 1;
+  uint64 node_id = 2;
+  bool committed = 3;
+}
+
+// The node's own identity, minted when the store is created.
+message ControlIdentityV1 {
+  uint64 node_id = 1;
+  bytes cluster_id = 2;
+}
+
+// The bounded applied control state.
+message ControlStateMachineV1 {
+  ControlLogIdV1 last_applied = 1;
+  ControlLogIdV1 membership_log_id = 2;
+  ControlMembershipV1 membership = 3;
+  ControlClusterInitV1 cluster_init = 4;
+  ControlReplicationPolicyV1 policy = 5;
+  ControlLogIdV1 designation_log_id = 6;
+  ControlDesignatePrimaryV1 designation = 7;
+  uint64 refused_entries = 8;
+}
+
+// A snapshot of the applied control state.
+message ControlSnapshotV1 {
+  ControlLogIdV1 last_log_id = 1;
+  string snapshot_id = 2;
+  ControlStateMachineV1 state = 3;
+}

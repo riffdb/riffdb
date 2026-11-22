@@ -4,6 +4,7 @@ files
   riffdb/app/v1/application.proto
     import riffdb/v1/value.proto
     import riffdb/v1/common.proto
+  riffdb/control/v1/control_plane_v1.proto
   riffdb/storage/v1/application.proto
     import riffdb/storage/v1/common.proto
   riffdb/storage/v1/audit.proto
@@ -585,6 +586,71 @@ messages
     2 stale_count optional uint64
     3 stale_entity_count_threshold optional uint64
     4 slo_breached optional bool
+  riffdb.control.v1.ControlBlankV1 fields=0
+  riffdb.control.v1.ControlClusterInitV1 fields=4
+    1 database_id optional bytes
+    2 cluster_id optional bytes
+    3 epoch_base optional uint64
+    4 policy optional .riffdb.control.v1.ControlReplicationPolicyV1
+  riffdb.control.v1.ControlDesignatePrimaryV1 fields=7
+    1 node_id optional uint64
+    2 epoch optional uint64
+    3 kind optional .riffdb.control.v1.ControlDesignationKindV1
+    4 anchor optional .riffdb.control.v1.ControlDesignationAnchorV1
+    5 policy optional .riffdb.control.v1.ControlReplicationPolicyV1
+    6 reports_digest optional bytes
+    7 accepted_loss optional bool
+  riffdb.control.v1.ControlDesignationAnchorV1 fields=4
+    1 leadership_epoch optional uint64
+    2 transaction_sequence optional uint64
+    3 history_incarnation optional uint64
+    4 history_hash optional bytes
+  riffdb.control.v1.ControlIdentityV1 fields=2
+    1 node_id optional uint64
+    2 cluster_id optional bytes
+  riffdb.control.v1.ControlLogEntryV1 fields=7
+    1 term optional uint64
+    2 index optional uint64
+    3 blank optional .riffdb.control.v1.ControlBlankV1 oneof=payload
+    4 cluster_init optional .riffdb.control.v1.ControlClusterInitV1 oneof=payload
+    5 replication_policy optional .riffdb.control.v1.ControlReplicationPolicyV1 oneof=payload
+    6 membership optional .riffdb.control.v1.ControlMembershipV1 oneof=payload
+    7 designate_primary optional .riffdb.control.v1.ControlDesignatePrimaryV1 oneof=payload
+  riffdb.control.v1.ControlLogIdV1 fields=2
+    1 term optional uint64
+    2 index optional uint64
+  riffdb.control.v1.ControlMemberV1 fields=5
+    1 node_id optional uint64
+    2 endpoint optional string
+    3 tls_identity optional string
+    4 registration_hold optional bytes
+    5 role optional .riffdb.control.v1.ControlMemberRoleV1
+  riffdb.control.v1.ControlMembershipV1 fields=2
+    1 configurations repeated .riffdb.control.v1.ControlVoterConfigurationV1
+    2 members repeated .riffdb.control.v1.ControlMemberV1
+  riffdb.control.v1.ControlReplicationPolicyV1 fields=3
+    1 mode optional .riffdb.control.v1.ControlAcknowledgementModeV1
+    2 acknowledgement_count optional uint32
+    3 auto_failover optional bool
+  riffdb.control.v1.ControlSnapshotV1 fields=3
+    1 last_log_id optional .riffdb.control.v1.ControlLogIdV1
+    2 snapshot_id optional string
+    3 state optional .riffdb.control.v1.ControlStateMachineV1
+  riffdb.control.v1.ControlStateMachineV1 fields=8
+    1 last_applied optional .riffdb.control.v1.ControlLogIdV1
+    2 membership_log_id optional .riffdb.control.v1.ControlLogIdV1
+    3 membership optional .riffdb.control.v1.ControlMembershipV1
+    4 cluster_init optional .riffdb.control.v1.ControlClusterInitV1
+    5 policy optional .riffdb.control.v1.ControlReplicationPolicyV1
+    6 designation_log_id optional .riffdb.control.v1.ControlLogIdV1
+    7 designation optional .riffdb.control.v1.ControlDesignatePrimaryV1
+    8 refused_entries optional uint64
+  riffdb.control.v1.ControlVoteV1 fields=3
+    1 term optional uint64
+    2 node_id optional uint64
+    3 committed optional bool
+  riffdb.control.v1.ControlVoterConfigurationV1 fields=1
+    1 voters repeated uint64
   riffdb.storage.v1.ActiveCatalogPointerV1 fields=3
     1 contract_lineage optional string
     2 contract_version optional uint64
@@ -3668,6 +3734,18 @@ enums
     0 VECTOR_STATE_INSPECTION_KIND_UNSPECIFIED
     1 VECTOR_STATE_INSPECTION_KIND_STALE_ENTITIES
     2 VECTOR_STATE_INSPECTION_KIND_OUTDATED_MODEL_ENTITIES
+  riffdb.control.v1.ControlAcknowledgementModeV1 values=3
+    0 CONTROL_ACKNOWLEDGEMENT_MODE_V1_UNSPECIFIED
+    1 CONTROL_ACKNOWLEDGEMENT_MODE_V1_LOCAL
+    2 CONTROL_ACKNOWLEDGEMENT_MODE_V1_QUORUM
+  riffdb.control.v1.ControlDesignationKindV1 values=3
+    0 CONTROL_DESIGNATION_KIND_V1_UNSPECIFIED
+    1 CONTROL_DESIGNATION_KIND_V1_FORK
+    2 CONTROL_DESIGNATION_KIND_V1_CONTINUE
+  riffdb.control.v1.ControlMemberRoleV1 values=3
+    0 CONTROL_MEMBER_ROLE_V1_UNSPECIFIED
+    1 CONTROL_MEMBER_ROLE_V1_VOTER
+    2 CONTROL_MEMBER_ROLE_V1_LEARNER
   riffdb.storage.v1.ActorKindV1 values=4
     0 ACTOR_KIND_UNSPECIFIED
     1 ACTOR_KIND_HUMAN

@@ -1,0 +1,261 @@
+//! The control-plane facade: RiffDB types only (ADR-0387 decision 2).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use riffdb_commit::{AdmissionAuthorityCell, ControlLeaseClock, ControlVoteCell};
+use riffdb_storage_api::StorageErrorKind;
+use riffdb_storage_api::control_store::{
+    ControlClusterInitV1, ControlDesignationAnchorV1, ControlDesignationKindV1, ControlMemberV1,
+    ControlMembershipV1, ControlNodeIdV1, ControlRefusalV1, ControlStateMachineV1,
+    ControlStorePort,
+};
+use riffdb_types::LeadershipEpochV1;
+
+use crate::raft::Binding;
+
+/// Lowest accepted `max_clock_rate_error_ppm` (decision 7).
+pub const MIN_CLOCK_RATE_ERROR_PPM: u32 = 1_000;
+/// Highest accepted `max_clock_rate_error_ppm` (decision 7).
+pub const MAX_CLOCK_RATE_ERROR_PPM: u32 = 100_000;
+
+/// Timing of one control plane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlPlaneConfig {
+    /// L, `lease_duration_ms`, used as the election timeout maximum.
+    pub lease_duration: Duration,
+    /// Election timeout minimum, below L.
+    pub election_timeout_min: Duration,
+    /// Heartbeat interval, at most L/4.
+    pub heartbeat_interval: Duration,
+    /// ρ, `max_clock_rate_error_ppm`.
+    pub max_clock_rate_error_ppm: u32,
+    /// Applied entries between snapshots; each snapshot purges the log.
+    pub snapshot_after_entries: u64,
+    /// Entries a snapshot leaves in the log for lagging members.
+    pub entries_kept_after_snapshot: u64,
+}
+
+impl Default for ControlPlaneConfig {
+    fn default() -> Self {
+        Self {
+            lease_duration: Duration::from_millis(2_000),
+            election_timeout_min: Duration::from_millis(1_000),
+            heartbeat_interval: Duration::from_millis(250),
+            max_clock_rate_error_ppm: 50_000,
+            snapshot_after_entries: 512,
+            entries_kept_after_snapshot: 64,
+        }
+    }
+}
+
+impl ControlPlaneConfig {
+    /// Refuses timings outside decision 7.
+    pub fn validate(&self) -> Result<(), ControlPlaneError> {
+        let valid = !self.heartbeat_interval.is_zero()
+            && self.heartbeat_interval.saturating_mul(4) <= self.lease_duration
+            && self.election_timeout_min > self.heartbeat_interval
+            && self.election_timeout_min < self.lease_duration
+            && (MIN_CLOCK_RATE_ERROR_PPM..=MAX_CLOCK_RATE_ERROR_PPM)
+                .contains(&self.max_clock_rate_error_ppm)
+            && (1..=riffdb_storage_api::control_store::MAX_CONTROL_RETAINED_ENTRIES_V1 / 2)
+                .contains(&self.snapshot_after_entries)
+            && self.entries_kept_after_snapshot <= self.snapshot_after_entries;
+        if valid {
+            Ok(())
+        } else {
+            Err(ControlPlaneError::InvalidConfig)
+        }
+    }
+}
+
+/// The cells the control plane writes and the coordinator reads.
+#[derive(Clone)]
+pub struct ControlPlaneCells {
+    /// Admission authority: epoch and lease deadline.
+    pub authority: Arc<AdmissionAuthorityCell>,
+    /// The epoch the persisted vote maps to.
+    pub vote: Arc<ControlVoteCell>,
+    /// The clock lease deadlines are read on.
+    pub clock: Arc<dyn ControlLeaseClock>,
+}
+
+/// A control-plane failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlPlaneError {
+    /// The configuration is outside its bounds.
+    InvalidConfig,
+    /// The control store failed.
+    Store(StorageErrorKind),
+    /// The store already holds control state.
+    AlreadyInitialised,
+    /// The cluster is not initialised.
+    NotInitialised,
+    /// The initialisation names another cluster than the store.
+    ForeignCluster,
+    /// This node is not the leader.
+    NotLeader,
+    /// The entry committed but apply refused it.
+    Refused(ControlRefusalV1),
+    /// The control plane stopped.
+    Stopped,
+}
+
+impl std::fmt::Display for ControlPlaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidConfig => "control plane configuration is invalid",
+            Self::Store(kind) => kind.safe_message(),
+            Self::AlreadyInitialised => "control store is already initialised",
+            Self::NotInitialised => "control plane is not initialised",
+            Self::ForeignCluster => "control store belongs to another cluster",
+            Self::NotLeader => "this node does not lead the control plane",
+            Self::Refused(_) => "control entry was refused",
+            Self::Stopped => "control plane stopped",
+        })
+    }
+}
+
+impl std::error::Error for ControlPlaneError {}
+
+/// The effective membership and the known leader.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControlMembershipView {
+    membership: ControlMembershipV1,
+    leader: Option<ControlNodeIdV1>,
+}
+
+impl ControlMembershipView {
+    pub(crate) fn new(membership: ControlMembershipV1, leader: Option<ControlNodeIdV1>) -> Self {
+        Self { membership, leader }
+    }
+
+    /// Voters of every configuration.
+    #[must_use]
+    pub fn voters(&self) -> BTreeSet<ControlNodeIdV1> {
+        self.membership
+            .configurations()
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Members that are not voters.
+    #[must_use]
+    pub fn learners(&self) -> BTreeSet<ControlNodeIdV1> {
+        let voters = self.voters();
+        self.membership
+            .members()
+            .keys()
+            .filter(|id| !voters.contains(id))
+            .copied()
+            .collect()
+    }
+
+    /// Whether two configurations are in force.
+    #[must_use]
+    pub fn is_joint(&self) -> bool {
+        self.membership.configurations().len() > 1
+    }
+
+    /// Every member record.
+    #[must_use]
+    pub const fn members(&self) -> &BTreeMap<ControlNodeIdV1, ControlMemberV1> {
+        self.membership.members()
+    }
+
+    /// The leader this node knows of.
+    #[must_use]
+    pub const fn leader(&self) -> Option<ControlNodeIdV1> {
+        self.leader
+    }
+}
+
+/// What a designation records beside its node, epoch and policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlDesignationRequest {
+    /// `Fork` or `Continue`.
+    pub kind: ControlDesignationKindV1,
+    /// The designee's durable head.
+    pub anchor: ControlDesignationAnchorV1,
+    /// Digest of every frontier report used.
+    pub reports_digest: [u8; 32],
+    /// Whether the designation accepts loss.
+    pub accepted_loss: bool,
+}
+
+/// A running control plane of one database on this node.
+pub struct ControlPlane {
+    binding: Binding,
+}
+
+impl std::fmt::Debug for ControlPlane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlPlane")
+            .field("node_id", &self.binding.node_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ControlPlane {
+    /// Seeds an empty control store as a one-voter cluster whose only voter
+    /// is this node, carrying `init` (`cluster init`).
+    pub fn seed_cluster(
+        store: &dyn ControlStorePort,
+        init: ControlClusterInitV1,
+        member: ControlMemberV1,
+    ) -> Result<(), ControlPlaneError> {
+        Binding::seed(store, init, member)
+    }
+
+    /// Starts the control plane over `store`, closing the authority cell
+    /// until this node leads and has applied its own designation.
+    pub async fn start(
+        store: Arc<dyn ControlStorePort>,
+        config: ControlPlaneConfig,
+        cells: ControlPlaneCells,
+    ) -> Result<Self, ControlPlaneError> {
+        Ok(Self {
+            binding: Binding::start(store, &config, cells.authority, cells.vote, cells.clock)
+                .await?,
+        })
+    }
+
+    /// This node's id.
+    #[must_use]
+    pub const fn node_id(&self) -> ControlNodeIdV1 {
+        self.binding.node_id()
+    }
+
+    /// Whether this node currently leads.
+    #[must_use]
+    pub fn is_leader(&self) -> bool {
+        self.binding.is_leader()
+    }
+
+    /// The effective membership.
+    pub fn membership(&self) -> Result<ControlMembershipView, ControlPlaneError> {
+        self.binding.membership()
+    }
+
+    /// The applied control state.
+    #[must_use]
+    pub fn applied(&self) -> ControlStateMachineV1 {
+        self.binding.applied()
+    }
+
+    /// Designates this node at the epoch base plus the current term.
+    pub async fn designate(
+        &self,
+        request: ControlDesignationRequest,
+    ) -> Result<LeadershipEpochV1, ControlPlaneError> {
+        self.binding.designate(request).await
+    }
+
+    /// Stops the control plane; the authority cell is left closed.
+    pub async fn shutdown(self) {
+        self.binding.shutdown().await;
+    }
+}

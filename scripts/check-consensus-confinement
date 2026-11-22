@@ -1,0 +1,268 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# req: CPC-001, REP-001
+
+# Enforces ADR-0387 decision 2: the consensus library is confined to the
+# private `raft` module tree of `riffdb-replication`.
+#
+#   1. Only the workspace manifest and `crates/riffdb-replication/Cargo.toml`
+#      name `openraft`; the workspace pin is exact with default features off.
+#   2. In `Cargo.lock`, the only package outside the `openraft*` family that
+#      depends on an `openraft*` package is `riffdb-replication`.
+#   3. No Rust source names an `openraft` path outside
+#      `crates/riffdb-replication/src/raft/**` and the crate's own tests.
+#   4. `src/raft/**` declares no unrestricted `pub` item, `lib.rs` declares
+#      `mod raft;` privately, re-exports nothing from it, and forbids unsafe
+#      code.
+#   5. No protocol source under `proto/**` mentions OpenRaft.
+#
+# Comments and string literals are ignored, so prose may name the library.
+
+require "fileutils"
+require "pathname"
+require "strscan"
+require "tmpdir"
+
+DEFAULT_ROOT = Pathname.new(File.expand_path("..", __dir__)).realpath
+CRATE = "crates/riffdb-replication"
+RAFT = "#{CRATE}/src/raft/"
+CRATE_TESTS = "#{CRATE}/tests/"
+MANIFESTS_ALLOWED = ["Cargo.toml", "#{CRATE}/Cargo.toml"].freeze
+SKIPPED_DIRECTORIES = %w[target node_modules .git .claude vendor].freeze
+
+# Blanks comments and string or char literals, keeping newlines.
+def scrub(source)
+  scanner = StringScanner.new(source)
+  out = String.new(capacity: source.bytesize)
+  until scanner.eos?
+    if (chunk = scanner.scan(%r{[^/"'rb]+}))
+      out << chunk
+    elsif (comment = scanner.scan(%r{//[^\n]*}))
+      out << (" " * comment.length)
+    elsif scanner.scan(%r{/\*})
+      depth = 1
+      out << "  "
+      while depth.positive? && !scanner.eos?
+        if scanner.scan(%r{/\*})
+          depth += 1
+          out << "  "
+        elsif scanner.scan(%r{\*/})
+          depth -= 1
+          out << "  "
+        else
+          ch = scanner.getch
+          out << (ch == "\n" ? "\n" : " ")
+        end
+      end
+    elsif (raw = scanner.scan(/b?r(#*)"/))
+      closing = Regexp.new(Regexp.escape("\"" + ("#" * scanner[1].length)))
+      body = scanner.scan_until(closing) || scanner.rest.tap { scanner.terminate }
+      out << (" " * raw.length) << body.gsub(/[^\n]/, " ")
+    elsif (literal = scanner.scan(/b?"(?:\\.|[^"\\])*"/m))
+      out << literal.gsub(/[^\n]/, " ")
+    elsif (char = scanner.scan(/b?'(?:\\[^\n']+|[^'\\\n])'/))
+      out << (" " * char.length)
+    else
+      out << scanner.getch
+    end
+  end
+  out
+end
+
+def walk(root, &block)
+  pending = [root]
+  until pending.empty?
+    directory = pending.pop
+    directory.children.sort.each do |child|
+      next if child.symlink?
+
+      if child.directory?
+        pending << child unless SKIPPED_DIRECTORIES.include?(child.basename.to_s)
+      else
+        block.call(child)
+      end
+    end
+  end
+end
+
+def line_of(text, offset)
+  text[0...offset].count("\n") + 1
+end
+
+def check_manifest(root, relative, errors)
+  text = root.join(relative).read(encoding: "UTF-8")
+  code = text.lines.map { |line| line.sub(/#.*/, "") }.join
+  return unless code.match?(/\bopenraft\b/)
+
+  unless MANIFESTS_ALLOWED.include?(relative)
+    errors << "#{relative}: only #{CRATE} may depend on openraft"
+    return
+  end
+  return unless relative == "Cargo.toml"
+
+  pin = code[/^\s*openraft\s*=\s*\{[^}\n]*\}/]
+  if pin.nil?
+    errors << "Cargo.toml: the openraft pin must be one inline table"
+  else
+    errors << "Cargo.toml: the openraft pin must be exact (`=x.y.z`)" unless pin.match?(/version\s*=\s*"=\d+\.\d+\.\d+"/)
+    errors << "Cargo.toml: the openraft pin must set default-features = false" unless pin.match?(/default-features\s*=\s*false/)
+  end
+end
+
+def check_lock(root, errors)
+  lock = root.join("Cargo.lock")
+  return unless lock.file?
+
+  lock.read(encoding: "UTF-8").split("[[package]]").each do |block|
+    name = block[/^name = "([^"]+)"/, 1]
+    next if name.nil? || name.start_with?("openraft")
+
+    dependencies = block[/^dependencies = \[(.*?)^\]/m, 1].to_s
+    next unless dependencies.match?(/^\s*"openraft[\w-]*[" ]/)
+    next if name == "riffdb-replication"
+
+    errors << "Cargo.lock: #{name} has an openraft edge; only riffdb-replication may"
+  end
+end
+
+def check_rust(root, relative, errors)
+  raw = root.join(relative).read(encoding: "UTF-8")
+  return unless raw.include?("openraft") || relative.start_with?(RAFT) || relative == "#{CRATE}/src/lib.rs"
+
+  code = scrub(raw)
+  in_raft = relative.start_with?(RAFT)
+  confined = in_raft || relative.start_with?(CRATE_TESTS)
+  code.to_enum(:scan, /\bopenraft\b/).each do
+    offset = Regexp.last_match.begin(0)
+    errors << "#{relative}:#{line_of(code, offset)}: openraft is named outside #{RAFT}" unless confined
+  end
+  if in_raft
+    code.to_enum(:scan, /\bpub\b(?!\s*\()/).each do
+      offset = Regexp.last_match.begin(0)
+      errors << "#{relative}:#{line_of(code, offset)}: an unrestricted `pub` in the raft module tree"
+    end
+  end
+  return unless relative == "#{CRATE}/src/lib.rs"
+
+  errors << "#{relative}: must declare `mod raft;` privately" unless code.match?(/^\s*mod\s+raft\s*;/)
+  errors << "#{relative}: `raft` must not be public" if code.match?(/\bpub\b[^;{]*\bmod\s+raft\b/)
+  errors << "#{relative}: must not re-export the raft module" if code.match?(/\bpub\b[^;]*\buse\b[^;]*\braft::/)
+  errors << "#{relative}: must forbid unsafe code" unless code.match?(/#!\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]/)
+end
+
+def check_root(root)
+  errors = []
+  manifests = 0
+  sources = 0
+  walk(root) do |path|
+    relative = path.relative_path_from(root).to_s
+    if path.basename.to_s == "Cargo.toml"
+      manifests += 1
+      check_manifest(root, relative, errors)
+    elsif path.extname == ".rs"
+      sources += 1
+      check_rust(root, relative, errors)
+    elsif path.extname == ".proto" && relative.start_with?("proto/")
+      errors << "#{relative}: protocol sources must not name OpenRaft" if path.read(encoding: "UTF-8").match?(/openraft/i)
+    end
+  end
+  unless root.join("#{CRATE}/src/lib.rs").file?
+    errors << "#{CRATE}/src/lib.rs: missing"
+  end
+  check_lock(root, errors)
+  [manifests, sources, errors]
+end
+
+def write(root, relative, text)
+  path = root.join(relative)
+  FileUtils.mkdir_p(path.dirname)
+  path.write(text, encoding: "UTF-8")
+end
+
+def expect_errors(root, fragment)
+  _, _, errors = check_root(root)
+  return if errors.any? { |error| error.include?(fragment) }
+
+  raise "self-test expected an error containing #{fragment.inspect}, got #{errors.inspect}"
+end
+
+def run_self_test
+  Dir.mktmpdir("riffdb-consensus-confinement") do |tmp|
+    root = Pathname.new(tmp)
+    write(root, "Cargo.toml", <<~TOML)
+      [workspace.dependencies]
+      # openraft is the control-plane library.
+      openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt"] }
+    TOML
+    write(root, "#{CRATE}/Cargo.toml", "[dependencies]\nopenraft = { workspace = true }\n")
+    write(root, "#{CRATE}/src/lib.rs", <<~RUST)
+      //! Uses openraft privately.
+      #![forbid(unsafe_code)]
+      mod raft;
+      pub use control_plane::ControlPlane;
+    RUST
+    write(root, "#{CRATE}/src/control_plane.rs", "/// Not an openraft type.\npub struct ControlPlane;\nconst NAME: &str = \"openraft\";\n")
+    write(root, "#{RAFT}mod.rs", "use openraft::Raft;\npub(crate) struct Binding;\npub(super) fn f() {}\n")
+    write(root, "#{CRATE_TESTS}probe.rs", "use openraft::Config;\n")
+    write(root, "crates/riffdb-other/Cargo.toml", "[dependencies]\nriffdb-replication = { path = \"../riffdb-replication\" }\n")
+    write(root, "proto/riffdb/control/v1/control.proto", "syntax = \"proto3\";\n")
+    write(root, "Cargo.lock", <<~LOCK)
+      [[package]]
+      name = "openraft"
+      version = "0.10.1"
+      dependencies = [
+       "openraft-macros",
+      ]
+
+      [[package]]
+      name = "riffdb-replication"
+      version = "0.1.0"
+      dependencies = [
+       "openraft",
+      ]
+    LOCK
+    _, _, errors = check_root(root)
+    raise "self-test expected a clean tree, got #{errors.inspect}" unless errors.empty?
+
+    cases = [
+      ["crates/riffdb-commit/src/lib.rs", "use openraft::Vote;\n", "openraft is named outside"],
+      ["#{CRATE}/src/control_plane.rs", "pub fn f(_: openraft::LogId) {}\n", "openraft is named outside"],
+      ["#{RAFT}types.rs", "pub struct Leak;\n", "unrestricted `pub`"],
+      ["#{CRATE}/src/lib.rs", "#![forbid(unsafe_code)]\npub mod raft;\n", "must declare `mod raft;` privately"],
+      ["#{CRATE}/src/lib.rs", "#![forbid(unsafe_code)]\nmod raft;\npub use raft::Binding;\n", "must not re-export"],
+      ["#{CRATE}/src/lib.rs", "mod raft;\n", "must forbid unsafe code"],
+      ["crates/riffdb-other/Cargo.toml", "[dependencies]\nopenraft = \"0.10\"\n", "only #{CRATE} may depend"],
+      ["Cargo.toml", "[workspace.dependencies]\nopenraft = { version = \"0.10.1\", default-features = false }\n", "must be exact"],
+      ["Cargo.toml", "[workspace.dependencies]\nopenraft = { version = \"=0.10.1\" }\n", "default-features = false"],
+      ["proto/riffdb/control/v1/control.proto", "// mirrors openraft::Vote\n", "must not name OpenRaft"],
+      ["Cargo.lock", "[[package]]\nname = \"riffdb-commit\"\ndependencies = [\n \"openraft\",\n]\n", "riffdb-commit has an openraft edge"],
+    ]
+    cases.each do |relative, text, fragment|
+      path = root.join(relative)
+      before = path.file? ? path.read(encoding: "UTF-8") : nil
+      write(root, relative, text)
+      expect_errors(root, fragment)
+      before.nil? ? path.delete : path.write(before, encoding: "UTF-8")
+    end
+    _, _, errors = check_root(root)
+    raise "self-test did not restore a clean tree: #{errors.inspect}" unless errors.empty?
+  end
+  puts "check-consensus-confinement self-test passed."
+end
+
+if ARGV == ["--self-test"]
+  run_self_test
+  exit 0
+elsif !ARGV.empty?
+  warn "usage: scripts/check-consensus-confinement [--self-test]"
+  exit 2
+end
+
+manifests, sources, errors = check_root(DEFAULT_ROOT)
+unless errors.empty?
+  errors.sort.each { |error| warn error }
+  warn "#{errors.length} consensus confinement violation(s)."
+  exit 1
+end
+puts "Consensus confinement holds across #{manifests} manifest(s) and #{sources} Rust source(s)."

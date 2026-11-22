@@ -1268,6 +1268,10 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
                     // Checkpoint write uses SharedRedb::commit_durable (same epoch
                     // boundary as store migration helpers).
                     || name == "validated_prefix.rs"
+                    // ADR-0387 decision 11: the control store is its own redb
+                    // file, never the live database; it holds no root a
+                    // database reader selects.
+                    || name == "control_store.rs"
             })
         {
             continue;
@@ -3002,6 +3006,11 @@ fn only_commit_durable_advances_a_root_an_operational_reader_can_select() {
         // separate redb engine; operational readers of the primary never
         // select its roots, and command commits never wait on it.
         ("store.rs", "open_derived_database"),
+        // ADR-0387 decision 11: the node-local control store is a separate
+        // redb engine committed with immediate durability; database readers
+        // never select its roots and command commits never wait on it.
+        ("control_store.rs", "create"),
+        ("control_store.rs", "write"),
     ];
 
     let source_root = crate_root().join("src");

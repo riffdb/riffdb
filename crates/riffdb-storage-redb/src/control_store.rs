@@ -1,0 +1,560 @@
+//! `<database>.control.redb`: the node-local control store (ADR-0387 decision 11).
+//!
+//! The store has its own redb file and writer, separate from the database,
+//! its journal, backups and archives; the commit coordinator never writes it.
+//! Every mutation commits with immediate durability before it returns. It is
+//! reachable only through [`crate::RedbMaintenanceStorage`], the exclusive
+//! maintenance owner, and refuses every operation once that owner is released,
+//! so restore, bootstrap and every other owner-taking operation exclude a live
+//! control store (premise U7).
+
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
+use riffdb_storage_api::control_store::{
+    ControlClusterIdV1, ControlCodecError, ControlLogEntryV1, ControlLogIdV1, ControlLogStateV1,
+    ControlNodeIdV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
+    ControlStorePort, ControlVoteV1, MAX_CONTROL_BATCH_ENTRIES_V1, MAX_CONTROL_RETAINED_ENTRIES_V1,
+    decode_control_identity, decode_control_log_entry, decode_control_log_id,
+    decode_control_snapshot, decode_control_state_machine, decode_control_vote,
+    encode_control_identity, encode_control_log_entry, encode_control_log_id,
+    encode_control_snapshot, encode_control_state_machine, encode_control_vote,
+};
+use riffdb_storage_api::{StorageError, StorageErrorKind};
+
+use crate::error::{
+    commit_error, database_error, precommit_storage_error, storage_error, table_error,
+    transaction_error,
+};
+
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("riffdb_control_meta_v1");
+const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("riffdb_control_log_v1");
+
+const KEY_FORMAT: &str = "format";
+const KEY_IDENTITY: &str = "identity";
+const KEY_VOTE: &str = "vote";
+const KEY_COMMITTED: &str = "committed";
+const KEY_PURGED: &str = "purged";
+const KEY_STATE: &str = "state";
+const KEY_SNAPSHOT: &str = "snapshot";
+const FORMAT_V1: &[u8] = b"riffdb-control-store-v1";
+
+/// File-name suffix appended to the configured database path.
+pub const CONTROL_STORE_SUFFIX: &str = ".control.redb";
+
+/// The control store path of `database_file`.
+#[must_use]
+pub fn control_store_path(database_file: &Path) -> PathBuf {
+    let mut path = database_file.as_os_str().to_os_string();
+    path.push(CONTROL_STORE_SUFFIX);
+    PathBuf::from(path)
+}
+
+/// Lifetime of the exclusive maintenance owner, shared with its control store.
+///
+/// The owner declares this field first, so it drops before the ownership
+/// lock: once the owner is released no control store operation runs.
+#[derive(Debug)]
+pub(crate) struct ControlStoreCustody {
+    live: Arc<RwLock<bool>>,
+}
+
+impl ControlStoreCustody {
+    pub(crate) fn new() -> Self {
+        Self {
+            live: Arc::new(RwLock::new(true)),
+        }
+    }
+
+    fn share(&self) -> Arc<RwLock<bool>> {
+        self.live.clone()
+    }
+}
+
+impl Drop for ControlStoreCustody {
+    fn drop(&mut self) {
+        // Waits for any operation in flight, then refuses every later one.
+        let mut live = self
+            .live
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *live = false;
+    }
+}
+
+/// A control durability boundary, for the process-kill matrix.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlDurabilityBoundary {
+    /// `save_vote`.
+    SaveVote,
+    /// `append`.
+    Append,
+    /// `truncate_after`.
+    Truncate,
+    /// `purge_through`.
+    Purge,
+    /// `save_committed`.
+    SaveCommitted,
+    /// `save_state_machine`.
+    Apply,
+    /// `save_snapshot`.
+    SaveSnapshot,
+    /// `install_snapshot`.
+    InstallSnapshot,
+}
+
+/// Whether a kill lands before the commit or after it, before the return.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlKillPhase {
+    /// The transaction is written but not committed.
+    BeforeCommit,
+    /// The transaction is durable; the caller has not seen it.
+    AfterCommit,
+}
+
+/// Aborts the process at the `occurrence`-th crossing of one boundary.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlKillPoint {
+    /// The boundary.
+    pub boundary: ControlDurabilityBoundary,
+    /// Before or after the commit.
+    pub phase: ControlKillPhase,
+    /// One-based crossing to abort at.
+    pub occurrence: u32,
+}
+
+#[derive(Debug, Default)]
+struct KillState {
+    point: Option<ControlKillPoint>,
+    crossings: u32,
+}
+
+/// The redb control store of one database.
+pub struct RedbControlStore {
+    database: Database,
+    identity: ControlStoreIdentityV1,
+    custody: Arc<RwLock<bool>>,
+    kill: std::sync::Mutex<KillState>,
+}
+
+impl std::fmt::Debug for RedbControlStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RedbControlStore")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+fn codec(error: ControlCodecError) -> StorageError {
+    storage_error(match error {
+        ControlCodecError::IncompatibleVersion => StorageErrorKind::IncompatibleFormat,
+        ControlCodecError::LimitExceeded => StorageErrorKind::LimitExceeded,
+        ControlCodecError::Invalid => StorageErrorKind::CorruptData,
+    })
+}
+
+fn invariant() -> StorageError {
+    storage_error(StorageErrorKind::InvariantViolation)
+}
+
+fn unavailable() -> StorageError {
+    storage_error(StorageErrorKind::Unavailable)
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], StorageError> {
+    let mut bytes = [0; N];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|_| unavailable())?;
+    Ok(bytes)
+}
+
+/// Mints a random cluster id for `cluster init`.
+pub fn mint_control_cluster_id() -> Result<ControlClusterIdV1, StorageError> {
+    for _ in 0..8 {
+        if let Some(id) = ControlClusterIdV1::new(random_bytes()?) {
+            return Ok(id);
+        }
+    }
+    Err(unavailable())
+}
+
+fn mint_node_id() -> Result<ControlNodeIdV1, StorageError> {
+    for _ in 0..8 {
+        if let Some(id) = ControlNodeIdV1::new(u64::from_le_bytes(random_bytes()?)) {
+            return Ok(id);
+        }
+    }
+    Err(unavailable())
+}
+
+fn get_meta<T>(
+    database: &Database,
+    key: &str,
+    decode: impl FnOnce(&[u8]) -> Result<T, ControlCodecError>,
+) -> Result<Option<T>, StorageError> {
+    let read = database.begin_read().map_err(transaction_error)?;
+    let table = read.open_table(META).map_err(table_error)?;
+    let value = table.get(key).map_err(precommit_storage_error)?;
+    value
+        .map(|value| decode(value.value()).map_err(codec))
+        .transpose()
+}
+
+impl RedbControlStore {
+    /// Creates the store at `path`, minting a random node id, durably.
+    pub(crate) fn create(
+        path: &Path,
+        cluster_id: ControlClusterIdV1,
+        custody: &ControlStoreCustody,
+    ) -> Result<Self, StorageError> {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(storage_error(StorageErrorKind::RequestConflict)),
+            Err(_) => return Err(unavailable()),
+        }
+        let database = Database::builder().create(path).map_err(database_error)?;
+        let identity = ControlStoreIdentityV1 {
+            node_id: mint_node_id()?,
+            cluster_id,
+        };
+        let encoded = encode_control_identity(&identity).map_err(codec)?;
+        let mut write = database.begin_write().map_err(transaction_error)?;
+        write
+            .set_durability(Durability::Immediate)
+            .map_err(|_| invariant())?;
+        {
+            let mut meta = write.open_table(META).map_err(table_error)?;
+            meta.insert(KEY_FORMAT, FORMAT_V1)
+                .map_err(precommit_storage_error)?;
+            meta.insert(KEY_IDENTITY, encoded.as_slice())
+                .map_err(precommit_storage_error)?;
+            write.open_table(LOG).map_err(table_error)?;
+        }
+        write.commit().map_err(commit_error)?;
+        crate::backup::sync_parent(path)?;
+        Ok(Self {
+            database,
+            identity,
+            custody: custody.share(),
+            kill: std::sync::Mutex::default(),
+        })
+    }
+
+    /// Opens the existing store at `path`; a missing store is refused.
+    pub(crate) fn open(path: &Path, custody: &ControlStoreCustody) -> Result<Self, StorageError> {
+        let metadata = fs::symlink_metadata(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                storage_error(StorageErrorKind::InvariantViolation)
+            } else {
+                unavailable()
+            }
+        })?;
+        if !metadata.file_type().is_file() {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        let database = Database::builder().open(path).map_err(database_error)?;
+        let format = get_meta(&database, KEY_FORMAT, |bytes| Ok(bytes.to_vec()))?;
+        if format.as_deref() != Some(FORMAT_V1) {
+            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+        }
+        let identity = get_meta(&database, KEY_IDENTITY, decode_control_identity)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        Ok(Self {
+            database,
+            identity,
+            custody: custody.share(),
+            kill: std::sync::Mutex::default(),
+        })
+    }
+
+    /// Arms one process kill at a durability boundary.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn arm_kill_point(&self, point: ControlKillPoint) {
+        let mut kill = self
+            .kill
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        kill.point = Some(point);
+        kill.crossings = 0;
+    }
+
+    fn cross(&self, boundary: ControlDurabilityBoundary, phase: ControlKillPhase) {
+        let mut kill = self
+            .kill
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(point) = kill.point else {
+            return;
+        };
+        if point.boundary != boundary {
+            return;
+        }
+        if phase == ControlKillPhase::BeforeCommit {
+            kill.crossings = kill.crossings.saturating_add(1);
+        }
+        if point.phase == phase && kill.crossings == point.occurrence {
+            std::process::abort();
+        }
+    }
+
+    fn with_custody<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let live = self.custody.read().map_err(|_| unavailable())?;
+        if !*live {
+            return Err(unavailable());
+        }
+        let result = operation();
+        drop(live);
+        result
+    }
+
+    fn write(
+        &self,
+        boundary: ControlDurabilityBoundary,
+        body: impl FnOnce(&redb::WriteTransaction) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        self.with_custody(|| {
+            let mut write = self.database.begin_write().map_err(transaction_error)?;
+            write
+                .set_durability(Durability::Immediate)
+                .map_err(|_| invariant())?;
+            body(&write)?;
+            self.cross(boundary, ControlKillPhase::BeforeCommit);
+            write.commit().map_err(commit_error)?;
+            self.cross(boundary, ControlKillPhase::AfterCommit);
+            Ok(())
+        })
+    }
+
+    fn put_meta(
+        write: &redb::WriteTransaction,
+        key: &str,
+        value: &[u8],
+    ) -> Result<(), StorageError> {
+        let mut meta = write.open_table(META).map_err(table_error)?;
+        meta.insert(key, value).map_err(precommit_storage_error)?;
+        Ok(())
+    }
+
+    fn meta<T>(
+        &self,
+        key: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, ControlCodecError>,
+    ) -> Result<Option<T>, StorageError> {
+        self.with_custody(|| get_meta(&self.database, key, decode))
+    }
+
+    fn last_entry(&self) -> Result<Option<ControlLogIdV1>, StorageError> {
+        let read = self.database.begin_read().map_err(transaction_error)?;
+        let table = read.open_table(LOG).map_err(table_error)?;
+        let last = table.last().map_err(precommit_storage_error)?;
+        last.map(|(_, value)| {
+            decode_control_log_entry(value.value())
+                .map(|entry| entry.log_id)
+                .map_err(codec)
+        })
+        .transpose()
+    }
+}
+
+impl ControlStorePort for RedbControlStore {
+    fn identity(&self) -> ControlStoreIdentityV1 {
+        self.identity
+    }
+
+    fn read_vote(&self) -> Result<Option<ControlVoteV1>, StorageError> {
+        self.meta(KEY_VOTE, decode_control_vote)
+    }
+
+    fn save_vote(&self, vote: &ControlVoteV1) -> Result<(), StorageError> {
+        let encoded = encode_control_vote(vote).map_err(codec)?;
+        self.write(ControlDurabilityBoundary::SaveVote, |write| {
+            Self::put_meta(write, KEY_VOTE, &encoded)
+        })
+    }
+
+    fn log_state(&self) -> Result<ControlLogStateV1, StorageError> {
+        self.with_custody(|| {
+            let last_purged = get_meta(&self.database, KEY_PURGED, decode_control_log_id)?;
+            let last = self.last_entry()?.or(last_purged);
+            Ok(ControlLogStateV1 { last_purged, last })
+        })
+    }
+
+    fn read_entries(&self, start: u64, end: u64) -> Result<Vec<ControlLogEntryV1>, StorageError> {
+        self.with_custody(|| {
+            let read = self.database.begin_read().map_err(transaction_error)?;
+            let table = read.open_table(LOG).map_err(table_error)?;
+            let mut entries = Vec::new();
+            if start >= end {
+                return Ok(entries);
+            }
+            for item in table.range(start..end).map_err(precommit_storage_error)? {
+                if entries.len() == MAX_CONTROL_BATCH_ENTRIES_V1 {
+                    break;
+                }
+                let (index, value) = item.map_err(precommit_storage_error)?;
+                let entry = decode_control_log_entry(value.value()).map_err(codec)?;
+                if entry.log_id.index != index.value() {
+                    return Err(storage_error(StorageErrorKind::CorruptData));
+                }
+                entries.push(entry);
+            }
+            Ok(entries)
+        })
+    }
+
+    fn append(&self, entries: &[ControlLogEntryV1]) -> Result<(), StorageError> {
+        if entries.len() > MAX_CONTROL_BATCH_ENTRIES_V1 {
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
+        }
+        if entries
+            .windows(2)
+            .any(|pair| Some(pair[1].log_id.index) != pair[0].log_id.index.checked_add(1))
+        {
+            return Err(invariant());
+        }
+        let encoded = entries
+            .iter()
+            .map(|entry| {
+                Ok((
+                    entry.log_id.index,
+                    encode_control_log_entry(entry).map_err(codec)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        self.write(ControlDurabilityBoundary::Append, |write| {
+            let purged = {
+                let meta = write.open_table(META).map_err(table_error)?;
+                let value = meta.get(KEY_PURGED).map_err(precommit_storage_error)?;
+                value
+                    .map(|value| decode_control_log_id(value.value()).map_err(codec))
+                    .transpose()?
+            };
+            let mut log = write.open_table(LOG).map_err(table_error)?;
+            // The log never has a hole and never keeps a stale tail: an
+            // append starts exactly after the last entry, or after the last
+            // purged one when the log is empty.
+            let tail = log
+                .last()
+                .map_err(precommit_storage_error)?
+                .map(|(index, _)| index.value());
+            let expected = match (tail, purged) {
+                (Some(last), _) => last.checked_add(1),
+                (None, Some(purged)) => purged.index.checked_add(1),
+                (None, None) => encoded.first().map(|(index, _)| *index),
+            };
+            if let Some((first, _)) = encoded.first()
+                && expected != Some(*first)
+            {
+                return Err(invariant());
+            }
+            for (index, bytes) in &encoded {
+                log.insert(*index, bytes.as_slice())
+                    .map_err(precommit_storage_error)?;
+            }
+            if log.len().map_err(precommit_storage_error)? > MAX_CONTROL_RETAINED_ENTRIES_V1 {
+                return Err(storage_error(StorageErrorKind::LimitExceeded));
+            }
+            Ok(())
+        })
+    }
+
+    fn truncate_after(&self, last_kept: Option<ControlLogIdV1>) -> Result<(), StorageError> {
+        let first_removed = match last_kept {
+            Some(id) => id.index.checked_add(1),
+            None => Some(0),
+        };
+        self.write(ControlDurabilityBoundary::Truncate, |write| {
+            let Some(first_removed) = first_removed else {
+                return Ok(());
+            };
+            let mut log = write.open_table(LOG).map_err(table_error)?;
+            log.retain_in(first_removed.., |_, _| false)
+                .map_err(precommit_storage_error)?;
+            Ok(())
+        })
+    }
+
+    fn purge_through(&self, through: ControlLogIdV1) -> Result<(), StorageError> {
+        let encoded = encode_control_log_id(through).map_err(codec)?;
+        self.write(ControlDurabilityBoundary::Purge, |write| {
+            {
+                let mut log = write.open_table(LOG).map_err(table_error)?;
+                log.retain_in(..=through.index, |_, _| false)
+                    .map_err(precommit_storage_error)?;
+            }
+            Self::put_meta(write, KEY_PURGED, &encoded)
+        })
+    }
+
+    fn save_committed(&self, committed: Option<ControlLogIdV1>) -> Result<(), StorageError> {
+        let encoded = committed
+            .map(|id| encode_control_log_id(id).map_err(codec))
+            .transpose()?;
+        self.write(ControlDurabilityBoundary::SaveCommitted, |write| {
+            let mut meta = write.open_table(META).map_err(table_error)?;
+            match &encoded {
+                Some(bytes) => {
+                    meta.insert(KEY_COMMITTED, bytes.as_slice())
+                        .map_err(precommit_storage_error)?;
+                }
+                None => {
+                    meta.remove(KEY_COMMITTED)
+                        .map_err(precommit_storage_error)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn read_committed(&self) -> Result<Option<ControlLogIdV1>, StorageError> {
+        self.meta(KEY_COMMITTED, decode_control_log_id)
+    }
+
+    fn read_state_machine(&self) -> Result<ControlStateMachineV1, StorageError> {
+        Ok(self
+            .meta(KEY_STATE, decode_control_state_machine)?
+            .unwrap_or_default())
+    }
+
+    fn save_state_machine(&self, state: &ControlStateMachineV1) -> Result<(), StorageError> {
+        let encoded = encode_control_state_machine(state).map_err(codec)?;
+        self.write(ControlDurabilityBoundary::Apply, |write| {
+            Self::put_meta(write, KEY_STATE, &encoded)
+        })
+    }
+
+    fn read_snapshot(&self) -> Result<Option<ControlSnapshotV1>, StorageError> {
+        self.meta(KEY_SNAPSHOT, decode_control_snapshot)
+    }
+
+    fn save_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError> {
+        let encoded = encode_control_snapshot(snapshot).map_err(codec)?;
+        self.write(ControlDurabilityBoundary::SaveSnapshot, |write| {
+            Self::put_meta(write, KEY_SNAPSHOT, &encoded)
+        })
+    }
+
+    fn install_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError> {
+        let encoded = encode_control_snapshot(snapshot).map_err(codec)?;
+        let state = encode_control_state_machine(&snapshot.state).map_err(codec)?;
+        self.write(ControlDurabilityBoundary::InstallSnapshot, |write| {
+            Self::put_meta(write, KEY_SNAPSHOT, &encoded)?;
+            Self::put_meta(write, KEY_STATE, &state)
+        })
+    }
+}

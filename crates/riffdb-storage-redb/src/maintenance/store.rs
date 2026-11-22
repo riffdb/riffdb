@@ -305,6 +305,9 @@ impl RedbMaintenanceReconciliation {
 /// This adapter is intentionally neither `Clone` nor an ordinary operational
 /// storage port. It owns only offline artifact and receipt mechanics.
 pub struct RedbMaintenanceStorage {
+    // Declared first so it drops before the ownership lock: a control store
+    // never outlives the exclusive owner (ADR-0387 decision 11, premise U7).
+    control_custody: crate::control_store::ControlStoreCustody,
     database_file: PathBuf,
     backup_root: PathBuf,
     receipts_directory: PathBuf,
@@ -483,6 +486,7 @@ impl RedbMaintenanceStorage {
         validate_reserved_inventory(&maintenance_directory)?;
 
         let storage = Self {
+            control_custody: crate::control_store::ControlStoreCustody::new(),
             database_file,
             backup_root: backup_root.to_path_buf(),
             receipts_directory,
@@ -535,6 +539,31 @@ impl RedbMaintenanceStorage {
             None => {}
         }
         verify_regular_file_path(self.ownership_lock.file()?, &self.ownership_lock_path)
+    }
+
+    /// Creates this database's control store under the exclusive owner,
+    /// minting a random node id (ADR-0387 decision 11). An existing store is
+    /// refused.
+    pub fn create_control_store(
+        &self,
+        cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
+    ) -> Result<crate::RedbControlStore, StorageError> {
+        self.verify_path_ownership()?;
+        crate::RedbControlStore::create(
+            &crate::control_store_path(&self.database_file),
+            cluster_id,
+            &self.control_custody,
+        )
+    }
+
+    /// Opens this database's existing control store under the exclusive
+    /// owner. Every operation on it is refused once this owner is released.
+    pub fn open_control_store(&self) -> Result<crate::RedbControlStore, StorageError> {
+        self.verify_path_ownership()?;
+        crate::RedbControlStore::open(
+            &crate::control_store_path(&self.database_file),
+            &self.control_custody,
+        )
     }
 
     /// Returns the exact configured database file for server-private validation.

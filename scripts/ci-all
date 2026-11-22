@@ -44,6 +44,8 @@ cargo machete
 ./scripts/check-workspace-policy
 ./scripts/check-dead-code-allowances
 ./scripts/check-dead-code-allowances --self-test
+./scripts/check-consensus-confinement
+./scripts/check-consensus-confinement --self-test
 ./scripts/check-sdk-runtimes
 ./scripts/check-sdk-runtimes --self-test
 ./scripts/downstream-adapter-check --self-test

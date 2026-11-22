@@ -1679,6 +1679,10 @@ fn reviewed_tokio_owner_and_lock_graph_are_frozen() {
             // application client.
             "riffdb-driver-host",
             "riffdb-mcp-stdio",
+            // ADR-0387 decision 1: the control plane runs OpenRaft on its
+            // `tokio-rt` runtime; the crate names `rt`, `sync` and `time`
+            // only, already unified by the workspace's other owners.
+            "riffdb-replication",
             "riffdb-server",
         ],
         "a new production Tokio owner requires dependency and feature-unification review"
