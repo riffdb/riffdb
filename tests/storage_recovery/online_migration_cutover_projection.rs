@@ -625,3 +625,53 @@ async fn online_migration_rebuilding_a_projection_converges_under_catch_up_delta
     fixture.stop(&mut follower);
     fixture.stop(&mut primary);
 }
+
+/// v2 with `RowTotals` redefined under its own name (sum plus count) and no
+/// other projection.
+fn redefined_totals_successor() -> String {
+    let ledger = "  projection RowLedger {\n    source event RowSaved\n    key (id)\n    \
+                  measure total = sum(value)\n    measure saves = count()\n    \
+                  frontier transactionally_ordered\n  }\n";
+    let source = V2.replace(ledger, "").replace(
+        "    measure total = sum(value)\n    frontier",
+        "    measure total = sum(value)\n    measure saves = count()\n    frontier",
+    );
+    assert!(!source.contains("RowLedger") && source.contains("measure saves"));
+    source
+}
+
+/// A projection the successor redefines under its own name keeps its stable
+/// ID but changes plan hash, so its `ProjectionIdentity` differs from the
+/// predecessor's: no predecessor generation can be found under it on a stage.
+/// The migration compiler refuses the redefinition outright, with or without
+/// retiring the old definition, so no plan can rebuild it and no stage is ever
+/// created; only a projection new to the successor is rebuilt.
+// req: MIG-014
+#[test]
+fn a_projection_redefined_under_its_name_has_a_new_identity_and_no_migration_plan() {
+    let parent = compile_contract_source(V1).expect("compile v1");
+    let candidate =
+        compile_contract_successor(&redefined_totals_successor(), &parent).expect("compile v2");
+    let old = projection_named(&parent, "RowTotals");
+    let new = projection_named(&candidate, "RowTotals");
+    assert_eq!(old.projection_id(), new.projection_id());
+    assert_ne!(
+        old.plan_hash(),
+        new.plan_hash(),
+        "a redefined fold must change the projection identity"
+    );
+    for migration in [
+        MIGRATION.to_owned(),
+        MIGRATION.replace(
+            "  transform Row {",
+            "  retire projection RowTotals\n  transform Row {",
+        ),
+    ] {
+        let refused = compile_migration_source(&migration, &parent, &candidate)
+            .expect_err("a projection redefined under its name must not migrate");
+        assert!(
+            format!("{refused:?}").contains("UnsupportedMigrationStep"),
+            "unexpected refusal: {refused:?}"
+        );
+    }
+}
