@@ -36674,13 +36674,15 @@ work_packages:
 - id: WP-952
   name: Promotion retirement record as the last step of promotion
   tier: guarantee
-  depends_on: [WP-956]
-  objective: Implement ADR-0379. Add the retirement record, attribution and the
-    closed request-index shape (decisions 2, 3, 5, 6), write it as the last step
-    of every promotion (1, 4, 10), admit a retired source through the ordinary
-    open and the retired ledger join (5, 8, 9), add the lost-receipt finding
-    (11), register the promotion conversion with the offline host including the
-    lost-ledger acceptance (12, 13), and amend SPEC 13.5 as accepted (14).
+  depends_on: [WP-956, WP-965]
+  objective: Implement ADR-0379 on catalog V3 only. Add the retirement record and
+    the closed request-index shape on attribution 36 of catalog V3 revision 3
+    (decisions 2, 3, 5, 6), write it as the last step of every V3 promotion (1,
+    4, 10), admit a retired source through the ordinary open and the retired
+    ledger join (5, 8, 9), add the lost-receipt finding (11), provide the
+    reconciliation and retirement steps that ADR-0384's conversion (WP-976)
+    registers, including the lost-ledger acceptance (12, 13), and amend SPEC
+    13.5 as accepted (14). A promoted catalog V2 node keeps today's behaviour.
   requirements: [REP-005, REC-001, REC-004, STO-012, MIG-021, MIG-022]
   required_adrs: [ADR-0379, ADR-0325]
   allowed_paths:
@@ -36700,7 +36702,7 @@ work_packages:
   - Retirement receipt transaction at the end of reconcile_committed_promotion, with crash recovery.
   - Ordinary source open by request-index lookup, and the retired ledger join at start and maintenance reopen.
   - Lost-receipt health component, RDB-LOG-0307, and the audited acknowledgement command and record.
-  - Promotion conversion registered with the offline conversion host, with the lost-ledger acceptance.
+  - Pre-cut reconciliation and post-cut retirement steps for ADR-0384's conversion, with the lost-ledger acceptance; nothing written on catalog V2.
   - Extended AuditByRequest inspection and lifecycle reciprocity accepting exactly one matching retirement.
   - Real-daemon and process-crash tests for every ADR-0379 obligation, and compatibility fixtures.
   - SPEC 13.5 amendment, handbook pages for promotion, upgrade, and the breaking changes, release notes.
@@ -36799,7 +36801,7 @@ work_packages:
   - SagaCompensationAuthority, authorize_saga_compensation, and the post-evaluation twin.
   - Cancel without rebinding, resume during compensation, and the no-handler park with its RED test.
   - AbandonSaga on the administration gRPC surface and CLI, audited.
-  - Offline saga conversion covering rows, the saga log, and journal saga frames, registered second on the riffdb storage convert host of WP-956.
+  - Offline saga conversion covering rows, the saga log, and journal saga frames, registered on the riffdbd --convert-storage host of WP-956, folding journal saga frames and the saga log during preparation before the journal is removed.
   - Capability immutability test, SPEC.md requirement WF-015, handbook and release-note entries.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-954
@@ -36863,11 +36865,14 @@ work_packages:
   name: Offline conversion host for format-writer advances
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0379 decision 12's host. Add the stopped-node
-    riffdb storage convert command that loads the server configuration, takes
-    the exclusive maintenance owner, runs registered idempotent conversions in a
-    fixed order, and advances the format writer from 2 to 3 once. Shared
-    prerequisite of WP-952 and of the saga-row conversion of ADR-0381.
+  objective: Implement ADR-0379 decision 12's host as riffdbd --convert-storage
+    <ALIAS> [start args], reusing the daemon's configuration resolution and
+    validation inputs under the same exclusive maintenance owner and lock. It
+    decides every refusal before any marker change, runs registered idempotent
+    conversions with preparation (recovery, stub hydration, journal removal)
+    before the marker step and commits after it, and on main advances epoch-2
+    stores from writer 2 to 3 for the saga-row conversion of ADR-0381. Shared
+    prerequisite of WP-952, WP-954 and ADR-0384's conversion.
   requirements: [REC-001, REC-004, STO-012]
   required_adrs: [ADR-0379]
   allowed_paths:
@@ -36881,9 +36886,9 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - riffdb storage convert through the operation registry, with its conversion registry and fixed order.
+  - riffdbd --convert-storage with its conversion registry, fixed order, and preparation before the marker step.
   - Validation inputs built from server.toml as the daemon builds them, under the exclusive maintenance owner.
-  - Format writer 3 with the OfflineInPlace release edge and the typed preflight refusal naming the command.
+  - Format writer 3 for the saga-row conversion, with refusals decided before any marker change and a refused store left byte-identical.
   - Process-crash tests of the host around each conversion and the marker advance; handbook and release notes.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-956
@@ -36891,16 +36896,18 @@ work_packages:
   - ./scripts/check-generated
   - ./scripts/check-version-topology
   - ./scripts/ci-all
-  exit_gate: A writer-2 store is refused by the writer-3 daemon with the typed
-    refusal, converted by one run of the command with no registered conversion
-    failing, and then opens; a crash at any point leaves it convertible or converted.
+  exit_gate: A writer-2 store is converted by one run of the host with no
+    registered conversion failing and then opens; a refused run changes no byte;
+    a crash at any point leaves it convertible or converted and openable by the
+    earlier binary until the marker step.
   standing_design_tests:
-    interface_safety: The command cannot run against a live store, skip a
-      conversion, or advance the writer before every conversion succeeded.
+    interface_safety: The host cannot run against a live store, skip a
+      conversion, change the marker before every conversion has prepared, or
+      commit a conversion before the marker step.
     scale: One pass per registered conversion, each bounded by its own record.
   human_review_triggers:
   - The host runs with the daemon's lock held or without the exclusive maintenance owner.
-  - The format writer advances before every registered conversion succeeded.
+  - The marker changes before every registered conversion has prepared, after a refusal, or after a conversion commit; or a journal file is removed before every stub is hydrated.
   - A conversion is not idempotent across a process crash.
   - The running server gains a reader for the previous format.
 - id: WP-957
@@ -37278,8 +37285,8 @@ work_packages:
 - id: WP-965
   name: Catalog V3 single-node store paths and the V3 test leg
   tier: guarantee
-  depends_on: [WP-952]
-  objective: Implement ADR-0384 decisions 2, 3 and 6 for one node, behind the fixture selector while production still creates catalog V2. A Fresh V3 store bootstraps its first capability, commits, serves composite views and consumers, exports, scrubs with authority withdrawal, backs up, reopens and clones a migration stage; every generic Audit reader accepts the catalog facts; the V3 recipe has the crash-edge hooks of the V2 recipe and a concurrent losing initialisation. Adds the V3 test leg with its shrinking pending list. Catalog revision-3 vectors are frozen only after WP-952 adds its attribution.
+  depends_on: []
+  objective: Implement ADR-0384 decisions 2, 3 and 6 for one node, behind the V3 leg configuration while production still creates catalog V2. A Fresh V3 store bootstraps its first capability, commits, serves composite views and consumers, exports, scrubs with authority withdrawal, backs up, reopens and clones a migration stage; every generic Audit reader accepts the catalog facts; the V3 recipe has the crash-edge hooks of the V2 recipe and a concurrent losing initialisation. Catalog V3 revision 3 gains attribution 36 (PromotionRetirement) and is frozen. Adds the V3 test leg with its witness and frozen pending baseline.
   requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37298,8 +37305,8 @@ work_packages:
   - Capability bootstrap premise that admits exactly the catalog-origin fact, and every generic Audit reader reading origin, inheritance and completion facts as catalog facts.
   - Admission check, scrub withdrawal and stage clone selected through the catalog dispatch owner.
   - Crash-edge hooks and a concurrent-winner path on the Fresh V3 recipe.
-  - The test-fixtures-only creation selector, the V3 nextest leg in ci-all including real-daemon targets, the pending list and scripts/check-catalog-v3-leg, and a workspace-policy check that release riffdbd excludes test-fixtures.
-  - Every single-node test removed from the pending list; frozen vectors for catalog revision 3 and its generator entries.
+  - The riffdb_catalog_v3_leg build configuration under test-fixtures, the V3 nextest leg in ci-all in its own target directory, the version-output witness, the pending list with its frozen baseline, scripts/check-catalog-v3-leg, and the cargo tree default-feature check for riffdb-server and riffdb-cli.
+  - Every single-node test removed from the pending list; frozen vectors for catalog revision 3 with attribution 36 and its generator entries.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-965
   - ./scripts/check-catalog-v3-leg
@@ -37308,19 +37315,19 @@ work_packages:
   - ./scripts/ci-all
   exit_gate: Both legs are green, the pending list holds no single-node test, and production creation is unchanged.
   standing_design_tests:
-    interface_safety: No surface selects a catalog; the selector exists only under test-fixtures and is absent from release binaries.
+    interface_safety: No surface selects a catalog; the leg configuration exists only under test-fixtures and is absent from release binaries.
     scale: No per-catalog state is added to the running paths; the V3 leg runs the existing suites.
   human_review_triggers:
   - A running path compares against a catalog V2 constant instead of the dispatch owner.
   - The capability bootstrap premise admits any audit row other than the exact origin fact.
   - Production store creation changes in this package.
-  - A test is added to the pending list rather than removed from it.
+  - A test is added to the pending list or its baseline changes after WP-965.
 
 - id: WP-966
   name: Catalog V3 replication, fence and demotion
   tier: guarantee
   depends_on: [WP-965]
-  objective: Implement ADR-0384 decisions 3 and 4 behind the fixture selector. Registration, bootstrap transfer, stream, follower restart, primary fence and demotion work between catalog V3 nodes with revision-2 records; the catalog-version negotiation is not yet removed. Removes every replication test from the V3 pending list.
+  objective: Implement ADR-0384 decisions 3 and 4 behind the V3 leg configuration. Registration, bootstrap transfer, stream, follower restart, primary fence and demotion work between catalog V3 nodes with revision-2 records; the catalog-version negotiation is not yet removed. Removes every replication test from the V3 pending list.
   requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37359,7 +37366,7 @@ work_packages:
   name: Catalog V3 restore, inheritance fact, archive and cross-incarnation reopen
   tier: guarantee
   depends_on: [WP-965]
-  objective: Implement ADR-0384 decision 5 for restore, behind the fixture selector. The restore anchor writes the inheritance fact and Active admission revision 2; cold-origin validation follows origin and inheritance facts across incarnations; archive and point-in-time recovery accept V3. Removes every restore and archive test from the V3 pending list.
+  objective: Implement ADR-0384 decision 5 for restore, behind the V3 leg configuration. The restore anchor writes the inheritance fact and Active admission revision 2; cold-origin validation follows origin and inheritance facts across incarnations; archive and point-in-time recovery accept V3. Removes every restore and archive test from the V3 pending list.
   requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37398,7 +37405,7 @@ work_packages:
   name: Catalog V3 promotion with inheritance and retirement
   tier: guarantee
   depends_on: [WP-966, WP-967, WP-952]
-  objective: Implement ADR-0384 decision 5 for promotion, behind the fixture selector. Promotion writes revision-2 records, the four-item sequence of ADR-0326 decision 15 and the ADR-0379 retirement on a V3 lineage, and the promoted node is a full primary. Empties the V3 pending list.
+  objective: Implement ADR-0384 decision 5 for promotion, behind the V3 leg configuration. Promotion writes revision-2 records, the four-item sequence of ADR-0326 decision 15 and the ADR-0379 retirement on a V3 lineage, and the promoted node is a full primary. Empties the V3 pending list.
   requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37434,10 +37441,10 @@ work_packages:
   - A promotion is reported complete before its retirement on V3.
 
 - id: WP-969
-  name: Conversion intake, typed refusals, predecessor validation and dry run
+  name: Conversion intake, typed refusals, journal hydration and predecessor validation
   tier: guarantee
-  depends_on: [WP-956, WP-965]
-  objective: "Implement ADR-0384 decisions 7 to 9 and steps (i) to (iii) of decision 10 in the stopped-node conversion host. First probe the unverified premises of decisions 7 and 8: that the host reads a store written by the v0.2.5 binary correctly, whether any store reaching v0.2.5 is catalog V1, and where an archive's shipped frontier is read; stop and report if the first or third fails. If a store reaching v0.2.5 can be catalog V1, the package also converts epoch-1 catalog V1 stores under ADR-0384 decision 7's gate, with a V1 fixture written by v0.2.5. Then the read-only refusals, V2 journal recovery confined to the host, the re-based in-place predecessor validation for epoch-1 and epoch-2 catalog V2 stores, and the dry run. No conversion commit and no marker change."
+  depends_on: [WP-956, WP-965, WP-954]
+  objective: "Implement ADR-0384 decisions 7 to 9 and steps (i) to (iii) of decision 10 in the stopped-node conversion host. First probe the unverified premises of decisions 7 and 8: that the host reads a store written by the v0.2.5 binary correctly, whether any store reaching v0.2.5 is catalog V1, and where an archive's shipped frontier is read; stop and report if the first or third fails. If a store reaching v0.2.5 can be catalog V1, the package also converts epoch-1 catalog V1 stores under ADR-0384 decision 7's gate, with a V1 fixture written by v0.2.5. Then the pinned earlier binaries, the read-only refusals, step (ii) (host-only V2 recovery, stub hydration and verification, journal and locator removal in fixed order, directory fsync, a process cut at each sub-step), the re-based predecessor validation including the promotion receipt join, and a first dry run with a read-only resolver and space estimate. No conversion commit and no marker change."
   requirements: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37455,28 +37462,31 @@ work_packages:
   deliverables:
   - Probe report for the three premises, recorded in the inventory page.
   - Fixtures written by the v0.2.5 binary and by the previous main build, pruned and unpruned, promoted, with retired and live followers, fenced, follower, with an online migration in flight and with an unshipped archive tail.
-  - Each typed refusal of decision 8 with its remedy, before any byte changes.
+  - fixtures/compatibility/previous-binaries-v1.json pinning v0.2.5 (9aff4ad80) and the previous main commit, and scripts/build-previous-binaries.
+  - Each typed refusal of decision 8 with its remedy, before any marker or byte changes.
+  - Step (ii) with process cuts at each sub-step, each state opened by both pinned binaries and completed by a rerun.
   - Host-only catalog V2 recovery and predecessor validation re-based on the store under exclusive custody.
-  - The dry run with a byte-equality check of the data directory.
+  - A first dry run over intake and validation with a read-only resolver, the space estimate and a byte-equality check.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-969
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: Every ineligible fixture is refused typed with nothing changed, and every eligible fixture passes validation and a byte-identical dry run.
+  exit_gate: Every ineligible fixture is refused typed with nothing changed, and every eligible fixture is hydrated with history byte-identical, journal-free, still opened by both pinned binaries, and validated.
   standing_design_tests:
     interface_safety: The host cannot convert a running, fenced, attached or migrating store; the dry run cannot mutate.
     scale: Validation streams; refusals read bounded state.
   human_review_triggers:
   - A refusal path changes a byte of the refused store.
   - Catalog V2 recovery or validation code becomes reachable from the running server.
+  - A journal file is removed before every stub is hydrated and verified.
   - A premise probe fails.
 
 - id: WP-970
   name: Switch production to catalog V3 and refuse uncut stores
   tier: guarantee
   depends_on: [WP-966, WP-967, WP-968, WP-977]
-  objective: Implement ADR-0384 decisions 1, 2, 4, 13 and 15 in the running server. Production creates Fresh V3 stores at epoch 2, writer 4, minimum reader 4; the daemon opens a store only on current marker, catalog V3 and FreshV3 origin or V2ToV3 with the completion fact, and refuses epoch-1, writer-1-to-3, catalog V2 and incomplete stores, V2 backups and V2 archive destinations with the typed refusals; a non-V3 peer is refused and the negotiation is removed; upgrade-check and cargo riffdb upgrade report the conversion; the test selector, pending list and V3 leg are deleted because V3 is the default.
+  objective: Implement ADR-0384 decisions 1, 2, 4, 13 and 15 in the running server. Production creates Fresh V3 stores at epoch 2, writer 4, minimum reader 4; the daemon decides before any marker advance, opens a store only on the marker pair, catalog V3 and FreshV3 origin or V2ToV3 with the completion fact, and refuses epoch-1, catalog V2 (at any writer) and incomplete stores, V2 backups and V2 archive destinations with the typed refusals; every store and backup carries the v1 fence marker; a non-V3 peer is refused and the negotiation is removed; upgrade-check and cargo riffdb upgrade report the conversion; the leg configuration, pending list and V3 leg are deleted because V3 is the default, and scripts/check-catalog-v3-leg then proves the default leg creates only catalog V3 stores.
   requirements: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37496,8 +37506,8 @@ work_packages:
   - Completion-keyed open and the typed refusals for every uncut, incomplete or V2-backup case.
   - Removal of the catalog-version negotiation and the follower catalog field handling.
   - upgrade-check and cargo riffdb upgrade reporting the conversion as the only action.
-  - Tests that v0.2.5 and the previous main binary refuse a converted store, a Fresh V3 store and their backups.
-  - Simulator, testkit and every harness on V3; selector, pending list and V3 leg removed.
+  - Tests that the pinned v0.2.5 and previous main binaries refuse a converted store, a Fresh V3 store and their backups without offering an upgrade, and that a converted store starts and commits.
+  - Simulator, testkit and every harness on V3; leg configuration, pending list and V3 leg removed; the leg script kept as the default-leg V3 witness.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-970
   - ./scripts/check-adr-obligations
@@ -37511,7 +37521,7 @@ work_packages:
   human_review_triggers:
   - A running server opens or replicates a catalog V2 store or restores a V2 backup.
   - A typed refusal changes a byte of the refused store.
-  - The open decision is keyed on the marker alone.
+  - The open decision is keyed on the marker alone, or follows a marker advance.
 - id: WP-971
   name: Multi-node endurance orchestration, fault injection, manifest, and receipt validator
   tier: guarantee
@@ -37749,10 +37759,10 @@ work_packages:
   - A run is repeated after a failure without a recorded cause and decision.
   - Evidence would disclose a machine address, name, account, or credential.
 - id: WP-976
-  name: Conversion marker floor, conversions on epoch 1 and the cut transaction
+  name: Conversion markers, conversions, the cut and the post-cut retirement
   tier: guarantee
-  depends_on: [WP-969, WP-952, WP-954]
-  objective: "Implement ADR-0384 decisions 10 (iv) to (vi), 11 and 14. Probe first that no post-cut reader (outcome lookup, export, consumers, point-in-time recovery) needs a pre-cut history row and whether full V3 validation accepts rows below the anchor; stop and report if the first fails. Then the marker floor raise before any conversion commit (v2 marker at epoch 2, writer 4, minimum reader 4, and the v1 marker replaced on epoch-1 stores), the ADR-0379 and ADR-0381 conversions accepting epoch-1 stores, the one cut commit with the V2ToV3 fact and removal of validated Retired registrations, the checkpoint at the tail, the post-cut V3 validation and the rerun logic."
+  depends_on: [WP-969, WP-952]
+  objective: "Implement ADR-0384 decisions 10 (iv) to (vi), 11 and 14. Probe first that no post-cut reader (outcome lookup, export, consumers, point-in-time recovery) needs a pre-cut history row and whether full V3 validation accepts rows below the anchor; stop and report if the first fails. Then the marker steps after every preparation and before any conversion commit (v1 fence marker first, then the v2 marker at epoch 2, writer 4, minimum reader 4), marker restore on failure before the first commit, the saga-row conversion on epoch-1 stores, the one cut commit with the V2ToV3 fact and removal of validated Retired registrations, the post-cut promotion retirement under attribution 36, validation at and above the anchor, the rerun over every intermediate inventory, and the complete dry run."
   requirements: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37769,21 +37779,21 @@ work_packages:
   - scripts/**
   deliverables:
   - Probe report for the two premises, recorded in the inventory page.
-  - The ordered marker floor raise with process-cut tests at each file edge.
-  - Promotion-retirement and saga-row conversions on epoch-1 stores.
-  - The cut transaction and its frozen V2ToV3 vector.
-  - Process cuts at every edge from the floor raise to the post-cut validation, each refused by the release daemon, v0.2.5 and the previous main binary, and completed by a rerun.
+  - The ordered marker steps, the v1 fence marker vector, and marker restore before the first commit, with process cuts at each file edge.
+  - The saga-row conversion on epoch-1 stores, the cut transaction with its frozen V2ToV3 vector, and the post-cut retirement deriving the control row from the cut fact.
+  - Process cuts at every edge from the first marker write to the post-cut validation, each refused by both pinned binaries and completed by a rerun.
+  - The dry run extended to stage the cut and the retirement.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-976
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: Every eligible fixture is cut with all data kept, and a crash at any edge leaves a store every binary refuses and a rerun completes.
+  exit_gate: Every eligible fixture is cut and retired with all data kept and passes the host's validation, and a crash at any edge leaves a store both pinned binaries refuse and a rerun completes.
   standing_design_tests:
     interface_safety: No flag removes a registration; only validated Retired policies are removed.
     scale: One fixed-size commit after a streaming validation.
   human_review_triggers:
-  - A conversion commit precedes the marker floor raise.
+  - A conversion commit precedes the marker steps, or a retirement is written on catalog V2.
   - The cut drops or rewrites an authoritative row, audit fact, consumer checkpoint or outbox row.
   - A post-cut reader is found to need a pre-cut history row.
 
@@ -37791,7 +37801,7 @@ work_packages:
   name: Below-anchor deletion owner and the catalog-cut completion fact
   tier: guarantee
   depends_on: [WP-976]
-  objective: Implement ADR-0384 decisions 10 (vii) and (viii), 12 and the completion fact of decision 13. A new owner, separate from source reclamation and gated on clean recovery, a checkpoint at the tail and a replay floor at or past the cut, deletes history rows below the anchor, rewrites commit stubs into pre-cut frames as ordinary rows, lets the extent owner reclaim the pre-cut extents and verifies none remains; then full V3 validation and the completion fact.
+  objective: Implement ADR-0384 decisions 10 (vii) and (viii), the deletion of decision 12 and the completion fact of decision 13. A new owner, separate from source reclamation and run only when no journal file exists, deletes history rows below the anchor in bounded resumable steps and verifies that none, no stub and no journal file remains; then validation at and above the anchor and the completion fact.
   requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37807,9 +37817,8 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - The deletion owner with bounded, resumable steps and its preconditions.
-  - Commit stub rewrite with byte equality of every resolved segment.
-  - Verification that no catalog V2 history row, stub or extent frame remains.
+  - The deletion owner with bounded, resumable steps and its precondition.
+  - Verification that no catalog V2 history row, stub or journal file remains.
   - The completion fact record with frozen vectors and schema bounds.
   - Process cuts during deletion and before the completion fact.
   acceptance_commands:
@@ -37817,13 +37826,13 @@ work_packages:
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: A converted Standard-profile and Hardened-profile store retains no catalog V2 row or frame, keeps every commit byte-identical, and carries the completion fact.
+  exit_gate: A converted Standard-profile and Hardened-profile store retains no catalog V2 history row, stub or journal file, keeps every kept row byte-identical, and carries the completion fact.
   standing_design_tests:
     interface_safety: The owner runs only inside the conversion host and deletes nothing at or above the cut anchor.
-    scale: Deletion and rewrite are bounded per step and resumable.
+    scale: Deletion is bounded per step and resumable.
   human_review_triggers:
   - The completion fact is written before verification.
-  - A resolved commit segment changes.
+  - A kept row changes.
   - The owner deletes at or above the anchor.
 
 - id: WP-978

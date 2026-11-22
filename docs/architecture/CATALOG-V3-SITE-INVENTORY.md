@@ -234,21 +234,22 @@ first ADR-0384 draft. All rows are **R**; the open questions are listed after.
 | `durable_format.rs` at v0.2.5 and now | both use redb layout 1; current readable lists cover every version v0.2.5 writes | in-place conversion of an epoch-1 store is plausible |
 | `durable_format.rs` (working tree, WP-952) | main moves to writer 3, minimum reader 3 | the converted and fresh V3 identity is writer 4, minimum reader 4 |
 | `durable_format.rs` `EPOCH_ONE_ONLINE_UPGRADE_EDGE`, `preflight_marker_for_manifest` | an older epoch is routed to the online loopback upgrade | edge retired; a main binary refuses a minimum reader above its own |
-| v0.2.5 `format_preflight.rs` | a database without a v1 marker is treated as a pre-manifest writer-0 store and offered an offline in-place upgrade; a v1 marker naming another epoch is refused | the conversion replaces the v1 marker, never deletes it |
+| v0.2.5 `format_preflight.rs` | a database without a v1 marker is treated as a pre-manifest writer-0 store and offered an offline in-place upgrade; a v1 marker naming another epoch is refused | every 0.3.0 store and backup carries a v1 fence marker naming epoch 2, written before the v2 marker |
 | `changelog_source_control_retention.rs` `floor_with` | reclamation deletes only from minimum resume upward | a separate below-anchor deletion owner |
 | `changelog_v3_journal.rs`, both recovery paths | a recorded frame catalog must equal the lineage's, else `CorruptData` | V2 recovery to a checkpoint at the tail before the cut; marker floor raised before any conversion commit |
-| `history_stub.rs` | Standard-profile `COMMITS` and `HISTORY` rows may be stubs into retained extents; segment resolution ignores the frame catalog, receipt resolution uses the recorded one | pre-cut commit stubs are rewritten as ordinary rows so pre-cut extents can be reclaimed |
+| `history_stub.rs` | Standard-profile `COMMITS` and `HISTORY` rows may be stubs into retained extents; segment resolution ignores the frame catalog, receipt resolution uses the recorded one | step (ii) hydrates every stub, verifies none remains, then removes the journal files and locator snapshot; a second review probe showed removal without hydration loses history silently |
 | `administration.rs` `published_reactive_module_sequence` | decodes every Audit row as an administration record; anything else is `CorruptData` | generic Audit readers join WP-965 |
 | v0.2.5 `cli.rs`, `RetireFollower` | an audited follower retirement already exists | the conversion removes only validated Retired registrations |
 | v0.2.5 tree | no online contract migration exists | the migration-in-flight refusal applies to main-built stores |
 | `changelog_v3/receipt.rs` | no `PromotionRetirement` attribution yet | catalog revision-3 vectors freeze after WP-952 |
-| 75 files call `initialize_database`; 17 targets spawn `riffdbd` | nothing runs the suites on V3 | the fixture selector and the V3 test leg |
+| 75 files call `initialize_database`; 17 targets spawn `riffdbd`; 29 harness sites call `env_clear()` | an environment selector would be lost by spawned daemons | the V3 leg is a build configuration with a version-output witness |
+| `format_preflight.rs` | both markers present is `AmbiguousInventory` | the preflight accepts exactly the v1 fence plus current v2 pair |
+| `changelog_v3/frame.rs` `validate_receipt_shape` | attribution must not exceed the catalog's source count (V2 34, V3 35) | promotion retirement is V3-only, written after the cut |
+| `history_stub.rs` | an unregistered stub read returns `Unavailable` | the dry run registers a read-only resolver |
 
 Open, carried as unverified premises in ADR-0384: that current code reads a
 v0.2.5 store's bytes correctly; whether any store reaching v0.2.5 is catalog V1;
 where an archive's shipped frontier is read; that a dry run leaves redb files
-byte-identical; whether full V3 validation accepts rows below the anchor; that
-no post-cut reader needs a pre-cut history row; how the extent scanner and
-physical scrub treat V2-bound frames (moot once decision 12 runs, but relevant
-between the cut and deletion); how the release preflight treats a directory
-holding both markers.
+byte-identical; that no post-cut reader needs a pre-cut history row; whether
+v0.2.5's v1 marker decoder accepts an epoch-2 identity before refusing it. The
+extent-scanner question is moot: no journal file survives step (ii).
