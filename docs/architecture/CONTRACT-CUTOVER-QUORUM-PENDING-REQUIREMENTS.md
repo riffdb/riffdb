@@ -155,11 +155,13 @@ Each passage is installed verbatim by step 3 of the mechanics above.
 **(a) `MIG-022`.** Replace the sentence beginning `Final `CuttingOver` MUST
 park incoming requests` and ending `release parked requests into `v2`.` with:
 
-Final `CuttingOver` MUST hold writes while reads continue on `v1`, propose one
-`ContractMigrationCutover`, and swap the generation only after the followers
-required by `MIG-023` have durably prepared it; a proposal that is not
-prepared in time MUST be withdrawn with every stage retained and proposed
-again.
+Final `CuttingOver` MUST hold writes while reads continue on `v1`, behind the
+bounded `CutoverHoldGate` (at most 4,096 waiters, the park ceiling before
+retryable `StorageUnavailable`), propose one `ContractMigrationCutover`, and
+swap the generation only after the followers required by `MIG-023` have
+durably prepared it; a proposal that is not prepared in time MUST be withdrawn
+with every stage retained and proposed again; and the primary MUST release
+parked requests into the generation that survives.
 
 **(b) `MIG-023`.** Replace the whole requirement with:
 
@@ -174,40 +176,53 @@ predecessor tail P only when enough followers are ready; a caught-up follower
 MUST trial-apply it and durably write a prepared marker before reporting it
 prepared, and a marker is not an acknowledgement. The cutover is held when,
 in every counting set, the lesser of K + 1 and the set's size have prepared or
-applied it, each reporting under the primary's epoch; K is the acknowledgement
+applied it, each reporting under the primary's epoch; a node at the cutover
+that becomes primary knows it is held once the lesser of K and the set's size
+have prepared or applied it under its own epoch; K is the acknowledgement
 count of the primary's epoch, and the counting sets are, under an ADR-0387
 control plane, each voter configuration in effect without the primary and
 excluding learners, and otherwise the registered followers. The primary MUST
-activate the cutover only once it is held, and then notify its followers; a prepared follower
-MUST commit the cutover from its marker on that notice only while its
-persisted vote maps to the marker's epoch, and otherwise only as a frame
-streamed by a later designee. A node MUST NOT answer an application request
-under the successor before it knows the cutover is held. A proposal not held by its
-deadline MUST be withdrawn by a replicated record committed as the primary's
-next transaction, every stage MUST be kept, and a follower MUST delete its
-marker when it applies any transaction after P other than the cutover. Under
-local acknowledgement or without replication the cutover is held at once.
+activate the cutover only once it is held, and then notify its followers; a
+prepared follower MUST commit the cutover from its marker on that notice only
+while its persisted vote maps to the marker's epoch, and otherwise only in its
+own drain as designee (`REP-005`) or as a frame streamed by a later designee.
+A node MUST NOT answer an application request under the successor before it
+knows the cutover is held. A proposal not held by its deadline, or refused,
+paused or aborted, MUST, while its primary still admits under the proposing
+epoch, be withdrawn by a replicated record committed before the receipt
+leaves the proposed phase and before parked requests are released (on the
+live path, the primary's next transaction after P); a designation that ends
+that primary's admission ends the attempt without withdrawal. Every stage MUST
+be kept, and a follower MUST delete its marker when it applies any transaction
+after P other than the cutover. Under local acknowledgement or without
+replication the cutover is held at once.
 
 **(c) `REP-005`, as ADR-0387 replaces it.** Append:
 
 A node whose store contains a contract cutover it does not know to be held
 MUST answer no application request until it learns that the cutover is held.
 Under an ADR-0387 control plane a designee whose frontier report ranks
-prepared for a cutover MUST commit it from its marker before its designation
-is appended, and a node whose store holds a cutover that the designee's
-lineage lacks MUST report `unheld_cutover_abandoned` and MUST NOT serve.
-Without a control plane, a promotion whose target has neither applied nor
-prepared the fenced primary's latest held cutover MUST be refused with
-`HELD_CUTOVER_LOSS_NOT_ACCEPTED` unless the request names that operation as
-accepted loss, and the promotion receipt, audit record and log MUST then
+prepared for a cutover MUST commit it from its marker or, for the proposing
+primary, its proposal sidecar before its designation is appended, and, in a
+quorum epoch, a node whose store holds a cutover still marked prepared (its
+marker, or the proposing primary's `Proposed` or `Activating` receipt) that
+the designee's lineage lacks MUST report `unheld_cutover_abandoned` and MUST
+NOT serve until ADR-0387 decision 10's truncation re-attaches it. Direct
+primary fence evidence is `PrimaryFenceSourceEvidenceV2`, which adds the
+fenced primary's latest held cutover. Without a control plane, a promotion
+whose target has neither applied nor prepared that cutover MUST be refused
+with `HELD_CUTOVER_LOSS_NOT_ACCEPTED` unless the request names that operation
+as accepted loss, and the promotion receipt, audit record and log MUST then
 record the dropped cutover.
 
 **(d) `REP-006`, as ADR-0387 replaces it.** Append:
 
-Activation of a contract cutover is an outcome under this rule.
+Under quorum acknowledgement a contract cutover MUST NOT be activated until it
+is held under `MIG-023`; prepared markers count toward that threshold and are
+not acknowledgements under this rule.
 
 **(e) `REP-010`, as ADR-0384 replaces it.** Append:
 
 A release that changes the replication protocol revision MUST be refused at
 the stream handshake by both sides with a typed outcome until both run it, and
-no contract migration may be in flight across it.
+a contract migration MUST NOT be in flight across it.
