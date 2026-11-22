@@ -393,3 +393,87 @@ fn saga_rejects_accumulated_state_exceeding_64_kib() {
             && d.bound().map(|b| b.resource()) == Some(CompilerBoundResource::ValueBytes)
     }));
 }
+
+/// Returns the single semantic diagnostic of one invalid fixture.
+fn sole_semantic_diagnostic(source: &str) -> riffdb_contract_compiler::CompilerDiagnostic {
+    let error = validate_contract_source(source).expect_err("fixture is refused");
+    let diagnostics = error.semantic().expect("semantic diagnostics").as_slice();
+    assert_eq!(diagnostics.len(), 1, "exactly one refusal: {diagnostics:?}");
+    diagnostics[0].clone()
+}
+
+fn spanned(source: &str, span: riffdb_contract_syntax::Span) -> &str {
+    &source[span.start() as usize..span.end() as usize]
+}
+
+// A command that shares a saga's name could never be invoked by name: the
+// server dispatches that name as the saga, and a client classifying the
+// submission could not tell which one it names. The compiler refuses the
+// later declaration, pointing at the earlier (ADR-0382 decision 8).
+// req: DRV-001, WF-002
+#[test]
+fn a_command_sharing_a_saga_name_is_refused() {
+    let source = include_str!(
+        "../../../fixtures/workflows/compiler/invalid/saga_dispatch_command_shares_saga_name.riff"
+    );
+    let diagnostic = sole_semantic_diagnostic(source);
+    assert_eq!(diagnostic.code(), CompilerDiagnosticCode::DuplicateName);
+    assert_eq!(
+        diagnostic.cause(),
+        Some(CompilerDiagnosticCause::CommandSharesSagaName)
+    );
+    let primary = diagnostic.primary_span();
+    let related = diagnostic.related_span().expect("the other declaration");
+    assert_eq!(spanned(source, primary), "CheckoutOrder");
+    assert_eq!(spanned(source, related), "CheckoutOrder");
+    assert!(
+        source[..primary.start() as usize].ends_with("saga "),
+        "the later declaration, the saga, is the primary span"
+    );
+    assert!(source[..related.start() as usize].ends_with("command "));
+    assert!(compile_contract_source(source).is_err());
+}
+
+// The server reads an input named `__saga_op` as a saga operation selector
+// and dispatches a `__saga_` name as a kernel saga operation, so neither may
+// name a contract input or command (ADR-0382 decision 8).
+// req: DRV-001, WF-002
+#[test]
+fn a_reserved_saga_dispatch_name_is_refused_as_an_input_or_command_name() {
+    for (fixture, source, reserved) in [
+        (
+            "reserved_saga_operation_input",
+            include_str!(
+                "../../../fixtures/workflows/compiler/invalid/saga_dispatch_reserved_saga_operation_input.riff"
+            ),
+            "__saga_op",
+        ),
+        (
+            "reserved_saga_command_prefix",
+            include_str!(
+                "../../../fixtures/workflows/compiler/invalid/saga_dispatch_reserved_saga_command_prefix.riff"
+            ),
+            "__saga_refund",
+        ),
+    ] {
+        let diagnostic = sole_semantic_diagnostic(source);
+        assert_eq!(
+            diagnostic.code(),
+            CompilerDiagnosticCode::DuplicateName,
+            "{fixture}"
+        );
+        assert_eq!(
+            diagnostic.cause(),
+            Some(CompilerDiagnosticCause::ReservedSagaDispatchName),
+            "{fixture}"
+        );
+        assert_eq!(
+            spanned(source, diagnostic.primary_span()),
+            reserved,
+            "{fixture}"
+        );
+        assert_eq!(diagnostic.related_span(), None, "{fixture}");
+    }
+    // The same contract without the reserved names compiles.
+    validate_contract_source(VALID_CHECKOUT_SAGA_CONTRACT).expect("source validates");
+}

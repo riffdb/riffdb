@@ -36,6 +36,13 @@ command, and indexes belong to their owning entity. A duplicate diagnostic
 identifies the current declaration and includes the related span of the first
 declaration.
 
+Commands and sagas share one name space, because the server dispatches a
+submission that names a saga as that saga: a command and a saga with the same
+name are refused as `RDB-C002`, pointing at the later declaration. The server
+also dispatches a `__saga_`-prefixed operation name and an input named
+`__saga_op` as a saga operation, so a command named with the `__saga_` prefix
+and any command or saga input named `__saga_op` are refused as `RDB-C002` too.
+
 Each `set` assignment needs initialization, a narrow same-field arithmetic
 update, an explicit `checked_by <RequirementName>` association placed **after**
 the assigned expression (`set binding.field = <expr> checked_by <RequirementName>`),

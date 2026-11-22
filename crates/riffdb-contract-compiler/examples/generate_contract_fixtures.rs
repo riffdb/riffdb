@@ -3590,6 +3590,35 @@ fn diagnostic_snapshots() -> Result<String, Box<dyn Error>> {
         render_compilation_error(&mut output, &error)?;
     }
 
+    // ADR-0382 decision 8: no contract name collides with the server's saga
+    // dispatch, so every client classifies a submission as the server does.
+    for (name, source) in [
+        (
+            "command-shares-saga-name",
+            include_str!(
+                "../../../fixtures/workflows/compiler/invalid/saga_dispatch_command_shares_saga_name.riff"
+            ),
+        ),
+        (
+            "reserved-saga-operation-input",
+            include_str!(
+                "../../../fixtures/workflows/compiler/invalid/saga_dispatch_reserved_saga_operation_input.riff"
+            ),
+        ),
+        (
+            "reserved-saga-command-prefix",
+            include_str!(
+                "../../../fixtures/workflows/compiler/invalid/saga_dispatch_reserved_saga_command_prefix.riff"
+            ),
+        ),
+    ] {
+        let code = CompilerDiagnosticCode::DuplicateName;
+        let error = validate_contract_source(source).expect_err("saga dispatch name fixture");
+        require_semantic_code(name, code, &error)?;
+        writeln!(output, "\n[{name}]")?;
+        render_compilation_error(&mut output, &error)?;
+    }
+
     let syntax = validate_contract_source("not a contract").expect_err("syntax fixture rejects");
     writeln!(output, "\n[syntax]")?;
     render_compilation_error(&mut output, &syntax)?;

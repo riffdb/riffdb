@@ -186,6 +186,14 @@ pub enum CompilerDiagnosticCause {
     SagaPartitionFieldInvalid,
     /// A saga expression references a step outcome field not guaranteed by strict dominance.
     SagaNonDominatingStepReference,
+    /// A command and a saga share one name. The server dispatches a submission
+    /// naming a saga as that saga, so the command could never be invoked by
+    /// name and a client could not tell which one a submission names.
+    CommandSharesSagaName,
+    /// A command or saga input is named `__saga_op`, or a command name begins
+    /// with `__saga_`. Both are reserved: the server dispatches a submission
+    /// carrying either as a kernel saga operation.
+    ReservedSagaDispatchName,
 }
 
 impl CompilerDiagnosticCause {
@@ -277,6 +285,12 @@ impl CompilerDiagnosticCause {
             }
             Self::SagaNonDominatingStepReference => {
                 "a saga step may only reference outcome fields from strictly dominating predecessor steps whose reaching branches all produce that field"
+            }
+            Self::CommandSharesSagaName => {
+                "a command and a saga may not share a name, because the server dispatches that name as the saga"
+            }
+            Self::ReservedSagaDispatchName => {
+                "the `__saga_op` input name and the `__saga_` command-name prefix are reserved for saga dispatch"
             }
         }
     }

@@ -778,6 +778,33 @@ diagnostic.0.primary=1976..2011
 diagnostic.0.related=none
 diagnostic.0.help=write one declared non-key field through a mutable binding
 
+[command-shares-saga-name]
+kind=semantic
+count=1
+diagnostic.0.code=RDB-C002
+diagnostic.0.message=a name is declared more than once in this namespace
+diagnostic.0.primary=4081..4094
+diagnostic.0.related=3407..3420
+diagnostic.0.help=rename or remove one declaration in the shared namespace
+
+[reserved-saga-operation-input]
+kind=semantic
+count=1
+diagnostic.0.code=RDB-C002
+diagnostic.0.message=a name is declared more than once in this namespace
+diagnostic.0.primary=3525..3534
+diagnostic.0.related=none
+diagnostic.0.help=rename or remove one declaration in the shared namespace
+
+[reserved-saga-command-prefix]
+kind=semantic
+count=1
+diagnostic.0.code=RDB-C002
+diagnostic.0.message=a name is declared more than once in this namespace
+diagnostic.0.primary=2412..2425
+diagnostic.0.related=none
+diagnostic.0.help=rename or remove one declaration in the shared namespace
+
 [syntax]
 kind=syntax
 count=1

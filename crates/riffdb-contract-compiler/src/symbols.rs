@@ -7,7 +7,7 @@ use riffdb_contract_ir::{
     StableIdNamespaceTag, StableIdentity, StableIdentityRename,
 };
 use riffdb_contract_syntax::ast::{
-    AggregateItem, CommandDeclaration, Declaration, EntityItem, ObjectLiteral,
+    AggregateItem, CommandDeclaration, Contract, Declaration, EntityItem, ObjectLiteral,
 };
 use riffdb_contract_syntax::{ContractDocument, Span, Spanned};
 use riffdb_types::{
@@ -15,7 +15,9 @@ use riffdb_types::{
     EventTypeId, FieldId, IndexId, InvariantId, OutcomeId, ProjectionId,
 };
 
-use crate::diagnostic::{CompilerDiagnostic, CompilerDiagnosticCode, CompilerDiagnostics};
+use crate::diagnostic::{
+    CompilerDiagnostic, CompilerDiagnosticCause, CompilerDiagnosticCode, CompilerDiagnostics,
+};
 
 /// Compiler-private stable-ID side tables for one lineage compilation.
 #[derive(Clone, Debug)]
@@ -142,6 +144,7 @@ fn allocate_symbols(
             Declaration::Saga(saga) => saga_names.insert(&saga.name, &mut diagnostics),
         }
     }
+    refuse_saga_dispatch_collisions(contract, &command_names, &saga_names, &mut diagnostics);
 
     let allocator = StableIdAllocator::new(parent, &renames);
     let entities = allocator.allocate_global::<EntityTypeId>(
@@ -894,6 +897,67 @@ fn validate_unique_spanned_names(
     let mut collector = NameCollector::default();
     for name in names {
         collector.insert(name, diagnostics);
+    }
+}
+
+/// Input field name the server reads as a saga operation selector.
+const RESERVED_SAGA_OPERATION_FIELD: &str = "__saga_op";
+/// Operation-name prefix the server dispatches as a kernel saga operation.
+const RESERVED_SAGA_OPERATION_PREFIX: &str = "__saga_";
+
+/// Refuses every name the server's saga dispatch would claim (ADR-0382
+/// decision 8): a command sharing a saga's name, a command named with the
+/// reserved saga prefix, and an input named as the saga operation selector.
+/// The server and every client then classify a submission identically: a
+/// contract command never carries a saga dispatch name.
+fn refuse_saga_dispatch_collisions(
+    contract: &Contract,
+    command_names: &NameCollector,
+    saga_names: &NameCollector,
+    diagnostics: &mut Vec<CompilerDiagnostic>,
+) {
+    for (name, command_span) in &command_names.names {
+        if let Some(saga_span) = saga_names.names.get(name) {
+            let (primary, related) = if saga_span.start() > command_span.start() {
+                (*saga_span, *command_span)
+            } else {
+                (*command_span, *saga_span)
+            };
+            diagnostics.push(
+                CompilerDiagnostic::new(CompilerDiagnosticCode::DuplicateName, primary)
+                    .with_related_span(related)
+                    .with_cause(CompilerDiagnosticCause::CommandSharesSagaName),
+            );
+        }
+        if name.starts_with(RESERVED_SAGA_OPERATION_PREFIX) {
+            diagnostics.push(
+                CompilerDiagnostic::new(CompilerDiagnosticCode::DuplicateName, *command_span)
+                    .with_cause(CompilerDiagnosticCause::ReservedSagaDispatchName),
+            );
+        }
+    }
+    let reserved_inputs = contract
+        .declarations
+        .iter()
+        .flat_map(
+            |declaration| -> Box<dyn Iterator<Item = &Spanned<String>> + '_> {
+                match &declaration.value {
+                    Declaration::Command(command) => {
+                        Box::new(command.inputs.iter().map(|input| &input.value.field.name))
+                    }
+                    Declaration::Saga(saga) => {
+                        Box::new(saga.inputs.iter().map(|input| &input.value.name))
+                    }
+                    _ => Box::new(std::iter::empty()),
+                }
+            },
+        )
+        .filter(|name| name.value == RESERVED_SAGA_OPERATION_FIELD);
+    for name in reserved_inputs {
+        diagnostics.push(
+            CompilerDiagnostic::new(CompilerDiagnosticCode::DuplicateName, name.span)
+                .with_cause(CompilerDiagnosticCause::ReservedSagaDispatchName),
+        );
     }
 }
 
