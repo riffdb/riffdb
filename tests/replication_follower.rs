@@ -9,6 +9,8 @@ mod stream_audit;
 
 #[path = "replication_follower/administration.rs"]
 mod administration;
+#[path = "replication_follower/auto_failover.rs"]
+mod auto_failover;
 #[path = "replication_follower/columnar_reads.rs"]
 mod columnar_reads;
 #[path = "replication_follower/exact_reads.rs"]

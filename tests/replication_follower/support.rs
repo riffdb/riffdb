@@ -42,10 +42,18 @@ pub(super) struct Fixture {
     root: ScratchDir,
     primary: ReservedPort,
     follower: ReservedPort,
+    /// Further follower daemons, by name, for multi-voter clusters.
+    peers: Vec<(String, ReservedPort)>,
 }
 
 impl Fixture {
     pub(super) fn new() -> Self {
+        Self::with_peers(&[])
+    }
+
+    /// A fixture with the primary, the follower and one further follower
+    /// daemon per name in `peers`, each on its own reserved port.
+    pub(super) fn with_peers(peers: &[&str]) -> Self {
         let root = ScratchDir::new("replication-process").unwrap();
         let reservation_root = root
             .path()
@@ -60,10 +68,20 @@ impl Fixture {
             reserve_non_ephemeral_listener(&reservation_root, Some(primary.port));
         drop(primary_listener);
         drop(follower_listener);
+        let peers = peers
+            .iter()
+            .map(|name| {
+                let (listener, port) =
+                    reserve_non_ephemeral_listener(&reservation_root, Some(primary.port));
+                drop(listener);
+                ((*name).to_owned(), port)
+            })
+            .collect::<Vec<_>>();
         let fixture = Self {
             root,
             primary,
             follower,
+            peers,
         };
         for (name, bytes) in [
             ("capability.keys", CAPABILITY_KEYS),
@@ -85,7 +103,11 @@ impl Fixture {
         ] {
             protected(&fixture.root.path().join(name), bytes);
         }
-        for name in ["primary", "follower"] {
+        let names = ["primary", "follower"]
+            .into_iter()
+            .chain(fixture.peers.iter().map(|(name, _)| name.as_str()))
+            .collect::<Vec<_>>();
+        for name in names {
             fs::create_dir(fixture.root.path().join(format!("{name}-backups"))).unwrap();
             fs::write(fixture.config(name), fixture.document(name)).unwrap();
         }
@@ -110,23 +132,25 @@ impl Fixture {
     pub(super) fn config(&self, name: &str) -> PathBuf {
         self.root.path().join(format!("{name}.toml"))
     }
+    fn port(&self, name: &str) -> u16 {
+        match name {
+            "primary" => self.primary.port,
+            "follower" => self.follower.port,
+            _ => self
+                .peers
+                .iter()
+                .find(|(peer, _)| peer == name)
+                .map(|(_, reserved)| reserved.port)
+                .expect("a node this fixture reserved a port for"),
+        }
+    }
+
     pub(super) fn endpoint(&self, name: &str) -> String {
-        format!(
-            "https://127.0.0.1:{}",
-            if name == "primary" {
-                self.primary.port
-            } else {
-                self.follower.port
-            }
-        )
+        format!("https://127.0.0.1:{}", self.port(name))
     }
     fn document(&self, name: &str) -> String {
         let root = self.root.path();
-        let port = if name == "primary" {
-            self.primary.port
-        } else {
-            self.follower.port
-        };
+        let port = self.port(name);
         format!(
             r#"[server]
 database = {database:?}
@@ -181,8 +205,32 @@ projections_root = {projections:?}
         token: &str,
         endpoint: &str,
     ) {
+        self.configure_source_with_hold(
+            name,
+            lineage,
+            token,
+            endpoint,
+            "01010101010101010101010101010101",
+        );
+    }
+
+    /// Configures node `name` to follow `endpoint` under registered hold
+    /// `hold_hex`, whatever its store holds.
+    pub(super) fn configure_source_with_hold(
+        &self,
+        name: &str,
+        lineage: ChangelogLineageV3,
+        token: &str,
+        endpoint: &str,
+        hold_hex: &str,
+    ) {
         let root = self.root.path();
-        protected(&root.join("replication.token"), token.as_bytes());
+        // Every follower of one cluster authenticates with the same token.
+        let credential = root.join("replication.token");
+        match fs::read(&credential) {
+            Ok(existing) => assert_eq!(existing, token.as_bytes()),
+            Err(_) => protected(&credential, token.as_bytes()),
+        }
         let source = format!(
             r#"
 [server.replication_source]
@@ -194,7 +242,7 @@ database = "default"
 database_id = "{database}"
 history_incarnation = {incarnation}
 leadership_epoch = {epoch}
-hold_id = "01010101010101010101010101010101"
+hold_id = {hold_hex:?}
 "#,
             endpoint = endpoint,
             trust = root.join("ca.crt"),

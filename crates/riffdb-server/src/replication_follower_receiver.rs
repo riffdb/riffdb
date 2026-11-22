@@ -944,10 +944,22 @@ impl FollowerReceiver {
         .await
         .map_err(storage)?;
         let (owner, position) = returned.separate();
+        // Once the election is due the primary is presumed gone, and this
+        // voter stops renewing its acknowledgement: every renewal records a
+        // vote exclusion before it is sent, sent or not, so a voter retrying a
+        // dead primary would refuse every vote, its own included, forever.
+        // It still listens on an unacknowledged tail stream, so a primary
+        // that is only slow is heard again; its first answer moves the
+        // election baseline and renewals resume.
+        let election_due = self
+            .auto_failover
+            .as_ref()
+            .is_some_and(|coord| coord.should_start_election(opened_at.into()));
         let phase = match self.attachment {
             Some(manifest) => ReplicationPhase::Attach {
                 manifest: manifest.encode().map_err(|_| storage(corrupt()))?,
             },
+            None if election_due => ReplicationPhase::Tail,
             None if self.report_pending
                 || self.auto_failover.is_some()
                 || self.lease_duration.is_some() =>
@@ -958,6 +970,8 @@ impl FollowerReceiver {
             }
             None => ReplicationPhase::Tail,
         };
+        // Only an acknowledging open reports the durable position.
+        let reports_position = !matches!(phase, ReplicationPhase::Tail);
         let request = ReplicationRequest {
             database_id: lineage.database_id(),
             history_incarnation: lineage.history_incarnation(),
@@ -1006,7 +1020,7 @@ impl FollowerReceiver {
                 source,
                 opened_at,
                 deadline: open_deadline,
-                claim_pending: self.report_pending,
+                claim_pending: self.report_pending && reports_position,
                 frames: 0,
             }),
             Some(Ok(Err(error))) => Opened::Failed(error),
