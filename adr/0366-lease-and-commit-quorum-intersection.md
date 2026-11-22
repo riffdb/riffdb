@@ -1,7 +1,7 @@
 ---
 adr: "0366"
 title: Lease and Commit Quorum Intersection
-status: accepted
+status: superseded
 tier: guarantee
 date: 2026-11-18
 accepted: 2026-11-20
@@ -9,6 +9,7 @@ acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 requires: [ADR-0337]
 amends: [ADR-0337]
 supersedes: []
+superseded_by: [ADR-0387]
 requirements: [REP-011]
 packages: [WP-948]
 obligations:

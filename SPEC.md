@@ -217,7 +217,7 @@ The POC is successful when it proves all of the following in one end-to-end adve
 | MCP | Stdio and loopback Streamable HTTP; dev capability tokens | Remote Streamable HTTP, OAuth 2.1, tenant and field policy, audit and approval flows |
 | Projections | Filter, count, sum, grouped count/sum from events | Durable projection lifecycle, bounded joins, backfill, operational controls |
 | Branching | Not required | Contract and representative-data branches; semantic replay and diff |
-| Replication | None | OpenRaft-based replication behind an internal facade |
+| Replication | None | Changelog V3 follower replication; an optional OpenRaft control plane for leadership, membership and fencing behind riffdb-replication (ADR-0387); never application data |
 | SQL | None | Read-only SQL exploration is optional and not an MVP gate |
 | Distributed transactions | None | None; explicitly post-MVP |
 
@@ -298,7 +298,7 @@ These decisions are binding for the POC unless changed through an ADR reviewed b
 | Closed application authority | `SAFE-001` through `SAFE-003` separate exact named stable-application operations, explicitly granted ad-hoc agent queries, and raw kernel administration. | Makes reviewed application behavior enforceable instead of relying on SDK convention or table-shaped permissions. |
 | Native MCP | `MCP-001` MCP MUST be an in-repository first-class interface, not a separate integration maintained against internal APIs. | The product is designed for autonomous agents and should expose its semantics directly. |
 | Bounded multi-database process | `MDB-001` One standalone server process MAY host one through 32 configured databases, but every database MUST retain independent durable, lifecycle, authorization, catalog, sequence, coordinator, and maintenance state. | Avoids one-service-per-application overhead without weakening database isolation. |
-| No replication in POC | `REP-001` The POC MUST preserve replicated-state-machine-shaped boundaries but MUST NOT implement Raft. | Prevents consensus engineering from obscuring the semantic proof. |
+| No consensus in the data path | `REP-001` Application transactions, outcomes, events, and changelog frames MUST NOT pass through a consensus log. Raft MAY be used only as the ADR-0387 control plane, behind `riffdb-replication`, for leadership terms, membership, and primary designation. | Keeps one commit coordinator and acknowledgement path while using proven election and membership. |
 
 ---
 
@@ -1280,6 +1280,11 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   acknowledged sequence the primary retains and MUST answer a pruned resume
   with the typed `history_pruned` outcome. A stream or acknowledgement carrying
   a stale epoch or foreign incarnation MUST be refused with a typed outcome.
+  Under an ADR-0387 control plane the leadership epoch is the epoch base plus
+  the Raft term of the designation entry's own log id, and a member MUST NOT
+  apply a frame of an epoch lower than its persisted vote that it received
+  after that vote, nor acknowledge any frame of such an epoch; frames durably
+  received before the vote MAY be drained (ADR-0387 decision 6a).
   The replication permission MUST be administrative and MUST NOT be bindable to
   an application role. The emitter MUST read only published durable snapshots
   and MUST NOT hold the exclusive write gate.
@@ -1291,25 +1296,40 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   fail-closed. Replication lag MUST be measured in sequences, never wall-clock
   time, and MUST be exported as one typed health component and statistics on
   both nodes.
-- `REP-005`: Promotion MUST be an audited administrative operation
-  that requires proof the old primary is fenced (either direct primary fence
-  evidence `PrimaryFenceSourceEvidenceV1` or a voter-quorum epoch-fence
-  certificate `QuorumFenceCertificateV1`), drains the received prefix,
-  mints a new history incarnation at the applied head through the ADR-0072
-  stamp path, and increments the leadership epoch so every old-lineage frontier,
-  token, cursor, and stream fails closed. The promotion receipt MUST record the
-  applied sequence and the RPO as the exact sequence delta at fencing.
-  When `auto_failover = true` is explicitly configured with a voter quorum,
-  the primary MUST self-fence (`CoordinatorFenced`) upon monotonic quorum lease
-  expiry before any follower's election timeout elapses (`ADR-0337`).
+- `REP-005`: Promotion MUST be an audited administrative operation that
+  requires proof the old primary is fenced: direct primary fence evidence
+  `PrimaryFenceSourceEvidenceV1`, or, under an ADR-0387 control plane, a
+  committed designation of the promoted node at a higher leadership epoch. It
+  drains the received prefix, mints a new history incarnation at the applied
+  head through the ADR-0072 stamp path unless it is a lossless switchover or
+  the previous primary's own re-designation, and moves the leadership epoch so
+  every old-lineage frontier, token, cursor, and stream fails closed. The
+  promotion receipt MUST record the applied sequence and the RPO as the exact
+  sequence delta at fencing or, under a control plane, every frontier report
+  and the delta to the most advanced reporter as a lower bound. When
+  `auto_failover = true` is configured it MUST run over an ADR-0387 control
+  plane whose replicated policy is `commit_acknowledgement = "quorum"`; the
+  primary MUST stop admitting writes when its data lease ends, which under
+  decision 7's clock assumptions is before any voter can vote for a higher
+  term, and MUST NOT release a result once its
+  persisted vote leaves its epoch; a linearizable read or
+  local-acknowledgement release MUST wait for a fresh quorum heartbeat
+  confirmation; the designee MUST hold every quorum-acknowledged commit;
+  and a promotion or history truncation that can discard an epoch designated
+  without quorum acknowledgement MUST be explicit and record accepted loss.
 - `REP-006`: A registered follower's acknowledged frontier MUST join the
   retention fencing set as an additive input so offline prune never passes it.
   Each registration MUST carry a hold budget in sequences; exhausting it MUST
-  degrade typed health first and MUST release the fence only through the
-  audited retire operation or configured expiry. When `commit_acknowledgement = "quorum"`
-  is configured on a primary, external command outcome release MUST wait until
-  the configured count of distinct registered followers durably acknowledges
-  the committed sequence or fail closed with `OutcomeUnknown` (`ADR-0337`).
+  degrade typed health first and MUST release the fence only through the audited
+  retire operation or configured expiry. When `commit_acknowledgement =
+  "quorum"` is configured on a primary, external command outcome release MUST
+  wait until the configured count of distinct registered followers durably
+  acknowledges the committed sequence, or fail closed with `OutcomeUnknown`
+  (`ADR-0337`); under an ADR-0387 control plane those followers MUST be voter
+  members acknowledging under the primary's epoch, in each configuration of a
+  joint membership and, from the start of a voter-removal barrier, in both the
+  current and the new configuration, and the acknowledgement mode and count MUST
+  be the cluster's replicated policy.
 - `REP-007`: A first-party archive consumer MUST persist every validated
   changelog frame with checksum and sequence range to a configured archive sink
   beside periodic offline full backups, without changing acknowledgement, the
@@ -1342,12 +1362,147 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   switchover`) MUST drain in-flight primary commits behind `CutoverHoldGate` to
   `S_handoff`, transition the former primary cleanly to
   `DemotedStandby(S_handoff)` without irreversible `PrimaryFenced` bricking,
-  promote the caught-up target follower at `leadership_epoch + 1` with a
+  promote the caught-up target follower at a higher leadership epoch
+  (`leadership_epoch + 1` without a control plane; under an ADR-0387 control
+  plane, the epoch of the target's designation after a Raft leadership
+  transfer, with writes and reads closed before the transfer) with a
   continuous `Changelog V3` handoff anchor at `S_handoff` so the upgraded former
   primary delta-attaches at `S_handoff + 1` without disk wipe or cursor
   invalidation (while uncoordinated crash or quorum failover under `REP-005`
   continues to advance `history_incarnation`), and persist runtime replication
-  role state in `<data_dir>/replication-role-state-v1.json` across restarts.
+  role state in `<data_dir>/replication-role-state-v1.json` across restarts,
+  except that under a control plane roles come from applied control state.
+
+### Raft control plane (ADR-0387)
+
+- `CPC-001`: Only `riffdb-replication` MUST depend on OpenRaft, at the exact
+  pinned version with default features off; no public item, protocol message,
+  storage key, durable record, public error, log field or metric of any crate
+  MUST name an OpenRaft type; the crate MUST forbid unsafe code; and the
+  admission authority cell MUST be a type of `riffdb-commit` or lower.
+- `CPC-002`: The Raft log MUST hold only cluster initialisation, membership,
+  primary designation and library blank entries, encoded as versioned records
+  with compatibility fixtures; an application transaction, outcome, event,
+  changelog frame, registration or hold MUST NOT be written to it; a
+  designation's epoch MUST be the epoch base plus the term of its own log id,
+  and applying a second designation of one term MUST be refused.
+- `CPC-003`: The control store MUST make every vote, log append, purge and
+  snapshot durable before the corresponding reply or effect, MUST be separate
+  from the commit coordinator, journal, backups and archives, and a process kill
+  at each control durability boundary MUST recover without a second vote in one
+  term or a lost committed entry.
+- `CPC-004`: Under explored schedules of partitions, pauses, kills, leadership
+  transfers, membership changes, suffix truncations and relative clock-rate
+  error within the bound, at most one node MUST admit writes per epoch, no two
+  nodes MUST admit writes at overlapping real times, every designee MUST hold
+  every quorum-acknowledged commit, a report off the latest designated lineage
+  MUST never outrank one on it, a prepared-cutover rank MUST order only reports
+  of equal epoch, sequence and history hash, and no truncation MUST remove a
+  quorum-acknowledged commit; the last three properties MUST also hold under any
+  clock-rate error. Designation, the transfer choice and the `cluster promote
+  --target` designee check MUST use this one comparison.
+- `CPC-005`: A primary MUST admit an authoritative write and release a locally
+  durable result or a linearizable read only while it is the Raft leader, has
+  applied its own designation at the current epoch, its persisted vote, read
+  after the write is durable, still maps to that epoch, and it holds an
+  unexpired data lease, checked for a read after its snapshot is taken; it MUST
+  close write and read admission before it sends a leadership transfer or a vote
+  request; a release whose check fails MUST return `OutcomeUnknown` and keep
+  same-key recovery.
+- `CPC-006`: A member MUST NOT apply a newly received changelog frame of an
+  epoch lower than its persisted vote, but MAY drain frames durably received
+  before that vote, and a designee MUST drain them, including a prepared cutover
+  its report ranked, before its designation entry is appended; a prepared
+  cutover C MUST be committed only by a designee in its drain, or, by a member
+  whose vote maps above the marker's epoch, only as a frame streamed by a later
+  designee; a primary MUST gain the prepared-cutover rank only under the report
+  lock while its vote maps to its epoch; it MUST acknowledge a durable frame
+  only under the lock under which frontier reports read the vote and the durable
+  received frontier, with the vote published before the vote reply; a primary's
+  own report MUST read its durable head under the same lock; a report MUST carry
+  its last durable received frame; a primary MUST count a quorum acknowledgement
+  only from a voter member naming its own epoch, in each configuration of a
+  joint membership; and every designation MUST record every frontier report it
+  used.
+- `CPC-007`: After the primary of a three-voter `auto_failover` cluster dies,
+  the two surviving voters MUST designate a primary that admits writes, a
+  learner MUST re-attach to it, and no quorum-acknowledged commit MUST be lost,
+  including when a surviving voter holds a longer suffix of an older epoch.
+- `CPC-008`: A primary's data lease MUST be credited only from the send time of
+  a heartbeat round acknowledged by a majority of every voter configuration,
+  measured on a clock that counts suspension, or held while a self-quorum leader
+  is not transferring; it MUST end before any voter can vote for a higher term
+  under the stated clock assumptions, and MUST stay valid while a writing
+  primary's voters are live, independent of changelog acknowledgement latency.
+- `CPC-009`: A stopped, partitioned, suspended or clock-skewed primary,
+  including one whose clocks froze during a pause, MUST never have a
+  quorum-acknowledged write released that a successor's history lacks, a
+  local-acknowledgement write released that a successor lacks outside an
+  accepted-loss receipt, or a linearizable read answered from state older than a
+  write released before the read arrived outside an accepted-loss receipt.
+- `CPC-010`: Voters and learners MUST change only through the operator surface
+  as explicit membership phases, never a library single-step change; a dead
+  voter MUST be replaceable while a majority is live; a membership change MUST
+  keep both the current epoch's designated K and the latest policy's K within
+  ceil(N/2) − 1 to N − 1 for every configuration it creates, and MUST be refused
+  otherwise or if it removes the designated primary.
+- `CPC-011`: A member or learner whose history is a prefix of the designee's
+  lineage MUST re-attach without operator action; a node past its fork point
+  whose suffix epochs were all designated under quorum acknowledgement MUST
+  truncate exactly that suffix and re-attach without operator action; any other
+  diverged node MUST be refused as `history_diverged` with its data kept and
+  MUST rejoin only through `riffdb follower rebootstrap`, whose receipt records
+  accepted loss.
+- `CPC-012`: A new primary MUST hold a registration for every member and learner
+  before admitting writes, and the registration of a current member MUST NOT be
+  retired.
+- `CPC-013`: A switchover under a control plane MUST close writes and reads
+  before the transfer, be lossless, preserve the history incarnation and
+  re-attach the former primary at `S_handoff + 1`; an operator promotion MUST be
+  refused under quorum acknowledgement unless the target is the frontier
+  designee, MUST require an explicit accepted-loss flag under local
+  acknowledgement unless no acknowledged write can be lost, and MUST record
+  every frontier report and the RPO; no operator surface MUST accept an epoch,
+  term, vote, designation, forced membership or unfence.
+- `CPC-014`: A deployment without a control plane MUST create no control store,
+  run no Raft task and perform no lease check, and its interactive and
+  write-only measurements MUST remain within the ADR-0171 stability rule of the
+  pre-change build.
+- `CPC-015`: Real-daemon partition, pause and kill tests of primary, voters and
+  learners MUST hold the single-writer, no-lost-acknowledged-write and
+  re-attachment properties, and their failures MUST be reported as typed
+  outcomes.
+- `CPC-016`: The acknowledgement mode, acknowledgement count and `auto_failover`
+  MUST be cluster control state carried in each designation and governing its
+  epoch; a node whose configuration disagrees with applied control state,
+  `auto_failover` without a control plane and quorum mode, a configured `voters`
+  list, and a clock-rate bound outside its range MUST each be refused with a
+  typed remedy; and an automatic `Fork` MUST be permitted only when every epoch
+  it can discard was designated under quorum mode.
+- `CPC-017`: From the start of a barrier before a membership configuration that
+  drops a voter, a release MUST require the acknowledgement condition in both
+  the current and the new configuration; the configuration MUST be appended only
+  after the new configuration alone covers the highest sequence
+  quorum-acknowledged before the barrier started, or the change MUST be refused
+  with membership unchanged; and a new voter MUST first join as a learner.
+- `CPC-018`: A node MUST refuse to start when its join marker exists and its
+  control store is missing or carries another node or cluster id; control RPCs
+  with a foreign cluster id MUST be refused; and a member's database MUST NOT be
+  restored, wiped or rewound except by suffix truncation until it is removed
+  from the membership.
+- `CPC-019`: A suffix truncation MUST be preceded by a durable, audited receipt
+  on the primary naming the node, fork point, range and its first, last and
+  chained digests; MUST remove only frames past the fork point; MUST complete or
+  resume after a crash at any step without serving, acknowledging or reporting a
+  position the receipt does not cover; and resume MUST NOT remove a frame
+  outside the receipt's range.
+- `CPC-020`: A linearizable read MUST be answered, and a local-acknowledgement
+  write released, only after a heartbeat round broadcast after the read's
+  snapshot or the write's durability is acknowledged by a majority of every
+  voter configuration and its leadership, designation and persisted vote are
+  rechecked, with no dependence on any clock; concurrent requests MUST share one
+  round; and reads under `Causal`, `Bounded` and `Available` MUST NOT wait for
+  it.
 
 ### Follower columnar views (ADR-0178 amendment accepted 2026-09-15)
 
@@ -2226,7 +2381,7 @@ Versions are the verified July 2026 starting point, not a promise to track every
 | Exhaustive concurrency | Loom 0.7.x | Small lock-manager and notification components |
 | Randomized concurrency | Shuttle 0.9.x | Larger command and task schedules |
 | Benchmarks | Dependency-free repeated-run harnesses | Stable local component and scenario benchmarks without adding a POC Criterion dependency |
-| Future replication | OpenRaft 0.9.x behind a facade | MVP replicated state machine; not linked into POC server |
+| Replication control plane | OpenRaft 0.10.x at an exact pin, default features off, behind riffdb-replication | Leadership terms, membership, and primary designation only (ADR-0387) |
 
 `riffdb-api-mcp` has empty default features. Its `rmcp` manifest row is exactly
 `rmcp = { version = "=2.2.0", default-features = false, features = ["server"] }`.
@@ -7985,8 +8140,10 @@ V4.
   mode, capability-guarded streaming, incarnation-fenced promotion, the
   follower retention fence, and the changelog-derived archive are alpha work
   under gate P12 (`REP-002` through `REP-009`) and require no consensus.
-- OpenRaft or equivalent consensus behind `riffdb-replication` only as a later
-  amendment carrying ADR-0093 section 8's five safeguards.
+- An OpenRaft control plane behind `riffdb-replication` for leadership terms,
+  membership, and primary designation (ADR-0387); the data path remains the
+  changelog stream, and ADR-0093 section 8's safeguards are carried by
+  ADR-0337 decision 1 and ADR-0387.
 - Replicated log entry format derived from normalized commit commands or records.
 - Deterministic state-machine application.
 - Snapshots, membership changes, node bootstrap, and catch-up.
@@ -8061,7 +8218,7 @@ V4.
 | `R-10` | Crash semantics around idempotency are incorrect | Medium | Critical | Duplicate events or uncertain outcomes in failpoint tests | Store outcome, mutations, events, and provenance in one atomic transaction; process-kill matrix is a POC gate. |
 | `R-11` | Projection frontier advances incorrectly | Medium | High | Query-after-sequence returns missing data | Atomic projection state/frontier updates, idempotent apply, prefix property tests. |
 | `R-12` | All-Rust requirement admits unreviewed unsafe/native transitive code | Medium | Medium | Dependency audit shows native build scripts or broad unsafe surface | Cargo-deny policy, unsafe/native inventory, explicit exceptions and alternatives. |
-| `R-13` | Raft integration later forces semantic redesign | Medium | High | Commit intent includes process-local state or nondeterminism | Replicated-state-machine-shaped interfaces now; normalized durable entries; deterministic apply tests before replication. |
+| `R-13` | Raft integration forces semantic redesign | Low | High | A control-plane type or entry reaches the commit path or a durable data record | Raft confined to the ADR-0387 control plane behind `riffdb-replication`, an architecture check on the confinement, and an explored-schedule model of the binding. |
 | `R-14` | Agent parallelism creates incompatible subsystem assumptions | High | High | Repeated merge conflicts and duplicated semantic types | Work-package DAG, interface-first PRs, stable requirement IDs, ADR gates, generated contract tests. |
 | `R-15` | POC scope expands into SQL, general analytics, or distribution | High | High | Critical path includes optimizer, Raft, or joins before POC gate | Enforce scope labels and MVP exclusions; human review for scope changes. |
 | `R-16` | Destructive restore is mistaken for continuous history under the preserved `DatabaseId` | Medium | Critical | A client reuses a pre-restore locator or assumes a destroyed sequence/idempotency suffix cannot recur | Exact confirmation and documentation, invalidate all process observations, stage and fully validate restore, expose the limitation in release evidence, and require an incarnation ADR before stronger claims. |
@@ -11231,6 +11388,7 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `PRJ-*` | Projection semantics |
 | `TEST-*` | Verification and failpoint requirements |
 | `REP-*` | Replication and distribution boundary |
+| `CPC-*` | Raft control plane for leadership, membership and fencing |
 | `RQL-*` | RiffQL syntax, semantics, planning, and diagnostics |
 | `QRY-*` | Composite query execution and immutable query modules |
 | `DX-*` | Symbolic application surfaces, generation, and local workflow |

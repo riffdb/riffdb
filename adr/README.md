@@ -390,7 +390,7 @@ record with no front matter.
 | [0355](0355-saga-deadlock-resolution-and-lock-ordering.md) | Saga Deadlock Resolution and Lock Ordering | Accepted | surface |
 | [0356](0356-bounded-riffql-set-type-nesting.md) | Bounded RiffQL Set Type Nesting | Accepted | surface |
 | [0357](0357-request-level-idempotency-collision-rejection.md) | Request Level Idempotency Collision Rejection | Accepted | guarantee |
-| [0358](0358-quorum-lease-admission-and-voter-exclusion.md) | Quorum Lease Admission and Voter Exclusion | Accepted | guarantee |
+| [0358](0358-quorum-lease-admission-and-voter-exclusion.md) | Quorum Lease Admission and Voter Exclusion | Superseded | guarantee |
 | [0359](0359-durable-replication-cutover-intent.md) | Durable Replication Cutover Intent | Accepted | guarantee |
 | [0360](0360-exact-durable-projection-mean-accumulators.md) | Exact Durable Projection Mean Accumulators | Accepted | guarantee |
 | [0361](0361-rest-ingress-audit-identity-and-admission.md) | REST Ingress Audit Identity and Admission | Accepted | guarantee |
@@ -398,7 +398,7 @@ record with no front matter.
 | [0363](0363-restrict-delete-policy-cross-aggregate.md) | Restrict Delete Policies Across Aggregate Namespaces | Accepted | guarantee |
 | [0364](0364-journal-recovery-after-a-discarded-tail.md) | Journal Recovery After a Discarded Tail | Accepted | guarantee |
 | [0365](0365-pre-release-application-and-operator-compatibility-repairs.md) | Pre-Release Application and Operator Compatibility Repairs | Accepted | surface |
-| [0366](0366-lease-and-commit-quorum-intersection.md) | Lease and Commit Quorum Intersection | Accepted | guarantee |
+| [0366](0366-lease-and-commit-quorum-intersection.md) | Lease and Commit Quorum Intersection | Superseded | guarantee |
 | [0367](0367-correct-journal-inventory-for-online-upgrade.md) | Checked Store Inventory for Online Format Upgrade | Accepted | guarantee |
 | [0368](0368-preserve-row-and-vector-authority-in-subset-delegation.md) | Preserve Row and Vector Authority in Subset Delegation | Accepted | guarantee |
 | [0369](0369-security-hardening-reactive-policies-secrets-sagas-and-mcp.md) | Security Hardening for Reactive Row Policies, Secret Non-Disclosure, Saga Least Privilege, In-Transaction Deploy Auth, and MCP Namespace Reservation | Accepted | guarantee |
@@ -419,7 +419,7 @@ record with no front matter.
 | [0384](0384-catalog-v3-production-foundation-and-offline-catalog-cut.md) | Catalog V3 Production Foundation And Offline Catalog Cut | Accepted | guarantee |
 | [0385](0385-twenty-four-hour-multi-node-endurance-campaign.md) | Twenty Four Hour Multi Node Endurance Campaign | Proposed | guarantee |
 | [0386](0386-multi-node-endurance-machines-budget-and-operations.md) | Multi Node Endurance Machines Budget And Operations | Proposed | surface |
-| [0387](0387-raft-control-plane-for-leadership-membership-and-fencing.md) | Raft Control Plane For Leadership Membership And Fencing | Proposed | guarantee |
+| [0387](0387-raft-control-plane-for-leadership-membership-and-fencing.md) | Raft Control Plane For Leadership Membership And Fencing | Accepted | guarantee |
 | [0388](0388-operator-aborted-migration-failure-class.md) | Operator Aborted Migration Failure Class | Proposed | surface |
 | [0389](0389-lock-free-maintenance-status-reads-and-narrowed-maintenance-custody.md) | Lock-Free Maintenance Status Reads and Narrowed Maintenance Custody | Proposed | guarantee |
 | [0390](0390-query-deadline-propagation-and-routed-replica-budget.md) | Query Deadline Propagation And Routed Replica Budget | Proposed | surface |

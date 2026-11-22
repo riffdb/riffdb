@@ -38029,7 +38029,7 @@ work_packages:
     `riffdb-commit`, and the confinement architecture check. Not yet
     wired into the daemon. It claims pending CPC-001, CPC-002 and CPC-003 once
     ADR-0387's acceptance commit adds them to SPEC.
-  requirements: [REP-001]
+  requirements: [REP-001, CPC-001, CPC-002, CPC-003]
   required_adrs: [ADR-0387, ADR-0180]
   allowed_paths:
   - work_packages.yaml
@@ -38124,7 +38124,7 @@ work_packages:
     inventories the primary read paths that promise current state (U10) and
     gates them and local-acknowledgement releases on a batched ReadIndex
     confirmation. It claims pending CPC-004 to CPC-008, CPC-014 and CPC-020.
-  requirements: [REP-003, REP-005, REP-006]
+  requirements: [REP-003, REP-005, REP-006, CPC-004, CPC-005, CPC-006, CPC-007, CPC-008, CPC-014, CPC-020]
   required_adrs: [ADR-0387, ADR-0337, ADR-0072, ADR-0353, ADR-0384]
   allowed_paths:
   - work_packages.yaml
@@ -38183,7 +38183,7 @@ work_packages:
     leadership transfer, accepted-loss promotion under local acknowledgement
     only, configuration and Helm values, and the handbook. It claims pending
     CPC-010 to CPC-013 and CPC-016 to CPC-019.
-  requirements: [REP-005, REP-006, REP-011]
+  requirements: [REP-005, REP-006, REP-011, CPC-010, CPC-011, CPC-012, CPC-013, CPC-016, CPC-017, CPC-018, CPC-019]
   required_adrs: [ADR-0387, ADR-0353, ADR-0374, ADR-0376, ADR-0384]
   allowed_paths:
   - work_packages.yaml
@@ -38231,7 +38231,7 @@ work_packages:
     boundaries, and learner loss; name WP-983 to WP-985 as prerequisites of
     ADR-0385's failover, partition and membership scenarios in its design page
     and catalog. It claims pending CPC-009 and CPC-015.
-  requirements: [REP-005]
+  requirements: [REP-005, CPC-009, CPC-015]
   required_adrs: [ADR-0387, ADR-0385, ADR-0386]
   allowed_paths:
   - work_packages.yaml

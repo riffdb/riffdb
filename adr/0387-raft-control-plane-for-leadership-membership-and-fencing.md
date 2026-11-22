@@ -1,15 +1,15 @@
 ---
 adr: "0387"
 title: Raft Control Plane For Leadership Membership And Fencing
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0072, ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0358, ADR-0366, ADR-0374, ADR-0375, ADR-0376, ADR-0384]
 amends: [ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0374, ADR-0375, ADR-0376]
 supersedes: [ADR-0358, ADR-0366]
-requirements: [REP-001, REP-003, REP-005, REP-006, REP-011]
+requirements: [REP-001, REP-003, REP-005, REP-006, REP-011, CPC-001, CPC-002, CPC-003, CPC-004, CPC-005, CPC-006, CPC-007, CPC-008, CPC-009, CPC-010, CPC-011, CPC-012, CPC-013, CPC-014, CPC-015, CPC-016, CPC-017, CPC-018, CPC-019, CPC-020]
 packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987]
 # No deferred obligation: no proof exists before building. Each proof is a
 # pending requirement CPC-001..CPC-020 owned by one package, worded in
