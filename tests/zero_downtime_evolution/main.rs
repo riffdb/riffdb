@@ -19,6 +19,7 @@
 //!    delta re-attach + `<data_dir>/replication-role-state-v1.json` restart & CRC32C tamper
 //!    refusal with **zero failed client requests**.
 
+mod projection_roles;
 mod sdk_workers;
 #[allow(dead_code)]
 #[path = "../public_guarantees/support.rs"]
@@ -344,6 +345,13 @@ async fn run_all_campaigns() -> TestResult<()> {
             "zde campaign 4/4: switchover SIGKILL crash recovery & Phase 1-4 idempotent retry (REP-011, REC-001)"
         );
         test_switchover_crash_recovery_and_idempotent_retry_across_all_phases().await?;
+    }
+
+    if should_run("5") {
+        eprintln!(
+            "zde campaign 5: projection reads on a primary demoted and re-attached as a follower (REP-004, REP-011)"
+        );
+        projection_roles::test_projection_reads_follow_role_changes().await?;
     }
 
     eprintln!("zero_downtime_evolution: requested campaigns passed");
