@@ -541,7 +541,6 @@ class MlflowSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ClaimRun", plan_hash=CLAIM_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_key",
         )
         outcomes = {
             "ClaimStale": ClaimRunClaimStale,
@@ -573,7 +572,6 @@ class MlflowSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CompleteRun", plan_hash=COMPLETE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_key",
         )
         outcomes = {
             "FenceStale": CompleteRunFenceStale,
@@ -606,7 +604,6 @@ class MlflowSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ReleaseRun", plan_hash=RELEASE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_key",
         )
         outcomes = {
             "RunMissing": ReleaseRunRunMissing,
@@ -675,7 +672,6 @@ class AsyncMlflowSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ClaimRun", plan_hash=CLAIM_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_key",
         )
         outcomes = {
             "ClaimStale": ClaimRunClaimStale,
@@ -707,7 +703,6 @@ class AsyncMlflowSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CompleteRun", plan_hash=COMPLETE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_key",
         )
         outcomes = {
             "FenceStale": CompleteRunFenceStale,
@@ -740,7 +735,6 @@ class AsyncMlflowSchedulerClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ReleaseRun", plan_hash=RELEASE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_key",
         )
         outcomes = {
             "RunMissing": ReleaseRunRunMissing,

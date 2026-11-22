@@ -48,7 +48,7 @@
     {
       "kind": "python",
       "path": "fixtures/driver/conformance-app/generated/python/client.py",
-      "sha256": "b071c07b9b0bd915ceef868aea4207cbed1d6140e92283bfee115cbd3350c8a0"
+      "sha256": "e9bc215a4662e1319eca9658ae9156443797afb80b68fc7bb9b62846191f99c8"
     },
     {
       "kind": "rust",
@@ -81,7 +81,7 @@
   "schema": "riffdb.unary-delete-preimage-external-acceptance/v1",
   "source_lock": {
     "path": "fixtures/driver/conformance-app/riffdb.application.lock.json",
-    "sha256": "d31b0469754d267b9bd04781b64f03b5e9dccc26d57d3260ae2e0e9438634fdb"
+    "sha256": "777f896c54c4483943d2995fd25241420466441e5a8428b28247004f3da30cbd"
   },
   "status": "passed",
   "verified_semantics": {

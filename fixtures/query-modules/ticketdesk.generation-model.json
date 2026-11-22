@@ -2818,7 +2818,6 @@
           "constant": "ADD_PROJECT_MEMBER",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -2920,7 +2919,6 @@
           "constant": "ATTACH_LABEL",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -3016,7 +3014,6 @@
           "constant": "CLOSE_TICKET_WITH_COMMENT",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -3136,7 +3133,6 @@
           "constant": "CREATE_COMMENT",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -3240,7 +3236,6 @@
           "constant": "CREATE_LABEL",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -3320,7 +3315,6 @@
           "constant": "CREATE_ORGANIZATION",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -3382,7 +3376,6 @@
           "constant": "CREATE_PROJECT",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -3462,7 +3455,6 @@
           "constant": "CREATE_TICKET",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -3590,7 +3582,6 @@
           "constant": "CREATE_USER",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -3676,7 +3667,6 @@
           "constant": "OPEN_TICKET_WITH_LABELS",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,
@@ -3846,7 +3836,6 @@
           "constant": "SWAP_MEMBER_ROLES",
           "facades": [],
           "has_batch": true,
-          "idempotency_input": "\"idempotency_key\"",
           "inputs": [
             {
               "is_idempotency": false,

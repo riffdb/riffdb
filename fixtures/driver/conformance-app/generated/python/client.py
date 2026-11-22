@@ -844,7 +844,6 @@ class DriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ConsumeToken", plan_hash=CONSUME_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "TokenExpired": ConsumeTokenTokenExpired,
@@ -867,7 +866,6 @@ class DriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateItem", plan_hash=CREATE_ITEM_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateItemCreated,
@@ -889,7 +887,6 @@ class DriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="IssueToken", plan_hash=ISSUE_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "TokenIssued": IssueTokenTokenIssued,
@@ -911,7 +908,6 @@ class DriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="OpenBudgetAccount", plan_hash=OPEN_BUDGET_ACCOUNT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "AccountExists": OpenBudgetAccountAccountExists,
@@ -933,7 +929,6 @@ class DriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="RecordSpend", plan_hash=RECORD_SPEND_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "SpendRecorded": RecordSpendSpendRecorded,
@@ -955,7 +950,6 @@ class DriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ReviseBudgetNote", plan_hash=REVISE_BUDGET_NOTE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "NoteRevised": ReviseBudgetNoteNoteRevised,
@@ -985,7 +979,6 @@ class DriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="WriteWideNote", plan_hash=WRITE_WIDE_NOTE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "NoteExists": WriteWideNoteNoteExists,
@@ -1259,7 +1252,6 @@ class AsyncDriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ConsumeToken", plan_hash=CONSUME_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "TokenExpired": ConsumeTokenTokenExpired,
@@ -1282,7 +1274,6 @@ class AsyncDriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="CreateItem", plan_hash=CREATE_ITEM_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="idempotency_key",
         )
         outcomes = {
             "Created": CreateItemCreated,
@@ -1304,7 +1295,6 @@ class AsyncDriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="IssueToken", plan_hash=ISSUE_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "TokenIssued": IssueTokenTokenIssued,
@@ -1326,7 +1316,6 @@ class AsyncDriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="OpenBudgetAccount", plan_hash=OPEN_BUDGET_ACCOUNT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "AccountExists": OpenBudgetAccountAccountExists,
@@ -1348,7 +1337,6 @@ class AsyncDriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="RecordSpend", plan_hash=RECORD_SPEND_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "SpendRecorded": RecordSpendSpendRecorded,
@@ -1370,7 +1358,6 @@ class AsyncDriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ReviseBudgetNote", plan_hash=REVISE_BUDGET_NOTE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "NoteRevised": ReviseBudgetNoteNoteRevised,
@@ -1400,7 +1387,6 @@ class AsyncDriverConformanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="WriteWideNote", plan_hash=WRITE_WIDE_NOTE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "NoteExists": WriteWideNoteNoteExists,

@@ -12554,7 +12554,7 @@ impl_public_message!(v1::DemotePrimaryToFollowerResponse, MAX_PUBLIC_RESPONSE_BY
 /// Registry schema version used for this generated validation inventory.
 pub const GENERATED_OPERATION_REGISTRY_VERSION: u32 = 1;
 /// Number of public semantic operations covered by generated validation.
-pub const GENERATED_PUBLIC_OPERATION_COUNT: usize = 62;
+pub const GENERATED_PUBLIC_OPERATION_COUNT: usize = 63;
 /// Descriptor-checked registry row used by generated validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GeneratedPublicValidationMessage {
@@ -12639,6 +12639,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 60, operation: "FenceReplicationPrimary", request: "riffdb.v1.FenceReplicationPrimaryRequest", request_fields: 4, response: "riffdb.v1.FenceReplicationPrimaryResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 61, operation: "StreamChangelog", request: "riffdb.v1.StreamChangelogRequest", request_fields: 14, response: "riffdb.v1.StreamChangelogResponse", response_fields: 7, request_bytes: 1024, response_bytes: 33555456 },
     GeneratedPublicValidationMessage { tag: 62, operation: "PromoteFollower", request: "riffdb.v1.PromoteFollowerRequest", request_fields: 6, response: "riffdb.v1.PromoteFollowerResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 63, operation: "RecoverCommandOutcome", request: "riffdb.v1.ExecuteCommandRequest", request_fields: 4, response: "riffdb.v1.GetOutcomeResponse", response_fields: 2, request_bytes: 8388608, response_bytes: 4194304 },
 ];
 /// Descriptor-checked audit-exempt maintenance declaration (ADR-0203).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

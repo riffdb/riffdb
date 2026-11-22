@@ -210,7 +210,6 @@ class OneTimeTokenAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ConsumeToken", plan_hash=CONSUME_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "TokenExpired": ConsumeTokenTokenExpired,
@@ -233,7 +232,6 @@ class OneTimeTokenAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="IssueToken", plan_hash=ISSUE_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "TokenIssued": IssueTokenTokenIssued,
@@ -294,7 +292,6 @@ class AsyncOneTimeTokenAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="ConsumeToken", plan_hash=CONSUME_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "TokenExpired": ConsumeTokenTokenExpired,
@@ -317,7 +314,6 @@ class AsyncOneTimeTokenAcceptanceClient:
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="IssueToken", plan_hash=ISSUE_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
-            idempotency_input="request_id",
         )
         outcomes = {
             "TokenIssued": IssueTokenTokenIssued,

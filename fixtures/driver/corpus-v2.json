@@ -2121,6 +2121,40 @@
           ]
         }
       ]
+    },
+    {
+      "tag": 63,
+      "operation": "RecoverCommandOutcome",
+      "bounds": [
+        {
+          "target": "encoded_request_bytes",
+          "maximum": 8388608,
+          "cases": [
+            {
+              "encoded_bytes": 8388608,
+              "expected_error_class": "none"
+            },
+            {
+              "encoded_bytes": 8388609,
+              "expected_error_class": "request_too_large"
+            }
+          ]
+        },
+        {
+          "target": "encoded_response_bytes",
+          "maximum": 4194304,
+          "cases": [
+            {
+              "encoded_bytes": 4194304,
+              "expected_error_class": "none"
+            },
+            {
+              "encoded_bytes": 4194305,
+              "expected_error_class": "response_too_large"
+            }
+          ]
+        }
+      ]
     }
   ]
 }
