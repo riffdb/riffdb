@@ -9,7 +9,7 @@ acceptance: null
 requires: [ADR-0146, ADR-0265]
 amends: []
 supersedes: []
-requirements: [END-013, END-018]
+requirements: []
 packages: [WP-971, WP-975]
 # One entry per deferred obligation. `proof` is a test function name or a
 # scripts/<name>; ./scripts/check-adr-obligations requires it to exist as a
@@ -38,6 +38,8 @@ maintainer chose the lean separated topology and a ceiling of 148
 machine-hours per attempt, with teardown between attempts. This record fixes
 the machines, the budget and how it is enforced, the fault mechanisms, and
 the operating rules, so that ADR-0385 can stay a record of claims and oracle.
+It carries pending END-013 and END-018 with ADR-0385; they are added to SPEC
+in the acceptance commit.
 
 ## Decision
 

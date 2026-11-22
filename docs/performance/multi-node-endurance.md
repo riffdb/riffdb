@@ -629,11 +629,57 @@ check that refuses 0.3.0 without a qualifying receipt for the exact artifact.
 
 ## Requirements
 
-END-012 to END-018 are registered in `SPEC.md` (binding when ADR-0385 is
-accepted) and claimed by the packages: END-012 by WP-975, END-013 by WP-971,
+END-012 to END-018 are pending: they are not in `SPEC.md` while ADR-0385 is
+proposed, and are added to SPEC in the acceptance commit with the wording
+below. Once added, they are claimed by the packages: END-012 by WP-975, END-013 by WP-971,
 END-014 by WP-974, END-015 and END-016 by WP-972, END-017 by WP-972 and
 WP-975, and END-018 by WP-971. END-010's single-node receipt is not claimed by
 this campaign.
+
+Wording added to SPEC in the acceptance commit:
+
+- `END-012`: Release 0.3.0 MUST retain one uninterrupted multi-node endurance
+  receipt that the validator classifies `qualifying`, bound to the exact
+  release artifact, and the release-tag check MUST verify it. Any oracle
+  violation MUST classify an attempt `failed` whatever its host validity.
+  Acceptance: the release-tag check refuses a missing receipt, one bound to
+  another artifact, and every non-qualifying class.
+- `END-013`: The campaign MUST convert a historied 0.2.5 cluster by the one
+  supported offline procedure, then run the converted store for 24 hours as a
+  quorum-acknowledged primary with three voters and automatic failover, then
+  a local-acknowledgement pair under the hardened profile, every replica on
+  its own machine and disk, under a closed manifest and inside its declared
+  machine budget. Acceptance: the validator rejects a different topology,
+  duration, placement, missing pre-phase history, or an attempt over budget.
+- `END-014`: The schedule MUST run every scenario of a frozen catalog that
+  combines retention, contract migration, promotion, retirement, restore,
+  saga, client-recovery, hosted MCP, network, storage, clock, and certificate
+  faults, and each scenario MUST record its declared witness. Acceptance: a
+  skipped, missing, or unwitnessed scenario makes the receipt `partial`.
+- `END-015`: A recorded client history MUST prove that no acknowledged write is
+  lost, no failed write is visible, primary reads are linearizable per key,
+  causal reads include every write up to their token, every read is a prefix
+  of one per-key order, and each idempotency key has exactly one effect and
+  one stored outcome. Acceptance: every injected defect class is detected and
+  a clean history from real daemons passes.
+- `END-016`: Evidence MUST prove at most one writable primary, contract
+  versions that never regress, equal replica digests and projections equal to
+  recomputation at quiescent checkpoints every live node reaches, conservation
+  of committed events through the outbox and consumers, and an offline
+  conversion that preserves the authoritative export, consumer checkpoints,
+  outbox rows, and outcomes. Acceptance: every injected defect class is
+  detected.
+- `END-017`: RPO MUST be zero for quorum-acknowledged writes; a
+  local-acknowledgement promotion's loss MUST be non-zero and equal to the
+  range derived from the follower frontier observed before the fence; every
+  failover, restart, restore, and the upgrade outage MUST stay within frozen
+  bounds; latency MUST be reported with exact maxima and no overflow bucket.
+  Acceptance: the validator rejects each of those violations.
+- `END-018`: Committed campaign evidence MUST describe machines by
+  specification and slot only and MUST NOT contain addresses, hostnames,
+  cloud resource names, accounts, credentials or their digests, process
+  arguments, or raw logs. Acceptance: the validator rejects each disclosure
+  class.
 
 ## Shake-down profile
 

@@ -9,7 +9,7 @@ acceptance: null
 requires: [ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
 amends: []
 supersedes: []
-requirements: [END-005, END-006, END-007, END-008, END-012, END-013, END-014, END-015, END-016, END-017, REP-004, REP-005, REP-006, REP-011]
+requirements: [END-005, END-006, END-007, END-008, REP-004, REP-005, REP-006, REP-011]
 packages: [WP-971, WP-972, WP-973, WP-974, WP-975]
 # One entry per deferred obligation. `proof` is a test function name or a
 # scripts/<name>; ./scripts/check-adr-obligations requires it to exist as a
@@ -211,9 +211,9 @@ holds the catalog, oracle detail, and budget.
     schedule, thresholds, error table, resource model, and hardware inventory
     are frozen by digest before the qualifying run; an unmet threshold blocks
     the release and is not lowered.
-20. **Requirements.** This revision registers END-012 to END-018 in SPEC
-    (binding on acceptance): END-012 WP-975, END-013 WP-971, END-014 WP-974,
-    END-015 and END-016 WP-972, END-017 WP-972 and WP-975, END-018 WP-971.
+20. **Requirements.** Pending END-012 to END-018 (design page) join SPEC in
+    the acceptance commit: END-012 WP-975, END-013 WP-971, END-014 WP-974,
+    END-015/016 WP-972, END-017 WP-972 and WP-975, END-018 WP-971.
 
 ## Options considered
 
