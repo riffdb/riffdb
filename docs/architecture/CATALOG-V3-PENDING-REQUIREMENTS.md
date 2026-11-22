@@ -97,9 +97,13 @@ leg until WP-970 (ADR-0384 decision 6).
   cut the store MUST be opened and served by the pinned binary that wrote it,
   the other pinned binary MUST refuse it or offer only its own upgrade, and a
   rerun MUST complete it.
-- `CVT-008` (WP-976): A dry run MUST never open the original's engine, MUST
-  refuse with the exact byte count it needs when scratch space is short, and
-  MUST run the full conversion on a copy outside the data directory; on a
+- `CVT-008` (WP-976): A dry run MUST hold the original's exclusive
+  maintenance owner from before the marker decision until the copy is
+  deleted, MUST never open the original's engine, MUST read the original's
+  maintenance store read-only and write nothing to the backup root, MUST
+  refuse with the exact byte count of its measured estimate and margin when
+  scratch space is short, also when the filesystem runs short during the run,
+  and MUST run the full conversion on a copy outside the data directory; on a
   cleanly stopped and on a crashed v0.2.5 Standard fixture its outcome,
   predicted cut receipt, retirement record, counts and final size MUST equal
   the real run's on the same fixture, the original's markers and logical
