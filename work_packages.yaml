@@ -38819,6 +38819,7 @@ work_packages:
   - fixtures/compatibility/operation-adapters-v1/riffdb-api-grpc/conversion.rs.in
   - fixtures/compatibility/public-adapter-freeze-v1.tsv
   - fixtures/proto/**
+  - crates/riffdb-proto/fixtures/structural-validation-vectors-v1.txt
   - scripts/generate-operation-adapters
   - scripts/check-structural-validation-vectors
   - scripts/ci-all
