@@ -38131,8 +38131,9 @@ work_packages:
     evidence: ./scripts/acceptance --wp WP-980 (19 passed); crates/riffdb-replication/tests/;
       REP-001 tagged in crates/riffdb-replication/tests/dependency_pin.rs
     decision: Every OpenRaft 0.10.1 behaviour ADR-0387 decisions 4, 6, 7 and 8 rely on is
-      pinned by a passing test and none was found false; U1, U8 and the pin findings are
-      ADR-0387 amendment 1 and the U2 inventory is amendment 2.
+      pinned by a passing test and none was found false; U1, U8, the pin findings and
+      the U2 inventory are recorded in decisions_taken below, and the four binding
+      findings and the U2 inventory are deliverables of WP-982, WP-983 and WP-984.
     decisions_taken:
     - Pin `openraft = "=0.10.1"`, default features off (drops `clap`), feature `tokio-rt`
       only; leader-id mode `leader_id_std` chosen in the type configuration.
@@ -38149,11 +38150,63 @@ work_packages:
       RPC's send time, with fault injection by node pair and RPC kind, under a paused
       tokio clock; reply delays stay below `heartbeat_interval`, OpenRaft's heartbeat
       RPC timeout.
-    - Amendment 1 (completed by WP-980 on 2026-11-22) records U1, U8, the pins and four
-      binding findings; amendment 2 (completed by WP-980 on 2026-11-22) records U2.
+    - "The U1, U8, pin and U2 results were first appended to accepted ADR-0387 as
+      amendments 1 and 2 (c1e1d74f8). Rule D-004 allows an amendment only to complete
+      a closed set, so by maintainer ruling of 2026-11-22 both paragraphs were removed,
+      ADR-0387 restored to its accepted text at 3edee5acc, and the results recorded
+      verbatim in the two entries below. Binding findings (a) and (b) and the U2
+      inventory became WP-983 deliverables, (c) a WP-984 deliverable, and (d) a WP-982
+      deliverable."
+    - >-
+      U1, U8 and the decision 1 pins. Probes in `crates/riffdb-replication/tests/` [P].
+      *U1:* the API cannot seed the vote. `Raft::initialize` refuses any stored vote of
+      non-zero term (`InitializeError::NotAllowed`), writes a committed vote at term 0 and
+      the membership at log id (0,0), and its first leader is term 1. A store seeded
+      directly with a committed vote and an initial membership entry at term T elects its
+      first leader at T+1, opening with a blank entry. That path depends on start-up
+      restore, not API, so decision 4 stands: the base is the store's epoch, and
+      `ClusterInit` seeds the control store, not `initialize`. *U8:* true; over fifty
+      heartbeat intervals no node saves a vote, appends, truncates, purges or saves the
+      committed id. *Pins, all true:* lease = `election_timeout_max` from the send time of
+      a quorum-acknowledged heartbeat, exposed as `last_quorum_acked`, expired at the
+      boundary; a follower refuses votes for the lease, boundary included; an authorised
+      transfer disables every receiver's lease; a lagging target ignores a transfer and
+      sends no vote, a matching one leads at term + 1; pre-vote defaults to `None` and
+      `Some(true)` keeps the term on a loss; `change_membership` writes a one-voter change
+      as one entry; a membership entry takes effect on append; explicit learner, joint and
+      new `append_membership` phases replace a dead voter; a self-quorum lease holds until
+      a transfer starts; the standard leader id admits one leader per term; ReadIndex
+      answers only on a round sent after the call; terms open with a blank entry and apply
+      is in log order, never ahead of commit. *Findings the binding must honour:* (a) the
+      heartbeat RPC timeout is `heartbeat_interval`, so a reply slower than it credits no
+      lease although every node is healthy; (b) a lagging transfer target first waits up
+      to `election_timeout_min` for its log (`raft/api/protocol.rs`) and takes the transfer
+      if it catches up meanwhile; (c) `append_membership` accepts a never-learner voter in
+      a joint configuration, so decision 8's learner-first order is the binding's check;
+      (d) `RaftNetworkV2`'s default `pre_vote` grants unconditionally and default
+      `transfer_leader` reports Unreachable, so the binding implements both.
+    - >-
+      The U2 inventory. Non-test sites assuming the epoch grows by exactly one [R]:
+      `LeadershipEpochV1::checked_next` (`riffdb-types/src/replication.rs`);
+      `ReplicationEpochVoteRequestV1::new` and `QuorumFenceCertificateV1` validation
+      (`replication_quorum.rs`, with its doc); the auto-failover candidate epoch and
+      vote-exclusion check (`riffdb-server/src/replication_follower_receiver.rs`); the
+      promotion's proposed epoch (`daemon_promotion.rs`); the demotion's new-epoch check
+      (`daemon_demotion.rs`); `successor_lineage` and `switchover_lineage`
+      (`riffdb-storage-api/src/replication_promotion.rs`); the Promotion inheritance check
+      (`source_inheritance.rs`); the demotion cutover `admits`
+      (`riffdb-storage-redb/src/maintenance/demotion_cutover_store.rs`); the generated
+      promote-response and demote request and response validation
+      (`riffdb-proto/src/generated/public_validation.rs`, from
+      `scripts/generate-operation-adapters` and
+      `crates/riffdb-proto/fixtures/public-validation-v1.rs.in`); and the documented `+ 1`
+      in `replication_primary_fence_evidence.rs`, `riffdb-service/src/demotion_operations.rs`
+      and `riffdb-cli/src/follower_switchover.rs`. Other `checked_next` and
+      `checked_add(1)` sites count administration sequences, index epochs or the
+      source-continuation epoch, not leadership.
     known_limitations: The full ./scripts/ci-all battery was not run on the shared machine;
       package acceptance, cargo deny and check-crate-graph were.
-    follow_ups: [WP-981, WP-982, WP-983]
+    follow_ups: [WP-981, WP-982, WP-983, WP-984]
 
 - id: WP-981
   name: Control-plane facade, closed Raft log, control store and confinement check
@@ -38225,6 +38278,7 @@ work_packages:
   - Peer authentication tests refusing an unauthenticated caller, an application-role credential, and a non-member identity.
   - Bounded request sizes, concurrency and timeouts for every control RPC and the frontier report.
   - "The frontier report message carries, from its first revision, the optional prepared-cutover rank (attempt, C hash) of ADR-0387 annex 4.2, with generated fixtures for a report with and without it."
+  - "The binding implements `RaftNetworkV2::pre_vote` and `RaftNetworkV2::transfer_leader` itself rather than use OpenRaft's defaults, whose `pre_vote` grants unconditionally and whose `transfer_leader` reports Unreachable (WP-980 closure, finding (d)), with a test that a pre-vote is refused while the voter's leader lease is live and that a transfer reaches its target."
   acceptance_commands:
   - ./scripts/acceptance --wp WP-982
   - ./scripts/check-generated
@@ -38286,6 +38340,9 @@ work_packages:
   - Real-daemon tests that a release after lease expiry returns `OutcomeUnknown`, that a member refuses frames and acknowledgements of an epoch below its vote, and that changelog acknowledgement latency never fences a leased primary.
   - Removal of `QuorumFenceCertificateV1`, `RequestReplicationEpochVote`, the voter exclusion, `promised-epoch.v1` handling and `PrimaryQuorumLeaseTracker`, with their tags moved to the replacing tests.
   - PERF-008 interactive and write-only runs without a control plane within the ADR-0171 stability rule of the pre-change build, and a test that such a deployment has no control store or Raft task.
+  - "Heartbeat round trips stay below `heartbeat_interval`, which OpenRaft uses as the heartbeat RPC timeout, so a slower reply credits no lease although every node is healthy (WP-980 closure, finding (a)): the configuration and transport timeouts keep the control RPC round trip below it, with a test that a healthy group under the configured network delay keeps its lease."
+  - "Designation by leadership transfer accounts for a lagging target first waiting up to `election_timeout_min` for its log, taking the transfer if it catches up meanwhile (WP-980 closure, finding (b)): admission stays closed for that wait, and a test pins the bound on the time from transfer to the new leader's first admission."
+  - "Every site of the U2 inventory recorded in WP-980's closure (sites assuming the leadership epoch grows by exactly one) is moved to base + term or shown by test not to assume a step of one; sites outside this package's allowed paths (riffdb-service, riffdb-cli, scripts/generate-operation-adapters) need a widening commit first."
   acceptance_commands:
   - ./scripts/acceptance --wp WP-983
   - ./scripts/check-consensus-confinement
@@ -38343,6 +38400,7 @@ work_packages:
   - Real-daemon tests that a three-voter cluster replaces a dead voter and then survives a second primary loss; that removing a voter waits for the new configuration to cover the barrier target while releases during the barrier count both configurations; that a node whose acknowledgement configuration disagrees with the replicated policy refuses start; that a suffix of an epoch designated under local acknowledgement is never truncated automatically; that followers re-attach without operator action; that under quorum acknowledgement the deposed primary truncates its suffix after a durable receipt naming the range and digests, including after a kill at each truncation step; that under local acknowledgement a diverged node is refused and rejoins only by `riffdb follower rebootstrap` with an accepted-loss receipt; and that a member with a lost control store refuses to start and a member's restore is refused.
   - Configuration refusing `voters`, automatic failover without a control plane and quorum acknowledgement, and an out-of-range clock bound; Helm values for the control plane.
   - "Handbook: follower administration, configuration and a cluster page reachable from `docs/SUMMARY.md`; `docs/VISION.md`'s replication sentence; the release-note entry."
+  - "The binding enforces decision 8's learner-first order itself, because OpenRaft's `append_membership` accepts a never-learner voter in a joint configuration (WP-980 closure, finding (c)), with a test that adding a voter not first staged as a learner is refused with a typed outcome."
   acceptance_commands:
   - ./scripts/acceptance --wp WP-984
   - ./scripts/handbook check
