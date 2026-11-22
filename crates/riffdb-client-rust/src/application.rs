@@ -2968,16 +2968,29 @@ impl ApplicationCommand {
     pub(crate) fn into_idempotent_command(
         self,
     ) -> Result<IdempotentCommand, ApplicationClientError> {
+        // The server dispatches a submission as a kernel saga operation when
+        // it names a reserved `__saga_` operation or carries the reserved
+        // `__saga_op` input field; a contract command has neither. The same
+        // submission is therefore never offered to command outcome recovery,
+        // whichever binding built it (ADR-0382 decision 8).
+        let saga_operation = self.saga_operation
+            || self.name.starts_with(SAGA_OPERATION_NAME_PREFIX)
+            || self.input.contains_key(SAGA_OPERATION_FIELD);
         let input = lower_value(ApplicationValue::Record(self.input))?;
         let command = IdempotentCommand::new(self.name, self.expected_contract_version, input)
             .map_err(|_| ApplicationClientError::InvalidInput)?;
-        Ok(if self.saga_operation {
+        Ok(if saga_operation {
             command.into_saga_operation()
         } else {
             command
         })
     }
 }
+
+/// Reserved operation-name prefix the server dispatches as a saga operation.
+const SAGA_OPERATION_NAME_PREFIX: &str = "__saga_";
+/// Reserved input field the server dispatches as a saga operation.
+const SAGA_OPERATION_FIELD: &str = "__saga_op";
 
 /// Query result cardinality declared in RiffQL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

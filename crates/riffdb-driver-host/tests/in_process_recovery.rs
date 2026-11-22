@@ -179,3 +179,35 @@ fn a_request_that_names_its_own_idempotency_binding_is_refused() {
     );
     assert!(parse_in_process_command(&request()).is_ok());
 }
+
+// A generated Python saga method sends the reserved `__saga_op` field. A
+// saga operation stores no command outcome and is keyed by its saga
+// identity, so an uncertain one reports `OutcomeUnknown` without being
+// offered to command outcome recovery (ADR-0382 decision 8).
+#[tokio::test]
+async fn an_uncertain_in_process_saga_operation_is_never_offered_to_recovery() {
+    let saga = format!(
+        r#"{{"contract_lineage":"TicketDesk","contract_version":1,"command_name":"RefundSaga","plan_hash":"{}","input":{{"__saga_op":{{"kind":"string","value":"get"}},"saga_id":{{"kind":"string","value":"py-saga-1"}}}},"maximum_submissions":1}}"#,
+        "5a".repeat(32),
+    );
+    let peer = uncertain_peer(v1::GetOutcomeResponse {
+        result: Some(v1::get_outcome_response::Result::NotFound(v1::Unit {})),
+    });
+
+    let error = dispatch(&peer, &saga)
+        .await
+        .expect_err("an uncertain saga operation stays unknown");
+
+    assert!(
+        matches!(
+            error,
+            ApplicationClientError::Client(ClientError::OutcomeUnknown(_))
+        ),
+        "got: {error:?}"
+    );
+    assert_eq!(peer.scripted_command_inputs().len(), 1);
+    assert!(
+        peer.scripted_outcome_lookups().is_empty(),
+        "a saga operation is never offered to RecoverOutcome"
+    );
+}

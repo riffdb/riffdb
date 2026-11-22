@@ -321,3 +321,35 @@ fn a_catalog_without_declared_idempotency_inputs_requires_regeneration() {
         "the refusal names the regeneration command: {refusal}"
     );
 }
+
+// The server binds idempotency only from a direct string or UUID input, both
+// carried as JSON strings. A stated binding whose input schema is anything
+// else is refused when the catalog loads, before any invocation.
+// req: DRV-003
+#[test]
+fn a_binding_whose_input_is_not_a_string_or_uuid_is_refused() {
+    let catalog = rewritten_conformance_catalog(|_| {});
+    let create = load_conformance(&catalog).expect("catalog");
+    assert!(create.operation("driver_conformance_create_item").is_some());
+    for unsupported in [
+        serde_json::json!({"type": "integer"}),
+        serde_json::json!({"type": ["string", "null"]}),
+        serde_json::json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+        serde_json::json!({"type": "object"}),
+    ] {
+        let retyped = rewritten_conformance_catalog(|tools| {
+            for command in tools["commands"].as_array_mut().expect("commands") {
+                let Some(binding) = command["idempotency_input"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                command["input_schema"]["properties"][binding.as_str()] = unsupported.clone();
+            }
+        });
+        assert_eq!(
+            load_conformance(&retyped)
+                .err()
+                .unwrap_or_else(|| panic!("a {unsupported} binding must be refused")),
+            CatalogError::InvalidArtifact,
+        );
+    }
+}

@@ -173,8 +173,10 @@ bind the compiler's command ID and underscore MCP name, exact input and outcome
 schemas, the service-owned operation envelope, and the mechanically composed
 hosted output schema. Each command entry also states `idempotency_input`: the
 input its contract names in the `idempotency_key` clause, or `null` for a
-command that stores no outcome. Outcome recovery does not read it; the server
-derives the key from the submitted request. Command and visible-query `mcp_descriptor` objects contain
+command that stores no outcome. The host refuses a catalog whose stated
+binding is not one of the command's inputs or whose input is not a direct
+string or UUID. Outcome recovery does not read it; the server derives the key
+from the submitted request. Command and visible-query `mcp_descriptor` objects contain
 only `name`, `inputSchema`, `outputSchema`, and the four standard safety hints.
 The catalog is a generated expectation for parity checking; the live policy
 grant still decides visibility and the service still owns dispatch.

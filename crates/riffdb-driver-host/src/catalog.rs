@@ -390,6 +390,9 @@ impl ApplicationCatalog {
             if symbol != command.operation_name {
                 return Err(CatalogError::IdentityMismatch);
             }
+            // A stated binding names one of the command's own inputs, and
+            // that input is a direct string or UUID, both carried as a JSON
+            // string: the only idempotency inputs the server binds.
             if command.idempotency_input.as_deref().is_some_and(|input| {
                 input.is_empty()
                     || input.len() > 256
@@ -397,7 +400,9 @@ impl ApplicationCatalog {
                         .input_schema
                         .get("properties")
                         .and_then(|properties| properties.get(input))
-                        .is_none()
+                        .and_then(|property| property.get("type"))
+                        .and_then(Value::as_str)
+                        != Some("string")
             }) {
                 return Err(CatalogError::InvalidArtifact);
             }
