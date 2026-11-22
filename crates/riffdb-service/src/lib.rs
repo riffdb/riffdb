@@ -20,6 +20,7 @@ mod primary_admission_test_support;
 mod administration_operations;
 mod application;
 mod application_error;
+mod application_head_wait;
 mod audit;
 mod columnar_notification;
 mod command_census;
@@ -71,6 +72,7 @@ mod wait;
 
 pub use application::*;
 pub use application_error::*;
+pub use application_head_wait::*;
 pub use audit::*;
 pub use columnar_notification::*;
 pub use consumer_operations::*;

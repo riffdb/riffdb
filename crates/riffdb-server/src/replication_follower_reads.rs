@@ -3,13 +3,18 @@
 mod catalog;
 use riffdb_catalog::ActiveCatalogSnapshot;
 use riffdb_projection::{ProjectionNotifier, ProjectionSchemaRegistry};
+use riffdb_service::{
+    ApplicationHeadNotificationPort, ApplicationHeadObservation, ApplicationHeadWaitError,
+    MAX_APPLICATION_HEAD_WAITERS,
+};
 use riffdb_storage_api::{
     CapabilityLookupResult, CapabilityReader, ChangelogHistoryStateV3, OwnedSnapshotReader,
     StorageError, StorageErrorKind, StoredCapabilityRecordV1,
 };
 use riffdb_storage_redb::RedbOwnedSnapshot;
-use riffdb_types::{CapabilityId, CapabilityTokenDigest};
+use riffdb_types::{CapabilityId, CapabilityTokenDigest, CommitSequence};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::watch;
 
 /// Immutable semantic reads and checked catalog from one completed follower prefix.
@@ -71,6 +76,89 @@ impl FollowerReadSnapshots {
             .ok_or_else(unavailable)
     }
 }
+impl FollowerReadSnapshots {
+    /// Register-before-read waits on this publication's application head.
+    pub(crate) fn application_head_notification(&self) -> HeadNotification<FollowerReadView> {
+        HeadNotification::new(self.receiver.clone(), |view| {
+            view.history.tail().frontier().application()
+        })
+    }
+}
+
+/// Wakes authoritative read-after-commit queries when a published completed
+/// prefix covers their floor. Waiters are bounded process-wide; a dropped wake
+/// (completion, timeout, or cancellation) releases its slot.
+pub(crate) struct HeadNotification<V> {
+    receiver: watch::Receiver<Option<Arc<V>>>,
+    head: fn(&V) -> Option<CommitSequence>,
+    waiters: Arc<AtomicUsize>,
+}
+
+impl<V> HeadNotification<V> {
+    fn new(
+        receiver: watch::Receiver<Option<Arc<V>>>,
+        head: fn(&V) -> Option<CommitSequence>,
+    ) -> Self {
+        Self {
+            receiver,
+            head,
+            waiters: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+struct WaiterSlot(Arc<AtomicUsize>);
+
+impl WaiterSlot {
+    fn acquire(waiters: &Arc<AtomicUsize>) -> Result<Self, ApplicationHeadWaitError> {
+        waiters
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held < MAX_APPLICATION_HEAD_WAITERS).then_some(held + 1)
+            })
+            .map(|_| Self(Arc::clone(waiters)))
+            .map_err(|_| ApplicationHeadWaitError::CapacityExceeded)
+    }
+}
+
+impl Drop for WaiterSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl<V: Send + Sync + 'static> ApplicationHeadNotificationPort for HeadNotification<V> {
+    fn observe(
+        &self,
+        floor: CommitSequence,
+    ) -> Result<ApplicationHeadObservation, ApplicationHeadWaitError> {
+        let head = self.head;
+        let covers = move |view: &V| head(view) >= Some(floor);
+        let mut receiver = self.receiver.clone();
+        // Marking the current publication seen registers the wait: any later
+        // publication, even one before the wake is first polled, completes it.
+        let covered = match receiver.borrow_and_update().as_deref() {
+            None => return Err(ApplicationHeadWaitError::Unavailable),
+            Some(view) => covers(view),
+        };
+        if covered {
+            return Ok(ApplicationHeadObservation::Reached);
+        }
+        let slot = WaiterSlot::acquire(&self.waiters)?;
+        Ok(ApplicationHeadObservation::Pending(Box::pin(async move {
+            let _slot = slot;
+            let published = receiver
+                .wait_for(|current| current.as_deref().is_none_or(covers))
+                .await
+                .map_err(|_| ApplicationHeadWaitError::Unavailable)?;
+            if published.is_some() {
+                Ok(())
+            } else {
+                Err(ApplicationHeadWaitError::Unavailable)
+            }
+        })))
+    }
+}
+
 impl std::fmt::Debug for FollowerReadSnapshots {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("FollowerReadSnapshots([redacted])")
@@ -234,3 +322,7 @@ impl Drop for Attempt {
 fn unavailable() -> StorageError {
     StorageError::new(StorageErrorKind::Unavailable, None)
 }
+
+#[cfg(test)]
+#[path = "replication_follower_head_notification_tests.rs"]
+mod head_notification_tests;

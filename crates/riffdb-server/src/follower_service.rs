@@ -567,6 +567,7 @@ impl RunningFollowerService {
         .with_query_executor(Arc::new(riffdb_query_executor::StorageQueryExecutor::new(
             reads.clone(),
         )))
+        .with_application_head_notification(Arc::new(reads.application_head_notification()))
         .with_query_modules(catalog.clone())
         .with_reactive_modules(catalog)
         .with_exact_text(exact_runtime.clone())

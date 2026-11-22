@@ -7345,6 +7345,23 @@ async fn execute_compiled_query(
             )
         }
     };
+    // A follower's applied prefix may trail the floor: wait for it (REP-004),
+    // then recheck current policy before the one-snapshot read (OQ-081).
+    let execution_authorization = match crate::application_head_wait::wait_for_application_head(
+        &service,
+        &context,
+        minimum_application_head,
+    )
+    .await
+    {
+        Ok(false) => execution_authorization,
+        Ok(true) => begun
+            .reauthorize_read(&service, &context)
+            .await?
+            .into_application_query()
+            .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?,
+        Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+    };
     let row_policy =
         resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
             .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?

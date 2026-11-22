@@ -76,6 +76,17 @@ token from another database or incarnation with `RDB-HISTORY-0101`, even when
 the numerical commit sequences match. Available and Bounded reads report the
 follower's local applied frontier.
 
+A generated or named query sent to a follower with `read_after_commit` (or an
+inherited session floor) above the follower's applied frontier waits for the
+follower to apply that commit, then rechecks current authorization and reads one
+complete snapshot. The wait ends at the earliest of the request deadline,
+cancellation, or a server-owned ceiling of 10 seconds. A floor that is still
+not applied then returns `RDB-PROJECTION-0103` (`FreshnessUnsatisfied`); the
+follower never answers from a snapshot below the floor. At most 256 such waits
+are parked in one follower process; beyond that the read returns
+`StorageUnavailable`. On a primary, an acknowledged commit is already visible,
+so the floor is checked once without waiting.
+
 Legacy V1 tokens remain decodable and accepted by the primary compatibility
 path, but contain no database identity and cannot prove lineage to a follower.
 Followers refuse them. Upgrade clients before consuming V2 projected responses;

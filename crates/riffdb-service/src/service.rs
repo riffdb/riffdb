@@ -237,6 +237,8 @@ pub struct ServiceProviders {
     pub(crate) vector_projection: Option<Arc<dyn crate::VectorProjectionPort>>,
     pub(crate) resource_admission: Option<Arc<dyn crate::DatabaseResourceAdmissionPort>>,
     pub(crate) saga_coordinator: Option<Arc<dyn crate::SagaCoordinationPort>>,
+    pub(crate) application_head_notification:
+        Option<Arc<dyn crate::ApplicationHeadNotificationPort>>,
 }
 
 impl ServiceProviders {
@@ -309,7 +311,20 @@ impl ServiceProviders {
             vector_projection: None,
             resource_admission: None,
             saga_coordinator: None,
+            application_head_notification: None,
         }
+    }
+
+    /// Installs the register-before-read wake source for the locally applied
+    /// application head, so authoritative read-after-commit queries wait for
+    /// their floor instead of refusing while the local prefix is behind.
+    #[must_use]
+    pub fn with_application_head_notification(
+        mut self,
+        notification: Arc<dyn crate::ApplicationHeadNotificationPort>,
+    ) -> Self {
+        self.application_head_notification = Some(notification);
+        self
     }
 
     /// Installs the closed one-snapshot symbolic query executor.
