@@ -400,10 +400,10 @@ impl RedbMaintenanceStorage {
         Ok(())
     }
 
-    /// Opens the pinned store for inspection. The read-only engine opens by
-    /// path, so the pinned handle must still name the store afterwards.
+    /// Opens the pinned store for inspection through its handle; the name must
+    /// still denote that file afterwards (defence in depth).
     fn inspect_pinned_store(&self, file: &File) -> Result<InspectionEngine, StorageError> {
-        let engine = InspectionEngine::open(&self.database_file, file)?;
+        let engine = InspectionEngine::open(file)?;
         self.require_pinned_store(file)?;
         Ok(engine)
     }

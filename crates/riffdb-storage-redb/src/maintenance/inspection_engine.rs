@@ -3,6 +3,36 @@ use super::{File, Path, StorageError, io_unavailable};
 use crate::error::{database_error, transaction_error};
 use redb::ReadableDatabase as _;
 
+/// Directories whose entry `N` re-opens this process's descriptor `N`, in
+/// order of preference.
+const DESCRIPTOR_DIRECTORIES: &[&str] = &["/proc/self/fd", "/dev/fd"];
+
+/// The descriptor path of `file` under the first directory that exists.
+#[cfg(unix)]
+fn descriptor_path(file: &File, directories: &[&str]) -> Result<std::path::PathBuf, StorageError> {
+    use std::os::fd::AsRawFd as _;
+    let descriptor = file.as_raw_fd().to_string();
+    for directory in directories {
+        let directory = Path::new(directory);
+        match std::fs::metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => return Ok(directory.join(&descriptor)),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_unavailable(error)),
+        }
+    }
+    Err(crate::error::storage_error(
+        riffdb_storage_api::StorageErrorKind::Unavailable,
+    ))
+}
+
+#[cfg(not(unix))]
+fn descriptor_path(_: &File, _: &[&str]) -> Result<std::path::PathBuf, StorageError> {
+    Err(crate::error::storage_error(
+        riffdb_storage_api::StorageErrorKind::Unavailable,
+    ))
+}
+
 /// An engine opened only to decide refusals. A cleanly closed file is opened
 /// read-only, so an inspection that ends in a refusal writes no byte of it.
 /// Only a file the engine reports as needing repair (`RepairAborted`: no saved
@@ -15,11 +45,19 @@ pub(super) enum InspectionEngine {
 }
 
 impl InspectionEngine {
-    /// Opens the store at `path`, whose pinned handle is `file`. The read-only
-    /// engine opens by path, so the caller verifies the pinned handle still
-    /// names the store after this returns, and again before any write.
-    pub(super) fn open(path: &Path, file: &File) -> Result<Self, StorageError> {
-        match redb::ReadOnlyDatabase::open(path) {
+    /// Opens the store through its pinned handle `file`, never by its name.
+    /// redb's read-only constructor takes a path, so it is given the kernel
+    /// descriptor path of `file`, which resolves to that exact inode even if
+    /// the store's name has been replaced. Without a descriptor directory the
+    /// open fails closed. The caller's re-check that the name still denotes
+    /// the pinned file is defence in depth.
+    pub(super) fn open(file: &File) -> Result<Self, StorageError> {
+        Self::open_through(file, DESCRIPTOR_DIRECTORIES)
+    }
+
+    fn open_through(file: &File, directories: &[&str]) -> Result<Self, StorageError> {
+        let descriptor = descriptor_path(file, directories)?;
+        match redb::Database::builder().open_read_only(descriptor) {
             Ok(database) => Ok(Self::ReadOnly(database)),
             Err(redb::DatabaseError::RepairAborted) => redb::Database::builder()
                 .create_file(file.try_clone().map_err(io_unavailable)?)
@@ -93,5 +131,79 @@ impl InspectionEngine {
                 crate::store::validate_follower_open(database, path, &media)
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    const WHICH: redb::TableDefinition<&str, u64> = redb::TableDefinition::new("which");
+
+    fn store(path: &Path, value: u64) {
+        let database = redb::Database::create(path).unwrap();
+        let transaction = database.begin_write().unwrap();
+        transaction
+            .open_table(WHICH)
+            .unwrap()
+            .insert("store", value)
+            .unwrap();
+        transaction.commit().unwrap();
+    }
+
+    fn which(read: &redb::ReadTransaction) -> u64 {
+        let table = read.open_table(WHICH).unwrap();
+        table.get("store").unwrap().unwrap().value()
+    }
+
+    // A store's name replaced after the owner pinned it cannot redirect the
+    // inspection: the engine reads the pinned file, read-only.
+    #[test]
+    fn inspection_reads_the_pinned_file_after_its_name_is_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let name = directory.path().join("store.redb");
+        let substitute = directory.path().join("substitute.redb");
+        store(&name, 1);
+        store(&substitute, 2);
+        let pinned = File::options().read(true).write(true).open(&name).unwrap();
+        let pinned_bytes = std::fs::read(&name).unwrap();
+        std::fs::rename(&substitute, &name).unwrap();
+
+        let engine = InspectionEngine::open(&pinned).unwrap();
+        assert!(matches!(engine, InspectionEngine::ReadOnly(_)));
+        assert_eq!(
+            which(&engine.begin_read().unwrap()),
+            1,
+            "inspection must read the pinned file"
+        );
+        drop(engine);
+        let by_name = redb::ReadOnlyDatabase::open(&name).unwrap();
+        assert_eq!(
+            which(&by_name.begin_read().unwrap()),
+            2,
+            "the name now denotes the substitute"
+        );
+        let mut reread = Vec::new();
+        std::io::Read::read_to_end(&mut &pinned, &mut reread).unwrap();
+        assert_eq!(
+            reread, pinned_bytes,
+            "a read-only inspection writes nothing"
+        );
+    }
+
+    // Without a descriptor directory there is no way to open the pinned
+    // handle read-only; inspection refuses rather than fall back to the name.
+    #[test]
+    fn inspection_fails_closed_without_a_descriptor_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let name = directory.path().join("store.redb");
+        store(&name, 1);
+        let pinned = File::options().read(true).write(true).open(&name).unwrap();
+        let missing = directory.path().join("no-descriptor-directory");
+        let refused = InspectionEngine::open_through(&pinned, &[missing.to_str().unwrap()]);
+        assert!(matches!(
+            refused,
+            Err(error) if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
+        ));
     }
 }

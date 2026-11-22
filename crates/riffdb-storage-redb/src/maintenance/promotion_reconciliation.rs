@@ -173,7 +173,7 @@ impl RedbMaintenanceStorage {
         }
         let (file, marker) = self.open_admissible_promotion_files()?;
         let found = {
-            let database = InspectionEngine::open(&self.database_file, &file)?;
+            let database = InspectionEngine::open(&file)?;
             self.verify_admissible_promotion_files(&file, &marker)?;
             let read = database.begin_read()?;
             let _resolver =
@@ -295,7 +295,7 @@ impl RedbMaintenanceStorage {
         {
             let (file, marker) = self.open_admissible_promotion_files()?;
             {
-                let database = InspectionEngine::open(&self.database_file, &file)?;
+                let database = InspectionEngine::open(&file)?;
                 self.verify_admissible_promotion_files(&file, &marker)?;
                 let read = database.begin_read()?;
                 let _resolver = crate::history_stub::HistoryResolver::register_beside(

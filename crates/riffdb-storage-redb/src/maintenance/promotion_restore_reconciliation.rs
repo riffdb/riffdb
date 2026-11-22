@@ -118,7 +118,7 @@ impl RedbMaintenanceStorage {
         // advance, so a refused start leaves the store exactly as it was.
         let (file, marker) = self.open_admissible_promotion_files()?;
         let (history, _resolver) = {
-            let database = super::InspectionEngine::open(&self.database_file, &file)?;
+            let database = super::InspectionEngine::open(&file)?;
             self.verify_admissible_promotion_files(&file, &marker)?;
             let read = database.begin_read()?;
             // The configured database's history stubs resolve from its own

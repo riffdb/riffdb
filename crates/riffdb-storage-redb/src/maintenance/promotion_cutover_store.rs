@@ -66,7 +66,7 @@ impl RedbMaintenanceStorage {
         // Every refusal is decided before any byte of the store is written:
         // a cleanly closed store is inspected read-only, and only a store
         // needing engine repair is opened writable (allocator state only).
-        let inspection = InspectionEngine::open(&self.database_file, &file)?;
+        let inspection = InspectionEngine::open(&file)?;
         if !self
             .database_parent_guard
             .regular_file_matches(name, &file)?
