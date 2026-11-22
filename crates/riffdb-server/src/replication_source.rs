@@ -25,6 +25,12 @@ const MAX_PREFETCH_FRAMES: usize = 64;
 const PREFETCH_TARGET_BYTES: usize = 256 * 1024;
 // A frame cannot be split. Retention is bounded by TARGET + one maximum
 // frame, independently of history size; no batch changes wire framing.
+// Each frame groups the complete receipts already published in the pinned
+// view, within the V3 transition and byte ceilings (ADR-0186 section 3), and
+// never waits to fill. A follower applies one storage transaction per frame
+// (REP-002), so a backlog costs one local flush per group rather than one per
+// source transaction; one-receipt framing capped follower apply below the
+// rate of a group-committing primary.
 #[derive(Default)]
 struct FrameBatch {
     frames: VecDeque<riffdb_service::ReplicationFrame>,
@@ -421,7 +427,7 @@ impl ReplicationItemSource for PublishedFrames {
                         )
                         .ok_or(riffdb_errors::ReplicationStreamErrorV3::CorruptHistory)?;
                         Ok(read_frame_batch(|| {
-                            cursor.next_frame().map(|frame| {
+                            cursor.next_coalesced_frame().map(|frame| {
                                 frame.map(|frame| {
                                     riffdb_service::ReplicationFrame::new(
                                         frame.into_bytes(),

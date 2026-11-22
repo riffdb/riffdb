@@ -26,8 +26,11 @@ async fn follower_stop_drains_complete_received_frame_before_engine_release() {
         let received_bytes = observing.await.unwrap();
         let received = ChangelogFrameV3::decode(&received_bytes).unwrap();
         let expected = Point::from_receipt(received.receipts().last().unwrap()).unwrap();
-        // The source can have a later, unreceived frame. Stop must neither
-        // discard this frame nor advance through that unreceived suffix.
+        // One frame groups every receipt already published when it was read,
+        // so publish a later source transaction while the receiver is parked.
+        // Stop must neither discard this frame nor advance through that
+        // unreceived suffix.
+        publish_later_source_receipt(&peer, fixture._scope.path());
         assert!(expected.sequence() < peer.history().tail().sequence());
         assert!(expected.sequence() > before.sequence());
         assert_eq!(readers.latest().unwrap().history().tail(), before);
@@ -76,6 +79,22 @@ async fn follower_stop_drains_complete_received_frame_before_engine_release() {
         drop(checked);
         drop(drained);
     }
+}
+
+/// Durably records a second source bootstrap hold: a real source transaction
+/// published after the receiver has already taken its frame.
+fn publish_later_source_receipt(peer: &FinitePeer, scope: &std::path::Path) {
+    let before = peer.history().tail();
+    let repository = peer
+        .ports
+        .bootstrap_repository(&scope.join("later-source-artifacts"))
+        .unwrap();
+    let mut source = repository
+        .begin(ReplicationSourceHoldIdV1::new([0x72; 16]).unwrap())
+        .unwrap();
+    while !source.advance().unwrap() {}
+    drop(source.finish().unwrap());
+    assert!(peer.history().tail().sequence() > before.sequence());
 }
 
 #[tokio::test]
