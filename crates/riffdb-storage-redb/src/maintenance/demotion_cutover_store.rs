@@ -65,7 +65,9 @@ impl RedbMaintenanceStorage {
         if has_journal_sidecar && !inspection.journal_at_engine_frontier(&self.database_file)? {
             drop(inspection);
             #[cfg(any(test, feature = "test-fixtures"))]
-            DEMOTION_JOURNAL_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut replayed) = DEMOTION_JOURNAL_REPLAYS.lock() {
+                replayed.push(self.database_file.clone());
+            }
             let store = crate::RedbStore::open_with_commit_profile(
                 &self.database_file,
                 crate::RedbCommitProfile::Hardened,
@@ -383,13 +385,16 @@ impl RedbMaintenanceStorage {
         Ok(anchor.point)
     }
 
-    /// How many demotions in this process replayed a journal before deciding
-    /// their refusals. Test evidence only.
+    /// How many demotions of the store at `path` in this process replayed its
+    /// journal before deciding their refusals. Keyed by store so concurrent
+    /// tests in one process do not observe each other. Test evidence only.
     #[cfg(any(test, feature = "test-fixtures"))]
     #[doc(hidden)]
     #[must_use]
-    pub fn demotion_journal_replays_for_test() -> u64 {
-        DEMOTION_JOURNAL_REPLAYS.load(std::sync::atomic::Ordering::Relaxed)
+    pub fn demotion_journal_replays_for_test(path: &Path) -> usize {
+        DEMOTION_JOURNAL_REPLAYS.lock().map_or(0, |replayed| {
+            replayed.iter().filter(|p| p.as_path() == path).count()
+        })
     }
 
     /// Pins the store file and its admissible format marker under custody.
@@ -431,8 +436,8 @@ impl RedbMaintenanceStorage {
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
-static DEMOTION_JOURNAL_REPLAYS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static DEMOTION_JOURNAL_REPLAYS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// A lossless switchover `Promotion` anchor receipt, checked from its bytes
 /// alone: no store state is needed to refuse a malformed or non-canonical one.

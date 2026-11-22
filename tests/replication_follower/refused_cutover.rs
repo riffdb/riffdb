@@ -205,7 +205,8 @@ fn demote_primary(fixture: &Fixture, fenced: &Fenced, expect_replay: bool) {
         anchor.fence.sequence() < anchor.handoff.sequence(),
         "the source committed receipts after its fence"
     );
-    let replays = RedbMaintenanceStorage::demotion_journal_replays_for_test();
+    let store = fixture.database("primary");
+    let replays = RedbMaintenanceStorage::demotion_journal_replays_for_test(&store);
     let point = owner
         .apply_demotion_to_attached_follower(
             anchor.handoff,
@@ -215,8 +216,8 @@ fn demote_primary(fixture: &Fixture, fenced: &Fenced, expect_replay: bool) {
         )
         .unwrap();
     assert_eq!(
-        RedbMaintenanceStorage::demotion_journal_replays_for_test() - replays,
-        u64::from(expect_replay),
+        RedbMaintenanceStorage::demotion_journal_replays_for_test(&store) - replays,
+        usize::from(expect_replay),
         "the journal replay branch"
     );
     let history = owner
