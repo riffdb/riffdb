@@ -8,7 +8,7 @@
 
 // req: DRV-019, REP-011, POC-005
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ use riffdb_api_grpc::generated::application_session_service_server::{
 };
 use riffdb_api_grpc::generated::command_service_server::{CommandService, CommandServiceServer};
 use riffdb_api_grpc::generated::contract_service_server::{ContractService, ContractServiceServer};
+use riffdb_api_grpc::generated::event_service_server::{EventService, EventServiceServer};
 use riffdb_api_grpc::{get_active_contract_result_to_proto, status_from_public_error};
 use riffdb_client_rust::generated::legal_spend::{
     Amount, CONTRACT_LINEAGE as LEGAL_SPEND_LINEAGE, CONTRACT_VERSION as LEGAL_SPEND_VERSION,
@@ -82,6 +83,23 @@ struct FailoverProbeNode {
     stored_input: Mutex<Option<v1::Value>>,
     sever_socket: Notify,
     barrier: Option<Arc<tokio::sync::Barrier>>,
+    /// Scripted answers to successive contextual reaction dispatches.
+    reaction_answers: Mutex<VecDeque<ReactionAnswer>>,
+    reaction_calls: AtomicUsize,
+    observed_reactions: Mutex<Vec<v1::ExecuteContextualReactionRequest>>,
+}
+
+/// One scripted answer to a contextual reaction dispatch.
+#[derive(Clone, Copy, Debug)]
+enum ReactionAnswer {
+    /// The node committed the reaction and the reply was lost in transit.
+    CommitAndLoseReply,
+    /// The node was demoted after the commit: it now refuses as a follower.
+    FollowerMode,
+    /// The node refuses the dispatch for authorization.
+    AuthorizationDenied,
+    /// The node replays the stored outcome of the committed reaction.
+    ReplayStoredOutcome,
 }
 
 impl FailoverProbeNode {
@@ -107,6 +125,9 @@ impl FailoverProbeNode {
             stored_input: Mutex::new(None),
             sever_socket: Notify::new(),
             barrier,
+            reaction_answers: Mutex::new(VecDeque::new()),
+            reaction_calls: AtomicUsize::new(0),
+            observed_reactions: Mutex::new(Vec::new()),
         })
     }
 }
@@ -371,6 +392,148 @@ impl ContractService for FailoverProbeSvc {
     }
 }
 
+#[tonic::async_trait]
+impl EventService for FailoverProbeSvc {
+    type StreamEventConsumerStream = Pin<
+        Box<dyn futures_util::Stream<Item = Result<v1::ConsumeEventStreamResponse, Status>> + Send>,
+    >;
+
+    async fn describe_event(
+        &self,
+        _request: Request<v1::DescribeEventRequest>,
+    ) -> Result<Response<v1::DescribeEventResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn replay_events(
+        &self,
+        _request: Request<v1::ReplayEventsRequest>,
+    ) -> Result<Response<v1::ReplayEventsResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn tail_events(
+        &self,
+        _request: Request<v1::TailEventsRequest>,
+    ) -> Result<Response<v1::TailEventsResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn consume_event_stream(
+        &self,
+        _request: Request<v1::ConsumeEventStreamRequest>,
+    ) -> Result<Response<v1::ConsumeEventStreamResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn stream_event_consumer(
+        &self,
+        _request: Request<v1::ConsumeEventStreamRequest>,
+    ) -> Result<Response<Self::StreamEventConsumerStream>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn acknowledge_event_stream(
+        &self,
+        _request: Request<v1::AcknowledgeEventStreamRequest>,
+    ) -> Result<Response<v1::EventConsumerMutationResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn negative_acknowledge_event_stream(
+        &self,
+        _request: Request<v1::NegativeAcknowledgeEventStreamRequest>,
+    ) -> Result<Response<v1::EventConsumerMutationResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn seek_event_stream_consumer(
+        &self,
+        _request: Request<v1::SeekEventStreamConsumerRequest>,
+    ) -> Result<Response<v1::EventConsumerMutationResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn retire_event_stream_consumer(
+        &self,
+        _request: Request<v1::RetireEventStreamConsumerRequest>,
+    ) -> Result<Response<v1::EventConsumerMutationResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn get_event_stream_consumer_status(
+        &self,
+        _request: Request<v1::GetEventStreamConsumerStatusRequest>,
+    ) -> Result<Response<v1::GetEventStreamConsumerStatusResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn consume_contextual_subscription(
+        &self,
+        _request: Request<v1::ConsumeContextualSubscriptionRequest>,
+    ) -> Result<Response<v1::ConsumeContextualSubscriptionResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn acknowledge_contextual_subscription(
+        &self,
+        _request: Request<v1::AcknowledgeContextualSubscriptionRequest>,
+    ) -> Result<Response<v1::EventConsumerMutationResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn negative_acknowledge_contextual_subscription(
+        &self,
+        _request: Request<v1::NegativeAcknowledgeContextualSubscriptionRequest>,
+    ) -> Result<Response<v1::EventConsumerMutationResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn get_contextual_subscription_status(
+        &self,
+        _request: Request<v1::GetContextualSubscriptionStatusRequest>,
+    ) -> Result<Response<v1::GetEventStreamConsumerStatusResponse>, Status> {
+        Err(Status::unimplemented("unused in reaction probe"))
+    }
+
+    async fn execute_contextual_reaction(
+        &self,
+        request: Request<v1::ExecuteContextualReactionRequest>,
+    ) -> Result<Response<v1::ExecuteCommandResponse>, Status> {
+        self.0.reaction_calls.fetch_add(1, Ordering::SeqCst);
+        self.0
+            .observed_reactions
+            .lock()
+            .expect("lock reactions")
+            .push(request.into_inner());
+        let answer = self
+            .0
+            .reaction_answers
+            .lock()
+            .expect("lock reaction answers")
+            .pop_front()
+            .expect("a scripted reaction answer");
+        match answer {
+            ReactionAnswer::CommitAndLoseReply => {
+                self.0.sever_socket.notify_waiters();
+                std::future::pending().await
+            }
+            ReactionAnswer::FollowerMode => {
+                Err(status_from_public_error(&PublicError::follower_mode()))
+            }
+            ReactionAnswer::AuthorizationDenied => Err(status_from_public_error(
+                &PublicError::authorization_denied(),
+            )),
+            ReactionAnswer::ReplayStoredOutcome => Ok(Response::new(stored_outcome(
+                1,
+                [0x44; 32],
+                "CommentAdded",
+                Vec::new(),
+            ))),
+        }
+    }
+}
+
 struct RunningProbe {
     node: Arc<FailoverProbeNode>,
     addr: std::net::SocketAddr,
@@ -405,11 +568,13 @@ impl RunningProbe {
         let svc_cmd = FailoverProbeSvc(Arc::clone(&node));
         let svc_contract = FailoverProbeSvc(Arc::clone(&node));
         let svc_session = FailoverProbeSvc(Arc::clone(&node));
+        let svc_event = FailoverProbeSvc(Arc::clone(&node));
         let join = tokio::spawn(
             Server::builder()
                 .add_service(CommandServiceServer::new(svc_cmd))
                 .add_service(ContractServiceServer::new(svc_contract))
                 .add_service(ApplicationSessionServiceServer::new(svc_session))
+                .add_service(EventServiceServer::new(svc_event))
                 .serve_with_incoming_shutdown(incoming, async move {
                     let _ = rx.await;
                 }),
@@ -1453,4 +1618,104 @@ async fn concurrent_failovers_and_failing_standbys_preserve_topology_invariants(
     primary.stop().await;
     denied_standby.stop().await;
     promoted.stop().await;
+}
+
+/// Dispatches one contextual reaction whose first dispatch commits on a node
+/// that loses the reply, with the node's later answers scripted.
+async fn reaction_after_a_lost_reply(
+    later: &[ReactionAnswer],
+) -> (
+    Result<riffdb_client_rust::ApplicationCommandResult, ApplicationClientError>,
+    RunningProbe,
+) {
+    let probe = RunningProbe::spawn(ProbeRole::UncertainStandby, "TicketDesk", 1, [0x5a; 32]).await;
+    {
+        let mut answers = probe.node.reaction_answers.lock().unwrap();
+        answers.push_back(ReactionAnswer::CommitAndLoseReply);
+        answers.extend(later.iter().copied());
+    }
+    let consumer = riffdb_client_rust::ApplicationEventConsumer::new(
+        riffdb_client_rust::ApplicationReactiveOperation::new(
+            [0x61; 32],
+            "TicketComments",
+            BTreeMap::new(),
+        )
+        .expect("operation"),
+        "reaction-probe",
+    )
+    .expect("consumer");
+    let reaction = riffdb_client_rust::ApplicationContextualReaction::checked(
+        "acknowledge",
+        "AddComment",
+        3,
+        vec![0x7c; 64],
+    )
+    .expect("reaction");
+    let command = ApplicationCommand::new(
+        "AddComment",
+        Some(1),
+        BTreeMap::from([(
+            "comment".to_owned(),
+            ApplicationValue::String("seen".to_owned()),
+        )]),
+    )
+    .expect("command");
+    let mut client = probe.client.clone();
+    let result = client
+        .execute_contextual_reaction(&consumer, &reaction, command, &CallMetadata::default())
+        .await;
+    (result, probe)
+}
+
+fn assert_outcome_unknown(
+    result: &Result<riffdb_client_rust::ApplicationCommandResult, ApplicationClientError>,
+    after: &str,
+) {
+    assert!(
+        matches!(
+            result,
+            Err(ApplicationClientError::Client(ClientError::OutcomeUnknown(
+                _
+            )))
+        ),
+        "a re-execution answered {after} says nothing about the committed first \
+         dispatch, so the reaction's outcome is unknown, got {result:?}"
+    );
+}
+
+// A reaction committed on a node that lost the reply and was then demoted
+// (or whose capability state changed) is re-executed under the same token.
+// The re-execution's answer is returned only when it is definite about the
+// first dispatch, a replayed outcome; a follower or authorization refusal
+// reports the outcome unknown, never itself (ADR-0382 decision 5).
+// req: CTX-005, DRV-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reaction_failed_over_after_commit_with_a_lost_reply_is_replayed_or_unknown_never_refused()
+ {
+    for refusal in [
+        ReactionAnswer::FollowerMode,
+        ReactionAnswer::AuthorizationDenied,
+    ] {
+        let (result, probe) = reaction_after_a_lost_reply(&[refusal]).await;
+        assert_outcome_unknown(&result, &format!("{refusal:?}"));
+        assert_eq!(probe.node.reaction_calls.load(Ordering::SeqCst), 2);
+        probe.stop().await;
+    }
+
+    let (result, probe) = reaction_after_a_lost_reply(&[ReactionAnswer::ReplayStoredOutcome]).await;
+    let result = result.expect("the replayed outcome is the reaction's result");
+    assert!(result.replayed);
+    assert_eq!(result.commit_sequence, Some(7));
+    assert_eq!(result.outcome.as_deref(), Some("CommentAdded"));
+    let observed = probe.node.observed_reactions.lock().unwrap().clone();
+    assert_eq!(observed.len(), 2);
+    assert_eq!(
+        observed[0].causation_token, observed[1].causation_token,
+        "the re-execution carries the same causation token"
+    );
+    assert_ne!(
+        observed[0].request_id, observed[1].request_id,
+        "each dispatch has its own request id"
+    );
+    probe.stop().await;
 }

@@ -28,10 +28,13 @@ const REACTION_DISPATCHES: u32 = 3;
 /// a stored outcome is replayed, and a reaction that was never admitted is
 /// executed once. Only an uncertain result is re-executed, at most
 /// [`REACTION_DISPATCHES`] dispatches in all, and the re-executions are
-/// bounded by one request deadline. A server answer to a re-execution is
-/// returned as it is; the server runs a reaction whose lease is no longer
-/// live replay-only, so a committed reaction still resolves to its outcome.
-/// Any other failure of a re-execution reports `OutcomeUnknown`.
+/// bounded by one request deadline. A re-execution's answer is returned as
+/// itself only when it is definite about the first submission: a replayed
+/// outcome, `CommandExecutionFailed`, or `IdempotencyKeyReuse`. Every other
+/// answer or failure of a re-execution, `AuthorizationDenied` and
+/// `FollowerMode` among them, says nothing about whether the first
+/// submission committed (another node, lease, or capability state may be
+/// answering), so it reports `OutcomeUnknown`.
 async fn execute_reaction_resolving_uncertainty(
     client: &mut crate::RiffDbClient,
     request: impl Fn(crate::RequestId) -> v1::ExecuteContextualReactionRequest,
@@ -54,21 +57,39 @@ async fn execute_reaction_resolving_uncertainty(
                 .await
             {
                 Err(error) if crate::status::carries_uncertainty(&error) => {}
-                // A server answer is definite: a replayed outcome, or a
-                // refusal of a reaction that has no stored outcome.
-                Err(
-                    error @ (crate::ClientError::Public(_) | crate::ClientError::Application(_)),
-                ) => return Err(error),
-                // A failure that never produced a server answer leaves the
-                // first submission's outcome unknown.
+                // A replayed outcome, or a replayed terminal answer for the
+                // same server-bound key, is definite about the first
+                // submission.
+                Ok(response) => return Ok(response),
+                Err(error) if reexecution_answer_is_definite(&error) => return Err(error),
+                // Any other answer or failure leaves the first submission's
+                // outcome unknown.
                 Err(_) => return Err(unknown()),
-                resolved => return resolved,
             }
         }
         Err(unknown())
     })
     .await;
     reexecuted.unwrap_or_else(|| Err(unknown()))
+}
+
+/// Whether a re-execution's failure is definite about the first submission:
+/// only a replayed `CommandExecutionFailed` or an `IdempotencyKeyReuse` for
+/// the same server-bound key is (ADR-0382 decision 5).
+fn reexecution_answer_is_definite(error: &crate::ClientError) -> bool {
+    use crate::{ApplicationErrorCode, PublicErrorKind};
+    match error {
+        crate::ClientError::Public(error) => matches!(
+            error.kind(),
+            PublicErrorKind::IdempotencyKeyReuse | PublicErrorKind::CommandExecutionFailed
+        ),
+        crate::ClientError::Application(error) => matches!(
+            error.code(),
+            ApplicationErrorCode::IdempotencyKeyReuse
+                | ApplicationErrorCode::CommandExecutionFailed
+        ),
+        _ => false,
+    }
 }
 
 /// Exact immutable reactive operation selected by generated code.
