@@ -12,18 +12,40 @@ requirement tags"). The prefix `CPC` occurs nowhere in `SPEC.md`.
 
 ## Acceptance-commit mechanics
 
-The acceptance commit touches only `adr/**`, `work_packages.yaml` and
-`SPEC.md`, and does all of the following together:
+ADR-0384 is accepted before ADR-0387: decision 14 relies on ADR-0384 step
+(vii) deleting `promised-epoch.v1` (3f8b4cf96). The ADR-0387 acceptance commit
+touches only `adr/**`, `work_packages.yaml` and `SPEC.md`, and does all of the
+following together:
 
 1. Sets ADR-0387 `status: accepted`, `accepted:` and `acceptance:`, adds
-   `CPC-001` to `CPC-016` to its `requirements`, and regenerates the index.
-2. Adds a subsection `### Raft control plane (ADR-0387)` after `REP-011` in
+   `CPC-001` to `CPC-019` to its `requirements`, and regenerates the index.
+2. Sets `status: superseded` and `superseded_by: [ADR-0387]` on ADR-0358 and
+   ADR-0366 (precedent ADR-0197), leaving their bodies unchanged.
+3. Retires ADR-0337's `OBL-0337-2` and `OBL-0337-3` whole by removing them
+   from its `obligations`, keeping `OBL-0337-1` (precedent ADR-0302 retiring
+   `OBL-0216-3`). No `struck_obligations` entry is added: that map keys deferred
+   body sentences naming a package with "must", and ADR-0337's body has none,
+   so an entry would fail `check-adr-obligations` as a stale struck source.
+   Their exact tuples (id, package, description, proof), preserved here:
+   - `OBL-0337-2`, package WP-905, proof
+     `epoch_vote_quorum_fences_stale_primary_and_elects_highest_frontier_candidate`:
+     "Persist promised_leadership_epoch durably on voters, fence out stale
+     epochs on follower appliers, and promote the highest-frontier candidate
+     via QuorumFenceCertificateV1 when the old primary is unreachable."
+   - `OBL-0337-3`, package WP-906, proof
+     `primary_lease_expiry_self_fences_and_auto_failover_promotes_new_primary`:
+     "Self-fence the primary before follower election_timeout expires when
+     voter quorum lease contact is lost, and automatically elect and promote
+     the highest-frontier follower with zero lost quorum commits."
+   Their behaviour is proven afresh by `CPC-004`, `CPC-007` and `CPC-008`.
+   ADR-0366's obligation lapses with its supersession.
+4. Adds a subsection `### Raft control plane (ADR-0387)` after `REP-011` in
    SPEC section 4.10 holding section 1's requirements, taking only the text
    after the colon (the parenthesised owner is not copied), and the row
    `` | `CPC-*` | Raft control plane for leadership, membership and fencing | ``
    after the `REP-*` row of Appendix E.
-3. Applies section 2 verbatim, each passage replaced whole.
-4. Adds each identifier to its owning package's `requirements`.
+5. Applies section 2 verbatim, each passage replaced whole.
+6. Adds each identifier to its owning package's `requirements`.
 
 A later commit marks this page superseded by `SPEC.md`.
 
@@ -32,64 +54,78 @@ A later commit marks this page superseded by `SPEC.md`.
 - `CPC-001` (WP-981): Only `riffdb-replication` MUST depend on OpenRaft, at
   the exact pinned version with default features off; no public item, protocol
   message, storage key, durable record, public error, log field or metric of
-  any crate MUST name an OpenRaft type, and the crate MUST forbid unsafe code.
+  any crate MUST name an OpenRaft type; the crate MUST forbid unsafe code; and
+  the admission authority cell MUST be a type of `riffdb-commit` or lower.
 - `CPC-002` (WP-981): The Raft log MUST hold only cluster initialisation,
   membership, primary designation and library blank entries, encoded as
   versioned records with compatibility fixtures; an application transaction,
   outcome, event, changelog frame, registration or hold MUST NOT be written to
-  it.
+  it; a designation's epoch MUST be the epoch base plus the term of its own log
+  id, and applying a second designation of one term MUST be refused.
 - `CPC-003` (WP-981): The control store MUST make every vote, log append,
   purge and snapshot durable before the corresponding reply or effect, MUST be
   separate from the commit coordinator, journal, backups and archives, and a
   process kill at each control durability boundary MUST recover without a
   second vote in one term or a lost committed entry.
-- `CPC-004` (WP-983): Under explored schedules of partitions, pauses, kills
-  and relative clock-rate error within the configured bound, at most one node
-  MUST admit writes per epoch, no two nodes MUST admit writes at overlapping
-  real times, and every designee MUST hold every quorum-acknowledged commit.
+- `CPC-004` (WP-983): Under explored schedules of partitions, pauses, kills,
+  leadership transfers, membership changes, suffix truncations and relative
+  clock-rate error within the bound, at most one node MUST admit writes per
+  epoch, no two nodes MUST admit writes at overlapping real times, every
+  designee MUST hold every quorum-acknowledged commit, a report off the latest
+  designated lineage MUST never outrank one on it, and no truncation MUST
+  remove a quorum-acknowledged commit.
 - `CPC-005` (WP-983): A primary MUST admit an authoritative write and release a
   locally durable result or a linearizable read only while it is the Raft
   leader, has applied its own designation at the current epoch and holds an
-  unexpired data lease; a release whose revalidation fails MUST return
-  `OutcomeUnknown` and keep same-key recovery.
-- `CPC-006` (WP-983): A member MUST NOT apply or acknowledge a changelog frame
-  of an epoch lower than its persisted vote, and a primary MUST count a quorum
-  acknowledgement only from a voter member naming its own epoch, in each
-  configuration of a joint membership.
-- `CPC-007` (WP-983): After the primary of an `auto_failover` cluster dies, a
-  surviving majority MUST designate a primary that admits writes, with no
-  quorum-acknowledged commit lost, including when a voter dies with it and
-  when one voter is configured.
+  unexpired data lease, checked for a read after its snapshot is taken; it
+  MUST close write and read admission before it sends a leadership transfer or
+  a vote request; a release whose check fails MUST return `OutcomeUnknown` and
+  keep same-key recovery.
+- `CPC-006` (WP-983): A member MUST NOT apply a changelog frame of an epoch
+  lower than its persisted vote; it MUST acknowledge a durable frame only
+  under the lock under which frontier reports read the vote and the durable
+  received frontier, with the vote published before the vote reply; and a
+  primary MUST count a quorum acknowledgement only from a voter member naming
+  its own epoch, in each configuration of a joint membership.
+- `CPC-007` (WP-983): After the primary of a three-voter `auto_failover`
+  cluster dies, the two surviving voters MUST designate a primary that admits
+  writes, a learner MUST re-attach to it, and no quorum-acknowledged commit
+  MUST be lost, including when a surviving voter holds a longer suffix of an
+  older epoch.
 - `CPC-008` (WP-983): A primary's data lease MUST be credited only from the
   send time of a heartbeat round acknowledged by a majority of every voter
-  configuration, MUST end before any voter can vote for a higher term under
-  the stated clock assumptions, and MUST stay valid while a writing primary's
-  voters are live, independent of changelog acknowledgement latency.
-- `CPC-009` (WP-985): A detected leader suspension MUST close the lease until a
-  later heartbeat is quorum-acknowledged, and a stopped, partitioned or
-  clock-skewed primary within the bound MUST never acknowledge a write that a
-  successor's history lacks.
-- `CPC-010` (WP-984): Voters and learners MUST change only by joint consensus
-  through the operator surface; a dead voter MUST be replaceable while a
-  majority is live; a change that leaves the configured quorum acknowledgement
-  count outside ceil(N/2) − 1 to N − 1 voter followers, or removes the
-  designated primary, MUST be refused.
+  configuration, measured on a clock that counts suspension, or held while a
+  self-quorum leader is not transferring; it MUST end before any voter can
+  vote for a higher term under the stated clock assumptions, and MUST stay
+  valid while a writing primary's voters are live, independent of changelog
+  acknowledgement latency.
+- `CPC-009` (WP-985): Under quorum acknowledgement, a stopped, partitioned,
+  suspended or clock-skewed primary within the bound MUST never have a write
+  acknowledged that a successor's history lacks, and a leader pause beyond the
+  lease MUST resume with admission closed.
+- `CPC-010` (WP-984): Voters and learners MUST change only through the
+  operator surface as explicit membership phases, never a library single-step
+  change; a dead voter MUST be replaceable while a majority is live; a change
+  that leaves the configured quorum acknowledgement count outside
+  ceil(N/2) − 1 to N − 1 voter followers, or removes the designated primary,
+  MUST be refused.
 - `CPC-011` (WP-984): A member or learner whose history is a prefix of the
-  designee's MUST re-attach to the new primary without operator action; a node
-  past the anchor MUST be refused as `history_diverged` with its data kept and
-  MUST rejoin only through an explicit rebootstrap whose audited receipt
-  records the discarded range.
+  designee's lineage MUST re-attach without operator action; under quorum
+  acknowledgement a node past its fork point MUST truncate exactly that suffix
+  and re-attach without operator action; under local acknowledgement it MUST
+  be refused as `history_diverged` with its data kept and MUST rejoin only
+  through `riffdb follower rebootstrap`, whose receipt records accepted loss.
 - `CPC-012` (WP-984): A new primary MUST hold a registration for every member
   and learner before admitting writes, and the registration of a current
   member MUST NOT be retired.
-- `CPC-013` (WP-984): A switchover under a control plane MUST be lossless,
-  preserve the history incarnation and re-attach the former primary at
-  `S_handoff + 1`; an operator promotion MUST be refused under quorum
-  acknowledgement unless the target is the frontier designee, MUST require an
-  explicit accepted-loss flag under local acknowledgement unless no
-  acknowledged write can be lost, and MUST record every frontier report and
-  the RPO; no operator surface MUST accept an epoch, term, vote, designation,
-  forced membership or unfence.
+- `CPC-013` (WP-984): A switchover under a control plane MUST close writes and
+  reads before the transfer, be lossless, preserve the history incarnation and
+  re-attach the former primary at `S_handoff + 1`; an operator promotion MUST
+  be refused under quorum acknowledgement unless the target is the frontier
+  designee, MUST require an explicit accepted-loss flag under local
+  acknowledgement unless no acknowledged write can be lost, and MUST record
+  every frontier report and the RPO; no operator surface MUST accept an epoch,
+  term, vote, designation, forced membership or unfence.
 - `CPC-014` (WP-983): A deployment without a control plane MUST create no
   control store, run no Raft task and perform no lease check, and its
   interactive and write-only measurements MUST remain within the ADR-0171
@@ -101,11 +137,25 @@ A later commit marks this page superseded by `SPEC.md`.
 - `CPC-016` (WP-984): Configuration MUST refuse `auto_failover` without a
   control plane and quorum acknowledgement, a configured `voters` list, and a
   clock-rate bound outside its range, each with a typed remedy.
+- `CPC-017` (WP-984): Before a membership configuration that drops a voter is
+  appended, the quorum-acknowledged frontier counted over the new
+  configuration alone MUST reach the highest quorum-acknowledged sequence, or
+  the change MUST be refused with membership unchanged.
+- `CPC-018` (WP-984): A node MUST refuse to start when its join marker exists
+  and its control store is missing or carries another node or cluster id;
+  control RPCs with a foreign cluster id MUST be refused; and a member's
+  database MUST NOT be restored, wiped or rewound except by suffix truncation
+  until it is removed from the membership.
+- `CPC-019` (WP-984): A suffix truncation MUST be preceded by a durable,
+  audited receipt on the primary naming the node, fork point, range and its
+  first, last and chained digests; MUST remove only frames past the fork
+  point; and MUST complete or resume after a crash at any step without
+  serving, acknowledging or reporting a position the receipt does not cover.
 
 ## 2. SPEC replacements
 
 Each passage is replaced whole; existing `req:` tags on replaced text are moved
-by the package that removes the old behaviour (WP-983).
+by the package that removes the old behaviour (WP-983, WP-984).
 
 **Section 1.1 row `Replication`.** Replace
 `| Replication | None | OpenRaft-based replication behind an internal facade |`
@@ -164,10 +214,22 @@ acknowledges the committed sequence, or fail closed with `OutcomeUnknown`
 members acknowledging under the primary's epoch, in each configuration of a
 joint membership.
 
-**`REP-011`.** Append: Under an ADR-0387 control plane the switchover MUST
-transfer Raft leadership to the target and commit its designation at
-`S_handoff` without a new history incarnation, and replication roles MUST come
-from applied control state rather than the role state file.
+**`REP-011`.** Replace with:
+
+- `REP-011`: Planned cluster switchover (`DemotePrimaryToFollower` and `follower
+  switchover`) MUST drain in-flight primary commits behind `CutoverHoldGate` to
+  `S_handoff`, transition the former primary cleanly to
+  `DemotedStandby(S_handoff)` without irreversible `PrimaryFenced` bricking,
+  promote the caught-up target follower at a higher leadership epoch
+  (`leadership_epoch + 1` without a control plane; under an ADR-0387 control
+  plane, the epoch of the target's designation after a Raft leadership
+  transfer, with writes and reads closed before the transfer) with a
+  continuous `Changelog V3` handoff anchor at `S_handoff` so the upgraded former
+  primary delta-attaches at `S_handoff + 1` without disk wipe or cursor
+  invalidation (while uncoordinated crash or quorum failover under `REP-005`
+  continues to advance `history_incarnation`), and persist runtime replication
+  role state in `<data_dir>/replication-role-state-v1.json` across restarts,
+  except that under a control plane roles come from applied control state.
 
 **Section 20.6 Stage B.** Replace the bullet beginning `- OpenRaft or
 equivalent consensus` with:
@@ -207,24 +269,178 @@ workstation toolchain:
 - Release history: 0.9.25 on 2026-07-28, 0.9.26 on 2026-11-09, 0.10.0 on
   2026-11-10 after 38 alphas, 0.10.1 on 2026-11-19. The 0.9 line with default
   features off still pulls `clap`, `byte-unit` and `rust_decimal`.
+- Read in the 0.10.1 source: the leader lease is `election_timeout_max`
+  (`engine/engine_config.rs`); `enable_pre_vote` defaults to `None`, off
+  (`config/config.rs`); the lease is credited from the send stamp of a
+  quorum-acknowledged heartbeat (`proposer/leader.rs`, `docs/protocol/
+  leader_lease.md`); a self-quorum leader's lease holds unless transferring
+  (`proposer/leader.rs` `is_lease_valid`); a lagging transfer target ignores
+  the transfer and every follower's lease is disabled by it
+  (`core/raft_core.rs`); `change_membership` writes a one-voter change in one
+  entry and every membership entry takes effect when appended
+  (`docs/faq/02-core-concepts/01-differences-from-raft.md`).
 - raft-rs (`raft` 0.7.0, TiKV, Apache-2.0): production-proven with pre-vote,
   check-quorum, lease reads and joint consensus, but last released 2023-03-07;
   its I/O-free core leaves storage, transport, ticking and lease timing to the
   embedder, and it brings a protobuf 2 or prost codec and `slog`. More binding
   code of our own, which is the risk this record exists to reduce.
 
-## 4. Open premises
+## 4. Normative detail
+
+Each clause binds the ADR-0387 decision it names.
+
+### 4.1 Acknowledgement and report ordering (decision 6a)
+
+The vote cell is published inside the control store's `save_vote`, after the
+vote is durable and before OpenRaft can send the vote reply. The applier checks
+the cell before it starts applying a frame and refuses a frame whose epoch is
+below the epoch the vote maps to. After the frame is durable it takes the
+report lock, reads the cell, and sends the acknowledgement only if the vote
+still maps to the frame's epoch. The report handler takes the same lock and
+reads the vote and the durable received frontier, which includes every frame
+that is durable whether or not it was acknowledged. So any acknowledged
+position is at or below every later report of that node.
+
+### 4.2 Ranking and lineage (decision 6c)
+
+A report carries its last applied frame's epoch, sequence, incarnation and
+history hash. Reports rank lexicographically by (last-frame epoch, sequence).
+A report is on the latest designated lineage when its history extends the
+anchor of the latest applied designation; one that does not is never ahead of
+one that does. Equal (epoch, sequence) with different hashes is corruption and
+fails closed. Chain lemma: a designee is chosen on the latest designated
+lineage, so every designation's anchor lies on the lineage of the designation
+before it and designated lineages form one chain. A transfer target is chosen
+only when strictly ahead; voter frontiers are frozen once they vote, so a chain
+of transfers moves strictly forward and ends. The leader sends a transfer only
+after the target's control log matches its own (a lagging target ignores it);
+a failed transfer is abandoned and reports are collected again in a new term.
+
+### 4.3 Clock domain (decision 7)
+
+OpenRaft instants are tokio's monotonic clock. The binding samples the offset
+`CLOCK_BOOTTIME − CLOCK_MONOTONIC` at least every L/8 and keeps the samples
+covering the last two lease periods. It converts t_s by adding the newest
+offset sampled at or before t_s; the offset only grows, so the converted t_s
+is never later than the true one and any suspension after it counts against
+the deadline, which is compared with `CLOCK_BOOTTIME` at every check. The
+L/100 term covers the sampling interval and clock-read granularity. Leader
+suspension needs no separate detector; a paused virtual machine whose clocks
+do not advance is outside the assumption (U4). A self-quorum leader (only
+voter) holds its lease while it is leader and not transferring, as OpenRaft's
+own `is_lease_valid` does; no other node can vote.
+
+### 4.4 Membership phases and barrier (decision 8)
+
+Every change is a sequence of `append_membership` entries, each appended only
+after the previous one commits: to add, learner then joint then voter; to
+remove or replace, joint (old, new) then new. A membership entry takes effect
+when appended, so the barrier runs before the entry that first excludes a
+current voter from either half: the primary waits, for at most the quorum
+acknowledgement timeout, until the highest sequence durable on the primary and
+acknowledged under its epoch by K voters of the new configuration alone
+reaches the highest quorum-acknowledged sequence so far. On timeout the change
+is refused and membership is unchanged. From the joint entry on, release needs
+the acknowledgement condition in each configuration. Adding a voter needs no
+barrier: every holder of a commit stays in the new configuration.
+
+### 4.5 Identity and start-up (decision 11)
+
+`cluster init` and the join step of `member add` write a join marker
+`<backup_root>/.maintenance/control-join.v1` (node id, cluster id, CRC) after
+the control store is durable. At start with a control plane configured: a
+marker without a store, or a store whose node or cluster id differs, refuses
+start with a typed remedy (`member remove` or `replace` on the cluster, then
+empty the data directory and join under a new id); no marker and no store
+means not a member. While the marker exists, `riffdb restore`, a bootstrap
+into the existing directory and any operation that lowers the applied position
+are refused, except decision 10's truncation. Reconciliation: an own
+designation not yet cut over resumes promotion through the existing receipts;
+a data lineage below another node's designation starts as a follower and
+re-attaches or truncates by decision 10.
+
+### 4.6 Suffix truncation (decision 10)
+
+*Fork point.* The node's fork point is the end of the longest common prefix of
+its history and the designee's lineage. By the chain lemma and one designation
+per term, frames of one epoch come from one primary in one order, so the first
+differing frame follows an anchor A_k of a designation D_k on the designee's
+lineage, and the node's frame there carries an older epoch.
+
+*Never quorum-acknowledged.* Every frame f of the suffix has epoch below
+epoch(D_k) and sequence above A_k: a frame of epoch(D_k) or later is streamed
+only from that designation's primary to a node at its anchor, which the node
+never was. By decision 6(d) applied to D_k, every quorum-acknowledged commit
+of an epoch below epoch(D_k) ranks at or below A_k on its lineage. So no frame
+of the suffix was quorum-acknowledged, and under quorum acknowledgement none
+was released as success; such clients hold `OutcomeUnknown` or nothing and
+resolve by same-key retry against the new primary. `Available` and `Bounded`
+reads the node served may have observed the suffix; causal tokens naming it
+fail closed after the `Fork` (REP-004).
+
+*Order.* (1) Under its exclusive owner the node computes the fork point, the
+range and the history hashes at the fork point, the first suffix frame and the
+head. (2) It asks the primary to record `SuffixDiscarded`; the primary checks
+that the fork point is on its lineage with a matching hash and commits an
+audit receipt through the coordinator, idempotent by node id, incarnation and
+range, and quorum-acknowledged. (3) The node writes a CRC intent file naming
+the receipt. (4) It rebuilds to the fork point: by inverse application of the
+suffix's receipts if they carry enough to invert [U9: WP-984 probes], else by
+bootstrapping a sibling store from the primary and swapping it in by rename
+and directory fsync, keeping the old store until the new one validates.
+(5) It removes the intent and re-attaches. A crash resumes from the intent;
+the receipt is idempotent. During (1) to (5) the node serves no reads, sends
+no acknowledgements, and reports its pre-truncation store, which ranks below
+the latest lineage.
+
+*Holds, registrations, backups.* The primary's registration for the node holds
+history from the fork point, so the rebuild can stream. Registrations and holds
+the node held as a former primary go with the suffix; the new primary's
+replicated rows govern. The receipt is history on the primary and so in its
+backups and archives. Backups of the node taken before truncation keep the
+stale lineage and are refused for a member (4.5) and by incarnation checks
+elsewhere.
+
+*Local acknowledgement.* The suffix may have been acknowledged, so nothing is
+automatic: `riffdb follower rebootstrap` runs the same steps with the receipt
+marked accepted loss.
+
+### 4.7 Transfer, campaign and reads (decisions 5 and 7)
+
+OpenRaft disables every follower's lease on an authorised transfer and lets a
+transferred-to or campaigning node collect votes at once [R:
+`core/raft_core.rs` `HandleTransferLeader`, `engine/engine_impl.rs`
+`authorized_transfer`]. The binding's network layer therefore closes write and
+read admission, synchronously, before it sends a transfer or a vote request
+from a node holding admission. A read takes its snapshot first and checks the
+lease after.
+
+## 5. Proof of decision 6(d)
+
+Let c be a commit of epoch e, released under quorum acknowledgement: it was
+durable on the primary and acknowledged by K voters, each while its vote
+mapped to e (4.1), so it is in the durable received frontier of K + 1 nodes.
+A designation D at term t > e uses reports from a majority M of every voter
+configuration, each read after its vote reached t. If c's holders and M are in
+one configuration, K + 1 plus a majority exceeds N (decision 8), so some
+holder h is in M. A voter dropped since c was released was replaced only after
+the new configuration alone covered c (4.4). h's report is at or above c on
+c's lineage (4.1). Reports on the latest lineage outrank others (4.2), and the
+designee ranks at or above h, so the designee's history contains c.
+
+## 6. Open premises
 
 | Id | Premise | Probed by |
 |---|---|---|
 | U1 | The initial vote can be seeded so the epoch base is 0 | WP-980 |
 | U2 | Only promotion and the certificate assume epoch + 1 | WP-980 |
 | U3 | The coordinator can open a new admission generation in process | WP-983 |
-| U4 | Clock behaviour of a paused virtual machine on the campaign hosts | WP-985, ADR-0385 |
+| U4 | A paused virtual machine's clocks advance on the campaign hosts | WP-985, ADR-0385 |
 | U5 | Replicated registrations survive promotion as usable holds | WP-984 |
 | U6 | A prefix follower resumes across a `Fork` through the inheritance fact | WP-984 |
 | U7 | The exclusive maintenance owner covers the control store | WP-981 |
 | U8 | Steady-state heartbeats write nothing to the control store | WP-980 |
+| U9 | V3 receipts carry enough to invert a suffix in place | WP-984 |
 
 A premise that proves false stops its package, which reports to the
 maintainer before building around it.

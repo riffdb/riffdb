@@ -37953,7 +37953,7 @@ work_packages:
   - scripts/**
   deliverables:
   - "Workspace dependency `openraft = { version = \"=0.10.1\", default-features = false, features = [\"tokio-rt\"] }` used only by `riffdb-replication`, which forbids unsafe code and joins its own layer in `scripts/check-crate-graph`."
-  - "Tests in `crates/riffdb-replication/tests/` over an in-memory network and paused clock pinning: the leader's quorum lease is credited from heartbeat send time; a follower refuses a vote while its leader lease is live; pre-vote leaves the term unchanged when it loses; transfer reaches a voter whose control log lags; a joint change replaces a dead voter in a three-voter group; the standard leader id admits one leader per term; the metrics watch exposes `last_quorum_acked`; steady-state heartbeats perform no storage write (U8); and the initial vote can or cannot be seeded (U1)."
+  - "Tests in `crates/riffdb-replication/tests/` over an in-memory network and paused clock pinning: the leader lease equals `election_timeout_max` and is credited from heartbeat send time; a follower refuses a vote while its leader lease is live; an authorised transfer disables every follower's lease; a target whose control log lags ignores a transfer, and one whose log matches takes it; pre-vote is off by default and, set to `Some(true)`, leaves the term unchanged when it loses; `change_membership` writes a one-voter change as a single entry, and explicit `append_membership` phases replace a dead voter in a three-voter group; a membership entry takes effect when appended; a self-quorum leader's lease holds while not transferring; the standard leader id admits one leader per term; the metrics watch exposes `last_quorum_acked`; steady-state heartbeats perform no storage write (U8); and the initial vote can or cannot be seeded (U1)."
   - An inventory of every non-test site that assumes the leadership epoch grows by exactly one (U2), recorded as an ADR-0387 amendment.
   - "`cargo deny check` and `cargo audit` results, the final pin and feature set, and the measured tree, recorded in `decisions_taken`."
   acceptance_commands:
@@ -37979,7 +37979,8 @@ work_packages:
     facade API of RiffDB types, the closed control entry set as versioned
     protobuf records with fixtures, the control store in `riffdb-storage-redb`
     behind a `riffdb-storage-api` port, OpenRaft's log, vote, state machine and
-    snapshot adapters over it, and the confinement architecture check. Not yet
+    snapshot adapters over it, the admission authority cell as a type of
+    `riffdb-commit`, and the confinement architecture check. Not yet
     wired into the daemon. It claims pending CPC-001, CPC-002 and CPC-003 once
     ADR-0387's acceptance commit adds them to SPEC.
   requirements: [REP-001]
@@ -37989,14 +37990,16 @@ work_packages:
   - adr/README.md
   - adr/0387-raft-control-plane-for-leadership-membership-and-fencing.md
   - crates/riffdb-replication/**
+  - crates/riffdb-commit/**
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
   - crates/riffdb-proto/**
   - proto/**
   deliverables:
-  - "Facade: a control-plane handle, a lock-free authority cell of epoch and deadline, and a membership view, none naming an OpenRaft type."
+  - "Facade: a control-plane handle and a membership view, none naming an OpenRaft type, writing a lock-free authority cell of epoch and deadline whose type lives in `riffdb-commit`."
   - The closed entry set of decision 3 as versioned protobuf records with frozen compatibility fixtures, and a test that no other entry kind decodes.
-  - "`<database>.control.redb` store port and redb implementation with immediate durability, bounded snapshot and purge, held under the exclusive maintenance owner (U7)."
+  - "`<database>.control.redb` store port and redb implementation with immediate durability, bounded snapshot and purge, held under the exclusive maintenance owner (U7), minting the random node id and publishing the vote cell inside `save_vote` (annex 4.1)."
+  - Apply-time refusal of a second designation in one term, with the epoch taken from the entry's own log id.
   - "`scripts/check-consensus-confinement`, wired into `./scripts/ci-all`, failing on any OpenRaft path outside the crate's private modules, a re-export, or another crate's OpenRaft edge, with a self-test."
   - A process-kill matrix at every control durability boundary proving no second vote in one term and no lost committed entry.
   acceptance_commands:
@@ -38056,16 +38059,19 @@ work_packages:
   name: Bind write admission, frame fencing, designation and the lease to the control plane
   tier: guarantee
   depends_on: [WP-982, WP-970]
-  objective: Implement ADR-0387 decisions 4 to 7, 9 and 13 and answer U3.
+  objective: Implement ADR-0387 decisions 4 to 7, 9 and 13 and annex 4.1 to
+    4.3 and 4.7, and answer U3.
     Bind coordinator admission and release to leadership, the node's own
     designation and the data lease; make the epoch the term; fence frames and
-    acknowledgements by the persisted vote; build the sealed frontier
-    designation with leadership transfer; credit the lease from quorum-
-    acknowledged heartbeat send time on CLOCK_BOOTTIME with suspension
-    detection; remove the custom election, epoch vote, certificate, voter
-    exclusion and lease tracker. Starts by adding the three failing repro tests
-    of 2026-11-21 to `tests/replication_follower/auto_failover.rs` and recording
-    them RED. It claims pending CPC-004 to CPC-008 and CPC-014.
+    acknowledgements by the persisted vote under the report lock; build the
+    sealed frontier designation ranked by (last-frame epoch, sequence) with
+    leadership transfer; close admission before any transfer or vote request;
+    credit the lease from quorum-acknowledged heartbeat send time converted to
+    CLOCK_BOOTTIME; remove the custom election, epoch vote, certificate, voter
+    exclusion and lease tracker. Starts by re-topologising the repro tests of
+    2026-11-21 to three voters (the primary included) plus a learner in
+    `tests/replication_follower/auto_failover.rs` and recording them RED. It
+    claims pending CPC-004 to CPC-008 and CPC-014.
   requirements: [REP-003, REP-005, REP-006]
   required_adrs: [ADR-0387, ADR-0337, ADR-0072, ADR-0353, ADR-0384]
   allowed_paths:
@@ -38083,8 +38089,8 @@ work_packages:
   - crates/riffdb-sim/**
   - proto/**
   deliverables:
-  - "`three_voters_elect_one_of_them_after_the_primary_dies`, `two_surviving_voters_of_three_elect_after_the_primary_and_a_voter_die` and `three_live_voters_keep_a_writing_primary_leased`, RED on the unpatched tree and GREEN after, beside the green `a_sole_voter_elects_itself_after_its_primary_dies`, each with a zero-lost-quorum-commit assertion."
-  - An explored-schedule model in `riffdb-sim` (seeded network, pauses, kills and clock rates within the bound; Shuttle where task interleavings matter) checking one writer per epoch, no overlapping writers in real time, and that every designee holds every quorum-acknowledged commit.
+  - "Real-daemon tests at three voters (the primary included) plus a learner: `two_of_three_voters_designate_a_new_primary_after_the_primary_dies` (the learner re-attaches), `a_stale_lineage_voter_is_never_designated_over_quorum_acknowledged_commits` (a survivor holds a longer older-epoch suffix) and `three_live_voters_keep_a_writing_primary_leased`, RED on the unpatched tree and GREEN after, each with a zero-lost-quorum-commit assertion. `a_sole_voter_elects_itself_after_its_primary_dies` has no majority after primary loss under Raft; it is replaced by the first and its tags move."
+  - An explored-schedule model in `riffdb-sim` (seeded network, pauses, kills, leadership transfers, membership phases, suffix truncations and clock rates within the bound; Shuttle where task interleavings matter, including the acknowledgement and report lock) checking one writer per epoch, no overlapping writers in real time, lineage ranking, and that every designee holds, and no truncation removes, any quorum-acknowledged commit.
   - Real-daemon tests that a release after lease expiry returns `OutcomeUnknown`, that a member refuses frames and acknowledgements of an epoch below its vote, and that changelog acknowledgement latency never fences a leased primary.
   - Removal of `QuorumFenceCertificateV1`, `RequestReplicationEpochVote`, the voter exclusion, `promised-epoch.v1` handling and `PrimaryQuorumLeaseTracker`, with their tags moved to the replacing tests.
   - PERF-008 interactive and write-only runs without a control plane within the ADR-0171 stability rule of the pre-change build, and a test that such a deployment has no control store or Raft task.
@@ -38094,7 +38100,7 @@ work_packages:
   - ./scripts/check-adr-obligations
   - ./scripts/check-requirement-coverage
   - ./scripts/ci-all
-  exit_gate: The four automatic-failover tests pass on the production default
+  exit_gate: The three automatic-failover tests pass on the production default
     durability, the model reports no violation over its frozen seed budget,
     and PERF-008 without a control plane meets the stability rule.
   standing_design_tests:
@@ -38108,15 +38114,18 @@ work_packages:
 - id: WP-984
   name: Membership, re-attachment, registrations and the cluster operator surface
   tier: guarantee
-  depends_on: [WP-983, WP-968]
-  objective: Implement ADR-0387 decisions 8, 10, 12 and 14 and answer U5 and
-    U6 first. Joint-consensus membership through `riffdb cluster`, learners for
-    asynchronous followers, registration and retirement gating, automatic
-    re-attachment of prefix followers including across a Fork, typed
-    divergence with an audited rebootstrap receipt, switchover by leadership
-    transfer, accepted-loss promotion under local acknowledgement only,
-    configuration and Helm values, and the handbook. It claims pending CPC-010
-    to CPC-013 and CPC-016.
+  depends_on: [WP-983]
+  objective: Implement ADR-0387 decisions 8, 10, 11 (identity), 12 and 14 and
+    annex 4.4 to 4.6, answering U5, U6 and U9 first. Explicit membership phases
+    with the voter-drop barrier through `riffdb cluster`, learners for
+    asynchronous followers, registration and retirement gating, node identity
+    and the join marker with restore refusal, automatic re-attachment of prefix
+    followers including across a Fork, automatic suffix truncation with its
+    audited receipt under quorum acknowledgement and `riffdb follower
+    rebootstrap` with accepted loss under local acknowledgement, switchover by
+    leadership transfer, accepted-loss promotion under local acknowledgement
+    only, configuration and Helm values, and the handbook. It claims pending
+    CPC-010 to CPC-013 and CPC-016 to CPC-019.
   requirements: [REP-005, REP-006, REP-011]
   required_adrs: [ADR-0387, ADR-0353, ADR-0374, ADR-0376, ADR-0384]
   allowed_paths:
@@ -38133,9 +38142,10 @@ work_packages:
   - crates/riffdb-proto/**
   - proto/**
   - release/helm/**
+  - release/RELEASE_NOTES.md
   deliverables:
   - "`riffdb cluster init|status|member add|promote|remove|replace|switchover|promote` over administrative gRPC, with typed refusals for intersection-breaking changes, removal of the designated primary, and promotion that could lose a quorum-acknowledged commit."
-  - Real-daemon tests that a three-voter cluster replaces a dead voter and then survives a second primary loss, that followers re-attach to a new primary without operator action, and that a diverged node is refused and rejoins only by `riffdb follower rebootstrap` with a receipt naming the discarded range.
+  - Real-daemon tests that a three-voter cluster replaces a dead voter and then survives a second primary loss; that removing a voter waits for the new configuration to cover the highest quorum-acknowledged sequence; that followers re-attach without operator action; that under quorum acknowledgement the deposed primary truncates its suffix after a durable receipt naming the range and digests, including after a kill at each truncation step; that under local acknowledgement a diverged node is refused and rejoins only by `riffdb follower rebootstrap` with an accepted-loss receipt; and that a member with a lost control store refuses to start and a member's restore is refused.
   - Configuration refusing `voters`, automatic failover without a control plane and quorum acknowledgement, and an out-of-range clock bound; Helm values for the control plane.
   - "Handbook: follower administration, configuration and a cluster page reachable from `docs/SUMMARY.md`; `docs/VISION.md`'s replication sentence; the release-note entry."
   acceptance_commands:
@@ -38151,8 +38161,8 @@ work_packages:
     interface_safety: No command names an epoch, term, vote or designation, forces membership or unfences; accepted loss exists only under local acknowledgement, named and recorded.
     scale: Membership, learners and reports stay within the voter maximum and bounded learner count.
   human_review_triggers:
-  - Membership changes without joint consensus or without an operator command.
-  - A node's history suffix is discarded without the audited rebootstrap receipt.
+  - Membership changes without explicit phases, the voter-drop barrier, or an operator command.
+  - A node's history suffix is discarded beyond its fork point or without its durable audited receipt.
 
 - id: WP-985
   name: Real-daemon partition, pause and kill matrix and endurance prerequisites
@@ -38176,7 +38186,7 @@ work_packages:
   - fixtures/endurance/**
   - docs/**
   deliverables:
-  - A real-daemon matrix with a history check that no two nodes acknowledge writes in overlapping intervals and no acknowledged write is missing from a successor, under each fault, repeated over a frozen seed set.
+  - A real-daemon matrix under quorum acknowledgement with a history check that no two nodes acknowledge writes in overlapping intervals and no acknowledged write is missing from a successor, under each fault including leadership transfer and membership change, repeated over a frozen seed set.
   - A leader pause beyond the lease that resumes fenced, and a detected suspension that closes the lease until a later heartbeat is quorum-acknowledged.
   - ADR-0385 catalog entries for voter replacement, transfer switchover, minority-leader partition and pause beyond the lease, each naming its prerequisite packages, and the measured VM-pause clock behaviour recorded for U4.
   acceptance_commands:
