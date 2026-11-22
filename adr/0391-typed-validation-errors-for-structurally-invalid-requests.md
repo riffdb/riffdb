@@ -67,8 +67,7 @@ Authentication, database selection and readiness admission run before either lay
 6. **Recovery.** Validation's registry recovery is caller correction. No retry helper retries it, and the Rust client returns `ClientError::Public` with kind `Validation` without client changes.
 7. **Compatibility.** No proto, durable byte or registry value changes. For a structural rejection on a `riffdb.v1` RPC, `grpc-message` changes and details appear. A caller that matched the old message text breaks. That is allowed before 1.0 and is stated in the release notes. No first-party client could classify the old form.
 8. **Documentation.** `docs/reference/ERRORS.md` states that a structurally invalid request returns this validation error and that its content is fixed. `docs/getting-started/APPLICATION-ERRORS.md` keeps emergency internal containment as the server's only details-free error after authentication.
-
-## Tests and fixtures that change, and why
+9. **Tests and fixtures that change, and why.**
 
 - `offline_maintenance_structural_invalidity_is_generic_and_closed` asserts empty details. It lives in `crates/riffdb-api-grpc/src/generated/conversion.rs` and in its frozen source, `fixtures/compatibility/operation-adapters-v1/riffdb-api-grpc/conversion.rs.in`. It changes to assert the one fixed validation error. "Generic and closed" still holds; the error is now typed. The frozen fixture changes because it is the generator's source for `invalid_request()`. `./scripts/generate-operation-adapters` regenerates the output and rewrites that file's hash line in `fixtures/compatibility/public-adapter-freeze-v1.tsv`.
 - `tests/grpc/grpc_end_to_end.rs`, the strict server decode test for Execute: the 4,097-component, malformed packed-float and duplicate-oneof cases assert "invalid protobuf message" with empty details. They change to the validation status. The 4,096-component acceptance cases do not change.
