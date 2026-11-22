@@ -1206,6 +1206,14 @@ impl DriverHost {
                     Ok(query) => query,
                     Err(error) => return application_error(request_id, spec, error, false),
                 };
+                // The caller's invocation deadline bounds the routed query and
+                // any server-side freshness wait (sent as `grpc-timeout`).
+                let metadata = std::time::Instant::now()
+                    .checked_add(Duration::from_millis(options.deadline_millis))
+                    .map_or_else(
+                        || metadata.clone(),
+                        |deadline| metadata.clone().with_request_deadline(deadline),
+                    );
                 if accept_compact_result || accept_packed_result {
                     match crate::dispatch_named_query(&mut client, &metadata, query, true).await {
                         Ok(crate::QueryDispatchResult::Wire(response))

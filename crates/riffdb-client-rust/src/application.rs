@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
 use riffdb_errors::{
@@ -577,6 +577,27 @@ pub struct StableApplicationClient {
     pinned_contract: Option<PinnedContractIdentity>,
     startup_contract_wait: Duration,
     topology: Option<Arc<ClientTopology>>,
+    request_timeout: Duration,
+}
+
+/// Logical deadline of one query when the caller supplies none: the
+/// first-party transports' default per-request timeout.
+const DEFAULT_QUERY_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Largest share of a query's deadline a routed read-after-commit attempt may
+/// spend on a read replica before falling back to the primary.
+///
+/// A follower holds such a read until its applied frontier reaches the floor.
+/// In the local release shake-down a caught-up follower answered those reads
+/// in 48 ms at the median; 250 ms covers that with fivefold headroom, while a
+/// lagging replica costs a routed read at most a quarter of a second before
+/// the primary, whose acknowledged commits are always visible, answers.
+const MAX_ROUTED_REPLICA_FRESHNESS_WAIT: Duration = Duration::from_millis(250);
+
+/// The replica share of one routed read-after-commit query: a quarter of the
+/// time remaining, capped at [`MAX_ROUTED_REPLICA_FRESHNESS_WAIT`].
+fn routed_replica_share(deadline: Instant) -> Duration {
+    (deadline.saturating_duration_since(Instant::now()) / 4).min(MAX_ROUTED_REPLICA_FRESHNESS_WAIT)
 }
 
 fn validate_loopback_cleartext_endpoint(endpoint: &str) -> Result<(), ClientError> {
@@ -678,7 +699,9 @@ impl StableApplicationClient {
         let inner = crate::VerifiedTlsConnector::new(config.clone())?
             .connect_with_request_timeout(request_timeout)
             .await?;
-        Ok(Self::from_client(inner))
+        let mut client = Self::from_client(inner);
+        client.request_timeout = request_timeout;
+        Ok(client)
     }
 
     /// Connects the application facade from one bounded loopback cleartext URI
@@ -706,6 +729,7 @@ impl StableApplicationClient {
             pinned_contract: None,
             startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
+            request_timeout: DEFAULT_QUERY_DEADLINE,
         })
     }
 
@@ -723,6 +747,7 @@ impl StableApplicationClient {
             pinned_contract: None,
             startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
+            request_timeout: DEFAULT_QUERY_DEADLINE,
         }
     }
 
@@ -757,6 +782,7 @@ impl StableApplicationClient {
             pinned_contract: None,
             startup_contract_wait: DEFAULT_STARTUP_CONTRACT_WAIT,
             topology: None,
+            request_timeout: DEFAULT_QUERY_DEADLINE,
         }
     }
 
@@ -1262,6 +1288,23 @@ impl StableApplicationClient {
         query: NamedQuery,
         metadata: &CallMetadata,
     ) -> Result<app_v1::ExecuteQueryResponse, ApplicationClientError> {
+        // One logical deadline for every attempt, sent as `grpc-timeout` so a
+        // server-side freshness wait never outlives the caller.
+        let deadline = Instant::now().checked_add(self.request_timeout).map_or(
+            metadata.request_deadline(),
+            |own| {
+                Some(
+                    metadata
+                        .request_deadline()
+                        .map_or(own, |caller| caller.min(own)),
+                )
+            },
+        );
+        let deadline_metadata = match deadline {
+            Some(deadline) => metadata.clone().with_request_deadline(deadline),
+            None => metadata.clone(),
+        };
+        let metadata = &deadline_metadata;
         self.sync_active_from_topology();
         if self.topology.is_none() {
             let mut active = self.peer_client();
@@ -1306,15 +1349,39 @@ impl StableApplicationClient {
                     return Ok(response);
                 }
                 _ => {
+                    // A read-after-commit floor may make a lagging replica
+                    // wait; bound every replica attempt together by a small
+                    // share of the deadline, then fall back to the primary
+                    // with what remains. Reads without a floor never wait.
+                    let replica_deadline = query
+                        .minimum_application_head
+                        .and(deadline)
+                        .map(|deadline| Instant::now() + routed_replica_share(deadline));
+                    let replica_metadata = match replica_deadline {
+                        Some(share) => metadata.clone().with_request_deadline(share),
+                        None => metadata.clone(),
+                    };
                     let start =
                         topology.next_replica.fetch_add(1, Ordering::Relaxed) % replicas.len();
                     for offset in 0..replicas.len() {
                         let replica_idx = (start + offset) % replicas.len();
                         let mut replica = replicas[replica_idx].clone();
-                        match replica
-                            .execute_named_application_query_wire(query.clone(), metadata)
+                        let attempt = replica
+                            .execute_named_application_query_wire(query.clone(), &replica_metadata);
+                        let result = match replica_deadline {
+                            Some(share) => match tokio::time::timeout_at(
+                                tokio::time::Instant::from_std(share),
+                                attempt,
+                            )
                             .await
-                        {
+                            {
+                                Ok(result) => result,
+                                // The share is spent: the primary answers.
+                                Err(_) => break,
+                            },
+                            None => attempt.await,
+                        };
+                        match result {
                             Ok(response) => {
                                 if let Some(pinned) = &pinned {
                                     validate_pinned_query_response(&response, pinned)?;
@@ -1326,8 +1393,13 @@ impl StableApplicationClient {
                                 return Ok(response);
                             }
                             Err(error)
-                                if application_query_error_allows_replica_fallback(&error) => {}
+                                if application_query_error_allows_replica_fallback(&error)
+                                    || (replica_deadline.is_some()
+                                        && application_query_error_is_deadline(&error)) => {}
                             Err(error) => return Err(error),
+                        }
+                        if replica_deadline.is_some_and(|share| Instant::now() >= share) {
+                            break;
                         }
                     }
                 }
@@ -3633,6 +3705,16 @@ const fn client_error_triggers_standby_failover(error: &ClientError) -> bool {
     }
 }
 
+/// A replica attempt that ended at its own (shortened) deadline.
+const fn application_query_error_is_deadline(error: &ApplicationClientError) -> bool {
+    matches!(
+        error,
+        ApplicationClientError::Client(ClientError::DetailsFree(
+            DetailsFreeStatus::DeadlineExceeded
+        ))
+    )
+}
+
 const fn application_query_error_allows_replica_fallback(error: &ApplicationClientError) -> bool {
     match error {
         ApplicationClientError::Client(client) => match client {
@@ -4454,6 +4536,18 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routed_replica_share_is_a_quarter_capped_at_the_freshness_wait() {
+        let now = Instant::now();
+        assert_eq!(
+            routed_replica_share(now + Duration::from_secs(30)),
+            MAX_ROUTED_REPLICA_FRESHNESS_WAIT
+        );
+        let short = routed_replica_share(now + Duration::from_millis(400));
+        assert!(short <= Duration::from_millis(100), "{short:?}");
+        assert_eq!(routed_replica_share(now), Duration::ZERO);
+    }
     use riffdb_errors::ApplicationErrorCode;
 
     #[test]

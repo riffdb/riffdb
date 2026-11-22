@@ -124,6 +124,13 @@ replica list supplies endpoints for eligible reads that satisfy the request's
 freshness requirements. Both lists use the configured TLS trust root and server
 name. The host checks each endpoint against the same exact application identities.
 
+Each query carries the invocation's `deadline_millis` to the server as the
+standard gRPC deadline, so a follower's wait for a `read_after_commit` floor
+ends no later than the caller's deadline. A `read_after_commit` query routed to
+a read replica spends at most a quarter of the remaining deadline, capped at
+250 milliseconds, at the replicas before it falls back to the primary with the
+rest.
+
 When a configured `credential_file` is rotated atomically on disk
 (`riffdb application deploy --replace-role-credential` or
 `riffdb capability rotate`), `riffdb-driverd` detects the inode/mtime change and

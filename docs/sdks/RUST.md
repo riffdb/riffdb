@@ -55,6 +55,15 @@ through `QueryOptions` without encoding it as symbolic input and rejects a
 simultaneous low-level cursor option. Each method performs one bounded request;
 no generated helper walks pages for count, offset, filtering, or sorting.
 
+Every named or generated query sends its deadline to the server as the
+standard gRPC deadline (`grpc-timeout`): the client's request timeout, 30
+seconds by default or the value given to
+`connect_verified_tls_with_request_timeout`. A follower waiting for a
+`read_after_commit` floor stops at that deadline. With
+`with_read_replica_clients`, a `read_after_commit` query spends at most a
+quarter of its remaining deadline, capped at 250 milliseconds, at the replicas,
+then falls back to the primary with the rest.
+
 ```rust,ignore
 let outcome = client
     .create_item(CreateItemInput {

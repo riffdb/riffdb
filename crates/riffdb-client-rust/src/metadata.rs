@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
+use std::time::Instant;
 
 use tonic::Request;
 use tonic::metadata::{Ascii, Binary, MetadataValue};
@@ -134,6 +135,7 @@ pub struct CallMetadata {
     trace_parent: Option<TraceParent>,
     database: Option<DatabaseAlias>,
     tenant: Option<TenantId>,
+    request_deadline: Option<Instant>,
 }
 
 impl CallMetadata {
@@ -148,7 +150,29 @@ impl CallMetadata {
                 .ok()
                 .filter(|value| !value.is_empty())
                 .and_then(|value| TenantId::new(value).ok()),
+            request_deadline: None,
         }
+    }
+
+    /// Bounds the calls made with this metadata by one absolute deadline,
+    /// sent to the server as the standard gRPC deadline (`grpc-timeout`).
+    ///
+    /// A deadline can only shorten: a later value than one already set is
+    /// ignored. First-party adapters (the driver host) use it to carry their
+    /// own invocation deadline into routed application queries.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_request_deadline(mut self, deadline: Instant) -> Self {
+        self.request_deadline = Some(
+            self.request_deadline
+                .map_or(deadline, |current| current.min(deadline)),
+        );
+        self
+    }
+
+    /// The absolute deadline carried by this metadata, if any.
+    pub(crate) const fn request_deadline(&self) -> Option<Instant> {
+        self.request_deadline
     }
 
     /// Adds bounded trace propagation to this call.
@@ -210,6 +234,11 @@ impl CallMetadata {
                 .expect("DatabaseAlias is valid ASCII metadata");
             request.metadata_mut().insert(DATABASE_METADATA_KEY, value);
         }
+        if let Some(value) = self.request_deadline.and_then(grpc_timeout_value) {
+            request
+                .metadata_mut()
+                .insert(GRPC_TIMEOUT_METADATA_KEY, value);
+        }
     }
 
     /// Reports whether two metadata instances carry the same credential, trace,
@@ -231,6 +260,24 @@ impl CallMetadata {
             && self.database == other.database
             && self.tenant == other.tenant
     }
+}
+
+const GRPC_TIMEOUT_METADATA_KEY: &str = "grpc-timeout";
+/// The gRPC wire allows at most eight digits per timeout value.
+const MAX_GRPC_TIMEOUT_DIGITS_VALUE: u128 = 99_999_999;
+
+/// Encodes the time remaining until `deadline` as a gRPC `grpc-timeout`
+/// value, rounded up to whole milliseconds and never zero, so an already
+/// elapsed deadline still reaches the server as the shortest bound.
+fn grpc_timeout_value(deadline: Instant) -> Option<MetadataValue<Ascii>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let millis = remaining.as_nanos().div_ceil(1_000_000).max(1);
+    let text = if millis <= MAX_GRPC_TIMEOUT_DIGITS_VALUE {
+        format!("{millis}m")
+    } else {
+        format!("{}S", remaining.as_secs().min(99_999_999))
+    };
+    MetadataValue::from_str(&text).ok()
 }
 
 /// Checked metadata available only to loopback bootstrap capability creation.
@@ -301,6 +348,44 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+    #[test]
+    fn request_deadline_only_shortens_and_is_sent_as_grpc_timeout() {
+        let now = Instant::now();
+        let near = now + std::time::Duration::from_millis(1_500);
+        let far = now + std::time::Duration::from_secs(60);
+        let metadata = CallMetadata::default()
+            .with_request_deadline(near)
+            .with_request_deadline(far);
+        assert_eq!(metadata.request_deadline(), Some(near));
+        let mut request = Request::new(());
+        metadata.apply(&mut request);
+        let sent = request
+            .metadata()
+            .get(GRPC_TIMEOUT_METADATA_KEY)
+            .expect("grpc-timeout")
+            .to_str()
+            .expect("ascii");
+        let millis: u64 = sent
+            .strip_suffix('m')
+            .expect("milliseconds")
+            .parse()
+            .expect("digits");
+        assert!((1..=1_500).contains(&millis), "{sent}");
+        let mut plain = Request::new(());
+        CallMetadata::default().apply(&mut plain);
+        assert!(plain.metadata().get(GRPC_TIMEOUT_METADATA_KEY).is_none());
+    }
+
+    #[test]
+    fn elapsed_and_distant_deadlines_stay_within_the_wire_format() {
+        let elapsed = grpc_timeout_value(Instant::now()).expect("value");
+        assert_eq!(elapsed.to_str().expect("ascii"), "1m");
+        let distant = Instant::now() + std::time::Duration::from_secs(200_000);
+        let sent = grpc_timeout_value(distant).expect("value");
+        let text = sent.to_str().expect("ascii");
+        assert!(text.ends_with('S') && text.len() <= 9, "{text}");
+    }
 
     #[test]
     fn credential_has_bounded_presentation_and_is_always_redacted() {

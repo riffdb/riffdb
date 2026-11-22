@@ -41,6 +41,11 @@ const ORGANIZATION: u8 = 0x31;
 const WAIT_REGISTERED: &str = "riffdb-application-head-wait-registered-v1";
 /// The server-owned freshness-wait ceiling the timed-out case must outlast.
 const CEILING: Duration = Duration::from_secs(10);
+/// The Rust SDK's cap on a routed read-after-commit attempt at a replica.
+const ROUTED_REPLICA_SHARE: Duration = Duration::from_millis(250);
+/// Connection and scheduling allowance for the routed read's two hops; far
+/// below the follower's 10 s ceiling that an unbounded replica attempt hits.
+const ROUTED_SLACK: Duration = Duration::from_secs(2);
 
 async fn deploy(client: &mut RiffDbClient, admin: &CallMetadata) -> [u8; 32] {
     let deployed = client
@@ -342,6 +347,64 @@ async fn follower_read_after_commit_waits_for_its_applied_frontier() {
     );
     let _ = release.send(());
     super::wait_for_commit(&fixture, &admin, third).await;
+
+    // Routed: a read-after-commit query routed to the lagging replica spends
+    // only the client's small replica share there, then the primary answers
+    // with a fresh row long before the follower's ceiling.
+    let (entered, release) = proxy.hold_after_commit(third);
+    let fourth = write(
+        &mut client,
+        &caller,
+        0x44,
+        ORGANIZATION,
+        "fourth",
+        [0.0, 0.0, 0.0, 1.0],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(30), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut routed = fixture
+        .application_client()
+        .await
+        .with_read_replica_clients(vec![fixture.application_client_for("follower").await])
+        .unwrap();
+    let started = Instant::now();
+    let result = routed
+        .execute_named_query(title_query(module, 0x44, fourth), &caller)
+        .await
+        .expect("the primary answers after the replica share");
+    let routed_elapsed = started.elapsed();
+    assert_eq!(result.outcome, "Found");
+    assert!(result.application_head >= fourth);
+    assert_eq!(
+        result.fields["document"].records[0].fields["title"],
+        ApplicationValue::String("fourth".into())
+    );
+    // The replica really held the routed attempt below its token.
+    let (returned, parked) = tokio::task::spawn_blocking(move || {
+        let line = follower.wait_for_readiness(WAIT_REGISTERED, Duration::from_secs(30));
+        (follower, line)
+    })
+    .await
+    .unwrap();
+    follower = returned;
+    parked.expect("the routed attempt parked on the replica");
+    let mut primary_reader = fixture.application_client().await;
+    let started = Instant::now();
+    primary_reader
+        .execute_named_query(title_query(module, 0x44, fourth), &caller)
+        .await
+        .unwrap();
+    let primary_elapsed = started.elapsed();
+    assert!(
+        routed_elapsed < ROUTED_REPLICA_SHARE + primary_elapsed + ROUTED_SLACK,
+        "routed read took {routed_elapsed:?}; replica share {ROUTED_REPLICA_SHARE:?}, \
+         primary read {primary_elapsed:?}"
+    );
+    let _ = release.send(());
+    super::wait_for_commit(&fixture, &admin, fourth).await;
 
     stop(&mut follower);
     proxy.shutdown().await;

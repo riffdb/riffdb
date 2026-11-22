@@ -324,7 +324,12 @@ host `[remote]` section (or via `with_standby_clients` and
 - When `read_replica_endpoints` are configured, read queries that do not require
   `AdmissionHead` consistency route to healthy follower replicas first and fall
   back to the active primary if a replica is unavailable or lags behind a causal
-  `read_after_commit` frontier.
+  `read_after_commit` frontier. A replica holds a `read_after_commit` query
+  until it applies that commit, so a routed one gets a short replica budget:
+  at most a quarter of the remaining deadline, capped at 250 milliseconds, across
+  the replicas. A freshness miss or the end of that budget falls back to the
+  primary with the remaining deadline. Reads without a floor are answered by a
+  replica at once and keep the full deadline.
 
 Keep `<backup-root>/.maintenance/replication_promotion` with the database and
 maintenance receipts. Missing or contradictory evidence fences readiness.

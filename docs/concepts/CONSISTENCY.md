@@ -87,6 +87,17 @@ are parked in one follower process; beyond that the read returns
 `StorageUnavailable`. On a primary, an acknowledged commit is already visible,
 so the floor is checked once without waiting.
 
+The first-party SDKs send each query's deadline to the server as the standard
+gRPC deadline (`grpc-timeout`): the Rust `StableApplicationClient` uses its
+request timeout (30 seconds by default), and the driver host, which serves the
+Go, TypeScript and Python bindings, uses each invocation's `deadline_millis`.
+The follower's wait therefore never outlives the caller. A query sent directly
+to a follower keeps the full wait. A read-after-commit query that the client
+routes to a configured read replica instead spends at most a quarter of its
+remaining deadline, capped at 250 milliseconds, at the replicas; on a freshness
+miss or that shorter deadline it falls back to the primary with the time that
+remains.
+
 Legacy V1 tokens remain decodable and accepted by the primary compatibility
 path, but contain no database identity and cannot prove lineage to a follower.
 Followers refuse them. Upgrade clients before consuming V2 projected responses;
