@@ -106,27 +106,46 @@ fn append_replication_to(fixture: &Fixture, name: &str, section: &str) {
 }
 
 /// Retirement transitions durably recorded by the stopped primary.
+///
+/// Every service invocation is audited, a refused or held one included, and
+/// the tests retry until the cluster is ready, so the audit grows with however
+/// long that takes. Read all of it, page by page.
 fn committed_retirements(fixture: &Fixture) -> usize {
     let ports = open_primary(&fixture.database("primary"));
-    let AdministrationAuditScan::ExactEnd { records } = ports
-        .scan_administration_audit(AdministrationAuditScanRequest::new(
-            None,
-            StorageScanLimit::new(128).unwrap(),
-        ))
-        .unwrap()
-    else {
-        panic!("bounded retirement evidence must end");
-    };
-    records
-        .into_iter()
-        .filter(|record| {
-            matches!(
-                &record.clone().into_parts().0,
-                StoredAdministrationAuditRecordV1::Replication(value)
-                    if value.action() == ReplicationAdministrationActionV1::RetireFollower
-            )
-        })
-        .count()
+    let mut after = None;
+    let mut retirements = 0;
+    loop {
+        let (records, next_after) = match ports
+            .scan_administration_audit(AdministrationAuditScanRequest::new(
+                after,
+                StorageScanLimit::new(128).unwrap(),
+            ))
+            .unwrap()
+        {
+            AdministrationAuditScan::Page {
+                records,
+                next_after,
+            } => (records, Some(next_after)),
+            AdministrationAuditScan::ExactEnd { records } => (records, None),
+        };
+        retirements += records
+            .into_iter()
+            .filter(|record| {
+                matches!(
+                    &record.clone().into_parts().0,
+                    StoredAdministrationAuditRecordV1::Replication(value)
+                        if value.action() == ReplicationAdministrationActionV1::RetireFollower
+                )
+            })
+            .count();
+        match next_after {
+            Some(next) => {
+                assert!(after < Some(next), "the audit scan must advance");
+                after = Some(next);
+            }
+            None => return retirements,
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
