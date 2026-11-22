@@ -453,8 +453,11 @@ pub use startup::{
     RedbOfflineIntegrityScrub, RedbStartupIndexMigrationPort, RedbStructuralEvidenceEnd,
     RedbStructuralEvidenceSession,
 };
+#[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
-pub use store::{REPAIR_PROGRESS_SENTINEL, reset_last_repair_progress_for_tests};
+pub use store::creation_catalog_digest;
+#[doc(hidden)]
+pub use store::{CATALOG_V3_LEG, REPAIR_PROGRESS_SENTINEL, reset_last_repair_progress_for_tests};
 pub use store::{
     RedbCommitProfile, RedbDormantPorts, RedbDurabilityEpoch, RedbFollowerApplier,
     RedbFollowerProjectionRecovery, RedbFollowerRecoveryCatalogSession, RedbFollowerStore,

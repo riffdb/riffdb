@@ -767,6 +767,9 @@ where
     let mut found = None;
     for entry in audit.iter().map_err(precommit_storage_error)? {
         let (_, value) = entry.map_err(precommit_storage_error)?;
+        if crate::codec::is_catalog_fact_audit_row(value.value()) {
+            continue;
+        }
         let record = decoded_value(decode_administration_audit_with_command_tables(
             value.value(),
             commits,
@@ -4670,6 +4673,38 @@ where
     Ok(table.len().map_err(precommit_storage_error)? == 0)
 }
 
+/// Capability bootstrap's emptiness premise (ADR-0384 decision 2): no Audit row
+/// other than this store's exact catalog-origin fact. The one admitted row is
+/// the Audit key this actual engine's origin context names, whose bytes and
+/// lineage stamps that context checks exactly; a mismatch there is corruption.
+/// Any other row, or a row on a store without an origin context, is a
+/// principal's act and the premise fails.
+fn audit_holds_only_catalog_origin(access: &RedbWriteAccess) -> Result<bool, StorageError> {
+    let transaction = access.transaction()?;
+    let audit = transaction.open_table(AUDIT).map_err(table_error)?;
+    let origin = match audit.len().map_err(precommit_storage_error)? {
+        0 => return Ok(true),
+        1 => match access.native_origin_anchor_key() {
+            Some(key) => audit
+                .get(key.as_slice())
+                .map_err(precommit_storage_error)?
+                .map(|row| (key, row.value().to_vec())),
+            None => None,
+        },
+        _ => None,
+    };
+    drop(audit);
+    let Some((key, encoded)) = origin else {
+        return Ok(false);
+    };
+    if access.validate_native_origin_head(key.as_slice(), &encoded)?
+        != AdministrationSequence::first()
+    {
+        return Err(corrupt());
+    }
+    Ok(true)
+}
+
 fn validate_bootstrap_graph(
     access: &RedbWriteAccess,
     marker: CapabilityBootstrapMarkerV1,
@@ -4777,9 +4812,7 @@ impl CapabilityBootstrapAdministrationRepository for RedbOperationalPorts {
             .map_err(table_error)?;
         let lookups_empty = table_is_empty(&lookups)?;
         drop(lookups);
-        let audit = transaction.open_table(AUDIT).map_err(table_error)?;
-        let audit_empty = table_is_empty(&audit)?;
-        drop(audit);
+        let audit_empty = audit_holds_only_catalog_origin(&access)?;
         let commits = transaction.open_table(COMMITS).map_err(table_error)?;
         let commits_empty = table_is_empty(&commits)?;
         drop(commits);
@@ -5240,7 +5273,36 @@ mod tests {
                 .iter()
                 .all(|item| item.encoded_content_charge().get() > 0)
         );
-        records.len()
+        records.len() - catalog_fact_count(&records)
+    }
+
+    /// Catalog facts a store's creation recipe wrote before any principal's
+    /// act: the Fresh V3 origin at administration sequence 1, none on V2.
+    fn catalog_fact_count(records: &[EncodedPageItem<StoredAdministrationAuditRecordV1>]) -> usize {
+        records
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.value(),
+                    StoredAdministrationAuditRecordV1::NativeCatalogTransition(_)
+                        | StoredAdministrationAuditRecordV1::SourceInheritance(_)
+                )
+            })
+            .count()
+    }
+
+    /// The administration sequence of a store's `n`th principal record, after
+    /// the catalog origin its creation recipe wrote at sequence 1, if any.
+    fn principal_sequence(ports: &RedbOperationalPorts, n: u64) -> u64 {
+        let scan = ports
+            .scan_administration_audit(AdministrationAuditScanRequest::new(
+                None,
+                StorageScanLimit::new(1).expect("scan limit"),
+            ))
+            .expect("scan audit");
+        let (AdministrationAuditScan::ExactEnd { records }
+        | AdministrationAuditScan::Page { records, .. }) = scan;
+        n + u64::try_from(catalog_fact_count(&records)).expect("fact count")
     }
 
     pub(super) fn denied_audit(request: u8) -> ServiceAuditAppendIntentV1 {
@@ -6056,7 +6118,8 @@ mod tests {
                 ServiceAuditAppendResult::PhaseConflict => panic!("fresh request must append"),
             })
             .collect::<Vec<_>>();
-        assert_eq!(sequences, vec![1, 2, 3]);
+        let first = principal_sequence(&ports, 1);
+        assert_eq!(sequences, vec![first, first + 1, first + 2]);
         assert_eq!(audit_count(&ports), 3);
     }
 
@@ -6237,6 +6300,7 @@ mod tests {
             ));
         }
 
+        let first = principal_sequence(&ports, 1);
         let access = ports
             .begin_write()
             .expect("begin fused command transaction");
@@ -6250,7 +6314,7 @@ mod tests {
                 .expect("first record")
                 .administration_sequence()
                 .get(),
-            1
+            first
         );
         assert_eq!(
             records
@@ -6258,7 +6322,7 @@ mod tests {
                 .expect("last record")
                 .administration_sequence()
                 .get(),
-            u64::try_from(group_bound * 2).expect("bounded audit sequence")
+            first - 1 + u64::try_from(group_bound * 2).expect("bounded audit sequence")
         );
         access.abort().expect("abort uncommitted test transaction");
     }
@@ -6269,6 +6333,7 @@ mod tests {
         ports
             .append_service_audit(&denied_audit(10))
             .expect("append first audit");
+        let skewed = principal_sequence(&ports, 3);
 
         let transaction = ports
             .shared
@@ -6276,7 +6341,7 @@ mod tests {
             .begin_write()
             .expect("begin raw corruption transaction");
         let allocator = AdministrationSequenceAllocator::next(
-            AdministrationSequence::new(3).expect("sequence three"),
+            AdministrationSequence::new(skewed).expect("sequence three"),
         );
         let encoded =
             encode_administration_sequence_allocator_v1(allocator).expect("encode allocator");
@@ -6296,13 +6361,14 @@ mod tests {
             .database
             .begin_read()
             .expect("begin verification read");
+        // The first audit, plus the catalog-origin fact of a Fresh V3 store.
         assert_eq!(
             transaction
                 .open_table(AUDIT)
                 .expect("open audit")
                 .len()
                 .expect("audit length"),
-            1
+            1 + u64::from(crate::CATALOG_V3_LEG)
         );
     }
 
@@ -6358,7 +6424,7 @@ mod tests {
             CatalogActivationResult::Activated {
                 administration_sequence,
                 ..
-            } if administration_sequence == AdministrationSequence::first()
+            } if administration_sequence.get() == principal_sequence(&ports, 1)
         ));
         assert_eq!(
             ports
@@ -6389,7 +6455,7 @@ mod tests {
                 .expect("append denied audit"),
             ServiceAuditAppendResult::Appended(record)
                 if record.administration_sequence()
-                    == AdministrationSequence::new(2).expect("sequence two")
+                    == AdministrationSequence::new(principal_sequence(&ports, 2)).expect("sequence two")
         ));
 
         let replay = ports
@@ -6400,7 +6466,7 @@ mod tests {
             CatalogActivationResult::AlreadyActive {
                 administration_sequence,
                 ..
-            } if administration_sequence == AdministrationSequence::first()
+            } if administration_sequence.get() == principal_sequence(&ports, 1)
         ));
         let conflict = ports
             .activate_catalog(&catalog_intent(None, bundle("budget", 1, 9), 13))
@@ -6430,7 +6496,7 @@ mod tests {
             QueryModuleActivationResult::Activated {
                 administration_sequence,
                 ..
-            } if administration_sequence == AdministrationSequence::new(2).expect("sequence two")
+            } if administration_sequence.get() == principal_sequence(&ports, 2)
         ));
         assert_eq!(
             ports
@@ -6459,7 +6525,7 @@ mod tests {
             QueryModuleActivationResult::AlreadyActive {
                 administration_sequence,
                 ..
-            } if administration_sequence == AdministrationSequence::new(2).expect("sequence two")
+            } if administration_sequence.get() == principal_sequence(&ports, 2)
         ));
         assert_eq!(audit_count(&ports), 2);
 
@@ -6488,6 +6554,8 @@ mod tests {
     #[test]
     fn bootstrap_replay_appends_only_a_new_linked_start() {
         let (_path, mut ports) = initialized_ports("bootstrap");
+        let base = principal_sequence(&ports, 0);
+        let seq = |n: u64| AdministrationSequence::new(base + n).expect("sequence");
         let root = capability_id(3);
         let root_digest = digest(1);
         let first = bootstrap_intent(20, root, root_digest, 10);
@@ -6498,8 +6566,8 @@ mod tests {
             CapabilityBootstrapResult::BootstrapCreated {
                 capability_id: root,
                 revision: NonZeroU64::MIN,
-                administration_sequence: AdministrationSequence::new(2).expect("sequence two"),
-                invocation_started_sequence: AdministrationSequence::first(),
+                administration_sequence: seq(2),
+                invocation_started_sequence: seq(1),
             }
         );
         assert_eq!(
@@ -6533,9 +6601,8 @@ mod tests {
             CapabilityBootstrapResult::BootstrapReplayed {
                 capability_id: root,
                 revision: NonZeroU64::MIN,
-                administration_sequence: AdministrationSequence::new(2).expect("sequence two"),
-                invocation_started_sequence: AdministrationSequence::new(3)
-                    .expect("sequence three"),
+                administration_sequence: seq(2),
+                invocation_started_sequence: seq(3),
             }
         );
         let conflict = bootstrap_intent(22, root, digest(2), 30);
@@ -6550,7 +6617,7 @@ mod tests {
         let terminal = ServiceAuditAppendIntentV1::for_bootstrap_succeeded(
             replay.start(),
             Timestamp::new(21, 0).expect("terminal timestamp"),
-            AdministrationSequence::new(2).expect("bootstrap transition"),
+            seq(2),
         )
         .expect("bootstrap terminal");
         assert!(matches!(
@@ -6691,7 +6758,7 @@ mod tests {
             CapabilityCreateResult::Created {
                 administration_sequence,
                 ..
-            } if administration_sequence == AdministrationSequence::new(3).expect("sequence three")
+            } if administration_sequence == AdministrationSequence::new(principal_sequence(&ports, 3)).expect("sequence three")
         ));
         assert!(matches!(
             ports
@@ -6731,7 +6798,7 @@ mod tests {
                 ..
             } if revision.get() == 2
                 && administration_sequence
-                    == AdministrationSequence::new(4).expect("sequence four")
+                    == AdministrationSequence::new(principal_sequence(&ports, 4)).expect("sequence four")
         ));
 
         let replay = ports
@@ -6762,7 +6829,7 @@ mod tests {
             CapabilityRevokeResult::AlreadyRevoked {
                 administration_sequence,
                 ..
-            } if administration_sequence == AdministrationSequence::new(4).expect("sequence four")
+            } if administration_sequence == AdministrationSequence::new(principal_sequence(&ports, 4)).expect("sequence four")
         ));
         assert_eq!(audit_count(&ports), 4);
     }

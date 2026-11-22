@@ -20,7 +20,11 @@ fn version_flags_are_offline_and_precede_configuration_or_storage() {
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(
             output.stdout,
-            concat!("riffdb ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+            if riffdb_storage_redb::CATALOG_V3_LEG {
+                concat!("riffdb ", env!("CARGO_PKG_VERSION"), " (catalog-v3-leg)\n").as_bytes()
+            } else {
+                concat!("riffdb ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+            }
         );
         assert!(output.stderr.is_empty());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);

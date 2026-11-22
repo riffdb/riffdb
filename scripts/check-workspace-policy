@@ -241,6 +241,28 @@ unless actual_fixture_bins == EXPECTED_FIXTURE_BINS
   errors << "fixture binary inventory is #{actual_fixture_bins.inspect}, expected #{EXPECTED_FIXTURE_BINS.inspect}"
 end
 
+# ADR-0384 decision 6: the catalog V3 test leg exists only under a first-party
+# `test-fixtures` feature, so a default-feature release build of the daemon or
+# the CLI must enable none of them. Dev-dependencies are excluded on purpose.
+# req: CVT-002
+%w[riffdb-server riffdb-cli].each do |package|
+  tree, status = Open3.capture2e(
+    "cargo", "tree", "--locked", "--quiet", "-p", package, "-e", "features,normal,build",
+    "--prefix", "none", "--format", "{p} [{f}]",
+    chdir: ROOT.to_s
+  )
+  unless status.success?
+    errors << "cargo tree failed for default-feature #{package}: #{tree.lines.last.to_s.strip}"
+    next
+  end
+  enabled = tree.lines.filter_map do |line|
+    line[/\A(riffdb-[a-z0-9-]+) v\S+ \([^)]*\) \[[^\]]*\btest-fixtures\b/, 1]
+  end.uniq
+  unless enabled.empty?
+    errors << "default-feature #{package} enables first-party test-fixtures: #{enabled.join(', ')}"
+  end
+end
+
 unless errors.empty?
   warn errors.sort.join("\n")
   exit 1

@@ -174,7 +174,17 @@ fn current_registry_initialization_never_advertises_missing_v3_roots() {
             riffdb_storage_api::proto_codec::current_record_registry_digest()
         );
         assert_eq!(history.lineage().database_id(), id);
-        assert_eq!(history.tail().frontier(), DualFrontier::INITIAL);
+        assert_eq!(
+            history.lineage().catalog_digest(),
+            crate::creation_catalog_digest()
+        );
+        // The Fresh V3 recipe covers its catalog origin at administration 1.
+        let expected = if crate::CATALOG_V3_LEG {
+            DualFrontier::new(None, Some(riffdb_types::AdministrationSequence::first()))
+        } else {
+            DualFrontier::INITIAL
+        };
+        assert_eq!(history.tail().frontier(), expected);
         assert_eq!(history.tail().sequence().get(), 1);
     } else {
         assert_eq!(registry, crate::changelog_v3_activation::PRE_V3_REGISTRY);

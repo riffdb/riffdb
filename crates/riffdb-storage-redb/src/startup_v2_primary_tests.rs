@@ -2,8 +2,8 @@
 // req: REP-005, REC-001, STO-012
 use super::*;
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1, AuthoritativeNamespaceV2, AuthoritativeStateCatalogV2,
-    proto_codec::{decode_changelog_history_state_v3, decode_replication_primary_admission_v1},
+    AuthoritativeNamespaceV1, AuthoritativeNamespaceV2,
+    proto_codec::{decode_changelog_history_state_v3, decode_replication_primary_admission},
 };
 
 #[test]
@@ -26,7 +26,7 @@ fn fresh_source_handoff_installs_active_v2_before_granting_operational_ports() {
         admission.is_some(),
         "source operational ports require explicit checked primary admission"
     );
-    let admission = decode_replication_primary_admission_v1(admission.unwrap().value()).unwrap();
+    let admission = decode_replication_primary_admission(admission.unwrap().value()).unwrap();
     let history = decode_changelog_history_state_v3(
         meta.get(
             AuthoritativeNamespaceV1::ChangelogHistoryState
@@ -40,7 +40,7 @@ fn fresh_source_handoff_installs_active_v2_before_granting_operational_ports() {
     .unwrap();
     assert_eq!(
         history.value().lineage().catalog_digest(),
-        AuthoritativeStateCatalogV2.digest()
+        crate::creation_catalog_digest()
     );
     assert_eq!(admission.value().lineage(), history.value().lineage());
     assert!(admission.value().fence().is_none());
@@ -151,7 +151,7 @@ fn fresh_v2_initialization_crashes_leave_empty_or_complete_source_and_reopen() {
             .unwrap();
         assert_eq!(
             history.lineage().catalog_digest(),
-            AuthoritativeStateCatalogV2.digest()
+            crate::creation_catalog_digest()
         );
         assert_eq!(history.lineage().history_incarnation(), 1);
         drop(read);

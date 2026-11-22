@@ -5,9 +5,8 @@ use crate::error::storage_error;
 use crate::source_validation_read::ReceiptRead;
 use crate::{RedbOperationalPorts, RedbStore};
 use riffdb_storage_api::{
-    AuditPrincipalV1, AuthoritativeStateCatalogV2, DatabaseInitializationPort, EvidencePageLimit,
-    ServiceAuditAppendIntentV1, ServiceAuditAppendRepository, ServiceAuditGroupAppend,
-    StorageError, StorageErrorKind,
+    AuditPrincipalV1, DatabaseInitializationPort, EvidencePageLimit, ServiceAuditAppendIntentV1,
+    ServiceAuditAppendRepository, ServiceAuditGroupAppend, StorageError, StorageErrorKind,
 };
 use riffdb_types::{
     ActorId, ActorKind, CapabilityId, DatabaseId, RequestId, ServiceAuditLinkV1,
@@ -97,7 +96,7 @@ fn ordinary_retained_validation_survives_real_location_only_rotation() {
     let history = source.history().unwrap().unwrap();
     assert_eq!(
         history.lineage().catalog_digest(),
-        AuthoritativeStateCatalogV2.digest()
+        crate::creation_catalog_digest()
     );
     let sequence = history.tail().sequence();
     let table = source

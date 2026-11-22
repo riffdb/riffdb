@@ -710,7 +710,7 @@ fn only_catalog_adapters_import_catalog_and_storage_never_imports_ir() {
             continue;
         }
         assert!(
-            !production_source(&path).contains("riffdb_catalog"),
+            !imports_catalog_crate(&production_source(&path)),
             "only startup and prefix catalog adapters may import catalog: {}",
             path.display()
         );
@@ -3171,4 +3171,12 @@ fn absence_resolution_keeps_its_order_and_its_evidence_private() {
         locator < covers && covers < scan,
         "the transient locator read precedes the derived-index predicate, which precedes the scan"
     );
+}
+
+/// The `riffdb_catalog` crate path, not the `riffdb_catalog_v3_leg` test
+/// configuration of ADR-0384 decision 6, which shares its prefix.
+fn imports_catalog_crate(source: &str) -> bool {
+    source
+        .match_indices("riffdb_catalog")
+        .any(|(index, name)| !source[index + name.len()..].starts_with('_'))
 }

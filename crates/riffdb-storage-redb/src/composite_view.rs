@@ -1228,6 +1228,12 @@ fn validate_canonical_entry(
             if let Some(value) = value {
                 match riffdb_storage_api::decode_command_audit_locator_v1(value) {
                     Ok(_) => {}
+                    // A catalog fact's envelope is checked by its role
+                    // inspection; its exact bytes by the origin context.
+                    Err(error)
+                        if error.kind()
+                            == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType
+                            && crate::codec::is_catalog_fact_audit_row(value) => {}
                     Err(error)
                         if error.kind()
                             == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
@@ -1406,6 +1412,36 @@ mod tests {
         (path, store, ports)
     }
 
+    /// The administration frontier the creation recipe left: 0 on catalog
+    /// V2, the catalog origin's sequence 1 on catalog V3.
+    fn admin_head(store: &RedbStore) -> u64 {
+        let read = store.shared.database.begin_read().expect("read root");
+        let meta = read.open_table(META).expect("meta");
+        let value = meta
+            .get(META_ADMINISTRATION_SEQUENCE)
+            .expect("get")
+            .expect("allocator");
+        match *crate::codec::decode_administration_sequence_allocator_v1(value.value())
+            .expect("decode allocator")
+            .value()
+        {
+            AdministrationSequenceAllocator::Next(next) => next.get() - 1,
+            AdministrationSequenceAllocator::Exhausted => panic!("fresh allocator"),
+        }
+    }
+
+    /// The `k`th administration sequence after the creation recipe's head.
+    fn admin(head: u64, k: u64) -> Option<AdministrationSequence> {
+        AdministrationSequence::new(head + k)
+    }
+
+    /// The allocator after `k` administration records past the head.
+    fn admin_allocator(head: u64, k: u64) -> Vec<u8> {
+        allocator_bytes(AdministrationSequenceAllocator::next(
+            AdministrationSequence::new(head + k + 1).expect("sequence"),
+        ))
+    }
+
     fn allocator_bytes(value: AdministrationSequenceAllocator) -> Vec<u8> {
         encode_administration_sequence_allocator_v1(value)
             .expect("encode allocator")
@@ -1511,7 +1547,8 @@ mod tests {
         use crate::layout::META_APPLICATION_SEQUENCE;
         use crate::store::RedbReadAccess;
 
-        let (_path, _store, ports) = operational("composite-frontier");
+        let (_path, store, ports) = operational("composite-frontier");
+        let head = admin_head(&store);
         let initial =
             encode_application_sequence_allocator_v1(ApplicationSequenceAllocator::initial())
                 .expect("initial allocator")
@@ -1547,8 +1584,8 @@ mod tests {
             database_id(),
             None,
             Some(CommitSequence::first()),
-            None,
-            None,
+            admin(head, 0),
+            admin(head, 0),
             1,
             256,
             [0; 32],
@@ -1578,18 +1615,17 @@ mod tests {
     #[test]
     fn redb_root_plus_overlay_resolves_without_mutating_checkpoint() {
         let (_path, store, ports) = operational("point");
-        let initial = allocator_bytes(AdministrationSequenceAllocator::initial());
-        let next = allocator_bytes(AdministrationSequenceAllocator::next(
-            AdministrationSequence::new(2).expect("sequence"),
-        ));
+        let head = admin_head(&store);
+        let initial = admin_allocator(head, 0);
+        let next = admin_allocator(head, 1);
         let mut builder = RedbCompositeViewBuilder::capture(&ports, [0; 32]).expect("capture");
         let frame = CompositeFrameV1::new(
             CompositeFrameKindV1::ServiceAudit,
             database_id(),
             None,
             None,
-            None,
-            Some(AdministrationSequence::first()),
+            admin(head, 0),
+            admin(head, 1),
             1,
             256,
             [0; 32],
@@ -1630,7 +1666,8 @@ mod tests {
     #[test]
     fn captured_root_does_not_drift_when_redb_advances() {
         let (_path, store, ports) = operational("snapshot");
-        let initial = allocator_bytes(AdministrationSequenceAllocator::initial());
+        let head = admin_head(&store);
+        let initial = admin_allocator(head, 0);
         let view = RedbCompositeViewBuilder::capture(&ports, [0; 32])
             .expect("capture")
             .freeze();
@@ -1640,9 +1677,7 @@ mod tests {
         write
             .set_durability(Durability::Immediate)
             .expect("durability");
-        let changed = allocator_bytes(AdministrationSequenceAllocator::next(
-            AdministrationSequence::new(2).expect("sequence"),
-        ));
+        let changed = admin_allocator(head, 1);
         {
             let mut meta = write.open_table(META).expect("meta");
             meta.insert(META_ADMINISTRATION_SEQUENCE, changed.as_slice())
@@ -1701,12 +1736,13 @@ mod tests {
     #[test]
     fn bounded_redb_range_merges_overlay_rows_in_physical_order() {
         let (_path, store, ports) = operational("range");
+        let head = admin_head(&store);
         let first = request_id(1);
         let middle = request_id(2);
         let last = request_id(3);
-        let first_sequence = AdministrationSequence::new(2).expect("sequence");
-        let middle_sequence = AdministrationSequence::first();
-        let last_sequence = AdministrationSequence::new(3).expect("sequence");
+        let first_sequence = admin(head, 2).expect("sequence");
+        let middle_sequence = admin(head, 1).expect("sequence");
+        let last_sequence = admin(head, 3).expect("sequence");
         let mut write = store.shared.database.begin_write().expect("write");
         write.set_two_phase_commit(false);
         write
@@ -1737,8 +1773,8 @@ mod tests {
             database_id(),
             None,
             None,
-            None,
-            Some(AdministrationSequence::first()),
+            admin(head, 0),
+            admin(head, 1),
             1,
             256,
             [0; 32],
@@ -1838,8 +1874,8 @@ mod tests {
             database_id(),
             None,
             None,
-            Some(AdministrationSequence::first()),
-            Some(AdministrationSequence::new(2).unwrap()),
+            admin(head, 1),
+            admin(head, 2),
             1,
             256,
             [1; 32],
@@ -1892,11 +1928,10 @@ mod tests {
 
     #[test]
     fn publication_withholds_private_successor_and_rejects_stale_fence() {
-        let (_path, _store, ports) = operational("publication");
-        let initial = allocator_bytes(AdministrationSequenceAllocator::initial());
-        let next = allocator_bytes(AdministrationSequenceAllocator::next(
-            AdministrationSequence::new(2).expect("sequence"),
-        ));
+        let (_path, store, ports) = operational("publication");
+        let head = admin_head(&store);
+        let initial = admin_allocator(head, 0);
+        let next = admin_allocator(head, 1);
         let publication = RedbCompositePublication::new(
             RedbCompositeViewBuilder::capture(&ports, [0; 32])
                 .expect("capture")
@@ -1909,8 +1944,8 @@ mod tests {
             database_id(),
             None,
             None,
-            None,
-            Some(AdministrationSequence::first()),
+            admin(head, 0),
+            admin(head, 1),
             1,
             256,
             [0; 32],

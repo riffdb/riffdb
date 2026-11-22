@@ -273,6 +273,8 @@ pub(crate) fn stage_empty_v3<'engine>(
     // Exact net10 validation already established the closed after bytes. The
     // genuine Empty transaction proves Source absence before any Source insert.
     let source_usage = crate::source_usage_domain::prepare_fresh_source_usage(empty, &metadata[8])?;
+    // The same crash-edge hooks as the catalog V2 recipe (ADR-0384 decision 6).
+    crate::changelog_v3_activation::activation_edge("preflight");
     for mutation in receipt.mutations() {
         crate::changelog_v3_write::apply_mutation(transaction, mutation)?;
     }
@@ -282,6 +284,7 @@ pub(crate) fn stage_empty_v3<'engine>(
             .map_err(precommit_storage_error)?;
     }
     drop(meta);
+    crate::changelog_v3_activation::activation_edge("roots");
     transaction
         .open_table(crate::changelog_v3_activation::HISTORY)
         .map_err(table_error)?
@@ -290,6 +293,7 @@ pub(crate) fn stage_empty_v3<'engine>(
             encoded_receipt.as_slice(),
         )
         .map_err(precommit_storage_error)?;
+    crate::changelog_v3_activation::activation_edge("receipt");
     Ok(StagedEmptyV3 {
         prepared,
         source_usage,

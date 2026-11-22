@@ -327,6 +327,20 @@ recovery suites on real ext4 disk scratch without triggering or cancelling
 main/PR CI jobs. `cargo test --workspace --all-features`
 remains a valid local command.
 
+Until catalog V3 becomes the production creation recipe (ADR-0384 decision 6,
+WP-970), `./scripts/ci-all` also runs the catalog V3 leg:
+`./scripts/check-catalog-v3-leg` rebuilds every target into
+`target/catalog-v3-leg` with `RUSTFLAGS="--cfg riffdb_catalog_v3_leg"`, so
+`initialize_database` and a first daemon start create catalog V3 stores, and
+runs the same nextest `ci` profile. Binaries built this way report
+`(catalog-v3-leg)` in their `--version` output; release builds never carry the
+leg, and `./scripts/check-workspace-policy` fails if default-feature
+`riffdb-server` or `riffdb-cli` enables a first-party `test-fixtures` feature.
+The leg fails when a test not listed in
+`fixtures/catalog-v3-leg/pending.txt` fails, when a listed test passes (remove
+it in the same change), or when the list names a test absent from the frozen
+`pending-baseline.txt`. A new test must pass on both legs.
+
 ## Legacy records and packages
 
 - ADR-0001 through ADR-0177 keep the legacy header, a `# ADR-NNNN: Title` line

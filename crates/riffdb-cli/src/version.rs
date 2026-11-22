@@ -12,7 +12,13 @@ pub fn early_version_from_env() -> Option<ExitCode> {
     let first = arguments.next()?;
     if is_version(&first) {
         if arguments.next().is_none() {
-            const LINE: &str = concat!("riffdb ", env!("CARGO_PKG_VERSION"), "\n");
+            // ADR-0384 decision 6: a binary built under the catalog V3 test
+            // leg says so; release binaries never carry the leg.
+            const LINE: &str = if riffdb_storage_redb::CATALOG_V3_LEG {
+                concat!("riffdb ", env!("CARGO_PKG_VERSION"), " (catalog-v3-leg)\n")
+            } else {
+                concat!("riffdb ", env!("CARGO_PKG_VERSION"), "\n")
+            };
             return Some(
                 if LINE.len() <= 128 && std::io::stdout().lock().write_all(LINE.as_bytes()).is_ok()
                 {

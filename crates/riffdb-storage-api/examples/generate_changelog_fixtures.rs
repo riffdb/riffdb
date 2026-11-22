@@ -5,18 +5,19 @@ use std::{env, fs, path::Path};
 
 use riffdb_storage_api::{
     AuthoritativeMutationV3, AuthoritativeNamespaceV1, AuthoritativeStateCatalogV1,
-    AuthoritativeStateCatalogV2, AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3,
-    ChangelogAttributionV3, ChangelogEntryClassV1, ChangelogEntryClassV2, ChangelogEntryV1,
-    ChangelogEntryV2, ChangelogFrameBindingV1, ChangelogFrameBindingV2, ChangelogFrameBindingV3,
-    ChangelogFrameV1, ChangelogFrameV2, ChangelogFrameV3, ChangelogHistoryPointV3,
-    ChangelogHistoryStateV3, ChangelogLineageV3, ChangelogTransactionAllocator,
-    ChangelogTransactionSequence, LeadershipEpochV1, ReplicationFollowerStateV3,
-    ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1 as HoldKind, ReplicationSourceHoldV1,
+    AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, AuthoritativeTransactionBindingV3,
+    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogEntryClassV1,
+    ChangelogEntryClassV2, ChangelogEntryV1, ChangelogEntryV2, ChangelogFrameBindingV1,
+    ChangelogFrameBindingV2, ChangelogFrameBindingV3, ChangelogFrameV1, ChangelogFrameV2,
+    ChangelogFrameV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
+    ChangelogTransactionAllocator, ChangelogTransactionSequence, LeadershipEpochV1,
+    ReplicationFollowerStateV3, ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1 as HoldKind,
+    ReplicationSourceHoldV1,
     proto_codec::{
         encode_authoritative_state_catalog_v1, encode_authoritative_state_catalog_v2,
-        encode_changelog_history_state_v3, encode_changelog_transaction_allocator_v3,
-        encode_leadership_epoch_v1, encode_replication_follower_state_v3,
-        encode_replication_source_hold_v1,
+        encode_authoritative_state_catalog_v3, encode_changelog_history_state_v3,
+        encode_changelog_transaction_allocator_v3, encode_leadership_epoch_v1,
+        encode_replication_follower_state_v3, encode_replication_source_hold_v1,
     },
 };
 use riffdb_types::{AdministrationSequence, CommitSequence, DatabaseId, DualFrontier};
@@ -172,6 +173,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vec![admission.clone(), failure.clone()],
     )?
     .encode()?;
+    // ADR-0384 decision 3: a catalog V3 frame, whose header is 166 + 4 x 36
+    // bytes, carrying attribution 36 after an existing administration head.
+    let retirement_binding = AuthoritativeTransactionBindingV3 {
+        database_id,
+        history_incarnation: 1,
+        predecessor: Some(ChangelogTransactionSequence::new(4).ok_or("invalid sequence")?),
+        sequence: ChangelogTransactionSequence::new(5).ok_or("invalid sequence")?,
+        predecessor_frontier: DualFrontier::new(
+            CommitSequence::new(3),
+            AdministrationSequence::new(2),
+        ),
+        covered_frontier: DualFrontier::new(CommitSequence::new(3), AdministrationSequence::new(3)),
+        prior_history_hash: [0x88; 32],
+    };
+    let retirement = AuthoritativeTransactionV3::new(
+        retirement_binding,
+        ChangelogAttributionV3::PromotionRetirement,
+        vec![AuthoritativeMutationV3::put(
+            AuthoritativeNamespaceV1::Audit,
+            b"administration-3",
+            None,
+            b"promotion-retirement-record",
+        )?],
+    )?;
+    let catalog_v3_frame = ChangelogFrameV3::new(
+        ChangelogFrameBindingV3::new(
+            database_id,
+            1,
+            1,
+            AuthoritativeStateCatalogV3.digest(),
+            [0x99; 32],
+        )?,
+        vec![retirement],
+    )?
+    .encode()?;
+    let catalog_v3 = encode_authoritative_state_catalog_v3(AuthoritativeStateCatalogV3)?;
     let admission = admission.encode()?;
     let failure = failure.encode()?;
     let audited_failure = audited_failure.encode()?;
@@ -289,6 +326,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         ("authoritative-state-catalog-v1.hex", catalog.as_bytes()),
         ("authoritative-state-catalog-v2.hex", catalog_v2.as_bytes()),
+        ("authoritative-state-catalog-v3.hex", catalog_v3.as_bytes()),
+        (
+            "changelog-frame-v3-catalog-v3-promotion-retirement.hex",
+            catalog_v3_frame.as_slice(),
+        ),
         ("leadership-epoch-v1-first.hex", epoch_first.as_bytes()),
         ("leadership-epoch-v1-last.hex", epoch_last.as_bytes()),
         ("changelog-history-state-v3.hex", history.as_bytes()),

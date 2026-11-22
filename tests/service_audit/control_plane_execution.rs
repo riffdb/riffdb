@@ -1819,8 +1819,12 @@ fn request_id(seed: u8) -> RequestId {
     RequestId::from_bytes(uuid_bytes(seed)).expect("request UUIDv7")
 }
 
+/// The `value`th principal administration sequence of a new store, after
+/// the catalog-origin fact a Fresh V3 store holds at sequence one
+/// (ADR-0384 decision 6).
 fn administration_sequence(value: u64) -> AdministrationSequence {
-    AdministrationSequence::try_from(value).expect("nonzero administration sequence")
+    AdministrationSequence::try_from(value + u64::from(riffdb_storage_redb::CATALOG_V3_LEG))
+        .expect("nonzero administration sequence")
 }
 
 fn environment() -> Environment {

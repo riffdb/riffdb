@@ -12,9 +12,7 @@ use riffdb_storage_api::{
     ChangelogTransactionAllocator, ReplicationFollowerStateV3, ReplicationPrimaryAdmissionV1,
     StorageError, StorageErrorKind, proto_codec::*,
 };
-use riffdb_types::{
-    AdministrationSequence, CommitSequence, DatabaseId, DualFrontier, LeadershipEpochV1, SchemaHash,
-};
+use riffdb_types::{AdministrationSequence, CommitSequence, DualFrontier, SchemaHash};
 
 use crate::{
     error::{codec_error, precommit_storage_error, storage_error, table_error},
@@ -58,14 +56,17 @@ pub(crate) fn stage_validated(
 /// Called exclusively by the Empty arm of database initialization, in the SAME
 /// transaction as empty-layout classification and initial metadata creation.
 /// No existing database, missing admission row, or startup failure selects this.
+/// The catalog V3 test leg compiles this catalog V2 recipe out (ADR-0384
+/// decision 6).
+#[cfg(not(all(feature = "test-fixtures", riffdb_catalog_v3_leg)))]
 pub(crate) fn stage_new_source(
     transaction: &mut WriteTransaction,
-    database_id: DatabaseId,
+    database_id: riffdb_types::DatabaseId,
 ) -> Result<ChangelogHistoryStateV3, StorageError> {
     let lineage = ChangelogLineageV3::new_with_catalog(
         database_id,
         1,
-        LeadershipEpochV1::initial(),
+        riffdb_types::LeadershipEpochV1::initial(),
         AuthoritativeStateCatalogV2.digest(),
     )
     .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;

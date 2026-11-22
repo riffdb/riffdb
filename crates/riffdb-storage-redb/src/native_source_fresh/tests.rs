@@ -114,7 +114,7 @@ fn genuine_empty_v3_has_writer5_real_next1_and_exact_ten_insert_activation() {
 }
 
 #[test]
-fn fresh_fixture_refuses_existing_v2_without_rewriting_its_bytes() {
+fn fresh_fixture_refuses_existing_store_without_rewriting_its_bytes() {
     let root = crate::test_path::ScopedDirectory::new("native-existing-v2-not-fresh");
     let mut store = crate::RedbStore::open(root.join("database.redb")).unwrap();
     DatabaseInitializationPort::initialize_database(&mut store, database()).unwrap();
@@ -123,7 +123,12 @@ fn fresh_fixture_refuses_existing_v2_without_rewriting_its_bytes() {
         matches!(store.initialize_projection_source_fixture(database()),Err(error) if error.kind()==StorageErrorKind::IncompatibleFormat)
     );
     assert_eq!(metadata(&store), before);
-    assert!(!before.contains_key("projection_checkpoint_ordinal/v1"));
+    // The existing store is catalog V2, or the Fresh V3 recipe's own store
+    // in the V3 leg; the fixture refuses either without a byte changed.
+    assert_eq!(
+        before.contains_key("projection_checkpoint_ordinal/v1"),
+        crate::CATALOG_V3_LEG
+    );
 }
 
 #[test]

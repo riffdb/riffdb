@@ -296,6 +296,8 @@ fn scan_service_records(ports: &RedbOperationalPorts) -> Vec<StoredServiceAuditR
     };
     records
         .into_iter()
+        // A Fresh V3 store's origin fact is a catalog fact, not an act.
+        .filter(|item| !item.value().is_catalog_fact())
         .map(|item| match item.into_parts().0 {
             StoredAdministrationAuditRecordV1::Service(record) => record,
             StoredAdministrationAuditRecordV1::Catalog(_)
@@ -312,6 +314,12 @@ fn scan_service_records(ports: &RedbOperationalPorts) -> Vec<StoredServiceAuditR
             }
         })
         .collect()
+}
+
+/// Administration sequences a new store's creation recipe occupies: the
+/// catalog-origin fact of the Fresh V3 recipe (ADR-0384 decision 6).
+fn creation_facts() -> u64 {
+    u64::from(riffdb_storage_redb::CATALOG_V3_LEG)
 }
 
 fn open_operational(store: RedbStore) -> RedbOperationalPorts {
@@ -445,7 +453,8 @@ fn production_actor_persists_fifo_order_without_timestamp_order_or_sequence_gaps
     for (index, (record, (input, expected_seconds))) in records.iter().zip(expected).enumerate() {
         assert_eq!(
             record.administration_sequence(),
-            AdministrationSequence::try_from((index + 1) as u64).expect("nonzero sequence")
+            AdministrationSequence::try_from((index + 1) as u64 + creation_facts())
+                .expect("nonzero sequence")
         );
         assert_eq!(record.request_id(), input.request_id);
         assert_eq!(record.timestamp(), timestamp(expected_seconds));
@@ -541,7 +550,7 @@ fn post_commit_unknown_fences_shared_admission_before_completion() {
     );
     assert_eq!(
         records[0].administration_sequence(),
-        AdministrationSequence::first()
+        AdministrationSequence::try_from(1 + creation_facts()).expect("nonzero sequence")
     );
     assert_eq!(records[0].request_id(), input.request_id);
     assert_eq!(records[0].phase(), ServiceAuditPhaseV1::Started);

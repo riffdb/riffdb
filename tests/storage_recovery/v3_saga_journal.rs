@@ -150,13 +150,18 @@ fn standard_saga_admit_and_cas_publish_through_journal() {
         [Some(true), Some(true)],
         "Standard saga admission and CAS must acknowledge journal-backed publications"
     );
-    let golden = include_str!("../../fixtures/compatibility/journal-frame-v6-saga.hex")
-        .trim()
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(first_journal_frame(&path.0), golden);
+    // The frame's frontier covers the creation facts, so a Fresh V3 store
+    // (ADR-0384 decision 6) has its own golden beside the catalog V2 one.
+    let golden = if riffdb_storage_redb::CATALOG_V3_LEG {
+        include_str!("../../fixtures/compatibility/journal-frame-v6-saga-catalog-v3.hex")
+    } else {
+        include_str!("../../fixtures/compatibility/journal-frame-v6-saga.hex")
+    };
+    let actual = first_journal_frame(&path.0)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(actual, golden.trim());
 }
 
 const CRASH_PHASE: &str = "RIFFDB_SAGA_JOURNAL_CRASH_PHASE";

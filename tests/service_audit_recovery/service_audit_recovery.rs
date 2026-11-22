@@ -197,7 +197,12 @@ fn audit_count(ports: &RedbOperationalPorts) -> usize {
             .iter()
             .all(|record| record.encoded_content_charge().get() > 0)
     );
-    records.len()
+    // Principal acts only: a Fresh V3 store's catalog-origin fact is a
+    // catalog fact (ADR-0384 decision 3).
+    records
+        .iter()
+        .filter(|record| !record.value().is_catalog_fact())
+        .count()
 }
 
 fn command_audit(

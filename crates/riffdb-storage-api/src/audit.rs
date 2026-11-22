@@ -598,6 +598,16 @@ impl StoredAdministrationAuditRecordV1 {
             Self::SourceInheritance(record) => record.administration_sequence(),
         }
     }
+
+    /// Whether this item is a catalog fact (an origin or inheritance fact,
+    /// ADR-0384 decision 3) rather than an act of an audited principal.
+    #[must_use]
+    pub const fn is_catalog_fact(&self) -> bool {
+        matches!(
+            self,
+            Self::NativeCatalogTransition(_) | Self::SourceInheritance(_)
+        )
+    }
 }
 
 /// One bounded shared-administration scan after an optional sequence.

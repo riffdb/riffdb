@@ -408,6 +408,12 @@ fn extract_scope_pid(tail: &str) -> Option<u32> {
     pid.parse().ok()
 }
 
+/// Administration sequences a new store's creation recipe occupies: the
+/// catalog-origin fact of the Fresh V3 recipe, none for catalog V2.
+fn creation_facts() -> u64 {
+    u64::from(riffdb_storage_redb::CATALOG_V3_LEG)
+}
+
 fn database_id() -> DatabaseId {
     DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10])
         .expect("valid deterministic database ID")
@@ -8118,8 +8124,8 @@ fn two_phase_admitted_command_reopens_clean() {
     let (fixture, started_sequence) = prepare_two_phase_admitted_command(&path.0);
     assert_eq!(
         started_sequence,
-        AdministrationSequence::new(2).expect("started administration sequence"),
-        "catalog activation owns sequence 1; the audited admission owns sequence 2"
+        AdministrationSequence::new(2 + creation_facts()).expect("started administration sequence"),
+        "catalog activation follows the creation facts; the audited admission follows it"
     );
 
     let findings = collect_structural_findings(
@@ -8413,7 +8419,7 @@ fn audited_admission_writes_pending_and_started_atomically() {
     );
     assert_eq!(
         started.administration_sequence(),
-        AdministrationSequence::new(2).expect("started administration sequence")
+        AdministrationSequence::new(2 + creation_facts()).expect("started administration sequence")
     );
     assert_eq!(
         ports
@@ -8488,7 +8494,7 @@ fn audited_admission_writes_pending_and_started_atomically() {
     );
     assert_eq!(
         resumed.started().administration_sequence(),
-        AdministrationSequence::new(3).expect("resumed administration sequence"),
+        AdministrationSequence::new(3 + creation_facts()).expect("resumed administration sequence"),
         "the resumed invocation still appends exactly one new audit row"
     );
     assert_eq!(

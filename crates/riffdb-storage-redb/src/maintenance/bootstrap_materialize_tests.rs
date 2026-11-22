@@ -95,7 +95,7 @@ fn fresh_v2_source_bootstrap_preserves_catalog_without_transferring_primary_admi
     let manifest = transfer.manifest();
     assert_eq!(
         manifest.fence().history().lineage().catalog_digest(),
-        AuthoritativeStateCatalogV2.digest()
+        crate::creation_catalog_digest()
     );
     let path = scope.join("candidate");
     let mut materializer = RedbBootstrapMaterializer::create(&path, transfer).unwrap();

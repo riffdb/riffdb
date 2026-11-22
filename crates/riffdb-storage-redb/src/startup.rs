@@ -349,11 +349,12 @@ impl RedbBackgroundScrubSession {
         self.rows_walked
     }
 
-    /// Whether the scrubbed source is on AuthoritativeStateCatalogV2, whose
-    /// source authority depends on the retained-history validation.
+    /// Whether the scrubbed source's catalog carries primary admission (V2
+    /// or V3), so that its source authority depends on the retained-history
+    /// validation.
     #[must_use]
-    pub const fn source_catalog_v2(&self) -> bool {
-        self.session.scan.v2_source
+    pub const fn retained_history_governs_source_authority(&self) -> bool {
+        self.session.scan.admission_governed_source
     }
 
     /// Reads the next bounded structural page. Empty findings advance the
@@ -1091,15 +1092,18 @@ impl RedbStore {
         };
         // The private inventory check proved the distinct reconstruction roots.
         let v3_active = private.is_some() || v3_history.is_some();
-        // ADR-0260: a V2 source meeting the bounded dirty preconditions takes
-        // the ADR-0182 bounded path. Its source admission and referenced fence
-        // were point-validated by read_checkpoint_roots above; the exhaustive
-        // stray-fence scan belongs to the scrubs, whose retained-history
-        // failure on a V2 source withdraws source authority.
-        let v2_source = v3_history.is_some_and(|history| {
-            history.lineage().catalog_digest()
-                == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-        });
+        // ADR-0260: a source whose catalog carries primary admission (V2,
+        // and V3 by ADR-0384 decision 3) had its admission and referenced
+        // fence point-validated by read_checkpoint_roots above; the
+        // exhaustive stray-fence scan belongs to the scrubs, whose
+        // retained-history failure on such a source withdraws source
+        // authority. The declared catalog selects through the dispatch owner.
+        let admission_governed_source = match v3_history {
+            Some(history) => crate::catalog_dispatch::requires_primary_admission(
+                history.lineage().catalog_digest(),
+            )?,
+            None => false,
+        };
         // The background scrub validates its pinned MVCC snapshot beside the
         // live writer; a concurrent commit advancing the epoch is not a
         // contradiction for it (every later continuity check exempts it too).
@@ -1205,7 +1209,7 @@ impl RedbStore {
                     command_cache_built: false,
                     command_history_rows_decoded: 0,
                     recovery_owned_peak_bytes: 0,
-                    v2_source,
+                    admission_governed_source,
                     publication_audits: None,
                     binding_bundles,
                     entity_chains: None,
@@ -1379,7 +1383,7 @@ impl RedbStore {
                     command_cache_built: false,
                     command_history_rows_decoded: 0,
                     recovery_owned_peak_bytes: 0,
-                    v2_source,
+                    admission_governed_source,
                     publication_audits: None,
                     binding_bundles,
                     entity_chains: None,
@@ -1590,7 +1594,7 @@ impl RedbStore {
                 command_cache_built: false,
                 command_history_rows_decoded: 0,
                 recovery_owned_peak_bytes: 0,
-                v2_source,
+                admission_governed_source,
                 publication_audits: Some(publication_audits),
                 binding_bundles,
                 entity_chains: None,

@@ -327,7 +327,7 @@ impl<'owner> OfflinePredecessorEvidenceV1<'owner> {
             command_cache_built: false,
             command_history_rows_decoded: 0,
             recovery_owned_peak_bytes: 0,
-            v2_source: true,
+            admission_governed_source: true,
             publication_audits: Some(publication_audits),
             binding_bundles,
             entity_chains: None,

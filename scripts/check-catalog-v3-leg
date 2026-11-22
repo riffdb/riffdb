@@ -1,0 +1,255 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# req: CVT-002
+
+# The catalog V3 test leg of ADR-0384 decision 6, run by ./scripts/ci-all until
+# the switch (WP-970).
+#
+# It builds every workspace target, real-daemon targets included, into its own
+# target directory with `RUSTFLAGS="--cfg riffdb_catalog_v3_leg"`, so the
+# `test-fixtures` code under that configuration makes `initialize_database`
+# and a first daemon start use the Fresh V3 recipe with the catalog V2 recipe
+# compiled out. It runs the same nextest `ci` profile as the default leg and
+# then fails when:
+#
+#   1. a store-creating binary of the leg lacks the leg report in its version
+#      output (the witness);
+#   2. a created store is catalog V2: the leg's creation witness tests, which
+#      create stores through `initialize_database` and a first daemon start and
+#      assert catalog V3, did not run and pass;
+#   3. a test on the pending list passes (it is removed in the same change);
+#   4. a test not on the pending list fails;
+#   5. the pending list names a test absent from its frozen baseline, or the
+#      baseline is not the one WP-965 wrote.
+#
+# Usage:
+#   scripts/check-catalog-v3-leg                 build, run and check the leg
+#   scripts/check-catalog-v3-leg --check JUNIT   check an existing leg result
+#   scripts/check-catalog-v3-leg --self-test     check the checker
+#
+# Extra arguments after `--` are passed to `cargo nextest run`.
+
+require "digest"
+require "fileutils"
+require "open3"
+require "pathname"
+require "rexml/document"
+require "set"
+require "tmpdir"
+
+ROOT = Pathname.new(File.expand_path("..", __dir__)).realpath
+LEG_DIR = ROOT.join("fixtures", "catalog-v3-leg")
+PENDING = LEG_DIR.join("pending.txt")
+BASELINE = LEG_DIR.join("pending-baseline.txt")
+# The baseline is written once by WP-965 and never changes afterwards
+# (ADR-0384 decision 6); the pending list may only shrink against it.
+BASELINE_SHA256 = "2b7e78ca255fde5c842c90b20e541210b8f7661cffd74de27e64850a7f7f54b8"
+LEG_REPORT = "(catalog-v3-leg)"
+# Binaries that create or open stores and that the leg's tests spawn.
+WITNESS_BINARIES = %w[
+  riffdb
+  riffdbd
+  riffdbd-archive-fixture
+  riffdbd-causal-wait-fixture
+  riffdbd-exact-provider-fixture
+  riffdbd-maintenance-fixture
+  riffdbd-online-cutover-fixture
+  riffdbd-projection-checkpoint-fixture
+  riffdbd-promotion-recovery-fixture
+].freeze
+REQUIRED_WITNESS_BINARIES = %w[riffdb riffdbd].freeze
+# Tests that create stores through `initialize_database` and through a first
+# daemon start and assert each is catalog V3 in the leg.
+CREATION_WITNESS_TESTS = [
+  "riffdb-storage-redb::catalog_v3_store catalog_v3_leg_initialization_creates_only_catalog_v3_stores",
+  "riffdb-server::p1_riffdbd_restart catalog_v3_leg_daemon_first_start_creates_a_catalog_v3_store"
+].freeze
+
+class LegFailure < StandardError; end
+
+def read_list(path)
+  return [] unless path.exist?
+
+  path.read.lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
+end
+
+# Outcome per "binary_id test_name" from nextest's JUnit report: :passed or
+# :failed. A test that failed and then passed on retry counts as passed.
+def junit_outcomes(junit_path)
+  document = REXML::Document.new(File.read(junit_path))
+  outcomes = {}
+  document.elements.each("//testsuite") do |suite|
+    binary = suite.attributes["name"]
+    suite.elements.each("testcase") do |testcase|
+      id = "#{binary} #{testcase.attributes['name']}"
+      failed = testcase.elements["failure"] || testcase.elements["error"]
+      skipped = testcase.elements["skipped"]
+      next if skipped
+
+      outcomes[id] = failed ? :failed : :passed
+    end
+  end
+  outcomes
+end
+
+def check_lists(pending, baseline, baseline_sha, outcomes, expected_baseline_sha: BASELINE_SHA256)
+  errors = []
+  if baseline_sha != expected_baseline_sha
+    errors << "pending baseline #{BASELINE.relative_path_from(ROOT)} changed after WP-965 froze it"
+  end
+  duplicates = pending.tally.select { |_, count| count > 1 }.keys
+  duplicates.each { |id| errors << "pending list names #{id} twice" }
+  baseline_set = baseline.to_set
+  pending.each do |id|
+    errors << "pending list names #{id}, absent from the frozen baseline" unless baseline_set.include?(id)
+    case outcomes[id]
+    when :passed
+      errors << "pending test passes; remove it from the pending list in this change: #{id}"
+    when nil
+      errors << "pending test did not run; remove or correct its entry: #{id}"
+    end
+  end
+  pending_set = pending.to_set
+  outcomes.each do |id, outcome|
+    next unless outcome == :failed
+    next if pending_set.include?(id)
+
+    errors << "unlisted test fails on catalog V3: #{id}"
+  end
+  CREATION_WITNESS_TESTS.each do |id|
+    next if outcomes[id] == :passed
+
+    errors << "creation witness did not pass, so a created store may be catalog V2: #{id}"
+  end
+  errors
+end
+
+def check_witness_binaries(binary_dir)
+  errors = []
+  WITNESS_BINARIES.each do |name|
+    path = binary_dir.join(name)
+    unless path.file?
+      errors << "leg binary #{name} was not built" if REQUIRED_WITNESS_BINARIES.include?(name)
+      next
+    end
+    output, status = Open3.capture2e(path.to_s, "--version")
+    unless status.success? && output.lines.first.to_s.include?(LEG_REPORT)
+      errors << "leg binary #{name} lacks the #{LEG_REPORT} report in its version output"
+    end
+  end
+  errors
+end
+
+def check(junit_path, binary_dir)
+  errors = check_lists(
+    read_list(PENDING),
+    read_list(BASELINE),
+    BASELINE.exist? ? Digest::SHA256.file(BASELINE).hexdigest : "",
+    junit_outcomes(junit_path)
+  )
+  errors.concat(check_witness_binaries(binary_dir)) if binary_dir
+  errors
+end
+
+def run_leg(extra)
+  target = Pathname.new(ENV.fetch("RIFFDB_CATALOG_V3_LEG_TARGET_DIR", ROOT.join("target", "catalog-v3-leg").to_s))
+  # nextest keeps its store under the workspace `target/nextest` whatever the
+  # Cargo target directory, so the leg reads the `ci` profile's report there;
+  # ci-all runs the two legs one after the other.
+  junit = ROOT.join("target", "nextest", "ci", "junit.xml")
+  FileUtils.rm_f(junit)
+  env = {
+    "RUSTFLAGS" => [ENV["RUSTFLAGS"], "--cfg riffdb_catalog_v3_leg"].compact.join(" ").strip,
+    "CARGO_TARGET_DIR" => target.to_s
+  }
+  command = %w[cargo nextest run --locked --workspace --all-features --profile ci] + extra
+  # The run is expected to fail while the pending list holds tests; the
+  # JUnit report, not the exit status, decides the leg.
+  system(env, *command, chdir: ROOT.to_s)
+  raise LegFailure, "the leg produced no JUnit report at #{junit}" unless junit.file?
+
+  [junit, target.join("debug")]
+end
+
+def self_test
+  outcomes = {
+    "a::x pending_fails" => :failed,
+    "a::x passes" => :passed,
+    CREATION_WITNESS_TESTS[0] => :passed,
+    CREATION_WITNESS_TESTS[1] => :passed
+  }
+  ok = check_lists(["a::x pending_fails"], ["a::x pending_fails"], "s", outcomes, expected_baseline_sha: "s")
+  raise "clean leg rejected: #{ok}" unless ok.empty?
+
+  cases = {
+    "pending test passes" => [["a::x passes"], ["a::x passes"], "s", outcomes],
+    "unlisted test fails" => [[], [], "s", outcomes],
+    "absent from the frozen baseline" => [["a::x pending_fails"], [], "s", outcomes],
+    "changed after WP-965 froze it" => [["a::x pending_fails"], ["a::x pending_fails"], "t", outcomes],
+    "did not run" => [["a::x pending_fails", "a::x gone"], ["a::x pending_fails", "a::x gone"], "s", outcomes],
+    "creation witness did not pass" => [
+      ["a::x pending_fails"], ["a::x pending_fails"], "s",
+      outcomes.merge(CREATION_WITNESS_TESTS[1] => :failed)
+    ]
+  }
+  cases.each do |message, (pending, baseline, sha, results)|
+    errors = check_lists(pending, baseline, sha, results, expected_baseline_sha: "s")
+    raise "self-test missed: #{message} (#{errors})" unless errors.any? { |error| error.include?(message) }
+  end
+
+  Dir.mktmpdir("catalog-v3-leg-self-test") do |dir|
+    junit = File.join(dir, "junit.xml")
+    File.write(junit, <<~XML)
+      <testsuites>
+        <testsuite name="a::x">
+          <testcase name="ok" classname="a::x"/>
+          <testcase name="bad" classname="a::x"><failure message="x"/></testcase>
+          <testcase name="flaky" classname="a::x"><flakyFailure message="x"/></testcase>
+          <testcase name="skip" classname="a::x"><skipped/></testcase>
+        </testsuite>
+      </testsuites>
+    XML
+    parsed = junit_outcomes(junit)
+    expected = { "a::x ok" => :passed, "a::x bad" => :failed, "a::x flaky" => :passed }
+    raise "JUnit parse mismatch: #{parsed}" unless parsed == expected
+
+    binary_dir = Pathname.new(dir)
+    %w[riffdb riffdbd].each do |name|
+      binary_dir.join(name).write("#!/bin/sh\necho '#{name} 0.0.0 #{LEG_REPORT}'\n")
+      binary_dir.join(name).chmod(0o755)
+    end
+    errors = check_witness_binaries(binary_dir)
+    raise "witness rejected leg binaries: #{errors}" unless errors.empty?
+
+    binary_dir.join("riffdbd").write("#!/bin/sh\necho 'riffdbd 0.0.0'\n")
+    errors = check_witness_binaries(binary_dir)
+    raise "witness missed an unreported binary" unless errors.any? { |error| error.include?("lacks the") }
+  end
+  puts "check-catalog-v3-leg self-test: ok"
+end
+
+begin
+  case ARGV.first
+  when "--self-test"
+    self_test
+    exit 0
+  when "--check"
+    junit = ARGV[1] or raise LegFailure, "--check needs a JUnit path"
+    binary_dir = ARGV[2] ? Pathname.new(ARGV[2]) : nil
+    errors = check(junit, binary_dir)
+  else
+    extra = ARGV.first == "--" ? ARGV.drop(1) : ARGV
+    junit, binary_dir = run_leg(extra)
+    errors = check(junit, binary_dir)
+  end
+  if errors.empty?
+    puts "catalog V3 leg: ok (#{read_list(PENDING).size} pending)"
+  else
+    errors.each { |error| warn "catalog V3 leg: #{error}" }
+    exit 1
+  end
+rescue LegFailure => e
+  warn "catalog V3 leg: #{e.message}"
+  exit 1
+end

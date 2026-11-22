@@ -15,7 +15,10 @@ const FOOTER_MAGIC: &[u8; 8] = b"RDBCLE03";
 // header when the accepted attribution set gains a successor member.
 const ORIGINAL_SOURCE_COUNT: usize = 33;
 const FENCING_SOURCE_COUNT: usize = 34;
-const SOURCE_COUNT: usize = 35;
+// ADR-0384 decision 3: catalog V3 admits attribution 36 (PromotionRetirement),
+// so its header is 166 + 4 * 36 bytes. No V3 frame shipped before this width;
+// it is frozen by the catalog V3 frame vectors.
+const SOURCE_COUNT: usize = 36;
 const HEADER_BYTES: usize = 166 + 4 * ORIGINAL_SOURCE_COUNT;
 const FOOTER_BYTES: usize = 48;
 pub(super) const FIXED_FRAME_BYTES: usize = HEADER_BYTES + FOOTER_BYTES;
@@ -660,7 +663,7 @@ mod projection_source_catalog_tests {
             [0x35; 32],
         )
         .expect("source-catalog frames select their own header count");
-        assert_eq!(binding.header_bytes(), 166 + 4 * 35);
+        assert_eq!(binding.header_bytes(), 166 + 4 * 36);
         for (catalog, count) in [
             (AuthoritativeStateCatalogV1.digest(), 33),
             (AuthoritativeStateCatalogV2.digest(), 34),

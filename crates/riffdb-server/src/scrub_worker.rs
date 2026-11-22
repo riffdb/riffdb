@@ -519,14 +519,15 @@ fn run_scrub(
     };
     session.set_cancellation(cancellation);
     // The complete retained V3 history, including the exhaustive
-    // retained-fence scan. On a V2 source its failure puts source authority
-    // in doubt and withdraws it (ADR-0260 Decision 4).
+    // retained-fence scan. On a source whose catalog carries primary
+    // admission (V2 or V3) its failure puts source authority in doubt and
+    // withdraws it (ADR-0260 Decision 4, ADR-0384 decision 3).
     if session.validate_retained_history().is_err() {
         if stop.is_requested() {
             cancel();
         } else {
-            let v2_source = session.source_catalog_v2();
-            record_failure(status, sinks, ScrubFailure::RetainedHistory, v2_source);
+            let withdraw = session.retained_history_governs_source_authority();
+            record_failure(status, sinks, ScrubFailure::RetainedHistory, withdraw);
         }
         return;
     }
@@ -1095,7 +1096,7 @@ mod tests {
         assert_eq!(
             *sinks.health.failures.lock().unwrap(),
             vec![AuthoritativeReadinessFailure::Integrity],
-            "a V2 retained-history failure withdraws source authority"
+            "a retained-history failure on an admission source withdraws source authority"
         );
         assert!(
             riffdb_storage_redb::RedbOfflineIntegrityScrub::from_inputs(

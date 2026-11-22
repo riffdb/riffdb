@@ -1899,7 +1899,23 @@ mod tests {
             )
             .expect("audit page");
         assert!(audit.exact_end());
-        assert_eq!(audit.records().len(), 1);
+        // A catalog V3 store's origin is exported as a storage fact, never as
+        // a principal's act; the principal records are counted apart from it.
+        let principal = audit
+            .records()
+            .iter()
+            .filter(|record| {
+                !matches!(
+                    record,
+                    riffdb_storage_api::ApplicationExportSourceRecordV1::PublicAudit(audit)
+                        if matches!(
+                            audit.as_ref(),
+                            riffdb_storage_api::StoredAdministrationAuditRecordV1::NativeCatalogTransition(_)
+                        )
+                )
+            })
+            .count();
+        assert_eq!(principal, 1);
     }
 
     // req: AFC-006, EXP-002, EXP-003, EXP-004, EXP-007, EXP-010

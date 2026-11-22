@@ -29,6 +29,14 @@ fn record(evidence: &Path, line: &str) {
 }
 
 fn main() -> std::process::ExitCode {
+    // A version request reports the build, the catalog V3 leg witness
+    // included (ADR-0384 decision 6), before any fixture configuration.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == "--version" || argument == "-V")
+    {
+        return riffdb_server::riffdbd_main();
+    }
     let Some(evidence) = std::env::var_os("RIFFDB_PROJECTION_PROBE_EVIDENCE").map(PathBuf::from)
     else {
         return std::process::ExitCode::FAILURE;

@@ -3,7 +3,9 @@
 
 use std::{env, fs, path::Path};
 
-use riffdb_storage_api::{AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2};
+use riffdb_storage_api::{
+    AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
@@ -18,6 +20,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (
             "authoritative-state-catalog-v2.txt",
             AuthoritativeStateCatalogV2.canonical_fixture(),
+        ),
+        (
+            "authoritative-state-catalog-v3.txt",
+            AuthoritativeStateCatalogV3.canonical_fixture(),
         ),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))

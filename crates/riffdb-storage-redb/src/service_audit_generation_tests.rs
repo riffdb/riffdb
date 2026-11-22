@@ -51,8 +51,10 @@ fn records(ports: &RedbOperationalPorts) -> Vec<StoredServiceAuditRecordV1> {
     };
     records
         .into_iter()
-        .map(|item| match item.into_parts().0 {
-            StoredAdministrationAuditRecordV1::Service(record) => record,
+        .filter_map(|item| match item.into_parts().0 {
+            StoredAdministrationAuditRecordV1::Service(record) => Some(record),
+            // The creation recipe's catalog origin is a catalog fact.
+            StoredAdministrationAuditRecordV1::NativeCatalogTransition(_) => None,
             _ => panic!("fixture contains only service audit"),
         })
         .collect()

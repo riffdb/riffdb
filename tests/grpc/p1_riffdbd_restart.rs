@@ -1692,6 +1692,14 @@ async fn bootstrap_contract_process(
     temporary: &TemporaryDirectory,
     source: &str,
 ) -> TestResult<(ServerProcess, SocketAddr, RiffDbClient, CallMetadata)> {
+    bootstrap_contract_process_with_config(temporary, source, None).await
+}
+
+async fn bootstrap_contract_process_with_config(
+    temporary: &TemporaryDirectory,
+    source: &str,
+    config_path: Option<&Path>,
+) -> TestResult<(ServerProcess, SocketAddr, RiffDbClient, CallMetadata)> {
     use v1::capability_permission::Permission;
 
     let database_path = temporary.path().join("riffdb.redb");
@@ -1731,7 +1739,12 @@ async fn bootstrap_contract_process(
     })
     .collect();
 
-    let process = ServerProcess::spawn(&database_path, &capability_keys, &idempotency_keys)?;
+    let process = ServerProcess::spawn_with_config(
+        &database_path,
+        &capability_keys,
+        &idempotency_keys,
+        config_path,
+    )?;
     let address = process.wait_for_ready_address()?;
     let mut client = connect(address).await?;
     client
@@ -1754,6 +1767,90 @@ async fn bootstrap_contract_process(
         Some(v1::deploy_contract_response::Result::Activated(_))
     ));
     Ok((process, address, client, root))
+}
+
+/// ADR-0384 decision 6: a first daemon start creates the store through the
+/// creation recipe this build compiles, catalog V3 in the V3 leg and catalog
+/// V2 otherwise, and the whole single-node path runs over it in both commit
+/// profiles: bootstrap capability, contract deployment, a command commit, an
+/// offline reopen through catalog validation, and an idempotent replay after
+/// a daemon restart.
+// req: CVT-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_v3_leg_daemon_first_start_creates_a_catalog_v3_store() -> TestResult<()> {
+    use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort;
+    let expected_catalog = if riffdb_storage_redb::CATALOG_V3_LEG {
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
+    } else {
+        riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+    };
+    for (profile, durability) in [(None, "group"), (Some("hardened"), "sync")] {
+        let temporary = TemporaryDirectory::new()?;
+        let database_path = temporary.path().join("riffdb.redb");
+        let config_path = temporary.path().join("riffdb.toml");
+        if let Some(profile) = profile {
+            write_protected_file(
+                &config_path,
+                format!("[server]\nredb_commit_profile = \"{profile}\"\n").as_bytes(),
+            )?;
+        }
+        let config = profile.map(|_| config_path.as_path());
+        let (mut process, _, mut client, root) =
+            bootstrap_contract_process_with_config(&temporary, BUDGET_CONTRACT, config).await?;
+        let create = CreateBudget {
+            idempotency_key: "cvt-create-budget".to_owned(),
+            organization_id: ORGANIZATION_ID,
+            fiscal_year: FISCAL_YEAR,
+            approved_amount: amount(APPROVED_MINOR_UNITS)?,
+        };
+        let created = bounded_rpc(
+            "CreateBudget",
+            client.execute_generated(&create, one_attempt(), &root),
+        )
+        .await?;
+        assert_eq!(
+            created.response().status,
+            v1::execute_command_response::CompletionStatus::Committed as i32
+        );
+        assert_eq!(created.response().durability_mode, durability);
+        drop(client);
+        process.shutdown_cleanly()?;
+
+        let ports = open_operational_offline(&database_path);
+        let admission = ports.read_replication_primary_admission()?;
+        assert_eq!(
+            admission.lineage().catalog_digest(),
+            expected_catalog,
+            "first start created a store of the wrong catalog ({profile:?})"
+        );
+        assert!(admission.fence().is_none());
+        drop(ports);
+
+        let mut process = ServerProcess::spawn_with_config(
+            &database_path,
+            &temporary.path().join("capability.keys"),
+            &temporary.path().join("idempotency.keys"),
+            config,
+        )?;
+        let address = process.wait_for_ready_address()?;
+        let mut client = connect(address).await?;
+        let replayed = bounded_rpc(
+            "CreateBudget replay after restart",
+            client.execute_generated(&create, one_attempt(), &root),
+        )
+        .await?;
+        assert_eq!(
+            replayed.response().status,
+            v1::execute_command_response::CompletionStatus::Replayed as i32
+        );
+        assert_eq!(
+            replayed.response().commit_sequence,
+            created.response().commit_sequence
+        );
+        drop(client);
+        process.shutdown_cleanly()?;
+    }
+    Ok(())
 }
 
 fn normal_capability_metadata(response: v1::CreateCapabilityResponse) -> TestResult<CallMetadata> {

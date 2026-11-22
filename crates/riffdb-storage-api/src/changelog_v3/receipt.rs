@@ -78,11 +78,14 @@ pub enum ChangelogAttributionV3 {
     PrimaryFence = 34,
     /// Coordinator-owned authoritative projection replay-source lifecycle step.
     ProjectionSourceMaintenance = 35,
+    /// One promotion retirement record (ADR-0379 decision 3), admitted only on
+    /// catalog V3, whose source count ADR-0384 decision 3 raises to 36.
+    PromotionRetirement = 36,
 }
 
 impl ChangelogAttributionV3 {
     /// All source tags in canonical tag order.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::JournaledApplicationGroup,
         Self::JournaledServiceAudit,
         Self::DirectApplicationOrServiceAuditGroup,
@@ -118,6 +121,7 @@ impl ChangelogAttributionV3 {
         Self::CommandExecutionFailure,
         Self::PrimaryFence,
         Self::ProjectionSourceMaintenance,
+        Self::PromotionRetirement,
     ];
 
     /// Decodes only the closed source catalog.
@@ -154,6 +158,15 @@ impl ChangelogAttributionV3 {
             }
             Self::ProjectionSourceMaintenance => {
                 app == 0 && admin <= 1 && !empty && binding.predecessor.is_some()
+            }
+            // Exactly one administration record after an existing head, like a
+            // primary fence; WP-952 owns the closed mutation shape.
+            Self::PromotionRetirement => {
+                app == 0
+                    && admin == 1
+                    && !empty
+                    && previous.administration().is_some()
+                    && binding.predecessor.is_some()
             }
             Self::PrimaryFence => {
                 app == 0

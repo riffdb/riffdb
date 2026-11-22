@@ -801,7 +801,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "store/initialization.rs",
         "initialize_source",
         1,
-        &["7bf52816cac7c0f9913300a6b4507d58783fcdadda09f84e6ca4bc4f2b0447a6"],
+        &["47eb3762dc5d97c175f9368842e57802bb5cab726a9f376fd6170c3c1d0647d6"],
     ),
     (
         "store/locator_publication_tests.rs",
@@ -900,7 +900,7 @@ fn raw_source_absence_recipe_files_match_reviewed_native_helpers() {
 const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     (
         "changelog_v3_activation.rs",
-        "7dbccb0bc0fb216789120e3fb781a3963d7480115fcc257a7eb55bf0ef1abf91",
+        "f04b810b06695a7f1d3030386ab7365446bdbffc9704325b0f242ab144646e4e",
     ),
     (
         "changelog_v3_write.rs",
@@ -912,7 +912,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     ),
     (
         "native_source_fresh.rs",
-        "1e60c3f044b2be4edc8711cb7ae10c000509d02580e6cd44af532d0f847bed1f",
+        "5ac5afbf2354cdfdf22021db8ec41cd51494d0d5e471221f9a949817403694a1",
     ),
     (
         "source_usage_fresh.rs",
@@ -924,11 +924,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     ),
     (
         "store.rs",
-        "49fae60e986bf3bfb88db71190f448f877965c81e408c30db843c90d05dfc01c",
+        "0136822380d3e70b1e72bff6bfe032aaf368a6cc5740c98c3bdbc3b00331dd87",
     ),
     (
         "store/initialization.rs",
-        "752c055e2e14f13e96cb3b5ef5c99fa468c1e22f5be9ad30a309aa3a176e43f0",
+        "f453f484bbda26f02b872e5bbf3f58c0aa1621d1a66999551aff4476e010b64c",
     ),
     (
         "store_export_ledger.rs",

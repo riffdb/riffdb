@@ -25,7 +25,8 @@ const RECEIPT_CHECKSUM_BYTES: usize = 32;
 const DELETE_VALUE_LENGTH: u32 = u32::MAX;
 const ORIGINAL_SOURCE_COUNT: usize = 33;
 const SOURCE_COUNT: usize = 34;
-const PROJECTION_SOURCE_COUNT: usize = 35;
+// ADR-0384 decision 3: catalog V3 admits attribution 36 (PromotionRetirement).
+const PROJECTION_SOURCE_COUNT: usize = 36;
 const FRAME_FOOTER_BYTES: usize = 48;
 const MAX_RECEIPT_BYTES: usize =
     MAX_CHANGELOG_FRAME_BYTES - (166 + 4 * ORIGINAL_SOURCE_COUNT + FRAME_FOOTER_BYTES) - 4;

@@ -64,8 +64,8 @@ pub(super) struct EvidenceScanCoreV1<O: EvidenceScanReadOwnerV1 = Arc<SharedRedb
     pub(super) command_cache_built: bool,
     /// COMMITS rows decoded into the startup command cache (observation only).
     pub(super) command_history_rows_decoded: u64,
-    /// Whether this session's source is on AuthoritativeStateCatalogV2.
-    pub(super) v2_source: bool,
+    /// Whether this session's source catalog carries primary admission.
+    pub(super) admission_governed_source: bool,
     /// Peak bytes held together by this session's recovery-owned structures:
     /// the historical evidence plan's locator index and the startup command
     /// cache (observation only; ADR-0182 Decision 5 bounds the dirty path).

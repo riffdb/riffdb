@@ -285,3 +285,76 @@ fn amendment_one_command_vectors_preserve_exact_mutations_frontiers_and_source_c
     unknown[end..].copy_from_slice(&checksum);
     assert!(Receipt::decode(&unknown).is_err());
 }
+
+/// ADR-0384 decision 3: the frozen catalog V3 vectors. Attribution 36 widens
+/// every catalog V3 frame header to 166 + 4 x 36 bytes under the unchanged V3
+/// digest, and is refused by every earlier catalog.
+// req: CVT-001
+#[test]
+fn catalog_v3_frame_carries_attribution_36_under_the_widened_header() {
+    use riffdb_storage_api::{
+        AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3,
+        AuthoritativeTransactionV3, ChangelogAttributionV3,
+        proto_codec::{
+            decode_authoritative_state_catalog_v3, encode_authoritative_state_catalog_v3,
+        },
+    };
+    let catalog = decode_hex(include_str!(
+        "../../../fixtures/replication/authoritative-state-catalog-v3.hex"
+    ));
+    assert_eq!(
+        encode_authoritative_state_catalog_v3(AuthoritativeStateCatalogV3)
+            .unwrap()
+            .as_bytes(),
+        catalog
+    );
+    assert!(decode_authoritative_state_catalog_v3(&catalog).is_ok());
+    assert_eq!(
+        AuthoritativeStateCatalogV3.canonical_fixture(),
+        include_str!("../../../fixtures/replication/authoritative-state-catalog-v3.txt")
+    );
+
+    let bytes = decode_hex(include_str!(
+        "../../../fixtures/replication/changelog-frame-v3-catalog-v3-promotion-retirement.hex"
+    ));
+    let frame = ChangelogFrameV3::decode(&bytes).unwrap();
+    assert_eq!(frame.encode().unwrap(), bytes);
+    assert_eq!(
+        frame.binding().catalog_digest(),
+        AuthoritativeStateCatalogV3.digest()
+    );
+    let [receipt] = frame.receipts() else {
+        panic!("one retirement receipt");
+    };
+    assert_eq!(
+        receipt.attribution(),
+        ChangelogAttributionV3::PromotionRetirement
+    );
+    assert_eq!(ChangelogAttributionV3::PromotionRetirement as u16, 36);
+
+    // The same receipt under catalog V1 or V2 is refused: neither admits
+    // attribution 36.
+    for earlier in [
+        AuthoritativeStateCatalogV1.digest(),
+        AuthoritativeStateCatalogV2.digest(),
+    ] {
+        assert!(
+            AuthoritativeTransactionV3::new_for_catalog(
+                receipt.binding(),
+                receipt.attribution(),
+                receipt.mutations().to_vec(),
+                earlier,
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        AuthoritativeTransactionV3::new_for_catalog(
+            receipt.binding(),
+            receipt.attribution(),
+            receipt.mutations().to_vec(),
+            AuthoritativeStateCatalogV3.digest(),
+        )
+        .is_ok()
+    );
+}

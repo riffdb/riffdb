@@ -730,6 +730,20 @@ pub(crate) fn encode_administration_audit_record_v1(
     }
 }
 
+/// The closed catalog-fact Audit roles (ADR-0384 decision 3): the catalog
+/// origin and the source inheritance fact. They are catalog facts, never a
+/// principal's act. A generic Audit reader that looks for a principal's
+/// record passes over them; a reader that returns every record decodes them
+/// through the admitted native-control decoder. Their exact bytes are checked
+/// by the native origin context and source validation, not here.
+pub(crate) fn is_catalog_fact_audit_row(encoded: &[u8]) -> bool {
+    matches!(
+        riffdb_proto::envelope::inspect_readable_record_role_v1(encoded),
+        Ok("riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1"
+            | "riffdb.storage.v1.StoredSourceInheritanceAdministrationV1")
+    )
+}
+
 pub(crate) fn decode_administration_audit_record_v1(
     encoded: &[u8],
 ) -> Result<

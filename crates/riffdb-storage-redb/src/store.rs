@@ -4,7 +4,10 @@ mod transient_access;
 
 #[path = "store/initialization.rs"]
 mod initialization;
+pub use initialization::CATALOG_V3_LEG;
 pub(crate) use initialization::ProvenEmptyInitializationV1;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use initialization::creation_catalog_digest;
 
 mod read_census;
 
@@ -5815,9 +5818,12 @@ fn activate_operational_ports(
         // serve a fenced source. Consult its checked admission before handoff;
         // the coordinator independently seeds command/control refusal from it,
         // and physical receipt admission prevents authoritative write bypasses.
+        // The declared catalog selects through the dispatch owner (ADR-0384
+        // decision 3): catalogs V2 and V3 carry primary admission.
         if let Some(history) = crate::changelog_v3_roots::read_checkpoint_roots(&read)?
-            && history.lineage().catalog_digest()
-                == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+            && crate::catalog_dispatch::requires_primary_admission(
+                history.lineage().catalog_digest(),
+            )?
         {
             crate::primary_admission_roots::read_source_admission(&read)?;
         }
@@ -6672,6 +6678,12 @@ impl RedbOperationalPorts {
 }
 
 impl RedbWriteAccess {
+    /// The Audit key of this actual engine's installed catalog-origin context,
+    /// if any. It selects a row only; `validate_native_origin_head` checks it.
+    pub(crate) fn native_origin_anchor_key(&self) -> Option<[u8; 9]> {
+        self.shared.database.native_origin_context().anchor_key()
+    }
+
     pub(crate) fn validate_native_origin_head(
         &self,
         key: &[u8],
