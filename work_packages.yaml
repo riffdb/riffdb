@@ -36733,17 +36733,18 @@ work_packages:
   name: Cutover compose and commit, prepared marker, and proposal encodings
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0380 decisions 7, 9 (the ranked position type), and 18 in
-    storage and types. Split cutover finalization into a compose that aborts and
-    a single-transaction commit on source and follower stages, and add receipt
-    format 2 with its sidecar, the prepared marker, sync event format 2, and the
-    ranked vote, certificate, and fence evidence revisions with frozen vectors.
+  objective: Implement ADR-0380 decisions 7, 9 (the prepared-cutover rank type and
+    its comparison), and 18 in storage and types. Split cutover finalization into a
+    compose that aborts and a single-transaction commit on source and follower
+    stages, and add receipt format 2 with its sidecar, the prepared marker, sync
+    event format 2, and the held-cutover fence evidence with frozen vectors. No
+    epoch-vote or certificate revision is added; ADR-0387 removes both.
     This package adds codecs and storage paths only and changes no behaviour; its
     follower-stage proof needs a storage-level follower stage harness, which does
     not exist yet and which this package creates. Both obligations are proven
     at the storage boundary, not on real daemons.
   requirements: [MIG-022, MIG-023, REP-005]
-  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
+  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -36758,7 +36759,7 @@ work_packages:
   deliverables:
   - Compose and commit of the cutover on a source stage and a follower stage.
   - Receipt format 2, proposal sidecar with audit intents, prepared marker, stage-format sidecar.
-  - Sync event format 2, ranked vote position, vote response, certificate, and fence evidence V2 with frozen vectors.
+  - Sync event format 2, the prepared-cutover rank type and comparison, and fence evidence V2 with frozen vectors.
   - A storage-level follower stage harness for the commit proof.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-953
@@ -36835,10 +36836,11 @@ work_packages:
   tier: guarantee
   depends_on: [WP-958]
   objective: Implement ADR-0380 decision 20. After an offline apply publishes the
-    successor, admit no application request until the required voters hold the
-    cutover, and specify how a follower receives an offline cutover.
+    successor, admit no application request until the required members hold the
+    cutover in every counting set, and specify how a follower receives an offline
+    cutover.
   requirements: [MIG-022, MIG-023, REP-006]
-  required_adrs: [ADR-0380, ADR-0352, ADR-0337]
+  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0387]
   allowed_paths:
   - SPEC.md
   - work_packages.yaml
@@ -36859,12 +36861,12 @@ work_packages:
   - ./scripts/check-requirement-coverage
   - ./scripts/ci-all
   exit_gate: An offline apply under quorum acknowledgement serves the successor
-    only after the required voters hold the cutover, proven over real daemons.
+    only after the required members hold the cutover, proven over real daemons.
   standing_design_tests:
     interface_safety: No option lets an offline apply serve an unheld successor.
     scale: One predicate evaluation per acknowledgement wake-up and no scan.
   human_review_triggers:
-  - An offline apply answers under the successor before the required voters hold the cutover.
+  - An offline apply answers under the successor before the required members hold the cutover.
   - Follower handling of an offline cutover needs a durable or wire change ADR-0380 does not name.
 - id: WP-956
   name: Offline conversion host for format-writer advances
@@ -36982,7 +36984,7 @@ work_packages:
     Verify first, ADR-0380 Consequences, WP-958 list. Depends on the repair of
     stage convergence with a rebuilt projection (RDB-M111), owned elsewhere.
   requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010]
-  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
+  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37026,15 +37028,17 @@ work_packages:
 - id: WP-959
   name: Follower prepare, ranked election, and promotion from a prepared marker
   tier: guarantee
-  depends_on: [WP-958]
-  objective: Implement ADR-0380 decisions 8, 9 (all four comparison sites), 13
-    through 15, and 16 (follower). Follower readiness, trial apply, marker,
-    typed prepare refusal, held notice and swap; the ranked vote and certificate;
-    the silent node at an unheld cutover and promotion from a prepared marker;
-    fence evidence V2 and the named accepted-loss flag. Verify first, ADR-0380
-    Consequences, WP-959 list.
+  depends_on: [WP-958, WP-984]
+  objective: Implement ADR-0380 decisions 1 (control-plane counting sets), 8, 9
+    (the prepared rank in ADR-0387's frontier report and designation), 13
+    through 15, and 16 (follower). Follower readiness, trial apply, marker under
+    the report lock, typed prepare refusal, held notice and swap; per-configuration
+    counting and the membership and designation races; the silent node at an
+    unheld cutover, the prepared designee and deposed-primary re-attachment;
+    fence evidence V2 and the named accepted-loss flag without a control plane.
+    Verify first, ADR-0380 Consequences, WP-959 list.
   requirements: [MIG-023, REP-003, REP-004, REP-005, REP-006]
-  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
+  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37048,7 +37052,8 @@ work_packages:
   - release/**
   deliverables:
   - Follower readiness lifetime, trial apply, prepared marker, prepare refusal, held notice, swap, and restart rules.
-  - Ranked position at every vote and certificate comparison and in promotion evidence.
+  - Prepared rank in the frontier report, designation, transfer choice and designee check; per-configuration counting.
+  - Membership commands that withdraw or wait during a proposal, and a prepared designee that commits C before designating.
   - Promotion from a prepared marker and the new-epoch hold that counts markers.
   - Fence evidence V2, the accepted-loss flag, receipt, audit, and log reporting.
   - Real-daemon failover, double failover, switchover, rejoin, and follower crash tests; handbook pages.
@@ -37062,11 +37067,12 @@ work_packages:
     no election, switchover, or double failover loses an observed contract.
   standing_design_tests:
     interface_safety: Dropping a held cutover needs the flag naming it, and no report without a durable marker counts toward the hold.
-    scale: One readiness report and one prepared flag per registered hold, one marker per stage.
+    scale: One readiness report and one prepared flag per registered hold, one marker per stage, one optional rank per frontier report.
   human_review_triggers:
   - A prepared marker ranks at or above a real transaction at the cutover sequence, or an older attempt at or above a newer one.
+  - A learner or a report under another epoch counts toward the hold, or a voter configuration is appended while a proposal is open.
   - A node whose store is at the cutover answers any application request before the cutover is known held.
-  - A marker for a withdrawn, paused, or aborted proposal survives a quorum-held withdrawal and wins an election.
+  - A marker for a withdrawn, paused, or aborted proposal survives a quorum-held withdrawal and outranks it in a designation.
   - Any verify-first item in ADR-0380 Consequences proves false.
 
 - id: WP-960
@@ -37081,7 +37087,7 @@ work_packages:
     mixed-version or mixed-order upgrade is supported. Verify first that the
     refusal precedes any format mutation and ADR-0384's conversion.
   requirements: [REP-003, REP-010, MIG-024]
-  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0358, ADR-0366, ADR-0353]
+  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37248,13 +37254,14 @@ work_packages:
 - id: WP-964
   name: Promotion over inherited sources, activation refusal, and columnar and vector coverage
   tier: guarantee
-  depends_on: [WP-963]
-  objective: Implement ADR-0383 decisions 11 and 12 and its columnar and vector
+  depends_on: [WP-963, WP-984]
+  objective: Implement ADR-0383 decisions 11, 12 and 17 and its columnar and vector
     check. A promoted follower runs the source worker over inherited sources,
-    a projection identity without closure is refused before the catalog
-    changes, and columnar and vector followers are shown to survive a prune.
+    a former primary re-attached under ADR-0387 stops it and replays before
+    acknowledging, a projection identity without closure is refused before the
+    catalog changes, and columnar and vector followers are shown to survive a prune.
   requirements: [REC-003, PRJ-003, PRJ-004, REP-002, REP-005, REP-006, AFC-013]
-  required_adrs: [ADR-0383, ADR-0324, ADR-0326, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0353]
+  required_adrs: [ADR-0383, ADR-0324, ADR-0326, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37269,6 +37276,7 @@ work_packages:
   - scripts/**
   deliverables:
   - Promotion and promoted-restart tests after a replicated prune, including a follower of the promoted store.
+  - Former-primary re-attachment after a replicated prune by switchover, prefix resume and suffix truncation.
   - The ADR-0324 decision 22 refusal wired at catalog activation and contract migration.
   - Columnar and vector follower restart after a replicated prune, with any defect reported rather than assumed away.
   - Replication and upgrade handbook pages and release notes.

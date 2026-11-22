@@ -6,7 +6,7 @@ tier: guarantee
 date: 2026-11-21
 accepted: null
 acceptance: null
-requires: [ADR-0324, ADR-0326, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0353]
+requires: [ADR-0324, ADR-0326, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0353, ADR-0387]
 amends:
   - ADR-0248 decisions 1 and 3 by keeping a follower's generations and their
     local controls in the follower's own sidecar, so ADR-0324 rollover has
@@ -59,6 +59,10 @@ obligations:
     description: A follower promoted after a replicated prune, live or after a restart, serves correct projection rows, prunes under its own sources, and seeds a new follower.
     package: WP-964
     proof: a_follower_promoted_after_a_prune_serves_prunes_and_seeds_a_follower
+  - id: former-primary-reattaches-after-a-prune
+    description: Under an ADR-0387 control plane a former primary re-attached after a replicated prune, by switchover, prefix resume or suffix truncation, stops its source worker, discards or keeps each generation by the sidecar binding, and acknowledges no position its projections have not replayed.
+    package: WP-964
+    proof: a_former_primary_reattached_after_a_prune_rebuilds_and_acknowledges_after_replay
   - id: columnar-and-vector-survive-a-prune
     description: A follower with columnar and vector projections restarts after a replicated prune.
     package: WP-964
@@ -130,9 +134,11 @@ Citations `D<n>` are ADR-0324 decisions.
    sidecar whose binding differs, whose controls are ahead of the store, or
    whose generations lack base plus tail is discarded, whole or per identity,
    and rebuilt from the source (D20). A successor store that finds a
-   predecessor's sidecar discards it. Promotion and restore change the
-   incarnation: the binding is rewritten after the cutover commits, and a
-   crash between the two costs one rebuild. `docs/upgrade-removal.md` stops
+   predecessor's sidecar discards it. A `Fork` promotion, a restore, and a
+   follower applying a `Fork` anchor as it re-attaches (ADR-0387 decision 10)
+   change the incarnation: the binding is rewritten after that commit, and a
+   crash between the two costs one rebuild. A `Continue` designation (ADR-0387
+   decision 4) keeps the incarnation and the binding. `docs/upgrade-removal.md` stops
    telling operators that sidecars must move with the database.
 6. **Follower generations (amends ADR-0248).** A follower's control is
    synthesized with generation 1 **[R]** and `projection_frontier` is a
@@ -163,7 +169,8 @@ Citations `D<n>` are ADR-0324 decisions.
     history is complete. Backup and restore follow D21; archive and
     point-in-time replay seed the same way. No manifest change is expected.
 11. **Promotion.** Inherited source ids are unchanged and never rewritten;
-    cutover installs `Next(1)` for the new incarnation (D2). The promoted
+    a `Fork` cutover installs `Next(1)` for the new incarnation (D2), and a
+    `Continue` designation installs nothing. The promoted
     store runs the worker of decision 1 from then on. Nothing is rebound.
 12. **A new identity after a prune** is D22 unchanged: `SourceUnavailable`
     before the catalog changes; sources are reused when the plan hash is
@@ -197,6 +204,14 @@ Citations `D<n>` are ADR-0324 decisions.
     advances in place at open (AFC-013, ADR-0353) with no offline conversion.
     A store still on the V2 authoritative catalog takes ADR-0326's cut first
     **[U: whether any supported store is]**.
+17. **Role changes under ADR-0387.** A former primary that re-attaches
+    (switchover at `S_handoff + 1`, prefix resume, or suffix truncation) stops
+    the worker of decision 1 before its first follower apply and opens its
+    sidecar as a follower's under decision 5; a truncation leaves controls
+    ahead of the store, so those generations are rebuilt (D20). Decision 9
+    holds after every re-attachment. A member refused by decision 15 leaves by
+    `riffdb cluster member replace`, since ADR-0387 decision 11 forbids wiping
+    a member's database.
 
 ## Options considered
 
