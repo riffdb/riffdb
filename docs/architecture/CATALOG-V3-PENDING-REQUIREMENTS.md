@@ -36,8 +36,8 @@ only its own family and does all of the following together:
    `PRT-*` at the end of section 13.5, and `SGC-*` with `WF-015` (ADR-0381
    decision 14) after `WF-014` in section 24.5.5. In the same commit it applies
    the SPEC amendments the record states, verbatim: ADR-0384 decision 21
-   (AFC-005, AFC-006, AFC-009, AFC-013, AFC-014, REP-010 and three 13.5
-   passages) and ADR-0379 decision 14 (the 13.5 paragraph).
+   (AFC-003, AFC-005, AFC-006, AFC-009, AFC-013, AFC-014, REP-010, VER-008
+   and three 13.5 passages) and ADR-0379 decision 14 (the 13.5 paragraph).
 2. Adds the identifiers to the record's `requirements`.
 3. Adds each identifier to the `requirements` of its owning package.
 4. Registers the record's family in SPEC Appendix E (`CVT-*`, `PRT-*` or
@@ -80,10 +80,12 @@ leg until WP-970 (ADR-0384 decision 6).
 - `CVT-005` (WP-968): A catalog V3 follower MUST promote with its inheritance
   fact and retirement record, restart as a full primary, complete an online
   contract migration and seed a new follower.
-- `CVT-006` (WP-969): The conversion MUST commit every write transaction with
-  quick repair, MAY repair the engine of a store it holds, and MUST refuse,
-  before any change to markers or logical content and with a typed reason and
-  remedy, a running daemon, a fenced store, an attached follower, a registration that is not Retired, a
+- `CVT-006` (WP-969): The conversion MUST decide the marker inventory before
+  any engine open, refusing an unknown one, including an epoch-2 writer-3
+  store, with no file touched; MAY then repair the engine of a store it holds;
+  and MUST refuse, before any change to markers or logical content (the rows
+  of the last durable engine commit) and with a typed reason and remedy, a
+  running daemon, a fenced store, an attached follower, a registration that is not Retired, a
   legacy hold, an unshipped archive tail, a projection or derived-provider
   checkpoint behind the tail, an online contract migration in
   flight, an open maintenance receipt, an unresolved fence, an epoch-2
@@ -95,10 +97,13 @@ leg until WP-970 (ADR-0384 decision 6).
   cut the store MUST be opened and served by the pinned binary that wrote it,
   the other pinned binary MUST refuse it or offer only its own upgrade, and a
   rerun MUST complete it.
-- `CVT-008` (WP-976): A dry run MUST open the engine read-only, resolve stubs
-  read-only, compute every registered conversion, the cut and the retirement
-  in memory, report the space hydration needs, report a store needing repair
-  or recovery, and leave every data-directory file byte-identical.
+- `CVT-008` (WP-976): A dry run MUST never open the original's engine, MUST
+  refuse with the exact byte count it needs when scratch space is short, and
+  MUST run the full conversion on a copy outside the data directory; on a
+  cleanly stopped and on a crashed v0.2.5 Standard fixture its outcome,
+  predicted cut receipt, retirement record, counts and final size MUST equal
+  the real run's on the same fixture, the original's markers and logical
+  content MUST be unchanged, and the copy MUST be gone afterwards.
 - `CVT-009` (WP-976): The conversion of a v0.2.5 store and of an epoch-2
   catalog V2 store, pruned or not, promoted or not, each fixture holding outbox
   rows, consumer checkpoints, at least one idempotency record and a retired
@@ -115,14 +120,16 @@ leg until WP-970 (ADR-0384 decision 6).
   binaries refuse at format preflight without offering an upgrade; a rerun
   MUST accept each intermediate inventory and complete without a second
   allocation; a failure or rerun refusal before the cut MUST restore the saved
-  original markers in reverse order; the saved file MUST be gone after the
-  cut and before the completion fact.
+  original markers in reverse order; the saved file MUST be written
+  atomically and be gone after the cut and before the completion fact.
 - `CVT-011` (WP-977): After conversion no history row below the cut anchor, no
   stub and no journal file MAY remain; a process cut during deletion or before
   the completion fact MUST be refused by both pinned earlier binaries and
   completed by a rerun; the completion fact MUST be written last.
 - `CVT-012` (WP-970): The release daemon MUST refuse every marker inventory
-  other than the final pair before any engine open, MUST open the final pair
+  other than the final pair or no store (which Fresh V3 creation initialises)
+  before any engine open, an unknown one such as an epoch-2 writer-3 store
+  with the unknown-format refusal, MUST open the final pair
   with its ordinary repairing open and decide on the in-store facts before any
   marker advance, MUST start after a crash of a running store, MUST open only a
   catalog V3 store whose origin is `FreshV3`, or `V2ToV3` with the completion
