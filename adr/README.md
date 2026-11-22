@@ -411,7 +411,7 @@ record with no front matter.
 | [0376](0376-pass-5-security-migration-durability-and-governance-supersession.md) | Pass 5 Security Migration Durability And Governance Supersession | Accepted | guarantee |
 | [0377](0377-pass-6-policy-acknowledgement-cutoff-saga-authority-and-retirement-gating.md) | Pass 6 Policy Acknowledgement Cutoff Saga Authority And Retirement Gating | Proposed | guarantee |
 | [0378](0378-saga-step-idempotency-fence-for-cancellation.md) | Saga Step Idempotency Fence For Cancellation | Proposed | guarantee |
-| [0379](0379-promotion-anchor-retirement-after-validated-promotion.md) | Promotion Anchor Retirement After Validated Promotion | Proposed | guarantee |
+| [0379](0379-promotion-anchor-retirement-after-validated-promotion.md) | Promotion Anchor Retirement After Validated Promotion | Accepted | guarantee |
 | [0380](0380-contract-cutover-activates-at-follower-quorum.md) | Contract Cutover Activates At Follower Quorum | Proposed | guarantee |
 | [0381](0381-saga-compensation-runs-under-the-recorded-saga-delegation.md) | Saga Compensation Runs Under The Recorded Saga Delegation | Proposed | guarantee |
 | [0382](0382-compiler-sealed-idempotency-binding-for-client-outcome-recovery.md) | Compiler Sealed Idempotency Binding For Client Outcome Recovery | Proposed | guarantee |

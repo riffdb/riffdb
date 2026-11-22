@@ -1,15 +1,15 @@
 ---
 adr: "0379"
 title: Promotion Anchor Retirement After Validated Promotion
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0325, ADR-0384]
 amends: []
 supersedes: []
-requirements: [REP-005, REC-001, REC-004, STO-012, MIG-021, MIG-022]
+requirements: [REP-005, REC-001, REC-004, STO-012, MIG-021, MIG-022, PRT-001, PRT-002, PRT-003, PRT-004, PRT-005, PRT-006, PRT-007, PRT-008, PRT-009]
 packages: [WP-952, WP-956, WP-968, WP-970, WP-976]
 obligations: []
 review_triggers:

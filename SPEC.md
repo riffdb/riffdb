@@ -6256,7 +6256,22 @@ After durable cutover, recovery may finish validation and terminal receipt
 publication only from exact committed authority and receipt evidence. It never
 chooses another frontier, increments the counters again or rejoins the old
 source. A missing or contradictory receipt fences readiness. External attempt
-evidence remains available for audit and is not silently discarded on failure.
+evidence remains available for audit and is not silently discarded on failure. A
+promotion completes by retirement: once recovery has durably published the
+terminal Succeeded receipt and completed the full validation of the promoted
+source, the same exclusive owner records, as the first transaction after the
+promotion anchor (for an earlier release's promotion, at the tail of the offline
+conversion), an audited retirement of the exact promotion control record, and
+only then is the source ready. Readiness of a source whose current promotion is
+retired no longer depends on the presence of the external receipt; it depends on
+ordinary source validation and on the retirement matching the retained control
+record exactly. A present receipt that contradicts the retirement or the control
+record still fences readiness, and an absent one is a standing operator-visible
+finding until it is restored or acknowledged. A retirement is never inferred,
+never covers another promotion, and for a promotion committed by an earlier
+release is written only by the explicit offline conversion, which may accept an
+absent receipt only on an operator's explicit, recorded acceptance. A promotion
+without a retirement remains fenced by a missing or contradictory receipt.
 
 Register these named successor identities, bounds and compatibility fixtures
 through the existing registry and topology. This one SourceOnly domain is
@@ -6268,6 +6283,44 @@ relabel old receipts. Incompatible old registry/catalog markers refuse before
 open or target replacement; no automatic migration or inferred admission state
 is authorized. Any explicit upgrade must preserve the original history and
 fence semantics and receive its normal migration proofs before activation.
+
+- `PRT-001`: The retirement record and attribution MUST have frozen vectors;
+  start-up inspection and lifecycle reciprocity MUST accept exactly one
+  retirement under a promotion's request identity, after its Succeeded audit and
+  matching its control row, and a retirement naming another lineage, control
+  sequence or digest, preceding its control row, or second for one promotion
+  MUST be corruption at source open and in scrub; on a store converted from
+  catalog V2 the lineages compare as ADR-0384 decision 12 states.
+- `PRT-002`: A catalog V3 promotion MUST NOT report completion or readiness
+  before its retirement is durable, written only after the matching receipt is
+  durably Succeeded and complete validation passed in the same owner, and a
+  process cut before the receipt, between it and the retirement, and after the
+  retirement MUST converge to one retired, ready primary.
+- `PRT-003`: After a catalog V3 promotion an online contract migration MUST
+  complete on the promoted node live and after restart, and a same-operation
+  re-apply MUST complete on primary and follower.
+- `PRT-004`: A retired store MUST restart and run a maintenance operation with
+  its ledger intact and with it lost, MUST stay fenced on a contradictory
+  receipt, and a follower MUST hold the retirement as history while a later
+  promotion stays unretired until it writes its own.
+- `PRT-005`: A retired store whose receipt is absent MUST stay ready and report
+  the standing promotion-receipt finding until the receipt is restored or the
+  loss acknowledged.
+- `PRT-006`: An unretired earlier-release promotion MUST be reconciled before
+  the cut and retired after it with `receipt_evidence = Joined`, a rerun after a
+  cut between them MUST complete it, and no row MAY be lost.
+- `PRT-007`: With the ledger lost, the conversion MUST refuse an unretired
+  promotion unless the operator passes the explicit acceptance, MUST then retire
+  it as `AbsentAccepted` keeping every row, and MUST never override a present
+  receipt.
+- `PRT-008`: The conversion host MUST refuse a running or foreign store, resolve
+  configuration and validation inputs as the daemon does, run a registered
+  test-fixtures conversion idempotently across a process cut in each phase,
+  decide refusals before any change leaving the store byte-identical, and change
+  its fixture marker only after preparation and before the first commit.
+- `PRT-009`: An earlier binary MUST refuse a catalog V3 store, backup or frame
+  carrying a retirement with a typed format refusal, and the frozen retirement
+  vectors MUST decode byte-identically.
 
 ## 13.6 MVP authorization
 
@@ -11118,6 +11171,7 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `RAP-*` | Compiled principal-aware row policy and cross-surface enforcement |
 | `AFC-*` | Alpha durable-format compatibility, upgrade refusal, and epoch ceremony |
 | `CVT-*` | Catalog V3 and the 0.3.0 conversion |
+| `PRT-*` | Promotion retirement |
 | `EXP-*` | Snapshot-consistent symbolic application export and compiled reimport |
 | `END-*` | Exercised disaster recovery, sustained lifecycle load, and bounded-growth evidence |
 | `SIM-*` | Deterministic simulation of the durable engine under seeded fault schedules |
