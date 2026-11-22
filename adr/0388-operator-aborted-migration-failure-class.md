@@ -11,27 +11,11 @@ amends: []
 supersedes: []
 requirements: [MIG-024]
 packages: [WP-986]
-obligations:
-  - id: operator-abort-reports-operator-aborted
-    package: WP-986
-    proof: operator_abort_reports_operator_aborted_and_names_the_retained_backup
-    says: After an operator abort over a real daemon, GetContractMigrationOperation reports phase FAILED_CLOSED, online phase ABORTED, failure OPERATOR_ABORTED, and the pre-migration-<operation-id> backup name and manifest hash, and that backup still exists.
-  - id: abort-before-backup-names-none
-    package: WP-986
-    proof: abort_before_the_backup_is_published_reports_operator_aborted_without_a_backup
-    says: An operator abort before the pre-migration backup is published reports OPERATOR_ABORTED and no backup.
-  - id: cli-shows-operator-aborted
-    package: WP-986
-    proof: cli_migration_status_reports_operator_aborted_and_the_retained_backup
-    says: riffdb migration status of an aborted operation prints failure operator_aborted and the retained backup name.
-  - id: stored-aborted-receipt-reads-operator-aborted
-    package: WP-986
-    proof: an_aborted_online_receipt_written_before_operator_aborted_reads_as_operator_aborted
-    says: A golden aborted online receipt in today's format decodes byte-exactly and is reported as OPERATOR_ABORTED with its backup.
-  - id: operator-aborted-never-encoded
-    package: WP-986
-    proof: operator_aborted_is_refused_by_every_durable_failure_encoder
-    says: The online receipt, the replicated abort payload, and the stored migration receipt encoders refuse OperatorAborted, so no durable byte changes.
+# No deferred obligation: no proof exists before building. Each planned proof
+# is a pending requirement OAB-001..OAB-005 owned by WP-986, worded in
+# docs/architecture/MAINTENANCE-OPERATIONS-PENDING-REQUIREMENTS.md and added
+# to SPEC.md, this record and the package by the acceptance commit.
+obligations: []
 review_triggers:
   - OperatorAborted is reported for any outcome other than an operator abort, or an operator abort reports any other class.
   - OperatorAborted, or any other part of this record, becomes durable bytes, a changelog payload value, or a format version change.
@@ -65,6 +49,7 @@ An operator `abort` of an online contract migration (`MIG-024`, ADR-0352) ends w
    > end the operation `FailedClosed` with failure class `OperatorAborted`, which no
    > other outcome reports, and its receipt MUST name the retained
    > `pre-migration-<operation-id>` backup when the operation published one.
+9. **Requirements and acceptance.** This record keeps no deferred obligation, because no proof exists at acceptance. Each planned proof is a pending requirement owned by WP-986, `OAB-001` to `OAB-005`, with wording and planned proof names in `docs/architecture/MAINTENANCE-OPERATIONS-PENDING-REQUIREMENTS.md`, whose ADR-0388 section at the accepted revision is part of this record. The acceptance commit follows that annex's mechanics: with decision 8's `MIG-024` text it registers `OAB-*` in SPEC Appendix E and adds the identifiers to `SPEC.md` section 4.8 with that wording, to `requirements` here and to WP-986's `requirements`; until then none of them appears in any of those files. WP-986 cannot close without a `req:` tag for each on a public-boundary test.
 
 ## Standing design tests
 
@@ -77,4 +62,4 @@ An operator `abort` of an online contract migration (`MIG-024`, ADR-0352) ends w
 - A new golden fixture of an aborted online receipt in today's `RDBOMRV1` format under `fixtures/storage/`, with its decode-and-report test.
 - `crates/riffdb-storage-api/tests/`: the encoder refusals.
 - Regenerated `proto` artifacts and fixtures: `crates/riffdb-proto/src/generated/`, `fixtures/proto/` and `crates/riffdb-proto/fixtures/` (`schema-inventory.txt`, `public-schema-hashes.txt`, `public-client-vectors.txt`, `public-validation-v1.rs.in`), and `fixtures/compatibility/operation-adapters-v1/` through `./scripts/generate-operation-adapters`; `./scripts/check-generated` and `crates/riffdb-proto/tests/public_client_vectors.rs` pass.
-- `./scripts/handbook check`, `./scripts/check-adr-obligations`.
+- `./scripts/handbook check`, `./scripts/check-adr-obligations`, `./scripts/check-requirement-coverage`.
