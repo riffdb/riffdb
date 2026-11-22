@@ -423,6 +423,7 @@ record with no front matter.
 | [0388](0388-operator-aborted-migration-failure-class.md) | Operator Aborted Migration Failure Class | Proposed | surface |
 | [0389](0389-lock-free-maintenance-status-reads-and-narrowed-maintenance-custody.md) | Lock-Free Maintenance Status Reads and Narrowed Maintenance Custody | Proposed | guarantee |
 | [0390](0390-query-deadline-propagation-and-routed-replica-budget.md) | Query Deadline Propagation And Routed Replica Budget | Proposed | surface |
+| [0391](0391-typed-validation-errors-for-structurally-invalid-requests.md) | Typed Validation Errors for Structurally Invalid Requests | Proposed | surface |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

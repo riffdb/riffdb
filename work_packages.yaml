@@ -38412,3 +38412,55 @@ work_packages:
   - Custody is acquired or released at a point other than ADR-0389 decision 6, or the slot write is held across an artifact, scrub, or restore-staging phase.
   - A demotion or promotion cutover can begin while an online backup, scrub, or restore preparation holds custody.
   - A control or start returns StorageUnavailable for contention, or busy for a call decision 8 does not make conflict.
+- id: WP-990
+  name: Return a typed Validation error for structurally invalid riffdb.v1 requests
+  tier: surface
+  depends_on: []
+  objective: Implement ADR-0391. Replace the details-free INVALID_ARGUMENT that
+    the strict decoder and request conversion return on riffdb.v1 RPCs with one
+    fixed PublicError Validation (InvalidValue, root path), and prove it over a
+    real daemon in Rust and with an independent protoc decoder.
+  requirements: [API-001]
+  required_adrs: [ADR-0391, ADR-0006, ADR-0028]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0391-typed-validation-errors-for-structurally-invalid-requests.md
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-server/**
+  - crates/riffdb-testkit-server/**
+  - fixtures/compatibility/operation-adapters-v1/riffdb-api-grpc/conversion.rs.in
+  - fixtures/compatibility/public-adapter-freeze-v1.tsv
+  - fixtures/proto/**
+  - scripts/generate-operation-adapters
+  - scripts/check-structural-validation-vectors
+  - scripts/ci-all
+  - tests/**
+  - docs/**
+  - release/**
+  deliverables:
+  - structural_validation_status() in crates/riffdb-api-grpc/src/error.rs, called by the strict decoder's non-application branch, invalid_request(), and the server.rs structural sites, with the server-side INVALID_MESSAGE and INVALID_REQUEST_MESSAGE statuses removed.
+  - The frozen conversion fixture and its regenerated output, with offline_maintenance_structural_invalidity_is_generic_and_closed asserting the fixed validation error, and the refreshed freeze hash.
+  - The strict-decode cases in tests/grpc/grpc_end_to_end.rs changed to the validation status.
+  - The six ADR-0391 obligation proofs, including the golden details-bytes fixture under fixtures/proto/ and scripts/check-structural-validation-vectors wired into ./scripts/ci-all.
+  - docs/reference/ERRORS.md and docs/getting-started/APPLICATION-ERRORS.md updated, and a release-notes entry for the changed grpc-message and new details.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-990
+  - ./scripts/check-generated
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-structural-validation-vectors
+  - ./scripts/handbook check
+  - ./scripts/ci-all
+  exit_gate: Over a real daemon, every structurally invalid riffdb.v1 request
+    returns the same checked Validation error, the Rust client reports it as
+    Validation, protoc decodes the same bytes independently, and application
+    RPCs are unchanged.
+  standing_design_tests:
+    interface_safety: No caller can choose or suppress the error, and its details are one constant byte string that carries no request byte, field, length, count, or reason, and are reachable only after authentication and admission.
+    scale: The error is built from constants once per rejected request after the existing bounded decode, with no allocation proportional to the request.
+  human_review_triggers:
+  - A structural rejection carries a field path, field number, length, count, offset, or any request byte.
+  - A structural rejection is returned before authentication, database selection, or readiness admission.
+  - An application RPC's InvalidRequest envelope changes.
