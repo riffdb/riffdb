@@ -878,6 +878,27 @@ fn register_follower_cli(
     epoch: u64,
     hold_id: &str,
 ) -> TestResult<u64> {
+    register_follower_cli_with_budget(
+        primary_client_toml,
+        database_id,
+        incarnation,
+        epoch,
+        hold_id,
+        10_000,
+    )
+}
+
+/// Registers a follower hold with an explicit budget. A repeat registration
+/// must restate the immutable policy, such as the 4096-sequence budget a
+/// switchover gives the re-attached former primary's hold.
+fn register_follower_cli_with_budget(
+    primary_client_toml: &Path,
+    database_id: &str,
+    incarnation: u64,
+    epoch: u64,
+    hold_id: &str,
+    budget: u64,
+) -> TestResult<u64> {
     let json = require_cli_ok(
         invoke_cli(
             [
@@ -896,7 +917,7 @@ fn register_follower_cli(
                 "--hold-id".into(),
                 hold_id.into(),
                 "--hold-budget-sequences".into(),
-                "10000".into(),
+                budget.to_string().into(),
             ],
             None,
         )?,

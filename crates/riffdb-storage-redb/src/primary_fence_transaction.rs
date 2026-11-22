@@ -182,6 +182,10 @@ impl PrimaryFencePlan {
     ) -> Result<(), StorageError> {
         // Constant-memory scan: an erased or replaced Fenced row cannot turn a
         // retained current-lineage fence record back into Active admission.
+        // A retained record from a predecessor leadership era is history: a
+        // forked promotion raises the incarnation, and a lossless switchover
+        // keeps the incarnation and raises the leadership epoch (ADR-0353), so
+        // the fence of the primary it replaced precedes this lineage.
         for row in audit.iter().map_err(precommit_storage_error)? {
             let (key, value) = row.map_err(precommit_storage_error)?;
             let decoded = match decode_primary_fence_administration_v1(value.value()) {
@@ -195,7 +199,10 @@ impl PrimaryFencePlan {
             let lineage = self.predecessor.lineage();
             if key.value() != crate::keys::encode_audit_key(record.administration_sequence())
                 || record.lineage().database_id() != lineage.database_id()
-                || record.lineage().history_incarnation() >= lineage.history_incarnation()
+                || (
+                    record.lineage().history_incarnation(),
+                    record.lineage().leadership_epoch(),
+                ) >= (lineage.history_incarnation(), lineage.leadership_epoch())
                 || Some(record.administration_sequence())
                     > self.predecessor.tail().frontier().administration()
             {

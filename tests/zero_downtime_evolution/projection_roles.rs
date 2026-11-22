@@ -9,6 +9,12 @@
 //! only for the node's applied frontier through `Stats`, then requires a
 //! zero-wait projection read that is `Ready` at exactly that frontier, with
 //! the rows the current primary serves at the same sequence.
+//!
+//! The campaign then switches back: a second lossless switchover promotes the
+//! re-attached former primary and demotes its successor. A lossless switchover
+//! keeps the history incarnation, so the successor's store retains the first
+//! switchover's primary fence from the previous leadership epoch; fencing the
+//! successor must treat that record as history, not as a fence of itself.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -565,6 +571,45 @@ pub(super) async fn test_projection_reads_follow_role_changes() -> TestResult<()
         head,
         &events,
         "demoted node0",
+    )
+    .await?;
+
+    // Switch back: node0, now node1's attached follower, is promoted by a
+    // second lossless switchover and node1 re-attaches as its follower.
+    let reg_node0 = super::register_follower_cli_with_budget(
+        &node1.client_config_path,
+        &db_uuid,
+        1,
+        2,
+        HOLD_NODE0_REATTACH,
+        4096,
+    )?;
+    switchover(
+        &ws,
+        &node1.client_config_path,
+        &node1,
+        &node0,
+        &op_cred,
+        &repl_cred,
+        &db_uuid,
+        2,
+        HOLD_NODE0_REATTACH,
+        reg_node0,
+        HOLD_NODE1,
+    )?;
+    let mut client0 =
+        RiffDbClient::connect_verified_tls(&ws.tls_config_for_port(node0.grpc_port)?).await?;
+    let mut client1 =
+        RiffDbClient::connect_verified_tls(&ws.tls_config_for_port(node1.grpc_port)?).await?;
+    head = save(&mut client0, &caller, "SaveRow", 6, 60, &mut events).await?;
+    follower_matches_primary(
+        &mut client0,
+        &mut client1,
+        &caller,
+        &projection,
+        head,
+        &events,
+        "demoted node1",
     )
     .await?;
 
