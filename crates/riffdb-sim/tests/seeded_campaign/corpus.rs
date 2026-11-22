@@ -1072,6 +1072,251 @@ pub(crate) const REGRESSION_CORPUS: &[CorpusEntry] = &[
     },
 ];
 
+/// One catalog V3 leg witness (ADR-0384 decision 6) for a corpus coordinate
+/// that catalog V2 holds active but the Fresh V3 creation stream moves.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CatalogV3Witness {
+    /// The catalog V2 corpus coordinate whose exact territory this carries.
+    pub v2_seed: u64,
+    /// The seed [`select_territory_witness`] selects for that territory on
+    /// catalog V3.
+    pub v3_seed: u64,
+    /// Pin date (UTC).
+    pub pinned: &'static str,
+    /// Why this seed: the rule's outcome and the counters it reproduced.
+    pub why: &'static str,
+}
+
+/// The catalog V3 leg's rotation of [`REGRESSION_CORPUS`].
+///
+/// The Fresh V3 recipe writes the catalog-origin fact with the source roots,
+/// so creation issues a different physical operation stream and crash
+/// placements land on different seeds. [`REGRESSION_CORPUS`] and every receipt
+/// in it are the catalog V2 timeline; the default leg replays them unchanged.
+/// On the V3 leg every coordinate catalog V2 holds active must reach its exact
+/// territory again, either at its own seed or through one entry here. Each
+/// entry's seed is the one [`select_territory_witness`] returns when scanning
+/// up from the V2 coordinate, and the V3 replay derives the selection again,
+/// so a hand-picked seed fails. Retired V2 coordinates are not replayed on V3:
+/// their absence is a fact of the V2 timeline, and the rule re-admits one only
+/// by selecting it.
+pub(crate) const CATALOG_V3_ROTATION: &[CatalogV3Witness] = &[
+    CatalogV3Witness {
+        v2_seed: 0x51C2_C000,
+        v3_seed: 0x51C2_C003,
+        pinned: "2026-11-22",
+        why: "first rule witness up from 0x51C2C000 for heavy torn recovery: \
+              30 torn decisions, three interrupted commits absent, three \
+              recovery-window crashes and eleven initialization resolutions, \
+              identical in 12/12 reruns. The coordinate is the V2 corpus's \
+              inaugural wedge seed; under the current redb pin it completes, \
+              and the rule selects it by territory alone.",
+    },
+    CatalogV3Witness {
+        v2_seed: 0x51C2_C420,
+        v3_seed: 0x51C2_C421,
+        pinned: "2026-11-22",
+        why: "first rule witness up from 0x51C2C420 for interrupted commit \
+              and admission: one commit resolves absent, three admissions \
+              resolve, no commit resolves present, 42 torn decisions and \
+              eleven recovery-window crashes, identical in 12/12 reruns.",
+    },
+    CatalogV3Witness {
+        v2_seed: 0x51C2_C500,
+        v3_seed: 0x51C2_C501,
+        pinned: "2026-11-22",
+        why: "first rule witness up from 0x51C2C500 for recovery-window \
+              crashes and interrupted admission: five recovery-window \
+              crashes, 28 torn decisions and one admission, identical in \
+              12/12 reruns. It is also the V2 terminal witness of the same \
+              territory. The retired 0x51C2C508 reaches this territory on \
+              V3, but the rule does not select it, so it stays retired.",
+    },
+];
+
+/// How far up from a V2 coordinate the territory-witness rule scans; the same
+/// bound as `wp725_scout_successor_witnesses`.
+const TERRITORY_WITNESS_SCAN: u64 = 4_096;
+
+/// Identical full reports a candidate must repeat before it is a witness rather
+/// than schedule luck; the bar every receipt in the corpus records.
+const TERRITORY_WITNESS_RERUNS: u32 = 12;
+
+/// The corpus's territory-witness rule, shared with the successor scout: the
+/// first seed at or above `from` whose campaign completes its whole plan,
+/// reproduces every expectation of `entry`, leaves every expectation `entry`
+/// retires unreached, and repeats its full report identically
+/// [`TERRITORY_WITNESS_RERUNS`] times.
+fn select_territory_witness(entry: &CorpusEntry, from: u64) -> Option<(u64, CampaignReport)> {
+    let CorpusOutcome::Completes(expectations) = entry.outcome else {
+        panic!(
+            "corpus seed {:#x} pins a wedge, which has no territory witness to select",
+            entry.seed
+        );
+    };
+    let retired = entry
+        .retirement
+        .map_or(&[][..], |retirement| retirement.retired_expectations);
+    (from..from + TERRITORY_WITNESS_SCAN).find_map(|seed| {
+        let CampaignOutcome::Completed(report) = run_campaign_outcome(seed, entry.config) else {
+            return None;
+        };
+        let witness = report.final_frontier == u64::from(entry.config.generator.commands)
+            && expectations.iter().all(|wanted| wanted.holds(&report))
+            && !retired.iter().any(|gone| gone.holds(&report))
+            && (0..TERRITORY_WITNESS_RERUNS).all(|_| {
+                matches!(
+                    run_campaign_outcome(seed, entry.config),
+                    CampaignOutcome::Completed(rerun) if rerun == report
+                )
+            });
+        witness.then_some((seed, report))
+    })
+}
+
+/// Whether the catalog V2 timeline holds this coordinate active: its replay
+/// must reach its territory there, as the default-leg replay asserts.
+fn active_on_catalog_v2(entry: &CorpusEntry) -> bool {
+    match entry.rotation {
+        None => true,
+        Some(rotation) => {
+            rotation.currently_restored()
+                || (REDB_PIN_CONTAINS_FD82CED
+                    && matches!(entry.outcome, CorpusOutcome::WedgesUntilRedbFileGrowthFix))
+        }
+    }
+}
+
+/// The seed that carries a V2 coordinate's territory on the leg this build
+/// creates stores for.
+pub(crate) fn catalog_leg_seed(v2_seed: u64) -> u64 {
+    if riffdb_storage_redb::CATALOG_V3_LEG {
+        CATALOG_V3_ROTATION
+            .iter()
+            .find(|witness| witness.v2_seed == v2_seed)
+            .map_or(v2_seed, |witness| witness.v3_seed)
+    } else {
+        v2_seed
+    }
+}
+
+/// The catalog V3 leg's replay: every coordinate catalog V2 holds active
+/// reaches its territory on V3, at its own seed or through its rule-selected
+/// [`CATALOG_V3_ROTATION`] witness. Receipt structure is leg-independent and is
+/// checked by the default-leg replay.
+fn replay_catalog_v3_leg() {
+    for (index, witness) in CATALOG_V3_ROTATION.iter().enumerate() {
+        assert!(
+            CATALOG_V3_ROTATION[..index]
+                .iter()
+                .all(|prior| prior.v2_seed != witness.v2_seed),
+            "catalog V3 rotation names V2 coordinate {:#x} twice",
+            witness.v2_seed
+        );
+        assert!(
+            !witness.pinned.is_empty() && !witness.why.is_empty(),
+            "catalog V3 witness {:#x} needs a pin date and a reason",
+            witness.v3_seed
+        );
+        let Some(entry) = REGRESSION_CORPUS
+            .iter()
+            .find(|entry| entry.seed == witness.v2_seed)
+        else {
+            panic!(
+                "catalog V3 rotation names absent V2 coordinate {:#x}",
+                witness.v2_seed
+            );
+        };
+        assert!(
+            active_on_catalog_v2(entry),
+            "catalog V3 rotation names V2 coordinate {:#x}, which catalog V2 \
+             itself no longer holds active",
+            witness.v2_seed
+        );
+    }
+    for entry in REGRESSION_CORPUS
+        .iter()
+        .filter(|entry| active_on_catalog_v2(entry))
+    {
+        let outcome = run_campaign_outcome(entry.seed, entry.config);
+        let Some(witness) = CATALOG_V3_ROTATION
+            .iter()
+            .find(|witness| witness.v2_seed == entry.seed)
+        else {
+            assert!(
+                outcome_holds(entry, &outcome),
+                "corpus seed {:#x} reaches its territory on catalog V2 but not on \
+                 catalog V3, and the catalog V3 rotation carries no witness for it: \
+                 {outcome:?}",
+                entry.seed
+            );
+            if let (Some(retirement), CampaignOutcome::Completed(report)) =
+                (entry.retirement, &outcome)
+            {
+                for retired in retirement.retired_expectations {
+                    assert!(
+                        !retired.holds(report),
+                        "retired territory reopened on catalog V3: {report:?}"
+                    );
+                }
+            }
+            continue;
+        };
+        assert!(
+            !outcome_holds(entry, &outcome),
+            "corpus seed {:#x} still reaches its territory on catalog V3, so its \
+             catalog V3 witness {:#x} is stale: {outcome:?}",
+            entry.seed,
+            witness.v3_seed
+        );
+        let selected = select_territory_witness(entry, entry.seed);
+        assert_eq!(
+            selected.map(|(seed, _)| seed),
+            Some(witness.v3_seed),
+            "the territory-witness rule, scanning up from {:#x}, does not select \
+             the recorded catalog V3 witness: {selected:?}",
+            entry.seed
+        );
+    }
+}
+
+/// Scouts the catalog V3 rotation: prints, for every coordinate catalog V2
+/// holds active that misses its territory on V3, the seed the
+/// territory-witness rule selects. Run under the catalog V3 leg.
+#[test]
+#[ignore = "ADR-0384 catalog V3 rotation scout; run explicitly under the leg"]
+fn catalog_v3_scout_rotation() {
+    if !riffdb_storage_redb::CATALOG_V3_LEG {
+        panic!("the catalog V3 scout runs only under the catalog V3 leg");
+    }
+    for entry in REGRESSION_CORPUS
+        .iter()
+        .filter(|entry| active_on_catalog_v2(entry))
+    {
+        let outcome = run_campaign_outcome(entry.seed, entry.config);
+        if outcome_holds(entry, &outcome) {
+            continue;
+        }
+        match select_territory_witness(entry, entry.seed) {
+            Some((seed, report)) => println!(
+                "catalog-v3-scout\tv2={:#x}\tv3={seed:#x}\ttorn={}\tabsent={}\t\
+                 present={}\tadmit={}\twindow={}\tinit={}",
+                entry.seed,
+                report.torn_decisions,
+                report.in_flight_commit_absent,
+                report.in_flight_commit_present,
+                report.in_flight_admit_present + report.in_flight_admit_absent,
+                report.recovery_window_crashes,
+                report.initialization_rolled_back + report.initialization_survived,
+            ),
+            None => println!(
+                "catalog-v3-scout\tv2={:#x}\tNO CANDIDATE in {TERRITORY_WITNESS_SCAN} seeds",
+                entry.seed
+            ),
+        }
+    }
+}
+
 /// Whether a rotation's successor still covers the territory the rotated entry
 /// was pinned for.
 ///
@@ -1140,6 +1385,10 @@ fn outcome_holds(entry: &CorpusEntry, outcome: &CampaignOutcome) -> bool {
 /// outcome again.
 #[test]
 fn regression_corpus_replays_and_reproduces_its_territory() {
+    if riffdb_storage_redb::CATALOG_V3_LEG {
+        replay_catalog_v3_leg();
+        return;
+    }
     assert!(
         !REGRESSION_CORPUS.is_empty(),
         "the corpus must retain at least the inaugural engine catch"

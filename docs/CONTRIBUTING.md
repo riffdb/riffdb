@@ -341,6 +341,16 @@ The leg fails when a test not listed in
 it in the same change), or when the list names a test absent from the frozen
 `pending-baseline.txt`. A new test must pass on both legs.
 
+The seeded crash corpus (`crates/riffdb-sim/tests/seeded_campaign/corpus.rs`)
+records witnesses per leg. Catalog V3 creation runs a different physical
+operation stream, so some crash windows move to different seeds. On the V3
+leg, every coordinate that catalog V2 holds active must still reach its
+territory, either at its own seed or through its `CATALOG_V3_ROTATION`
+witness. A witness is the first seed the corpus's territory-witness rule
+selects, and the replay derives that selection again. When a change moves a
+V3 territory, run the ignored `catalog_v3_scout_rotation` test under the leg
+and record the seed it selects.
+
 ## Legacy records and packages
 
 - ADR-0001 through ADR-0177 keep the legacy header, a `# ADR-NNNN: Title` line

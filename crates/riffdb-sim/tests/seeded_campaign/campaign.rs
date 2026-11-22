@@ -961,17 +961,21 @@ fn per_merge_sweep_holds_the_oracle_and_reaches_the_swept_territory() {
     // fa5d906c moved the stream, to 0x51C2_C404 when a29312ff activated V3,
     // to 0x51C2_C41D when ADR-0236 removed affine fresh-locator coverage,
     // and to 0x51C2_C420 when 9aa49dabf initialized V2 sources atomically.
+    // The catalog V3 leg replays the rule-selected witness that
+    // `corpus::CATALOG_V3_ROTATION` records for 0x51C2_C420 (ADR-0384).
     // All retain the exact interrupted-commit/admission territory. It is not a
     // commit-PRESENT witness: that territory was retired rather than rotated,
     // because it is unreachable at every crash placement rather than merely
     // moved. See `corpus::REGRESSION_CORPUS` for every receipt.
-    let interrupted_commit =
-        match run_campaign_outcome(0x51C2_C420, crate::subsumption::COMMIT_PRESENT_ARMS_CONFIG) {
-            CampaignOutcome::Completed(report) => report,
-            CampaignOutcome::WedgedByRedb410FileGrowth { .. } => {
-                panic!("targeted interrupted-commit witness wedged instead of completing")
-            }
-        };
+    let interrupted_commit = match run_campaign_outcome(
+        crate::corpus::catalog_leg_seed(0x51C2_C420),
+        crate::subsumption::COMMIT_PRESENT_ARMS_CONFIG,
+    ) {
+        CampaignOutcome::Completed(report) => report,
+        CampaignOutcome::WedgedByRedb410FileGrowth { .. } => {
+            panic!("targeted interrupted-commit witness wedged instead of completing")
+        }
+    };
     assert_eq!(
         interrupted_commit.final_frontier,
         u64::from(

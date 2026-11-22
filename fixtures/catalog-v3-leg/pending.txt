@@ -313,9 +313,3 @@ riffdb-storage-redb maintenance::bootstrap_materialize_tests::promotion_cutover:
 riffdb-storage-redb maintenance::bootstrap_materialize_tests::promotion_cutover::reconciliation::maintenance_owner::restored_promotion_refuses_foreign_restore_origin_and_revokes_prior_join
 riffdb-storage-redb maintenance::bootstrap_materialize_tests::promotion_cutover::reconciliation::maintenance_owner::restored_promotion_rejoins_current_authority_and_retains_exact_restore_evidence
 riffdb-storage-redb maintenance::store::restored_readiness::native_transfer_tests::native_publication_promotion_discovery_cannot_open_or_change_the_unconsumed_target
-
-# Single-node seeded crash campaign, coupled to the creation recipe's
-# physical operation stream; its seeds need a catalog V3 rotation.
-# Reported to the maintainer by WP-965.
-riffdb-sim::seeded_campaign campaign::per_merge_sweep_holds_the_oracle_and_reaches_the_swept_territory
-riffdb-sim::seeded_campaign corpus::regression_corpus_replays_and_reproduces_its_territory

@@ -37482,6 +37482,34 @@ work_packages:
   - The capability bootstrap premise admits any audit row other than the exact origin fact.
   - Production store creation changes in this package.
   - A test is added to the pending list or its baseline changes after WP-965.
+  closure:
+    status: complete
+    completed_at: '2026-11-22'
+    requirements_satisfied:
+    - AFC-013
+    - CVT-001
+    - CVT-002
+    - PRJ-004
+    - REC-001
+    - REC-004
+    - REP-002
+    - REP-003
+    - REP-005
+    - STO-012
+    decisions_taken:
+    - The leg constant `CATALOG_V3_LEG` is `cfg!(all(feature = "test-fixtures", riffdb_catalog_v3_leg))`. Under it, `SourceCreation::CURRENT` selects the Fresh V3 recipe and the catalog V2 recipe (`stage_new_source`) is compiled out.
+    - The capability bootstrap premise admits an empty Audit table, or exactly one row that `validate_native_origin_head` proves is the catalog-origin fact at administration sequence one. Any other row refuses as before.
+    - The generic Audit readers (the composite Audit view and the published reactive-module scan) recognise origin and inheritance facts by their stored record role (`is_catalog_fact_audit_row`). `StoredAdministrationAuditRecordV1::is_catalog_fact` names them for callers that scan.
+    - The operational-port admission check and the scrub's authority withdrawal select through `catalog_dispatch::requires_primary_admission`. The startup flag `v2_source` became `admission_governed_source`, and the session accessor became `retained_history_governs_source_authority`.
+    - The migration stage clone needed no catalog selection of its own. The migration model tests pass on a Fresh V3 source with the origin fact counted. WP-953 and WP-958 to WP-960 remain open on that path.
+    - Tests of the catalog V2 creation recipe were made catalog-neutral (`creation_catalog_digest`, plus `CATALOG_V3_LEG` offsets for the origin fact) rather than compiled out, so both legs run them.
+    - The daemon creation witness is in `p1_riffdbd_restart`, to reuse its real-daemon harness. The storage witness and the losing-initialisation test are in `crates/riffdb-storage-redb/tests/catalog_v3_store.rs`.
+    - The V3 saga journal frame has its own golden (`journal-frame-v6-saga-catalog-v3.hex`), because its frontier covers the origin fact.
+    - nextest keeps its store under the workspace `target/nextest` whatever the target directory is. The leg therefore reads `target/nextest/ci/junit.xml`, and ci-all runs the two legs in sequence.
+    - The storage architecture test tells the `riffdb_catalog` crate path apart from the `riffdb_catalog_v3_leg` configuration name.
+    - By maintainer ruling, the seeded crash corpus records witnesses per catalog leg. `REGRESSION_CORPUS` and its receipts remain the catalog V2 timeline, unchanged.
+    - The catalog V3 rotation `CATALOG_V3_ROTATION` maps each coordinate that V2 holds active but V3 moves to the seed the corpus's territory-witness rule selects. The rule is the first seed at or above the V2 coordinate that completes its plan, reproduces every expectation, leaves retired expectations unreached, and repeats its report identically 12 times. The selections are 0x51C2C000 to 0x51C2C003, 0x51C2C420 to 0x51C2C421, and 0x51C2C500 to 0x51C2C501.
+    - The V3 replay derives each selection again. The retired 0x51C2C508 is not selected and stays retired. The two seeded-campaign tests left `pending.txt`, and the frozen baseline is unchanged.
 
 - id: WP-966
   name: Catalog V3 replication, fence and demotion
