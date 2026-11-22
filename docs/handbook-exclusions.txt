@@ -9,6 +9,7 @@ architecture/aggregate-semantic-registry-v1.md
 architecture/CATALOG-V3-SITE-INVENTORY.md
 architecture/CATALOG-V3-PENDING-REQUIREMENTS.md
 architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md
+architecture/CONTRACT-CUTOVER-QUORUM-PENDING-REQUIREMENTS.md
 operations/TICKETDESK-REACTIVE-ACCEPTANCE.md
 integrations/ADAPTER-EVIDENCE.md
 contracts/LANGUAGE.md

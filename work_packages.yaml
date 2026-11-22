@@ -36741,8 +36741,10 @@ work_packages:
     prepared-cutover rank belongs to ADR-0387's frontier report (WP-982).
     This package adds codecs and storage paths only and changes no behaviour; its
     follower-stage proof needs a storage-level follower stage harness, which does
-    not exist yet and which this package creates. Both obligations are proven
-    at the storage boundary, not on real daemons.
+    not exist yet and which this package creates. Both of its pending
+    requirements are proven at the storage boundary, not on real daemons. It
+    claims pending CQA-001 and CQA-002 once ADR-0380's acceptance commit adds
+    them to SPEC.
   requirements: [MIG-022, MIG-023, REP-005]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
@@ -36838,7 +36840,8 @@ work_packages:
   objective: Implement ADR-0380 decision 20. After an offline apply publishes the
     successor, admit no application request until the required members hold the
     cutover in every counting set, and specify how a follower receives an offline
-    cutover.
+    cutover. It claims pending CQA-017 once ADR-0380's acceptance commit adds
+    it to SPEC.
   requirements: [MIG-022, MIG-023, REP-006]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0387]
   allowed_paths:
@@ -36854,7 +36857,7 @@ work_packages:
   deliverables:
   - Activation hold after an offline publication under quorum acknowledgement.
   - Follower handling of an offline cutover, or a recorded amendment if it needs a new decision.
-  - Real-daemon test for the offline obligation and handbook updates.
+  - Real-daemon test for CQA-017 and handbook updates.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-955
   - ./scripts/check-adr-obligations
@@ -36983,6 +36986,8 @@ work_packages:
     multi-database paths, and fix the measured readiness and swap budgets.
     Verify first, ADR-0380 Consequences, WP-958 list. Depends on the repair of
     stage convergence with a rebuilt projection (RDB-M111), owned elsewhere.
+    It claims pending CQA-003 to CQA-009 once ADR-0380's acceptance commit adds
+    them to SPEC.
   requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
@@ -37006,15 +37011,15 @@ work_packages:
   - Primary proposal driver, activation, withdrawal with the replicated withdrawn record, retry, and restart rules.
   - Gate bypass for status, controls, and fence; status phases and counts; CLI progress lines.
   - Write-park and swap measurements on both bench profiles and the evidence check script.
-  - Real-daemon and process-crash tests for every WP-958 obligation; SPEC, handbook, and release notes.
+  - Real-daemon and process-crash tests for every WP-958 requirement, CQA-003 to CQA-009; SPEC, handbook, and release notes.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-958
   - ./scripts/check-adr-obligations
   - ./scripts/check-requirement-coverage
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: ADR-0380 is accepted by the maintainer, every WP-958 obligation
-    resolves to a passing public-boundary test, and the measured bounds are recorded in the record.
+  exit_gate: ADR-0380 is accepted by the maintainer, CQA-003 to CQA-009 are
+    proven by tagged public-boundary tests or a CI-run script, and the measured bounds are recorded in the record.
   standing_design_tests:
     interface_safety: No request, credential, configuration, or control can activate an unheld cutover, skip readiness, tune a bound, or withdraw after the activating phase.
     scale: At most 4,096 parked requests and 4,096 audit intents per proposal, released within coordinator capacity.
@@ -37036,7 +37041,8 @@ work_packages:
     counting and the membership and designation races; the silent node at an
     unheld cutover, the prepared designee and deposed-primary re-attachment;
     fence evidence V2 and the named accepted-loss flag without a control plane.
-    Verify first, ADR-0380 Consequences, WP-959 list.
+    Verify first, ADR-0380 Consequences, WP-959 list. It claims pending
+    CQA-010 to CQA-015 once ADR-0380's acceptance commit adds them to SPEC.
   requirements: [MIG-023, REP-003, REP-004, REP-005, REP-006]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
@@ -37063,7 +37069,7 @@ work_packages:
   - ./scripts/check-requirement-coverage
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: Every WP-959 obligation resolves to a passing public-boundary test and
+  exit_gate: CQA-010 to CQA-015 are proven by tagged public-boundary tests and
     no election, switchover, or double failover loses an observed contract.
   standing_design_tests:
     interface_safety: Dropping a held cutover needs the flag naming it, and no report without a durable marker counts toward the hold.
@@ -37085,7 +37091,8 @@ work_packages:
     format 1 cutover, and document and test the offline upgrade (every node
     stopped, no migration in flight, binaries replaced, nodes started); no
     mixed-version or mixed-order upgrade is supported. Verify first that the
-    refusal precedes any format mutation and ADR-0384's conversion.
+    refusal precedes any format mutation and ADR-0384's conversion. It claims
+    pending CQA-016 once ADR-0380's acceptance commit adds it to SPEC.
   requirements: [REP-003, REP-010, MIG-024]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:

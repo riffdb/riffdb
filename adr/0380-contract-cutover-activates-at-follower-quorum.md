@@ -11,75 +11,12 @@ amends: [ADR-0352, ADR-0353]
 supersedes: []
 requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010]
 packages: [WP-953, WP-958, WP-959, WP-960, WP-955]
-obligations:
-  - id: composed-cutover-leaves-the-stage-reusable
-    description: At the storage boundary, composing a cutover any number of times leaves the stage logically unchanged and ready; commit clears the journal row and applies the composed bytes in one transaction on a source stage and on a follower stage, reaching the same history position.
-    package: WP-953
-    proof: a_composed_and_withdrawn_cutover_leaves_the_stage_ready_and_commit_applies_the_same_bytes
-  - id: encodings-are-frozen
-    description: Receipt format 2 with its proposal sidecar and audit intents, the prepared marker, the stage format sidecar, sync event format 2 and the held-cutover fence evidence decode their frozen vectors and refuse the previous revisions where stated.
-    package: WP-953
-    proof: cutover_proposal_encodings_match_their_frozen_vectors
-  - id: successor-unobservable-before-quorum-hold
-    description: Under quorum acknowledgement no request to the primary or to any follower (active contract, contract version, command, resource and MCP discovery, application catalog, any read or write) is answered under the successor before the activation threshold of followers has durably prepared the cutover.
-    package: WP-958
-    proof: no_client_on_primary_or_follower_observes_the_successor_before_the_quorum_has_prepared_it
-  - id: reads-and-writes-cross-the-cutover
-    description: Continuous reads, read-only commands, idempotency inspection and audited administrative reads see zero failed requests from before Prepare to after activation; continuous Group-durability quorum writes and event-consumer acknowledgements park and complete on the generation that survives, failing only on a client deadline or the waiter cap; the saga, outbox, retention and columnar workers are held and resume without a restart.
-    package: WP-958
-    proof: reads_and_parked_writes_cross_the_two_phase_cutover_and_rebind
-  - id: unheld-proposal-keeps-the-stage-and-retries
-    description: A proposal not prepared by its deadline is withdrawn with zero failed requests, every stage is kept without a new snapshot, the withdrawal is a replicated record committed before the receipt leaves the proposed phase and before the gate releases, every marker is removed by the first replicated transaction after P whatever its kind, a primary killed while proposed restarts past P with control-only transactions and still withdraws, the operation returns to catching up and a later proposal cuts over at a later position; an operator abort discards; pause and abort report success only when the quorum holds them.
-    package: WP-958
-    proof: a_withdrawn_proposal_keeps_every_stage_and_a_later_proposal_cuts_over
-  - id: no-audit-is-lost-across-a-proposal
-    description: No audited operation whose answer waits for the quorum today is answered during the freeze; every stream-open and stream-terminal audit admitted during it is synced before the answer and appears exactly once in the changelog after the freeze on either generation and after a kill in Proposed or Activating; no audit reaches the coordinator during the freeze and authoritative readiness never fails because of it.
-    package: WP-958
-    proof: audits_admitted_during_a_proposal_are_committed_exactly_once_after_it
-  - id: controls-available-during-a-proposal
-    description: While a proposal waits, status reports the attempt and the ready and prepared counts, and pause, resume, abort and primary fence answer without parking.
-    package: WP-958
-    proof: status_pause_and_abort_answer_while_a_proposed_cutover_waits
-  - id: primary-proposal-crash-matrix
-    description: A primary killed before the proposal, while proposed, after the durable activating phase and before its rename, and after the rename converges to withdrawn-on-predecessor with the stage kept, or to the activated successor.
-    package: WP-958
-    proof: a_primary_killed_at_each_proposal_edge_converges_to_withdrawn_or_activated
-  - id: park-and-swap-budgets-are-measured
-    description: The readiness lag bounds, the swap budget and the resulting proposal deadline are the values measured on both bench profiles and recorded with the evidence in this record before the package closes.
-    package: WP-958
-    proof: scripts/check-cutover-write-park-evidence
-  - id: follower-prepare-crash-matrix
-    description: A follower killed before the marker, after the marker, after the held notice and before the stage commit, after the stage commit and before its rename, and after the rename keeps a valid stage and reaches prepared or swapped; a follower whose stage cannot apply the composed bytes refuses with a typed finding, leaves readiness, degrades health and does not cause repeated withdrawals.
-    package: WP-959
-    proof: a_follower_killed_at_each_prepare_edge_keeps_its_stage_and_converges
-  - id: stale-readiness-and-markers-do-not-count
-    description: A ready follower that dies on an idle database stops counting within the stated lifetime, a learner or a report under another epoch never counts, and a marker for a withdrawn, paused or aborted proposal never outranks the withdrawal in a designation once the withdrawal is quorum-held.
-    package: WP-959
-    proof: dead_readiness_and_withdrawn_markers_never_admit_or_revive_a_cutover
-  - id: failover-preserves-acknowledged-state
-    description: Designation after a primary failure under an ADR-0387 control plane, lossless switchover and deposed-primary re-attachment at each phase yield exactly the acknowledged state; a node at the cutover answers nothing until the cutover is known held, including after a kill between its rename and its promotion; a node elected while prepared promotes with its tail at the cutover and serves as soon as its own epoch holds it, which after a single failure needs no follower backfill; a node left at an unheld cutover the cluster abandoned reports a typed finding and is re-bootstrapped; a double failover loses nothing a client observed.
-    package: WP-959
-    proof: failover_at_each_cutover_phase_and_double_failover_preserve_the_observed_contract
-  - id: accepted-loss-names-a-held-cutover
-    description: An accepted-loss promotion that would drop a quorum-held cutover is refused without the flag naming that operation, and with it the receipt, audit record and log report the dropped cutover.
-    package: WP-959
-    proof: an_accepted_loss_promotion_refuses_to_drop_a_held_cutover_without_the_named_flag
-  - id: membership-and-designation-race-a-cutover
-    description: A voter add, removal or replacement and a designation (failover, Continue re-designation, transfer) issued at each proposal phase neither activates an unheld cutover nor loses a held one; a membership command withdraws a proposed attempt or waits for an activating one, and a policy change leaves the attempt's K unchanged.
-    package: WP-959
-    proof: a_membership_change_or_designation_racing_each_cutover_phase_keeps_the_held_cutover
-  - id: configurations-without-a-control-plane
-    description: Without a control plane under quorum acknowledgement the same rule holds against direct-fence promotion and lossless switchover; with local acknowledgement or no replication the cutover has no proposal wait.
-    package: WP-959
-    proof: cutover_without_a_control_plane_and_under_local_acknowledgement
-  - id: upgrade-refuses-old-peers-and-in-flight-migrations
-    description: A binary on either side of this change refuses the other at the stream handshake with a typed outcome and no stall; the new binary refuses a store with an old-format receipt in an in-flight phase before any format mutation, with a typed error and an offline abort that the new binary performs, discards an old follower stage, completes an old published cutover, and an offline upgrade (every node stopped, no migration in flight, binaries replaced, nodes started) preserves data and contract.
-    package: WP-960
-    proof: upgrade_refuses_old_peers_and_in_flight_migrations_and_keeps_quiescent_data
-  - id: offline-apply-activates-at-quorum
-    description: An offline apply under quorum acknowledgement admits no application request under the successor until the required followers hold the cutover.
-    package: WP-955
-    proof: an_offline_apply_serves_the_successor_only_after_the_quorum_holds_it
+# No deferred obligation: no proof exists before building. Each planned proof
+# is a pending requirement CQA-001..CQA-017 owned by the package that was to
+# deliver it, worded in
+# docs/architecture/CONTRACT-CUTOVER-QUORUM-PENDING-REQUIREMENTS.md and added
+# to SPEC.md, this record and the packages by the acceptance commit.
+obligations: []
 review_triggers:
   - Any primary or follower surface answers under the successor before the activation threshold has durably prepared the cutover, live or after a restart or promotion.
   - The predecessor store is closed or renamed over before the durable activating phase, or any stage contains the cutover or loses its journal row before it.
@@ -127,6 +64,7 @@ This record amends ADR-0352 decision 1.4 (order of the final phase) and decision
 20. **Offline apply (WP-955).** After publication no application request is admitted until `min(K, |S|)` members of every counting set S hold the cutover under the primary's epoch.
 21. **Unchanged.** C's content and position, serving window, pending-admission and retired-version checks, shims, Gate A/B/C, projection and columnar rebinding in the stage, retention pins, renewals as liveness for a follower still in backfill.
 22. **SPEC wording.** MIG-022 final sentence: "Final `CuttingOver` MUST hold writes while reads continue on `v1`, propose one `ContractMigrationCutover`, and swap the generation only after the followers required by this section have durably prepared it; a proposal that is not prepared in time MUST be withdrawn with every stage retained and proposed again." MIG-023 adds the marker, the notice, the withdrawal and readiness. REP-005, as ADR-0387 replaces it, adds decisions 14 and 15. REP-006: "Activation of a contract cutover is an outcome under this rule." REP-010, appended: "A release that changes the replication protocol revision is not an adjacent compatible release: both sides MUST refuse the handshake with a typed outcome until both run it, and no contract migration may be in flight across it."
+23. **Requirements and acceptance.** This record keeps no deferred obligation, because no proof exists at acceptance. Each planned proof is a pending requirement owned by the package that builds it: `CQA-001` and `CQA-002` by WP-953, `CQA-003` to `CQA-009` by WP-958, `CQA-010` to `CQA-015` by WP-959, `CQA-016` by WP-960 and `CQA-017` by WP-955, with wording, owners and planned proof names in `docs/architecture/CONTRACT-CUTOVER-QUORUM-PENDING-REQUIREMENTS.md`, whose text at the accepted revision is part of this record. The acceptance commit, after ADR-0387's, follows that annex's mechanics: it registers `CQA-*` in SPEC Appendix E and adds the identifiers to `SPEC.md` section 4.8 with that wording, to `requirements` here and to each owning package's `requirements`; until then none of them appears in any of those files. Decision 22's wording is applied by WP-958, not by the acceptance commit. A package cannot close without a `req:` tag for each identifier it owns on a public-boundary test or a script `./scripts/ci-all` runs.
 
 ## Options considered
 
@@ -158,7 +96,7 @@ This record amends ADR-0352 decision 1.4 (order of the final phase) and decision
 
 ## Checks
 
-- WP-953: storage-boundary harness tests with a process kill at each new durable edge (`tests/storage_recovery/online_cutover_compose_commit.rs`); its two obligations are proven there, not on real daemons.
+- WP-953: storage-boundary harness tests with a process kill at each new durable edge (`tests/storage_recovery/online_cutover_compose_commit.rs`); its two requirements, `CQA-001` and `CQA-002`, are proven there, not on real daemons.
 - WP-958, WP-959, WP-960, WP-955: real-daemon tests under `tests/storage_recovery/` (production-default durability, barriers, no sleeps), with readers, writers, consumers, sagas and outbox running throughout.
 - Process-kill matrices for decisions 12, 14 and 16; double failover; switchover, member add, remove and replace, transfer and re-attachment during each phase, at N = 3 voters plus a learner; repeated withdrawal on an idle and a loaded database; no-control-plane and local configurations.
 - Frozen vectors for every encoding of decision 18; old-binary fixtures for the handshake refusals and an in-flight format 1 receipt in each phase; a stop-all offline upgrade of a quiescent cluster.
