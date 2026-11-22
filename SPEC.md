@@ -10271,6 +10271,47 @@ behavior:
   service-value semantics through public symbolic operations only. This is a
   language/domain-shape corpus and does not promote either general record
   beyond ADR-0201's RiffDB-custodied language-expressiveness classification.
+- `WF-015`: Each committed saga step MUST durably record the capability that
+  authorised it. A compensating step MUST be authorised against the stored grant
+  and principal facts of the capability recorded for the step it undoes,
+  irrespective of that capability's later lifecycle or expiry, and MUST NOT be
+  authorised for any other command, step, or input. A capability's grant and
+  principal facts MUST be immutable per capability id. A saga whose compensation
+  cannot proceed MUST remain non-terminal until it is retried or explicitly
+  abandoned by an unscoped operator, and an abandoned saga MUST record the steps
+  left uncompensated.
+- `SGC-001`: A saga whose starting capability is revoked after an effectful step
+  MUST compensate under the capability pinned on that step, reach Compensated,
+  and let retire-before succeed.
+- `SGC-002`: Compensation MUST complete when the pinned capability has expired,
+  with row policy evaluated on that capability's recorded principal facts.
+- `SGC-003`: After revocation no forward step MAY commit, and a pinned
+  capability MUST never authorise a forward step.
+- `SGC-004`: A pin MUST authorise only the declared compensation of its own
+  committed effectful step with the derived input.
+- `SGC-005`: A compensation authority that does not match the stored saga row
+  and its pinned capability MUST be refused before and after evaluation.
+- `SGC-006`: A capability record MUST be insert-once, and no operation MAY
+  delete it or change its grant, audiences, issue or expiry times or row-policy
+  principal.
+- `SGC-007`: An unscoped orchestrator MUST resume a compensating saga without
+  any authority comparison or rebinding, and cancel MUST never rebind authority.
+- `SGC-008`: A compensation denied under its pin MUST park as CompensationFailed
+  and retry the same identity on resume, and cancel after an effectful step
+  without a handler MUST park with reason NoHandler.
+- `SGC-009`: Abandon MUST end a CompensationFailed saga from each reason as
+  AbortedUncompensated recording operator, reason and uncompensated steps, and
+  MUST be refused for any other caller or for a saga that can still compensate.
+- `SGC-010`: A process cut at each point of a pinned compensation and of an
+  abandon MUST converge to one compensating commit per step and one terminal
+  row.
+- `SGC-011`: The V2 saga encoding MUST round-trip its golden fixture, and a V1
+  saga row or frame, or a `.sagalog` file, on a catalog V3 store MUST be a typed
+  format error naming the conversion.
+- `SGC-012`: The conversion MUST carry every saga held in rows, in the
+  `.sagalog` and in journal saga frames, pin each committed effectful step or
+  list it as underivable, write a revoked-capability saga so that it
+  compensates, and delete the `.sagalog` after the saga rows commit.
 
 ### 24.5.6 Exact application installation and adapter conformance
 
@@ -11167,6 +11208,7 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `DEL-*` | Compiler-bounded one-hop cascade deletion and adapter lifecycle |
 | `OQ-*` | Bounded operational RiffQL, text keys, cursors, aggregates, and catalog introspection |
 | `WF-*` | Revision transitions, service-owned values, fenced leases, and scheduler safety |
+| `SGC-*` | Saga compensation |
 | `APE-*` | Exact application installation, evolution campaigns, receipts, and adapter conformance |
 | `RAP-*` | Compiled principal-aware row policy and cross-surface enforcement |
 | `AFC-*` | Alpha durable-format compatibility, upgrade refusal, and epoch ceremony |

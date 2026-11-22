@@ -413,7 +413,7 @@ record with no front matter.
 | [0378](0378-saga-step-idempotency-fence-for-cancellation.md) | Saga Step Idempotency Fence For Cancellation | Accepted | guarantee |
 | [0379](0379-promotion-anchor-retirement-after-validated-promotion.md) | Promotion Anchor Retirement After Validated Promotion | Accepted | guarantee |
 | [0380](0380-contract-cutover-activates-at-follower-quorum.md) | Contract Cutover Activates At Follower Quorum | Proposed | guarantee |
-| [0381](0381-saga-compensation-runs-under-the-recorded-saga-delegation.md) | Saga Compensation Runs Under The Recorded Saga Delegation | Proposed | guarantee |
+| [0381](0381-saga-compensation-runs-under-the-recorded-saga-delegation.md) | Saga Compensation Runs Under The Recorded Saga Delegation | Accepted | guarantee |
 | [0382](0382-compiler-sealed-idempotency-binding-for-client-outcome-recovery.md) | Compiler Sealed Idempotency Binding For Client Outcome Recovery | Proposed | guarantee |
 | [0383](0383-projection-recovery-base-across-retention-pruning.md) | Projection Recovery Base Across Retention Pruning | Withdrawn | guarantee |
 | [0384](0384-catalog-v3-production-foundation-and-offline-catalog-cut.md) | Catalog V3 Production Foundation And Offline Catalog Cut | Accepted | guarantee |

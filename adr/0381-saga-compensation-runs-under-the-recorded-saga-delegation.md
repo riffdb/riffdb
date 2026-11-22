@@ -1,15 +1,15 @@
 ---
 adr: "0381"
 title: Saga Compensation Runs Under The Recorded Saga Delegation
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0378, ADR-0384]
 amends: [ADR-0334, ADR-0377, ADR-0378]
 supersedes: []
-requirements: [SEC-001, WF-005, WF-013, REC-001, TXN-042]
+requirements: [SEC-001, WF-005, WF-013, REC-001, TXN-042, SGC-001, SGC-002, SGC-003, SGC-004, SGC-005, SGC-006, SGC-007, SGC-008, SGC-009, SGC-010, SGC-011, SGC-012, WF-015]
 packages: [WP-954, WP-976]
 obligations: []
 review_triggers:

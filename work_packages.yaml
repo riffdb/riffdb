@@ -36790,7 +36790,7 @@ work_packages:
     cut and proves (12, 13). A catalog V2 store
     keeps today's saga behaviour; no writer advance and no V2 saga conversion
     is built.
-  requirements: [SEC-001, WF-005, WF-013, REC-001, TXN-042]
+  requirements: [SEC-001, WF-005, WF-013, REC-001, TXN-042, SGC-001, SGC-002, SGC-003, SGC-004, SGC-005, SGC-006, SGC-007, SGC-008, SGC-009, SGC-010, SGC-011, WF-015]
   required_adrs: [ADR-0381, ADR-0378, ADR-0384]
   allowed_paths:
   - SPEC.md
@@ -37828,7 +37828,7 @@ work_packages:
   tier: guarantee
   depends_on: [WP-969, WP-952, WP-954]
   objective: "Implement ADR-0384 decisions 10 (iv) to (vi), 11 and 14. Probe first that attribution 18's closed shape admits the saga-table and Audit puts, and that no post-cut reader (outcome lookup, export, consumers, projection and derived-provider catch-up, point-in-time recovery) needs a pre-cut history row and whether full V3 validation accepts rows below the anchor; stop and report if either of the first two fails. Then the marker steps after every preparation and before any conversion commit (v1 fence marker first, then the v2 marker at epoch 2, writer 4, minimum reader 4), the saved original-marker file, its reverse-order restore on a failure or rerun refusal before the cut, and its deletion after the cut, the post-cut rerun rules for a vanished or contradictory receipt, the one cut commit with the V2ToV3 fact and removal of validated Retired registrations, the saga-row conversion after the cut (registering WP-954's transform, deleting the .sagalog), the post-cut promotion retirement under attribution 36, validation at and above the anchor, the rerun over every intermediate inventory, the saved-marker file written atomically, and the complete dry run as a full run on a copy matching the real run (CVT-008). CVT-009's fixtures hold outbox rows, consumer checkpoints, an idempotency record and a retired follower."
-  requirements: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-008, CVT-009, CVT-010, PRT-006, PRT-007]
+  requirements: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-008, CVT-009, CVT-010, PRT-006, PRT-007, SGC-012]
   required_adrs: [ADR-0384, ADR-0379, ADR-0381, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
   - work_packages.yaml
