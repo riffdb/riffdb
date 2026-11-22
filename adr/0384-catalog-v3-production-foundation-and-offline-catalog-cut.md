@@ -1,11 +1,11 @@
 ---
 adr: "0384"
 title: Catalog V3 Production Foundation And Offline Catalog Cut
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0324, ADR-0325, ADR-0326, ADR-0353]
 amends:
   - ADR-0326 decisions 1, 6, 8 and 17 by deleting every predecessor history row inside the offline conversion, so no catalog V2 row or frame reaches a running server; decision 20 by replacing its legacy-compatibility and mixed-version proofs with the conversion proofs of this record. Decision 9 stands; the cut removes only validated Retired registrations.
@@ -14,7 +14,7 @@ amends:
   - ADR-0353 decision 1 for catalog V2 and epoch-1 stores, which are refused before any marker advance instead of advanced in place; decision 2 by retiring the online loopback epoch upgrade; decision 3 by removing the replication catalog-version negotiation.
   - SPEC AFC-003, AFC-005, AFC-006, AFC-009, AFC-013, AFC-014, REP-010 and VER-008, and three SPEC 13.5 paragraphs, with the exact text of decision 21.
 supersedes: []
-requirements: [AFC-003, AFC-005, AFC-006, AFC-009, AFC-013, AFC-014, REP-010, VER-008, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
+requirements: [AFC-003, AFC-005, AFC-006, AFC-009, AFC-013, AFC-014, REP-010, VER-008, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-001, CVT-002, CVT-003, CVT-004, CVT-005, CVT-006, CVT-007, CVT-008, CVT-009, CVT-010, CVT-011, CVT-012, CVT-013, CVT-014]
 packages: [WP-965, WP-966, WP-967, WP-968, WP-969, WP-976, WP-977, WP-970, WP-978, WP-979]
 obligations: []
 review_triggers:

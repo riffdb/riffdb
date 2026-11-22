@@ -1332,10 +1332,10 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   profiles, and MUST be published as release evidence bound to exact source,
   lock, and binary identity before the single-node availability limitation is
   retired.
-- `REP-010`: Mixed-version `Changelog V3` replication handshakes across adjacent
-  compatible binary releases MUST negotiate `effective_catalog_version =
-  min(source, follower)` and bound emitted changelog record encodings to the
-  minimum registered cluster version until all voters and followers upgrade.
+- `REP-010`: Replication stream handshakes MUST bind catalog V3 as a constant of
+  each binary, a peer offering any other catalog version MUST receive the typed
+  catalog refusal, and no catalog version is negotiated; a mixed-version cluster
+  across a durable-format change is unsupported before 1.0.
 - `REP-011`: Planned cluster switchover (`DemotePrimaryToFollower` and `follower
   switchover`) MUST drain in-flight primary commits behind `CutoverHoldGate` to
   `S_handoff`, transition the former primary cleanly to
@@ -6107,27 +6107,30 @@ source-admission, authenticated-fence, promotion, retry and audit requirement.
 Its bounded dirty startup point-validates admission and referenced fence;
 retained-fence scrub failure withdraws source authority under ADR-0260.
 
-Only the explicit offline Active predecessor upgrade and validated transition
-paths in ADR-0325 may establish V3 authority. A Fenced or unresolved-promotion
-predecessor cannot become Active through upgrade. Preserve original historical
-receipts, inherited source identities and complete plan source closure; cache
-contents never certify authority. Publication and recovery require exact old
-or new transition evidence and attributed allocator state, with no inferred
-admission, counter reuse, automatic promotion or change to recovery gates.
+Only Fresh V3 creation, the offline conversion of ADR-0384 and the validated
+transition paths in ADR-0325 may establish V3 authority. A Fenced or
+unresolved-promotion predecessor cannot become Active through conversion.
+Preserve original retained administration facts and inherited source identities;
+predecessor HISTORY below a conversion's cut anchor is deleted as the native-cut
+paragraph states. Cache contents never certify authority, and no plan source
+closure is required. Publication and recovery require exact old or new
+transition evidence and attributed allocator state, with no inferred admission,
+counter reuse, automatic promotion or change to recovery gates.
 
-Follower configuration may select only closed catalog versions 2 and 3;
-absence retains version 2. The configured authenticated peer, checked local
+Follower configuration selects no catalog version; a follower binds catalog V3
+as a constant of the binary. The configured authenticated peer, checked local
 lineage and exact registration must agree. Configuration or serialized
 receipts alone never authorize source writes or promotion.
 
 ### Native catalog cut and inherited source evidence
 
-ADR-0326 qualifies ADR-0325's original-history preservation
-boundary. Ordinary Active V2-to-V3 upgrade uses one exact same-incarnation and
-same-epoch cut on the existing receipt hash chain, preserving predecessor
-HISTORY bytes under their original catalog until fenced reclamation. Require
-complete predecessor validation, no live source holds/jobs and complete
-projection source closure; a cache cannot certify upgrade authority.
+ADR-0326 qualifies ADR-0325's original-history preservation boundary and
+ADR-0384 narrows it. The V2-to-V3 cut runs only in the offline conversion of a
+stopped node, as one exact same-incarnation and same-epoch cut on the existing
+receipt hash chain, after which the conversion deletes every predecessor HISTORY
+row below the cut anchor before any running server opens the store. Require
+complete predecessor validation and no live source holds or jobs; no projection
+source closure is required, and a cache cannot certify upgrade authority.
 
 Two new versioned records live in the existing authoritative Audit namespace:
 CatalogTransition (complete envelope at most 2 KiB), and SourceInheritance
@@ -10340,16 +10343,22 @@ behavior:
   automatic empty-database creation.
 - `AFC-003`: Unknown, corrupt, ambiguous, or unsupported format combinations
   MUST fail with a typed current/binary identity and safe supported action
-  before changing any target byte.
+  before changing any target byte. For a store whose markers the binary accepts,
+  engine repair of allocator state before the catalog decision is not a change
+  of target bytes for this requirement or AFC-002.
 - `AFC-004`: Within one alpha format epoch, a release pair MUST either preserve
   the database according to its manifest or refuse before mutation. Destructive
   reset is never an upgrade.
-- `AFC-005`: A breaking pre-1.0 epoch MUST be declared export/reimport-only with
-  release notes, expected downtime, unsupported data classes, old-binary
-  retention, and a complete tested ceremony; downgrade is not implied.
-- `AFC-006`: A breaking-epoch ceremony MUST validate and back up old state,
-  export portable state, install an empty new epoch, reimport through compiled
-  behavior, reconcile observations, and retain old artifacts until validation.
+- `AFC-005`: A breaking pre-1.0 epoch MUST be declared export/reimport-only, or
+  carried by an offline in-place conversion that an accepted decision record
+  defines, with release notes, expected downtime, unsupported data classes,
+  old-binary retention, and a complete tested ceremony; downgrade is not
+  implied.
+- `AFC-006`: A breaking-epoch ceremony MUST validate and back up old state, then
+  either export portable state, install an empty new epoch, reimport through
+  compiled behavior and reconcile observations, or run the accepted offline
+  in-place conversion and its validation, and MUST retain old artifacts until
+  validation.
 - `AFC-007`: Backup manifests MUST state their compatible restore range and an
   incompatible restore MUST fail before replacing the target. A physical backup
   MUST NOT be represented as a universal migration format.
@@ -10358,6 +10367,9 @@ behavior:
   evidence that an upgrade edge is supported.
 - `AFC-009`: Upgrade preflight MUST state required backup, free space, downtime,
   one-way behavior, and exact next command without a force/ignore/reset option.
+  An explicit operator acceptance that an accepted decision record defines and
+  that the resulting store records durably, such as ADR-0379's `AbsentAccepted`
+  retirement, is not such an option.
 - `AFC-010`: Release verification MUST reject an artifact lacking its exact
   durable-format manifest, fixture digest, upgrade table, export posture, or
   honest known limitations.
@@ -10371,17 +10383,108 @@ behavior:
   `FormatWriter(1)` MUST record `(storage_epoch, physical_layout_version,
   min_reader_version, active_writer_version)` decoupled from SemVer release-pair
   strings and unactivated additive record schemas. Primaries and attached
-  followers MUST open any store with matching `(storage_epoch,
-  physical_layout_version)` and `min_reader_version <= binary_reader_version`
-  in place via `DurableFormatAction::OnlineCompatibleAdvance` without offline
-  backup or `2x`-disk copy, failing closed before mutation whenever epoch,
-  layout, or `min_reader_version` is incompatible.
-- `AFC-014`: Single-node physical epoch transitions (`storage upgrade --online`)
-  MUST stage a sibling successor store online by streaming logical `Changelog V3`
-  bootstrap and delta catch-up from the live predecessor process into a loopback
-  candidate follower before sub-second handoff, and `server upgrade-check` /
-  `cargo riffdb upgrade` MUST automate candidate preflight, compatible restart
-  or online epoch staging, and post-start authenticated health verification.
+  followers MUST open in place via
+  `DurableFormatAction::OnlineCompatibleAdvance`, without offline backup or
+  `2x`-disk copy, any store with matching `(storage_epoch,
+  physical_layout_version)`, `min_reader_version <= binary_reader_version` and
+  the authoritative catalog and completed catalog origin the binary accepts
+  (ADR-0384 decision 13), deciding them before any marker advance and failing
+  closed before logical mutation whenever epoch, layout, `min_reader_version`,
+  catalog or origin is incompatible; engine repair of allocator state is not a
+  logical mutation. A store whose authoritative catalog is V2 or whose epoch is
+  1 is refused with a typed error naming the offline conversion of a stopped
+  node, which runs in place and keeps every authoritative row; its followers are
+  bootstrapped again.
+- `AFC-014`: Physical epoch and catalog transitions before 1.0 MUST be offline
+  conversions of a stopped node or export/reimport, and no online staging path
+  exists. `server upgrade-check` and `cargo riffdb upgrade` MUST automate the
+  conversion preflight, report the conversion as the only action, and run
+  post-start authenticated health verification.
+- `CVT-001`: A store created by the Fresh V3 recipe MUST bootstrap its first
+  capability, deploy a contract, commit, serve composite views and consumers,
+  export, scrub with authority withdrawal, back up and reopen under both commit
+  profiles, and two concurrent initialisations MUST leave one winner.
+- `CVT-002`: Until the switch the V3 leg MUST run every target with binaries
+  built under the leg configuration, each reporting it, MUST fail if any created
+  store is catalog V2, and its pending list MUST only shrink against its frozen
+  baseline.
+- `CVT-003`: A catalog V3 primary and follower MUST register, bootstrap, stream,
+  restart, fence, demote and re-attach with real daemons.
+- `CVT-004`: A catalog V3 store MUST back up, restore into a new incarnation
+  with its inheritance fact, reopen, archive and recover to a point in time, and
+  a process cut at each restore edge MUST leave the predecessor or the
+  successor.
+- `CVT-005`: A catalog V3 follower MUST promote with its inheritance fact and
+  retirement record, restart as a full primary, complete an online contract
+  migration and seed a new follower.
+- `CVT-006`: The conversion MUST decide the marker inventory before any engine
+  open, refusing an unknown one, including an epoch-2 writer-3 store, with no
+  file touched; MAY then repair the engine of a store it holds; and MUST refuse,
+  before any change to markers or logical content (the rows of the last durable
+  engine commit) and with a typed reason and remedy, a running daemon, a fenced
+  store, an attached follower, a registration that is not Retired, a legacy
+  hold, an unshipped archive tail, a projection or derived-provider checkpoint
+  behind the tail, an online contract migration in flight, an open maintenance
+  receipt, an unresolved fence, an epoch-2 writer-3 store, and a promotion with
+  a contradictory receipt or an absent one without the explicit acceptance.
+- `CVT-007`: Preparation MUST hydrate every stub, verify none remains, and
+  remove the journal files and locator snapshot in the fixed order; every
+  resolved commit and history row MUST stay byte-identical; at each process cut
+  the store MUST be opened and served by the pinned binary that wrote it, the
+  other pinned binary MUST refuse it or offer only its own upgrade, and a rerun
+  MUST complete it.
+- `CVT-008`: A dry run MUST hold the original's exclusive maintenance owner from
+  before the marker decision until the copy is deleted, MUST never open the
+  original's engine, MUST read the original's maintenance store read-only and
+  write nothing to the backup root, MUST refuse with the exact byte count of its
+  measured estimate and margin when scratch space is short, also when the
+  filesystem runs short during the run, and MUST run the full conversion on a
+  copy outside the data directory; on a cleanly stopped and on a crashed v0.2.5
+  Standard fixture its outcome, predicted cut receipt, retirement record, counts
+  and final size MUST equal the real run's on the same fixture, the original's
+  markers and logical content MUST be unchanged, and the copy MUST be gone
+  afterwards.
+- `CVT-009`: The conversion of a v0.2.5 store and of an epoch-2 catalog V2
+  store, pruned or not, promoted or not, each fixture holding outbox rows,
+  consumer checkpoints, at least one idempotency record and a retired follower
+  registration, MUST keep byte-identical every resolved entity, commit, event,
+  outcome, idempotency record, audit fact, capability, consumer checkpoint and
+  outbox row and the application frontier; within those kept classes the only
+  differences MUST be the added `V2ToV3`, retirement and completion facts, the
+  removed validated Retired registrations and the converted saga rows, while
+  history below the cut anchor is deleted and the catalog, admission, registry
+  and source tables change as the cut defines; the host's final validation MUST
+  pass.
+- `CVT-010`: A process cut at every edge from the first marker write to the
+  post-cut retirement MUST leave a store that both pinned earlier binaries
+  refuse at format preflight without offering an upgrade; a rerun MUST accept
+  each intermediate inventory and complete without a second allocation; a
+  failure or rerun refusal before the cut MUST restore the saved original
+  markers in reverse order; the saved file MUST be written atomically and be
+  gone after the cut and before the completion fact.
+- `CVT-011`: After conversion no history row below the cut anchor, no stub, no
+  journal file and no epoch-promise file in the maintenance store MAY remain,
+  and the promise MUST survive any refusal or failure before the cut; a process
+  cut during deletion or before the completion fact MUST be refused by both
+  pinned earlier binaries and completed by a rerun; the completion fact MUST be
+  written last.
+- `CVT-012`: The release daemon MUST refuse every marker inventory other than
+  the final pair or no store (which Fresh V3 creation initialises) before any
+  engine open, an unknown one such as an epoch-2 writer-3 store with the
+  unknown-format refusal, MUST open the final pair with its ordinary repairing
+  open and decide on the in-store facts before any marker advance, MUST start
+  after a crash of a running store, MUST open only a catalog V3 store whose
+  origin is `FreshV3`, or `V2ToV3` with the completion fact, and MUST refuse
+  with markers and logical content unchanged an epoch-1 store, a catalog V2
+  store at any writer, an incompletely converted store naming the rerun, a V2
+  backup and a V2 archive prefix; a converted store MUST start and commit, and
+  after follower bootstrap the cluster MUST serve.
+- `CVT-013`: Every store and backup of this release MUST carry the v1 fence
+  marker, and the pinned v0.2.5 and previous main binaries MUST refuse a
+  converted store, a Fresh V3 store and a backup of either with a typed format
+  refusal, never an offered upgrade.
+- `CVT-014`: After the switch the V3 leg check MUST prove that the default leg
+  creates only catalog V3 stores.
 
 ### 24.5.9 Snapshot-consistent symbolic export
 
@@ -10613,9 +10716,10 @@ machine-checkable). Requirements trace to ADR-0118 §Proposed Decision items
   identities, or other published identifiers to be deleted or reused.
 - `VER-008`: Public compatibility guidance and every version-affecting release
   note MUST distinguish application migration, same-epoch physical upgrade,
-  breaking-epoch symbolic export/reimport, source/API compatibility, and
-  decoder retirement, naming affected artifacts, last reader, replacement,
-  operator action, downtime, backup, and downgrade posture where applicable.
+  breaking-epoch offline conversion or symbolic export/reimport, source/API
+  compatibility, and decoder retirement, naming affected artifacts, last reader,
+  replacement, operator action, downtime, backup, and downgrade posture where
+  applicable.
 
 ### 24.5.13 Compiler-declared secret outputs for named RiffQL
 
@@ -11013,6 +11117,7 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `APE-*` | Exact application installation, evolution campaigns, receipts, and adapter conformance |
 | `RAP-*` | Compiled principal-aware row policy and cross-surface enforcement |
 | `AFC-*` | Alpha durable-format compatibility, upgrade refusal, and epoch ceremony |
+| `CVT-*` | Catalog V3 and the 0.3.0 conversion |
 | `EXP-*` | Snapshot-consistent symbolic application export and compiled reimport |
 | `END-*` | Exercised disaster recovery, sustained lifecycle load, and bounded-growth evidence |
 | `SIM-*` | Deterministic simulation of the durable engine under seeded fault schedules |
