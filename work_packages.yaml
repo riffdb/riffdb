@@ -36711,6 +36711,33 @@ work_packages:
   - Anything added by ADR-0378 becomes durable bytes, a wire field, or a changelog attribution.
   - Any item under "Verified by the built tests" in ADR-0378 Consequences proves false.
   - Cancel rebinds retained authority to a capability that is not a grant_subset of the retained grant with the retained actor kind and audience.
+  closure:
+    status: complete
+    completed_at: '2026-11-22'
+    requirements_satisfied: [TXN-042, TXN-044, REC-001, SEC-001, WF-013]
+    evidence: adr/0378-saga-step-idempotency-fence-for-cancellation.md; implementation
+      commits ed8ee53c7, a2efe740c, 058998a85, b1994bee2, 7a8b9a34f, 258776637 and
+      16a0369a1, with proof-gap commit 517d337e0; tests/storage_recovery/v3_saga_step_fence.rs,
+      tests/service/saga_authority_boundary.rs, tests/service/saga_namespace_boundary.rs
+      and tests/service/multi_version_coexistence.rs.
+    decision: ADR-0378 was accepted by the maintainer with the implementation already
+      on main. All 12 obligations resolve to existing public-boundary tests and all 5
+      requirements carry a tag on a package test, as verified by the previous closer.
+      The 6 storage-recovery obligation proofs (superseded_saga_step_is_rejected_at_commit_and_leaves_no_outcome,
+      superseded_saga_step_cannot_terminalise_its_identity_as_execution_failed,
+      new_claimant_redrives_a_rejected_saga_step_under_the_same_identity,
+      unfenced_commit_under_a_saga_identity_is_refused,
+      cancel_drop_sees_a_step_staged_in_an_unacknowledged_commit_group and
+      crash_around_cancel_drop_converges_without_a_dropped_committed_step) were re-run
+      on 2026-11-22 with `cargo test -j 4 -p riffdb-storage-redb --all-features --test
+      storage_recovery_matrix -- --test-threads 4`; 6 passed, 0 failed.
+      check-allowed-paths --wp WP-951 over the package's own files passes at 5607050df.
+    decisions_taken:
+    - "Deviation: b1994bee2 edited release/RELEASE_NOTES.md, outside the package's
+      allowed paths; accepted by the maintainer 2026-11-22: release note for the
+      delivered behaviour. The path was added to allowed_paths in 5607050df."
+    - Cancel rebinding of retained authority to a no-wider canceller (ADR-0378 decision 9)
+      is a maintainer decision taken under this package in 258776637.
 - id: WP-952
   name: Promotion retirement record as the last step of promotion
   tier: guarantee
