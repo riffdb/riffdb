@@ -42,6 +42,7 @@ fn committed_promotion_discovery_preserves_ordinary_source_and_absent_target() {
         .unwrap();
     drop(source);
     let before = database_rows(&path);
+    let bytes = store_bytes(&path);
     let owner =
         RedbMaintenanceStorage::open_for_promotion_recovery(&path, scope.join("backups")).unwrap();
     assert!(owner.discover_committed_promotion().unwrap().is_none());
@@ -50,6 +51,9 @@ fn committed_promotion_discovery_preserves_ordinary_source_and_absent_target() {
         database_rows(&path) == before,
         "discovery changed stored rows"
     );
+    // Inspection of a cleanly closed store is read-only: not even the engine
+    // header changes.
+    assert!(store_bytes(&path) == bytes, "discovery rewrote the store");
     drop(owner);
 
     let absent = scope.join("absent.redb");
@@ -63,6 +67,14 @@ fn committed_promotion_discovery_preserves_ordinary_source_and_absent_target() {
 }
 
 type TableRows = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// The exact bytes of the store file and its format marker.
+fn store_bytes(path: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    (
+        std::fs::read(path).unwrap(),
+        std::fs::read(crate::durable_format_marker_path(path)).unwrap(),
+    )
+}
 
 fn database_rows(path: &std::path::Path) -> std::collections::BTreeMap<String, TableRows> {
     use redb::{ReadableTable, TableHandle};
@@ -208,10 +220,16 @@ fn committed_promotion_reconciliation_preserves_post_success_source_transactions
 fn committed_promotion_reconciliation_requires_cutover_and_reuses_one_lineage() {
     let scope = crate::test_path::ScopedDirectory::new("promotion-reconciliation");
     let (path, mut owner, record, _) = fixture(&scope);
+    let bytes = store_bytes(&path);
     assert!(reconcile(&mut owner, &record).is_err());
     assert_eq!(
         owner.promotion_receipts().unwrap().receipts(),
         &[record.attempt().clone()]
+    );
+    // The refusal is decided before any write: the store is byte-identical.
+    assert!(
+        store_bytes(&path) == bytes,
+        "a refused join rewrote the store"
     );
     owner.apply_promotion_cutover(&record).unwrap();
     let expected = crate::promotion_cutover::history(&record).unwrap();

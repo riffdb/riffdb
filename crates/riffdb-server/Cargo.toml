@@ -107,6 +107,8 @@ riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compi
 riffdb-storage-redb = { version = "0.2.5", path = "../riffdb-storage-redb", default-features = false, features = ["test-fixtures"] }
 riffdb-testkit = { version = "0.2.5", path = "../riffdb-testkit", default-features = false }
 riffdb-testkit-server = { version = "0.2.5", path = "../riffdb-testkit-server", default-features = false }
+# Test-only: classifies a crashed store and builds its engine-repaired oracle.
+redb = { version = "=4.4.0", default-features = false }
 tempfile = { workspace = true }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
 

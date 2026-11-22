@@ -110,7 +110,7 @@ impl Fixture {
     pub(super) fn config(&self, name: &str) -> PathBuf {
         self.root.path().join(format!("{name}.toml"))
     }
-    fn endpoint(&self, name: &str) -> String {
+    pub(super) fn endpoint(&self, name: &str) -> String {
         format!(
             "https://127.0.0.1:{}",
             if name == "primary" {
@@ -165,6 +165,22 @@ projections_root = {projections:?}
         token: &str,
         endpoint: &str,
     ) {
+        self.configure_source_on("follower", lineage, token, endpoint);
+    }
+
+    /// The scratch directory holding every node's store, siblings and keys.
+    pub(super) fn root(&self) -> &Path {
+        self.root.path()
+    }
+
+    /// Configures node `name` to follow `endpoint`, whatever its store holds.
+    pub(super) fn configure_source_on(
+        &self,
+        name: &str,
+        lineage: ChangelogLineageV3,
+        token: &str,
+        endpoint: &str,
+    ) {
         let root = self.root.path();
         protected(&root.join("replication.token"), token.as_bytes());
         let source = format!(
@@ -187,7 +203,7 @@ hold_id = "01010101010101010101010101010101"
             incarnation = lineage.history_incarnation(),
             epoch = lineage.leadership_epoch().get()
         );
-        fs::write(self.config("follower"), self.document("follower") + &source).unwrap();
+        fs::write(self.config(name), self.document(name) + &source).unwrap();
     }
 
     pub(super) fn start(&self, name: &str, mode: Option<&str>) -> ChildProcessController {

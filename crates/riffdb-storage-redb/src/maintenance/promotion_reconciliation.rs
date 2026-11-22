@@ -175,10 +175,9 @@ impl RedbMaintenanceStorage {
         }
         let (file, marker) = self.open_admissible_promotion_files()?;
         let found = {
-            let database = redb::Database::builder()
-                .create_file(file.try_clone().map_err(io_unavailable)?)
-                .map_err(database_error)?;
-            let read = database.begin_read().map_err(transaction_error)?;
+            let database = InspectionEngine::open(&self.database_file, &file)?;
+            self.verify_admissible_promotion_files(&file, &marker)?;
+            let read = database.begin_read()?;
             let _resolver =
                 crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
             if crate::follower_lifecycle::is_attached(&read)? {
@@ -289,32 +288,40 @@ impl RedbMaintenanceStorage {
         cancelled(&cancellation)?;
         self.verify_path_custody()?;
         let mut attempt = self.matching_promotion_attempt(record)?;
-        let (file, marker) = self.open_promotion_files()?;
         let binding = Arc::new(PromotionValidationBinding {
             record: record.clone(),
         });
-        self.verify_promotion_files(&file, &marker)?;
+        // Every refusal of the authority join is decided on the store as found,
+        // before the marker advance or any receipt write, so a refused start
+        // leaves the store and its siblings exactly as they were.
         {
-            let database = redb::Database::builder()
-                .create_file(file.try_clone().map_err(io_unavailable)?)
-                .map_err(database_error)?;
-            let read = database.begin_read().map_err(transaction_error)?;
-            let _resolver =
-                crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
-            binding.validate(&read)?;
-            if attempt.phase() != Phase::Succeeded {
-                binding.require_initial_cutover(&read)?;
-                for path in [
-                    crate::journal::journal_path(&self.database_file),
-                    crate::journal::checkpoint_journal_path(&self.database_file),
-                    crate::journal::spare_journal_path(&self.database_file),
-                ] {
-                    if path.try_exists().map_err(io_unavailable)? {
-                        return Err(corrupt());
+            let (file, marker) = self.open_admissible_promotion_files()?;
+            {
+                let database = InspectionEngine::open(&self.database_file, &file)?;
+                self.verify_admissible_promotion_files(&file, &marker)?;
+                let read = database.begin_read()?;
+                let _resolver = crate::history_stub::HistoryResolver::register_beside(
+                    &self.database_file,
+                    &read,
+                );
+                binding.validate(&read)?;
+                if attempt.phase() != Phase::Succeeded {
+                    binding.require_initial_cutover(&read)?;
+                    for path in [
+                        crate::journal::journal_path(&self.database_file),
+                        crate::journal::checkpoint_journal_path(&self.database_file),
+                        crate::journal::spare_journal_path(&self.database_file),
+                    ] {
+                        if path.try_exists().map_err(io_unavailable)? {
+                            return Err(corrupt());
+                        }
                     }
                 }
             }
+            self.verify_admissible_promotion_files(&file, &marker)?;
         }
+        let (file, marker) = self.open_promotion_files()?;
+        self.verify_promotion_files(&file, &marker)?;
         edge("authority-joined");
         if attempt.phase() == Phase::CutoverPending {
             attempt
@@ -409,6 +416,40 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         Ok(())
+    }
+}
+
+/// An engine opened only to inspect a store before start-up decides whether to
+/// refuse it. A cleanly closed file is opened read-only, so an inspection that
+/// ends in a refusal writes no byte of it. Only a file the engine reports as
+/// needing repair is opened read-write: that repair keeps every committed row,
+/// and any binary, including the previous one, performs it on its first open.
+enum InspectionEngine {
+    ReadOnly(redb::ReadOnlyDatabase),
+    Repairing(redb::Database),
+}
+
+impl InspectionEngine {
+    /// Opens the store at `path`, whose pinned handle is `file`. The read-only
+    /// engine opens by path, so the caller verifies the pinned handle still
+    /// names the store after this returns.
+    fn open(path: &std::path::Path, file: &File) -> Result<Self, StorageError> {
+        match redb::ReadOnlyDatabase::open(path) {
+            Ok(database) => Ok(Self::ReadOnly(database)),
+            Err(redb::DatabaseError::RepairAborted) => redb::Database::builder()
+                .create_file(file.try_clone().map_err(io_unavailable)?)
+                .map(Self::Repairing)
+                .map_err(database_error),
+            Err(error) => Err(database_error(error)),
+        }
+    }
+
+    fn begin_read(&self) -> Result<redb::ReadTransaction, StorageError> {
+        match self {
+            Self::ReadOnly(database) => database.begin_read(),
+            Self::Repairing(database) => database.begin_read(),
+        }
+        .map_err(transaction_error)
     }
 }
 

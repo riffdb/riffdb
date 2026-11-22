@@ -114,12 +114,13 @@ impl RedbMaintenanceStorage {
         {
             return Err(corrupt());
         }
-        let (file, marker) = self.open_promotion_files()?;
+        // The restore join is decided on the store as found, before the marker
+        // advance, so a refused start leaves the store exactly as it was.
+        let (file, marker) = self.open_admissible_promotion_files()?;
         let (history, _resolver) = {
-            let database = redb::Database::builder()
-                .create_file(file.try_clone().map_err(io_unavailable)?)
-                .map_err(database_error)?;
-            let read = database.begin_read().map_err(transaction_error)?;
+            let database = super::InspectionEngine::open(&self.database_file, &file)?;
+            self.verify_admissible_promotion_files(&file, &marker)?;
+            let read = database.begin_read()?;
             // The configured database's history stubs resolve from its own
             // retained extents (ADR-0263) before any store owns it.
             let resolver =
@@ -127,6 +128,8 @@ impl RedbMaintenanceStorage {
             (restore_history(&read)?, resolver)
         };
         let restores = self.restore_chain(attempt, history)?;
+        self.verify_admissible_promotion_files(&file, &marker)?;
+        let (file, marker) = self.open_promotion_files()?;
         self.verify_promotion_files(&file, &marker)?;
         cancelled(&cancellation)?;
         let store = crate::RedbStore::open_restored_source(

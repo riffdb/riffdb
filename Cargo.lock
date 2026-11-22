@@ -2202,6 +2202,7 @@ dependencies = [
  "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "redb",
  "riffdb-api-grpc",
  "riffdb-api-mcp",
  "riffdb-app-baseline-core",
