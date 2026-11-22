@@ -15,6 +15,8 @@ mod columnar_reads;
 mod exact_reads;
 #[path = "replication_follower/export.rs"]
 mod export;
+#[path = "replication_follower/keep_up.rs"]
+mod keep_up;
 #[path = "replication_follower/live_promotion.rs"]
 mod live_promotion;
 #[path = "replication_follower/oracle.rs"]

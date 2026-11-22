@@ -34,6 +34,7 @@ struct Control {
     trap: Option<Trap>,
     resume: Option<ResumeCheck>,
     attached_frame: Option<oneshot::Sender<()>>,
+    relayed_receipts: Vec<usize>,
 }
 #[derive(Clone)]
 struct Relay {
@@ -133,6 +134,13 @@ impl ReplicationService for Relay {
                     && let Some(observed) = control.lock().unwrap().attached_frame.take()
                 {
                     let _ = observed.send(());
+                }
+                if let Some(v1::stream_changelog_response::Item::Frame(bytes)) = &item.item {
+                    let receipts = ChangelogFrameV3::decode(bytes).unwrap().receipts().len();
+                    let mut state = control.lock().unwrap();
+                    if state.relayed_receipts.len() < 1 << 16 {
+                        state.relayed_receipts.push(receipts);
+                    }
                 }
                 let trap = {
                     let mut state = control.lock().unwrap();
@@ -241,6 +249,11 @@ impl Proxy {
         assert!(control.attached_frame.is_none());
         control.attached_frame = Some(send);
         receive
+    }
+    /// Takes the receipt count of every frame relayed since the previous call.
+    /// Each frame is one follower storage transaction (REP-002).
+    pub(super) fn take_relayed_receipts(&self) -> Vec<usize> {
+        std::mem::take(&mut self.control.lock().unwrap().relayed_receipts)
     }
     fn hold(&self, target: Target) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, observed) = oneshot::channel();
