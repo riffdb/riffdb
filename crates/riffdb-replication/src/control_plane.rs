@@ -73,7 +73,8 @@ impl ControlPlaneConfig {
 /// The cells the control plane writes and the coordinator reads.
 #[derive(Clone)]
 pub struct ControlPlaneCells {
-    /// Admission authority: epoch and lease deadline.
+    /// Admission authority: epoch and lease deadline. The plane claims its
+    /// only writer, so each start takes a fresh cell.
     pub authority: Arc<AdmissionAuthorityCell>,
     /// The epoch the persisted vote maps to.
     pub vote: Arc<ControlVoteCell>,
@@ -100,6 +101,9 @@ pub enum ControlPlaneError {
     Refused(ControlRefusalV1),
     /// The control plane stopped.
     Stopped,
+    /// The admission authority cell already has its writer; a control plane
+    /// takes a fresh cell.
+    AuthorityClaimed,
 }
 
 impl std::fmt::Display for ControlPlaneError {
@@ -113,6 +117,7 @@ impl std::fmt::Display for ControlPlaneError {
             Self::NotLeader => "this node does not lead the control plane",
             Self::Refused(_) => "control entry was refused",
             Self::Stopped => "control plane stopped",
+            Self::AuthorityClaimed => "admission authority cell already has a writer",
         })
     }
 }
@@ -210,8 +215,10 @@ impl ControlPlane {
         Binding::seed(store, init, member)
     }
 
-    /// Starts the control plane over `store`, closing the authority cell
-    /// until this node leads and has applied its own designation.
+    /// Starts the control plane over `store`, claiming the authority cell's
+    /// only writer (refused if it was ever claimed) and keeping the cell
+    /// closed until this node leads and has applied its own designation.
+    /// Dropping the plane, like `shutdown`, closes the cell for good.
     pub async fn start(
         store: Arc<dyn ControlStorePort>,
         config: ControlPlaneConfig,

@@ -4,8 +4,9 @@
 //! term and no lost committed entry.
 //!
 //! Each case re-runs this test binary as a child that drives a one-voter
-//! control plane (or, for the follower-only boundaries, the store directly)
-//! over the redb control store and aborts at the armed boundary. The child
+//! control plane (or, for the follower-only boundaries, a vote for another
+//! candidate and store creation, the store directly) over the redb control
+//! store and aborts at the armed boundary. The child
 //! records each acknowledged effect, fsynced, before it continues; the parent
 //! then reopens the store and restarts the control plane on it.
 
@@ -22,15 +23,16 @@ use riffdb_replication::{
     ControlDesignationRequest, ControlPlane, ControlPlaneCells, ControlPlaneConfig,
     ControlPlaneError,
 };
+use riffdb_storage_api::StorageErrorKind;
 use riffdb_storage_api::control_store::{
     ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1,
     ControlDesignationAnchorV1, ControlDesignationKindV1, ControlEntryPayloadV1, ControlLogEntryV1,
-    ControlLogIdV1, ControlMemberV1, ControlReplicationPolicyV1, ControlSnapshotV1,
-    ControlStateMachineV1, ControlStorePort,
+    ControlLogIdV1, ControlMemberV1, ControlNodeIdV1, ControlReplicationPolicyV1,
+    ControlSnapshotV1, ControlStateMachineV1, ControlStorePort, ControlVoteV1,
 };
 use riffdb_storage_redb::{
     ControlDurabilityBoundary as Boundary, ControlKillPhase as Phase, ControlKillPoint,
-    RedbControlStore, RedbMaintenanceStorage,
+    RedbControlStore, RedbMaintenanceStorage, arm_control_store_create_kill, control_store_path,
 };
 use riffdb_types::{DatabaseId, LeadershipEpochV1};
 
@@ -55,8 +57,44 @@ const PLANE_CASES: [(Boundary, u32); 11] = [
     (Boundary::Purge, 1),
 ];
 
-/// Boundaries only a follower crosses, driven through the store directly.
-const STORE_CASES: [Boundary; 2] = [Boundary::Truncate, Boundary::InstallSnapshot];
+/// Boundaries driven through the store directly: those only a follower
+/// crosses, and a vote for another candidate.
+const STORE_CASES: [Boundary; 3] = [
+    Boundary::SaveVote,
+    Boundary::Truncate,
+    Boundary::InstallSnapshot,
+];
+
+/// The three crossings of store creation.
+const CREATE_PHASES: [Phase; 3] = [Phase::BeforeCommit, Phase::AfterCommit, Phase::AfterPublish];
+
+fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::BeforeCommit => "before",
+        Phase::AfterCommit => "after",
+        Phase::AfterPublish => "published",
+    }
+}
+
+fn parse_phase(name: &str) -> Phase {
+    CREATE_PHASES
+        .into_iter()
+        .find(|phase| phase_name(*phase) == name)
+        .expect("known phase")
+}
+
+/// A candidate other than this node.
+fn candidate() -> ControlNodeIdV1 {
+    ControlNodeIdV1::new(0xa).unwrap()
+}
+
+fn other_vote() -> ControlVoteV1 {
+    ControlVoteV1 {
+        term: 7,
+        node_id: candidate(),
+        committed: false,
+    }
+}
 
 fn boundary_name(boundary: Boundary) -> &'static str {
     match boundary {
@@ -68,6 +106,7 @@ fn boundary_name(boundary: Boundary) -> &'static str {
         Boundary::Apply => "apply",
         Boundary::SaveSnapshot => "save-snapshot",
         Boundary::InstallSnapshot => "install-snapshot",
+        Boundary::Create => "create",
     }
 }
 
@@ -81,6 +120,7 @@ fn parse_boundary(name: &str) -> Boundary {
         Boundary::Apply,
         Boundary::SaveSnapshot,
         Boundary::InstallSnapshot,
+        Boundary::Create,
     ]
     .into_iter()
     .find(|boundary| boundary_name(*boundary) == name)
@@ -208,7 +248,14 @@ async fn plane_child(dir: &Path, point: ControlKillPoint) {
             Err(other) => panic!("unexpected {other:?}"),
         }
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The snapshot and its purge follow the designations; the armed kill
+    // lands while waiting for them.
+    wait("the log is purged", || {
+        store
+            .log_state()
+            .is_ok_and(|state| state.last_purged.is_some())
+    })
+    .await;
     progress.record("done");
     plane.shutdown().await;
 }
@@ -226,12 +273,20 @@ fn store_child(dir: &Path, point: ControlKillPoint) {
     progress.record("prepared");
     store.arm_kill_point(point);
     match point.boundary {
+        Boundary::SaveVote => store.save_vote(&other_vote()).unwrap(),
         Boundary::Truncate => store
             .truncate_after(Some(ControlLogIdV1 { term: 1, index: 5 }))
             .unwrap(),
         _ => store.install_snapshot(&installed()).unwrap(),
     }
     progress.record("done");
+}
+
+fn create_child(dir: &Path, phase: Phase) {
+    let owner = owner(dir);
+    arm_control_store_create_kill(phase);
+    let _store = owner.create_control_store(cluster());
+    fs::write(dir.join("progress"), "done\n").unwrap();
 }
 
 fn installed() -> ControlSnapshotV1 {
@@ -253,11 +308,9 @@ fn control_crash_child() {
         return;
     };
     let mut parts = case.split(':');
+    let kind = parts.next().unwrap();
     let boundary = parse_boundary(parts.next().unwrap());
-    let phase = match parts.next().unwrap() {
-        "before" => Phase::BeforeCommit,
-        _ => Phase::AfterCommit,
-    };
+    let phase = parse_phase(parts.next().unwrap());
     let occurrence = parts.next().unwrap().parse().unwrap();
     let point = ControlKillPoint {
         boundary,
@@ -265,7 +318,9 @@ fn control_crash_child() {
         occurrence,
     };
     let dir = PathBuf::from(dir);
-    if STORE_CASES.contains(&boundary) {
+    if kind == "create" {
+        create_child(&dir, phase);
+    } else if kind == "store" {
         store_child(&dir, point);
     } else {
         tokio::runtime::Builder::new_multi_thread()
@@ -277,11 +332,7 @@ fn control_crash_child() {
     }
 }
 
-fn run_child(dir: &Path, boundary: Boundary, phase: Phase, occurrence: u32) {
-    let phase_name = match phase {
-        Phase::BeforeCommit => "before",
-        Phase::AfterCommit => "after",
-    };
+fn run_child(dir: &Path, kind: &str, boundary: Boundary, phase: Phase, occurrence: u32) {
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -291,7 +342,11 @@ fn run_child(dir: &Path, boundary: Boundary, phase: Phase, occurrence: u32) {
         ])
         .env(
             CHILD_ENV,
-            format!("{}:{phase_name}:{occurrence}", boundary_name(boundary)),
+            format!(
+                "{kind}:{}:{}:{occurrence}",
+                boundary_name(boundary),
+                phase_name(phase)
+            ),
         )
         .env(DIR_ENV, dir)
         .output()
@@ -300,7 +355,7 @@ fn run_child(dir: &Path, boundary: Boundary, phase: Phase, occurrence: u32) {
     assert_eq!(
         status.signal(),
         Some(6),
-        "{boundary:?} {phase:?} #{occurrence} must abort at the boundary, got {status:?}"
+        "{kind} {boundary:?} {phase:?} #{occurrence} must abort at the boundary, got {status:?}"
     );
 }
 
@@ -407,6 +462,12 @@ fn verify_store_recovery(dir: &Path, boundary: Boundary, phase: Phase) {
     let store = owner.open_control_store().unwrap();
     let committed = phase == Phase::AfterCommit;
     match boundary {
+        Boundary::SaveVote => {
+            // A vote for another candidate, once durable, is the vote of its
+            // term: the node can never vote for a second candidate in it.
+            let expected = committed.then(other_vote);
+            assert_eq!(store.read_vote().unwrap(), expected, "{phase:?}");
+        }
         Boundary::Truncate => {
             let last = store.log_state().unwrap().last.unwrap().index;
             assert_eq!(last, if committed { 5 } else { 9 }, "{phase:?}");
@@ -437,15 +498,53 @@ async fn a_kill_at_every_control_durability_boundary_recovers() {
         for phase in [Phase::BeforeCommit, Phase::AfterCommit] {
             let case = format!("{boundary:?} {phase:?} #{occurrence}");
             let (_guard, dir) = temp();
-            run_child(&dir, boundary, phase, occurrence);
+            run_child(&dir, "plane", boundary, phase, occurrence);
             verify_plane_recovery(&dir, &case).await;
         }
     }
     for boundary in STORE_CASES {
         for phase in [Phase::BeforeCommit, Phase::AfterCommit] {
             let (_guard, dir) = temp();
-            run_child(&dir, boundary, phase, 1);
+            run_child(&dir, "store", boundary, phase, 1);
             verify_store_recovery(&dir, boundary, phase);
         }
+    }
+    for phase in CREATE_PHASES {
+        let (_guard, dir) = temp();
+        run_child(&dir, "create", Boundary::Create, phase, 1);
+        verify_create_recovery(&dir, phase);
+    }
+}
+
+/// A kill inside creation leaves either no store, and creation succeeds
+/// again, or the complete store, which opens with its identity.
+fn verify_create_recovery(dir: &Path, phase: Phase) {
+    assert!(
+        read_progress(dir).is_empty(),
+        "{phase:?}: the child was killed"
+    );
+    let path = control_store_path(&dir.join("database.redb"));
+    let owner = owner(dir);
+    if path.exists() {
+        let store = owner
+            .open_control_store()
+            .unwrap_or_else(|error| panic!("{phase:?}: a published store must open: {error:?}"));
+        assert_eq!(store.identity().cluster_id, cluster(), "{phase:?}");
+        drop(store);
+        assert_eq!(
+            owner.create_control_store(cluster()).unwrap_err().kind(),
+            StorageErrorKind::RequestConflict,
+            "{phase:?}"
+        );
+    } else {
+        assert_ne!(phase, Phase::AfterPublish, "a published store vanished");
+        let store = owner
+            .create_control_store(cluster())
+            .unwrap_or_else(|error| {
+                panic!("{phase:?}: an abandoned creation must not block creation: {error:?}")
+            });
+        let identity = store.identity();
+        drop(store);
+        assert_eq!(owner.open_control_store().unwrap().identity(), identity);
     }
 }

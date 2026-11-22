@@ -1,8 +1,8 @@
 //! OpenRaft state machine and snapshots over the control store port.
 //!
 //! Apply runs the deterministic transition of the closed entry set and makes
-//! the new state durable before it answers the proposer. A snapshot is the
-//! whole bounded applied state.
+//! the new state durable, on the store thread, before it answers the
+//! proposer. A snapshot is the whole bounded applied state.
 
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -74,10 +74,11 @@ impl RaftSnapshotBuilder<ControlConfig> for StateMachine {
             snapshot_id: snapshot_id(state.last_applied.map(log_id_from_record)),
             state,
         };
+        let saved = snapshot.clone();
         self.shared
-            .store
-            .save_snapshot(&snapshot)
-            .map_err(io_error)?;
+            .worker
+            .call(move |store| store.save_snapshot(&saved))
+            .await?;
         to_snapshot(&snapshot)
     }
 }
@@ -107,10 +108,11 @@ impl RaftStateMachine<ControlConfig> for StateMachine {
             let record = entry_to_record(&entry)?;
             let mut state = self.shared.state();
             let outcome = state.apply(&record).map_err(io_error)?;
+            let durable = state.clone();
             self.shared
-                .store
-                .save_state_machine(&state)
-                .map_err(io_error)?;
+                .worker
+                .call(move |store| store.save_state_machine(&durable))
+                .await?;
             self.shared.applied(state);
             if let Some(responder) = responder {
                 responder.send(outcome);
@@ -133,10 +135,11 @@ impl RaftStateMachine<ControlConfig> for StateMachine {
         if snapshot.last_log_id != meta.last_log_id.as_ref().map(log_id_to_record) {
             return Err(invalid("control snapshot disagrees with its metadata"));
         }
+        let installed = snapshot.clone();
         self.shared
-            .store
-            .install_snapshot(&snapshot)
-            .map_err(io_error)?;
+            .worker
+            .call(move |store| store.install_snapshot(&installed))
+            .await?;
         self.shared.applied(snapshot.state);
         Ok(())
     }
@@ -145,9 +148,9 @@ impl RaftStateMachine<ControlConfig> for StateMachine {
         &mut self,
     ) -> Result<Option<SnapshotOf<ControlConfig, SnapshotData>>, io::Error> {
         self.shared
-            .store
-            .read_snapshot()
-            .map_err(io_error)?
+            .worker
+            .call(|store| store.read_snapshot())
+            .await?
             .as_ref()
             .map(to_snapshot)
             .transpose()

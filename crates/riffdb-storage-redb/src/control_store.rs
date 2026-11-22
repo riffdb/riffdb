@@ -47,6 +47,15 @@ const FORMAT_V1: &[u8] = b"riffdb-control-store-v1";
 /// File-name suffix appended to the configured database path.
 pub const CONTROL_STORE_SUFFIX: &str = ".control.redb";
 
+/// Suffix of the staging file a creation writes before publishing it.
+const STAGING_SUFFIX: &str = ".creating";
+
+fn staging_path(path: &Path) -> PathBuf {
+    let mut staging = path.as_os_str().to_os_string();
+    staging.push(STAGING_SUFFIX);
+    PathBuf::from(staging)
+}
+
 /// The control store path of `database_file`.
 #[must_use]
 pub fn control_store_path(database_file: &Path) -> PathBuf {
@@ -107,6 +116,8 @@ pub enum ControlDurabilityBoundary {
     SaveSnapshot,
     /// `install_snapshot`.
     InstallSnapshot,
+    /// Store creation.
+    Create,
 }
 
 /// Whether a kill lands before the commit or after it, before the return.
@@ -117,6 +128,8 @@ pub enum ControlKillPhase {
     BeforeCommit,
     /// The transaction is durable; the caller has not seen it.
     AfterCommit,
+    /// Creation only: the store is published under its final name.
+    AfterPublish,
 }
 
 /// Aborts the process at the `occurrence`-th crossing of one boundary.
@@ -131,6 +144,32 @@ pub struct ControlKillPoint {
     pub occurrence: u32,
 }
 
+/// The armed creation kill phase; creation has no store to arm yet.
+#[cfg(feature = "test-fixtures")]
+static CREATE_KILL: std::sync::Mutex<Option<ControlKillPhase>> = std::sync::Mutex::new(None);
+
+/// Arms one process kill inside the next control store creation.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn arm_control_store_create_kill(phase: ControlKillPhase) {
+    *CREATE_KILL
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(phase);
+}
+
+fn cross_create(phase: ControlKillPhase) {
+    #[cfg(feature = "test-fixtures")]
+    if *CREATE_KILL
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        == Some(phase)
+    {
+        std::process::abort();
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    let _ = phase;
+}
+
 #[derive(Debug, Default)]
 struct KillState {
     point: Option<ControlKillPoint>,
@@ -139,7 +178,8 @@ struct KillState {
 
 /// The redb control store of one database.
 pub struct RedbControlStore {
-    database: Database,
+    /// The control store's own redb engine, never the database's.
+    engine: Database,
     identity: ControlStoreIdentityV1,
     custody: Arc<RwLock<bool>>,
     kill: std::sync::Mutex<KillState>,
@@ -172,6 +212,8 @@ fn unavailable() -> StorageError {
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], StorageError> {
     let mut bytes = [0; N];
+    // ADR-0018 fixes the direct `getrandom` owners; this storage crate is not
+    // one, so it reads the kernel source directly.
     fs::File::open("/dev/urandom")
         .and_then(|mut source| source.read_exact(&mut bytes))
         .map_err(|_| unavailable())?;
@@ -198,11 +240,11 @@ fn mint_node_id() -> Result<ControlNodeIdV1, StorageError> {
 }
 
 fn get_meta<T>(
-    database: &Database,
+    engine: &Database,
     key: &str,
     decode: impl FnOnce(&[u8]) -> Result<T, ControlCodecError>,
 ) -> Result<Option<T>, StorageError> {
-    let read = database.begin_read().map_err(transaction_error)?;
+    let read = engine.begin_read().map_err(transaction_error)?;
     let table = read.open_table(META).map_err(table_error)?;
     let value = table.get(key).map_err(precommit_storage_error)?;
     value
@@ -211,7 +253,10 @@ fn get_meta<T>(
 }
 
 impl RedbControlStore {
-    /// Creates the store at `path`, minting a random node id, durably.
+    /// Creates the store at `path`, minting a random node id, durably and
+    /// atomically: the store is built and committed under a staging name in
+    /// the same directory, then renamed into place. A crash leaves either no
+    /// store, and creation may run again, or the complete store.
     pub(crate) fn create(
         path: &Path,
         cluster_id: ControlClusterIdV1,
@@ -222,32 +267,51 @@ impl RedbControlStore {
             Ok(_) => return Err(storage_error(StorageErrorKind::RequestConflict)),
             Err(_) => return Err(unavailable()),
         }
-        let database = Database::builder().create(path).map_err(database_error)?;
+        let staging = staging_path(path);
+        // Under the exclusive owner, with no store published, a staging file
+        // is an abandoned creation that never recorded a vote.
+        match fs::symlink_metadata(&staging) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(metadata) if metadata.file_type().is_file() => {
+                fs::remove_file(&staging).map_err(|_| unavailable())?;
+                crate::backup::sync_parent(path)?;
+            }
+            Ok(_) => return Err(storage_error(StorageErrorKind::CorruptData)),
+            Err(_) => return Err(unavailable()),
+        }
         let identity = ControlStoreIdentityV1 {
             node_id: mint_node_id()?,
             cluster_id,
         };
         let encoded = encode_control_identity(&identity).map_err(codec)?;
-        let mut write = database.begin_write().map_err(transaction_error)?;
-        write
-            .set_durability(Durability::Immediate)
-            .map_err(|_| invariant())?;
         {
-            let mut meta = write.open_table(META).map_err(table_error)?;
-            meta.insert(KEY_FORMAT, FORMAT_V1)
-                .map_err(precommit_storage_error)?;
-            meta.insert(KEY_IDENTITY, encoded.as_slice())
-                .map_err(precommit_storage_error)?;
-            write.open_table(LOG).map_err(table_error)?;
+            let engine = Database::builder()
+                .create(&staging)
+                .map_err(database_error)?;
+            let mut write = engine.begin_write().map_err(transaction_error)?;
+            write
+                .set_durability(Durability::Immediate)
+                .map_err(|_| invariant())?;
+            {
+                let mut meta = write.open_table(META).map_err(table_error)?;
+                meta.insert(KEY_FORMAT, FORMAT_V1)
+                    .map_err(precommit_storage_error)?;
+                meta.insert(KEY_IDENTITY, encoded.as_slice())
+                    .map_err(precommit_storage_error)?;
+                write.open_table(LOG).map_err(table_error)?;
+            }
+            cross_create(ControlKillPhase::BeforeCommit);
+            write.commit().map_err(commit_error)?;
+            cross_create(ControlKillPhase::AfterCommit);
         }
-        write.commit().map_err(commit_error)?;
+        fs::rename(&staging, path).map_err(|_| unavailable())?;
         crate::backup::sync_parent(path)?;
-        Ok(Self {
-            database,
-            identity,
-            custody: custody.share(),
-            kill: std::sync::Mutex::default(),
-        })
+        cross_create(ControlKillPhase::AfterPublish);
+        let store = Self::open(path, custody)?;
+        if store.identity != identity {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        Ok(store)
     }
 
     /// Opens the existing store at `path`; a missing store is refused.
@@ -262,15 +326,15 @@ impl RedbControlStore {
         if !metadata.file_type().is_file() {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
-        let database = Database::builder().open(path).map_err(database_error)?;
-        let format = get_meta(&database, KEY_FORMAT, |bytes| Ok(bytes.to_vec()))?;
+        let engine = Database::builder().open(path).map_err(database_error)?;
+        let format = get_meta(&engine, KEY_FORMAT, |bytes| Ok(bytes.to_vec()))?;
         if format.as_deref() != Some(FORMAT_V1) {
             return Err(storage_error(StorageErrorKind::IncompatibleFormat));
         }
-        let identity = get_meta(&database, KEY_IDENTITY, decode_control_identity)?
+        let identity = get_meta(&engine, KEY_IDENTITY, decode_control_identity)?
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
         Ok(Self {
-            database,
+            engine,
             identity,
             custody: custody.share(),
             kill: std::sync::Mutex::default(),
@@ -327,7 +391,7 @@ impl RedbControlStore {
         body: impl FnOnce(&redb::WriteTransaction) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         self.with_custody(|| {
-            let mut write = self.database.begin_write().map_err(transaction_error)?;
+            let mut write = self.engine.begin_write().map_err(transaction_error)?;
             write
                 .set_durability(Durability::Immediate)
                 .map_err(|_| invariant())?;
@@ -354,11 +418,11 @@ impl RedbControlStore {
         key: &str,
         decode: impl FnOnce(&[u8]) -> Result<T, ControlCodecError>,
     ) -> Result<Option<T>, StorageError> {
-        self.with_custody(|| get_meta(&self.database, key, decode))
+        self.with_custody(|| get_meta(&self.engine, key, decode))
     }
 
     fn last_entry(&self) -> Result<Option<ControlLogIdV1>, StorageError> {
-        let read = self.database.begin_read().map_err(transaction_error)?;
+        let read = self.engine.begin_read().map_err(transaction_error)?;
         let table = read.open_table(LOG).map_err(table_error)?;
         let last = table.last().map_err(precommit_storage_error)?;
         last.map(|(_, value)| {
@@ -388,7 +452,7 @@ impl ControlStorePort for RedbControlStore {
 
     fn log_state(&self) -> Result<ControlLogStateV1, StorageError> {
         self.with_custody(|| {
-            let last_purged = get_meta(&self.database, KEY_PURGED, decode_control_log_id)?;
+            let last_purged = get_meta(&self.engine, KEY_PURGED, decode_control_log_id)?;
             let last = self.last_entry()?.or(last_purged);
             Ok(ControlLogStateV1 { last_purged, last })
         })
@@ -396,7 +460,7 @@ impl ControlStorePort for RedbControlStore {
 
     fn read_entries(&self, start: u64, end: u64) -> Result<Vec<ControlLogEntryV1>, StorageError> {
         self.with_custody(|| {
-            let read = self.database.begin_read().map_err(transaction_error)?;
+            let read = self.engine.begin_read().map_err(transaction_error)?;
             let table = read.open_table(LOG).map_err(table_error)?;
             let mut entries = Vec::new();
             if start >= end {
@@ -446,8 +510,8 @@ impl ControlStorePort for RedbControlStore {
             };
             let mut log = write.open_table(LOG).map_err(table_error)?;
             // The log never has a hole and never keeps a stale tail: an
-            // append starts exactly after the last entry, or after the last
-            // purged one when the log is empty.
+            // append starts exactly after the last entry, after the last
+            // purged one when the log is empty, or at 0 in a new log.
             let tail = log
                 .last()
                 .map_err(precommit_storage_error)?
@@ -455,7 +519,7 @@ impl ControlStorePort for RedbControlStore {
             let expected = match (tail, purged) {
                 (Some(last), _) => last.checked_add(1),
                 (None, Some(purged)) => purged.index.checked_add(1),
-                (None, None) => encoded.first().map(|(index, _)| *index),
+                (None, None) => Some(0),
             };
             if let Some((first, _)) = encoded.first()
                 && expected != Some(*first)

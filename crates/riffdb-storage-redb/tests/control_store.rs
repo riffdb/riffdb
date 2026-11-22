@@ -148,6 +148,11 @@ fn log_snapshot_and_state_survive_reopen_and_stay_bounded() {
     let root = TestRoot::new("log");
     let owner = root.owner();
     let store = owner.create_control_store(cluster()).expect("create");
+    assert_eq!(
+        store.append(&[blank(1, 3)]).unwrap_err().kind(),
+        StorageErrorKind::InvariantViolation,
+        "an empty, never purged log starts at index 0"
+    );
     store
         .append(&(0..6).map(|index| blank(1, index)).collect::<Vec<_>>())
         .expect("append");

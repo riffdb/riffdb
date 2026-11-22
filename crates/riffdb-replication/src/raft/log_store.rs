@@ -1,9 +1,12 @@
 //! OpenRaft log and vote storage over the control store port.
 //!
-//! Every write is durable in the port before this adapter returns or invokes
-//! the flush callback (CPC-003). The vote cell is published inside
-//! `save_vote`, after the vote is durable and before the library can send the
-//! vote reply (annex 4.1).
+//! Every call runs on the store thread, in order (`worker`). Every write is
+//! durable before this adapter returns or before the flush callback reports
+//! it (CPC-003). An append is submitted without waiting: the store thread
+//! reports it through the callback once it is durable. The vote cell is
+//! published on the store thread right after the vote is durable, before
+//! `save_vote` returns and so before the library can send the vote reply
+//! (annex 4.1).
 
 use std::fmt;
 use std::io;
@@ -12,7 +15,9 @@ use std::sync::Arc;
 
 use openraft::storage::{IOFlushed, RaftLogStorage};
 use openraft::{LogState, RaftLogReader};
-use riffdb_storage_api::control_store::MAX_CONTROL_RETAINED_ENTRIES_V1;
+use riffdb_storage_api::control_store::{
+    MAX_CONTROL_BATCH_ENTRIES_V1, MAX_CONTROL_RETAINED_ENTRIES_V1,
+};
 
 use super::shared::Shared;
 use super::types::{
@@ -52,9 +57,9 @@ impl RaftLogReader<ControlConfig> for LogStore {
         while start < end && (entries.len() as u64) <= MAX_CONTROL_RETAINED_ENTRIES_V1 {
             let batch = self
                 .shared
-                .store
-                .read_entries(start, end)
-                .map_err(io_error)?;
+                .worker
+                .call(move |store| store.read_entries(start, end))
+                .await?;
             let Some(last) = batch.last() else {
                 break;
             };
@@ -69,9 +74,9 @@ impl RaftLogReader<ControlConfig> for LogStore {
     async fn read_vote(&mut self) -> Result<Option<Vote>, io::Error> {
         Ok(self
             .shared
-            .store
-            .read_vote()
-            .map_err(io_error)?
+            .worker
+            .call(|store| store.read_vote())
+            .await?
             .map(vote_from_record))
     }
 }
@@ -80,7 +85,7 @@ impl RaftLogStorage<ControlConfig> for LogStore {
     type LogReader = LogStore;
 
     async fn get_log_state(&mut self) -> Result<LogState<ControlConfig>, io::Error> {
-        let state = self.shared.store.log_state().map_err(io_error)?;
+        let state = self.shared.worker.call(|store| store.log_state()).await?;
         Ok(LogState {
             last_purged_log_id: state.last_purged.map(log_id_from_record),
             last_log_id: state.last.map(log_id_from_record),
@@ -93,24 +98,31 @@ impl RaftLogStorage<ControlConfig> for LogStore {
 
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), io::Error> {
         let record = vote_to_record(vote);
-        self.shared.store.save_vote(&record).map_err(io_error)?;
-        self.shared.vote_saved(record.term);
-        Ok(())
+        let shared = Arc::clone(&self.shared);
+        self.shared
+            .worker
+            .call(move |store| {
+                store.save_vote(&record)?;
+                shared.vote_saved(record.term);
+                Ok(())
+            })
+            .await
     }
 
     async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), io::Error> {
+        let committed = committed.as_ref().map(log_id_to_record);
         self.shared
-            .store
-            .save_committed(committed.as_ref().map(log_id_to_record))
-            .map_err(io_error)
+            .worker
+            .call(move |store| store.save_committed(committed))
+            .await
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogId>, io::Error> {
         Ok(self
             .shared
-            .store
-            .read_committed()
-            .map_err(io_error)?
+            .worker
+            .call(|store| store.read_committed())
+            .await?
             .map(log_id_from_record))
     }
 
@@ -127,25 +139,31 @@ impl RaftLogStorage<ControlConfig> for LogStore {
             .into_iter()
             .map(|entry| entry_to_record(&entry))
             .collect::<io::Result<Vec<_>>>()?;
-        for batch in records.chunks(riffdb_storage_api::control_store::MAX_CONTROL_BATCH_ENTRIES_V1)
-        {
-            self.shared.store.append(batch).map_err(io_error)?;
-        }
-        callback.io_completed(Ok(()));
-        Ok(())
+        self.shared
+            .worker
+            .submit(Box::new(move |store| {
+                let result = records
+                    .chunks(MAX_CONTROL_BATCH_ENTRIES_V1)
+                    .try_for_each(|batch| store.append(batch))
+                    .map_err(io_error);
+                callback.io_completed(result);
+            }))
+            .await
     }
 
     async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), io::Error> {
+        let last_kept = last_log_id.as_ref().map(log_id_to_record);
         self.shared
-            .store
-            .truncate_after(last_log_id.as_ref().map(log_id_to_record))
-            .map_err(io_error)
+            .worker
+            .call(move |store| store.truncate_after(last_kept))
+            .await
     }
 
     async fn purge(&mut self, log_id: LogId) -> Result<(), io::Error> {
+        let through = log_id_to_record(&log_id);
         self.shared
-            .store
-            .purge_through(log_id_to_record(&log_id))
-            .map_err(io_error)
+            .worker
+            .call(move |store| store.purge_through(through))
+            .await
     }
 }

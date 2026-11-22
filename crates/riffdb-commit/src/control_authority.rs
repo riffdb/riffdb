@@ -14,7 +14,8 @@
 //! the vote cell, read after the write is durable, proves the node has not
 //! voted past its epoch.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use riffdb_types::LeadershipEpochV1;
@@ -104,6 +105,7 @@ impl ControlVoteCell {
     /// Publishes the epoch a durable vote maps to. A vote never moves back,
     /// so a stale publication cannot lower the cell.
     pub fn publish(&self, epoch: LeadershipEpochV1) {
+        schedule_point();
         self.epoch.fetch_max(epoch.get(), Ordering::SeqCst);
     }
 
@@ -111,6 +113,11 @@ impl ControlVoteCell {
     #[must_use]
     pub fn epoch(&self) -> Option<LeadershipEpochV1> {
         LeadershipEpochV1::new(self.epoch.load(Ordering::SeqCst))
+    }
+
+    fn load(&self) -> u64 {
+        schedule_point();
+        self.epoch.load(Ordering::SeqCst)
     }
 }
 
@@ -125,64 +132,25 @@ pub enum AdmissionRefusal {
     VoteMoved,
 }
 
-/// One store the authority writer performs, in order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AuthorityStore {
-    Epoch(u64),
-    Deadline(u64),
-}
-
-/// Stores that move the cell from `current` to `(epoch, deadline)`.
-///
-/// A new epoch is published by closing first, then writing the deadline, then
-/// the epoch, so a reader that sees the same epoch before and after loading
-/// the deadline holds that epoch's deadline.
-pub(crate) fn open_plan(current: u64, epoch: u64, deadline: u64) -> Vec<AuthorityStore> {
-    if current == epoch {
-        vec![AuthorityStore::Deadline(deadline)]
-    } else {
-        vec![
-            AuthorityStore::Epoch(0),
-            AuthorityStore::Deadline(deadline),
-            AuthorityStore::Epoch(epoch),
-        ]
-    }
-}
-
-/// Stores that close the cell.
-pub(crate) const CLOSE_PLAN: [AuthorityStore; 2] =
-    [AuthorityStore::Epoch(0), AuthorityStore::Deadline(0)];
-
-/// The decision a reader takes from its three loads and the vote cell.
-pub(crate) fn decide(
-    first_epoch: u64,
-    deadline: u64,
-    second_epoch: u64,
-    vote_epoch: u64,
-    now: u64,
-) -> Result<LeadershipEpochV1, AdmissionRefusal> {
-    let Some(epoch) = LeadershipEpochV1::new(first_epoch) else {
-        return Err(AdmissionRefusal::Closed);
-    };
-    if second_epoch != first_epoch {
-        return Err(AdmissionRefusal::Closed);
-    }
-    if deadline != u64::MAX && now >= deadline {
-        return Err(AdmissionRefusal::LeaseExpired);
-    }
-    if vote_epoch != first_epoch {
-        return Err(AdmissionRefusal::VoteMoved);
-    }
-    Ok(epoch)
+/// One atomic access, a point at which the schedule test may switch threads.
+#[inline]
+fn schedule_point() {
+    #[cfg(test)]
+    tests::schedule_point();
 }
 
 /// Lock-free cell of the admitting epoch and its lease deadline.
 ///
-/// One writer, the control-plane binding, opens and closes it.
+/// The cell has exactly one writer for its whole life: the
+/// [`AuthorityWriter`] claimed once through
+/// [`AdmissionAuthorityCell::try_claim_writer`]. The claim is never released,
+/// so a restarted control plane takes a fresh cell, and two writers can never
+/// interleave their stores.
 #[derive(Debug, Default)]
 pub struct AdmissionAuthorityCell {
     epoch: AtomicU64,
     deadline: AtomicU64,
+    writer_claimed: AtomicBool,
 }
 
 impl AdmissionAuthorityCell {
@@ -192,29 +160,39 @@ impl AdmissionAuthorityCell {
         Self {
             epoch: AtomicU64::new(0),
             deadline: AtomicU64::new(0),
+            writer_claimed: AtomicBool::new(false),
         }
     }
 
-    fn store(&self, step: AuthorityStore) {
-        match step {
-            AuthorityStore::Epoch(value) => self.epoch.store(value, Ordering::SeqCst),
-            AuthorityStore::Deadline(value) => self.deadline.store(value, Ordering::SeqCst),
-        }
+    /// Claims the cell's only writer, once. Every later claim is refused.
+    #[must_use]
+    pub fn try_claim_writer(self: &Arc<Self>) -> Option<AuthorityWriter> {
+        self.writer_claimed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| AuthorityWriter {
+                cell: Arc::clone(self),
+            })
     }
 
-    /// Opens, or extends, admission at `epoch` until `deadline`.
-    pub fn open(&self, epoch: LeadershipEpochV1, deadline: AuthorityInstant) {
-        let current = self.epoch.load(Ordering::SeqCst);
-        for step in open_plan(current, epoch.get(), deadline.as_nanos()) {
-            self.store(step);
-        }
+    fn store_epoch(&self, value: u64) {
+        schedule_point();
+        self.epoch.store(value, Ordering::SeqCst);
     }
 
-    /// Closes admission.
-    pub fn close(&self) {
-        for step in CLOSE_PLAN {
-            self.store(step);
-        }
+    fn store_deadline(&self, value: u64) {
+        schedule_point();
+        self.deadline.store(value, Ordering::SeqCst);
+    }
+
+    fn load_epoch(&self) -> u64 {
+        schedule_point();
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn load_deadline(&self) -> u64 {
+        schedule_point();
+        self.deadline.load(Ordering::SeqCst)
     }
 
     /// The epoch the cell currently names, open or not yet expired.
@@ -230,16 +208,69 @@ impl AdmissionAuthorityCell {
         vote: &ControlVoteCell,
         now: AuthorityInstant,
     ) -> Result<LeadershipEpochV1, AdmissionRefusal> {
-        let first = self.epoch.load(Ordering::SeqCst);
-        let deadline = self.deadline.load(Ordering::SeqCst);
-        let second = self.epoch.load(Ordering::SeqCst);
-        let vote = vote.epoch.load(Ordering::SeqCst);
-        decide(first, deadline, second, vote, now.as_nanos())
+        let first = self.load_epoch();
+        let deadline = self.load_deadline();
+        let second = self.load_epoch();
+        let vote = vote.load();
+        let Some(epoch) = LeadershipEpochV1::new(first) else {
+            return Err(AdmissionRefusal::Closed);
+        };
+        if second != first {
+            return Err(AdmissionRefusal::Closed);
+        }
+        if deadline != AuthorityInstant::UNBOUNDED.as_nanos() && now.as_nanos() >= deadline {
+            return Err(AdmissionRefusal::LeaseExpired);
+        }
+        if vote != first {
+            return Err(AdmissionRefusal::VoteMoved);
+        }
+        Ok(epoch)
+    }
+}
+
+/// The only writer of one [`AdmissionAuthorityCell`]. It is not `Clone`, and
+/// dropping it closes the cell.
+#[derive(Debug)]
+pub struct AuthorityWriter {
+    cell: Arc<AdmissionAuthorityCell>,
+}
+
+impl AuthorityWriter {
+    /// Opens, or extends, admission at `epoch` until `deadline`.
+    ///
+    /// A new epoch is published by closing first, then writing the deadline,
+    /// then the epoch, so a reader that sees the same epoch before and after
+    /// loading the deadline holds that epoch's deadline.
+    pub fn open(&self, epoch: LeadershipEpochV1, deadline: AuthorityInstant) {
+        let cell = &self.cell;
+        // Only this writer stores, so its own load is current.
+        if cell.epoch.load(Ordering::SeqCst) != epoch.get() {
+            cell.store_epoch(0);
+            cell.store_deadline(deadline.as_nanos());
+            cell.store_epoch(epoch.get());
+        } else {
+            cell.store_deadline(deadline.as_nanos());
+        }
+    }
+
+    /// Closes admission.
+    pub fn close(&self) {
+        self.cell.store_epoch(0);
+        self.cell.store_deadline(0);
+    }
+}
+
+impl Drop for AuthorityWriter {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::sync::{Condvar, Mutex, PoisonError};
+
     use super::*;
 
     fn epoch(value: u64) -> LeadershipEpochV1 {
@@ -248,12 +279,13 @@ mod tests {
 
     #[test]
     fn admits_only_while_open_unexpired_and_vote_matches() {
-        let cell = AdmissionAuthorityCell::closed();
+        let cell = Arc::new(AdmissionAuthorityCell::closed());
+        let writer = cell.try_claim_writer().unwrap();
         let vote = ControlVoteCell::new();
         let now = AuthorityInstant::from_nanos(10);
         assert_eq!(cell.check(&vote, now), Err(AdmissionRefusal::Closed));
         vote.publish(epoch(5));
-        cell.open(epoch(5), AuthorityInstant::from_nanos(20));
+        writer.open(epoch(5), AuthorityInstant::from_nanos(20));
         assert_eq!(cell.check(&vote, now), Ok(epoch(5)));
         assert_eq!(
             cell.check(&vote, AuthorityInstant::from_nanos(20)),
@@ -263,69 +295,275 @@ mod tests {
         assert_eq!(cell.check(&vote, now), Err(AdmissionRefusal::VoteMoved));
         vote.publish(epoch(4));
         assert_eq!(vote.epoch(), Some(epoch(6)), "a vote never moves back");
-        cell.open(epoch(6), AuthorityInstant::UNBOUNDED);
+        writer.open(epoch(6), AuthorityInstant::UNBOUNDED);
         assert_eq!(
             cell.check(&vote, AuthorityInstant::from_nanos(u64::MAX - 1)),
             Ok(epoch(6))
         );
-        cell.close();
+        writer.close();
         assert_eq!(cell.check(&vote, now), Err(AdmissionRefusal::Closed));
     }
 
-    /// Every interleaving of one reader's three loads with one writer's
-    /// stores, under sequential consistency, either refuses or admits a
-    /// consistent (epoch, deadline) pair the writer published.
     #[test]
-    fn every_interleaving_admits_only_a_published_pair() {
-        const OLD: (u64, u64) = (5, 100);
-        const NEW: (u64, u64) = (6, 50);
-        type Plan = (Vec<AuthorityStore>, Vec<(u64, u64)>);
-        let plans: Vec<Plan> = vec![
-            (open_plan(OLD.0, NEW.0, NEW.1), vec![OLD, NEW]),
-            (open_plan(OLD.0, OLD.0, 200), vec![OLD, (OLD.0, 200)]),
-            (CLOSE_PLAN.to_vec(), vec![OLD]),
-        ];
-        for (plan, published) in plans {
-            let readers = 3_usize;
-            let total = plan.len() + readers;
-            let mut explored = 0;
-            // Each schedule chooses which of the `total` steps are reader loads.
-            for mask in 0_u32..(1 << total) {
-                if mask.count_ones() as usize != readers {
-                    continue;
-                }
-                explored += 1;
-                let (mut memory_epoch, mut memory_deadline) = OLD;
-                let mut loads = Vec::new();
-                let mut writes = plan.iter();
-                for step in 0..total {
-                    if mask & (1 << step) != 0 {
-                        loads.push(match loads.len() {
-                            1 => memory_deadline,
-                            _ => memory_epoch,
-                        });
-                    } else {
-                        match writes.next().unwrap() {
-                            AuthorityStore::Epoch(value) => memory_epoch = *value,
-                            AuthorityStore::Deadline(value) => memory_deadline = *value,
-                        }
-                    }
-                }
-                for now in [0, 49, 50, 99, 100, 199, 200] {
-                    for vote in [OLD.0, NEW.0] {
-                        if let Ok(admitted) = decide(loads[0], loads[1], loads[2], vote, now) {
-                            assert!(
-                                published.contains(&(admitted.get(), loads[1])),
-                                "admitted {admitted:?} with an unpublished deadline {}",
-                                loads[1]
-                            );
-                            assert!(now < loads[1], "admitted {admitted:?} past its deadline");
-                            assert_eq!(vote, admitted.get());
-                        }
-                    }
+    fn a_cell_has_one_writer_for_life_and_dropping_it_closes_the_cell() {
+        let cell = Arc::new(AdmissionAuthorityCell::closed());
+        let vote = ControlVoteCell::new();
+        vote.publish(epoch(3));
+        let writer = cell.try_claim_writer().expect("first claim");
+        assert!(cell.try_claim_writer().is_none(), "a second writer");
+        writer.open(epoch(3), AuthorityInstant::UNBOUNDED);
+        assert_eq!(
+            cell.check(&vote, AuthorityInstant::from_nanos(1)),
+            Ok(epoch(3))
+        );
+        drop(writer);
+        assert_eq!(
+            cell.check(&vote, AuthorityInstant::from_nanos(1)),
+            Err(AdmissionRefusal::Closed)
+        );
+        assert!(
+            cell.try_claim_writer().is_none(),
+            "the claim is never released"
+        );
+    }
+
+    /// Hands each atomic access of the threads under test a turn in a fixed
+    /// order, so one run executes exactly one interleaving of the real code.
+    struct Scheduler {
+        turn: Mutex<(Vec<usize>, usize)>,
+        changed: Condvar,
+    }
+
+    struct Actor {
+        scheduler: Arc<Scheduler>,
+        id: usize,
+        holding: bool,
+    }
+
+    thread_local! {
+        static ACTOR: RefCell<Option<Actor>> = const { RefCell::new(None) };
+    }
+
+    fn release(actor: &mut Actor) {
+        if actor.holding {
+            let mut turn = actor
+                .scheduler
+                .turn
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            turn.1 += 1;
+            actor.holding = false;
+            actor.scheduler.changed.notify_all();
+        }
+    }
+
+    pub(super) fn schedule_point() {
+        ACTOR.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(actor) = slot.as_mut() else {
+                return;
+            };
+            release(actor);
+            let scheduler = Arc::clone(&actor.scheduler);
+            let mut turn = scheduler
+                .turn
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while turn.0.get(turn.1) != Some(&actor.id) {
+                turn = scheduler
+                    .changed
+                    .wait(turn)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            actor.holding = true;
+        });
+    }
+
+    fn enter(scheduler: &Arc<Scheduler>, id: usize) {
+        ACTOR.with(|cell| {
+            *cell.borrow_mut() = Some(Actor {
+                scheduler: Arc::clone(scheduler),
+                id,
+                holding: false,
+            });
+        });
+    }
+
+    fn leave() {
+        ACTOR.with(|cell| {
+            if let Some(mut actor) = cell.borrow_mut().take() {
+                release(&mut actor);
+            }
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Open(u64, u64),
+        Close,
+    }
+
+    /// Every ordering of `counts[i]` accesses by actor `i`.
+    fn orders(counts: &[usize]) -> Vec<Vec<usize>> {
+        let total: usize = counts.iter().sum();
+        let mut out = Vec::new();
+        let mut current = Vec::with_capacity(total);
+        let mut left = counts.to_vec();
+        fn walk(left: &mut [usize], current: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if left.iter().all(|count| *count == 0) {
+                out.push(current.clone());
+                return;
+            }
+            for actor in 0..left.len() {
+                if left[actor] > 0 {
+                    left[actor] -= 1;
+                    current.push(actor);
+                    walk(left, current, out);
+                    current.pop();
+                    left[actor] += 1;
                 }
             }
-            assert!(explored > 0);
         }
+        walk(&mut left, &mut current, &mut out);
+        assert!(out.len() <= 50_000, "schedule space stays bounded");
+        out
+    }
+
+    const INITIAL: (u64, u64) = (5, 100);
+    const READER: usize = 0;
+    const WRITER: usize = 1;
+    const VOTER: usize = 2;
+    const READER_ACCESSES: usize = 4;
+
+    /// Runs every interleaving of one `check` at `now`, a writer performing
+    /// `steps` in order on the real cell, and (if any) one vote publication,
+    /// from a cell open at `INITIAL` with the vote at `INITIAL.0`.
+    ///
+    /// An admitted epoch must name a pair the writer published with a
+    /// deadline after `now`, and an epoch the vote cell held.
+    fn explore(steps: &[Step], vote: Option<u64>, now: u64) -> (usize, usize) {
+        let mut writer_epoch = INITIAL.0;
+        let mut published = vec![INITIAL];
+        let mut writer_accesses = 0;
+        for step in steps {
+            match *step {
+                Step::Open(epoch, deadline) => {
+                    writer_accesses += if epoch == writer_epoch { 1 } else { 3 };
+                    writer_epoch = epoch;
+                    published.push((epoch, deadline));
+                }
+                Step::Close => {
+                    writer_accesses += 2;
+                    writer_epoch = 0;
+                }
+            }
+        }
+        let counts = [
+            READER_ACCESSES,
+            writer_accesses,
+            usize::from(vote.is_some()),
+        ];
+        let schedules = orders(&counts);
+        let mut admitted = 0;
+        for order in &schedules {
+            let cell = Arc::new(AdmissionAuthorityCell::closed());
+            let writer = cell.try_claim_writer().unwrap();
+            writer.open(epoch(INITIAL.0), AuthorityInstant::from_nanos(INITIAL.1));
+            let votes = Arc::new(ControlVoteCell::new());
+            votes.publish(epoch(INITIAL.0));
+            let scheduler = Arc::new(Scheduler {
+                turn: Mutex::new((order.clone(), 0)),
+                changed: Condvar::new(),
+            });
+
+            let reader = {
+                let (cell, votes, scheduler) = (
+                    Arc::clone(&cell),
+                    Arc::clone(&votes),
+                    Arc::clone(&scheduler),
+                );
+                std::thread::spawn(move || {
+                    enter(&scheduler, READER);
+                    let result = cell.check(&votes, AuthorityInstant::from_nanos(now));
+                    leave();
+                    result
+                })
+            };
+            let writing = {
+                let (scheduler, steps) = (Arc::clone(&scheduler), steps.to_vec());
+                std::thread::spawn(move || {
+                    enter(&scheduler, WRITER);
+                    for step in steps {
+                        match step {
+                            Step::Open(value, deadline) => {
+                                writer.open(epoch(value), AuthorityInstant::from_nanos(deadline));
+                            }
+                            Step::Close => writer.close(),
+                        }
+                    }
+                    leave();
+                    // Returned, so its closing drop is outside the schedule.
+                    writer
+                })
+            };
+            let voting = vote.map(|value| {
+                let (votes, scheduler) = (Arc::clone(&votes), Arc::clone(&scheduler));
+                std::thread::spawn(move || {
+                    enter(&scheduler, VOTER);
+                    votes.publish(epoch(value));
+                    leave();
+                })
+            });
+            let result = reader.join().unwrap();
+            let writer = writing.join().unwrap();
+            if let Some(voting) = voting {
+                voting.join().unwrap();
+            }
+            drop(writer);
+
+            if let Ok(epoch) = result {
+                admitted += 1;
+                let value = epoch.get();
+                assert!(
+                    published
+                        .iter()
+                        .any(|(published, deadline)| *published == value && now < *deadline),
+                    "{steps:?} vote {vote:?} now {now}: admitted {value} with no published \
+                     unexpired deadline under order {order:?}"
+                );
+                assert!(
+                    value == INITIAL.0 || Some(value) == vote,
+                    "admitted {value}, an epoch the vote cell never held"
+                );
+            }
+        }
+        (schedules.len(), admitted)
+    }
+
+    /// The real `check`, `open`, `close` and `publish`, under every
+    /// interleaving of one reader, a writer performing two consecutive
+    /// operations, and a vote publication. All accesses are sequentially
+    /// consistent, so these interleavings are every execution.
+    #[test]
+    fn every_interleaving_of_the_real_cell_admits_only_a_published_pair() {
+        let scenarios: [(&[Step], Option<u64>); 6] = [
+            (&[Step::Open(6, 50), Step::Open(7, 300)], Some(7)),
+            (&[Step::Open(6, 50), Step::Open(7, 300)], Some(6)),
+            (&[Step::Close, Step::Open(6, 200)], Some(6)),
+            (&[Step::Open(5, 200), Step::Open(6, 50)], Some(6)),
+            (&[Step::Open(6, 50), Step::Close], Some(6)),
+            (&[Step::Open(5, 60), Step::Close], None),
+        ];
+        let mut explored = 0;
+        let mut admitted = 0;
+        for (steps, vote) in scenarios {
+            for now in [0, 55, 75, 150, 250] {
+                let (runs, admits) = explore(steps, vote, now);
+                explored += runs;
+                admitted += admits;
+            }
+        }
+        assert!(explored > 10_000, "explored {explored} interleavings");
+        assert!(admitted > 0, "some interleavings admit");
     }
 }

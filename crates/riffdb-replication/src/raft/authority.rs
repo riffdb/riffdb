@@ -5,13 +5,18 @@
 //! decision 7, computed from the send time of the newest heartbeat round a
 //! quorum acknowledged; a self-quorum leader holds an unbounded lease. Any
 //! other state, a fatal library error, or the binding stopping closes it.
+//!
+//! The task writes through the cell's only [`AuthorityWriter`], held in a
+//! slot the binding empties when it stops or is dropped. Taking the writer
+//! closes the cell, and the task never writes again once the slot is empty,
+//! however its abort races with it.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use openraft::type_config::async_runtime::WatchReceiver as _;
 use openraft::{Instant as _, RaftMetrics, ServerState, TokioInstant};
-use riffdb_commit::{AdmissionAuthorityCell, AuthorityInstant, ControlLeaseClock};
+use riffdb_commit::{AuthorityInstant, AuthorityWriter, ControlLeaseClock};
 use riffdb_storage_api::control_store::{ControlNodeIdV1, ControlStateMachineV1};
 use riffdb_types::LeadershipEpochV1;
 
@@ -67,11 +72,20 @@ pub(crate) fn authority(
     Some((epoch, AuthorityInstant::from_nanos(deadline)))
 }
 
+/// The authority cell's writer, until the binding takes it.
+pub(crate) type WriterSlot = Arc<Mutex<Option<AuthorityWriter>>>;
+
+/// Takes the writer out of `slot`, closing the cell for good.
+pub(crate) fn revoke(slot: &WriterSlot) {
+    let writer = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    drop(writer);
+}
+
 pub(crate) async fn run(
     raft: ControlRaft,
     shared: Arc<Shared>,
     me: ControlNodeIdV1,
-    cell: Arc<AdmissionAuthorityCell>,
+    slot: WriterSlot,
     clock: Arc<dyn ControlLeaseClock>,
     window: u64,
     refresh: Duration,
@@ -82,9 +96,15 @@ pub(crate) async fn run(
             let current = metrics.borrow_watched();
             authority(me, &current, &shared.state(), clock.now(), window)
         };
-        match decided {
-            Some((epoch, deadline)) => cell.open(epoch, deadline),
-            None => cell.close(),
+        {
+            let writer = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(writer) = writer.as_ref() else {
+                return;
+            };
+            match decided {
+                Some((epoch, deadline)) => writer.open(epoch, deadline),
+                None => writer.close(),
+            }
         }
         // A timeout only re-evaluates the lease; a closed watch means the
         // library stopped.
@@ -92,5 +112,5 @@ pub(crate) async fn run(
             break;
         }
     }
-    cell.close();
+    revoke(&slot);
 }

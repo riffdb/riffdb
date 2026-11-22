@@ -121,6 +121,30 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn frozen_vote() -> ControlVoteV1 {
+    ControlVoteV1 {
+        term: 9,
+        node_id: node(2),
+        committed: true,
+    }
+}
+
+fn frozen_identity() -> ControlStoreIdentityV1 {
+    ControlStoreIdentityV1 {
+        node_id: node(2),
+        cluster_id: ControlClusterIdV1::new([0x22; 16]).unwrap(),
+    }
+}
+
+fn frozen_snapshot() -> ControlSnapshotV1 {
+    let state = applied_state();
+    ControlSnapshotV1 {
+        last_log_id: state.last_applied,
+        snapshot_id: "control-1-5".to_owned(),
+        state,
+    }
+}
+
 fn vectors() -> String {
     let mut lines = Vec::new();
     for (name, value) in closed_set() {
@@ -129,38 +153,30 @@ fn vectors() -> String {
             hex(&encode_control_log_entry(&value).unwrap())
         ));
     }
-    let vote = ControlVoteV1 {
-        term: 9,
-        node_id: node(2),
-        committed: true,
-    };
     lines.push(format!(
         "vote {}",
-        hex(&encode_control_vote(&vote).unwrap())
+        hex(&encode_control_vote(&frozen_vote()).unwrap())
     ));
-    let identity = ControlStoreIdentityV1 {
-        node_id: node(2),
-        cluster_id: ControlClusterIdV1::new([0x22; 16]).unwrap(),
-    };
     lines.push(format!(
         "identity {}",
-        hex(&encode_control_identity(&identity).unwrap())
+        hex(&encode_control_identity(&frozen_identity()).unwrap())
     ));
-    let state = applied_state();
     lines.push(format!(
         "state-machine {}",
-        hex(&encode_control_state_machine(&state).unwrap())
+        hex(&encode_control_state_machine(&applied_state()).unwrap())
     ));
-    let snapshot = ControlSnapshotV1 {
-        last_log_id: state.last_applied,
-        snapshot_id: "control-1-5".to_owned(),
-        state,
-    };
     lines.push(format!(
         "snapshot {}",
-        hex(&encode_control_snapshot(&snapshot).unwrap())
+        hex(&encode_control_snapshot(&frozen_snapshot()).unwrap())
     ));
     lines.join("\n") + "\n"
+}
+
+fn unhex(encoded: &str) -> Vec<u8> {
+    (0..encoded.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&encoded[at..at + 2], 16).unwrap())
+        .collect()
 }
 
 fn applied_state() -> ControlStateMachineV1 {
@@ -182,17 +198,37 @@ fn control_records_match_their_frozen_fixtures() {
     }
     let frozen = std::fs::read_to_string(FIXTURE).expect("frozen control-plane fixture");
     assert_eq!(frozen, vectors, "a frozen control record encoding changed");
-    // Every frozen entry decodes back to exactly the closed-set value.
-    for ((name, value), line) in closed_set().into_iter().zip(frozen.lines()) {
-        let (label, encoded) = line.split_once(' ').unwrap();
+    // Every frozen record decodes back from the fixture bytes, not from a
+    // fresh encoding, to exactly its value.
+    let mut lines = frozen.lines();
+    for (name, value) in closed_set() {
+        let (label, encoded) = lines.next().unwrap().split_once(' ').unwrap();
         assert_eq!(label, format!("entry-{name}"));
-        let bytes = (0..encoded.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&encoded[at..at + 2], 16).unwrap())
-            .collect::<Vec<_>>();
+        let bytes = unhex(encoded);
         assert_eq!(bytes[0], CONTROL_RECORD_VERSION_V1);
         assert_eq!(decode_control_log_entry(&bytes).unwrap(), value);
     }
+    let mut next = |expected: &str| {
+        let (label, encoded) = lines.next().unwrap().split_once(' ').unwrap();
+        assert_eq!(label, expected);
+        let bytes = unhex(encoded);
+        assert_eq!(bytes[0], CONTROL_RECORD_VERSION_V1, "{expected}");
+        bytes
+    };
+    assert_eq!(decode_control_vote(&next("vote")).unwrap(), frozen_vote());
+    assert_eq!(
+        decode_control_identity(&next("identity")).unwrap(),
+        frozen_identity()
+    );
+    assert_eq!(
+        decode_control_state_machine(&next("state-machine")).unwrap(),
+        applied_state()
+    );
+    assert_eq!(
+        decode_control_snapshot(&next("snapshot")).unwrap(),
+        frozen_snapshot()
+    );
+    assert!(lines.next().is_none(), "no unchecked frozen vector");
 }
 
 #[test]

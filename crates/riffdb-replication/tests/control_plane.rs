@@ -224,6 +224,48 @@ async fn a_designation_takes_base_plus_its_term_and_one_term_holds_one() {
     drop(node.owner);
 }
 
+/// Dropping a plane without `shutdown` (an error path, an unwind, a cancelled
+/// owner) closes admission at once, and the cells never take a second writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_plane_closes_admission_and_its_cells_take_one_writer() {
+    let node = node();
+    ControlPlane::seed_cluster(node.store.as_ref(), init(), member()).unwrap();
+    let cells = Cells::new();
+    let plane = ControlPlane::start(node.store.clone(), config(), cells.facade())
+        .await
+        .unwrap();
+    eventually("the node leads", || plane.is_leader()).await;
+    eventually("cluster init is applied", || {
+        plane.applied().cluster_init.is_some()
+    })
+    .await;
+    assert_eq!(plane.designate(request()).await, Ok(epoch(BASE + 1)));
+    eventually("admission opens", || cells.check().is_ok()).await;
+
+    drop(plane);
+    assert_eq!(
+        cells.check(),
+        Err(AdmissionRefusal::Closed),
+        "a dropped plane admits nothing"
+    );
+    assert_eq!(
+        cells
+            .authority
+            .check(&cells.vote, AuthorityInstant::from_nanos(0)),
+        Err(AdmissionRefusal::Closed)
+    );
+
+    // The same cells never take a second writer.
+    assert_eq!(
+        ControlPlane::start(node.store.clone(), config(), cells.facade())
+            .await
+            .unwrap_err(),
+        ControlPlaneError::AuthorityClaimed,
+        "a second writer of one authority cell must be refused"
+    );
+    assert_eq!(cells.check(), Err(AdmissionRefusal::Closed));
+}
+
 #[test]
 fn seeding_refuses_a_foreign_cluster_and_an_initialised_store() {
     let node = node();

@@ -372,7 +372,10 @@ pub trait ControlStorePort: Send + Sync + 'static {
     /// Reads at most [`MAX_CONTROL_BATCH_ENTRIES_V1`] entries in
     /// `start..end`, in index order.
     fn read_entries(&self, start: u64, end: u64) -> Result<Vec<ControlLogEntryV1>, StorageError>;
-    /// Appends consecutive entries durably, replacing any at the same index.
+    /// Appends consecutive entries durably. The first must start immediately
+    /// after the last retained entry, after the last purged one when none is
+    /// retained, or at index 0 in an empty, never purged log; an overlap or a
+    /// gap is refused, so the log never has a hole or a stale tail.
     fn append(&self, entries: &[ControlLogEntryV1]) -> Result<(), StorageError>;
     /// Removes every entry after `last_kept` durably.
     fn truncate_after(&self, last_kept: Option<ControlLogIdV1>) -> Result<(), StorageError>;

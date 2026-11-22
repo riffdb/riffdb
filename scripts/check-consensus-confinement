@@ -12,9 +12,11 @@
 #      depends on an `openraft*` package is `riffdb-replication`.
 #   3. No Rust source names an `openraft` path outside
 #      `crates/riffdb-replication/src/raft/**` and the crate's own tests.
-#   4. `src/raft/**` declares no unrestricted `pub` item, `lib.rs` declares
-#      `mod raft;` privately, re-exports nothing from it, and forbids unsafe
-#      code.
+#   4. `src/raft/**` declares no unrestricted `pub` item and implements no
+#      trait for a type declared outside it (a `From<openraft::..>` impl on a
+#      facade type would publish a library type without any `pub`); `lib.rs`
+#      declares `mod raft;` privately, re-exports nothing from it, and forbids
+#      unsafe code.
 #   5. No protocol source under `proto/**` mentions OpenRaft.
 #
 # Comments and string literals are ignored, so prose may name the library.
@@ -126,7 +128,44 @@ def check_lock(root, errors)
   end
 end
 
-def check_rust(root, relative, errors)
+# Type names declared in the raft module tree, including the type
+# configuration `declare_raft_types!` declares.
+def raft_local_types(root)
+  names = []
+  directory = root.join(RAFT)
+  return names unless directory.directory?
+
+  walk(directory) do |path|
+    next unless path.extname == ".rs"
+
+    code = scrub(path.read(encoding: "UTF-8"))
+    code.scan(/\b(?:struct|enum|union|type|trait)\s+([A-Za-z_]\w*)/) { names << Regexp.last_match(1) }
+    code.scan(/declare_raft_types!\s*\(\s*(?:pub\s*(?:\([^)]*\))?\s*)?([A-Za-z_]\w*)/) do
+      names << Regexp.last_match(1)
+    end
+  end
+  names.uniq
+end
+
+# The self type of every `impl ... for <Type>` in `code`, with its line.
+def foreign_impl_targets(code)
+  targets = []
+  code.to_enum(:scan, /\bimpl\b/).each do
+    start = Regexp.last_match.begin(0)
+    header_end = code.index(/[{;]/, start) || code.length
+    header = code[start...header_end].split(/\bwhere\b/).first
+    # The last `for` that is not a higher-ranked `for<'a>` binder.
+    position = header.to_enum(:scan, /\bfor\b(?!\s*<)/).map { Regexp.last_match.end(0) }.last
+    next if position.nil?
+
+    target = header[position..].strip.sub(/\A(?:&\s*(?:'\w+\s*)?(?:mut\s+)?|dyn\s+)*/, "")
+    name = target[/\A(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)/, 1]
+    targets << [name || target, line_of(code, start)]
+  end
+  targets
+end
+
+def check_rust(root, relative, errors, local_types = [])
   raw = root.join(relative).read(encoding: "UTF-8")
   return unless raw.include?("openraft") || relative.start_with?(RAFT) || relative == "#{CRATE}/src/lib.rs"
 
@@ -142,6 +181,11 @@ def check_rust(root, relative, errors)
       offset = Regexp.last_match.begin(0)
       errors << "#{relative}:#{line_of(code, offset)}: an unrestricted `pub` in the raft module tree"
     end
+    foreign_impl_targets(code).each do |name, line|
+      next if local_types.include?(name)
+
+      errors << "#{relative}:#{line}: an impl for `#{name}`, a type declared outside the raft module tree"
+    end
   end
   return unless relative == "#{CRATE}/src/lib.rs"
 
@@ -155,6 +199,7 @@ def check_root(root)
   errors = []
   manifests = 0
   sources = 0
+  local_types = raft_local_types(root)
   walk(root) do |path|
     relative = path.relative_path_from(root).to_s
     if path.basename.to_s == "Cargo.toml"
@@ -162,7 +207,7 @@ def check_root(root)
       check_manifest(root, relative, errors)
     elsif path.extname == ".rs"
       sources += 1
-      check_rust(root, relative, errors)
+      check_rust(root, relative, errors, local_types)
     elsif path.extname == ".proto" && relative.start_with?("proto/")
       errors << "#{relative}: protocol sources must not name OpenRaft" if path.read(encoding: "UTF-8").match?(/openraft/i)
     end
@@ -203,7 +248,15 @@ def run_self_test
       pub use control_plane::ControlPlane;
     RUST
     write(root, "#{CRATE}/src/control_plane.rs", "/// Not an openraft type.\npub struct ControlPlane;\nconst NAME: &str = \"openraft\";\n")
-    write(root, "#{RAFT}mod.rs", "use openraft::Raft;\npub(crate) struct Binding;\npub(super) fn f() {}\n")
+    write(root, "#{RAFT}mod.rs", <<~RUST)
+      use openraft::Raft;
+      pub(crate) struct Binding;
+      pub(super) fn f() {}
+      openraft::declare_raft_types!(pub(crate) ControlConfig: D = u64);
+      impl openraft::storage::RaftLogStorage<ControlConfig> for Binding {}
+      impl<'a, T> std::fmt::Display for &'a Binding where T: for<'b> Fn(&'b u8) {}
+      impl Binding {}
+    RUST
     write(root, "#{CRATE_TESTS}probe.rs", "use openraft::Config;\n")
     write(root, "crates/riffdb-other/Cargo.toml", "[dependencies]\nriffdb-replication = { path = \"../riffdb-replication\" }\n")
     write(root, "proto/riffdb/control/v1/control.proto", "syntax = \"proto3\";\n")
@@ -229,6 +282,8 @@ def run_self_test
       ["crates/riffdb-commit/src/lib.rs", "use openraft::Vote;\n", "openraft is named outside"],
       ["#{CRATE}/src/control_plane.rs", "pub fn f(_: openraft::LogId) {}\n", "openraft is named outside"],
       ["#{RAFT}types.rs", "pub struct Leak;\n", "unrestricted `pub`"],
+      ["#{RAFT}types.rs", "impl From<openraft::LogId> for crate::ControlPlaneError {}\n", "an impl for `ControlPlaneError`"],
+      ["#{RAFT}types.rs", "impl<T> From<T> for riffdb_types::LeadershipEpochV1 where T: Copy {}\n", "an impl for `LeadershipEpochV1`"],
       ["#{CRATE}/src/lib.rs", "#![forbid(unsafe_code)]\npub mod raft;\n", "must declare `mod raft;` privately"],
       ["#{CRATE}/src/lib.rs", "#![forbid(unsafe_code)]\nmod raft;\npub use raft::Binding;\n", "must not re-export"],
       ["#{CRATE}/src/lib.rs", "mod raft;\n", "must forbid unsafe code"],

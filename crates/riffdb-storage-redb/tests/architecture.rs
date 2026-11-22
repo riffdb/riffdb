@@ -1268,10 +1268,6 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
                     // Checkpoint write uses SharedRedb::commit_durable (same epoch
                     // boundary as store migration helpers).
                     || name == "validated_prefix.rs"
-                    // ADR-0387 decision 11: the control store is its own redb
-                    // file, never the live database; it holds no root a
-                    // database reader selects.
-                    || name == "control_store.rs"
             })
         {
             continue;
@@ -3012,6 +3008,27 @@ fn only_commit_durable_advances_a_root_an_operational_reader_can_select() {
         ("control_store.rs", "create"),
         ("control_store.rs", "write"),
     ];
+
+    // The two control-store entries stay narrow: the file commits only its
+    // own engine and never reaches the live database's commit path.
+    let control_store = without_whitespace(&production_source(
+        crate_root().join("src").join("control_store.rs"),
+    ));
+    for live in [
+        "SharedRedb",
+        "commit_durable",
+        "RedbStore",
+        "RedbSharedPorts",
+        "RedbOperationalPorts",
+        "RedbDormantPorts",
+        "RedbWriteAccess",
+        "DerivedWriteAccess",
+    ] {
+        assert!(
+            !control_store.contains(live),
+            "control_store.rs names the live store's `{live}`"
+        );
+    }
 
     let source_root = crate_root().join("src");
     let mut found = Vec::new();

@@ -8,9 +8,10 @@ mod network;
 mod shared;
 mod state_machine;
 mod types;
+mod worker;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use openraft::type_config::async_runtime::WatchReceiver as _;
@@ -26,19 +27,26 @@ use riffdb_types::LeadershipEpochV1;
 use crate::control_plane::{
     ControlDesignationRequest, ControlMembershipView, ControlPlaneConfig, ControlPlaneError,
 };
+use authority::WriterSlot;
 use log_store::LogStore;
 use network::NoPeers;
 use shared::Shared;
 use state_machine::StateMachine;
 use types::{ControlCommand, ControlConfig, membership_to_record};
+use worker::StoreWorker;
 
 pub(crate) type ControlRaft = Raft<ControlConfig, StateMachine>;
 
+/// A running binding. However it ends, by `shutdown` or by drop (an error
+/// path, an unwind, a cancelled owner), it first takes the authority cell's
+/// writer, closing admission, and then stops the library.
 pub(crate) struct Binding {
     raft: ControlRaft,
     shared: Arc<Shared>,
     me: ControlNodeIdV1,
-    authority: tokio::task::JoinHandle<()>,
+    writer: WriterSlot,
+    authority: Option<tokio::task::JoinHandle<()>>,
+    stopped: bool,
 }
 
 fn raft_config(config: &ControlPlaneConfig) -> Result<Arc<Config>, ControlPlaneError> {
@@ -124,8 +132,14 @@ impl Binding {
             .read_vote()
             .map_err(storage)?
             .map_or(0, |vote| vote.term);
-        authority_cell.close();
-        let shared = Arc::new(Shared::new(store, vote_cell, state, vote_term));
+        // One writer per cell, for its whole life.
+        let writer = authority_cell
+            .try_claim_writer()
+            .ok_or(ControlPlaneError::AuthorityClaimed)?;
+        writer.close();
+        let writer: WriterSlot = Arc::new(Mutex::new(Some(writer)));
+        let worker = StoreWorker::spawn(store).map_err(|_| ControlPlaneError::Stopped)?;
+        let shared = Arc::new(Shared::new(worker, vote_cell, state, vote_term));
         let raft = Raft::new(
             me,
             raft_config,
@@ -143,7 +157,7 @@ impl Binding {
             raft.clone(),
             shared.clone(),
             me,
-            authority_cell,
+            writer.clone(),
             clock,
             authority::lease_window(config.lease_duration, config.max_clock_rate_error_ppm),
             config.heartbeat_interval,
@@ -152,8 +166,18 @@ impl Binding {
             raft,
             shared,
             me,
-            authority,
+            writer,
+            authority: Some(authority),
+            stopped: false,
         })
+    }
+
+    /// Closes admission for good and stops the authority task.
+    fn revoke(&self) {
+        authority::revoke(&self.writer);
+        if let Some(task) = &self.authority {
+            task.abort();
+        }
     }
 
     pub(crate) const fn node_id(&self) -> ControlNodeIdV1 {
@@ -218,8 +242,30 @@ impl Binding {
         }
     }
 
-    pub(crate) async fn shutdown(self) {
+    /// Closes admission, then stops the library.
+    pub(crate) async fn shutdown(mut self) {
+        self.revoke();
+        if let Some(task) = self.authority.take() {
+            let _ = task.await;
+        }
         let _ = self.raft.shutdown().await;
-        let _ = self.authority.await;
+        self.stopped = true;
     }
 }
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        self.revoke();
+        if !self.stopped
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let raft = self.raft.clone();
+            runtime.spawn(async move {
+                let _ = raft.shutdown().await;
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

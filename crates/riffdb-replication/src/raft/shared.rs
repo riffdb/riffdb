@@ -4,13 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use riffdb_commit::ControlVoteCell;
-use riffdb_storage_api::control_store::{ControlStateMachineV1, ControlStorePort};
+use riffdb_storage_api::control_store::ControlStateMachineV1;
 use riffdb_types::LeadershipEpochV1;
+
+use super::worker::StoreWorker;
 
 const UNKNOWN_BASE: u64 = u64::MAX;
 
 pub(crate) struct Shared {
-    pub(crate) store: Arc<dyn ControlStorePort>,
+    pub(crate) worker: StoreWorker,
     vote_cell: Arc<ControlVoteCell>,
     epoch_base: AtomicU64,
     vote_term: AtomicU64,
@@ -19,7 +21,7 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub(crate) fn new(
-        store: Arc<dyn ControlStorePort>,
+        worker: StoreWorker,
         vote_cell: Arc<ControlVoteCell>,
         state: ControlStateMachineV1,
         vote_term: u64,
@@ -28,7 +30,7 @@ impl Shared {
             .cluster_init
             .map_or(UNKNOWN_BASE, |init| init.epoch_base);
         let shared = Self {
-            store,
+            worker,
             vote_cell,
             epoch_base: AtomicU64::new(base),
             vote_term: AtomicU64::new(vote_term),
@@ -53,8 +55,8 @@ impl Shared {
         }
     }
 
-    /// Called inside `save_vote` after the vote is durable and before the
-    /// library can reply to the vote.
+    /// Called on the store thread right after the vote is durable, before
+    /// `save_vote` returns and so before the library can reply to the vote.
     pub(crate) fn vote_saved(&self, term: u64) {
         self.vote_term.fetch_max(term, Ordering::SeqCst);
         self.publish_vote();
