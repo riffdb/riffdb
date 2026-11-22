@@ -3022,23 +3022,15 @@ pub(crate) async fn execute_contextual_reaction_operation(
         }
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
-    let admit_new = match validation {
-        EventConsumerLeaseValidation::Live if observed_at < claims.expires_at() => true,
-        EventConsumerLeaseValidation::Expired if observed_at >= claims.expires_at() => false,
-        EventConsumerLeaseValidation::Live
-        | EventConsumerLeaseValidation::Expired
-        | EventConsumerLeaseValidation::NotFound
-        | EventConsumerLeaseValidation::Stale
-        | EventConsumerLeaseValidation::Denied => {
-            return Err(finish_failure(
-                &service,
-                &context,
-                &begun,
-                PublicError::authorization_denied().into(),
-            )
-            .await);
-        }
-    };
+    // Only a live lease under an unexpired token admits a new command. Any
+    // other lease state runs the reaction replay-only (ADR-0382, CTX-005): an
+    // outcome already stored under the token-bound key, for this principal
+    // and command and passing the ordinary stored-fact checks, is returned,
+    // and a reaction with no stored outcome is refused as unauthorized. A
+    // reaction whose reply was lost and whose lease then expired or was
+    // redelivered therefore resolves to its committed outcome.
+    let admit_new = matches!(validation, EventConsumerLeaseValidation::Live)
+        && observed_at < claims.expires_at();
     let authorization = begun.reauthorize(&service, &context).await?;
     ensure_consumer_authorization(
         &service,

@@ -432,12 +432,12 @@ impl TcpDropResponseProxy {
 
     /// Severs the next reply and, in the same step, starts refusing every
     /// connection, so the client's recovery call cannot reach the server.
-    fn arm_drop_next_server_reply_then_blackout(&self) {
+    pub(crate) fn arm_drop_next_server_reply_then_blackout(&self) {
         self.blackout_after_drop.store(true, Ordering::SeqCst);
         self.arm_drop.store(true, Ordering::SeqCst);
     }
 
-    fn end_blackout(&self) {
+    pub(crate) fn end_blackout(&self) {
         self.blackout.store(false, Ordering::SeqCst);
     }
 }

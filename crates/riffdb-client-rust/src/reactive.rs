@@ -28,7 +28,10 @@ const REACTION_DISPATCHES: u32 = 3;
 /// a stored outcome is replayed, and a reaction that was never admitted is
 /// executed once. Only an uncertain result is re-executed, at most
 /// [`REACTION_DISPATCHES`] dispatches in all, and the re-executions are
-/// bounded by one request deadline; anything else is returned as it is.
+/// bounded by one request deadline. A server answer to a re-execution is
+/// returned as it is; the server runs a reaction whose lease is no longer
+/// live replay-only, so a committed reaction still resolves to its outcome.
+/// Any other failure of a re-execution reports `OutcomeUnknown`.
 async fn execute_reaction_resolving_uncertainty(
     client: &mut crate::RiffDbClient,
     request: impl Fn(crate::RequestId) -> v1::ExecuteContextualReactionRequest,
@@ -51,6 +54,14 @@ async fn execute_reaction_resolving_uncertainty(
                 .await
             {
                 Err(error) if crate::status::carries_uncertainty(&error) => {}
+                // A server answer is definite: a replayed outcome, or a
+                // refusal of a reaction that has no stored outcome.
+                Err(
+                    error @ (crate::ClientError::Public(_) | crate::ClientError::Application(_)),
+                ) => return Err(error),
+                // A failure that never produced a server answer leaves the
+                // first submission's outcome unknown.
+                Err(_) => return Err(unknown()),
                 resolved => return resolved,
             }
         }

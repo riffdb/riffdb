@@ -183,8 +183,11 @@ never admitted executes once. Only an uncertain result is re-executed, at most
 three dispatches in all within one request deadline, and a reaction still
 uncertain reports `OutcomeUnknown`. Reactions are never offered to
 `RecoverOutcome`. The Go, TypeScript, and Python bindings reach this path
-through the driver host. A re-execution after the lease has expired can still
-return the exact prior outcome but never admits a new command.
+through the driver host. The server runs a reaction whose lease has expired or
+was redelivered replay-only: an outcome already stored for that reaction,
+principal, and command is returned, and a reaction with no stored outcome is
+refused as unauthorized. Another principal presenting the token receives no
+outcome.
 
 The lost submission usually leaves a closed connection behind. A recovery call
 that this connection refuses locally never reached a server, so the client
