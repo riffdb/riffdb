@@ -92,7 +92,11 @@ A later commit marks this page superseded by `SPEC.md`.
   of an epoch lower than its persisted vote, but MAY drain frames durably
   received before that vote, and a designee MUST drain them, including a
   prepared cutover its report ranked, before its designation entry is
-  appended; it MUST acknowledge a durable frame only
+  appended; a prepared cutover C MUST be committed only by a designee in its
+  drain, or, by a member whose vote maps above the marker's epoch, only as a
+  frame streamed by a later designee; a primary MUST gain the
+  prepared-cutover rank only under the report lock while its vote maps to its
+  epoch; it MUST acknowledge a durable frame only
   under the lock under which frontier reports read the vote and the durable
   received frontier, with the vote published before the vote reply; a
   primary's own report MUST read its durable head under the same lock; a
@@ -212,8 +216,10 @@ with
   with the typed `history_pruned` outcome. A stream or acknowledgement carrying
   a stale epoch or foreign incarnation MUST be refused with a typed outcome.
   Under an ADR-0387 control plane the leadership epoch is the epoch base plus
-  the Raft term of the designation entry's own log id, and a member MUST
-  NOT apply or acknowledge a frame of an epoch lower than its persisted vote.
+  the Raft term of the designation entry's own log id, and a member MUST NOT
+  apply a frame of an epoch lower than its persisted vote that it received
+  after that vote, nor acknowledge any frame of such an epoch; frames durably
+  received before the vote MAY be drained (ADR-0387 decision 6a).
   The replication permission MUST be administrative and MUST NOT be bindable to
   an application role. The emitter MUST read only published durable snapshots
   and MUST NOT hold the exclusive write gate.
@@ -332,8 +338,9 @@ Each clause binds the ADR-0387 decision it names.
 
 The vote cell is published inside the control store's `save_vote`, after the
 vote is durable and before OpenRaft can send the vote reply. The applier checks
-the cell before it starts applying a frame and refuses a frame whose epoch is
-below the epoch the vote maps to. After the frame is durable it takes the
+the cell before it starts applying a frame and refuses a newly received frame
+whose epoch is below the epoch the vote maps to; frames durably received
+before the vote may drain (4.2). After the frame is durable it takes the
 report lock, reads the cell, and sends the acknowledgement only if the vote
 still maps to the frame's epoch. The report handler takes the same lock and
 reads the vote and the durable received frontier, which includes every frame
@@ -375,7 +382,11 @@ rank (attempt, C hash), set by a member holding a prepared-cutover marker
 whose predecessor P is its durable head, and by a primary whose cutover is
 `Proposed` or `Activating` with its tail at P; the marker is written and read
 under the 4.1 report lock with the vote still at the marker's epoch, so it is
-part of the frozen frontier. The rank is compared only between reports whose
+part of the frozen frontier. A primary enters `Proposed` or `Activating`, and
+so gains the rank, only under the report lock while its vote maps to its
+epoch. Only a designee commits C, in its drain; a member whose vote maps above
+the marker's epoch commits C only as a frame streamed by a later designee. So
+no member's report moves from (e, P, prepared) to (e, P + 1) after it votes. The rank is compared only between reports whose
 epoch, sequence and history hash are all equal: prepared for attempt n ranks
 above unprepared and above any lower attempt, and equal attempts with
 different C hashes fail closed. Since (epoch, sequence) is compared first, no

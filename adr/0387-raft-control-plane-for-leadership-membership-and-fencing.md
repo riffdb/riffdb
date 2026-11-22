@@ -187,11 +187,11 @@ annex sections 4 and 5 are normative parts of this record.
 14. **Migration.** Offline, after ADR-0384 (accepted first) and its decision 18:
     `cluster init`, bootstrap, `member add`; `voters` is refused with a remedy.
 15. **Supersession and SPEC.** Supersedes ADR-0358 and ADR-0366; amends ADR-0337
-    (decision 1 kept), ADR-0353 decision 3, ADR-0374 decision 5, ADR-0375
-    decision 6, ADR-0376's retirement gating, ADR-0178 option 2 and ADR-0093
-    section 8. The acceptance commit follows the annex's mechanics, retiring
-    OBL-0337-2 and OBL-0337-3 and applying section 2 to SPEC verbatim. ADR-0380
-    builds on this record without amending it (annex 4.10).
+    (decision 1 kept, 2 and 3 replaced), ADR-0353 decision 3, ADR-0374 decision
+    5, ADR-0375 decision 6 (removed), ADR-0376's retirement gating, ADR-0178
+    option 2 and ADR-0093 section 8. The acceptance commit follows the annex's
+    mechanics, retiring OBL-0337-2 and OBL-0337-3 and applying section 2 to
+    SPEC verbatim. ADR-0380 builds on this record without amending it (4.10).
 
 ## Options considered
 
