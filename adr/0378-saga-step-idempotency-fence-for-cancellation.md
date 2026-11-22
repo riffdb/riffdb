@@ -44,6 +44,10 @@ obligations:
     description: A principal id in the saga namespace is refused at capability creation (gRPC and CLI; MCP exposes no capability creation) and a stored capability named in it never authenticates.
     package: WP-951
     proof: saga_namespace_principal_is_refused_at_capability_creation_and_authentication
+  - id: saga-namespace-stdio-mcp-refused
+    description: A stored capability whose principal is in the saga namespace never authenticates over stdio MCP.
+    package: WP-951
+    proof: stdio_mcp_never_authenticates_a_stored_saga_namespace_capability
   - id: unfenced-saga-identity-refused
     description: A commit whose idempotency identity names a saga delegated actor and carries no fence is refused inside the storage transaction as an integrity failure.
     package: WP-951
@@ -102,7 +106,7 @@ Code facts read at `04e26dd34`, before this record was built, none executed; lin
 - Deterministic-failure terminalisation is fenced (`7a8b9a34f`): a superseded attempt records nothing, and the re-drive computes the failure itself.
 - **Maintainer answers given for design A that are moot:** the new public error kind and proposed `OUT-005`; the automatic reader floor; voiding orphaned `Pending` admissions; worker completion of a voided cancel.
 - **Out of scope:** any durable or wire change; fencing ordinary commands; dropping compensating invocations; changing when cancel, claim, or resume advance the token; removing the legacy `Pending` admission path.
-- **Verified by the built tests rather than by reading:** the gate is held from the fence check to staging; a later write access reads an applied but unacknowledged group and saga write; a rejected attempt leaves no trace. Not covered by a test: a stdio-MCP negative for the reserved namespace.
+- **Verified by the built tests rather than by reading:** the gate is held from the fence check to staging; a later write access reads an applied but unacknowledged group and saga write; a rejected attempt leaves no trace.
 - The cancel rebinding of decision 9 is what lets a saga whose own capability was revoked or expired terminate through one cancel by a no-wider capability; the `blocked-saga-terminates` proof relies on it.
 
 ## Standing design tests
@@ -114,7 +118,7 @@ Code facts read at `04e26dd34`, before this record was built, none executed; lin
 
 - `tests/storage_recovery/v3_saga_step_fence.rs`: fence rejection on the commit lane and the execution-failure lane, re-drive, unfenced identity, both drop orders, the unacknowledged-group and unacknowledged-saga-write cases, drop losing to resume, a retryable failed drop, and process-level crashes around the drop in both commit profiles.
 - `tests/service/saga_authority_boundary.rs`: cancel dropping a blocked forward step with a late submission, commit-before-drop compensation, and resume racing cancel, at the public service boundary with explicit barriers; cancel rebinding to a no-wider canceller, a narrower canceller, a wider canceller leaving authority unchanged, and a canceller that cannot compensate.
-- `tests/service/saga_namespace_boundary.rs`: creation refusal on gRPC and CLI and the stored capability that never authenticates. MCP exposes no capability creation; there is no stdio-MCP negative.
+- `tests/service/saga_namespace_boundary.rs`: creation refusal on gRPC and CLI and the stored capability that never authenticates. MCP exposes no capability creation; a stored capability in the namespace is also refused over stdio MCP.
 - `tests/service/multi_version_coexistence.rs`: the blocked saga that terminates and unblocks `retire-before`.
 - `crates/riffdb-server/src/saga_worker_tests.rs`: the coordinator schedule for a superseded executor's step and the claimant's re-drive, and cancel dropping without reading the outcome.
 - `./scripts/check-adr-obligations`, `./scripts/check-requirement-coverage`.
