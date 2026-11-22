@@ -66,12 +66,18 @@ const STORE_CASES: [Boundary; 3] = [
 ];
 
 /// The three crossings of store creation.
-const CREATE_PHASES: [Phase; 3] = [Phase::BeforeCommit, Phase::AfterCommit, Phase::AfterPublish];
+const CREATE_PHASES: [Phase; 4] = [
+    Phase::BeforeCommit,
+    Phase::AfterCommit,
+    Phase::AfterLink,
+    Phase::AfterPublish,
+];
 
 fn phase_name(phase: Phase) -> &'static str {
     match phase {
         Phase::BeforeCommit => "before",
         Phase::AfterCommit => "after",
+        Phase::AfterLink => "linked",
         Phase::AfterPublish => "published",
     }
 }
@@ -537,6 +543,12 @@ fn verify_create_recovery(dir: &Path, phase: Phase) {
             .unwrap_or_else(|error| panic!("{phase:?}: a published store must open: {error:?}"));
         assert_eq!(store.identity().cluster_id, cluster(), "{phase:?}");
         drop(store);
+        let mut staging = path.clone().into_os_string();
+        staging.push(".creating");
+        assert!(
+            !PathBuf::from(staging).exists(),
+            "{phase:?}: opening removes a creation's leftover staging link"
+        );
         assert_eq!(
             owner
                 .create_control_store(node_entropy(), cluster())
@@ -546,7 +558,10 @@ fn verify_create_recovery(dir: &Path, phase: Phase) {
             "{phase:?}"
         );
     } else {
-        assert_ne!(phase, Phase::AfterPublish, "a published store vanished");
+        assert!(
+            !matches!(phase, Phase::AfterLink | Phase::AfterPublish),
+            "{phase:?}: a published store vanished"
+        );
         let store = owner
             .create_control_store(node_entropy(), cluster())
             .unwrap_or_else(|error| {

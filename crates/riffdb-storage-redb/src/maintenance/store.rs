@@ -544,13 +544,15 @@ impl RedbMaintenanceStorage {
     /// Creates this database's control store under the exclusive owner, with
     /// the node id `node_entropy` denotes (ADR-0387 decision 11). The caller
     /// samples the entropy; all-zero entropy and an existing store are
-    /// refused.
+    /// refused. Creations and opens through one owner are serialized, so
+    /// concurrent callers cannot interleave their file steps.
     pub fn create_control_store(
         &self,
         node_entropy: riffdb_storage_api::control_store::ControlNodeEntropyV1,
         cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
     ) -> Result<crate::RedbControlStore, StorageError> {
         self.verify_path_ownership()?;
+        let _files = self.control_custody.lock_files();
         crate::RedbControlStore::create(
             &crate::control_store_path(&self.database_file),
             node_entropy,
@@ -563,6 +565,7 @@ impl RedbMaintenanceStorage {
     /// owner. Every operation on it is refused once this owner is released.
     pub fn open_control_store(&self) -> Result<crate::RedbControlStore, StorageError> {
         self.verify_path_ownership()?;
+        let _files = self.control_custody.lock_files();
         crate::RedbControlStore::open(
             &crate::control_store_path(&self.database_file),
             &self.control_custody,

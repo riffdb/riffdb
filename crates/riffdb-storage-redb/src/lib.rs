@@ -65,12 +65,12 @@ mod command_prefix;
 mod command_segment_preparation;
 mod compaction;
 mod control_store;
-#[cfg(feature = "test-fixtures")]
-pub use control_store::arm_control_store_create_kill;
 pub use control_store::{
     CONTROL_STORE_SUFFIX, ControlDurabilityBoundary, ControlKillPhase, ControlKillPoint,
     RedbControlStore, control_store_path,
 };
+#[cfg(feature = "test-fixtures")]
+pub use control_store::{arm_control_store_create_kill, arm_control_store_create_race};
 mod composite_view;
 mod consumer;
 mod consumer_ports;

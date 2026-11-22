@@ -70,13 +70,23 @@ pub fn control_store_path(database_file: &Path) -> PathBuf {
 #[derive(Debug)]
 pub(crate) struct ControlStoreCustody {
     live: Arc<RwLock<bool>>,
+    /// Serializes creating and opening the store's files (review N3).
+    files: std::sync::Mutex<()>,
 }
 
 impl ControlStoreCustody {
     pub(crate) fn new() -> Self {
         Self {
             live: Arc::new(RwLock::new(true)),
+            files: std::sync::Mutex::new(()),
         }
+    }
+
+    /// Holds the creation lock while a store file is created or opened.
+    pub(crate) fn lock_files(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.files
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn share(&self) -> Arc<RwLock<bool>> {
@@ -127,6 +137,9 @@ pub enum ControlKillPhase {
     BeforeCommit,
     /// The transaction is durable; the caller has not seen it.
     AfterCommit,
+    /// Creation only: the store is linked under its final name and the
+    /// staging name both.
+    AfterLink,
     /// Creation only: the store is published under its final name.
     AfterPublish,
 }
@@ -154,6 +167,22 @@ pub fn arm_control_store_create_kill(phase: ControlKillPhase) {
     *CREATE_KILL
         .lock()
         .unwrap_or_else(|poison| poison.into_inner()) = Some(phase);
+}
+
+/// Entropy for a rival creation the next creation runs at its race window.
+#[cfg(feature = "test-fixtures")]
+static CREATE_RACE: std::sync::Mutex<Option<ControlNodeEntropyV1>> = std::sync::Mutex::new(None);
+
+/// Arms a rival creation: the next creation, between finding no store and
+/// publishing its own, first creates and publishes a store with `entropy`
+/// (review N3). Within one process the owner's lock already serializes
+/// creations; this drives the publish step's own refusal to replace a store.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn arm_control_store_create_race(entropy: ControlNodeEntropyV1) {
+    *CREATE_RACE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(entropy);
 }
 
 fn cross_create(phase: ControlKillPhase) {
@@ -224,10 +253,11 @@ fn get_meta<T>(
 
 impl RedbControlStore {
     /// Creates the store at `path` with the node id `node_entropy` denotes,
-    /// durably and
-    /// atomically: the store is built and committed under a staging name in
-    /// the same directory, then renamed into place. A crash leaves either no
-    /// store, and creation may run again, or the complete store.
+    /// durably and atomically: the store is built and committed under a
+    /// staging name in the same directory, then hard-linked into place, which
+    /// never replaces an existing store. A crash leaves either no store, and
+    /// creation may run again, or the complete store. The caller holds the
+    /// owner's creation lock.
     pub(crate) fn create(
         path: &Path,
         node_entropy: ControlNodeEntropyV1,
@@ -242,6 +272,16 @@ impl RedbControlStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Ok(_) => return Err(storage_error(StorageErrorKind::RequestConflict)),
             Err(_) => return Err(unavailable()),
+        }
+        #[cfg(feature = "test-fixtures")]
+        {
+            let rival = CREATE_RACE
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
+            if let Some(rival) = rival {
+                drop(Self::create(path, rival, cluster_id, custody)?);
+            }
         }
         let staging = staging_path(path);
         // Under the exclusive owner, with no store published, a staging file
@@ -280,7 +320,19 @@ impl RedbControlStore {
             write.commit().map_err(commit_error)?;
             cross_create(ControlKillPhase::AfterCommit);
         }
-        fs::rename(&staging, path).map_err(|_| unavailable())?;
+        // Publish without replacing (review N3): a hard link fails if a store
+        // appeared at `path` since the check, where a rename would silently
+        // replace it and strand its owner on an unlinked file.
+        if let Err(error) = fs::hard_link(&staging, path) {
+            let _ = fs::remove_file(&staging);
+            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                storage_error(StorageErrorKind::RequestConflict)
+            } else {
+                unavailable()
+            });
+        }
+        cross_create(ControlKillPhase::AfterLink);
+        fs::remove_file(&staging).map_err(|_| unavailable())?;
         crate::backup::sync_parent(path)?;
         cross_create(ControlKillPhase::AfterPublish);
         let store = Self::open(path, custody)?;
@@ -301,6 +353,19 @@ impl RedbControlStore {
         })?;
         if !metadata.file_type().is_file() {
             return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        // With the store published and the owner's creation lock held, a
+        // staging file is left by a creation that stopped after linking the
+        // store or after losing the race to publish; neither holds a vote.
+        let staging = staging_path(path);
+        match fs::symlink_metadata(&staging) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(staged) if staged.file_type().is_file() => {
+                fs::remove_file(&staging).map_err(|_| unavailable())?;
+                crate::backup::sync_parent(path)?;
+            }
+            Ok(_) => return Err(storage_error(StorageErrorKind::CorruptData)),
+            Err(_) => return Err(unavailable()),
         }
         let engine = Database::builder().open(path).map_err(database_error)?;
         let format = get_meta(&engine, KEY_FORMAT, |bytes| Ok(bytes.to_vec()))?;

@@ -317,6 +317,8 @@ async fn timings_outside_decision_seven_are_refused() {
 struct Failing {
     inner: Arc<RedbControlStore>,
     fail: AtomicBool,
+    /// Panics inside `append` instead of returning an error.
+    panic_on_append: AtomicBool,
 }
 
 impl Failing {
@@ -350,6 +352,10 @@ impl ControlStorePort for Failing {
         self.inner.read_entries(start, end)
     }
     fn append(&self, entries: &[ControlLogEntryV1]) -> Result<(), StorageError> {
+        assert!(
+            !self.panic_on_append.load(Ordering::SeqCst),
+            "injected control store panic"
+        );
         self.check()?;
         self.inner.append(entries)
     }
@@ -396,6 +402,7 @@ async fn a_control_store_failure_closes_admission_without_aborting() {
     let failing = Arc::new(Failing {
         inner: node.store.clone(),
         fail: AtomicBool::new(false),
+        panic_on_append: AtomicBool::new(false),
     });
     let cells = Cells::new();
     let plane = ControlPlane::start(failing.clone(), config(), cells.facade())
@@ -423,6 +430,44 @@ async fn a_control_store_failure_closes_admission_without_aborting() {
             .check(&cells.vote, AuthorityInstant::from_nanos(0)),
         Err(AdmissionRefusal::Closed)
     );
+    plane.shutdown().await;
+}
+
+/// A control store that panics mid-append (review N1) fails closed: the
+/// write errors instead of hanging, and admission closes. A lost flush
+/// report would leave the core waiting on that append forever with the cell
+/// open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_panic_in_append_fails_the_write_and_closes_admission() {
+    let node = node();
+    ControlPlane::seed_cluster(node.store.as_ref(), init(), member()).unwrap();
+    let failing = Arc::new(Failing {
+        inner: node.store.clone(),
+        fail: AtomicBool::new(false),
+        panic_on_append: AtomicBool::new(false),
+    });
+    let cells = Cells::new();
+    let plane = ControlPlane::start(failing.clone(), config(), cells.facade())
+        .await
+        .unwrap();
+    eventually("the node leads", || plane.is_leader()).await;
+    eventually("cluster init is applied", || {
+        plane.applied().cluster_init.is_some()
+    })
+    .await;
+    assert_eq!(plane.designate(request()).await, Ok(epoch(BASE + 1)));
+    eventually("admission opens", || cells.check().is_ok()).await;
+
+    failing.panic_on_append.store(true, Ordering::SeqCst);
+    let write = tokio::time::timeout(Duration::from_secs(3), plane.designate(request())).await;
+    assert!(
+        matches!(write, Ok(Err(_))),
+        "the write must fail, not hang: {write:?}"
+    );
+    eventually("admission closes", || {
+        cells.check() == Err(AdmissionRefusal::Closed)
+    })
+    .await;
     plane.shutdown().await;
 }
 

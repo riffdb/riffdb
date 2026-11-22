@@ -38256,14 +38256,15 @@ work_packages:
     status: complete
     completed_at: '2026-11-22'
     requirements_satisfied: [REP-001, CPC-001, CPC-002, CPC-003]
-    evidence: ./scripts/acceptance --wp WP-981 and the plan's 28-crate nextest set (17 of 19 steps pass; nextest runs 7175 tests and 7174 pass, the failure being zero_downtime_evolution, which needs the TypeScript runtime npm install, and check-generated fails only its Node 26 query-client step);
+    evidence: ./scripts/acceptance --wp WP-981 and the plan's 28-crate nextest set (17 of 19 steps pass; nextest runs 7178 tests and 7177 pass, the failure being zero_downtime_evolution, which needs the TypeScript runtime npm install, and check-generated fails only its Node 26 query-client step);
       ./scripts/check-consensus-confinement and --self-test. CPC-002 is tagged in
       crates/riffdb-storage-api/tests/control_store.rs and
       crates/riffdb-replication/tests/control_plane.rs; CPC-003 in
       crates/riffdb-storage-redb/tests/control_store.rs, the backup test in
       crates/riffdb-storage-redb/tests/maintenance.rs and the kill matrix in
-      crates/riffdb-replication/tests/control_store_crash.rs (31 kills over every control
-      durability boundary, store creation and a vote for another candidate); CPC-001 in
+      crates/riffdb-replication/tests/control_store_crash.rs (32 kills over every control
+      durability boundary, the four store-creation steps and a vote for another candidate),
+      and crates/riffdb-storage-redb/tests/control_store_create_race.rs; CPC-001 in
       scripts/check-consensus-confinement and crates/riffdb-replication/tests/control_plane.rs.
     decision: The facade, closed control log, redb control store and confinement check
       exist and pass; nothing in a production path constructs a control plane yet.
@@ -38279,10 +38280,14 @@ work_packages:
       `.riffreplication` sibling convention, with tables `riffdb_control_meta_v1` and
       `riffdb_control_log_v1`; every write uses redb immediate durability and the file is
       never inside the backup root, so a named backup cannot carry it.
-    - Creation is atomic. The store is built and committed under `<store>.creating` in the
-      same directory, renamed into place and the directory synced, then reopened; an
-      abandoned staging file, only ever a creation that recorded no vote, is removed if it is
-      a regular file and refused otherwise, and open never reads the staging name.
+    - Creation is atomic and never replaces a store. The store is built and committed under
+      `<store>.creating` in the same directory, published with a hard link, which fails if a
+      store appeared since the absence check (RequestConflict), then the staging name is
+      removed and the directory synced, then the store is reopened. The owner serializes
+      every create and open of the store files under one lock, so concurrent callers cannot
+      interleave their file steps. A staging file is only ever a creation that recorded no
+      vote; it is removed if it is a regular file and refused otherwise, by a creation that
+      finds no store or by an open that finds one, and open never reads it as a store.
     - For U7, `RedbMaintenanceStorage` (the exclusive `<backup_root>/.maintenance/owner.lock`
       holder) is the only constructor of the control store, through
       `create_control_store` and `open_control_store`; every store operation re-checks a
@@ -38300,12 +38305,18 @@ work_packages:
       `AuthorityClaimed`. Dropping a control plane, like shutdown, takes the writer first,
       closing admission, then aborts the authority task and stops OpenRaft.
     - One `riffdb-control-store` OS thread owns the store and serves a bounded FIFO of 64
-      calls, so a commit never stalls the consensus core. The queue is a Tokio bounded mpsc
-      read with blocking_recv rather than std sync_channel, because a full sync_channel blocks
-      the submitting runtime worker, while the mpsc makes the task wait. An append is queued
-      and reported through the library's flush callback once durable; every other call waits
-      for its reply. The vote cell is published on that thread right after the vote is
-      durable, before save_vote returns.
+      calls, so the consensus core does not wait on a log append, nor on saving the commit
+      index behind one. The queue is a Tokio bounded mpsc read with blocking_recv rather
+      than std sync_channel, because a full sync_channel blocks the submitting runtime
+      worker, while the mpsc makes the task wait. An append and save_committed are queued
+      without waiting, the append reported through the library's flush callback once
+      durable, held in a guard that reports a failure if the job is dropped unrun (a store
+      panic), since the library's callback has no Drop; every other call (vote, truncate,
+      purge, reads, apply, snapshots) waits for its reply and still holds the core for its
+      own commit. Failure is sticky, so once any job fails or the thread ends, later jobs are
+      dropped unrun and every later call errors, which the library treats as fatal. The vote
+      cell is published on that thread right after the vote is durable, before save_vote
+      returns.
     - Seeding follows amendment 1 (U1) with a committed vote of term 0 and entries (0,0)
       Membership and (0,1) ClusterInit, so the first leader is term 1 at epoch base + 1.
     - A self-quorum leader holds an unbounded lease; otherwise the deadline is the last
@@ -38318,7 +38329,8 @@ work_packages:
       operations and a vote publication (a test-only schedule point per atomic access); a
       store-order mutation of open fails it.
     - The confinement check also refuses, inside src/raft, any trait impl whose self type is
-      declared outside that tree.
+      declared outside that tree; only a struct, enum, union or trait declared there, or the
+      `declare_raft_types!` configuration, counts as declared, never a type alias.
     - Reviewed frozen inventories, riffdb-replication as a production Tokio owner (rt, sync,
       time, and rt-multi-thread through openraft-rt-tokio), the `riffdb.control.v1` protobuf
       package, and control_store.rs `create` and `write` as commits of a separate redb
@@ -38332,16 +38344,18 @@ work_packages:
       package touches is current. The lease clock is process-monotonic rather than
       CLOCK_BOOTTIME, and the close latch before a transfer or a vote is WP-983's. There is
       no transport, so the plane is one voter (WP-982). No production caller creates a
-      control store yet, so no production entropy is sampled (WP-983).
+      control store yet, so no production entropy is sampled (WP-984).
     follow_ups:
     - WP-982 owns the full slow-store lease probe once a transport exists, a follower whose
       appends lag by three heartbeat intervals while the leader's cell stays open, and the
-      Raft-level refusal of a second candidate's vote in one term; this package proves only
-      that a slow append leaves the core serving other messages, and that a durable vote for
+      Raft-level refusal of a second candidate's vote in one term (both now WP-982
+      deliverables); this package proves only that held appends, one and then a second
+      behind a commit, leave the core serving other messages, and that a durable vote for
       another candidate survives a kill.
-    - WP-983 wires the production caller of `create_control_store` in riffdb-server, which
-      samples the node entropy (and the cluster id for `cluster init`) through its existing
-      reviewed getrandom ownership and passes them in; the storage crate never samples.
+    - WP-984 wires the production caller of `create_control_store` in riffdb-server, which
+      samples the node entropy and the cluster id for `cluster init` through its existing
+      reviewed getrandom ownership and passes them in (a WP-984 deliverable); the storage
+      crate never samples.
 
 - id: WP-982
   name: Authenticated control-plane transport and frontier report RPC
@@ -38369,6 +38383,8 @@ work_packages:
   - Bounded request sizes, concurrency and timeouts for every control RPC and the frontier report.
   - "The frontier report message carries, from its first revision, the optional prepared-cutover rank (attempt, C hash) of ADR-0387 annex 4.2, with generated fixtures for a report with and without it."
   - "The binding implements `RaftNetworkV2::pre_vote` and `RaftNetworkV2::transfer_leader` itself rather than use OpenRaft's defaults, whose `pre_vote` grants unconditionally and whose `transfer_leader` reports Unreachable (WP-980 closure, finding (d)), with a test that a pre-vote is refused while the voter's leader lease is live and that a transfer reaches its target."
+  - The slow-store lease probe deferred by WP-981, over the transport, a follower whose control-store appends lag by three heartbeat intervals while the leader's authority cell stays open and its lease is not lost; the run includes a snapshot purge and a vote, so the store calls that still hold the core inline are measured.
+  - A Raft-level test deferred by WP-981 that a node which has voted for one candidate in a term refuses a second candidate's vote request in that term, across a restart.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-982
   - ./scripts/check-generated
@@ -38491,6 +38507,7 @@ work_packages:
   - Configuration refusing `voters`, automatic failover without a control plane and quorum acknowledgement, and an out-of-range clock bound; Helm values for the control plane.
   - "Handbook: follower administration, configuration and a cluster page reachable from `docs/SUMMARY.md`; `docs/VISION.md`'s replication sentence; the release-note entry."
   - "The binding enforces decision 8's learner-first order itself, because OpenRaft's `append_membership` accepts a never-learner voter in a joint configuration (WP-980 closure, finding (c)), with a test that adding a voter not first staged as a learner is refused with a typed outcome."
+  - riffdb-server samples `ControlNodeEntropyV1` and `ControlClusterIdV1` through its ADR-0018 getrandom ownership for `create_control_store` and cluster init, with a test that two creations record distinct node ids.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-984
   - ./scripts/handbook check

@@ -139,7 +139,8 @@ def raft_local_types(root)
     next unless path.extname == ".rs"
 
     code = scrub(path.read(encoding: "UTF-8"))
-    code.scan(/\b(?:struct|enum|union|type|trait)\s+([A-Za-z_]\w*)/) { names << Regexp.last_match(1) }
+    # Never `type`: an alias declares no type and could name a foreign one.
+    code.scan(/\b(?:struct|enum|union|trait)\s+([A-Za-z_]\w*)/) { names << Regexp.last_match(1) }
     code.scan(/declare_raft_types!\s*\(\s*(?:pub\s*(?:\([^)]*\))?\s*)?([A-Za-z_]\w*)/) do
       names << Regexp.last_match(1)
     end
@@ -284,6 +285,8 @@ def run_self_test
       ["#{RAFT}types.rs", "pub struct Leak;\n", "unrestricted `pub`"],
       ["#{RAFT}types.rs", "impl From<openraft::LogId> for crate::ControlPlaneError {}\n", "an impl for `ControlPlaneError`"],
       ["#{RAFT}types.rs", "impl<T> From<T> for riffdb_types::LeadershipEpochV1 where T: Copy {}\n", "an impl for `LeadershipEpochV1`"],
+      # A type alias declares no type: it must not launder a foreign target.
+      ["#{RAFT}types.rs", "pub(crate) type E = crate::ControlPlaneError;\nimpl From<openraft::LogId> for E {}\n", "an impl for `E`"],
       ["#{CRATE}/src/lib.rs", "#![forbid(unsafe_code)]\npub mod raft;\n", "must declare `mod raft;` privately"],
       ["#{CRATE}/src/lib.rs", "#![forbid(unsafe_code)]\nmod raft;\npub use raft::Binding;\n", "must not re-export"],
       ["#{CRATE}/src/lib.rs", "mod raft;\n", "must forbid unsafe code"],

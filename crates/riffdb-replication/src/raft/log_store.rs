@@ -7,6 +7,12 @@
 //! published on the store thread right after the vote is durable, before
 //! `save_vote` returns and so before the library can send the vote reply
 //! (annex 4.1).
+//!
+//! `save_committed` is also submitted without waiting (review N2): the core
+//! awaits it inline, and queued behind a slow append it would tie the core to
+//! the disk. FIFO order still lands it before any state-machine write that
+//! `apply` queues afterwards, and the worker's sticky failure fails the next
+//! store call if it errors.
 
 use std::fmt;
 use std::io;
@@ -24,6 +30,29 @@ use super::types::{
     ControlConfig, Entry, LogId, Vote, entry_from_record, entry_to_record, io_error,
     log_id_from_record, log_id_to_record, vote_from_record, vote_to_record,
 };
+use super::worker::JobFailed;
+
+/// An append's flush report that cannot be lost (review N1). OpenRaft's
+/// callback has no `Drop`, so a job dropped unrun, by a store panic or after
+/// an earlier failure, would leave the core waiting on that I/O forever with
+/// admission still open; this guard reports the failure instead.
+struct Flush(Option<IOFlushed<ControlConfig>>);
+
+impl Flush {
+    fn report(mut self, result: io::Result<()>) {
+        if let Some(callback) = self.0.take() {
+            callback.io_completed(result);
+        }
+    }
+}
+
+impl Drop for Flush {
+    fn drop(&mut self) {
+        if let Some(callback) = self.0.take() {
+            callback.io_completed(Err(io::Error::other("control store worker stopped")));
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct LogStore {
@@ -113,7 +142,9 @@ impl RaftLogStorage<ControlConfig> for LogStore {
         let committed = committed.as_ref().map(log_id_to_record);
         self.shared
             .worker
-            .call(move |store| store.save_committed(committed))
+            .submit(Box::new(move |store| {
+                store.save_committed(committed).map_err(|_| JobFailed)
+            }))
             .await
     }
 
@@ -139,6 +170,7 @@ impl RaftLogStorage<ControlConfig> for LogStore {
             .into_iter()
             .map(|entry| entry_to_record(&entry))
             .collect::<io::Result<Vec<_>>>()?;
+        let flush = Flush(Some(callback));
         self.shared
             .worker
             .submit(Box::new(move |store| {
@@ -146,7 +178,13 @@ impl RaftLogStorage<ControlConfig> for LogStore {
                     .chunks(MAX_CONTROL_BATCH_ENTRIES_V1)
                     .try_for_each(|batch| store.append(batch))
                     .map_err(io_error);
-                callback.io_completed(result);
+                let outcome = if result.is_ok() {
+                    Ok(())
+                } else {
+                    Err(JobFailed)
+                };
+                flush.report(result);
+                outcome
             }))
             .await
     }
