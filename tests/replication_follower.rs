@@ -21,6 +21,8 @@ mod live_promotion;
 mod oracle;
 #[path = "replication_follower/primary_fence.rs"]
 mod primary_fence;
+#[path = "replication_follower/projection_reads.rs"]
+mod projection_reads;
 #[path = "replication_follower/promoted_restart.rs"]
 mod promoted_restart;
 #[path = "replication_follower/promotion_load.rs"]

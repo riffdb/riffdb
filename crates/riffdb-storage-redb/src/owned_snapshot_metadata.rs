@@ -162,6 +162,44 @@ impl ProjectionQueryReader for RedbOwnedSnapshot {
     }
 }
 impl RedbOwnedSnapshot {
+    /// Serves one projection page from a follower pin (REP-004). A follower
+    /// persists no projection control (ADR-0248): its control is derived from
+    /// its own replay markers at this pin's applied frontier, the
+    /// local-frontier role. Callers resolve the identity against the active
+    /// catalog first.
+    pub fn query_follower_projection(
+        &self,
+        request: &ProjectionQueryRequest,
+    ) -> Result<ProjectionQueryResult, StorageError> {
+        self.verify_snapshot_custody()?;
+        crate::derived::query_follower_projection_from(
+            self.projection_tables(),
+            request,
+            self.application_head()?,
+        )
+    }
+
+    /// Reports follower projection status from the same derived control as
+    /// [`Self::query_follower_projection`].
+    pub fn read_follower_projection_status(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<ProjectionStatus, StorageError> {
+        self.verify_snapshot_custody()?;
+        crate::derived::read_follower_projection_status_from(
+            self.projection_tables(),
+            identity,
+            self.application_head()?,
+        )
+    }
+
+    fn application_head(&self) -> Result<FrontierPosition, StorageError> {
+        Ok(self.access.application_frontier()?.map_or(
+            FrontierPosition::BeforeFirst,
+            FrontierPosition::AppliedThrough,
+        ))
+    }
+
     fn projection_tables(&self) -> &redb::ReadTransaction {
         self.derived_transaction()
             .unwrap_or_else(|| std::ops::Deref::deref(&self.access))

@@ -1170,9 +1170,6 @@ fn query_projection_from_with_budget(
     let controls = transaction
         .open_table(PROJECTION_FRONTIER)
         .map_err(table_error)?;
-    let rows = transaction
-        .open_table(PROJECTION_STATE)
-        .map_err(table_error)?;
     let Some(control) = read_projection_control(&controls, request.selector().identity())? else {
         return Ok(ProjectionQueryResult::Degraded {
             generation: None,
@@ -1187,6 +1184,99 @@ fn query_projection_from_with_budget(
             reason: ProjectionUnavailableReason::Building,
         });
     }
+    query_projection_with_control(transaction, request, &control, budget)
+}
+
+/// ADR-0248 decisions 1 and 3: a follower's projection control is derived from
+/// the active catalog and its own durable frontier, and is never persisted or
+/// replicated. The follower tail replays generation one of every active
+/// catalog projection, one contiguous commit at a time, before it publishes a
+/// read view, so the last local apply marker is that projection's own
+/// frontier. It is Ready exactly when that frontier reaches the applied head
+/// pinned by this read, and CatchingUp at its local frontier otherwise, so an
+/// identity the tail no longer replays never reads as Ready past its last
+/// marker. Callers resolve `identity` against the active catalog first.
+fn follower_projection_control(
+    transaction: &redb::ReadTransaction,
+    identity: &ProjectionIdentity,
+    head: FrontierPosition,
+) -> Result<StoredProjectionControlV1, StorageError> {
+    // Follower replay never writes a FRONTIER row (projection_replay.rs), so
+    // one here is not this follower's own control: refuse it.
+    if read_projection_control(
+        &transaction
+            .open_table(PROJECTION_FRONTIER)
+            .map_err(table_error)?,
+        identity,
+    )?
+    .is_some()
+    {
+        return Err(corrupt());
+    }
+    let generation = ProjectionGeneration::first();
+    let local = crate::projection_replay::local_frontier(
+        &transaction
+            .open_table(PROJECTION_APPLIED)
+            .map_err(table_error)?,
+        identity,
+        generation,
+        head,
+    )?;
+    let at = |frontier| riffdb_storage_api::ProjectionGenerationPosition::new(generation, frontier);
+    let control = if local == head {
+        StoredProjectionControlV1::new(
+            identity.clone(),
+            generation,
+            Some(at(head)),
+            None,
+            Some(riffdb_storage_api::PublishedApplyModeV1::Enabled),
+            ProjectionLifecycleV1::Ready,
+            None,
+        )
+    } else {
+        StoredProjectionControlV1::new(
+            identity.clone(),
+            generation,
+            None,
+            Some(at(local)),
+            None,
+            ProjectionLifecycleV1::CatchingUp,
+            None,
+        )
+    };
+    control.map_err(|_| corrupt())
+}
+
+/// Serves one follower projection page from the follower's own derived
+/// control at `head`, the applied frontier of the same immutable pin.
+pub(crate) fn query_follower_projection_from(
+    transaction: &redb::ReadTransaction,
+    request: &ProjectionQueryRequest,
+    head: FrontierPosition,
+) -> Result<ProjectionQueryResult, StorageError> {
+    let control = follower_projection_control(transaction, request.selector().identity(), head)?;
+    query_projection_with_control(transaction, request, &control, None)
+}
+
+/// Follower projection status from the same derived control as its reads.
+pub(crate) fn read_follower_projection_status_from(
+    transaction: &redb::ReadTransaction,
+    identity: &ProjectionIdentity,
+    head: FrontierPosition,
+) -> Result<ProjectionStatus, StorageError> {
+    let control = follower_projection_control(transaction, identity, head)?;
+    Ok(ProjectionStatus::from_control(&control, head))
+}
+
+fn query_projection_with_control(
+    transaction: &redb::ReadTransaction,
+    request: &ProjectionQueryRequest,
+    control: &StoredProjectionControlV1,
+    budget: Option<&riffdb_types::ProjectionSourceWorkingBudgetV1>,
+) -> Result<ProjectionQueryResult, StorageError> {
+    let rows = transaction
+        .open_table(PROJECTION_STATE)
+        .map_err(table_error)?;
     if matches!(control.lifecycle(), ProjectionLifecycleV1::Ready)
         && let Some(published) = control.published()
         && source_base::exists(transaction, control.identity(), published.generation())?
@@ -1262,7 +1352,7 @@ fn query_projection_from_with_budget(
                 reason: failure.code(),
             })
         }
-        ProjectionLifecycleV1::Ready => query_ready_projection(&rows, request, &control),
+        ProjectionLifecycleV1::Ready => query_ready_projection(&rows, request, control),
     }
 }
 pub(crate) fn read_projection_status_at(

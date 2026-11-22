@@ -84,17 +84,23 @@ impl crate::read_adapters::CatalogReadSource for FollowerReadSnapshots {
         None
     }
 }
+// REP-004 with ADR-0248: a follower's projection control is its own, derived
+// from the active catalog and its applied frontier, never a persisted or
+// replicated row. The projection port resolves the identity against the
+// active catalog before it reaches this reader.
 impl riffdb_storage_api::ProjectionQueryReader for FollowerReadSnapshots {
     fn query_projection(
         &self,
         request: &riffdb_storage_api::ProjectionQueryRequest,
     ) -> Result<riffdb_storage_api::ProjectionQueryResult, StorageError> {
-        self.latest()?.snapshot().query_projection(request)
+        self.latest()?.snapshot().query_follower_projection(request)
     }
     fn read_projection_status(
         &self,
         identity: &riffdb_types::ProjectionIdentity,
     ) -> Result<riffdb_storage_api::ProjectionStatus, StorageError> {
-        self.latest()?.snapshot().read_projection_status(identity)
+        self.latest()?
+            .snapshot()
+            .read_follower_projection_status(identity)
     }
 }

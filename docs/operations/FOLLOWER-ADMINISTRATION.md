@@ -111,6 +111,23 @@ riffdb --config ./operator.toml --output json follower status
 `acknowledged_frontier`, `registered_followers`, `application_lag_sequences`,
 and `administration_lag_sequences`).
 
+## Projection reads on a follower
+
+A follower serves `QueryProjection` and `GetProjectionStatus` for every
+projection in its active contract, with the same capability permissions
+(`QueryProjection`, `ReadProjectionStatus`) as the primary. No follower
+configuration is required. The follower computes the projection rows itself from
+the commits it has applied. It replays every projection through each received
+commit before it publishes that commit to readers. So once `Stats` or the
+`replication` component reports an applied frontier of `N`, a projection query
+with `required_sequence` at or below `N` answers `Ready` at frontier `N`, with
+the rows the primary serves at sequence `N`. A larger `required_sequence` waits
+for replication within the request's `wait_nanos` and then returns
+`WaitTimedOut` with the follower's current frontier. On a follower,
+`GetProjectionStatus` reports `Ready` with the published frontier at the applied
+frontier. The follower's generation is its own, and it can differ from the
+primary's.
+
 ## Primary fencing, promotion, quorum durability, and automatic failover
 
 RiffDB exposes `riffdb follower fence-primary`, `riffdb follower promote`, and
