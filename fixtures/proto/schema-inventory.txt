@@ -4460,6 +4460,7 @@ services
     Execute .riffdb.v1.ExecuteCommandRequest -> .riffdb.v1.ExecuteCommandResponse (unary)
     ExecuteBatch .riffdb.v1.ExecuteCommandBatchRequest -> .riffdb.v1.ExecuteCommandBatchResponse (unary)
     GetOutcome .riffdb.v1.GetOutcomeRequest -> .riffdb.v1.GetOutcomeResponse (unary)
+    RecoverOutcome .riffdb.v1.ExecuteCommandRequest -> .riffdb.v1.GetOutcomeResponse (unary)
   riffdb.v1.CommitService
     GetCommit .riffdb.v1.GetCommitRequest -> .riffdb.v1.GetCommitResponse (unary)
     ScanCommits .riffdb.v1.ScanCommitsRequest -> .riffdb.v1.ScanCommitsResponse (unary)
