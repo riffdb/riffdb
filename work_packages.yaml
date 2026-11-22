@@ -36682,6 +36682,7 @@ work_packages:
   - crates/**
   - tests/**
   - docs/**
+  - release/RELEASE_NOTES.md
   deliverables:
   - Saga fence on the step authorization, preparation, and commit intent, checked in recheck_admission.
   - DropPendingIfNoTerminal saga write and the cancel path that uses it.
