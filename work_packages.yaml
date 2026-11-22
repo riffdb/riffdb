@@ -38096,6 +38096,36 @@ work_packages:
   human_review_triggers:
   - The pin, feature set or leader-id mode differs from ADR-0387 decision 1.
   - A probed behaviour contradicts the OpenRaft documentation the record cites.
+  closure:
+    status: complete
+    completed_at: '2026-11-22'
+    requirements_satisfied: [REP-001]
+    evidence: ./scripts/acceptance --wp WP-980 (19 passed); crates/riffdb-replication/tests/;
+      REP-001 tagged in crates/riffdb-replication/tests/dependency_pin.rs
+    decision: Every OpenRaft 0.10.1 behaviour ADR-0387 decisions 4, 6, 7 and 8 rely on is
+      pinned by a passing test and none was found false; U1, U8 and the pin findings are
+      ADR-0387 amendment 1 and the U2 inventory is amendment 2.
+    decisions_taken:
+    - Pin `openraft = "=0.10.1"`, default features off (drops `clap`), feature `tokio-rt`
+      only; leader-id mode `leader_id_std` chosen in the type configuration.
+    - cargo deny check passes (advisories, bans, licenses, sources ok; duplicate warnings
+      only, among them block-buffer, crypto-common, digest and sha2 via openraft). cargo
+      audit reports no vulnerability; its one allowed warning is the existing chrono
+      advisory RUSTSEC-2026-0543 via rmcp.
+    - Measured tree, 21 new third-party crates in the lockfile; riffdb-replication's
+      normal tree is 58 crates, 71 with build edges.
+    - riffdb-replication joins its own layer in scripts/check-crate-graph between
+      riffdb-commit and riffdb-service, and the workspace package list; it exports no
+      item and carries `use openraft as _;` so cargo machete sees the dependency.
+    - The probe harness is an in-memory router of at most five nodes recording each
+      RPC's send time, with fault injection by node pair and RPC kind, under a paused
+      tokio clock; reply delays stay below `heartbeat_interval`, OpenRaft's heartbeat
+      RPC timeout.
+    - Amendment 1 (completed by WP-980 on 2026-11-22) records U1, U8, the pins and four
+      binding findings; amendment 2 (completed by WP-980 on 2026-11-22) records U2.
+    known_limitations: The full ./scripts/ci-all battery was not run on the shared machine;
+      package acceptance, cargo deny and check-crate-graph were.
+    follow_ups: [WP-981, WP-982, WP-983]
 
 - id: WP-981
   name: Control-plane facade, closed Raft log, control store and confinement check
