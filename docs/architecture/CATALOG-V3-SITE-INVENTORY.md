@@ -205,7 +205,7 @@ Named causes established by the probes:
 
 | Site | What it does | Class | Ev. |
 |---|---|---|---|
-| `riffdb-proto` registries and generated messages | catalog revision 3 and every V3 record registered and writable | ok | R |
+| `riffdb-proto` registries and generated messages | every V3 record registered and writable; the V3 source count rises to 36 in WP-965 | ok | R |
 | `riffdb-storage-api/examples/generate_authoritative_catalog.rs`, `generate_durable_format_manifest.rs` | V1 and V2 only; no V3 catalog vector exists | change | R |
 | `generate_replication_bootstrap_fixtures.rs` | V1 vector only | change | R |
 | `scripts/generate-proto` catalog fixture list | V1 and V2 only | unknown | R |

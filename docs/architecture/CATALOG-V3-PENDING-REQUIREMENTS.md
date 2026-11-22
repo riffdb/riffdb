@@ -11,21 +11,33 @@ rule 3).
 
 Families: `CVT` (catalog V3 and the 0.3.0 conversion, ADR-0384), `PRT`
 (promotion retirement, ADR-0379), `SGC` (saga compensation, ADR-0381). None of
-the three prefixes occurs in `SPEC.md` or elsewhere in the repository at the
-revision of this page.
+the three prefixes occurs in `SPEC.md`; outside this page they appear only in
+prose that cites these pending identifiers (ADR-0385,
+`docs/performance/multi-node-endurance.md`, `work_packages.yaml`).
+`WF-015` (ADR-0381 decision 14) is owned by WP-954.
+
+This page is the source only until acceptance. The acceptance commits may
+touch only `adr/**`, `work_packages.yaml` and `SPEC.md`, so a later commit
+marks this page superseded by SPEC once the last of the three is accepted.
 
 ## Acceptance-commit mechanics
 
-The records are accepted before any of their packages builds. Each record's
-acceptance commit, which touches only `adr/**`, `work_packages.yaml` and
-`SPEC.md`, does all of the following together:
+The records are accepted before any of their packages builds, one acceptance
+commit per record, in this order: ADR-0384; ADR-0379, which requires it;
+ADR-0377 and ADR-0378 in number order; ADR-0381, which requires ADR-0378 and
+amends ADR-0377. ADR-0384 and ADR-0379 need not wait for the other three. Each
+commit, which touches only `adr/**`, `work_packages.yaml` and `SPEC.md`, adds
+only its own family and does all of the following together:
 
 1. Adds the record's identifiers to `SPEC.md` with the wording below as it
-   stands at the accepted revision: `CVT-*` after `AFC-014` in section 24.5.8,
+   stands at the accepted revision, taking only the text after the colon; the
+   parenthesised owner is never copied into SPEC (`check-named-artifacts`
+   would read a named script there as missing): `CVT-*` after `AFC-014` in section 24.5.8,
    `PRT-*` at the end of section 13.5, and `SGC-*` with `WF-015` (ADR-0381
    decision 14) after `WF-014` in section 24.5.5. In the same commit it applies
-   the SPEC amendments the record states: AFC-013 and AFC-014 for ADR-0384,
-   the 13.5 paragraph for ADR-0379.
+   the SPEC amendments the record states, verbatim: ADR-0384 decision 21
+   (AFC-005, AFC-006, AFC-009, AFC-013, AFC-014, REP-010 and three 13.5
+   passages) and ADR-0379 decision 14 (the 13.5 paragraph).
 2. Adds the identifiers to the record's `requirements`.
 3. Adds each identifier to the `requirements` of its owning package.
 4. Registers the record's family in SPEC Appendix E (`CVT-*`, `PRT-*` or
@@ -37,13 +49,15 @@ acceptance commit, which touches only `adr/**`, `work_packages.yaml` and
 `./scripts/check-adr-obligations` then passes because the record declares no
 obligation, and `./scripts/check-requirement-coverage` passes because every new
 identifier is claimed by an open package. Both were confirmed on 2026-11-21 on a
-discarded scratch worktree in which all three records were accepted together
-this way: `check-adr-obligations`, `check-requirement-coverage` (803 active
-requirements, all claimed), `check-adr-form` and `adr-index --check` passed.
+discarded scratch worktree in which the three records were accepted in order
+in separate commits, with ADR-0384 decision 21's text applied:
+`check-adr-obligations`, `check-requirement-coverage`, `check-named-artifacts`,
+`check-adr-form` and `adr-index --check` passed after each.
 
 Proof placement: every tag sits on a test under `tests/**` or
 `crates/*/tests/**`, or on a script that `scripts/ci-all` runs, never on a
-test inside crate sources. Tests of catalog-V3-only behaviour run in the V3
+test inside crate sources. `check-requirement-coverage` accepts a tag in any
+file holding a test, so this placement is checked by the reviewer. Tests of catalog-V3-only behaviour run in the V3
 leg until WP-970 (ADR-0384 decision 6).
 
 ## ADR-0384 (`CVT`)
@@ -53,12 +67,10 @@ leg until WP-970 (ADR-0384 decision 6).
   consumers, export, scrub with authority withdrawal, back up and reopen under
   both commit profiles, and two concurrent initialisations MUST leave one
   winner.
-- `CVT-002` (WP-965; proof `scripts/check-catalog-v3-leg`): Until the switch the
-  V3 leg MUST run every target with binaries built under the leg
-  configuration, each reporting it, MUST fail if any created store is catalog
-  V2, and its pending list MUST only shrink against its frozen baseline; after
-  the switch the same check MUST prove the default leg creates only catalog V3
-  stores.
+- `CVT-002` (WP-965): Until the switch the V3 leg MUST run every target with
+  binaries built under the leg configuration, each reporting it, MUST fail if
+  any created store is catalog V2, and its pending list MUST only shrink
+  against its frozen baseline.
 - `CVT-003` (WP-966): A catalog V3 primary and follower MUST register,
   bootstrap, stream, restart, fence, demote and re-attach with real daemons.
 - `CVT-004` (WP-967): A catalog V3 store MUST back up, restore into a new
@@ -68,11 +80,12 @@ leg until WP-970 (ADR-0384 decision 6).
 - `CVT-005` (WP-968): A catalog V3 follower MUST promote with its inheritance
   fact and retirement record, restart as a full primary, complete an online
   contract migration and seed a new follower.
-- `CVT-006` (WP-969): The conversion MUST inspect read-only and refuse, before
-  any marker or byte changes and with a typed reason and remedy, a running
-  daemon, a store whose engine needs repair before any marker was written, a
-  fenced store, an attached follower, a registration that is not Retired, a
-  legacy hold, an unshipped archive tail, an online contract migration in
+- `CVT-006` (WP-969): The conversion MUST commit every write transaction with
+  quick repair, MAY repair the engine of a store it holds, and MUST refuse,
+  before any change to markers or logical content and with a typed reason and
+  remedy, a running daemon, a fenced store, an attached follower, a registration that is not Retired, a
+  legacy hold, an unshipped archive tail, a projection or derived-provider
+  checkpoint behind the tail, an online contract migration in
   flight, an open maintenance receipt, an unresolved fence, an epoch-2
   writer-3 store, and a promotion with a contradictory receipt or an absent
   one without the explicit acceptance.
@@ -82,38 +95,47 @@ leg until WP-970 (ADR-0384 decision 6).
   cut the store MUST be opened and served by the pinned binary that wrote it,
   the other pinned binary MUST refuse it or offer only its own upgrade, and a
   rerun MUST complete it.
-- `CVT-008` (WP-976): A dry run MUST resolve stubs read-only, stage every
-  registered conversion, the cut and the retirement and abort, report the
-  space hydration needs, and leave every data-directory file byte-identical.
+- `CVT-008` (WP-976): A dry run MUST open the engine read-only, resolve stubs
+  read-only, compute every registered conversion, the cut and the retirement
+  in memory, report the space hydration needs, report a store needing repair
+  or recovery, and leave every data-directory file byte-identical.
 - `CVT-009` (WP-976): The conversion of a v0.2.5 store and of an epoch-2
-  catalog V2 store, pruned or not, promoted or not, MUST keep byte-identical
-  every entity, commit, event, outcome, idempotency record, audit fact,
-  capability, consumer checkpoint and outbox row and the application
-  frontier, with exactly these declared deltas: the added `V2ToV3`,
-  retirement and completion facts, the removed validated Retired
-  registrations, the converted saga rows and the deleted history below the
-  cut anchor; the host's final validation MUST pass.
+  catalog V2 store, pruned or not, promoted or not, each fixture holding outbox
+  rows, consumer checkpoints, at least one idempotency record and a retired
+  follower registration, MUST keep byte-identical every resolved entity,
+  commit, event, outcome, idempotency record, audit fact, capability, consumer
+  checkpoint and outbox row and the application frontier; within those kept
+  classes the only differences MUST be the added `V2ToV3`, retirement and
+  completion facts, the removed validated Retired registrations and the
+  converted saga rows, while history below the cut anchor is deleted and the
+  catalog, admission, registry and source tables change as the cut defines;
+  the host's final validation MUST pass.
 - `CVT-010` (WP-976): A process cut at every edge from the first marker write
   to the post-cut retirement MUST leave a store that both pinned earlier
   binaries refuse at format preflight without offering an upgrade; a rerun
   MUST accept each intermediate inventory and complete without a second
   allocation; a failure or rerun refusal before the cut MUST restore the saved
-  original markers in reverse order.
+  original markers in reverse order; the saved file MUST be gone after the
+  cut and before the completion fact.
 - `CVT-011` (WP-977): After conversion no history row below the cut anchor, no
   stub and no journal file MAY remain; a process cut during deletion or before
   the completion fact MUST be refused by both pinned earlier binaries and
   completed by a rerun; the completion fact MUST be written last.
-- `CVT-012` (WP-970): The release daemon MUST decide by a read-only check of
-  the marker pair and the in-store facts before any marker advance, MUST open
-  only a catalog V3 store whose origin is `FreshV3`, or `V2ToV3` with the
-  completion fact, and MUST refuse with nothing changed an epoch-1 store, a
-  catalog V2 store at any writer, an incompletely converted store naming the
-  rerun, a V2 backup and a V2 archive prefix; a converted store MUST start and
-  commit, and after follower bootstrap the cluster MUST serve.
+- `CVT-012` (WP-970): The release daemon MUST refuse every marker inventory
+  other than the final pair before any engine open, MUST open the final pair
+  with its ordinary repairing open and decide on the in-store facts before any
+  marker advance, MUST start after a crash of a running store, MUST open only a
+  catalog V3 store whose origin is `FreshV3`, or `V2ToV3` with the completion
+  fact, and MUST refuse with markers and logical content unchanged an epoch-1
+  store, a catalog V2 store at any writer, an incompletely converted store
+  naming the rerun, a V2 backup and a V2 archive prefix; a converted store
+  MUST start and commit, and after follower bootstrap the cluster MUST serve.
 - `CVT-013` (WP-970): Every store and backup of this release MUST carry the v1
   fence marker, and the pinned v0.2.5 and previous main binaries MUST refuse a
   converted store, a Fresh V3 store and a backup of either with a typed format
   refusal, never an offered upgrade.
+- `CVT-014` (WP-970): After the switch the V3 leg check MUST prove that the
+  default leg creates only catalog V3 stores.
 
 ## ADR-0379 (`PRT`)
 
@@ -122,7 +144,9 @@ leg until WP-970 (ADR-0384 decision 6).
   one retirement under a promotion's request identity, after its Succeeded
   audit and matching its control row, and a retirement naming another
   lineage, control sequence or digest, preceding its control row, or second
-  for one promotion MUST be corruption at source open and in scrub.
+  for one promotion MUST be corruption at source open and in scrub; on a store
+  converted from catalog V2 the lineages compare as ADR-0384 decision 12
+  states.
 - `PRT-002` (WP-968): A catalog V3 promotion MUST NOT report completion or
   readiness before its retirement is durable, written only after the matching
   receipt is durably Succeeded and complete validation passed in the same
