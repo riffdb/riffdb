@@ -22,8 +22,10 @@
 #   4. a test not on the pending list fails;
 #   5. the pending list names a test absent from its frozen baseline, or the
 #      baseline is not the one WP-965 wrote;
-#   6. the pending list names a test absent from the pending list at the
-#      merge base, so a removed entry cannot return unnoticed.
+#   6. the pending list grows anywhere in its history: from the committed
+#      version equal to the frozen baseline onward, each first-parent commit's
+#      list is a subset of the one before, and the working tree's of HEAD's, so
+#      a removed entry cannot return whatever the branch, remote or push state.
 #
 # A harnessless binary that runs several scenarios in sequence is checked per
 # scenario, not as one test: the leg runs it once per scenario through the
@@ -149,33 +151,65 @@ def check_lists(pending, baseline, baseline_sha, outcomes, expected_baseline_sha
   errors
 end
 
-# The pending list may only shrink: every entry must already be on the list at
-# the merge base. A merge base without a list (before WP-965 lands) has no
-# constraint.
-def check_monotonic(pending, prior)
-  return [] if prior.nil?
-
+# The pending list may only shrink: every entry must already be on the list
+# that precedes it.
+def check_monotonic(pending, prior, where)
   prior_set = prior.to_set
   pending.reject { |id| prior_set.include?(id) }.map do |id|
-    "pending list names #{id}, absent from the merge-base pending list; the list only shrinks"
+    "pending list #{where} names #{id}, absent from the list before it; the list only shrinks"
   end
 end
 
-def merge_base_pending
-  base_ref = ENV["RIFFDB_CATALOG_V3_LEG_BASE"]
-  base_ref ||= %w[origin/main main].find do |ref|
-    system("git", "rev-parse", "--verify", "--quiet", ref, out: File::NULL, err: File::NULL, chdir: ROOT.to_s)
-  end
-  raise LegFailure, "no merge-base reference (origin/main or main) for the monotonic check" unless base_ref
+# Bound on the commits that may touch the pending list; the list only shrinks,
+# so a longer history is refused rather than read without a bound.
+PENDING_HISTORY_CAP = 256
 
-  base, status = Open3.capture2("git", "merge-base", "HEAD", base_ref, chdir: ROOT.to_s)
-  raise LegFailure, "git merge-base HEAD #{base_ref} failed" unless status.success?
+def git_capture(repo, *args)
+  # Ambient repository variables must not redirect the walk.
+  env = { "GIT_DIR" => nil, "GIT_WORK_TREE" => nil, "GIT_INDEX_FILE" => nil }
+  out, err, status = Open3.capture3(env, "git", *args, chdir: repo.to_s)
+  raise LegFailure, "git #{args.join(' ')} failed: #{err.strip}" unless status.success?
 
-  relative = PENDING.relative_path_from(ROOT).to_s
-  text, _, status = Open3.capture3("git", "show", "#{base.strip}:#{relative}", chdir: ROOT.to_s)
-  return nil unless status.success?
+  out
+end
 
+def parse_list(text)
   text.lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
+end
+
+# The pending list's whole first-parent history, independent of branch, remote
+# or push state. Every committed version from the one equal to the pinned
+# baseline onward is a subset of the version before it, and the working tree is
+# a subset of HEAD's. Versions before the pinned one are WP-965's own drafts of
+# the list before it froze the baseline. Fails closed outside a full git work
+# tree, past the history cap, on any git error, or when a committed history
+# never reaches the pinned baseline.
+def pending_history_errors(repo, relative, baseline_sha, working_text)
+  inside = git_capture(repo, "rev-parse", "--is-inside-work-tree").strip
+  raise LegFailure, "#{repo} is not a git work tree; the pending history cannot be checked" unless inside == "true"
+  if git_capture(repo, "rev-parse", "--is-shallow-repository").strip == "true"
+    raise LegFailure, "shallow clone; the pending history needs the full first-parent history"
+  end
+
+  commits = git_capture(
+    repo, "log", "--format=%H", "--first-parent", "--max-count=#{PENDING_HISTORY_CAP + 1}", "HEAD", "--", relative
+  ).lines.map(&:strip).reject(&:empty?).reverse
+  raise LegFailure, "more than #{PENDING_HISTORY_CAP} commits touch #{relative}" if commits.size > PENDING_HISTORY_CAP
+
+  versions = commits.map do |commit|
+    present = !git_capture(repo, "ls-tree", "--name-only", commit, "--", relative).strip.empty?
+    [commit, present ? git_capture(repo, "cat-file", "blob", "#{commit}:#{relative}") : ""]
+  end
+  return [] if versions.empty? # Not committed yet: the baseline check bounds it.
+
+  anchor = versions.index { |_, text| Digest::SHA256.hexdigest(text) == baseline_sha }
+  raise LegFailure, "no committed #{relative} equals the pinned baseline; its history has no frozen start" unless anchor
+
+  errors = []
+  versions.drop(anchor).each_cons(2) do |(_, before), (commit, after)|
+    errors.concat(check_monotonic(parse_list(after), parse_list(before), "at #{commit[0, 12]}"))
+  end
+  errors.concat(check_monotonic(parse_list(working_text), parse_list(versions.last[1]), "in the working tree"))
 end
 
 # Scenario values a harnessless binary declares, each selecting exactly one
@@ -217,7 +251,9 @@ def check(outcomes, binary_dir)
     BASELINE.exist? ? Digest::SHA256.file(BASELINE).hexdigest : "",
     outcomes
   )
-  errors.concat(check_monotonic(pending, merge_base_pending))
+  errors.concat(
+    pending_history_errors(ROOT, PENDING.relative_path_from(ROOT).to_s, BASELINE_SHA256, PENDING.exist? ? PENDING.read : "")
+  )
   errors.concat(check_witness_binaries(binary_dir)) if binary_dir
   errors
 end
@@ -254,6 +290,62 @@ def run_leg(extra)
   [outcomes, target.join("debug")]
 end
 
+# The history walk in throwaway repositories on main with no remote: the
+# normal state of a direct-to-main checkout after its commit or push.
+def history_self_test
+  relative = "pending.txt"
+  baseline = "# header\na::x one\na::x two\na::x three\n"
+  sha = Digest::SHA256.hexdigest(baseline)
+  git = ["-c", "user.name=self-test", "-c", "user.email=self-test@example.com", "-c", "commit.gpgsign=false",
+         "-c", "core.hooksPath=/dev/null"]
+  with_repo = lambda do |versions, &block|
+    Dir.mktmpdir("catalog-v3-leg-history") do |dir|
+      repo = Pathname.new(dir)
+      git_capture(repo, "init", "-q", "-b", "main")
+      versions.each_with_index do |text, index|
+        if text == :delete
+          repo.join(relative).delete
+        elsif text
+          repo.join(relative).write(text)
+        else
+          repo.join("other.txt").write(index.to_s)
+        end
+        git_capture(repo, "add", "-A")
+        git_capture(repo, *git, "commit", "-q", "-m", "c#{index}")
+      end
+      block.call(repo)
+    end
+  end
+  expect = lambda do |label, versions, working, refused|
+    with_repo.call(versions) do |repo|
+      errors = pending_history_errors(repo, relative, sha, working)
+      if refused
+        raise "self-test missed: #{label}" unless errors.any? { |error| error.include?("only shrinks") }
+      else
+        raise "self-test refused: #{label} (#{errors})" unless errors.empty?
+      end
+    end
+  end
+  shrink = "a::x one\na::x two\n"
+  expect.call("a pure shrink across several commits", [baseline, shrink, nil, "a::x one\n"], "a::x one\n", false)
+  expect.call("a re-add committed on main two commits back", [baseline, shrink, baseline, nil, nil], baseline, true)
+  expect.call("a re-add only in the working tree", [baseline, shrink], baseline, true)
+  expect.call("the list deleted and re-created", [baseline, :delete, "a::x one\n"], "a::x one\n", true)
+  expect.call("drafts before the pinned baseline", ["a::x one\na::x four\n", baseline, shrink], shrink, false)
+  with_repo.call(["a::x one\n"]) do |repo|
+    pending_history_errors(repo, relative, sha, "a::x one\n")
+    raise "self-test missed: a history without the pinned baseline"
+  rescue LegFailure => e
+    raise "self-test missed: a history without the pinned baseline" unless e.message.include?("pinned baseline")
+  end
+  Dir.mktmpdir("catalog-v3-leg-no-git") do |dir|
+    pending_history_errors(Pathname.new(dir), relative, sha, "")
+    raise "self-test missed: a directory outside any git work tree"
+  rescue LegFailure
+    nil
+  end
+end
+
 def self_test
   outcomes = {
     "a::x pending_fails" => :failed,
@@ -280,10 +372,7 @@ def self_test
     raise "self-test missed: #{message} (#{errors})" unless errors.any? { |error| error.include?(message) }
   end
 
-  raise "monotonic check rejected a shrinking list" unless check_monotonic(["a::x one"], ["a::x one", "a::x two"]).empty?
-  raise "monotonic check constrained a merge base without a list" unless check_monotonic(["a::x one"], nil).empty?
-  returned = check_monotonic(["a::x one", "a::x two"], ["a::x one"])
-  raise "self-test missed: a removed entry returned (#{returned})" unless returned.any? { |error| error.include?("only shrinks") }
+  history_self_test
 
   SCENARIO_BINARIES.each do |binary, spec|
     values = declared_scenarios(spec, ROOT.join(spec[:source]).read)
