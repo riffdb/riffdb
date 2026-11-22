@@ -1,7 +1,8 @@
 //! Follower retirement admission over real daemons (`D-09`): the primary lease
 //! is always enforced, the acknowledgement quorum is waited for unless the
 //! target voter is positively dead, and a primary without a lease tracker
-//! always waits.
+//! always waits. Operational health counts degraded registrations over the
+//! same voter population the quorum waits and the retirement gate use.
 // req: REP-003, REP-005, REP-006
 use super::support::*;
 use riffdb_client_rust::{CallMetadata, RiffDbClient, v1};
@@ -44,12 +45,22 @@ async fn register(
     lineage: ChangelogLineageV3,
     hold: [u8; 16],
 ) -> u64 {
+    register_with_budget(client, admin, lineage, hold, 4096).await
+}
+
+async fn register_with_budget(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    lineage: ChangelogLineageV3,
+    hold: [u8; 16],
+    hold_budget_sequences: u64,
+) -> u64 {
     let Some(v1::register_follower_response::Result::Receipt(receipt)) = client
         .register_follower(
             v1::RegisterFollowerRequest {
                 request_id: fresh_request_id(),
                 target: Some(target(lineage, hold)),
-                hold_budget_sequences: 4096,
+                hold_budget_sequences,
                 expires_at_application_sequence: None,
             },
             admin,
@@ -417,4 +428,217 @@ async fn a_recently_acknowledging_voter_behind_the_tail_is_held_for_the_quorum()
     drop(client);
     stop(&mut primary);
     assert_eq!(committed_retirements(&fixture), 1);
+}
+
+/// A registration outside the configured voters, which never connects.
+const NON_VOTER: [u8; 16] = [0x74; 16];
+
+/// The primary's replication health component, read with the operator
+/// credential, and the registered-follower count the Statistics RPC reports.
+async fn replication_health_and_statistics(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+) -> (v1::HealthComponent, Option<u32>) {
+    let health = client
+        .health(
+            v1::HealthRequest {
+                request_id: Some(fresh_request_id()),
+            },
+            admin,
+        )
+        .await
+        .unwrap();
+    let Some(v1::health_response::Result::Authenticated(health)) = health.result else {
+        panic!("authenticated primary health")
+    };
+    let component = health
+        .components
+        .into_iter()
+        .find(|component| component.component == v1::HealthComponentKind::Replication as i32)
+        .expect("one replication component");
+    let statistics = client
+        .stats(
+            v1::StatsRequest {
+                request_id: fresh_request_id(),
+            },
+            admin,
+        )
+        .await
+        .unwrap()
+        .replication
+        .expect("primary replication statistics");
+    (component, statistics.registered_followers)
+}
+
+/// Returns once the leased primary's quorum has acknowledged its current
+/// changelog tail. A retirement naming a stale generation writes nothing and is
+/// answered only under a valid lease after that wait, so its refusal is the
+/// acknowledgement evidence.
+async fn await_quorum_acknowledged_tail(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    lineage: ChangelogLineageV3,
+    generation: u64,
+) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let probe = client
+            .retire_follower(
+                v1::RetireFollowerRequest {
+                    request_id: fresh_request_id(),
+                    target: Some(target(lineage, VOTER_B)),
+                    registration_generation: generation + 1_000,
+                },
+                admin,
+            )
+            .await;
+        match probe {
+            Ok(response) => {
+                assert_eq!(
+                    response.result,
+                    Some(v1::retire_follower_response::Result::Refusal(
+                        v1::FollowerAdministrationRefusal::RegistrationMissingOrStale as i32
+                    ))
+                );
+                return;
+            }
+            Err(error) => assert!(
+                matches!(
+                    error.public_error().map(|public| public.kind()),
+                    Some(PublicErrorKind::OutcomeUnknown | PublicErrorKind::StorageUnavailable)
+                ),
+                "unexpected probe failure: {error:?}"
+            ),
+        }
+        assert!(Instant::now() < deadline, "the voter never acknowledged");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operational_health_counts_degraded_registrations_over_the_configured_voters() {
+    const LEASE_MS: u64 = 10_000;
+    const ELECTION_MS: u64 = 15_000;
+    let fixture = Fixture::new();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    // The non-voter may trail the application head by one sequence; the
+    // workload's application commits exhaust that budget.
+    register_with_budget(&mut client, &admin, lineage, NON_VOTER, 1).await;
+    super::workload::deploy(&mut client, &admin).await;
+    super::workload::run(&fixture, &mut client, &admin).await;
+    let generation_b = register(&mut client, &admin, lineage, VOTER_B).await;
+    fixture.configure_follower(lineage, &replication);
+
+    // Without configured voters every registration is counted, so the
+    // degraded non-voter degrades replication health.
+    let (component, registered) = replication_health_and_statistics(&mut client, &admin).await;
+    assert_eq!(registered, Some(2));
+    assert_eq!(
+        component.status,
+        v1::HealthComponentStatus::Degraded as i32,
+        "without voters every registration counts: {component:?}"
+    );
+    assert_eq!(
+        component
+            .replication
+            .and_then(|counters| counters.registered_followers),
+        Some(2)
+    );
+    drop(client);
+    stop(&mut primary);
+
+    // Persist the non-voter's degradation while the primary is stopped, so no
+    // maintenance write moves the tail after the acknowledgement evidence. The
+    // running primary's maintenance worker may have recorded it already.
+    {
+        use riffdb_storage_api::{
+            ReplicationRegistrationMaintenancePort,
+            ReplicationRegistrationMaintenanceResultV1 as Maintenance,
+        };
+        let ports = open_primary(&fixture.database("primary"));
+        let mut settled = false;
+        for _ in 0..8 {
+            match ports.maintain_replication_registration(now()).unwrap() {
+                Maintenance::Idle => {
+                    settled = true;
+                    break;
+                }
+                Maintenance::HealthRecorded(_) => {}
+                Maintenance::Expired(_) => panic!("no registration carries an expiry"),
+            }
+        }
+        assert!(settled, "registration maintenance must settle");
+        let progress = ports
+            .published_changelog_snapshot_v3()
+            .unwrap()
+            .replication_source_progress_v3()
+            .unwrap();
+        assert_eq!(progress.follower_count(), 2);
+        assert_eq!(
+            progress.degraded_followers(),
+            1,
+            "only the non-voter is over its budget"
+        );
+        assert!(!progress.registration_maintenance_pending());
+    }
+
+    // The follower daemon is the only voter; the non-voter never connects.
+    let voters = format!(
+        "auto_failover = true\nlease_duration_ms = {LEASE_MS}\nelection_timeout_ms = {ELECTION_MS}\nvoters = [\"{}\"]\n",
+        hex(VOTER_B)
+    );
+    append_replication(
+        &fixture,
+        &format!(
+            "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = {QUORUM_ACK_TIMEOUT_MS}\n{voters}"
+        ),
+    );
+    append_replication_to(&fixture, "follower", &voters);
+    let mut primary = fixture.start("primary", None);
+    let mut follower = fixture.start("follower", Some("follower"));
+    let mut client = fixture.client("primary").await;
+    await_quorum_acknowledged_tail(&mut client, &admin, lineage, generation_b).await;
+    let (component, registered) = replication_health_and_statistics(&mut client, &admin).await;
+    // Statistics count every retained registration; health counts the voters
+    // only. The non-voter trails the application head by the whole workload,
+    // so any count that included it would show that lag.
+    assert_eq!(registered, Some(2));
+    let counters = component.replication.expect("replication counters");
+    assert_eq!(
+        counters.registered_followers,
+        Some(1),
+        "health must count the voter population: {component:?}"
+    );
+    assert_eq!(
+        counters.application_lag_sequences,
+        Some(0),
+        "the degraded non-voter's lag must not be counted: {component:?}"
+    );
+    // The voter acknowledged the tail before these reads; the reads' own
+    // service audit records can leave it a few administration sequences
+    // behind. Health is then exactly the voter's verdict: degraded by that lag
+    // alone, never by the non-voter's exhausted budget.
+    let administration_lag = counters
+        .administration_lag_sequences
+        .expect("administration lag over the acknowledging voter");
+    assert!(
+        administration_lag <= 4,
+        "only the reads' own audit can trail the voter: {component:?}"
+    );
+    let expected = if administration_lag == 0 {
+        v1::HealthComponentStatus::Healthy
+    } else {
+        v1::HealthComponentStatus::Degraded
+    };
+    assert_eq!(
+        component.status, expected as i32,
+        "a degraded non-voter must not degrade health: {component:?}"
+    );
+    drop(client);
+    stop(&mut follower);
+    stop(&mut primary);
 }

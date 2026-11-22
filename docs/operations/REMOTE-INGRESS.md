@@ -187,7 +187,14 @@ lag as decimal strings to preserve their full range.
 Other replication observations are healthy only when both lag counters are
 zero and acknowledgement is present; otherwise they are degraded. A primary
 also reports degradation when a live registration reaches its hold budget or
-configured sequence expiry, even if both lag counters are zero. This health
+configured sequence expiry, even if both lag counters are zero. When
+`[server.replication] voters` is configured, the primary's health component
+counts only the voters' registrations, the same population the quorum
+acknowledgement waits and follower retirement use: its
+`registered_followers`, acknowledgement, lag, and budget or expiry degradation
+ignore every other follower registration. Without configured voters every
+follower registration counts. Statistics always report every retained
+registration, voter or not. This health
 observation never releases retention by itself. The internal expiry continuation
 requires a previously persisted degradation point and an atomic audited release;
 the primary schedules it through its existing coordinator. The observer makes

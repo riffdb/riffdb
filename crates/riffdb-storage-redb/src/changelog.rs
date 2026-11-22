@@ -45,6 +45,16 @@ impl PublishedDurableSnapshot for RedbPublishedSnapshot {
         crate::changelog_v3_cursor::progress::observe(&self.access)
     }
 
+    fn replication_source_progress_for_voters_v3(
+        &self,
+        voters: Option<&[riffdb_storage_api::ReplicationSourceHoldIdV1]>,
+    ) -> Result<
+        riffdb_storage_api::ReplicationSourceProgressV3,
+        riffdb_storage_api::ChangelogCursorErrorV3,
+    > {
+        crate::changelog_v3_cursor::progress::observe_for_voters(&self.access, voters)
+    }
+
     fn authoritative_state_v3(
         &self,
     ) -> Result<

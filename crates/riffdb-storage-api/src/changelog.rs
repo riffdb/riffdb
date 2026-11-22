@@ -862,6 +862,17 @@ pub trait PublishedDurableSnapshot: Send + Sync {
         Err(crate::StorageError::new(crate::StorageErrorKind::IncompatibleFormat, None).into())
     }
 
+    /// Observes the same bounded source progress from this pin, counting
+    /// followers, acknowledgements, and degraded registrations over the given
+    /// voter holds only. `None` counts every follower acknowledgement hold, as
+    /// [`Self::replication_source_progress_v3`] does. Legacy backends refuse.
+    fn replication_source_progress_for_voters_v3(
+        &self,
+        _voters: Option<&[crate::ReplicationSourceHoldIdV1]>,
+    ) -> Result<crate::ReplicationSourceProgressV3, crate::ChangelogCursorErrorV3> {
+        Err(crate::StorageError::new(crate::StorageErrorKind::IncompatibleFormat, None).into())
+    }
+
     /// Opens the complete catalog-owned authoritative inventory at this pin.
     /// A legacy backend refuses instead of offering a partial bootstrap.
     fn authoritative_state_v3(

@@ -4,16 +4,25 @@ use super::*;
 use crate::port_driver::{BlockingPortDriver, BlockingPortExecutor};
 use crate::replication_publication::ReplicationPublishedSnapshots;
 use riffdb_service::ReplicationStatistics;
-use riffdb_storage_api::{ChangelogLineageV3, ReplicationPrimaryAdmissionReadPort};
+use riffdb_storage_api::{
+    ChangelogLineageV3, ReplicationPrimaryAdmissionReadPort, ReplicationSourceHoldIdV1,
+};
 
 pub(crate) struct ReplicationOperationalStatus {
     health: BlockingPortExecutor<(), OperationalHealthSnapshot, OperationalStatusError>,
     statistics: BlockingPortExecutor<(), OperationalStatisticsSnapshot, OperationalStatusError>,
 }
 impl ProductionOperationalStatusPort {
+    /// `voters` is the configured voter set. When present, the replication
+    /// health component counts followers, acknowledgements, lag, and degraded
+    /// registrations over those voters only, the population the quorum waits
+    /// and the retirement gate use (`ADR-0377` decision 9); without voters it
+    /// counts every follower registration. Statistics always count every
+    /// retained registration.
     pub(crate) fn with_replication(
         self,
         publications: Option<ReplicationPublishedSnapshots>,
+        voters: Option<Vec<ReplicationSourceHoldIdV1>>,
         driver: &BlockingPortDriver,
     ) -> ReplicationOperationalStatus {
         let base = self.clone();
@@ -53,11 +62,13 @@ impl ProductionOperationalStatusPort {
             let observation = if base.runtime.stop_reason().is_some() {
                 Err(OperationalStatusError::Unavailable)
             } else {
-                observe(source.as_ref()).and_then(|(progress, degraded, lineage)| {
-                    ComponentHealth::replication_with_retention_degradation(progress, degraded)
-                        .map(|component| (component, lineage))
-                        .map_err(|_| OperationalStatusError::Integrity)
-                })
+                observe(source.as_ref(), voters.as_deref()).and_then(
+                    |(progress, degraded, lineage)| {
+                        ComponentHealth::replication_with_retention_degradation(progress, degraded)
+                            .map(|component| (component, lineage))
+                            .map_err(|_| OperationalStatusError::Integrity)
+                    },
+                )
             };
             let lineage = match observation {
                 Ok((component, lineage)) => {
@@ -97,7 +108,7 @@ impl ProductionOperationalStatusPort {
             self.notifications
                 .latest_sequence()
                 .map_err(map_notification_status_error)?;
-            let (progress, _, _) = observe(publications.as_ref())?;
+            let (progress, _, _) = observe(publications.as_ref(), None)?;
             let pending_outbox = outbox_storage
                 .as_ref()
                 .map(|storage| storage.pending_outbox_delivery_count())
@@ -122,6 +133,7 @@ impl ProductionOperationalStatusPort {
 
 fn observe(
     source: Option<&ReplicationPublishedSnapshots>,
+    voters: Option<&[ReplicationSourceHoldIdV1]>,
 ) -> Result<(ReplicationStatistics, bool, ChangelogLineageV3), OperationalStatusError> {
     let mut source = source.cloned().ok_or(OperationalStatusError::Unavailable)?;
     let pin = source
@@ -129,7 +141,7 @@ fn observe(
         .map_err(|_| OperationalStatusError::Unavailable)?
         .ok_or(OperationalStatusError::Unavailable)?;
     let progress = pin
-        .replication_source_progress_v3()
+        .replication_source_progress_for_voters_v3(voters)
         .map_err(|error| match error {
             riffdb_storage_api::ChangelogCursorErrorV3::Storage(error)
                 if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable =>

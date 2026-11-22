@@ -69,7 +69,7 @@ async fn production_statistics_report_committed_events_without_delivery_or_popul
         columnar,
         shared.clone(),
     )
-    .with_replication(Some(publications), &driver);
+    .with_replication(Some(publications), None, &driver);
     let (control, _) = RequestControl::new(Instant::now() + Duration::from_secs(30));
     let cold = provider
         .reserve_statistics(&control)

@@ -908,7 +908,11 @@ impl ProductionGraphBuilder {
             )
             .with_storage_scrub(scrub_status.clone())
             .with_archive_status(archive_status.clone())
-            .with_replication(replication_observations, &blocking),
+            .with_replication(
+                replication_observations,
+                configured_voter_ids.clone(),
+                &blocking,
+            ),
         );
         let health: Arc<dyn ServiceHealthHooks> = Arc::new(
             ProductionObservabilityHealthHooks::new(runtime.clone(), observability.clone()),
